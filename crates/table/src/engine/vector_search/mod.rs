@@ -2,19 +2,22 @@
 
 mod cache;
 mod delta;
+mod rerank;
 
-pub(crate) use cache::{CachedSpfreshIndex, LoadedSearchList};
+pub(crate) use cache::{CachedSpfreshIndex, LoadedSearchList, SpfreshIndexGeneration};
+pub(crate) use delta::VecDeltaTracker;
 
-use self::delta::{cmp_table_key, scan_hot_vec_delta};
+use self::{
+    cache::select_target_list_ids,
+    delta::{cmp_table_key, scan_hot_vec_delta},
+    rerank::{collect_hits, resolve_shadowed_ids, resolve_spfresh_key},
+};
 use crate::{
     engine::{
         TableEngine,
-        codec::{
-            SpfreshMapEntry, corrupt, decode_row_from_snapshot, decode_spfresh_table_key,
-            to_vector_metric,
-        },
+        codec::{decode_row_from_snapshot, to_vector_metric},
+        hybrid_cache::{CachedPayloadIndex, resolve_doc_id_from_snap},
         projection::{enforce_split_range_snapshot, key_matches_partition},
-        vector_tiering::decode_raw_slice_to_f32,
     },
     expr::CompiledFilter,
     keys,
@@ -32,7 +35,7 @@ use vector::{
     DocBitset, QuantizerKind, SearchHit, SearchParams, SearchScratch,
     spfresh::{PostingListId, VectorRecordId, search_spfresh_with_rerank},
 };
-use volume::{Address, Snapshot};
+use volume::Snapshot;
 
 thread_local! {
     static SEARCH_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
@@ -51,43 +54,41 @@ fn with_search_scratch<R>(f: impl FnOnce(&mut SearchScratch) -> Result<R>) -> Re
 impl TableEngine {
     pub(crate) fn vector_query_impl(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
         req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        let vidx = schema
-            .vector_indexes
-            .iter()
-            .find(|v| v.name == req.index_name)
-            .ok_or(model::Error::InvalidArgument(
-                "vector index not found in table",
-            ))?;
-        if req.vector.len() != vidx.dimension as usize {
-            return Err(model::Error::InvalidArgument(
-                "query vector dimension mismatches vector index",
-            ));
-        }
+        let (schema, snap) = if req.consistent_read {
+            let schema = self.get_table_schema(req.table_id)?;
+            let vidx = find_vidx(&schema, &req.index_name)?;
+            validate_query_dim(&req.vector, vidx)?;
+            let pk_bytes = match &req.partition_key {
+                Some(pk_attr) => Some(
+                    pk_attr
+                        .as_key_scalar(schema.key_schema.partition_key.kind)?
+                        .encode_order_key()?,
+                ),
+                None => None,
+            };
+            self.bridge.read_fence(req.table_id, pk_bytes.as_deref())?;
+            let snap = self.store.snapshot()?;
+            (schema, snap)
+        } else {
+            let snap = self.store.snapshot()?;
+            let schema = self.get_table_schema_from_snap(&snap, req.table_id)?;
+            let vidx = find_vidx(&schema, &req.index_name)?;
+            validate_query_dim(&req.vector, vidx)?;
+            (schema, snap)
+        };
+        let vidx = find_vidx(&schema, &req.index_name)?;
 
         let target_pk = match &req.partition_key {
             Some(pk_attr) => Some(pk_attr.as_key_scalar(schema.key_schema.partition_key.kind)?),
             None => None,
         };
-        if req.consistent_read {
-            let pk_bytes = target_pk
-                .as_ref()
-                .map(KeyScalar::encode_order_key)
-                .transpose()?;
-            self.bridge.read_fence(req.table_id, pk_bytes.as_deref())?;
-        }
-
-        let filter = req
-            .filter
-            .as_ref()
-            .map(CompiledFilter::compile)
-            .transpose()?;
-        let snap = self.store.snapshot()?;
         if let Some(pk) = target_pk.as_ref() {
             enforce_split_range_snapshot(&snap, req.table_id, pk)?;
         }
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let metric = to_vector_metric(vidx.metric);
+        let delta_tracker = self.vec_delta_tracker(req.table_id, vidx_id);
+        let observed_delta_state = delta_tracker.snapshot_state();
 
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
         let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };
@@ -96,6 +97,8 @@ impl TableEngine {
 
         scan_hot_vec_delta(
             &snap,
+            &delta_tracker,
+            observed_delta_state,
             req.table_id,
             vidx_id,
             vidx.dimension as usize,
@@ -108,7 +111,8 @@ impl TableEngine {
             &mut candidates,
         )?;
 
-        let probed_lists = self.scan_spfresh_index(
+        let mut probed_lists = 0usize;
+        if let Some((cached, hits, probed)) = self.scan_spfresh_index(
             &snap,
             req.table_id,
             vidx_id,
@@ -120,11 +124,26 @@ impl TableEngine {
             target_pk.as_ref(),
             None,
             &delta_shadowed,
-            &mut candidates,
-        )?;
+        )? {
+            probed_lists = probed;
+            collect_hits(
+                &snap,
+                &cached,
+                req.table_id,
+                vidx_id,
+                &hits,
+                &delta_shadowed,
+                &mut candidates,
+            )?;
+        }
 
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| cmp_table_key(&a.1, &b.1)));
 
+        let filter = req
+            .filter
+            .as_ref()
+            .map(CompiledFilter::compile)
+            .transpose()?;
         let mut hits = Vec::with_capacity(req.top_k);
         for (score, key) in candidates {
             if let Some(pk_filter) = &req.partition_key
@@ -190,10 +209,14 @@ impl TableEngine {
     ) -> Result<Vec<(f32, TableKey)>> {
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let metric = to_vector_metric(vidx.metric);
+        let delta_tracker = self.vec_delta_tracker(table_id, vidx_id);
+        let observed_delta_state = delta_tracker.snapshot_state();
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
         let mut candidates: Vec<(f32, TableKey)> = Vec::with_capacity(top_k);
         scan_hot_vec_delta(
             snap,
+            &delta_tracker,
+            observed_delta_state,
             table_id,
             vidx_id,
             vidx.dimension as usize,
@@ -205,7 +228,7 @@ impl TableEngine {
             &mut delta_shadowed,
             &mut candidates,
         )?;
-        let _probed = self.scan_spfresh_index(
+        if let Some((cached, hits, _probed)) = self.scan_spfresh_index(
             snap,
             table_id,
             vidx_id,
@@ -217,11 +240,118 @@ impl TableEngine {
             None,
             bitset,
             &delta_shadowed,
-            &mut candidates,
-        )?;
+        )? {
+            collect_hits(
+                snap,
+                &cached,
+                table_id,
+                vidx_id,
+                &hits,
+                &delta_shadowed,
+                &mut candidates,
+            )?;
+        }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| cmp_table_key(&a.1, &b.1)));
         candidates.truncate(top_k);
         Ok(candidates)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_dense_doc_ids_for_hybrid(
+        &self,
+        snap: &Snapshot,
+        table_id: TableId,
+        vidx: &VectorIndexSpec,
+        query: &[f32],
+        top_k: usize,
+        nprobe: Option<usize>,
+        oversample: usize,
+        bitset: Option<&DocBitset>,
+        p_cache: Option<&CachedPayloadIndex>,
+    ) -> Result<Vec<(u64, f32)>> {
+        let vidx_id = keys::deterministic_index_id(&vidx.name);
+        let metric = to_vector_metric(vidx.metric);
+        let delta_tracker = self.vec_delta_tracker(table_id, vidx_id);
+        let observed_delta_state = delta_tracker.snapshot_state();
+        let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
+        let mut delta_candidates: Vec<(f32, TableKey)> = Vec::new();
+        scan_hot_vec_delta(
+            snap,
+            &delta_tracker,
+            observed_delta_state,
+            table_id,
+            vidx_id,
+            vidx.dimension as usize,
+            metric,
+            query,
+            top_k,
+            None,
+            bitset,
+            &mut delta_shadowed,
+            &mut delta_candidates,
+        )?;
+
+        let mut doc_hits: Vec<(u64, f32)> = Vec::with_capacity(top_k + delta_candidates.len());
+        for (dist, key) in delta_candidates {
+            let doc_id = if let Some(pc) = p_cache {
+                let comp = key.encode_composite_key()?;
+                pc.key_to_doc.get(&comp).copied()
+            } else {
+                resolve_doc_id_from_snap(snap, table_id, &key)?
+            };
+            if let Some(id) = doc_id {
+                doc_hits.push((u64::from(id), dist));
+            }
+        }
+
+        if let Some((cached, hits, _probed)) = self.scan_spfresh_index(
+            snap,
+            table_id,
+            vidx_id,
+            query,
+            top_k,
+            nprobe,
+            oversample.max(1),
+            1,
+            None,
+            bitset,
+            &delta_shadowed,
+        )? {
+            for hit in hits {
+                if !delta_shadowed.is_empty() {
+                    let shadowed_match = match cached.record_to_key.get(hit.id) {
+                        Some(k) => delta_shadowed.contains(k),
+                        None => {
+                            let key =
+                                resolve_spfresh_key(snap, &cached, table_id, vidx_id, hit.id)?;
+                            delta_shadowed.contains(&key)
+                        }
+                    };
+                    if shadowed_match {
+                        continue;
+                    }
+                }
+                let doc_id = match cached.record_to_doc.get(hit.id) {
+                    Some(id) => Some(id),
+                    None => {
+                        let key = resolve_spfresh_key(snap, &cached, table_id, vidx_id, hit.id)?;
+                        if let Some(pc) = p_cache {
+                            let comp = key.encode_composite_key()?;
+                            pc.key_to_doc.get(&comp).copied()
+                        } else {
+                            resolve_doc_id_from_snap(snap, table_id, &key)?
+                        }
+                    }
+                };
+                if let Some(id) = doc_id {
+                    doc_hits.push((u64::from(id), hit.distance));
+                }
+            }
+        }
+
+        doc_hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        doc_hits.truncate(top_k);
+        Ok(doc_hits)
     }
 
     pub(crate) fn get_or_open_spfresh_index(
@@ -230,34 +360,42 @@ impl TableEngine {
         table_id: TableId,
         vidx_id: u32,
     ) -> Result<Option<Arc<CachedSpfreshIndex>>> {
-        let Some(disk_version) =
-            crate::engine::store_io::peek_centroid_directory_version(snap, table_id, vidx_id)?
-        else {
-            self.spfresh_indexes.write().remove(&(table_id, vidx_id));
-            return Ok(None);
-        };
-
+        let snap_gen = snap.generation();
         if let Some(cached) = self.spfresh_indexes.read().get(&(table_id, vidx_id))
-            && cached.global_version == disk_version
+            && cached.is_valid_for(snap_gen)
         {
             return Ok(Some(Arc::clone(cached)));
         }
 
-        let Some(opened) = CachedSpfreshIndex::open(snap, table_id, vidx_id)? else {
+        let gen_state = self.spfresh_gen_state(table_id, vidx_id);
+        let gen_before = gen_state.epoch.load(AtomicOrdering::Acquire);
+        let Some(opened) = CachedSpfreshIndex::open(
+            snap,
+            table_id,
+            vidx_id,
+            Arc::clone(&gen_state),
+            gen_before,
+            snap_gen,
+        )?
+        else {
             return Ok(None);
         };
         let opened = Arc::new(opened);
-        let mut cache = self.spfresh_indexes.write();
-        if let Some(existing) = cache.get(&(table_id, vidx_id))
-            && existing.global_version == opened.global_version
+        if snap_gen >= gen_state.min_store_gen.load(AtomicOrdering::Acquire)
+            && gen_state.epoch.load(AtomicOrdering::Acquire) == gen_before
         {
-            return Ok(Some(Arc::clone(existing)));
+            let mut cache = self.spfresh_indexes.write();
+            if let Some(existing) = cache.get(&(table_id, vidx_id))
+                && existing.is_valid_for(snap_gen)
+            {
+                return Ok(Some(Arc::clone(existing)));
+            }
+            cache.insert((table_id, vidx_id), Arc::clone(&opened));
         }
-        cache.insert((table_id, vidx_id), Arc::clone(&opened));
         Ok(Some(opened))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn scan_spfresh_index(
         &self,
         snap: &Snapshot,
@@ -271,10 +409,9 @@ impl TableEngine {
         target_pk: Option<&KeyScalar>,
         bitset: Option<&DocBitset>,
         shadowed: &HashSet<TableKey>,
-        candidates: &mut Vec<(f32, TableKey)>,
-    ) -> Result<usize> {
+    ) -> Result<Option<(Arc<CachedSpfreshIndex>, Vec<SearchHit>, usize)>> {
         let Some(cached) = self.get_or_open_spfresh_index(snap, table_id, vidx_id)? else {
-            return Ok(0);
+            return Ok(None);
         };
         let total_vecs: usize = cached
             .directory
@@ -284,7 +421,7 @@ impl TableEngine {
             .sum();
         let nlist = cached.directory.entries.len();
         if total_vecs == 0 || nlist == 0 {
-            return Ok(0);
+            return Ok(None);
         }
 
         let default_nprobe = nlist.clamp(1, 8);
@@ -293,15 +430,15 @@ impl TableEngine {
             bitset.is_none_or(|bs| {
                 cached
                     .record_to_doc
-                    .get(&id)
-                    .is_some_and(|&doc_id| bs.contains(doc_id))
+                    .get(id)
+                    .is_some_and(|doc_id| bs.contains(doc_id))
             })
         };
 
         if let Some(pk) = target_pk {
             let pk_ord = pk.encode_order_key()?;
             let Some(pk_entry) = cached.pk_index.get(&pk_ord) else {
-                return Ok(0);
+                return Ok(None);
             };
             if shadowed.is_empty() {
                 let search_k = top_k
@@ -322,8 +459,7 @@ impl TableEngine {
                     Some(&pk_entry.lists),
                     |id| pk_entry.vec_ids.binary_search(&id).is_ok() && allow_bitset(id),
                 )?;
-                collect_hits(snap, table_id, vidx_id, &hits, shadowed, candidates)?;
-                return Ok(probed);
+                return Ok(Some((cached, hits, probed)));
             }
 
             let shadowed_ids = resolve_shadowed_ids(snap, table_id, vidx_id, shadowed)?;
@@ -336,7 +472,7 @@ impl TableEngine {
                 }
             }
             if active_count == 0 {
-                return Ok(0);
+                return Ok(None);
             }
             active_lists.sort_unstable();
             active_lists.dedup();
@@ -362,15 +498,14 @@ impl TableEngine {
                         && allow_bitset(id)
                 },
             )?;
-            collect_hits(snap, table_id, vidx_id, &hits, shadowed, candidates)?;
-            return Ok(probed);
+            return Ok(Some((cached, hits, probed)));
         }
 
         if !shadowed.is_empty() && shadowed.len() <= 1024 {
             let shadowed_ids = resolve_shadowed_ids(snap, table_id, vidx_id, shadowed)?;
             let remaining = total_vecs.saturating_sub(shadowed_ids.len());
             if remaining == 0 {
-                return Ok(0);
+                return Ok(None);
             }
             let search_k = top_k
                 .saturating_mul(filter_multiplier)
@@ -390,8 +525,7 @@ impl TableEngine {
                 None,
                 |id| !shadowed_ids.contains(&id) && allow_bitset(id),
             )?;
-            collect_hits(snap, table_id, vidx_id, &hits, shadowed, candidates)?;
-            return Ok(probed);
+            return Ok(Some((cached, hits, probed)));
         }
 
         let search_k = top_k
@@ -413,8 +547,7 @@ impl TableEngine {
             None,
             allow_bitset,
         )?;
-        collect_hits(snap, table_id, vidx_id, &hits, shadowed, candidates)?;
-        Ok(probed)
+        Ok(Some((cached, hits, probed)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,6 +565,10 @@ impl TableEngine {
     where
         F: FnMut(u64) -> bool,
     {
+        let prefetch_ids =
+            select_target_list_ids(&cached.directory, query, params.nprobe, candidate_lists)?;
+        cached.prefetch_hot_entries(snap, table_id, vidx_id, &prefetch_ids)?;
+
         let loaded_meta: RefCell<HashMap<PostingListId, LoadedSearchList>> = RefCell::new(
             HashMap::with_capacity(params.nprobe.min(cached.directory.entries.len())),
         );
@@ -444,15 +581,14 @@ impl TableEngine {
                 candidate_lists,
                 allow_id,
                 |list_id| {
-                    let list = self.load_search_list_meta(
+                    self.load_search_list_meta(
                         snap,
                         cached,
                         table_id,
                         vidx_id,
                         list_id,
                         &mut loaded_meta.borrow_mut(),
-                    )?;
-                    Ok(list)
+                    )
                 },
                 |targets, out_f32| {
                     let meta = loaded_meta.borrow();
@@ -469,164 +605,24 @@ impl TableEngine {
         }
         Ok((hits, probed))
     }
-
-    pub(crate) fn load_search_list_meta(
-        &self,
-        snap: &Snapshot,
-        cached: &CachedSpfreshIndex,
-        table_id: TableId,
-        vidx_id: u32,
-        list_id: PostingListId,
-        loaded_meta: &mut HashMap<PostingListId, LoadedSearchList>,
-    ) -> Result<Arc<vector::spfresh::PostingList>> {
-        if let Some(existing) = loaded_meta.get(&list_id) {
-            return Ok(Arc::clone(&existing.list));
-        }
-        if let Some(cold_manifest) = cached.cold_manifest.as_ref()
-            && cold_manifest.lists.contains_key(&list_id)
-        {
-            let list = self.load_cold_posting_list(table_id, vidx_id, cold_manifest, list_id)?;
-            loaded_meta.insert(
-                list_id,
-                LoadedSearchList {
-                    list: Arc::clone(&list),
-                    raw_base_addr: None,
-                    raw_byte_len: 0,
-                    is_cold: true,
-                },
-            );
-            return Ok(list);
-        }
-        let entry = cached.get_or_load_hot_entry(snap, table_id, vidx_id, list_id)?;
-        loaded_meta.insert(
-            list_id,
-            LoadedSearchList {
-                list: Arc::clone(&entry.list),
-                raw_base_addr: entry.raw_base_addr,
-                raw_byte_len: entry.raw_byte_len,
-                is_cold: false,
-            },
-        );
-        Ok(entry.list)
-    }
-
-    pub(crate) fn fetch_raw_rerank_vectors(
-        &self,
-        snap: &Snapshot,
-        cached: &CachedSpfreshIndex,
-        meta: &HashMap<PostingListId, LoadedSearchList>,
-        targets: &[(PostingListId, usize, VectorRecordId)],
-        out_f32: &mut [f32],
-    ) -> Result<()> {
-        let dim = cached.directory.config.dim;
-        let raw_encoding = cached.directory.config.raw_encoding;
-        let raw_stride = raw_encoding.bytes_per_vec(dim);
-        let mut hot_targets: Vec<(usize, Address)> = Vec::with_capacity(targets.len());
-        let mut cold_targets: Vec<(usize, PostingListId, usize)> = if cached.cold_manifest.is_some()
-        {
-            Vec::with_capacity(targets.len())
-        } else {
-            Vec::new()
-        };
-
-        for (out_idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
-            let info = meta.get(&list_id).ok_or(Error::NotFound)?;
-            if info.list.record_ids.get(slot) != Some(&record_id) {
-                return Err(corrupt("rerank slot record_id mismatch"));
-            }
-            if info.is_cold {
-                cold_targets.push((out_idx, list_id, slot));
-            } else {
-                let base_addr = info
-                    .raw_base_addr
-                    .ok_or_else(|| corrupt("hot posting list missing companion raw extent"))?;
-                let end_byte = (slot + 1)
-                    .checked_mul(raw_stride)
-                    .ok_or_else(|| corrupt("hot raw vector offset overflow"))?;
-                if end_byte > info.raw_byte_len as usize {
-                    return Err(corrupt("hot raw vector slot out of bounds"));
-                }
-                let offset = base_addr
-                    .offset
-                    .checked_add((slot * raw_stride) as u32)
-                    .ok_or_else(|| corrupt("hot raw extent address overflow"))?;
-                hot_targets.push((
-                    out_idx,
-                    Address {
-                        offset,
-                        ..base_addr
-                    },
-                ));
-            }
-        }
-
-        if !hot_targets.is_empty() {
-            let mut raw_buf = vec![0u8; hot_targets.len() * raw_stride];
-            let mut batch: Vec<(Address, &mut [u8])> = Vec::with_capacity(hot_targets.len());
-            batch.extend(
-                hot_targets
-                    .iter()
-                    .zip(raw_buf.chunks_exact_mut(raw_stride))
-                    .map(|(&(_, addr), slot_buf)| (addr, slot_buf)),
-            );
-            snap.read_bytes_batch(&mut batch)?;
-            for (&(out_idx, _), raw_slice) in
-                hot_targets.iter().zip(raw_buf.chunks_exact(raw_stride))
-            {
-                decode_raw_slice_to_f32(
-                    raw_encoding,
-                    raw_slice,
-                    &mut out_f32[out_idx * dim..(out_idx + 1) * dim],
-                );
-            }
-        }
-
-        if !cold_targets.is_empty() {
-            let cold_manifest = cached.cold_manifest.as_ref().ok_or(Error::NotFound)?;
-            cold_targets.sort_unstable_by_key(|&(_, list_id, slot)| (list_id, slot));
-            self.fetch_cold_raw_vectors(cold_manifest, raw_encoding, dim, &cold_targets, out_f32)?;
-        }
-
-        Ok(())
-    }
 }
 
-fn resolve_shadowed_ids(
-    snap: &Snapshot,
-    table_id: TableId,
-    vidx_id: u32,
-    shadowed: &HashSet<TableKey>,
-) -> Result<HashSet<VectorRecordId>> {
-    let mut ids = HashSet::with_capacity(shadowed.len());
-    for key in shadowed {
-        let comp_key = key.encode_composite_key()?;
-        let map_key = keys::spfresh_map_key(table_id, vidx_id, &comp_key)?;
-        if let Some(raw) = snap.get(&map_key)? {
-            let entry = SpfreshMapEntry::decode(&raw)?;
-            ids.insert(entry.record_id);
-        }
-    }
-    Ok(ids)
+fn find_vidx<'a>(
+    schema: &'a contracts::table::TableSchema,
+    index_name: &str,
+) -> Result<&'a VectorIndexSpec> {
+    schema
+        .vector_indexes
+        .iter()
+        .find(|v| v.name == index_name)
+        .ok_or(Error::InvalidArgument("vector index not found in table"))
 }
 
-fn collect_hits(
-    snap: &Snapshot,
-    table_id: TableId,
-    vidx_id: u32,
-    hits: &[SearchHit],
-    shadowed: &HashSet<TableKey>,
-    out: &mut Vec<(f32, TableKey)>,
-) -> Result<()> {
-    out.reserve(hits.len());
-    for hit in hits {
-        let id_key = keys::spfresh_id_key(table_id, vidx_id, hit.id)?;
-        let raw_key = snap
-            .get(&id_key)?
-            .ok_or_else(|| corrupt("spfresh_id missing vector record"))?;
-        let key = decode_spfresh_table_key(&raw_key)?;
-        if !shadowed.contains(&key) {
-            out.push((hit.distance, key));
-        }
+fn validate_query_dim(query: &[f32], vidx: &VectorIndexSpec) -> Result<()> {
+    if query.len() != vidx.dimension as usize {
+        return Err(Error::InvalidArgument(
+            "query vector dimension mismatches vector index",
+        ));
     }
     Ok(())
 }

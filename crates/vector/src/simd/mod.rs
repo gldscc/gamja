@@ -16,12 +16,18 @@ mod neon;
 #[allow(unsafe_code)]
 mod avx2;
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod avx512;
+
 use crate::fastscan::AlignedBlock32;
 
 #[allow(unused_imports)]
 pub(crate) use scalar::{
-    cosine_distance_f32_scalar, dot_f32_scalar, dot_i8_scalar, fastscan32_lut_blocks_scalar,
-    fastscan32_lut_scalar, finish_cosine_distance, hamming_binary_scalar, l2_squared_f32_scalar,
+    cosine_distance_f16_scalar, cosine_distance_f32_scalar, dot_f16_scalar, dot_f32_scalar,
+    dot_i8_scalar, fastscan32_lut_blocks_scalar, fastscan32_lut_scalar,
+    fastscan64_lut_blocks_scalar, fastscan64_lut_scalar, finish_cosine_distance,
+    hamming_binary_scalar, l2_squared_f16_scalar, l2_squared_f32_scalar,
 };
 
 /// Computes squared L2 distance `sum((a[i] - b[i])^2)` between `a` and `b`.
@@ -46,6 +52,14 @@ pub fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
 
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx512::l2_squared_f32_avx512(a, b) };
+        }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             #[allow(unsafe_code)]
@@ -80,6 +94,14 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx512::dot_f32_avx512(a, b) };
+        }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             #[allow(unsafe_code)]
@@ -115,6 +137,14 @@ pub fn cosine_distance_f32(a: &[f32], b: &[f32]) -> f32 {
 
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx512::cosine_distance_f32_avx512(a, b) };
+        }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             #[allow(unsafe_code)]
@@ -140,6 +170,12 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
 
     #[cfg(target_arch = "aarch64")]
     {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            #[allow(unsafe_code)]
+            // SAFETY: ARM `dotprod` (and NEON) support was verified via
+            // `is_aarch64_feature_detected!("dotprod")`, and `a.len() == b.len()`.
+            return unsafe { neon::dot_i8_dotprod(a, b) };
+        }
         if std::arch::is_aarch64_feature_detected!("neon") {
             #[allow(unsafe_code)]
             // SAFETY: NEON support was verified via `is_aarch64_feature_detected!("neon")`,
@@ -150,6 +186,23 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
 
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F, AVX-512BW, and AVX-512VNNI were verified via
+            // `is_x86_feature_detected!`, and `a.len() == b.len()` was asserted above.
+            return unsafe { avx512::dot_i8_avx512_vnni(a, b) };
+        }
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx512::dot_i8_avx512_bw(a, b) };
+        }
         if std::arch::is_x86_feature_detected!("avx2") {
             #[allow(unsafe_code)]
             // SAFETY: AVX2 support was verified via `is_x86_feature_detected!("avx2")`,
@@ -174,6 +227,140 @@ pub(crate) fn dot_i8_bytes(a: &[u8], b: &[u8]) -> i32 {
         )
     };
     dot_i8(ai, bi)
+}
+
+/// Computes `f32` inner product `sum(f16_to_f32(a[i]) * f16_to_f32(b[i]))` over raw IEEE-754 `f16` bits.
+///
+/// # Panics
+/// Panics if `a.len() != b.len()`.
+pub fn dot_f16(a: &[u16], b: &[u16]) -> f32 {
+    assert_eq!(a.len(), b.len(), "dot_f16 length mismatch");
+    if a.is_empty() {
+        return 0.0;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            #[allow(unsafe_code)]
+            // SAFETY: ARM `fp16` support was verified via `is_aarch64_feature_detected!("fp16")`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { neon::dot_f16_fp16(a, b) };
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx512::dot_f16_avx512(a, b) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2, FMA, and F16C were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx2::dot_f16_avx2_f16c(a, b) };
+        }
+    }
+
+    dot_f16_scalar(a, b)
+}
+
+/// Computes squared L2 distance over raw IEEE-754 `f16` bit slices, accumulated in `f32`.
+///
+/// # Panics
+/// Panics if `a.len() != b.len()`.
+pub fn l2_squared_f16(a: &[u16], b: &[u16]) -> f32 {
+    assert_eq!(a.len(), b.len(), "l2_squared_f16 length mismatch");
+    if a.is_empty() {
+        return 0.0;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            #[allow(unsafe_code)]
+            // SAFETY: ARM `fp16` support was verified via `is_aarch64_feature_detected!("fp16")`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { neon::l2_squared_f16_fp16(a, b) };
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx512::l2_squared_f16_avx512(a, b) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2, FMA, and F16C were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx2::l2_squared_f16_avx2_f16c(a, b) };
+        }
+    }
+
+    l2_squared_f16_scalar(a, b)
+}
+
+/// Computes cosine distance `1.0 - cosine_similarity(a, b)` over raw IEEE-754 `f16` bit slices.
+///
+/// # Panics
+/// Panics if `a.len() != b.len()`.
+pub fn cosine_distance_f16(a: &[u16], b: &[u16]) -> f32 {
+    assert_eq!(a.len(), b.len(), "cosine_distance_f16 length mismatch");
+    if a.is_empty() {
+        return 1.0;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            #[allow(unsafe_code)]
+            // SAFETY: ARM `fp16` support was verified via `is_aarch64_feature_detected!("fp16")`,
+            // and `a.len() == b.len()` was asserted above.
+            let (dot, na, nb) = unsafe { neon::cosine_parts_f16_fp16(a, b) };
+            return finish_cosine_distance(dot, na, nb);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            return unsafe { avx512::cosine_distance_f16_avx512(a, b) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2, FMA, and F16C were verified via `is_x86_feature_detected!`,
+            // and `a.len() == b.len()` was asserted above.
+            let (dot, na, nb) = unsafe { avx2::cosine_parts_f16_avx2_f16c(a, b) };
+            return finish_cosine_distance(dot, na, nb);
+        }
+    }
+
+    cosine_distance_f16_scalar(a, b)
 }
 
 /// Computes binary Hamming distance (bit population count of `a[i] ^ b[i]`).
@@ -209,18 +396,23 @@ pub fn hamming_binary(a: &[u8], b: &[u8]) -> u32 {
     hamming_binary_scalar(a, b)
 }
 
+#[inline]
+fn validate_fastscan_luts(luts_len: usize, op: &str) -> usize {
+    assert_eq!(
+        luts_len % 2,
+        0,
+        "{op} requires even number of LUT dimensions"
+    );
+    luts_len / 2
+}
+
 /// Accumulates 4-bit FastScan32 LUT lookups across `packed_codes` (transposed 32-vector block)
 /// and per-dimension `[u8; 16]` lookup tables `luts` into `out_u32` (overwriting `out_u32`).
 ///
 /// # Panics
 /// Panics if `luts.len()` is odd or `packed_codes.len() != (luts.len() / 2) * 32`.
 pub fn fastscan32_accumulate(packed_codes: &[u8], luts: &[[u8; 16]], out_u32: &mut [u32; 32]) {
-    assert_eq!(
-        luts.len() % 2,
-        0,
-        "fastscan32_accumulate requires even number of LUT dimensions"
-    );
-    let num_pairs = luts.len() / 2;
+    let num_pairs = validate_fastscan_luts(luts.len(), "fastscan32_accumulate");
     assert_eq!(
         packed_codes.len(),
         num_pairs * 32,
@@ -232,27 +424,33 @@ pub fn fastscan32_accumulate(packed_codes: &[u8], luts: &[[u8; 16]], out_u32: &m
     }
 
     #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            #[allow(unsafe_code)]
-            // SAFETY: NEON support was verified via `is_aarch64_feature_detected!("neon")`,
-            // `luts.len()` is even, and `packed_codes.len() == (luts.len() / 2) * 32`.
-            unsafe {
-                neon::fastscan32_lut_neon(packed_codes, luts, out_u32);
-            }
-            return;
-        }
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        #[allow(unsafe_code)]
+        // SAFETY: NEON verified; `luts.len()` is even and `packed_codes.len() == num_pairs * 32`.
+        unsafe {
+            neon::fastscan32_lut_neon(packed_codes, luts, out_u32)
+        };
+        return;
     }
 
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F+BW verified; `luts.len()` is even and `packed_codes.len() == num_pairs * 32`.
+            unsafe {
+                avx512::fastscan32_lut_avx512(packed_codes, luts, out_u32)
+            };
+            return;
+        }
         if std::arch::is_x86_feature_detected!("avx2") {
             #[allow(unsafe_code)]
-            // SAFETY: AVX2 support was verified via `is_x86_feature_detected!("avx2")`,
-            // `luts.len()` is even, and `packed_codes.len() == (luts.len() / 2) * 32`.
+            // SAFETY: AVX2 verified; `luts.len()` is even and `packed_codes.len() == num_pairs * 32`.
             unsafe {
-                avx2::fastscan32_lut_avx2(packed_codes, luts, out_u32);
-            }
+                avx2::fastscan32_lut_avx2(packed_codes, luts, out_u32)
+            };
             return;
         }
     }
@@ -265,21 +463,16 @@ pub fn fastscan32_accumulate(packed_codes: &[u8], luts: &[[u8; 16]], out_u32: &m
 ///
 /// # Panics
 /// Panics if `luts.len()` is odd or `packed_blocks.len() != luts.len() / 2`.
-pub fn fastscan32_accumulate_blocks(
+pub fn fastscan32_lut_blocks(
     packed_blocks: &[AlignedBlock32],
     luts: &[[u8; 16]],
     out_u32: &mut [u32; 32],
 ) {
-    assert_eq!(
-        luts.len() % 2,
-        0,
-        "fastscan32_accumulate_blocks requires even number of LUT dimensions"
-    );
-    let num_pairs = luts.len() / 2;
+    let num_pairs = validate_fastscan_luts(luts.len(), "fastscan32_lut_blocks");
     assert_eq!(
         packed_blocks.len(),
         num_pairs,
-        "fastscan32_accumulate_blocks packed_blocks length mismatch"
+        "fastscan32_lut_blocks packed_blocks length mismatch"
     );
     if num_pairs == 0 {
         out_u32.fill(0);
@@ -287,30 +480,160 @@ pub fn fastscan32_accumulate_blocks(
     }
 
     #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            #[allow(unsafe_code)]
-            // SAFETY: NEON support was verified via `is_aarch64_feature_detected!("neon")`,
-            // `luts.len()` is even, and `packed_blocks.len() == luts.len() / 2`.
-            unsafe {
-                neon::fastscan32_lut_blocks_neon(packed_blocks, luts, out_u32);
-            }
-            return;
-        }
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        #[allow(unsafe_code)]
+        // SAFETY: NEON verified; `luts.len()` is even and `packed_blocks.len() == num_pairs`.
+        unsafe {
+            neon::fastscan32_lut_blocks_neon(packed_blocks, luts, out_u32)
+        };
+        return;
     }
 
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F+BW verified; `luts.len()` is even and `packed_blocks.len() == num_pairs`.
+            unsafe {
+                avx512::fastscan32_lut_blocks_avx512(packed_blocks, luts, out_u32)
+            };
+            return;
+        }
         if std::arch::is_x86_feature_detected!("avx2") {
             #[allow(unsafe_code)]
-            // SAFETY: AVX2 support was verified via `is_x86_feature_detected!("avx2")`,
-            // `luts.len()` is even, and `packed_blocks.len() == luts.len() / 2`.
+            // SAFETY: AVX2 verified; `luts.len()` is even and `packed_blocks.len() == num_pairs`.
             unsafe {
-                avx2::fastscan32_lut_blocks_avx2(packed_blocks, luts, out_u32);
-            }
+                avx2::fastscan32_lut_blocks_avx2(packed_blocks, luts, out_u32)
+            };
             return;
         }
     }
 
     fastscan32_lut_blocks_scalar(packed_blocks, luts, out_u32);
+}
+
+/// Alias for [`fastscan32_lut_blocks`].
+#[inline]
+pub fn fastscan32_accumulate_blocks(
+    packed_blocks: &[AlignedBlock32],
+    luts: &[[u8; 16]],
+    out_u32: &mut [u32; 32],
+) {
+    fastscan32_lut_blocks(packed_blocks, luts, out_u32);
+}
+
+/// Accumulates 4-bit FastScan64 LUT lookups across 64 vectors per pair (`32` bytes low + `32` bytes high)
+/// and per-dimension `[u8; 16]` lookup tables `luts` into `out_u32` (overwriting `out_u32`).
+///
+/// # Panics
+/// Panics if `luts.len()` is odd or `packed_codes.len() != (luts.len() / 2) * 64`.
+pub fn fastscan64_accumulate(packed_codes: &[u8], luts: &[[u8; 16]], out_u32: &mut [u32; 64]) {
+    let num_pairs = validate_fastscan_luts(luts.len(), "fastscan64_accumulate");
+    assert_eq!(
+        packed_codes.len(),
+        num_pairs * 64,
+        "fastscan64_accumulate packed_codes length mismatch"
+    );
+    if num_pairs == 0 {
+        out_u32.fill(0);
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        #[allow(unsafe_code)]
+        // SAFETY: NEON verified; `luts.len()` is even and `packed_codes.len() == num_pairs * 64`.
+        unsafe {
+            neon::fastscan64_lut_neon(packed_codes, luts, out_u32)
+        };
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F+BW verified; `luts.len()` is even and `packed_codes.len() == num_pairs * 64`.
+            unsafe {
+                avx512::fastscan64_lut_avx512(packed_codes, luts, out_u32)
+            };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2 verified; `luts.len()` is even and `packed_codes.len() == num_pairs * 64`.
+            unsafe {
+                avx2::fastscan64_lut_avx2(packed_codes, luts, out_u32)
+            };
+            return;
+        }
+    }
+
+    fastscan64_lut_scalar(packed_codes, luts, out_u32);
+}
+
+/// Accumulates 4-bit FastScan64 LUT lookups across two 32-byte-aligned block slices (`blocks_lo` for
+/// lanes `0..32`, `blocks_hi` for lanes `32..64`) into `out_u32` (overwriting `out_u32`).
+///
+/// # Panics
+/// Panics if `luts.len()` is odd or either block slice length differs from `luts.len() / 2`.
+pub fn fastscan64_lut_blocks(
+    blocks_lo: &[AlignedBlock32],
+    blocks_hi: &[AlignedBlock32],
+    luts: &[[u8; 16]],
+    out_u32: &mut [u32; 64],
+) {
+    let num_pairs = validate_fastscan_luts(luts.len(), "fastscan64_lut_blocks");
+    assert_eq!(
+        blocks_lo.len(),
+        num_pairs,
+        "fastscan64_lut_blocks blocks_lo length mismatch"
+    );
+    assert_eq!(
+        blocks_hi.len(),
+        num_pairs,
+        "fastscan64_lut_blocks blocks_hi length mismatch"
+    );
+    if num_pairs == 0 {
+        out_u32.fill(0);
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        #[allow(unsafe_code)]
+        // SAFETY: NEON verified; `luts.len()` is even and both block slices have length `num_pairs`.
+        unsafe {
+            neon::fastscan64_lut_blocks_neon(blocks_lo, blocks_hi, luts, out_u32)
+        };
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX-512F+BW verified; `luts.len()` is even and both block slices have length `num_pairs`.
+            unsafe {
+                avx512::fastscan64_lut_blocks_avx512(blocks_lo, blocks_hi, luts, out_u32)
+            };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2 verified; `luts.len()` is even and both block slices have length `num_pairs`.
+            unsafe {
+                avx2::fastscan64_lut_blocks_avx2(blocks_lo, blocks_hi, luts, out_u32)
+            };
+            return;
+        }
+    }
+
+    fastscan64_lut_blocks_scalar(blocks_lo, blocks_hi, luts, out_u32);
 }

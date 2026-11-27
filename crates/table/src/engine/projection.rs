@@ -353,6 +353,7 @@ fn project_vec_deltas(
         };
         if let Some(vec) = new_vec {
             tx.put(&vd_key, &encode_vec_delta_live(vec)?)?;
+            tx.record_vec_delta_touch(schema.id, vidx_id);
         } else {
             let comp_key = key.encode_composite_key()?;
             let in_spfresh = tx
@@ -360,8 +361,10 @@ fn project_vec_deltas(
                 .is_some();
             if in_spfresh {
                 tx.put(&vd_key, &encode_vec_delta_tombstone())?;
+                tx.record_vec_delta_touch(schema.id, vidx_id);
             } else if tx.get(&vd_key)?.is_some() {
                 tx.delete(&vd_key)?;
+                tx.record_vec_delta_touch(schema.id, vidx_id);
             }
         }
     }

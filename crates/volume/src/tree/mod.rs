@@ -14,6 +14,8 @@ pub use estimate::BulkEstimate;
 #[forbid(unsafe_code)]
 pub(crate) mod codec;
 #[forbid(unsafe_code)]
+pub(crate) mod filter;
+#[forbid(unsafe_code)]
 mod mutate;
 #[forbid(unsafe_code)]
 pub(crate) mod node;

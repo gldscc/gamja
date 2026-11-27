@@ -1,4 +1,4 @@
-//! Minimal non-Linux fallback (macOS dev/test): positional `pread`/`pwrite`/`fsync`.
+//! Minimal non-Linux fallback (macOS dev/test): sorted/coalesced positional `pread`/`pwrite`/`fsync`.
 #![forbid(unsafe_code)]
 
 use super::super::IoFile;
@@ -8,12 +8,22 @@ use super::{
 };
 use crate::{Error, Result};
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
+use std::os::unix::{fs::FileExt, io::AsRawFd};
 use std::{
     fs::{File, OpenOptions},
     io,
     path::Path,
 };
+
+const MAX_COALESCED_READ_BYTES: usize = 256 * 1024;
+
+#[cfg(test)]
+static FALLBACK_READ_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn fallback_batch_read_ops() -> usize {
+    FALLBACK_READ_OPS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub(super) fn verify_io_backend() -> Result<()> {
     Ok(())
@@ -65,13 +75,159 @@ fn errno_code(error: &io::Error) -> i32 {
         .map_or(-rustix::io::Errno::IO.raw_os_error(), |code| -code)
 }
 
+fn pread_full(raw: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut done = 0usize;
+    let mut pos = offset;
+    loop {
+        if done == buf.len() {
+            return Ok(done);
+        }
+        match raw.read_at(&mut buf[done..], pos) {
+            Ok(0) => return Ok(done),
+            Ok(n) => {
+                done += n;
+                pos += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn pwrite_full(raw: &File, offset: u64, buf: &[u8]) -> io::Result<usize> {
+    let mut done = 0usize;
+    let mut pos = offset;
+    loop {
+        if done == buf.len() {
+            return Ok(done);
+        }
+        match raw.write_at(&buf[done..], pos) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                done += n;
+                pos += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) {
+    #[derive(Clone, Copy)]
+    struct ReadEntry {
+        run_idx: usize,
+        fd: i32,
+        offset: u64,
+        len: usize,
+        max_transfer: usize,
+    }
+
+    let mut entries = Vec::with_capacity(run.len());
+    for (run_idx, op) in run.iter().enumerate() {
+        if let DirectOp::Read {
+            file, offset, buf, ..
+        } = op
+        {
+            entries.push(ReadEntry {
+                run_idx,
+                fd: file.as_raw_fd(),
+                offset: *offset,
+                len: buf.len(),
+                max_transfer: file.max_transfer().min(MAX_COALESCED_READ_BYTES),
+            });
+        }
+    }
+    entries.sort_unstable_by_key(|e| (e.fd, e.offset, e.len));
+
+    let mut pos = 0usize;
+    let mut scratch = Vec::new();
+    while pos < entries.len() {
+        let first = entries[pos];
+        let span_start = first.offset;
+        let mut span_end = first.offset.saturating_add(first.len as u64);
+        let max_span = first.max_transfer.max(first.len);
+        let mut end_idx = pos + 1;
+
+        while end_idx < entries.len() {
+            let next = entries[end_idx];
+            if next.fd != first.fd || next.offset > span_end {
+                break;
+            }
+            let cand_end = span_end.max(next.offset.saturating_add(next.len as u64));
+            if cand_end - span_start > max_span as u64 {
+                break;
+            }
+            span_end = cand_end;
+            end_idx += 1;
+        }
+
+        let group = &entries[pos..end_idx];
+        #[cfg(test)]
+        FALLBACK_READ_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        if group.len() == 1 {
+            if let DirectOp::Read {
+                file, offset, buf, ..
+            } = &mut run[group[0].run_idx]
+            {
+                match pread_full(file, *offset, buf) {
+                    Ok(n) => codes[group[0].run_idx] = i32::try_from(n).unwrap_or(i32::MAX),
+                    Err(err) => codes[group[0].run_idx] = errno_code(&err),
+                }
+            }
+        } else {
+            let span_len = (span_end - span_start) as usize;
+            scratch.resize(span_len, 0);
+            let read_res = match &run[group[0].run_idx] {
+                DirectOp::Read { file, .. } => pread_full(file, span_start, &mut scratch),
+                _ => unreachable!("validated read run"),
+            };
+            match read_res {
+                Ok(n) => {
+                    for member in group {
+                        let rel = (member.offset - span_start) as usize;
+                        let avail = n.saturating_sub(rel).min(member.len);
+                        if let DirectOp::Read { buf, .. } = &mut run[member.run_idx] {
+                            buf[..avail].copy_from_slice(&scratch[rel..rel + avail]);
+                        }
+                        codes[member.run_idx] = i32::try_from(avail).unwrap_or(i32::MAX);
+                    }
+                }
+                Err(err) => {
+                    let code = errno_code(&err);
+                    for member in group {
+                        codes[member.run_idx] = code;
+                    }
+                }
+            }
+        }
+        pos = end_idx;
+    }
+}
+
 pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
     validate_batch_ops(ops)?;
     let mut codes = [0i32; MAX_BATCH_OPS];
     let mut canceled = false;
     let canceled_code = -rustix::io::Errno::CANCELED.raw_os_error();
 
-    for (idx, op) in ops.iter_mut().enumerate() {
+    let mut idx = 0usize;
+    while idx < ops.len() {
+        if !canceled && matches!(ops[idx], DirectOp::Read { link: false, .. }) {
+            let mut run_end = idx + 1;
+            while run_end < ops.len() && matches!(ops[run_end], DirectOp::Read { link: false, .. })
+            {
+                run_end += 1;
+            }
+            if run_end - idx > 1 {
+                execute_coalesced_read_run(&mut ops[idx..run_end], &mut codes[idx..run_end]);
+                idx = run_end;
+                continue;
+            }
+        }
+
+        let op = &mut ops[idx];
         let link = match op {
             DirectOp::Read { link, .. }
             | DirectOp::Write { link, .. }
@@ -82,51 +238,16 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
             if !link {
                 canceled = false;
             }
+            idx += 1;
             continue;
         }
         let res: io::Result<usize> = match op {
             DirectOp::Read {
                 file, offset, buf, ..
-            } => {
-                let raw: &File = file;
-                let mut done = 0usize;
-                let mut pos = *offset;
-                loop {
-                    if done == buf.len() {
-                        break Ok(done);
-                    }
-                    match raw.read_at(&mut buf[done..], pos) {
-                        Ok(0) => break Ok(done),
-                        Ok(n) => {
-                            done += n;
-                            pos += n as u64;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => break Err(e),
-                    }
-                }
-            }
+            } => pread_full(file, *offset, buf),
             DirectOp::Write {
                 file, offset, buf, ..
-            } => {
-                let raw: &File = file;
-                let mut done = 0usize;
-                let mut pos = *offset;
-                loop {
-                    if done == buf.len() {
-                        break Ok(done);
-                    }
-                    match raw.write_at(&buf[done..], pos) {
-                        Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
-                        Ok(n) => {
-                            done += n;
-                            pos += n as u64;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => break Err(e),
-                    }
-                }
-            }
+            } => pwrite_full(file, *offset, buf),
             DirectOp::Fsync { file, datasync, .. } => super::sync_file(file, *datasync).map(|()| 0),
         };
         match res {
@@ -143,6 +264,7 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                 }
             }
         }
+        idx += 1;
     }
     Ok(BatchResults::new(codes, ops.len()))
 }

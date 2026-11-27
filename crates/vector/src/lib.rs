@@ -25,6 +25,8 @@ mod tests_multivec;
 #[cfg(test)]
 mod tests_payload;
 #[cfg(test)]
+mod tests_simd;
+#[cfg(test)]
 mod tests_sparse;
 
 pub use fastscan::{AlignedBlock32, FastScanBlock32, QueryLut4};

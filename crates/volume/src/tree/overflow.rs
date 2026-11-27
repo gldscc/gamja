@@ -64,6 +64,26 @@ pub(super) fn read<R: PageRead + ?Sized>(
     })?;
     Ok(bytes)
 }
+
+pub(super) fn read_prefix<R: PageRead + ?Sized>(
+    reader: &R,
+    first: Address,
+    length: usize,
+    kind: u8,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if length == 0 || length > MAX_VALUE_BYTES {
+        return Err(corrupt("invalid overflow allocation length"));
+    }
+    let want = length.min(max_bytes);
+    let mut bytes = Vec::with_capacity(want);
+    walk_until(reader, first, length, kind, |_, data| {
+        let take = (want - bytes.len()).min(data.len());
+        bytes.extend_from_slice(&data[..take]);
+        Ok(bytes.len() < want)
+    })?;
+    Ok(bytes)
+}
 pub(super) fn visit<R: PageRead + ?Sized>(
     reader: &R,
     first: Address,
@@ -100,6 +120,19 @@ fn walk<R: PageRead + ?Sized>(
     length: usize,
     kind: u8,
     mut consume: impl FnMut(Address, &[u8]) -> Result<()>,
+) -> Result<()> {
+    walk_until(reader, first, length, kind, |address, bytes| {
+        consume(address, bytes)?;
+        Ok(true)
+    })
+}
+
+fn walk_until<R: PageRead + ?Sized>(
+    reader: &R,
+    first: Address,
+    length: usize,
+    kind: u8,
+    mut consume: impl FnMut(Address, &[u8]) -> Result<bool>,
 ) -> Result<()> {
     if length == 0 || length > MAX_VALUE_BYTES {
         return Err(corrupt("invalid overflow length"));
@@ -150,11 +183,16 @@ fn walk<R: PageRead + ?Sized>(
         };
         let bytes = d.take(length)?;
         d.finish()?;
-        consume(current, bytes)?;
+        let keep_going = consume(current, bytes)?;
         remaining -= length;
         match (next, remaining) {
             (None, 0) => break,
-            (Some(address), n) if n > 0 => current = address,
+            (Some(address), n) if n > 0 => {
+                if !keep_going {
+                    break;
+                }
+                current = address;
+            }
             _ => return Err(corrupt("overflow chain termination mismatch")),
         }
     }

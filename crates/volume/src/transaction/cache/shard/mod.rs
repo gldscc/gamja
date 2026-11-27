@@ -24,15 +24,16 @@ pub(super) const NONE: u32 = u32::MAX;
 pub(super) struct CachedPage {
     pub(super) address: Address,
     pub(super) hash: u64,
-    pub(super) page: MemoizedPage,
+    pub(super) page: Arc<MemoizedPage>,
     pub(super) freq: AtomicU8,
     _lease: Lease,
 }
 
-pub(super) const ENTRY_BYTES: usize = size_of::<CachedPage>() + 2 * size_of::<usize>() + 64;
+pub(super) const ENTRY_BYTES: usize =
+    size_of::<CachedPage>() + size_of::<MemoizedPage>() + 2 * size_of::<usize>() + 64;
 
 impl CachedPage {
-    pub(super) fn new(address: Address, hash: u64, page: MemoizedPage, lease: Lease) -> Self {
+    pub(super) fn new(address: Address, hash: u64, page: Arc<MemoizedPage>, lease: Lease) -> Self {
         let init_freq = if is_branch_page(&page) {
             BRANCH_INITIAL_FREQ
         } else {

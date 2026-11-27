@@ -1,9 +1,10 @@
 # Storage API and Vector Benchmark (`gamja-bench`)
 
-`apps/bench` provides two deterministic local benchmarks over a fresh sparse storage image:
+`apps/bench` provides three deterministic local benchmarks over a fresh sparse storage image:
 
 1. **Storage API benchmark** (default): serial closed-loop `pool::Pool` object writes, whole reads, range reads, and populated reopen verification.
 2. **Vector and Hybrid Search benchmark** (`--vector-bench`): seeded end-to-end `TableEngine` and `crates/vector` benchmarks covering Dense `SPFresh + RaBitQ4 + FastScan32`, Hybrid Dense + BM25 `RRF(k=60)`, `<1%` selectivity Payload `PreFilterExact` vs `PostFilterIvfBitmap`, and ColBERT multi-vector `MaxSim` (`ExactF32` vs `RaBitQ4`).
+3. **KV Hotpath benchmark** (`--kv-bench`): `volume::Store` point reads (`BranchPage` + `MemoizedPage`), negative lookups (`PrefixFilter`), 4-thread `OverlayWal` `GroupCommitter` throughput, and reopen key verification.
 
 ## Running
 
@@ -15,6 +16,9 @@ cargo run --release -p bench -- /tmp/gamja-bench-storage \
 
 # 2) Vector and Hybrid Search benchmark
 cargo run --release -p bench -- /tmp/gamja-bench-vector --vector-bench --json
+
+# 3) KV Hotpath & OverlayWal Group Commit benchmark
+cargo run --release -p bench -- /tmp/gamja-bench-kv --kv-bench --json
 ```
 
 The target directory must not exist, and its parent must exist. Existing directories are refused even when empty, and no artifacts are deleted automatically. A storage run writes `store/pool.img`, `settings.json`, `result.json`, `latencies.jsonl`, and `dependencies.lock`. A `--vector-bench` run creates a temporary `store/` directory inside the target path and prints human-readable or `--json` metrics. Both modes exit nonzero on errors or deferred finalizations.

@@ -1,15 +1,21 @@
-//! AArch64 NEON vector distance, scoring, and FastScan32 LUT kernels.
+//! AArch64 NEON / DotProd / FP16 vector distance, scoring, and FastScan LUT kernels.
+
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use std::arch::aarch64::{
-    vaddq_f32, vaddvq_f32, vaddvq_s32, vaddvq_u32, vaddw_u8, vaddw_u16, vandq_u8, vcntq_u8,
-    vdupq_n_f32, vdupq_n_s32, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, veorq_u8, vfmaq_f32,
-    vget_high_s8, vget_high_u8, vget_high_u16, vget_low_s8, vget_low_u8, vget_low_u16, vld1q_f32,
-    vld1q_s8, vld1q_u8, vmull_s8, vpadalq_s16, vpadalq_u16, vpaddlq_u8, vqtbl1q_u8, vshrq_n_u8,
+    vaddq_f32, vaddq_s32, vaddvq_f32, vaddvq_s32, vaddvq_u32, vaddw_u8, vaddw_u16, vandq_u8,
+    vcntq_u8, vcvt_f32_f16, vcvt_high_f32_f16, vdotq_s32, vdupq_n_f32, vdupq_n_s32, vdupq_n_u8,
+    vdupq_n_u16, vdupq_n_u32, veorq_u8, vfmaq_f32, vget_high_s8, vget_high_u8, vget_high_u16,
+    vget_low_f16, vget_low_s8, vget_low_u8, vget_low_u16, vld1q_f32, vld1q_s8, vld1q_u8, vld1q_u16,
+    vmull_s8, vpadalq_s16, vpadalq_u16, vpaddlq_u8, vqtbl1q_u8, vreinterpretq_f16_u16, vshrq_n_u8,
     vst1q_u32, vsubq_f32,
 };
 
-use super::scalar::{dot_f32_scalar, dot_i8_scalar, hamming_binary_scalar, l2_squared_f32_scalar};
-use crate::fastscan::AlignedBlock32;
+use super::scalar::{
+    dot_f16_scalar, dot_f32_scalar, dot_i8_scalar, hamming_binary_scalar, l2_squared_f16_scalar,
+    l2_squared_f32_scalar,
+};
+use crate::{f16::f16_to_f32, fastscan::AlignedBlock32};
 
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -268,6 +274,265 @@ unsafe fn fastscan32_lut_neon_ptr(
     for (i, acc) in acc32.into_iter().enumerate() {
         // SAFETY: `out_u32` has 32 `u32` elements and `i < 8`, so `out_ptr.add(i * 4)`
         // points to 4 valid `u32` elements inside `out_u32`.
+        unsafe { vst1q_u32(out_ptr.add(i * 4), acc) };
+    }
+}
+
+// SAFETY: Requires `neon,dotprod` CPU features and `a.len() == b.len()`.
+#[target_feature(enable = "neon,dotprod")]
+pub(super) unsafe fn dot_i8_dotprod(a: &[i8], b: &[i8]) -> i32 {
+    let len = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut offset = 0usize;
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+
+    while offset + 32 <= len {
+        // SAFETY: `offset + 32 <= len` keeps all four 16-byte loads in bounds.
+        let (a0, a1, b0, b1) = unsafe {
+            (
+                vld1q_s8(ap.add(offset)),
+                vld1q_s8(ap.add(offset + 16)),
+                vld1q_s8(bp.add(offset)),
+                vld1q_s8(bp.add(offset + 16)),
+            )
+        };
+        acc0 = vdotq_s32(acc0, a0, b0);
+        acc1 = vdotq_s32(acc1, a1, b1);
+        offset += 32;
+    }
+    while offset + 16 <= len {
+        // SAFETY: `offset + 16 <= len` keeps both 16-byte loads in bounds.
+        let (a0, b0) = unsafe { (vld1q_s8(ap.add(offset)), vld1q_s8(bp.add(offset))) };
+        acc0 = vdotq_s32(acc0, a0, b0);
+        offset += 16;
+    }
+    let mut sum = vaddvq_s32(vaddq_s32(acc0, acc1));
+    if offset < len {
+        sum += dot_i8_scalar(&a[offset..], &b[offset..]);
+    }
+    sum
+}
+
+// SAFETY: Requires `neon,fp16` CPU features and `a.len() == b.len()`.
+#[target_feature(enable = "neon,fp16")]
+pub(super) unsafe fn dot_f16_fp16(a: &[u16], b: &[u16]) -> f32 {
+    let len = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut offset = 0usize;
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+
+    while offset + 8 <= len {
+        // SAFETY: `offset + 8 <= len` keeps both 16-byte loads in bounds.
+        let (ua, ub) = unsafe { (vld1q_u16(ap.add(offset)), vld1q_u16(bp.add(offset))) };
+        let fa = vreinterpretq_f16_u16(ua);
+        let fb = vreinterpretq_f16_u16(ub);
+        acc0 = vfmaq_f32(
+            acc0,
+            vcvt_f32_f16(vget_low_f16(fa)),
+            vcvt_f32_f16(vget_low_f16(fb)),
+        );
+        acc1 = vfmaq_f32(acc1, vcvt_high_f32_f16(fa), vcvt_high_f32_f16(fb));
+        offset += 8;
+    }
+    let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    if offset < len {
+        sum += dot_f16_scalar(&a[offset..], &b[offset..]);
+    }
+    sum
+}
+
+// SAFETY: Requires `neon,fp16` CPU features and `a.len() == b.len()`.
+#[target_feature(enable = "neon,fp16")]
+pub(super) unsafe fn l2_squared_f16_fp16(a: &[u16], b: &[u16]) -> f32 {
+    let len = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut offset = 0usize;
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+
+    while offset + 8 <= len {
+        // SAFETY: `offset + 8 <= len` keeps both 16-byte loads in bounds.
+        let (ua, ub) = unsafe { (vld1q_u16(ap.add(offset)), vld1q_u16(bp.add(offset))) };
+        let fa = vreinterpretq_f16_u16(ua);
+        let fb = vreinterpretq_f16_u16(ub);
+        let d0 = vsubq_f32(
+            vcvt_f32_f16(vget_low_f16(fa)),
+            vcvt_f32_f16(vget_low_f16(fb)),
+        );
+        let d1 = vsubq_f32(vcvt_high_f32_f16(fa), vcvt_high_f32_f16(fb));
+        acc0 = vfmaq_f32(acc0, d0, d0);
+        acc1 = vfmaq_f32(acc1, d1, d1);
+        offset += 8;
+    }
+    let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    if offset < len {
+        sum += l2_squared_f16_scalar(&a[offset..], &b[offset..]);
+    }
+    sum
+}
+
+// SAFETY: Requires `neon,fp16` CPU features and `a.len() == b.len()`.
+#[target_feature(enable = "neon,fp16")]
+pub(super) unsafe fn cosine_parts_f16_fp16(a: &[u16], b: &[u16]) -> (f32, f32, f32) {
+    let len = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut offset = 0usize;
+    let mut dot_acc = vdupq_n_f32(0.0);
+    let mut na_acc = vdupq_n_f32(0.0);
+    let mut nb_acc = vdupq_n_f32(0.0);
+
+    while offset + 8 <= len {
+        // SAFETY: `offset + 8 <= len` keeps both 16-byte loads in bounds.
+        let (ua, ub) = unsafe { (vld1q_u16(ap.add(offset)), vld1q_u16(bp.add(offset))) };
+        let fa = vreinterpretq_f16_u16(ua);
+        let fb = vreinterpretq_f16_u16(ub);
+        let a_lo = vcvt_f32_f16(vget_low_f16(fa));
+        let b_lo = vcvt_f32_f16(vget_low_f16(fb));
+        let a_hi = vcvt_high_f32_f16(fa);
+        let b_hi = vcvt_high_f32_f16(fb);
+        dot_acc = vfmaq_f32(vfmaq_f32(dot_acc, a_lo, b_lo), a_hi, b_hi);
+        na_acc = vfmaq_f32(vfmaq_f32(na_acc, a_lo, a_lo), a_hi, a_hi);
+        nb_acc = vfmaq_f32(vfmaq_f32(nb_acc, b_lo, b_lo), b_hi, b_hi);
+        offset += 8;
+    }
+    let mut dot = vaddvq_f32(dot_acc);
+    let mut na = vaddvq_f32(na_acc);
+    let mut nb = vaddvq_f32(nb_acc);
+    for (&x, &y) in a[offset..].iter().zip(b[offset..].iter()) {
+        let fx = f16_to_f32(x);
+        let fy = f16_to_f32(y);
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    (dot, na, nb)
+}
+
+// SAFETY: Requires `neon`, even `luts.len()`, and `packed_codes.len() == (luts.len() / 2) * 64`.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn fastscan64_lut_neon(
+    packed_codes: &[u8],
+    luts: &[[u8; 16]],
+    out_u32: &mut [u32; 64],
+) {
+    assert_eq!(luts.len() % 2, 0, "fastscan64 luts len must be even");
+    let num_pairs = luts.len() / 2;
+    assert_eq!(
+        packed_codes.len(),
+        num_pairs * 64,
+        "fastscan64 packed_codes length mismatch"
+    );
+    // SAFETY: Caller verified `num_pairs == luts.len() / 2` and `packed_codes` has `num_pairs * 64` bytes.
+    unsafe {
+        fastscan64_lut_neon_ptr::<false>(
+            packed_codes.as_ptr(),
+            std::ptr::null(),
+            num_pairs,
+            luts,
+            out_u32,
+        );
+    }
+}
+
+// SAFETY: Requires `neon`, even `luts.len()`, and `blocks_lo.len() == blocks_hi.len() == luts.len() / 2`.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn fastscan64_lut_blocks_neon(
+    blocks_lo: &[AlignedBlock32],
+    blocks_hi: &[AlignedBlock32],
+    luts: &[[u8; 16]],
+    out_u32: &mut [u32; 64],
+) {
+    assert_eq!(luts.len() % 2, 0, "fastscan64 luts len must be even");
+    let num_pairs = luts.len() / 2;
+    assert_eq!(
+        blocks_lo.len(),
+        num_pairs,
+        "fastscan64 blocks_lo length mismatch"
+    );
+    assert_eq!(
+        blocks_hi.len(),
+        num_pairs,
+        "fastscan64 blocks_hi length mismatch"
+    );
+    let lo_ptr = blocks_lo.as_ptr().cast::<u8>();
+    let hi_ptr = blocks_hi.as_ptr().cast::<u8>();
+    // SAFETY: Both `blocks_lo` and `blocks_hi` have `num_pairs * 32` valid bytes.
+    unsafe {
+        fastscan64_lut_neon_ptr::<true>(lo_ptr, hi_ptr, num_pairs, luts, out_u32);
+    }
+}
+
+// SAFETY: When `FROM_BLOCKS` is true, `lo_ptr` and `hi_ptr` must each have `num_pairs * 32` bytes;
+// when false, `lo_ptr` must have `num_pairs * 64` bytes. `luts.len() >= num_pairs * 2`.
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn fastscan64_lut_neon_ptr<const FROM_BLOCKS: bool>(
+    lo_ptr: *const u8,
+    hi_ptr: *const u8,
+    num_pairs: usize,
+    luts: &[[u8; 16]],
+    out_u32: &mut [u32; 64],
+) {
+    let mask_0f = vdupq_n_u8(0x0F);
+    let mut acc32 = [vdupq_n_u32(0); 16];
+
+    let mut pair_idx = 0usize;
+    while pair_idx < num_pairs {
+        let chunk_end = (pair_idx + 128).min(num_pairs);
+        let mut acc16 = [vdupq_n_u16(0); 8];
+
+        while pair_idx < chunk_end {
+            // SAFETY: `pair_idx < num_pairs`, so both 32-byte halves and both LUTs are in bounds.
+            let (c0_a, c1_a, c0_b, c1_b, lut_lo, lut_hi) = unsafe {
+                let (pa, pb) = if FROM_BLOCKS {
+                    (lo_ptr.add(pair_idx * 32), hi_ptr.add(pair_idx * 32))
+                } else {
+                    let base = lo_ptr.add(pair_idx * 64);
+                    (base, base.add(32))
+                };
+                (
+                    vld1q_u8(pa),
+                    vld1q_u8(pa.add(16)),
+                    vld1q_u8(pb),
+                    vld1q_u8(pb.add(16)),
+                    vld1q_u8(luts.get_unchecked(2 * pair_idx).as_ptr()),
+                    vld1q_u8(luts.get_unchecked(2 * pair_idx + 1).as_ptr()),
+                )
+            };
+            for (slot, (c0, c1)) in [(c0_a, c1_a), (c0_b, c1_b)].into_iter().enumerate() {
+                let base = slot * 4;
+                let r_lo0 = vqtbl1q_u8(lut_lo, vandq_u8(c0, mask_0f));
+                let r_hi0 = vqtbl1q_u8(lut_hi, vshrq_n_u8::<4>(c0));
+                let r_lo1 = vqtbl1q_u8(lut_lo, vandq_u8(c1, mask_0f));
+                let r_hi1 = vqtbl1q_u8(lut_hi, vshrq_n_u8::<4>(c1));
+
+                acc16[base] = vaddw_u8(acc16[base], vget_low_u8(r_lo0));
+                acc16[base] = vaddw_u8(acc16[base], vget_low_u8(r_hi0));
+                acc16[base + 1] = vaddw_u8(acc16[base + 1], vget_high_u8(r_lo0));
+                acc16[base + 1] = vaddw_u8(acc16[base + 1], vget_high_u8(r_hi0));
+                acc16[base + 2] = vaddw_u8(acc16[base + 2], vget_low_u8(r_lo1));
+                acc16[base + 2] = vaddw_u8(acc16[base + 2], vget_low_u8(r_hi1));
+                acc16[base + 3] = vaddw_u8(acc16[base + 3], vget_high_u8(r_lo1));
+                acc16[base + 3] = vaddw_u8(acc16[base + 3], vget_high_u8(r_hi1));
+            }
+            pair_idx += 1;
+        }
+
+        for (i, a16) in acc16.into_iter().enumerate() {
+            acc32[i * 2] = vaddw_u16(acc32[i * 2], vget_low_u16(a16));
+            acc32[i * 2 + 1] = vaddw_u16(acc32[i * 2 + 1], vget_high_u16(a16));
+        }
+    }
+
+    let out_ptr = out_u32.as_mut_ptr();
+    for (i, acc) in acc32.into_iter().enumerate() {
+        // SAFETY: `out_u32` has 64 `u32` elements and `i < 16`.
         unsafe { vst1q_u32(out_ptr.add(i * 4), acc) };
     }
 }

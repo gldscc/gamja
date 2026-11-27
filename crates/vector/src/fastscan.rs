@@ -4,6 +4,8 @@
 
 use crate::{Error, Result, simd};
 
+pub use crate::simd::{fastscan32_lut_blocks, fastscan64_lut_blocks};
+
 /// Number of vectors packed into a single transposed FastScan block.
 pub const FASTSCAN_BLOCK_LANES: usize = 32;
 
@@ -134,7 +136,25 @@ impl FastScanBlock32 {
     /// Accumulates quantized 4-bit LUT dot sums across all 32 vector lanes into `out_u32`.
     #[inline]
     pub fn accumulate(&self, query_lut: &QueryLut4, out_u32: &mut [u32; FASTSCAN_BLOCK_LANES]) {
-        simd::fastscan32_accumulate_blocks(&self.blocks, query_lut.luts(), out_u32);
+        simd::fastscan32_lut_blocks(&self.blocks, query_lut.luts(), out_u32);
+    }
+
+    /// Accumulates two [`FastScanBlock32`] blocks (64 vector lanes) in a single SIMD pass.
+    ///
+    /// # Panics
+    /// Panics if `first.padded_dim() != second.padded_dim()`.
+    #[inline]
+    pub fn accumulate_pair(
+        first: &Self,
+        second: &Self,
+        query_lut: &QueryLut4,
+        out_u32: &mut [u32; FASTSCAN_BLOCK_LANES * 2],
+    ) {
+        assert_eq!(
+            first.padded_dim, second.padded_dim,
+            "FastScanBlock32 accumulate_pair padded_dim mismatch"
+        );
+        simd::fastscan64_lut_blocks(&first.blocks, &second.blocks, query_lut.luts(), out_u32);
     }
 }
 

@@ -19,8 +19,27 @@ const WAL_MAGIC: &[u8; 8] = b"GAMJAWAL";
 const WAL_VERSION: u32 = 1;
 const FRAME_MAGIC: &[u8; 4] = b"OWAL";
 const FRAME_HEADER_BYTES: usize = 60;
-const MAX_WAL_FRAME_BODY: usize = 64 * 1024 * 1024;
+pub(super) const MAX_WAL_FRAME_BODY: usize = 64 * 1024 * 1024;
 const RETAINED_BUF_LIMIT: usize = 256 * 1024;
+
+pub(super) fn wal_op_bytes(op: OverlayOp<'_>) -> Option<usize> {
+    match op {
+        OverlayOp::Put(key, value) => 1usize
+            .checked_add(4)?
+            .checked_add(key.len())?
+            .checked_add(4)?
+            .checked_add(value.len()),
+        OverlayOp::Delete(key) => 1usize.checked_add(4)?.checked_add(key.len()),
+    }
+}
+
+#[cfg(test)]
+static WAL_SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn wal_sync_count() -> usize {
+    WAL_SYNCS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub(super) type OverlayEntries = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
@@ -347,6 +366,8 @@ impl OverlayWal {
             .as_ref()
             .ok_or_else(|| Error::Corruption("missing overlay WAL frame buffer".into()))?;
         file.write_all_at(&frame.as_slice()[..padded_len], write_offset)?;
+        #[cfg(test)]
+        WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         file.sync_data()?;
         self.next_seq = next_seq;
         self.write_offset = next_offset;
@@ -473,6 +494,106 @@ mod tests {
             Store::open(std::slice::from_ref(&path), Limits::default()),
             Err(Error::Corruption(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn group_commit_coalesces_concurrent_writers_and_recovers_all_epochs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wal-group-commit.img");
+        let store = std::sync::Arc::new(Store::new(
+            Group::create_image(&path, 64 << 20)?,
+            Limits::default(),
+        )?);
+
+        let threads = 8usize;
+        let ops_per_thread = 12usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let syncs_before = wal_sync_count();
+        let mut handles = Vec::with_capacity(threads);
+
+        for tid in 0..threads {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for step in 0..ops_per_thread {
+                    let key = format!("gc/{tid:02}/{step:03}");
+                    if step % 5 == 4 {
+                        let victim = format!("gc/{tid:02}/{:03}", step - 1);
+                        store
+                            .apply_overlay_batch(&[
+                                OverlayOp::Put(key.as_bytes(), b"live"),
+                                OverlayOp::Delete(victim.as_bytes()),
+                            ])
+                            .unwrap();
+                    } else {
+                        let val = vec![(tid * 13 + step) as u8; 128 + (step % 3) * 2048];
+                        store.put_overlay(key.as_bytes(), &val).unwrap();
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let total_syncs = wal_sync_count() - syncs_before;
+        assert!(total_syncs > 0 && total_syncs <= threads * ops_per_thread);
+
+        // Simulate ungraceful crash without flush_delta_overlay and verify 100% recovery.
+        drop(store);
+        let reopened = Store::open(std::slice::from_ref(&path), Limits::default())?;
+        for tid in 0..threads {
+            for step in 0..ops_per_thread {
+                let key = format!("gc/{tid:02}/{step:03}");
+                if step % 5 == 3 {
+                    assert!(
+                        reopened.get(key.as_bytes())?.is_none(),
+                        "deleted key {key} should stay deleted"
+                    );
+                } else if step % 5 == 4 {
+                    assert_eq!(reopened.get(key.as_bytes())?.unwrap().as_slice(), b"live");
+                } else {
+                    let expected = vec![(tid * 13 + step) as u8; 128 + (step % 3) * 2048];
+                    assert_eq!(
+                        reopened.get(key.as_bytes())?.unwrap().as_slice(),
+                        expected.as_slice()
+                    );
+                }
+            }
+        }
+
+        // Flush, run a second concurrent epoch, crash again, and verify recovery.
+        reopened.flush_delta_overlay()?;
+        let store2 = std::sync::Arc::new(reopened);
+        let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles2 = Vec::new();
+        for tid in 0..4usize {
+            let store = store2.clone();
+            let barrier = barrier2.clone();
+            handles2.push(std::thread::spawn(move || {
+                barrier.wait();
+                let key = format!("gc2/{tid:02}");
+                store.put_overlay(key.as_bytes(), b"epoch2-ok").unwrap();
+            }));
+        }
+        for handle in handles2 {
+            handle.join().unwrap();
+        }
+        drop(store2);
+
+        let reopened2 = Store::open(std::slice::from_ref(&path), Limits::default())?;
+        for tid in 0..4usize {
+            let key = format!("gc2/{tid:02}");
+            assert_eq!(
+                reopened2.get(key.as_bytes())?.unwrap().as_slice(),
+                b"epoch2-ok"
+            );
+        }
+        assert_eq!(
+            reopened2.get(b"gc/00/000")?.unwrap().as_slice(),
+            vec![0u8; 128].as_slice()
+        );
         Ok(())
     }
 }

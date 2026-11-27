@@ -173,7 +173,16 @@ impl Transaction<'_> {
         }
         self.closed = true;
         let result = self.group.commit_app_data(self.tree.root());
-        self.inner.finish_online_commit(&self.group, result)
+        let own_mutations;
+        let mutations = match borrowed {
+            Some(mutations) => mutations,
+            None => {
+                own_mutations = self.overlay.mutations();
+                &own_mutations
+            }
+        };
+        self.inner
+            .finish_online_commit_with_mutations(&self.group, result, self.tree, mutations)
     }
 
     pub fn abort(mut self) -> Result<()> {

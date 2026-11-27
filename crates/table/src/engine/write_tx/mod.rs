@@ -65,6 +65,7 @@ pub struct TableWriteTx {
     tx_ops: usize,
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
+    touched_vec_deltas: Vec<(TableId, u32)>,
 }
 
 impl TableWriteTx {
@@ -77,6 +78,7 @@ impl TableWriteTx {
             tx_ops: 0,
             hybrid_extent_added: 0,
             hybrid_extent_removed: 0,
+            touched_vec_deltas: Vec::new(),
         }
     }
 
@@ -87,6 +89,17 @@ impl TableWriteTx {
 
     pub(crate) fn cold_tier(&self) -> Option<&dyn ColdVectorTierPort> {
         self.cold_tier.as_deref()
+    }
+
+    pub(crate) fn record_vec_delta_touch(&mut self, table_id: TableId, vidx_id: u32) {
+        let pair = (table_id, vidx_id);
+        if !self.touched_vec_deltas.contains(&pair) {
+            self.touched_vec_deltas.push(pair);
+        }
+    }
+
+    pub(crate) fn take_touched_vec_deltas(&mut self) -> Vec<(TableId, u32)> {
+        std::mem::take(&mut self.touched_vec_deltas)
     }
 
     pub(crate) fn record_hybrid_extent_delta(&mut self, added: u64, removed: u64) {
@@ -380,6 +393,8 @@ impl TableEngine {
             return Ok(());
         }
         let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
+        let touched_deltas = wtx.take_touched_vec_deltas();
+        let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
         let mutations = wtx.staged_mutations();
         self.bridge.on_tx_staged(ctx, &mutations)?;
         drop(mutations);
@@ -388,10 +403,49 @@ impl TableEngine {
         if !self.bridge.commit_kv_ops(table_id, &encoded)? {
             wtx.apply_to_store(&self.store, self.write_timeout)?;
         }
+        delta_guard.finish(self.store.generation().unwrap_or(0));
         if hybrid_added > 0 || hybrid_removed > 0 {
             self.vector_perf
                 .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
         }
         Ok(())
+    }
+}
+
+struct VecDeltaWriteGuard {
+    trackers: Vec<Arc<crate::engine::vector_search::VecDeltaTracker>>,
+    finished: bool,
+}
+
+impl VecDeltaWriteGuard {
+    fn enter(engine: &TableEngine, touched: &[(TableId, u32)]) -> Self {
+        let mut trackers = Vec::with_capacity(touched.len());
+        for &(tid, vidx_id) in touched {
+            let tracker = engine.vec_delta_tracker(tid, vidx_id);
+            tracker.begin_write();
+            trackers.push(tracker);
+        }
+        Self {
+            trackers,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, store_gen: u64) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        for tracker in &self.trackers {
+            tracker.end_write(store_gen);
+        }
+    }
+}
+
+impl Drop for VecDeltaWriteGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(0);
+        }
     }
 }

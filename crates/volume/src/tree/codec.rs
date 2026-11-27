@@ -9,7 +9,7 @@ pub(crate) const BRANCH: u8 = 2;
 pub(super) const KEY_BLOB: u8 = 3;
 pub(super) const VALUE_BLOB: u8 = 4;
 pub(super) const LEAF_MAX_ENTRIES: usize = 364;
-pub(super) const BRANCH_MAX_CHILDREN: usize = BODY_BYTES / (3 + Address::ENCODED_BYTES);
+pub(crate) const BRANCH_MAX_CHILDREN: usize = BODY_BYTES / (3 + Address::ENCODED_BYTES);
 
 pub(super) const fn leaf_tags_len(count: usize) -> usize {
     count.next_multiple_of(32)

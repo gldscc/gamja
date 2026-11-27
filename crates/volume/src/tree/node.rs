@@ -118,6 +118,61 @@ pub(super) fn header(page: &crate::page::VerifiedPage) -> Result<Header> {
     Ok(header)
 }
 
+/// Pre-validated `GAMJAT02` branch offset directory and inline key ordering proof.
+#[derive(Clone)]
+pub(crate) struct BranchDirectory {
+    pub(crate) offsets: [u16; BRANCH_MAX_CHILDREN],
+    pub(crate) inline_verified: bool,
+}
+
+/// Validate canonical `GAMJAT02` branch structure (child entry bounds, addresses, exact body length)
+/// and build the fixed-width entry offset directory once per page load. Returns `inline_verified == true`
+/// iff every separator key is `Key::Inline` and strictly increasing.
+pub(crate) fn verify_branch_structure(
+    page: &[u8; crate::PAGE_BYTES],
+    header: Header,
+) -> Result<BranchDirectory> {
+    #[cfg(test)]
+    BRANCH_STRUCT_CHECKS.with(|c| c.set(c.get() + 1));
+    if header.kind != codec::BRANCH
+        || header.level == 0
+        || usize::from(header.level) >= MAX_DEPTH
+        || header.count == 0
+        || header.count > BRANCH_MAX_CHILDREN
+    {
+        return Err(corrupt("invalid branch header"));
+    }
+    let body = &page[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
+    let mut decoder = Decoder::new(body);
+    let mut offsets = [0u16; BRANCH_MAX_CHILDREN];
+    let mut all_inline = true;
+    let mut prev_inline: Option<&[u8]> = None;
+    for offset_slot in offsets.iter_mut().take(header.count) {
+        *offset_slot = decoder.position() as u16;
+        let key = KeyRef::decode(&mut decoder)?;
+        match key {
+            KeyRef::Inline(bytes) => {
+                if let Some(prev) = prev_inline
+                    && prev >= bytes
+                {
+                    return Err(corrupt("node keys are not strictly ordered"));
+                }
+                prev_inline = Some(bytes);
+            }
+            KeyRef::External { .. } => {
+                all_inline = false;
+                prev_inline = None;
+            }
+        }
+        decoder.address()?;
+    }
+    decoder.finish()?;
+    Ok(BranchDirectory {
+        offsets,
+        inline_verified: all_inline,
+    })
+}
+
 /// Validate the canonical `GAMJAT02` leaf structure (tag padding, offset directory, per-entry
 /// tags, key/value syntax, exact length). Returns `Ok(true)` iff every key is `Key::Inline`
 /// and strictly sorted — enabling O(1) bounds check + SIMD tag scan on cached point reads.
@@ -363,9 +418,16 @@ impl Node {
                 }
             }
             Self::Branch { children, .. } => {
-                for pair in children.windows(2) {
-                    if pair[0].min.compare_key(reader, &pair[1].min)? != std::cmp::Ordering::Less {
-                        return Err(corrupt("branch minimum keys are not strictly ordered"));
+                if !page
+                    .branch_directory()
+                    .is_some_and(|dir| dir.inline_verified)
+                {
+                    for pair in children.windows(2) {
+                        if pair[0].min.compare_key(reader, &pair[1].min)?
+                            != std::cmp::Ordering::Less
+                        {
+                            return Err(corrupt("branch minimum keys are not strictly ordered"));
+                        }
                     }
                 }
             }
@@ -389,6 +451,16 @@ impl Node {
         }
         Ok(low.saturating_sub(1))
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BRANCH_STRUCT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn branch_structure_checks() -> usize {
+    BRANCH_STRUCT_CHECKS.with(std::cell::Cell::get)
 }
 
 #[cfg(all(test, unix))]

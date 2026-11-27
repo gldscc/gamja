@@ -1,44 +1,83 @@
+use std::sync::Arc;
+
 use crate::{Address, PAGE_BYTES, Result};
 
-/// Immutable checksum/envelope-verified bytes, plus cached leaf structural verification
-/// when all leaf keys are inline. Parent bounds and physical read identity remain caller checks.
-#[derive(Clone, Copy)]
+/// Immutable checksum/envelope-verified bytes, plus cached leaf/branch structural verification
+/// when keys are inline. Parent bounds and physical read identity remain caller checks.
+#[derive(Clone)]
 struct PageProof {
     header: crate::tree::codec::Header,
     inline_leaf_verified: bool,
+    branch: Option<Arc<crate::tree::node::BranchDirectory>>,
 }
 
 fn verify_proof(bytes: &[u8; PAGE_BYTES]) -> Result<PageProof> {
     let header = crate::tree::codec::decode(bytes)?;
-    let inline_leaf_verified = if header.kind == crate::tree::codec::LEAF {
-        crate::tree::node::verify_leaf_structure(bytes, header)?
-    } else {
-        false
+    let (inline_leaf_verified, branch) = match header.kind {
+        crate::tree::codec::LEAF => (
+            crate::tree::node::verify_leaf_structure(bytes, header)?,
+            None,
+        ),
+        crate::tree::codec::BRANCH => (
+            false,
+            Some(Arc::new(crate::tree::node::verify_branch_structure(
+                bytes, header,
+            )?)),
+        ),
+        _ => (false, None),
     };
     Ok(PageProof {
         header,
         inline_leaf_verified,
+        branch,
     })
 }
 
 #[derive(Clone)]
+enum VerifiedRepr {
+    Owned {
+        bytes: Box<[u8; PAGE_BYTES]>,
+        proof: PageProof,
+    },
+    Shared {
+        page: Arc<MemoizedPage>,
+        proof: PageProof,
+    },
+}
+
+#[derive(Clone)]
 pub struct VerifiedPage {
-    bytes: [u8; PAGE_BYTES],
-    proof: PageProof,
+    repr: VerifiedRepr,
 }
 impl VerifiedPage {
     pub fn new(bytes: [u8; PAGE_BYTES]) -> Result<Self> {
         let proof = verify_proof(&bytes)?;
-        Ok(Self { bytes, proof })
+        Ok(Self {
+            repr: VerifiedRepr::Owned {
+                bytes: Box::new(bytes),
+                proof,
+            },
+        })
     }
     pub fn bytes(&self) -> &[u8; PAGE_BYTES] {
-        &self.bytes
+        match &self.repr {
+            VerifiedRepr::Owned { bytes, .. } => bytes,
+            VerifiedRepr::Shared { page, .. } => page.bytes(),
+        }
+    }
+    fn proof(&self) -> &PageProof {
+        match &self.repr {
+            VerifiedRepr::Owned { proof, .. } | VerifiedRepr::Shared { proof, .. } => proof,
+        }
     }
     pub(crate) fn header(&self) -> crate::tree::codec::Header {
-        self.proof.header
+        self.proof().header
     }
     pub(crate) fn inline_leaf_verified(&self) -> bool {
-        self.proof.inline_leaf_verified
+        self.proof().inline_leaf_verified
+    }
+    pub(crate) fn branch_directory(&self) -> Option<&crate::tree::node::BranchDirectory> {
+        self.proof().branch.as_deref()
     }
 }
 
@@ -66,27 +105,30 @@ impl MemoizedPage {
     pub(crate) fn cached_header(&self) -> Option<crate::tree::codec::Header> {
         self.proof.get().map(|proof| proof.header)
     }
-    pub(crate) fn verified(&self) -> Result<VerifiedPage> {
-        if let Some(&proof) = self.proof.get() {
-            return Ok(VerifiedPage {
-                bytes: self.bytes,
-                proof,
-            });
+    fn ensure_proof(&self) -> Result<&PageProof> {
+        if let Some(proof) = self.proof.get() {
+            return Ok(proof);
         }
         let _guard = self
             .verify_gate
             .lock()
             .map_err(|_| crate::Error::Corruption("page proof lock poisoned".into()))?;
-        let proof = if let Some(&proof) = self.proof.get() {
-            proof
-        } else {
-            let proof = verify_proof(&self.bytes)?;
-            let _ = self.proof.set(proof);
-            proof
-        };
+        if let Some(proof) = self.proof.get() {
+            return Ok(proof);
+        }
+        let proof = verify_proof(&self.bytes)?;
+        let _ = self.proof.set(proof);
+        self.proof
+            .get()
+            .ok_or_else(|| crate::Error::Corruption("missing memoized page proof".into()))
+    }
+    pub(crate) fn verified_arc(this: &Arc<Self>) -> Result<VerifiedPage> {
+        let proof = this.ensure_proof()?.clone();
         Ok(VerifiedPage {
-            bytes: self.bytes,
-            proof,
+            repr: VerifiedRepr::Shared {
+                page: Arc::clone(this),
+                proof,
+            },
         })
     }
 }

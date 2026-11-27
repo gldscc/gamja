@@ -204,5 +204,87 @@ fn direct_io_submit_batch_linked_ordering_validation_and_aligned_tear_rmw() -> R
         fast_sync_enabled(),
         std::env::var_os("GAMJA_TEST_FAST_SYNC").is_some_and(|v| v == "1")
     );
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Adjacent/overlapping unlinked DirectOp::Read ops coalesce and scatter back in request order.
+        let mut p0 = AlignedPage::zeroed();
+        let mut p1 = AlignedPage::zeroed();
+        let mut p2 = AlignedPage::zeroed();
+        let mut p3 = AlignedPage::zeroed();
+        for (idx, p) in [&mut p0, &mut p1, &mut p2, &mut p3].into_iter().enumerate() {
+            p.as_mut_slice().fill((idx + 0x30) as u8);
+        }
+        let mut write_ops = [
+            DirectOp::Write {
+                file: &file_b,
+                offset: 0,
+                buf: p0.as_slice(),
+                link: false,
+            },
+            DirectOp::Write {
+                file: &file_b,
+                offset: PAGE_BYTES as u64,
+                buf: p1.as_slice(),
+                link: false,
+            },
+            DirectOp::Write {
+                file: &file_b,
+                offset: 2 * PAGE_BYTES as u64,
+                buf: p2.as_slice(),
+                link: false,
+            },
+            DirectOp::Write {
+                file: &file_b,
+                offset: 3 * PAGE_BYTES as u64,
+                buf: p3.as_slice(),
+                link: false,
+            },
+        ];
+        let wr = submit_batch(&mut write_ops)?;
+        for i in 0..4 {
+            wr.check_exact(i, PAGE_BYTES)?;
+        }
+        let mut o2 = AlignedPage::zeroed();
+        let mut o0 = AlignedPage::zeroed();
+        let mut o3 = AlignedPage::zeroed();
+        let mut o1 = AlignedPage::zeroed();
+        let before = platform::fallback_batch_read_ops();
+        let mut coalesced_reads = [
+            DirectOp::Read {
+                file: &file_b,
+                offset: 2 * PAGE_BYTES as u64,
+                buf: o2.as_mut_slice(),
+                link: false,
+            },
+            DirectOp::Read {
+                file: &file_b,
+                offset: 0,
+                buf: o0.as_mut_slice(),
+                link: false,
+            },
+            DirectOp::Read {
+                file: &file_b,
+                offset: 3 * PAGE_BYTES as u64,
+                buf: o3.as_mut_slice(),
+                link: false,
+            },
+            DirectOp::Read {
+                file: &file_b,
+                offset: PAGE_BYTES as u64,
+                buf: o1.as_mut_slice(),
+                link: false,
+            },
+        ];
+        let rr = submit_batch(&mut coalesced_reads)?;
+        for i in 0..4 {
+            rr.check_exact(i, PAGE_BYTES)?;
+        }
+        assert_eq!(platform::fallback_batch_read_ops() - before, 1);
+        assert_eq!(o0.as_slice(), p0.as_slice());
+        assert_eq!(o1.as_slice(), p1.as_slice());
+        assert_eq!(o2.as_slice(), p2.as_slice());
+        assert_eq!(o3.as_slice(), p3.as_slice());
+    }
     Ok(())
 }

@@ -65,7 +65,16 @@ pub(crate) fn hybrid_scratch_reserved_bytes() -> (usize, usize) {
 impl TableEngine {
     pub(crate) fn hybrid_query_impl(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
         req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
+        let (schema, snap) = if req.consistent_read {
+            let schema = self.get_table_schema(req.table_id)?;
+            self.bridge.read_fence(req.table_id, None)?;
+            let snap = self.store.snapshot()?;
+            (schema, snap)
+        } else {
+            let snap = self.store.snapshot()?;
+            let schema = self.get_table_schema_from_snap(&snap, req.table_id)?;
+            (schema, snap)
+        };
         let dense_spec = req
             .dense_index
             .as_deref()
@@ -83,12 +92,6 @@ impl TableEngine {
             .as_deref()
             .map(|name| find_sparse_spec(&schema, name))
             .transpose()?;
-
-        if req.consistent_read {
-            self.bridge.read_fence(req.table_id, None)?;
-        }
-
-        let snap = self.store.snapshot()?;
         let dense_vec = req.dense_vector.as_deref();
         let dense_active = dense_spec.is_some() && dense_vec.is_some();
         let sparse_active =
@@ -204,7 +207,16 @@ impl TableEngine {
         req: &MultiVectorQueryReq,
     ) -> Result<MultiVectorQueryResp> {
         req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
+        let (schema, snap) = if req.consistent_read {
+            let schema = self.get_table_schema(req.table_id)?;
+            self.bridge.read_fence(req.table_id, None)?;
+            let snap = self.store.snapshot()?;
+            (schema, snap)
+        } else {
+            let snap = self.store.snapshot()?;
+            let schema = self.get_table_schema_from_snap(&snap, req.table_id)?;
+            (schema, snap)
+        };
         let mv_spec = schema
             .multi_vector_indexes
             .iter()
@@ -219,11 +231,6 @@ impl TableEngine {
                 ));
             }
         }
-        if req.consistent_read {
-            self.bridge.read_fence(req.table_id, None)?;
-        }
-
-        let snap = self.store.snapshot()?;
         with_hybrid_scratch(|scratch| {
             let filter_stage = match &req.payload_filter {
                 Some(predicate) => execute_branch(

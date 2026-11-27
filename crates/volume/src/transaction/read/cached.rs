@@ -30,6 +30,9 @@ impl Snapshot {
         if self.pin.is_revoked() {
             return false;
         }
+        if !self.may_contain_key(key) {
+            return true;
+        }
         let Ok(_working) = self
             .inner
             .reserve(tree::POINT_WORKING_BYTES, Class::General)

@@ -31,7 +31,7 @@ impl Store {
             .published
             .load()
             .as_ref()
-            .map(|reader| SnapshotReader::active_cursor_segments(reader))
+            .map(|view| SnapshotReader::active_cursor_segments(&view.reader))
             .unwrap_or_default();
 
         let mut queue = self.inner.lock_pending_free()?;
@@ -210,8 +210,8 @@ impl Store {
 
     /// Previously allocated segments already marked reusable in the active on-disk free-segment bank.
     pub fn reusable_free_segments(&self) -> u64 {
-        if let Some(reader) = self.inner.published.load().as_ref()
-            && let Ok(count) = reader.pending_free_segments()
+        if let Some(view) = self.inner.published.load().as_ref()
+            && let Ok(count) = view.reader.pending_free_segments()
         {
             self.inner
                 .last_pending_free_segments

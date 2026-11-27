@@ -37,6 +37,19 @@ impl OverlaySnapshot {
         self.delta.contains_key(key) || self.base.contains_key(key)
     }
 
+    pub(crate) fn has_any_live(&self) -> bool {
+        !self.is_empty() && self.range_scan(None, false).next().is_some()
+    }
+
+    pub(crate) fn has_live_prefix(&self, prefix: &[u8]) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.range_scan_from(prefix)
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(prefix))
+    }
+
     /// Returns `None` if absent from the overlay, `Some(None)` for a tombstone, or
     /// `Some(Some(value))` for a live overlay value.
     pub(crate) fn get(&self, key: &[u8]) -> Option<Option<&[u8]>> {
@@ -44,6 +57,21 @@ impl OverlaySnapshot {
             return Some(entry.as_deref());
         }
         self.base.get(key).map(|entry| entry.as_deref())
+    }
+
+    pub(crate) fn range_scan_from<'a>(&'a self, start_inclusive: &[u8]) -> OverlayRangeIter<'a> {
+        let bounds = (Bound::Included(start_inclusive), Bound::Unbounded);
+        let mut base = self.base.range::<[u8], _>(bounds);
+        let mut delta = self.delta.range::<[u8], _>(bounds);
+        let base_next = base.next();
+        let delta_next = delta.next();
+        OverlayRangeIter {
+            base,
+            delta,
+            base_next,
+            delta_next,
+            reverse: false,
+        }
     }
 
     pub(crate) fn range_scan<'a>(

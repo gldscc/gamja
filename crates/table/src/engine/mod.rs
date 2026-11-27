@@ -1,5 +1,6 @@
 //! Embedded `volume::Store` table + hybrid vector storage engine.
 
+pub mod bridge;
 pub mod codec;
 pub mod codec_tx_cdc;
 pub mod hybrid_cache;
@@ -52,81 +53,9 @@ use std::{
 };
 use volume::Store;
 
-/// Classification of write operations passed to [`DurabilityBridge`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WriteOpKind {
-    CreateTable,
-    DeleteTable,
-    PutItem,
-    UpdateItem,
-    DeleteItem,
-    BatchWrite,
-    TransactWrite,
-    PrepareTransact,
-    CommitTransact,
-    AbortTransact,
-    TtlReap,
-    VectorCompact,
-    CdcAck,
-    SplitImport,
-    SplitSeal,
-}
-
-/// Contextual metadata for a durable table mutation.
-#[derive(Clone, Debug)]
-pub struct WriteContext {
-    pub table_id: TableId,
-    pub kind: WriteOpKind,
-}
-
-/// Borrowed key/value mutation staged in a `volume::Transaction`.
-#[derive(Clone, Debug)]
-pub struct StagedMutation<'a> {
-    pub key: &'a [u8],
-    pub value: Option<&'a [u8]>,
-}
-
-/// Extension hook allowing `gamja-agent` (Slice 9C) to wire quorum `ReadFence` and
-/// Tier 1 `ApprovalJournal` replication without introducing a `pool` dependency here.
-pub trait DurabilityBridge: Send + Sync {
-    /// Enforces linearizability (e.g., quorum `ReadFence`) before serving `ConsistentRead: true`.
-    fn read_fence(&self, table_id: TableId, pk_bytes: Option<&[u8]>) -> Result<()> {
-        let _ = (table_id, pk_bytes);
-        Ok(())
-    }
-
-    /// Gates a mutation before acquiring a local `volume::Store` write transaction.
-    fn before_write(&self, ctx: &WriteContext) -> Result<()> {
-        let _ = ctx;
-        Ok(())
-    }
-
-    /// Observes/replicates staged mutations before transaction commit.
-    fn on_tx_staged(&self, ctx: &WriteContext, mutations: &[StagedMutation<'_>]) -> Result<()> {
-        let _ = (ctx, mutations);
-        Ok(())
-    }
-
-    /// Commits a `TKV1` raw-KV batch through Tier 1 quorum replication.
-    ///
-    /// Returns `Ok(true)` when the bridge replicated and projected the batch onto `store`,
-    /// or `Ok(false)` to fall back to local `store.transaction_wait`.
-    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
-        Ok(false)
-    }
-
-    /// Invoked after a `volume::Store` transaction commits at `generation`.
-    fn after_commit(&self, ctx: &WriteContext, generation: u64) -> Result<()> {
-        let _ = (ctx, generation);
-        Ok(())
-    }
-}
-
-/// Default local-only [`DurabilityBridge`] used when running `TableEngine` standalone.
-#[derive(Debug, Default)]
-pub struct NoopDurabilityBridge;
-
-impl DurabilityBridge for NoopDurabilityBridge {}
+pub use bridge::{
+    DurabilityBridge, NoopDurabilityBridge, StagedMutation, WriteContext, WriteOpKind,
+};
 
 #[derive(Default)]
 pub(crate) struct AtomicTableOps {
@@ -137,6 +66,10 @@ pub(crate) struct AtomicTableOps {
 
 pub(crate) type SpfreshIndexCache =
     Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::CachedSpfreshIndex>>>>;
+pub(crate) type SpfreshGenMap =
+    Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::SpfreshIndexGeneration>>>>;
+pub(crate) type VecDeltaTrackerMap =
+    Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::VecDeltaTracker>>>>;
 
 /// Embedded DynamoDB-compatible ordered NoSQL + SPFresh vector engine backed by `volume::Store`.
 #[derive(Clone)]
@@ -152,6 +85,8 @@ pub struct TableEngine {
     names: Arc<RwLock<BTreeMap<String, TableId>>>,
     ops: Arc<RwLock<BTreeMap<TableId, Arc<AtomicTableOps>>>>,
     pub(crate) spfresh_indexes: SpfreshIndexCache,
+    pub(crate) spfresh_gens: SpfreshGenMap,
+    pub(crate) vec_delta_trackers: VecDeltaTrackerMap,
     pub(crate) payload_indexes: PayloadIndexCache,
     pub(crate) sparse_indexes: SparseIndexCache,
     pub(crate) multivec_indexes: MultiVectorIndexCache,
@@ -181,6 +116,8 @@ impl TableEngine {
             names: Arc::new(RwLock::new(BTreeMap::new())),
             ops: Arc::new(RwLock::new(BTreeMap::new())),
             spfresh_indexes: Arc::new(RwLock::new(BTreeMap::new())),
+            spfresh_gens: Arc::new(RwLock::new(BTreeMap::new())),
+            vec_delta_trackers: Arc::new(RwLock::new(BTreeMap::new())),
             payload_indexes: Arc::new(RwLock::new(BTreeMap::new())),
             sparse_indexes: Arc::new(RwLock::new(BTreeMap::new())),
             multivec_indexes: Arc::new(RwLock::new(BTreeMap::new())),
@@ -282,6 +219,11 @@ impl TableEngine {
         let arc = Arc::new(schema.clone());
         self.schemas.write().insert(schema.id, arc);
         self.names.write().insert(schema.name.clone(), schema.id);
+        for vidx in &schema.vector_indexes {
+            let vidx_id = keys::deterministic_index_id(&vidx.name);
+            self.spfresh_gen_state(schema.id, vidx_id).bump();
+            self.vec_delta_tracker(schema.id, vidx_id).reset_unknown();
+        }
         Ok(())
     }
 
@@ -372,6 +314,24 @@ impl TableEngine {
         self.spfresh_indexes
             .write()
             .retain(|&(tid, _), _| tid != table_id);
+        {
+            let mut gens = self.spfresh_gens.write();
+            for (&(tid, _), state) in gens.iter() {
+                if tid == table_id {
+                    state.bump();
+                }
+            }
+            gens.retain(|&(tid, _), _| tid != table_id);
+        }
+        {
+            let mut trackers = self.vec_delta_trackers.write();
+            for (&(tid, _), tracker) in trackers.iter() {
+                if tid == table_id {
+                    tracker.reset_unknown();
+                }
+            }
+            trackers.retain(|&(tid, _), _| tid != table_id);
+        }
         self.payload_indexes.write().remove(&table_id);
         self.sparse_indexes
             .write()
@@ -388,6 +348,15 @@ impl TableEngine {
     pub fn get_table_schema(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
         let snap = self.store.snapshot()?;
+        self.get_table_schema_from_snap(&snap, table_id)
+    }
+
+    pub(crate) fn get_table_schema_from_snap(
+        &self,
+        snap: &volume::Snapshot,
+        table_id: TableId,
+    ) -> Result<Arc<TableSchema>> {
+        table_id.validate()?;
         let schema_key = keys::meta_key(table_id, b"schema")?;
         let cached = self.schemas.read().get(&table_id).cloned();
         if let Some(cached) = cached {
@@ -468,7 +437,39 @@ impl TableEngine {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn spfresh_gen_state(
+        &self,
+        table_id: TableId,
+        vidx_id: u32,
+    ) -> Arc<vector_search::SpfreshIndexGeneration> {
+        if let Some(existing) = self.spfresh_gens.read().get(&(table_id, vidx_id)) {
+            return Arc::clone(existing);
+        }
+        let mut map = self.spfresh_gens.write();
+        Arc::clone(
+            map.entry((table_id, vidx_id))
+                .or_insert_with(|| Arc::new(vector_search::SpfreshIndexGeneration::default())),
+        )
+    }
+
+    pub(crate) fn vec_delta_tracker(
+        &self,
+        table_id: TableId,
+        vidx_id: u32,
+    ) -> Arc<vector_search::VecDeltaTracker> {
+        if let Some(existing) = self.vec_delta_trackers.read().get(&(table_id, vidx_id)) {
+            return Arc::clone(existing);
+        }
+        let mut map = self.vec_delta_trackers.write();
+        Arc::clone(
+            map.entry((table_id, vidx_id))
+                .or_insert_with(|| Arc::new(vector_search::VecDeltaTracker::new())),
+        )
+    }
+
     pub(crate) fn invalidate_spfresh_index(&self, table_id: TableId, vidx_id: u32) {
+        let store_gen = self.store.generation().unwrap_or(0);
+        self.spfresh_gen_state(table_id, vidx_id).bump_at(store_gen);
         self.spfresh_indexes.write().remove(&(table_id, vidx_id));
         self.cold_cache.invalidate_index(table_id, vidx_id);
     }
