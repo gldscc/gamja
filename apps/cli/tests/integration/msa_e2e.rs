@@ -2808,7 +2808,12 @@ fn msa_console_phase6_telemetry_and_audited_ops() {
         let reg_deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let snap = ctrl_client.cluster_snapshot().unwrap();
-            if snap.agents.len() == 3 && snap.replica_groups.len() == 1 {
+            if snap.agents.len() == 3
+                && snap
+                    .replica_groups
+                    .first()
+                    .is_some_and(|g| g.members.len() == 3)
+            {
                 break;
             }
             assert!(Instant::now() < reg_deadline);

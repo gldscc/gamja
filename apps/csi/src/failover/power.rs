@@ -1,13 +1,13 @@
 //! Read-only Redfish ComputerSystem observations. No action endpoint is accessible here.
 use super::{
     Worker,
-    https::{agent, decode, secret, unavailable},
+    https::{Agent, agent, decode, secret},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use http::Uri;
 use model::{Error, Result};
 use serde::Deserialize;
 use std::path::Path;
-use ureq::{Agent, http::Uri};
 use zeroize::Zeroizing;
 
 pub(super) struct Redfish(Agent);
@@ -50,19 +50,25 @@ impl Redfish {
     }
 
     pub fn is_off(&self, worker: &Worker) -> Result<bool> {
+        let uri: Uri = worker
+            .redfish_url
+            .parse()
+            .map_err(|_| Error::InvalidArgument("invalid Redfish URL"))?;
         let user = secret(&worker.username_file)?;
         let password = secret(&worker.password_file)?;
         let login = Zeroizing::new(format!("{}:{}", user.as_str(), password.as_str()));
         let authorization = Zeroizing::new(format!("Basic {}", STANDARD.encode(login.as_bytes())));
-        let response = self
-            .0
-            .get(&worker.redfish_url)
-            .header("authorization", authorization.as_str())
-            .header("accept", "application/json")
-            .header("cache-control", "no-cache, no-store")
-            .call()
-            .map_err(|_| unavailable("Redfish observation failed"))?;
-        let system: System = decode(response, 64 * 1024)?;
+        let response = self.0.get(
+            &uri,
+            &[
+                ("authorization", authorization.as_str()),
+                ("accept", "application/json"),
+                ("cache-control", "no-cache, no-store"),
+            ],
+            64 * 1024,
+            "Redfish observation failed",
+        )?;
+        let system: System = decode(&response)?;
         if !system.uuid.eq_ignore_ascii_case(&worker.system_uuid) {
             return Err(Error::Conflict(
                 "Redfish returned a different system UUID".into(),

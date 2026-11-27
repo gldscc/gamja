@@ -86,11 +86,11 @@ fn put32(page: &mut [u8; PAGE_BYTES], at: usize, n: u32) {
 fn put64(page: &mut [u8; PAGE_BYTES], at: usize, n: u64) {
     page[at..at + 8].copy_from_slice(&n.to_be_bytes());
 }
-fn get32(page: &[u8; PAGE_BYTES], at: usize) -> u32 {
-    u32::from_be_bytes(page[at..at + 4].try_into().unwrap())
+fn get32(page: &[u8; PAGE_BYTES], at: usize) -> Result<u32> {
+    model::binary::read_u32_be(&page[at..at + 4])
 }
-fn get64(page: &[u8; PAGE_BYTES], at: usize) -> u64 {
-    u64::from_be_bytes(page[at..at + 8].try_into().unwrap())
+fn get64(page: &[u8; PAGE_BYTES], at: usize) -> Result<u64> {
+    model::binary::read_u64_be(&page[at..at + 8])
 }
 fn checksum(mut page: [u8; PAGE_BYTES]) -> [u8; PAGE_BYTES] {
     let digest = blake3::hash(&page[..CHECKSUM_OFFSET]);
@@ -104,7 +104,7 @@ fn base(magic: &[u8; 8]) -> [u8; PAGE_BYTES] {
     page
 }
 fn verify(page: &[u8; PAGE_BYTES], magic: &[u8; 8]) -> Result<()> {
-    if &page[..8] != magic || get32(page, 8) != FORMAT_VERSION {
+    if &page[..8] != magic || get32(page, 8)? != FORMAT_VERSION {
         return Err(invalid("unknown device record format"));
     }
     if blake3::hash(&page[..CHECKSUM_OFFSET]).as_bytes() != &page[CHECKSUM_OFFSET..] {
@@ -136,11 +136,11 @@ impl DeviceHeader {
     }
     pub fn decode(p: &[u8; PAGE_BYTES]) -> Result<Self> {
         verify(p, DEVICE_MAGIC)?;
-        if get32(p, 12) != PAGE_BYTES as u32
-            || get64(p, 16) != SEGMENT_BYTES
-            || get64(p, 64) != DATA_START
+        if get32(p, 12)? != PAGE_BYTES as u32
+            || get64(p, 16)? != SEGMENT_BYTES
+            || get64(p, 64)? != DATA_START
             || p[60] > 1
-            || !capacity_valid(get64(p, 72))
+            || !capacity_valid(get64(p, 72)?)
         {
             return Err(invalid("unsupported device geometry"));
         }
@@ -150,12 +150,12 @@ impl DeviceHeader {
         zero(&p[62..64])?;
         zero(&p[80..CHECKSUM_OFFSET])?;
         let h = Self {
-            group: p[24..40].try_into().unwrap(),
-            uuid: p[40..56].try_into().unwrap(),
-            id: get32(p, 56),
+            group: model::binary::read_bytes(&p[24..40])?,
+            uuid: model::binary::read_bytes(&p[40..56])?,
+            id: get32(p, 56)?,
             control: p[60] == 1,
             replacement: p[61] == 1,
-            initial_capacity: get64(p, 72),
+            initial_capacity: get64(p, 72)?,
         };
         if h.group == [0; 16]
             || h.uuid == [0; 16]
@@ -200,18 +200,18 @@ impl Root {
     }
     pub fn decode(p: &[u8; PAGE_BYTES]) -> Result<Self> {
         verify(p, ROOT_MAGIC)?;
-        if get32(p, 12) != PAGE_BYTES as u32
-            || get64(p, 96) != SEGMENT_BYTES
-            || get64(p, 104) != DATA_START
+        if get32(p, 12)? != PAGE_BYTES as u32
+            || get64(p, 96)? != SEGMENT_BYTES
+            || get64(p, 104)? != DATA_START
         {
             return Err(invalid("unsupported root geometry"));
         }
-        let count = get32(p, 56) as usize;
+        let count = get32(p, 56)? as usize;
         if count == 0 || count > MAX_DEVICES {
             return Err(invalid("invalid device membership count"));
         }
         zero(&p[68 + Address::ENCODED_BYTES..96])?;
-        let app_root = match get32(p, 64) {
+        let app_root = match get32(p, 64)? {
             0 => {
                 zero(&p[68..96])?;
                 None
@@ -225,23 +225,23 @@ impl Root {
             let at = 224 + i * 120;
             zero(&p[at + 5..at + 8])?;
             members.push(Member {
-                id: get32(p, at),
-                uuid: p[at + 8..at + 24].try_into().unwrap(),
-                capacity: get64(p, at + 24),
-                tail: get64(p, at + 32),
+                id: get32(p, at)?,
+                uuid: model::binary::read_bytes(&p[at + 8..at + 24])?,
+                capacity: get64(p, at + 24)?,
+                tail: get64(p, at + 32)?,
                 bank: p[at + 4],
-                bank_digest: p[at + 40..at + 72].try_into().unwrap(),
+                bank_digest: model::binary::read_bytes(&p[at + 40..at + 72])?,
                 data: decode_cursor(p, at + 72)?,
                 metadata: decode_cursor(p, at + 92)?,
-                free_cursor: get64(p, at + 112),
+                free_cursor: get64(p, at + 112)?,
             });
         }
         zero(&p[224 + count * 120..CHECKSUM_OFFSET])?;
         let root = Self {
-            group: p[16..32].try_into().unwrap(),
-            control: p[32..48].try_into().unwrap(),
-            generation: get64(p, 48),
-            next_device: get32(p, 60),
+            group: model::binary::read_bytes(&p[16..32])?,
+            control: model::binary::read_bytes(&p[32..48])?,
+            generation: get64(p, 48)?,
+            next_device: get32(p, 60)?,
             app_root,
             members,
         };
@@ -364,9 +364,9 @@ impl Witness {
         zero(&p[12..16])?;
         zero(&p[72..CHECKSUM_OFFSET])?;
         let result = Self {
-            group: p[16..32].try_into().unwrap(),
-            generation: get64(p, 32),
-            digest: p[40..72].try_into().unwrap(),
+            group: model::binary::read_bytes(&p[16..32])?,
+            generation: get64(p, 32)?,
+            digest: model::binary::read_bytes(&p[40..72])?,
         };
         if result.generation == 0 || result.group == [0; 16] {
             return Err(invalid("invalid commit witness"));
@@ -386,7 +386,7 @@ pub fn activated(p: &[u8; PAGE_BYTES], h: &DeviceHeader) -> bool {
     verify(p, ACTIVE_MAGIC).is_ok()
         && p[16..32] == h.group
         && p[32..48] == h.uuid
-        && get32(p, 48) == h.id
+        && get32(p, 48).is_ok_and(|id| id == h.id)
         && p[12..16].iter().all(|b| *b == 0)
         && p[52..CHECKSUM_OFFSET].iter().all(|b| *b == 0)
 }
@@ -420,11 +420,11 @@ pub fn decode_segment_generation(
     id: u64,
 ) -> Result<u64> {
     verify(p, SEGMENT_MAGIC)?;
-    let generation = get64(p, 64);
+    let generation = get64(p, 64)?;
     if p[16..32] != header.group
         || p[32..48] != header.uuid
-        || get32(p, 48) != header.id
-        || get64(p, 56) != id
+        || get32(p, 48)? != header.id
+        || get64(p, 56)? != id
         || generation == 0
     {
         return Err(invalid("stale or foreign segment identity"));
@@ -460,13 +460,13 @@ fn encode_cursor(p: &mut [u8; PAGE_BYTES], at: usize, cursor: Option<&Cursor>) {
     put64(p, at + 12, c.generation);
 }
 fn decode_cursor(p: &[u8; PAGE_BYTES], at: usize) -> Result<Option<Cursor>> {
-    if get64(p, at) == u64::MAX {
+    if get64(p, at)? == u64::MAX {
         zero(&p[at + 8..at + 20])?;
         return Ok(None);
     }
     Ok(Some(Cursor {
-        segment: get64(p, at),
-        used: get32(p, at + 8),
-        generation: get64(p, at + 12),
+        segment: get64(p, at)?,
+        used: get32(p, at + 8)?,
+        generation: get64(p, at + 12)?,
     }))
 }

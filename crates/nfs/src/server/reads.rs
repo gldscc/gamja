@@ -137,17 +137,25 @@ fn serve(
     }
     let body = trace.map(|trace| trace.span(super::Stage::NfsReadBody));
     let (first_reply, second_reply) = if let Some(job) = second {
-        let spare = lane.as_ref().unwrap().as_ref().unwrap();
-        match spare.input.as_ref().unwrap().send(job) {
-            Ok(()) => {
-                let first = first_reply.run(fs);
-                let second = spare.output.recv().map_err(io::Error::other)?;
-                (first.finish(Some(fs)), Some(second.finish(Some(fs))))
+        if let Some(spare) = lane.as_ref().and_then(|guard| guard.as_ref())
+            && let Some(input) = spare.input.as_ref()
+        {
+            match input.send(job) {
+                Ok(()) => {
+                    let first = first_reply.run(fs);
+                    let second = spare.output.recv().map_err(io::Error::other)?;
+                    (first.finish(Some(fs)), Some(second.finish(Some(fs))))
+                }
+                Err(error) => (
+                    first_reply.run(fs).finish(None),
+                    Some(error.0.run(fs).finish(None)),
+                ),
             }
-            Err(error) => (
+        } else {
+            (
                 first_reply.run(fs).finish(None),
-                Some(error.0.run(fs).finish(None)),
-            ),
+                Some(job.run(fs).finish(None)),
+            )
         }
     } else {
         (first_reply.run(fs).finish(None), None)
@@ -159,10 +167,12 @@ fn serve(
     drop(second_request);
     drop(request);
     drop(storage);
-    if let Some(trace) = trace {
-        trace.set_status(u32::from_be_bytes(
-            first_reply[COMPOUND_STATUS].try_into().unwrap(),
-        ));
+    if let Some(trace) = trace
+        && let Some(status) = first_reply
+            .get(COMPOUND_STATUS)
+            .and_then(|bytes| model::binary::read_u32_be(bytes).ok())
+    {
+        trace.set_status(status);
     }
     let sent = match second_reply {
         Some(second) => super::send_pair(stream, &first_reply, &second, trace),
@@ -178,7 +188,9 @@ fn ready(stream: &TcpStream, frame: &mut [u8]) -> io::Result<Option<usize>> {
             Ok(size) if size >= 4 => size,
             _ => return Ok(None),
         };
-        let marker = u32::from_be_bytes(frame[..4].try_into().unwrap());
+        let Ok(marker) = model::binary::read_u32_be(&frame[..4]) else {
+            return Ok(None);
+        };
         let end = 4 + (marker & 0x7fff_ffff) as usize;
         if marker >> 31 == 1 && end <= size && Read::decode(&frame[4..end]).is_ok() {
             Ok(Some(end))
@@ -215,20 +227,32 @@ impl ReadResult {
         match self {
             Self::Complete(wire) => wire,
             // Both attempts released their Store leases. Retry resource pressure serially.
-            Self::Failed(reply, NfsError(RESOURCE | DELAY))
-                if retry.is_some() && !reply.can_release_state() =>
+            Self::Failed(reply, error @ NfsError(RESOURCE | DELAY))
+                if !reply.can_release_state() =>
             {
-                reply.run(retry.unwrap()).finish(None)
+                if let Some(fs) = retry {
+                    reply.run(fs).finish(None)
+                } else {
+                    Self::fail_wire(reply, error.0)
+                }
             }
-            Self::Failed(mut reply, NfsError(status)) => {
-                let payload = reply.data.unwrap().payload;
-                let status = status.to_be_bytes();
-                reply.wire[COMPOUND_STATUS].copy_from_slice(&status);
-                reply.wire[payload - 12..payload - 8].copy_from_slice(&status);
+            Self::Failed(reply, NfsError(status)) => Self::fail_wire(reply, status),
+        }
+    }
+
+    fn fail_wire(mut reply: Reply, status: u32) -> Vec<u8> {
+        let status_bytes = status.to_be_bytes();
+        if let Some(slot) = reply.wire.get_mut(COMPOUND_STATUS) {
+            slot.copy_from_slice(&status_bytes);
+        }
+        if let Some(data) = reply.data {
+            let payload = data.payload;
+            if payload >= 12 && reply.wire.len() >= payload - 8 {
+                reply.wire[payload - 12..payload - 8].copy_from_slice(&status_bytes);
                 reply.wire.truncate(payload - 8);
-                reply.wire
             }
         }
+        reply.wire
     }
 }
 

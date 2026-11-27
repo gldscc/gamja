@@ -30,8 +30,9 @@ pub use engine::{
     unix_now_ms,
 };
 pub use playbooks::{
-    BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, MAX_EVIDENCE_VALUE_BYTES,
-    MAX_PREFLIGHT_ITEMS, PlaybookKind, collect_preflight_evidence,
+    BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook,
+    MAX_EVIDENCE_VALUE_BYTES, MAX_PREFLIGHT_ITEMS, PlaybookKind, PlaybookStep,
+    collect_preflight_evidence,
 };
 pub use policy::{
     ActionTier, ApprovalCardStatus, FunctionSchema, HumanApprovalCard, MAX_REBALANCE_MBPS,
@@ -40,6 +41,6 @@ pub use policy::{
 };
 pub use provider::{
     ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, LlmClient, ModelTier,
-    ProviderError, ToolCall, ToolCallFunction,
+    ProviderError, ProviderStrategy, ToolCall, ToolCallFunction,
 };
 pub use scrubber::{RedactionKind, ScrubOutcome, ScrubReport, scrub_json_value, scrub_outbound};

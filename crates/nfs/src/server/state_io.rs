@@ -21,7 +21,9 @@ impl<'a> Pin<'a> {
         })
     }
     pub fn finish(&mut self, state: &mut State) {
-        state.unpin_write_clients(self.pins.take().expect("active WRITE pin"), false);
+        if let Some(pins) = self.pins.take() {
+            state.unpin_write_clients(pins, false);
+        }
     }
 }
 impl Drop for Pin<'_> {

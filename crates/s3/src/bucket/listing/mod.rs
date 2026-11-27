@@ -188,11 +188,15 @@ pub(crate) async fn list(
         output.prefix = output.prefix.map(|value| url_encode(&value));
         output.delimiter = output.delimiter.map(|value| url_encode(&value));
         output.start_after = output.start_after.map(|value| url_encode(&value));
-        for object in output.contents.as_mut().unwrap() {
-            object.key = object.key.take().map(|key| url_encode(&key));
+        if let Some(contents) = output.contents.as_mut() {
+            for object in contents {
+                object.key = object.key.take().map(|key| url_encode(&key));
+            }
         }
-        for prefix in output.common_prefixes.as_mut().unwrap() {
-            prefix.prefix = prefix.prefix.take().map(|prefix| url_encode(&prefix));
+        if let Some(prefixes) = output.common_prefixes.as_mut() {
+            for prefix in prefixes {
+                prefix.prefix = prefix.prefix.take().map(|prefix| url_encode(&prefix));
+            }
         }
     }
     Ok(S3Response::new(output))
@@ -264,8 +268,10 @@ pub(crate) fn url_encode(value: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             output.push(byte as char);
         } else {
-            use std::fmt::Write;
-            write!(&mut output, "%{byte:02X}").unwrap();
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            output.push('%');
+            output.push(HEX[(byte >> 4) as usize] as char);
+            output.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     output

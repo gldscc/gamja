@@ -6,7 +6,7 @@
 
 use crate::{
     admin_proxy::{build_agent_client_with_timeout, parse_agent_addr},
-    api::{error_response, ok_json, propose_error_response},
+    api::{GuardedMutation, error_response, ok_json, propose_error_response, run_guarded_op},
     audit::AuditInput,
     consensus::ConsensusEngine,
     store::ControllerCommand,
@@ -382,10 +382,10 @@ pub(crate) fn handle_drain(
             req.reason
         ),
     };
-    cmds.push(ControllerCommand::SetAgentsState {
+    let set_state_cmd = ControllerCommand::SetAgentsState {
         updates: vec![(target_agent.replica_id, NodeState::Maintenance)],
         audit: Some(audit),
-    });
+    };
 
     // Best-effort notify live agent over mTLS :7000 if reachable.
     if let Ok(addr) = parse_agent_addr(&target_agent.rpc_addr)
@@ -401,9 +401,10 @@ pub(crate) fn handle_drain(
         });
     }
 
-    let proposal = if cmds.len() == 1 {
-        cmds.into_iter().next().unwrap()
+    let proposal = if cmds.is_empty() {
+        set_state_cmd
     } else {
+        cmds.push(set_state_cmd);
         ControllerCommand::Batch { commands: cmds }
     };
     match consensus.propose(proposal) {
@@ -429,39 +430,32 @@ pub(crate) fn handle_drain(
 pub(crate) fn handle_upsert_placement_policy(
     consensus: &ConsensusEngine,
     peer: &PeerPrincipal,
-    mut policy: PlacementPolicyRecord,
+    policy: PlacementPolicyRecord,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = policy.validate() {
-        return error_response(err);
-    }
-    let now_ms = unix_now_ms();
-    if policy.updated_at_ms == 0 {
-        policy.updated_at_ms = now_ms;
-    }
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor: peer.node_id.clone(),
-        actor_role: peer.role,
-        action: "placement_policy_upsert".into(),
-        target: policy.policy_id.clone(),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!("erasure_policy={:?}", policy.erasure_policy),
-    };
-    let committed = match consensus.propose(ControllerCommand::UpsertPlacementPolicy {
-        policy: policy.clone(),
-        audit,
-    }) {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&policy)
+    run_guarded_op(
+        consensus,
+        peer,
+        policy,
+        |p| p.validate(),
+        |ctx, mut p| {
+            if p.updated_at_ms == 0 {
+                p.updated_at_ms = ctx.now_ms;
+            }
+            let audit = ctx.audit(
+                "placement_policy_upsert",
+                p.policy_id.clone(),
+                format!("erasure_policy={:?}", p.erasure_policy),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::UpsertPlacementPolicy {
+                    policy: p.clone(),
+                    audit,
+                },
+                p,
+            ))
+        },
+        |_, _| {},
+    )
 }
 
 /// Serve `POST /v1/ctrl/placement-policy/get` from wait-free snapshot (Leader & healthy Followers).

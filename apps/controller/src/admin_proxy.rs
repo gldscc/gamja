@@ -27,21 +27,84 @@ use transport::{
     pki::{JoinToken, PeerPrincipal, unix_now_ms},
 };
 
-/// Execute a guarded administrative operation on the active controller leader.
+struct AdminOpMeta {
+    now_ms: u64,
+    actor: String,
+    actor_role: PeerRole,
+    action: String,
+    target: String,
+    confirmation_digest: Option<String>,
+}
+
+impl AdminOpMeta {
+    fn audit(&self, outcome: impl Into<String>, detail: impl Into<String>) -> AuditInput {
+        AuditInput {
+            timestamp_ms: self.now_ms,
+            actor: self.actor.clone(),
+            actor_role: self.actor_role,
+            action: self.action.clone(),
+            target: self.target.clone(),
+            confirmation_digest: self.confirmation_digest.clone(),
+            outcome: outcome.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+struct AgentRpcOutcome {
+    ok: bool,
+    outcome_label: String,
+    detail: String,
+    payload_json: Option<String>,
+    agent_state_update: Option<(ReplicaId, contracts::agent::NodeState)>,
+}
+
+impl AgentRpcOutcome {
+    fn from_result<T: serde::Serialize>(
+        res: Result<T>,
+        detail_fn: impl FnOnce(&T) -> String,
+        state_fn: impl FnOnce(&T) -> Option<(ReplicaId, contracts::agent::NodeState)>,
+    ) -> Self {
+        match res {
+            Ok(val) => Self {
+                ok: true,
+                outcome_label: "ok".to_owned(),
+                detail: detail_fn(&val),
+                payload_json: serde_json::to_string(&val).ok(),
+                agent_state_update: state_fn(&val),
+            },
+            Err(err) => Self {
+                ok: false,
+                outcome_label: "failed".to_owned(),
+                detail: err.to_string(),
+                payload_json: None,
+                agent_state_update: None,
+            },
+        }
+    }
+}
+
+/// Execute a guarded administrative operation on the active controller leader
+/// (`Validate -> Authorize -> Execute -> Audit/Event`).
 pub fn execute_admin_op(
     consensus: &ConsensusEngine,
     caller: &PeerPrincipal,
     req: AdminOpRequest,
 ) -> std::result::Result<AdminOpReply, ProposeError> {
+    // 1. Validate
     req.validate()?;
+    // 2. Authorize
     let _ = consensus.require_leader()?;
-    let now_ms = unix_now_ms();
-    let action = req.op.action_name().to_owned();
-    let target = req.op.target_label();
-    let actor = req.actor.clone();
-    let actor_role = caller.role;
-    let confirmation_digest = Some(req.confirmation_digest.clone());
+    let meta = AdminOpMeta {
+        now_ms: unix_now_ms(),
+        actor: req.actor.clone(),
+        actor_role: caller.role,
+        action: req.op.action_name().to_owned(),
+        target: req.op.target_label(),
+        confirmation_digest: Some(req.confirmation_digest.clone()),
+    };
 
+    // 3. Execute -> 4. Audit
     match req.op {
         AdminOpKind::IssueJoinToken(spec) => {
             spec.validate()?;
@@ -49,30 +112,26 @@ pub fn execute_admin_op(
                 ProposeError::NoQuorum("controller Root CA is not initialized".into())
             })?;
             let token = JoinToken::generate(ca.ca_sha256_pin)?;
-            let expires_at_ms = now_ms.saturating_add(spec.ttl_secs.saturating_mul(1_000));
+            let expires_at_ms = meta
+                .now_ms
+                .saturating_add(spec.ttl_secs.saturating_mul(1_000));
             let record = JoinTokenRecord {
                 token_id: token.token_id,
                 secret_hash: token.secret_hash(),
                 role: spec.role,
                 node_hint: spec.node_hint.clone(),
-                created_by: actor.clone(),
-                created_at_ms: now_ms,
+                created_by: meta.actor.clone(),
+                created_at_ms: meta.now_ms,
                 expires_at_ms,
                 max_uses: spec.max_uses,
                 used_count: 0,
                 revoked: false,
             };
             let summary = record.summary();
-            let audit = AuditInput {
-                timestamp_ms: now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                outcome: "ok".into(),
-                detail: format!("issued join token for role={}", spec.role.as_str()),
-            };
+            let audit = meta.audit(
+                "ok",
+                format!("issued join token for role={}", spec.role.as_str()),
+            );
             let outcome = consensus.propose(ControllerCommand::IssueJoinToken { record, audit })?;
             let (_, entry) = outcome.into_result()?;
             let entry = entry.ok_or_else(|| {
@@ -94,16 +153,7 @@ pub fn execute_admin_op(
             })
         }
         AdminOpKind::RevokeJoinToken { token_id } => {
-            let audit = AuditInput {
-                timestamp_ms: now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                outcome: "ok".into(),
-                detail: "join token revoked".into(),
-            };
+            let audit = meta.audit("ok", "join token revoked");
             let outcome =
                 consensus.propose(ControllerCommand::RevokeJoinToken { token_id, audit })?;
             let (_, entry) = outcome.into_result()?;
@@ -122,138 +172,57 @@ pub fn execute_admin_op(
         AdminOpKind::SetNodeState {
             target_node_id,
             request,
-        } => {
-            let (replica_id, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
-            let client = build_agent_client(consensus, rpc_addr)?;
-            let call = client.set_node_state(request.clone());
-            let (ok, outcome_label, detail, payload_json, state_update) = match call {
-                Ok(state) => (
-                    true,
-                    "ok".to_owned(),
-                    format!("node state transitioned to {}", state.as_str()),
-                    serde_json::to_string(&state).ok(),
-                    Some((replica_id, state)),
-                ),
-                Err(err) => (false, "failed".to_owned(), err.to_string(), None, None),
-            };
-            record_agent_admin_audit(
-                consensus,
-                now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                ok,
-                outcome_label,
-                detail,
-                payload_json,
-                state_update,
-                None,
+        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |replica_id, client| {
+            AgentRpcOutcome::from_result(
+                client.set_node_state(request),
+                |state| format!("node state transitioned to {}", state.as_str()),
+                |state| Some((replica_id, *state)),
             )
-        }
+        }),
         AdminOpKind::TriggerOnlineGc {
             target_node_id,
             request,
-        } => {
-            let (_, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
-            let client = build_agent_client(consensus, rpc_addr)?;
-            let (ok, outcome_label, detail, payload_json) = match client.trigger_online_gc(request)
-            {
-                Ok(report) => (
-                    true,
-                    "ok".to_owned(),
+        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |_, client| {
+            AgentRpcOutcome::from_result(
+                client.trigger_online_gc(request),
+                |report| {
                     format!(
                         "online gc ran={} reclaimed_bytes={}",
                         report.ran, report.reclaimed_bytes
-                    ),
-                    serde_json::to_string(&report).ok(),
-                ),
-                Err(err) => (false, "failed".to_owned(), err.to_string(), None),
-            };
-            record_agent_admin_audit(
-                consensus,
-                now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                ok,
-                outcome_label,
-                detail,
-                payload_json,
-                None,
-                None,
+                    )
+                },
+                |_| None,
             )
-        }
+        }),
         AdminOpKind::TriggerReconcile { target_node_id } => {
-            let (_, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
-            let client = build_agent_client(consensus, rpc_addr)?;
-            let (ok, outcome_label, detail, payload_json) = match client.trigger_reconcile() {
-                Ok(report) => (
-                    true,
-                    "ok".to_owned(),
-                    format!(
-                        "reconcile scanned={} repaired={}",
-                        report.stripes_scanned, report.stripes_repaired
-                    ),
-                    serde_json::to_string(&report).ok(),
-                ),
-                Err(err) => (false, "failed".to_owned(), err.to_string(), None),
-            };
-            record_agent_admin_audit(
-                consensus,
-                now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                ok,
-                outcome_label,
-                detail,
-                payload_json,
-                None,
-                None,
-            )
+            dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |_, client| {
+                AgentRpcOutcome::from_result(
+                    client.trigger_reconcile(),
+                    |report| {
+                        format!(
+                            "reconcile scanned={} repaired={}",
+                            report.stripes_scanned, report.stripes_repaired
+                        )
+                    },
+                    |_| None,
+                )
+            })
         }
         AdminOpKind::PlannedStepDown {
             target_node_id,
             request,
-        } => {
-            let (replica_id, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
-            let client = build_agent_client(consensus, rpc_addr)?;
-            let (ok, outcome_label, detail, payload_json, state_update) =
-                match client.planned_step_down(request) {
-                    Ok(reply) => (
-                        true,
-                        "ok".to_owned(),
-                        format!(
-                            "fenced_term={} final_order={}",
-                            reply.fenced_term, reply.final_order
-                        ),
-                        serde_json::to_string(&reply).ok(),
-                        Some((replica_id, NodeState::Fenced)),
-                    ),
-                    Err(err) => (false, "failed".to_owned(), err.to_string(), None, None),
-                };
-            record_agent_admin_audit(
-                consensus,
-                now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                ok,
-                outcome_label,
-                detail,
-                payload_json,
-                state_update,
-                None,
+        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |replica_id, client| {
+            AgentRpcOutcome::from_result(
+                client.planned_step_down(request),
+                |reply| {
+                    format!(
+                        "fenced_term={} final_order={}",
+                        reply.fenced_term, reply.final_order
+                    )
+                },
+                |_| Some((replica_id, NodeState::Fenced)),
             )
-        }
+        }),
         AdminOpKind::PromoteTerm {
             target_node_id,
             mut request,
@@ -307,7 +276,7 @@ pub fn execute_admin_op(
                             term: reply.term,
                             members: members.clone(),
                             erasure: existing_group.as_ref().and_then(|g| g.erasure),
-                            last_promotion_ms: now_ms,
+                            last_promotion_ms: meta.now_ms,
                             sub_quorum_fail_closed: false,
                         };
                         let mut updates = Vec::with_capacity(members.len());
@@ -317,7 +286,7 @@ pub fn execute_admin_op(
                             node_state: Some(NodeState::Active),
                             term: Some(reply.term),
                             durable_order: Some(reply.durable_order),
-                            heartbeat_ms: Some(now_ms),
+                            heartbeat_ms: Some(meta.now_ms),
                         });
                         for member_id in members {
                             if member_id != reply.leader {
@@ -352,16 +321,7 @@ pub fn execute_admin_op(
                         Vec::new(),
                     ),
                 };
-            let audit = AuditInput {
-                timestamp_ms: now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                outcome: outcome_label.clone(),
-                detail: detail.clone(),
-            };
+            let audit = meta.audit(outcome_label.clone(), detail.clone());
             let committed = consensus.propose(ControllerCommand::CommitFailoverUpdate {
                 group_update,
                 agent_updates,
@@ -383,110 +343,52 @@ pub fn execute_admin_op(
         AdminOpKind::SealSegment {
             target_node_id,
             request,
-        } => {
-            let (_, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
-            let client = build_agent_client(consensus, rpc_addr)?;
-            let (ok, outcome_label, detail, payload_json) = match client.seal_segment(request) {
-                Ok(report) => (
-                    true,
-                    "ok".to_owned(),
-                    format!("sealed segments={}", report.segments_sealed),
-                    serde_json::to_string(&report).ok(),
-                ),
-                Err(err) => (false, "failed".to_owned(), err.to_string(), None),
-            };
-            record_agent_admin_audit(
-                consensus,
-                now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                ok,
-                outcome_label,
-                detail,
-                payload_json,
-                None,
-                None,
+        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |_, client| {
+            AgentRpcOutcome::from_result(
+                client.seal_segment(request),
+                |report| format!("sealed segments={}", report.segments_sealed),
+                |_| None,
             )
-        }
+        }),
         AdminOpKind::DeviceOp {
             target_node_id,
             request,
-        } => {
-            let (_, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
-            let client = build_agent_client(consensus, rpc_addr)?;
-            let (ok, outcome_label, detail, payload_json) = match client.device_op(request) {
-                Ok(res) => (
-                    true,
-                    "ok".to_owned(),
-                    res.detail.clone(),
-                    serde_json::to_string(&res).ok(),
-                ),
-                Err(err) => (false, "failed".to_owned(), err.to_string(), None),
-            };
-            record_agent_admin_audit(
-                consensus,
-                now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                ok,
-                outcome_label,
-                detail,
-                payload_json,
-                None,
-                None,
+        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |_, client| {
+            AgentRpcOutcome::from_result(
+                client.device_op(request),
+                |res| res.detail.clone(),
+                |_| None,
             )
-        }
+        }),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_agent_admin_audit(
+fn dispatch_agent_admin_rpc(
     consensus: &ConsensusEngine,
-    now_ms: u64,
-    actor: String,
-    actor_role: PeerRole,
-    action: String,
-    target: String,
-    confirmation_digest: Option<String>,
-    ok: bool,
-    outcome_label: String,
-    detail: String,
-    payload_json: Option<String>,
-    agent_state_update: Option<(ReplicaId, contracts::agent::NodeState)>,
-    group_update: Option<ReplicaGroupRecord>,
+    meta: &AdminOpMeta,
+    target_node_id: &str,
+    call: impl FnOnce(ReplicaId, &AgentClient) -> AgentRpcOutcome,
 ) -> std::result::Result<AdminOpReply, ProposeError> {
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor,
-        actor_role,
-        action,
-        target,
-        confirmation_digest,
-        outcome: outcome_label.clone(),
-        detail: detail.clone(),
-    };
+    let (replica_id, rpc_addr) = resolve_agent(consensus, target_node_id)?;
+    let client = build_agent_client(consensus, rpc_addr)?;
+    let outcome = call(replica_id, &client);
+    let audit = meta.audit(outcome.outcome_label.clone(), outcome.detail.clone());
     let committed = consensus.propose(ControllerCommand::AdminAuditAndState {
         audit,
-        agent_state_update,
-        group_update,
+        agent_state_update: outcome.agent_state_update,
+        group_update: None,
     })?;
     let (_, entry) = committed.into_result()?;
     let entry = entry.ok_or_else(|| {
         Error::Corruption("missing audit entry after AdminAuditAndState commit".into())
     })?;
     Ok(AdminOpReply {
-        ok,
+        ok: outcome.ok,
         audit_seq: entry.seq,
         audit_hash: entry.entry_hash,
-        outcome: outcome_label,
-        detail,
-        payload_json,
+        outcome: outcome.outcome_label,
+        detail: outcome.detail,
+        payload_json: outcome.payload_json,
     })
 }
 

@@ -125,7 +125,9 @@ impl NativeBlob {
                         ));
                     }
                     // The writer is held; this loop never mutates locator/index keys or calls out.
-                    verified.as_mut().unwrap()[slot] = Some(location);
+                    if let Some(verified) = verified.as_mut() {
+                        verified[slot] = Some(location);
+                    }
                 }
             }
             after.clone_from(key);

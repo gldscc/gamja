@@ -1,4 +1,4 @@
-//! Shared `GAMJA_S3_META_V2\0` object application-metadata wire codec.
+//! Shared `GAMJA_S3_META\0` object application-metadata wire codec.
 
 use model::{Error, ObjectInfo, Result, validate_application_metadata};
 use serde::{Deserialize, Serialize};
@@ -8,18 +8,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Wire prefix identifying JSON-encoded v2 S3/WebDAV object application metadata.
-pub const S3_METADATA_MAGIC: &[u8] = b"GAMJA_S3_META_V2\0";
+/// Wire prefix identifying JSON-encoded S3/WebDAV object application metadata.
+pub const S3_METADATA_MAGIC: &[u8] = b"GAMJA_S3_META\0";
 
-/// Supported version tag inside [`ObjectMetaV2`].
-pub const S3_METADATA_VERSION: u8 = 2;
+/// Supported version tag inside [`ObjectMeta`].
+pub const S3_METADATA_VERSION: u8 = 1;
 
-/// Canonical v2 object metadata payload stored in `application_metadata` after [`S3_METADATA_MAGIC`].
+/// Canonical object metadata payload stored in `application_metadata` after [`S3_METADATA_MAGIC`].
 ///
 /// Fields are declared in lexicographical order and maps use [`BTreeMap`] so canonical JSON
 /// serialization preserves stable key ordering and fingerprints across process restarts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObjectMetaV2 {
+pub struct ObjectMeta {
     #[serde(default)]
     pub checksums: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,8 +31,8 @@ pub struct ObjectMetaV2 {
     pub version: u8,
 }
 
-/// Encode `metadata` into its canonical `GAMJA_S3_META_V2\0` wire representation.
-pub fn encode(metadata: &ObjectMetaV2) -> Result<Vec<u8>> {
+/// Encode `metadata` into its canonical `GAMJA_S3_META\0` wire representation.
+pub fn encode(metadata: &ObjectMeta) -> Result<Vec<u8>> {
     if metadata.version != S3_METADATA_VERSION {
         return Err(Error::InvalidArgument(
             "unsupported object metadata version",
@@ -46,13 +46,13 @@ pub fn encode(metadata: &ObjectMetaV2) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Decode a `GAMJA_S3_META_V2\0` payload, returning `Ok(None)` when `bytes` lacks the magic prefix.
-pub fn decode(bytes: &[u8]) -> Result<Option<ObjectMetaV2>> {
+/// Decode a `GAMJA_S3_META\0` payload, returning `Ok(None)` when `bytes` lacks the magic prefix.
+pub fn decode(bytes: &[u8]) -> Result<Option<ObjectMeta>> {
     validate_application_metadata(bytes)?;
     let Some(payload) = bytes.strip_prefix(S3_METADATA_MAGIC) else {
         return Ok(None);
     };
-    let meta: ObjectMetaV2 =
+    let meta: ObjectMeta =
         serde_json::from_slice(payload).map_err(|error| Error::Backend(Box::new(error)))?;
     if meta.version != S3_METADATA_VERSION {
         return Err(Error::InvalidArgument(
@@ -62,15 +62,15 @@ pub fn decode(bytes: &[u8]) -> Result<Option<ObjectMetaV2>> {
     Ok(Some(meta))
 }
 
-/// Decode [`ObjectInfo::application_metadata`] or synthesize default v2 metadata for untagged objects.
-pub fn decode_object(object: &ObjectInfo) -> Result<ObjectMetaV2> {
+/// Decode [`ObjectInfo::application_metadata`] or synthesize default metadata for untagged objects.
+pub fn decode_object(object: &ObjectInfo) -> Result<ObjectMeta> {
     if let Some(mut meta) = decode(&object.application_metadata)? {
         if let Some(modified) = object.modified_unix_seconds {
             meta.modified = modified;
         }
         return Ok(meta);
     }
-    Ok(ObjectMetaV2 {
+    Ok(ObjectMeta {
         checksums: BTreeMap::new(),
         content_encoding: None,
         content_type: "application/octet-stream".to_owned(),
@@ -81,7 +81,7 @@ pub fn decode_object(object: &ObjectInfo) -> Result<ObjectMetaV2> {
     })
 }
 
-/// Encode canonical `GAMJA_S3_META_V2\0` upload metadata with an opaque generated ETag.
+/// Encode canonical `GAMJA_S3_META\0` upload metadata with an opaque generated ETag.
 pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
     if content_type.is_empty()
         || content_type.len() > 1024
@@ -101,7 +101,7 @@ pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let meta = ObjectMetaV2 {
+    let meta = ObjectMeta {
         checksums: BTreeMap::new(),
         content_encoding: None,
         content_type: content_type.to_owned(),
@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn s3_metadata_encode_decode_roundtrip_preserves_canonical_json() {
-        let meta = ObjectMetaV2 {
+        let meta = ObjectMeta {
             checksums: BTreeMap::from([
                 ("sha256".to_owned(), "deadbeef".to_owned()),
                 ("crc32".to_owned(), "cafebabe".to_owned()),
@@ -140,10 +140,10 @@ mod tests {
         let payload = encoded.strip_prefix(S3_METADATA_MAGIC).unwrap();
         assert_eq!(
             std::str::from_utf8(payload).unwrap(),
-            r#"{"checksums":{"crc32":"cafebabe","sha256":"deadbeef"},"content_encoding":"gzip","content_type":"text/plain","etag":"etag-123","metadata":{"a-key":"a-val","z-key":"z-val"},"modified":1700000000,"version":2}"#
+            r#"{"checksums":{"crc32":"cafebabe","sha256":"deadbeef"},"content_encoding":"gzip","content_type":"text/plain","etag":"etag-123","metadata":{"a-key":"a-val","z-key":"z-val"},"modified":1700000000,"version":1}"#
         );
 
-        let decoded = decode(&encoded).unwrap().expect("expected v2 metadata");
+        let decoded = decode(&encoded).unwrap().expect("expected object metadata");
         assert_eq!(decoded, meta);
 
         let mut object = ObjectInfo::from_file(
@@ -175,11 +175,11 @@ mod tests {
         let encoded = encode_upload_metadata("application/pdf").unwrap();
         let payload = encoded
             .strip_prefix(S3_METADATA_MAGIC)
-            .expect("upload metadata must carry GAMJA_S3_META_V2 magic");
+            .expect("upload metadata must carry GAMJA_S3_META magic");
         let payload_str = std::str::from_utf8(payload).unwrap();
         assert!(!payload_str.contains("content_encoding"));
 
-        let decoded = decode(&encoded).unwrap().expect("expected v2 metadata");
+        let decoded = decode(&encoded).unwrap().expect("expected object metadata");
         assert_eq!(decoded.version, S3_METADATA_VERSION);
         assert_eq!(decoded.content_type, "application/pdf");
         assert_eq!(decoded.content_encoding, None);
@@ -242,14 +242,14 @@ mod tests {
             );
         }
 
-        let mut bad_version = ObjectMetaV2 {
+        let mut bad_version = ObjectMeta {
             checksums: BTreeMap::new(),
             content_encoding: None,
             content_type: "application/octet-stream".to_owned(),
             etag: "e".to_owned(),
             metadata: BTreeMap::new(),
             modified: 0,
-            version: 1,
+            version: S3_METADATA_VERSION + 1,
         };
         assert!(encode(&bad_version).is_err());
 

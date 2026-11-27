@@ -59,7 +59,9 @@ impl Error {
         let mut response = reply(
             self.status,
             serde_json::to_vec(&json!({"errors":[{"code":self.code,"message":self.message}]}))
-                .unwrap(),
+                .unwrap_or_else(|_| {
+                    br#"{"errors":[{"code":"UNKNOWN","message":"internal error"}]}"#.to_vec()
+                }),
             "application/json",
         );
         if let Some(range) = &self.range {
@@ -104,7 +106,8 @@ pub(crate) fn reply(status: u16, bytes: Vec<u8>, media: &str) -> Reply {
             .map_err(|never| match never {})
             .boxed_unsync(),
     );
-    *response.status_mut() = http::StatusCode::from_u16(status).unwrap();
+    *response.status_mut() =
+        http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
     header(&mut response, "content-type", media);
     header(
         &mut response,
@@ -122,13 +125,15 @@ pub(crate) fn header(response: &mut Reply, key: &'static str, value: &str) {
     }
 }
 pub(crate) fn repository(value: &str) -> Result<()> {
-    static REGEX: OnceLock<regex::Regex> = OnceLock::new();
-    let regex = REGEX.get_or_init(|| {
+    static REGEX: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    let Some(regex) = REGEX.get_or_init(|| {
         regex::Regex::new(
             r"^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(\/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$",
         )
-        .unwrap()
-    });
+        .ok()
+    }) else {
+        return Err(Error::new(500, "UNKNOWN", "invalid repository validator"));
+    };
     if value.len() > 255 || !regex.is_match(value) {
         return Err(Error::new(400, "NAME_INVALID", "invalid repository name"));
     }

@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 /// Deterministic nonzero `TableId` derived from `table_name` via SHA-256.
 pub fn deterministic_table_id(table_name: &str) -> TableId {
     let digest = Sha256::digest(table_name.as_bytes());
-    let raw = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+    let raw = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
     TableId(if raw == 0 { 1 } else { raw })
 }
 

@@ -47,13 +47,13 @@ pub(crate) fn list(
             }
             previous = Some(&o.key);
         }
-        if page.objects.is_empty() {
+        let Some(last) = page.objects.last() else {
             if page.next_cursor.is_some() {
                 return Err(Error::Corruption("catalog cursor without rows".into()));
             }
             return Ok(result);
-        }
-        let last_key = page.objects.last().unwrap().key.clone();
+        };
+        let last_key = last.key.clone();
         for o in page.objects {
             scanned += 1;
             if position.as_ref().is_none_or(|p| o.key > *p) {

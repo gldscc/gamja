@@ -54,7 +54,13 @@ pub(super) fn try_execute(
 
     // Do not join the shared execution domain while waiting behind another write to this inode.
     // The unverified inode is only a lock selection hint. Validate the entire handle before I/O.
-    let inode = u64::from_be_bytes(write.handle[..8].try_into().unwrap());
+    let Some(inode) = write
+        .handle
+        .get(..8)
+        .and_then(|bytes| model::binary::read_u64_be(bytes).ok())
+    else {
+        return Ok(None);
+    };
     let _inode = shared.stable_writes.enter(inode)?;
     let execute = shared.replays.shared()?;
     if let Some(response) = execute.lookup(peer, digest)? {

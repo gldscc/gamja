@@ -1,4 +1,5 @@
 //! Constant-space Store-operation counters. Histogram buckets are nanosecond upper bounds.
+use model::CachePadded;
 use std::{
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
@@ -9,11 +10,11 @@ pub use commit::{CommitCounters, IoCounters, TimingCounters};
 pub(crate) use commit::{CommitMetrics, Stage};
 pub struct Metrics {
     pub(crate) commit: Arc<CommitMetrics>,
-    reads: AtomicU64,
-    writes: AtomicU64,
-    read_bytes: AtomicU64,
-    write_bytes: AtomicU64,
-    errors: AtomicU64,
+    reads: CachePadded<AtomicU64>,
+    writes: CachePadded<AtomicU64>,
+    read_bytes: CachePadded<AtomicU64>,
+    write_bytes: CachePadded<AtomicU64>,
+    errors: CachePadded<AtomicU64>,
     latency: [AtomicU64; 64],
 }
 impl Default for Metrics {
@@ -35,11 +36,11 @@ impl Metrics {
     pub(crate) fn with_commit(commit: Arc<CommitMetrics>) -> Self {
         Self {
             commit,
-            reads: AtomicU64::new(0),
-            writes: AtomicU64::new(0),
-            read_bytes: AtomicU64::new(0),
-            write_bytes: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
+            reads: CachePadded::new(AtomicU64::new(0)),
+            writes: CachePadded::new(AtomicU64::new(0)),
+            read_bytes: CachePadded::new(AtomicU64::new(0)),
+            write_bytes: CachePadded::new(AtomicU64::new(0)),
+            errors: CachePadded::new(AtomicU64::new(0)),
             latency: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }

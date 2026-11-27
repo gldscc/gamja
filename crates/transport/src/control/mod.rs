@@ -1,0 +1,92 @@
+//! Off-path admission for placement and writer changes, plus Slice 5B `ControllerClient`
+//! for `gamja-controller:7443` multi-seed quorum HA, enrollment, discovery, tokens, and audit.
+
+mod client;
+mod types;
+
+pub use client::ControllerClient;
+pub use types::{
+    ClientSettings, ErasureStatusReply, GroupPromotionResult, LivenessDeltaReply, Owner, Placement,
+    PlacementPolicyGetRequest, PromotionAuditReply, PromotionAuditRequest, Request, TlsFiles,
+    TreePositionReply, TreePositionRequest, owner_proof, read_file, read_token,
+};
+
+pub use crate::control_ops::{
+    HookDlqReplayRequest, HookIdRequest, OutboxListRequest, TelemetryQueryRequest,
+    UpgradeTargetRequest,
+};
+pub use crate::control_tables::{
+    CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest, DescribeTableReply,
+    DescribeTableRequest, ListTablesReply, ListTablesRequest, SplitPartitionReply,
+    SplitPartitionRequest, TableDirectoryRequest,
+};
+
+use crate::{
+    ServerConfig, ServerHandle,
+    client::Connection,
+    wire::{Decoder, Encoder},
+};
+use model::{Error, Result};
+use std::{path::Path, sync::Arc};
+
+pub(crate) const PATH: &str = "/v1/control";
+
+pub struct Client(Connection);
+
+impl Client {
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = read_file(path, 16 * 1024)?;
+        let config: ClientSettings = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::InvalidArgument("invalid control client configuration"))?;
+        Self::connect(&config)
+    }
+
+    pub fn connect(settings: &ClientSettings) -> Result<Self> {
+        let token = read_token(&settings.token_file)?;
+        let tls = settings.tls.as_ref().map(TlsFiles::read).transpose()?;
+        let tls = tls
+            .as_ref()
+            .map(|[ca, cert, key]| crate::tls::client(ca, cert, key))
+            .transpose()?;
+        Ok(Self(Connection::control(&settings.address, token, tls)?))
+    }
+
+    pub fn call(&self, request: &Request) -> Result<()> {
+        let bytes = serde_json::to_vec(request).map_err(|e| Error::Backend(Box::new(e)))?;
+        let mut encoder = Encoder::request(1);
+        encoder.metadata(&bytes)?;
+        self.0.message(PATH, encoder, |_| Ok(()))
+    }
+}
+
+pub(crate) type Handler = dyn Fn(Request) -> Result<()> + Send + Sync;
+
+pub fn start(
+    config: ServerConfig,
+    tls: Option<&TlsFiles>,
+    handler: Arc<Handler>,
+) -> Result<ServerHandle> {
+    let tls = tls.map(TlsFiles::read).transpose()?;
+    let tls = tls
+        .as_ref()
+        .map(|[ca, cert, key]| crate::tls::server(cert, key, ca))
+        .transpose()?;
+    if tls.is_none() && !config.bind.ip().is_loopback() {
+        return Err(Error::InvalidArgument(
+            "non-loopback control RPC requires mTLS",
+        ));
+    }
+    crate::server::start_control(config, tls, handler)
+}
+
+pub(crate) fn dispatch(bytes: &[u8], handler: &Handler) -> Result<Vec<u8>> {
+    let (command, mut decoder) = Decoder::request(bytes)?;
+    if command != 1 {
+        return Err(Error::InvalidArgument("unsupported control RPC"));
+    }
+    let request = serde_json::from_slice(&decoder.metadata()?)
+        .map_err(|_| Error::InvalidArgument("invalid control RPC"))?;
+    decoder.finish()?;
+    handler(request)?;
+    Encoder::response().finish()
+}

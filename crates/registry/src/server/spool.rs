@@ -38,14 +38,18 @@ impl Spool {
                     })
                     .map_err(|_| Error::busy())?;
                 out.bytes += size;
-                if writer.is_none() {
-                    let file = tempfile::NamedTempFile::new_in(
-                        out.state.config.spool_dir.join("temporary"),
-                    )?;
-                    writer = Some(tokio::fs::File::from_std(file.reopen()?));
-                    out.file = Some(file);
-                }
-                writer.as_mut().unwrap().write_all(&data).await?;
+                let active_writer = match &mut writer {
+                    Some(writer) => writer,
+                    None => {
+                        let file = tempfile::NamedTempFile::new_in(
+                            out.state.config.spool_dir.join("temporary"),
+                        )?;
+                        let next = tokio::fs::File::from_std(file.reopen()?);
+                        out.file = Some(file);
+                        writer.insert(next)
+                    }
+                };
+                active_writer.write_all(&data).await?;
             }
         }
         if let Some(writer) = &mut writer {

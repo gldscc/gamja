@@ -53,9 +53,13 @@ pub(super) fn dispatch(
             for _ in 0..count {
                 let index = d.u64()?;
                 let data = block::flag(&mut d)?
-                    .then(|| d.take(SECTOR_BYTES))
-                    .transpose()?
-                    .map(|data| data.try_into().expect("exact sector width"));
+                    .then(|| {
+                        d.take(SECTOR_BYTES).and_then(|s| {
+                            s.try_into()
+                                .map_err(|_| Error::InvalidArgument("expected exact sector width"))
+                        })
+                    })
+                    .transpose()?;
                 changes.push(RelocationChange { index, data });
             }
             d.finish()?;

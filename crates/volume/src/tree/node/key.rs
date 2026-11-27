@@ -50,7 +50,7 @@ impl<'a> KeyRef<'a> {
             0 if length <= INLINE => Ok(Self::Inline(d.take(length)?)),
             1 if length > INLINE => Ok(Self::External {
                 length,
-                digest: d.take(32)?.try_into().unwrap(),
+                digest: model::binary::read_bytes(d.take(32)?)?,
                 first: d.address()?,
             }),
             _ => Err(corrupt("invalid key storage tag or length")),

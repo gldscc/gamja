@@ -330,11 +330,9 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                     continue;
                 }
                 let receipt = entry.receipt;
-                *destination = Some(
-                    schedule
-                        .cancel(receipt)
-                        .expect("registered undispatched receipt"),
-                );
+                if let Ok(cancelled) = schedule.cancel(receipt) {
+                    *destination = Some(cancelled);
+                }
             }
             self.notify_all();
         }
@@ -354,8 +352,13 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         wait: Duration,
         run: impl FnOnce(Work<'_, D>) -> BatchOutcomes<T>,
     ) -> Result<Option<BatchOutcomes<T>>> {
+        enum DispatchPlan<D> {
+            Barrier(Receipt, D),
+            Mutations(BatchItems<(Receipt, D)>),
+        }
+
         let started = Instant::now();
-        let (batch, lane) = {
+        let (plan, lane) = {
             let mut schedule = self.lock()?;
             loop {
                 self.journal.healthy()?;
@@ -364,25 +367,25 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 }
                 if let Some(next_is_barrier) = schedule.next_is_barrier() {
                     if next_is_barrier {
-                        let (receipt, decision) = schedule
-                            .take_barrier()
-                            .expect("next ready slot is a barrier");
-                        break (BatchItems::single((receipt, decision)), None);
-                    }
-                    match self.journal.claim_lane() {
-                        Ok((lane, free_slots)) => {
-                            let mutations = schedule.take_mutation_batch(free_slots);
-                            if !mutations.is_empty() {
-                                break (mutations, Some(lane));
-                            }
-                            drop(lane);
+                        if let Some((receipt, decision)) = schedule.take_barrier() {
+                            break (DispatchPlan::Barrier(receipt, decision), None);
                         }
-                        Err(Error::ResourceExhausted(_)) => {
-                            if let Some((receipt, decision)) = schedule.take_barrier() {
-                                break (BatchItems::single((receipt, decision)), None);
+                    } else {
+                        match self.journal.claim_lane() {
+                            Ok((lane, free_slots)) => {
+                                let mutations = schedule.take_mutation_batch(free_slots);
+                                if !mutations.is_empty() {
+                                    break (DispatchPlan::Mutations(mutations), Some(lane));
+                                }
+                                drop(lane);
                             }
+                            Err(Error::ResourceExhausted(_)) => {
+                                if let Some((receipt, decision)) = schedule.take_barrier() {
+                                    break (DispatchPlan::Barrier(receipt, decision), None);
+                                }
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Err(error) => return Err(error),
                     }
                 }
                 let remaining = wait.saturating_sub(started.elapsed());
@@ -397,11 +400,19 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             }
         };
 
-        let count = batch.len();
         let mut receipts = [None; MAX_BATCH];
-        for (idx, (receipt, _)) in batch.iter().enumerate() {
-            receipts[idx] = Some(*receipt);
-        }
+        let count = match &plan {
+            DispatchPlan::Barrier(receipt, _) => {
+                receipts[0] = Some(*receipt);
+                1
+            }
+            DispatchPlan::Mutations(batch) => {
+                for (idx, (receipt, _)) in batch.iter().enumerate() {
+                    receipts[idx] = Some(*receipt);
+                }
+                batch.len()
+            }
+        };
         let mut unsettled = UnsettledBatch {
             executor: self,
             receipts,
@@ -412,8 +423,8 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         let is_mutation = lane.is_some();
         let published_mask = Cell::new(0u8);
         let attempted_mask = Cell::new(0u8);
-        let work = match lane.as_ref() {
-            Some(lane) => Work::Mutations(
+        let work = match (plan, lane.as_ref()) {
+            (DispatchPlan::Mutations(batch), Some(lane)) => Work::Mutations(
                 batch,
                 BatchPublication {
                     lane,
@@ -423,12 +434,11 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                     journal: &self.journal,
                 },
             ),
-            None => {
-                let (receipt, decision) = batch
-                    .into_iter()
-                    .next()
-                    .expect("barrier dispatch holds one item");
-                Work::Barrier(receipt, decision)
+            (DispatchPlan::Barrier(receipt, decision), None) => Work::Barrier(receipt, decision),
+            _ => {
+                return Err(Error::OutcomeUnknown(
+                    "invalid approval dispatch state".into(),
+                ));
             }
         };
 
@@ -495,7 +505,9 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         let mut footprints: [Option<F>; MAX_BATCH] = std::array::from_fn(|_| None);
         let mut schedule = self.lock()?;
         for (idx, receipt) in receipts[..count].iter().enumerate() {
-            footprints[idx] = Some(schedule.finish(receipt.expect("batch receipt"))?);
+            let receipt = receipt
+                .ok_or_else(|| Error::OutcomeUnknown("missing approval batch receipt".into()))?;
+            footprints[idx] = Some(schedule.finish(receipt)?);
         }
         // Release the lane and signal waiters under the same schedule lock.
         drop(lane);

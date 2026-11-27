@@ -1,5 +1,5 @@
 use super::cluster::ReplicationCluster;
-use model::Result;
+use model::{Error, Result};
 use pool::replication::{ReverseScrubReport, SweepPendingDeletesReport};
 use std::{sync::Arc, time::Duration};
 use transport::{BackgroundWorker, ShutdownSignal, SupervisedWorker};
@@ -91,8 +91,10 @@ impl HealerWorker {
         }
     }
 
-    pub(crate) fn into_supervised(mut self) -> SupervisedWorker {
-        self.worker.take().expect("healer worker already taken")
+    pub(crate) fn into_supervised(mut self) -> Result<SupervisedWorker> {
+        self.worker
+            .take()
+            .ok_or_else(|| Error::OutcomeUnknown("healer worker already taken".into()))
     }
 }
 
@@ -137,8 +139,10 @@ impl AutoSealWorker {
         }
     }
 
-    pub(crate) fn into_supervised(mut self) -> SupervisedWorker {
-        self.worker.take().expect("auto-seal worker already taken")
+    pub(crate) fn into_supervised(mut self) -> Result<SupervisedWorker> {
+        self.worker
+            .take()
+            .ok_or_else(|| Error::OutcomeUnknown("auto-seal worker already taken".into()))
     }
 }
 
@@ -181,8 +185,10 @@ impl OrphanGcWorker {
         }
     }
 
-    pub(crate) fn into_supervised(mut self) -> SupervisedWorker {
-        self.worker.take().expect("orphan-gc worker already taken")
+    pub(crate) fn into_supervised(mut self) -> Result<SupervisedWorker> {
+        self.worker
+            .take()
+            .ok_or_else(|| Error::OutcomeUnknown("orphan-gc worker already taken".into()))
     }
 }
 

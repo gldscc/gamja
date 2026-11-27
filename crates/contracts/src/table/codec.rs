@@ -318,12 +318,13 @@ pub(crate) struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
-        if self.buf.len() < N {
+        let Some((head, rest)) = self.buf.split_at_checked(N) else {
             return Err(corrupt("truncated table wire frame"));
-        }
-        let (head, rest) = self.buf.split_at(N);
+        };
+        let bytes =
+            model::binary::read_bytes(head).map_err(|_| corrupt("truncated table wire frame"))?;
         self.buf = rest;
-        Ok(head.try_into().unwrap())
+        Ok(bytes)
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8> {

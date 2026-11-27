@@ -101,11 +101,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let mut id = [0; 16];
             getrandom::fill(&mut id)
                 .map_err(|e| Error::Storage(::model::Error::Backend(Box::new(e))))?;
+            let mut cursor = ::model::binary::ByteCursor::new(&id);
             system
-                .insert("export_hi", u64::from_be_bytes(id[..8].try_into().unwrap()))
+                .insert("export_hi", cursor.read_u64_be()?)
                 .map_err(backend)?;
             system
-                .insert("export_lo", u64::from_be_bytes(id[8..].try_into().unwrap()))
+                .insert("export_lo", cursor.read_u64_be()?)
                 .map_err(backend)?;
             let now = Time::now();
             let root = Node {

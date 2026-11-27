@@ -1,5 +1,5 @@
 //! Durable `gamja-controller` state store:
-//! - 64 MiB sparse `volume::Store` + `kv::Database` (`NAMESPACE = b"gamja-controller/v2"`)
+//! - 64 MiB sparse `volume::Store` + `kv::Database` (`NAMESPACE = b"gamja-controller"`)
 //! - Bounded 4 MiB local `CatchupLog` file (`catchup.log`) for Raft-lite quorum replication
 //! - Wait-free `ArcSwap<ControllerReadSnapshot>` read projections separated from writer/WAL I/O
 //! - Zero `pool` dependency, zero external database.
@@ -44,7 +44,7 @@ use transport::control::Placement;
 use volume::{Limits, Store, device::Group};
 
 /// KV database namespace for `gamja-controller` state.
-pub const NAMESPACE: &[u8] = b"gamja-controller/v2";
+pub const NAMESPACE: &[u8] = b"gamja-controller";
 
 /// Default sparse `volume::Store` backing capacity (64 MiB).
 pub const STATE_CAPACITY_BYTES: u64 = DEFAULT_STATE_CAPACITY_BYTES;
@@ -205,8 +205,11 @@ impl ControllerStore {
         let capped = cap.clamp(1, MAX_DELTA_RING);
         let mut next = (*self.snapshot.load_full()).clone();
         next.max_delta_ring = capped;
-        while next.delta_ring.len() > capped {
-            next.delta_ring.pop_front();
+        if next.delta_ring.len() > capped {
+            let ring = Arc::make_mut(&mut next.delta_ring);
+            while ring.len() > capped {
+                ring.pop_front();
+            }
         }
         let _ = &mut guard;
         self.snapshot.store(Arc::new(next));

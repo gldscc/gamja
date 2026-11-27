@@ -113,18 +113,17 @@ impl Decoder {
         if codec == RAW {
             return Ok(bytes);
         }
-        if self.context.is_none() {
-            self.context = Some(zstd::bulk::Decompressor::new()?);
-        }
+        let context = if let Some(context) = &mut self.context {
+            context
+        } else {
+            self.context.insert(zstd::bulk::Decompressor::new()?)
+        };
         if logical > self.output.capacity() {
             let capacity = logical.next_power_of_two().min(super::chunking::MAX_BYTES);
             self.output.reserve_exact(capacity - self.output.len());
         }
         self.output.resize(logical, 0);
-        let length = self
-            .context
-            .as_mut()
-            .unwrap()
+        let length = context
             .decompress_to_buffer(bytes, &mut self.output[..])
             .map_err(|error| Error::Corruption(format!("invalid Zstd chunk: {error}")))?;
         if length != logical {

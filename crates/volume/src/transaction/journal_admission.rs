@@ -84,7 +84,8 @@ impl NodeJournalAdmission {
                         "journal append wait timed out".into(),
                     ));
                 }
-                if state.appends < SLOTS && state.queue().unwrap().is_next(ticket) {
+                if state.appends < SLOTS && state.queue().is_some_and(|queue| queue.is_next(ticket))
+                {
                     break Ok(());
                 }
                 state = self
@@ -98,18 +99,17 @@ impl NodeJournalAdmission {
             if let Some(initial) = initial
                 && (expired || waited >= Duration::from_millis(2))
             {
-                let eligible = state.appends < SLOTS && state.queue().unwrap().is_next(ticket);
-                capture = state
-                    .history
-                    .as_mut()
-                    .unwrap()
-                    .capture(initial, expired)
-                    .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
+                let eligible = state.appends < SLOTS
+                    && state.queue().is_some_and(|queue| queue.is_next(ticket));
+                if let Some(history) = state.history.as_mut() {
+                    capture = history
+                        .capture(initial, expired)
+                        .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
+                }
             }
-            state
-                .queue()
-                .unwrap()
-                .finish(ticket, waited, result.is_ok());
+            if let Some(queue) = state.queue() {
+                queue.finish(ticket, waited, result.is_ok());
+            }
             drop(waiter);
             self.changed.notify_all();
             if model::io::trace::enabled()
@@ -129,7 +129,7 @@ impl NodeJournalAdmission {
         let traced_slot = state
             .history
             .as_mut()
-            .map(|history| history.start(class, capture));
+            .and_then(|history| history.start(class, capture));
         Ok(NodeJournalPermit {
             node: self.clone(),
             traced_slot,
@@ -164,7 +164,7 @@ impl Drop for NodeJournalPermit {
             .unwrap_or_else(|error| error.into_inner());
         let capture = self
             .traced_slot
-            .and_then(|slot| state.history.as_mut().unwrap().release(slot));
+            .and_then(|slot| state.history.as_mut()?.release(slot));
         state.appends -= 1;
         self.node.changed.notify_all();
         drop(state);

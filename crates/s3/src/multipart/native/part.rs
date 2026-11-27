@@ -145,7 +145,7 @@ pub(crate) async fn upload(
             // Once durable reservation exists, Drop must not refund a possibly committed private body.
             spool.handoff();
             let mut input = spool.reader()?;
-            let payload = native(&state)
+            let payload = native(&state)?
                 .parts
                 .put_object(
                     model::DatasetId(upload.value.dataset),

@@ -139,7 +139,8 @@ impl View {
         let Some(row) = row else {
             return Ok(false);
         };
-        let snapshot = snapshot.expect("snapshot captured with pending reference");
+        let snapshot = snapshot
+            .ok_or_else(|| Error::Corruption("snapshot missing for pending reference".into()))?;
         Ok(row.sequence > row.reader.sequence(&self.store, &snapshot)?)
     }
 
@@ -351,18 +352,21 @@ impl View {
             .peekable();
         let mut objects = Vec::with_capacity(limit);
         while objects.len() < limit {
-            match (cow_iter.peek(), pending_iter.peek()) {
+            let next = match (cow_iter.peek(), pending_iter.peek()) {
                 (Some(cow), Some(pending)) => match cow.key.cmp(&pending.key) {
-                    Ordering::Less => objects.push(cow_iter.next().unwrap()),
-                    Ordering::Greater => objects.push(pending_iter.next().unwrap()),
+                    Ordering::Less => cow_iter.next(),
+                    Ordering::Greater => pending_iter.next(),
                     Ordering::Equal => {
                         let _ = cow_iter.next();
-                        objects.push(pending_iter.next().unwrap());
+                        pending_iter.next()
                     }
                 },
-                (Some(_), None) => objects.push(cow_iter.next().unwrap()),
-                (None, Some(_)) => objects.push(pending_iter.next().unwrap()),
+                (Some(_), None) => cow_iter.next(),
+                (None, Some(_)) => pending_iter.next(),
                 (None, None) => break,
+            };
+            if let Some(obj) = next {
+                objects.push(obj);
             }
         }
         let has_more = cow_iter.peek().is_some()

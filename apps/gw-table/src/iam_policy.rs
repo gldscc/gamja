@@ -122,25 +122,28 @@ impl IamPolicy {
 
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let (mut p, mut t, mut star, mut checkpoint) = (0, 0, None, 0);
-    while t < text.len() {
-        let pc = pattern[p..].chars().next();
-        let tc = text[t..].chars().next().expect("non-empty");
-        if pc == Some('?') || pc == Some(tc) {
-            p += pc.expect("some").len_utf8();
-            t += tc.len_utf8();
-        } else if pc == Some('*') {
-            star = Some(p);
-            p += 1;
-            checkpoint = t;
-        } else if let Some(pos) = star {
-            if checkpoint >= text.len() {
-                return false;
+    while let Some(tc) = text[t..].chars().next() {
+        match pattern[p..].chars().next() {
+            Some(pc) if pc == '?' || pc == tc => {
+                p += pc.len_utf8();
+                t += tc.len_utf8();
             }
-            checkpoint += text[checkpoint..].chars().next().expect("some").len_utf8();
-            t = checkpoint;
-            p = pos + 1;
-        } else {
-            return false;
+            Some('*') => {
+                star = Some(p);
+                p += 1;
+                checkpoint = t;
+            }
+            _ => {
+                let Some(pos) = star else {
+                    return false;
+                };
+                let Some(ch) = text[checkpoint..].chars().next() else {
+                    return false;
+                };
+                checkpoint += ch.len_utf8();
+                t = checkpoint;
+                p = pos + 1;
+            }
         }
     }
     while pattern[p..].starts_with('*') {

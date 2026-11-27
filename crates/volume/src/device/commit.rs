@@ -59,7 +59,7 @@ impl Group {
         let next_device = self.committed.next_device.max(
             members
                 .last()
-                .unwrap()
+                .ok_or_else(|| Error::Corruption("volume root has no member devices".into()))?
                 .id
                 .checked_add(1)
                 .ok_or_else(|| Error::ResourceExhausted("device IDs exhausted".into()))?,

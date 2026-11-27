@@ -57,7 +57,9 @@ pub(super) fn merge(
         let Some(lane) = next_lane(&heads)? else {
             break;
         };
-        let record = heads[lane].take().expect("selected approval record");
+        let Some(record) = heads[lane].take() else {
+            return Err(Error::Corruption("missing selected approval record".into()));
+        };
         let decision = Decision::decode(&record)?;
         if decision.order <= last_order {
             return Err(Error::Corruption(
@@ -114,7 +116,9 @@ pub(super) fn derive_operation_id(incarnation: [u8; 16], sequence: u64, part: u8
     if part != 0 {
         hash.update(&[part]);
     }
-    u128::from_be_bytes(hash.finalize().as_bytes()[..16].try_into().unwrap()) >> 1
+    let mut first16 = [0u8; 16];
+    first16.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+    u128::from_be_bytes(first16) >> 1
 }
 
 pub(super) fn checkpoint_key(lanes: &[Shard; 2]) -> [u8; 32] {
@@ -132,7 +136,7 @@ pub(super) fn decode_checkpoint_cursor(value: Option<&[u8]>) -> Result<(u64, u64
     };
     match value.len() {
         8 => {
-            let order = u64::from_be_bytes(value.try_into().unwrap());
+            let order = model::binary::read_u64_be(value)?;
             if order == 0 {
                 return Err(Error::Corruption(
                     "invalid approval checkpoint order".into(),
@@ -141,8 +145,8 @@ pub(super) fn decode_checkpoint_cursor(value: Option<&[u8]>) -> Result<(u64, u64
             Ok((order, 0))
         }
         16 => {
-            let order = u64::from_be_bytes(value[..8].try_into().unwrap());
-            let term = u64::from_be_bytes(value[8..].try_into().unwrap());
+            let order = model::binary::read_u64_be(&value[..8])?;
+            let term = model::binary::read_u64_be(&value[8..])?;
             if order == 0 || term == 0 {
                 return Err(Error::Corruption(
                     "invalid replicated approval checkpoint cursor".into(),

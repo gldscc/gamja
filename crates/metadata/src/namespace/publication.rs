@@ -21,9 +21,7 @@ fn decode(bytes: &[u8], fingerprint: ChunkId) -> Result<OperationId> {
             "publication request ID reused with a different request",
         ));
     }
-    Ok(OperationId(u128::from_be_bytes(
-        bytes[33..].try_into().unwrap(),
-    )))
+    Ok(OperationId(binary::read_u128_be(&bytes[33..])?))
 }
 fn pending_in(
     tx: &WriteTransaction<'_>,

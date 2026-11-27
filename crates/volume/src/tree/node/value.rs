@@ -27,7 +27,7 @@ impl Value {
             Ok(Self::Inline(InlineBytes::from_slice(bytes)))
         } else if bytes.len() == PAGE_BYTES {
             Ok(Self::Packed {
-                page: writer.append_page(bytes.try_into().unwrap())?,
+                page: writer.append_page(&model::binary::read_bytes(bytes)?)?,
                 digest: *blake3::hash(bytes).as_bytes(),
             })
         } else {
@@ -80,7 +80,7 @@ impl<'a> ValueRef<'a> {
             }),
             2 if length == PAGE_BYTES => Ok(Self::Packed {
                 page: d.address()?,
-                digest: d.take(32)?.try_into().unwrap(),
+                digest: model::binary::read_bytes(d.take(32)?)?,
             }),
             _ => Err(corrupt("invalid value storage tag or length")),
         }

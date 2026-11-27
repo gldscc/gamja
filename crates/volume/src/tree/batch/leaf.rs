@@ -26,13 +26,19 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
                 break false;
             };
             match entry.key.compare(writer, mutation.key)? {
-                Ordering::Less => out.push(old.next().unwrap()),
+                Ordering::Less => {
+                    if let Some(entry) = old.next() {
+                        out.push(entry);
+                    }
+                }
                 Ordering::Equal => break true,
                 Ordering::Greater => break false,
             }
         };
         if equal {
-            let mut entry = old.next().unwrap();
+            let Some(mut entry) = old.next() else {
+                break;
+            };
             match mutation.value {
                 None => changed = true,
                 Some(bytes) => {

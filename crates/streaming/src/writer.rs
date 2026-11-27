@@ -50,7 +50,7 @@ impl Write for Writer {
             ));
         }
         for chunk in input.chunks(self.pool.size()) {
-            let bytes = self.pool.acquire()?.copy(chunk);
+            let bytes = self.pool.acquire()?.copy(chunk).map_err(io::Error::other)?;
             self.sender.blocking_send(Ok(bytes)).map_err(|_| {
                 io::Error::new(io::ErrorKind::BrokenPipe, "stream consumer disconnected")
             })?;

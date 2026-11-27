@@ -72,8 +72,19 @@ impl CatchupLog {
                     break;
                 }
                 let frame_start = pos;
-                let len = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
-                let checksum: [u8; 32] = raw[pos + 4..pos + 36].try_into().unwrap();
+                let Some(len_bytes) = raw
+                    .get(pos..pos + 4)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                else {
+                    break;
+                };
+                let Some(checksum) = raw
+                    .get(pos + 4..pos + 36)
+                    .and_then(|s| <[u8; 32]>::try_from(s).ok())
+                else {
+                    break;
+                };
+                let len = u32::from_be_bytes(len_bytes) as usize;
                 pos += 36;
                 if len == 0 || len > MAX_CATCHUP_LOG_BYTES || raw.len() - pos < len {
                     // Torn tail frame -> truncate cleanly.
@@ -119,15 +130,14 @@ impl CatchupLog {
     }
 
     fn ensure_append_file(&mut self) -> io::Result<&mut File> {
-        if self.append_file.is_none() {
-            self.append_file = Some(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)?,
-            );
+        if let Some(ref mut file) = self.append_file {
+            return Ok(file);
         }
-        Ok(self.append_file.as_mut().expect("append_file initialized"))
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        Ok(self.append_file.insert(file))
     }
 
     pub(super) fn last_cursor(

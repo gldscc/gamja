@@ -96,13 +96,13 @@ impl ConsensusEngine {
         };
 
         let quorum = self.config.quorum();
-        let peers = self.config.peers.clone();
-        let total_peers = peers.len();
+        let total_peers = self.peers.len();
         let (tx, rx) = std::sync::mpsc::channel();
 
-        for peer in peers {
+        for peer in self.peers.iter() {
+            let peer = Arc::clone(peer);
             let tx = tx.clone();
-            let tls = self.tls.clone();
+            let tls = Arc::clone(&self.tls);
             let req = vote_req;
             let _ = thread::spawn(move || {
                 let reply = ControllerClient::request_vote_once(
@@ -172,7 +172,7 @@ impl ConsensusEngine {
             let now = Instant::now();
             st.role = ConsensusRole::Leader;
             st.leader_id = Some(self.config.replica_id);
-            st.leader_addr = Some(self.config.advertise_addr.clone());
+            st.leader_addr = Some(Arc::clone(&self.advertise_addr));
             st.last_quorum_ack = now;
             st.last_leader_contact = now;
         }
@@ -187,22 +187,22 @@ impl ConsensusEngine {
     fn send_leader_heartbeats(&self, term: AuthorityTerm) {
         let meta = self.store.raft_meta();
         let (my_last_order, _) = self.store.last_log_cursor();
-        let hb = ConsensusHeartbeat {
+        let hb = Arc::new(ConsensusHeartbeat {
             group: self.config.group_id,
             term,
             leader: self.config.replica_id,
             leader_commit: meta.committed_order,
-            leader_addr: self.config.advertise_addr.clone(),
-        };
-        let peers = self.config.peers.clone();
-        let total_peers = peers.len();
+            leader_addr: self.advertise_addr.as_ref().to_owned(),
+        });
+        let total_peers = self.peers.len();
         let quorum = self.config.quorum();
         let (tx, rx) = std::sync::mpsc::channel();
 
-        for peer in peers {
+        for peer in self.peers.iter() {
+            let peer = Arc::clone(peer);
             let tx = tx.clone();
-            let tls = self.tls.clone();
-            let hb = hb.clone();
+            let tls = Arc::clone(&self.tls);
+            let hb = Arc::clone(&hb);
             let _ = thread::spawn(move || {
                 let res = ControllerClient::consensus_heartbeat_once(
                     &peer.addr,
@@ -268,8 +268,8 @@ impl ConsensusEngine {
         let leader_id = self.config.replica_id;
         let leader_commit = meta.committed_order;
         for (peer, durable_order) in lagging_peers {
-            let store = self.store.clone();
-            let tls = self.tls.clone();
+            let store = Arc::clone(&self.store);
+            let tls = Arc::clone(&self.tls);
             let _ = thread::spawn(move || {
                 catch_up_peer(
                     &peer,
@@ -285,16 +285,17 @@ impl ConsensusEngine {
     }
 
     pub(super) fn fire_commit_heartbeat(&self, term: AuthorityTerm, leader_commit: u64) {
-        let hb = ConsensusHeartbeat {
+        let hb = Arc::new(ConsensusHeartbeat {
             group: self.config.group_id,
             term,
             leader: self.config.replica_id,
             leader_commit,
-            leader_addr: self.config.advertise_addr.clone(),
-        };
-        for peer in self.config.peers.clone() {
-            let tls = self.tls.clone();
-            let hb = hb.clone();
+            leader_addr: self.advertise_addr.as_ref().to_owned(),
+        });
+        for peer in self.peers.iter() {
+            let peer = Arc::clone(peer);
+            let tls = Arc::clone(&self.tls);
+            let hb = Arc::clone(&hb);
             let _ = thread::spawn(move || {
                 let _ = ControllerClient::consensus_heartbeat_once(
                     &peer.addr,

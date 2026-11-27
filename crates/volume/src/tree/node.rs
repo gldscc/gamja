@@ -215,10 +215,10 @@ impl Node {
             Self::Branch { children, .. } => &children[0].min,
         }
     }
-    pub fn max(&self) -> &Key {
+    pub fn min_max(&self) -> Option<(&Key, &Key)> {
         match self {
-            Self::Leaf(entries) => &entries.last().unwrap().key,
-            Self::Branch { children, .. } => &children.last().unwrap().min,
+            Self::Leaf(entries) => Some((&entries.first()?.key, &entries.last()?.key)),
+            Self::Branch { children, .. } => Some((&children.first()?.min, &children.last()?.min)),
         }
     }
     pub fn size(&self) -> usize {

@@ -38,7 +38,10 @@ pub(super) fn activation(body: &InboundBody, digest: Option<[u8; 32]>) -> Respon
     if let Some(digest) = digest {
         reply.fixed(&digest);
     }
-    response(200, reply.finish().expect("bounded activation reply"))
+    match reply.finish() {
+        Ok(bytes) => response(200, bytes),
+        Err(error) => reply_error(error),
+    }
 }
 
 pub(super) async fn call(
@@ -75,7 +78,7 @@ pub(super) async fn clone_op(
                 }
             }
             1 => {
-                let domain: [u8; 16] = d.take(16)?.try_into().unwrap();
+                let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
                 let source = d.publication_result()?;
                 let target = d.string()?;
                 let condition = d.condition()?;
@@ -232,7 +235,7 @@ pub(super) async fn read(
             return Err(Error::InvalidArgument("invalid object range command"));
         }
         let (dataset, key) = (d.dataset()?, d.string()?);
-        let version = ObjectVersion(d.take(32)?.try_into().unwrap());
+        let version = ObjectVersion(model::binary::read_bytes(d.take(32)?)?);
         let (offset, length) = (d.u64()?, d.u64()?);
         if length > state.config.max_stream_bytes || offset.checked_add(length).is_none() {
             return Err(Error::InvalidArgument("invalid object range"));

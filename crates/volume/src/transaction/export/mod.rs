@@ -65,19 +65,24 @@ impl<S: Borrow<Snapshot>> Export<S> {
                     !view.overlay.contains_key(key)
                 })?;
         }
-        let take_overlay = match (overlay_next, self.stored.as_ref()) {
-            (Some((ok, _)), Some(row)) => ok < row.key.as_slice(),
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => return Ok(None),
-        };
-        if take_overlay {
-            let (key, value) = overlay_next.unwrap();
-            let row = super::read::retain_row(&view.inner, key, value)?;
-            self.last_overlay_key = Some(row.key.clone());
-            Ok(Some(row))
-        } else {
-            Ok(self.stored.take())
+        match (overlay_next, self.stored.take()) {
+            (Some((key, value)), Some(stored_row)) => {
+                if key < stored_row.key.as_slice() {
+                    self.stored = Some(stored_row);
+                    let row = super::read::retain_row(&view.inner, key, value)?;
+                    self.last_overlay_key = Some(row.key.clone());
+                    Ok(Some(row))
+                } else {
+                    Ok(Some(stored_row))
+                }
+            }
+            (Some((key, value)), None) => {
+                let row = super::read::retain_row(&view.inner, key, value)?;
+                self.last_overlay_key = Some(row.key.clone());
+                Ok(Some(row))
+            }
+            (None, Some(stored_row)) => Ok(Some(stored_row)),
+            (None, None) => Ok(None),
         }
     }
     pub fn snapshot(&self) -> &Snapshot {

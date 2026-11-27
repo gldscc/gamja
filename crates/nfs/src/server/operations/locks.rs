@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::{self, Lock, LockRange};
+use crate::state::{self, Lock, LockRange, OwnerKey};
 
 fn denied(value: state::Denied) -> Failure {
     let mut out = Encoder::default();
@@ -186,15 +186,9 @@ pub(super) fn execute(
             current,
             existing,
             move |state, current| {
-                if let Some(id) = previous_id {
-                    State::check_state_sequence(
-                        id,
-                        state
-                            .locks
-                            .get(&existing.unwrap())
-                            .ok_or(NfsError(BAD_STATEID))?
-                            .sequence,
-                    )?;
+                if let Some((token, id)) = existing.zip(previous_id) {
+                    let lock = state.locks.get(&token).ok_or(NfsError(BAD_STATEID))?;
+                    State::check_state_sequence(id, lock.sequence)?;
                 }
                 if reclaim {
                     if !state.grace() {
@@ -257,7 +251,7 @@ pub(super) fn execute(
                     );
                     token
                 };
-                let lock = state.locks.get_mut(&token).unwrap();
+                let lock = state.locks.get_mut(&token).ok_or(NfsError(BAD_STATEID))?;
                 lock.ranges = replacement;
                 lock.sequence = lock.sequence.wrapping_add(1);
                 let sequence = lock.sequence;

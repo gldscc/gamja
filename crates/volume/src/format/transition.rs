@@ -64,12 +64,12 @@ impl Record {
     }
     pub fn decode(p: &[u8; PAGE_BYTES]) -> Result<Self> {
         verify(p, MAGIC)?;
-        let length = u16::from_be_bytes(p[136..138].try_into().unwrap()) as usize;
+        let length = model::binary::read_u16_be(&p[136..138])? as usize;
         if length == 0 || length > MAX_SOURCE_BYTES {
             return Err(invalid("invalid replacement source path"));
         }
         let extension = SOURCE_AT + length;
-        let anchor: [u8; 32] = p[extension..extension + 32].try_into().unwrap();
+        let anchor: [u8; 32] = model::binary::read_bytes(&p[extension..extension + 32])?;
         zero(&p[22..24])?;
         zero(&p[extension + anchor.len()..CHECKSUM_OFFSET])?;
         let r = Self {
@@ -77,20 +77,20 @@ impl Record {
                 .map_err(|_| invalid("non UTF8 replacement path"))?
                 .into(),
             original_path_hash: (anchor != [0; 32]).then_some(anchor),
-            phase: Phase::decode(get32(p, 12))?,
+            phase: Phase::decode(get32(p, 12)?)?,
             header: DeviceHeader {
-                group: p[24..40].try_into().unwrap(),
-                uuid: p[40..56].try_into().unwrap(),
-                id: get32(p, 16),
+                group: model::binary::read_bytes(&p[24..40])?,
+                uuid: model::binary::read_bytes(&p[40..56])?,
+                id: get32(p, 16)?,
                 control: p[20] == 1,
                 replacement: p[21] == 1,
-                initial_capacity: get64(p, 96),
+                initial_capacity: get64(p, 96)?,
             },
-            nonce: p[56..72].try_into().unwrap(),
-            generation: get64(p, 72),
-            capacity: get64(p, 80),
-            tail: get64(p, 88),
-            root_digest: p[104..136].try_into().unwrap(),
+            nonce: model::binary::read_bytes(&p[56..72])?,
+            generation: get64(p, 72)?,
+            capacity: get64(p, 80)?,
+            tail: get64(p, 88)?,
+            root_digest: model::binary::read_bytes(&p[104..136])?,
         };
         if p[20] > 1
             || p[21] > 1
@@ -199,7 +199,7 @@ mod tests {
         ] {
             record.phase = phase;
             let page = record.encode();
-            assert_eq!(get32(&page, 12), wire);
+            assert_eq!(get32(&page, 12)?, wire);
             assert_eq!(Record::decode(&page)?, record);
             assert!(pending.same_transfer(&record));
             assert_eq!(

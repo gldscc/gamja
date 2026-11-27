@@ -270,9 +270,9 @@ impl ShardStore for LocalShardStore {
         meta.validate()?;
         let _stripe_lock = self.lock_stripe(meta.key)?;
         let final_path = self.shard_path(meta.key);
-        let bucket_dir = final_path
-            .parent()
-            .expect("shard path always has a bucket parent");
+        let bucket_dir = final_path.parent().ok_or(Error::InvalidArgument(
+            "shard path must have a bucket parent directory",
+        ))?;
 
         // Idempotent fast-path if an identical, scrub-verified shard already exists at >= epoch.
         if final_path.exists()
@@ -509,11 +509,11 @@ fn decode_header(header: &[u8; HEADER_BYTES]) -> Result<ShardMeta> {
             "noncanonical reserved bytes in shard file header".into(),
         ));
     }
-    let segment = SegmentId(header[8..24].try_into().unwrap());
+    let segment = SegmentId(model::binary::read_bytes::<16>(&header[8..24])?);
     let shard_index = header[24];
-    let len = u64::from_be_bytes(header[32..40].try_into().unwrap());
-    let manifest_epoch = u64::from_be_bytes(header[40..48].try_into().unwrap());
-    let digest = ShardDigest(ChunkId(header[48..80].try_into().unwrap()));
+    let len = model::binary::read_u64_be(&header[32..40])?;
+    let manifest_epoch = model::binary::read_u64_be(&header[40..48])?;
+    let digest = ShardDigest(ChunkId(model::binary::read_bytes::<32>(&header[48..80])?));
     if usize::from(shard_index) >= MAX_SHARDS_PER_STRIPE
         || len == 0
         || len > MAX_SEGMENT_BYTES

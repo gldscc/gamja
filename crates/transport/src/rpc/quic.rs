@@ -1,20 +1,24 @@
 //! Primary QUIC TLS 1.3 mTLS transport for `:7000` `GJRPC01` multiplexed streams.
 
 use super::{
-    RpcResponse, RpcResponseBody,
+    RpcResponse,
     frame::{
-        CREDIT_UNIT_BYTES, DEFAULT_WINDOW_BYTES, FLAG_ERROR, FLAG_FIN, FLAG_RESPONSE, FrameHeader,
-        HEADER_BYTES, MAX_FRAME_BODY, QosTier, RequestHead, ResponseHead, STREAM_CHUNK_BYTES,
+        CREDIT_UNIT_BYTES, DEFAULT_WINDOW_BYTES, FLAG_FIN, FrameHeader, HEADER_BYTES, QosTier,
+        STREAM_CHUNK_BYTES,
     },
-    qos::{CreditGate, tier_for_opcode, tier_for_request},
+    protocol::{
+        FrameEmit, FrameParts, ResponseOpen, decode_inbound_request, emit_inline_request,
+        forward_response_frame, next_upload_first_frame, open_response_stream,
+        stream_response_frames,
+    },
+    qos::{CreditGate, tier_for_request},
 };
 use crate::{
     pki::extract_peer_principal,
     server::{PeerConnection, ResponseBody, ServerState, dispatch, limits::InboundBody},
 };
-use bytes::Bytes;
-use http_body_util::BodyExt;
-use hyper::{HeaderMap, Response};
+use bytes::{Bytes, BytesMut};
+use hyper::Response;
 use model::{Error, Result};
 use rustls::pki_types::CertificateDer;
 use std::{
@@ -214,29 +218,50 @@ async fn read_quic_frame(
         .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC frame header timed out".into()))?
         .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC stream interrupted".into()))?;
     let hdr = FrameHeader::decode(&raw_hdr)?;
-    let mut buf = vec![0u8; hdr.payload_len as usize];
-    if !buf.is_empty() {
-        tokio::time::timeout(timeout, recv.read_exact(&mut buf))
-            .await
-            .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC frame body timed out".into()))?
-            .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC body interrupted".into()))?;
+    if hdr.payload_len == 0 {
+        return Ok((hdr, Bytes::new()));
     }
-    Ok((hdr, Bytes::from(buf)))
+    let mut buf = BytesMut::zeroed(hdr.payload_len as usize);
+    tokio::time::timeout(timeout, recv.read_exact(&mut buf))
+        .await
+        .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC frame body timed out".into()))?
+        .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC body interrupted".into()))?;
+    Ok((hdr, buf.freeze()))
 }
 
-async fn write_quic_frame(
-    send: &mut quinn::SendStream,
-    hdr: FrameHeader,
-    payload: &[u8],
-) -> Result<()> {
-    let raw = hdr.encode();
-    send.write_all(&raw)
-        .await
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC write failed".into()))?;
-    if !payload.is_empty() {
-        send.write_all(payload)
-            .await
-            .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC write failed".into()))?;
+impl FrameEmit for quinn::SendStream {
+    async fn emit(&mut self, parts: FrameParts) -> Result<()> {
+        write_quic_frame_parts(self, parts).await
+    }
+}
+
+async fn write_quic_frame_parts(send: &mut quinn::SendStream, parts: FrameParts) -> Result<()> {
+    let raw = parts.header.encode();
+    let hdr_bytes = Bytes::copy_from_slice(&raw);
+    match (parts.head.is_empty(), parts.body.is_empty()) {
+        (true, true) => {
+            send.write_all(&raw)
+                .await
+                .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC write failed".into()))?;
+        }
+        (false, true) => {
+            let mut chunks = [hdr_bytes, parts.head];
+            send.write_all_chunks(&mut chunks)
+                .await
+                .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC write failed".into()))?;
+        }
+        (true, false) => {
+            let mut chunks = [hdr_bytes, parts.body];
+            send.write_all_chunks(&mut chunks)
+                .await
+                .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC write failed".into()))?;
+        }
+        (false, false) => {
+            let mut chunks = [hdr_bytes, parts.head, parts.body];
+            send.write_all_chunks(&mut chunks)
+                .await
+                .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC write failed".into()))?;
+        }
     }
     Ok(())
 }
@@ -255,20 +280,16 @@ async fn serve_quic_stream(
     if first_hdr.is_response() || first_hdr.is_credit() {
         return;
     }
-    let Ok((req_head, head_consumed)) = RequestHead::decode(&first_payload) else {
-        let resp =
-            crate::server::reply_error(Error::InvalidArgument("invalid GJRPC01 request head"));
-        let _ = write_quic_response(&mut send, &first_hdr, resp, &credit_gate).await;
-        return;
-    };
-    let Ok(headers) = req_head.to_header_map() else {
-        let resp = crate::server::reply_error(Error::InvalidArgument("invalid GJRPC01 headers"));
-        let _ = write_quic_response(&mut send, &first_hdr, resp, &credit_gate).await;
-        return;
+    let (req_head, headers, first_body) = match decode_inbound_request(&first_payload) {
+        Ok(parts) => parts,
+        Err(err) => {
+            let err_resp = crate::server::reply_error(err);
+            let _ = write_quic_response(&mut send, &first_hdr, err_resp, &credit_gate).await;
+            return;
+        }
     };
 
     let (tx, rx) = mpsc::channel(4);
-    let first_body = first_payload.slice(head_consumed..);
     let first_body_empty = first_body.is_empty();
     let qos = tier_for_request(&req_head.path, &first_body);
     let _ = send.set_priority(quic_priority(qos));
@@ -309,7 +330,7 @@ async fn serve_quic_stream(
                         if !payload.is_empty() && tx.send(Ok(payload)).await.is_err() {
                             return;
                         }
-                        drop(lease);
+                        lease.release();
                         if hdr.is_fin() {
                             return;
                         }
@@ -348,92 +369,8 @@ async fn write_quic_response(
     response: Response<ResponseBody>,
     credit_gate: &CreditGate,
 ) -> Result<()> {
-    let status = response.status().as_u16();
-    let base_flags = FLAG_RESPONSE
-        | if (200..300).contains(&status) {
-            0
-        } else {
-            FLAG_ERROR
-        };
-    let qos = tier_for_opcode(req_hdr.opcode);
-    let head_bytes = ResponseHead::from_parts(status, response.headers())?.encode()?;
-
-    let mut body = response.into_body();
-    let mut pending: Option<Bytes> = None;
-    let mut head_pending = Some(Bytes::from(head_bytes));
-
-    while let Some(Ok(frame)) = body.frame().await {
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        if data.is_empty() {
-            continue;
-        }
-        if let Some(prev) = pending.take() {
-            send_quic_chunk(
-                send,
-                qos,
-                base_flags,
-                req_hdr.opcode,
-                req_hdr.stream_id,
-                credit_gate.window_units(),
-                &prev,
-            )
-            .await?;
-        }
-        if let Some(head) = head_pending.take() {
-            let mut combined = Vec::with_capacity(head.len() + data.len());
-            combined.extend_from_slice(&head);
-            combined.extend_from_slice(&data);
-            pending = Some(Bytes::from(combined));
-        } else {
-            pending = Some(data);
-        }
-    }
-
-    let final_bytes = pending.or(head_pending).unwrap_or_default();
-    if final_bytes.len() <= MAX_FRAME_BODY {
-        let hdr = FrameHeader::new(
-            qos,
-            base_flags | FLAG_FIN,
-            req_hdr.opcode,
-            req_hdr.stream_id,
-            final_bytes.len() as u32,
-            credit_gate.window_units(),
-        )?;
-        write_quic_frame(send, hdr, &final_bytes).await?;
-    } else {
-        let chunks: Vec<&[u8]> = final_bytes.chunks(STREAM_CHUNK_BYTES).collect();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let fin = if idx + 1 == chunks.len() { FLAG_FIN } else { 0 };
-            let hdr = FrameHeader::new(
-                qos,
-                base_flags | fin,
-                req_hdr.opcode,
-                req_hdr.stream_id,
-                chunk.len() as u32,
-                credit_gate.window_units(),
-            )?;
-            write_quic_frame(send, hdr, chunk).await?;
-        }
-    }
+    stream_response_frames(send, req_hdr, response, credit_gate).await?;
     let _ = send.finish();
-    Ok(())
-}
-
-async fn send_quic_chunk(
-    send: &mut quinn::SendStream,
-    qos: QosTier,
-    flags: u8,
-    opcode: u8,
-    stream_id: u32,
-    window: u16,
-    data: &[u8],
-) -> Result<()> {
-    for chunk in data.chunks(MAX_FRAME_BODY) {
-        let hdr = FrameHeader::new(qos, flags, opcode, stream_id, chunk.len() as u32, window)?;
-        write_quic_frame(send, hdr, chunk).await?;
-    }
     Ok(())
 }
 
@@ -441,14 +378,14 @@ pub(crate) struct QuicCallSpec {
     pub(crate) stream_id: u32,
     pub(crate) opcode: u8,
     pub(crate) qos: QosTier,
-    pub(crate) head_bytes: Vec<u8>,
+    pub(crate) head_bytes: Bytes,
     pub(crate) timeout: Duration,
 }
 
 pub(crate) async fn execute_unary_or_stream(
     conn: quinn::Connection,
     spec: QuicCallSpec,
-    upload_rx: Option<tokio::sync::mpsc::Receiver<std::result::Result<Bytes, Error>>>,
+    upload_rx: Option<mpsc::Receiver<Result<Bytes>>>,
     inline_body: Option<Bytes>,
 ) -> Result<RpcResponse> {
     let QuicCallSpec {
@@ -464,58 +401,29 @@ pub(crate) async fn execute_unary_or_stream(
         .map_err(|_| Error::OutcomeUnknown("QUIC stream open failed".into()))?;
     let _ = send.set_priority(quic_priority(qos));
 
+    let window = (DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES) as u16;
     if let Some(mut rx) = upload_rx {
-        let mut first = head_bytes;
-        let mut eof = false;
-        match rx.recv().await {
-            Some(Ok(chunk)) => first.extend_from_slice(&chunk),
-            Some(Err(err)) => return Err(err),
-            None => eof = true,
-        }
-        let first_flags = if eof { FLAG_FIN } else { 0 };
-        let hdr = FrameHeader::new(
-            qos,
-            first_flags,
-            opcode,
-            stream_id,
-            first.len() as u32,
-            (DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES) as u16,
-        )?;
-        write_quic_frame(&mut send, hdr, &first).await?;
+        let (first_parts, overflow, eof) =
+            next_upload_first_frame(qos, opcode, stream_id, window, head_bytes, &mut rx).await?;
+        write_quic_frame_parts(&mut send, first_parts).await?;
         if eof {
             let _ = send.finish();
         } else {
             let writer = tokio::spawn(async move {
-                while let Some(item) = rx.recv().await {
-                    let chunk = match item {
-                        Ok(c) => c,
-                        Err(_) => {
-                            let _ = send.reset(1u32.into());
-                            return Err(Error::OutcomeUnknown("upload reader failed".into()));
-                        }
-                    };
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    let hdr = FrameHeader::new(
-                        qos,
-                        0,
-                        opcode,
-                        stream_id,
-                        chunk.len() as u32,
-                        (DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES) as u16,
-                    )?;
-                    write_quic_frame(&mut send, hdr, &chunk).await?;
+                if let Some(chunk) = overflow {
+                    send_quic_upload_chunk(&mut send, qos, opcode, stream_id, window, chunk)
+                        .await?;
                 }
-                let fin = FrameHeader::new(
-                    qos,
-                    FLAG_FIN,
-                    opcode,
-                    stream_id,
-                    0,
-                    (DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES) as u16,
-                )?;
-                write_quic_frame(&mut send, fin, &[]).await?;
+                while let Some(item) = rx.recv().await {
+                    let Ok(chunk) = item else {
+                        let _ = send.reset(1u32.into());
+                        return Err(Error::OutcomeUnknown("upload reader failed".into()));
+                    };
+                    send_quic_upload_chunk(&mut send, qos, opcode, stream_id, window, chunk)
+                        .await?;
+                }
+                let fin = FrameHeader::new(qos, FLAG_FIN, opcode, stream_id, 0, window)?;
+                write_quic_frame_parts(&mut send, FrameParts::empty(fin)).await?;
                 let _ = send.finish();
                 Ok(())
             });
@@ -529,47 +437,39 @@ pub(crate) async fn execute_unary_or_stream(
         }
     } else {
         let body = inline_body.unwrap_or_default();
-        if head_bytes.len() + body.len() <= MAX_FRAME_BODY {
-            let mut combined = Vec::with_capacity(head_bytes.len() + body.len());
-            combined.extend_from_slice(&head_bytes);
-            combined.extend_from_slice(&body);
-            let hdr = FrameHeader::new(
-                qos,
-                FLAG_FIN,
-                opcode,
-                stream_id,
-                combined.len() as u32,
-                (DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES) as u16,
-            )?;
-            write_quic_frame(&mut send, hdr, &combined).await?;
-        } else {
-            let first_hdr = FrameHeader::new(
-                qos,
-                0,
-                opcode,
-                stream_id,
-                head_bytes.len() as u32,
-                (DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES) as u16,
-            )?;
-            write_quic_frame(&mut send, first_hdr, &head_bytes).await?;
-            let chunks: Vec<&[u8]> = body.chunks(STREAM_CHUNK_BYTES).collect();
-            for (idx, chunk) in chunks.iter().enumerate() {
-                let fin = if idx + 1 == chunks.len() { FLAG_FIN } else { 0 };
-                let hdr = FrameHeader::new(
-                    qos,
-                    fin,
-                    opcode,
-                    stream_id,
-                    chunk.len() as u32,
-                    (DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES) as u16,
-                )?;
-                write_quic_frame(&mut send, hdr, chunk).await?;
-            }
-        }
+        emit_inline_request(
+            &mut send,
+            qos,
+            opcode,
+            stream_id,
+            || window,
+            head_bytes,
+            body,
+        )
+        .await?;
         let _ = send.finish();
     }
 
     read_quic_response(recv, stream_id, timeout).await
+}
+
+async fn send_quic_upload_chunk(
+    send: &mut quinn::SendStream,
+    qos: QosTier,
+    opcode: u8,
+    stream_id: u32,
+    window: u16,
+    chunk: Bytes,
+) -> Result<()> {
+    let mut offset = 0usize;
+    let total = chunk.len();
+    while offset < total {
+        let end = (offset + STREAM_CHUNK_BYTES).min(total);
+        let hdr = FrameHeader::new(qos, 0, opcode, stream_id, (end - offset) as u32, window)?;
+        write_quic_frame_parts(send, FrameParts::single(hdr, chunk.slice(offset..end))).await?;
+        offset = end;
+    }
+    Ok(())
 }
 
 async fn read_quic_response(
@@ -584,54 +484,34 @@ async fn read_quic_response(
         }
         break (h, p);
     };
-    if !hdr.is_response() || hdr.stream_id != expected_stream {
-        return Err(Error::Corruption(
-            "invalid GJRPC01 QUIC response frame".into(),
-        ));
-    }
-    let (resp_head, consumed) = ResponseHead::decode(&payload)?;
-    let headers: HeaderMap = resp_head.to_header_map()?;
-    let first_body = payload.slice(consumed..);
-
-    if hdr.is_fin() {
-        return Ok(RpcResponse::buffered(resp_head.status, headers, first_body));
-    }
-
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
-    if !first_body.is_empty() && tx.send(Ok(first_body)).is_err() {
-        return Err(Error::OutcomeUnknown("RPC response receiver closed".into()));
-    }
-    tokio::spawn(async move {
-        loop {
-            match read_quic_frame(&mut recv, timeout).await {
-                Ok((frame_hdr, data)) => {
-                    if frame_hdr.is_credit() {
-                        continue;
-                    }
-                    if !frame_hdr.is_response() || frame_hdr.stream_id != expected_stream {
-                        let _ = tx.send(Err(Error::Corruption(
-                            "mismatched GJRPC01 QUIC response frame".into(),
-                        )));
-                        return;
-                    }
-                    if !data.is_empty() && tx.send(Ok(data)).is_err() {
-                        return;
-                    }
-                    if frame_hdr.is_fin() {
-                        return;
+    match open_response_stream(hdr, payload, expected_stream)? {
+        ResponseOpen::Buffered(resp) => Ok(resp),
+        ResponseOpen::Streaming { tx, response } => {
+            tokio::spawn(async move {
+                loop {
+                    match read_quic_frame(&mut recv, timeout).await {
+                        Ok((frame_hdr, data)) => {
+                            if frame_hdr.is_credit() {
+                                continue;
+                            }
+                            if forward_response_frame(
+                                &tx,
+                                &frame_hdr,
+                                data,
+                                expected_stream,
+                                "mismatched GJRPC01 QUIC response frame",
+                            ) {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            return;
+                        }
                     }
                 }
-                Err(err) => {
-                    let _ = tx.send(Err(err));
-                    return;
-                }
-            }
+            });
+            Ok(response)
         }
-    });
-
-    Ok(RpcResponse {
-        status: resp_head.status,
-        headers,
-        body: RpcResponseBody::stream(rx),
-    })
+    }
 }

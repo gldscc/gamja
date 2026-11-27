@@ -50,8 +50,8 @@ pub(crate) fn decode_shared_manifest_key(key: &[u8]) -> Result<(DatasetId, Manif
         .filter(|b| b.len() == 24)
         .ok_or_else(|| Error::Corruption("invalid shared Manifest key".into()))?;
     Ok((
-        DatasetId(u64::from_be_bytes(bytes[..8].try_into().unwrap())),
-        ManifestId(u128::from_be_bytes(bytes[8..].try_into().unwrap())),
+        DatasetId(model::binary::read_u64_be(&bytes[..8])?),
+        ManifestId(model::binary::read_u128_be(&bytes[8..])?),
     ))
 }
 pub(crate) fn manifest(
@@ -85,8 +85,8 @@ pub(crate) fn decode_stage(key: &[u8]) -> Result<(DatasetId, OperationId)> {
         .filter(|b| b.len() == 24)
         .ok_or_else(|| Error::Corruption("invalid native stage key".into()))?;
     Ok((
-        DatasetId(u64::from_be_bytes(rest[..8].try_into().unwrap())),
-        OperationId(u128::from_be_bytes(rest[8..].try_into().unwrap())),
+        DatasetId(model::binary::read_u64_be(&rest[..8])?),
+        OperationId(model::binary::read_u128_be(&rest[8..])?),
     ))
 }
 pub(crate) fn decode_locator(key: &[u8]) -> Result<(DatasetId, u64)> {
@@ -95,19 +95,16 @@ pub(crate) fn decode_locator(key: &[u8]) -> Result<(DatasetId, u64)> {
         .strip_prefix(prefix.as_slice())
         .filter(|b| b.len() == 16)
         .ok_or_else(|| Error::Corruption("invalid native locator key".into()))?;
-    let handle = u64::from_be_bytes(rest[8..].try_into().unwrap());
+    let handle = model::binary::read_u64_be(&rest[8..])?;
     if handle == 0 {
         return Err(Error::Corruption("zero native chunk handle".into()));
     }
-    Ok((
-        DatasetId(u64::from_be_bytes(rest[..8].try_into().unwrap())),
-        handle,
-    ))
+    Ok((DatasetId(model::binary::read_u64_be(&rest[..8])?), handle))
 }
 pub(crate) fn offset(key: &[u8], prefix: &[u8]) -> Result<u64> {
     let bytes = key
         .strip_prefix(prefix)
         .filter(|b| b.len() == 8)
         .ok_or_else(|| Error::Corruption("invalid native Manifest offset key".into()))?;
-    Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
+    model::binary::read_u64_be(bytes)
 }

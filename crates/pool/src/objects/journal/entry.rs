@@ -74,7 +74,7 @@ impl Entry {
         if mutation.len() != MUTATION_BYTES || &mutation[..4] != b"OBJ2" {
             return Err(corrupt("unknown Native S3 publication record"));
         }
-        let description_bytes = u32::from_be_bytes(mutation[36..40].try_into().unwrap()) as usize;
+        let description_bytes = model::binary::read_u32_be(&mutation[36..40])? as usize;
         if !(4..=MAX_DESCRIPTOR_BYTES).contains(&description_bytes)
             || bytes < description_bytes as u64
             || bytes - description_bytes as u64 > contracts::MAX_BUFFERED_PUT_BYTES as u64
@@ -82,10 +82,10 @@ impl Entry {
             return Err(corrupt("Native S3 journal descriptor exceeds its bound"));
         }
         Ok(Self {
-            key_hash: mutation[4..36].try_into().unwrap(),
+            key_hash: model::binary::read_bytes::<32>(&mutation[4..36])?,
             bytes,
             description_bytes,
-            description_hash: mutation[40..].try_into().unwrap(),
+            description_hash: model::binary::read_bytes::<32>(&mutation[40..])?,
         })
     }
 

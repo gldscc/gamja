@@ -1,0 +1,188 @@
+use super::*;
+
+const AK: &str = "AKIAEXAMPLE123";
+const SK: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+const NOW: u64 = 1_700_000_000; // 2023-11-14T22:13:20Z
+const AMZ_DATE: &str = "20231114T221320Z";
+
+fn signed_headers(
+    service: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    amz_date: &str,
+) -> HeaderMap {
+    let payload_hash = sha256_hex(body);
+    let auth = sign_v4(
+        AK,
+        SK,
+        "us-east-1",
+        service,
+        method,
+        path,
+        query,
+        &[
+            ("host", "127.0.0.1:8000"),
+            ("x-amz-content-sha256", &payload_hash),
+            ("x-amz-date", amz_date),
+        ],
+        amz_date,
+        &payload_hash,
+    );
+    let mut map = HeaderMap::new();
+    map.insert("host", "127.0.0.1:8000".parse().unwrap());
+    map.insert("x-amz-content-sha256", payload_hash.parse().unwrap());
+    map.insert("x-amz-date", amz_date.parse().unwrap());
+    map.insert("authorization", auth.parse().unwrap());
+    map
+}
+
+#[test]
+fn verifies_parameterized_services_and_rejects_disallowed_service() {
+    let s3_verifier = SigV4Verifier::new("us-east-1", &["s3"], 300);
+    let table_verifier = SigV4Verifier::new("us-east-1", &["dynamodb", "gamjavector"], 300);
+
+    let s3_headers = signed_headers(
+        "s3",
+        "PUT",
+        "/bucket/my file.txt",
+        "partNumber=1&uploadId=abc",
+        b"hello",
+        AMZ_DATE,
+    );
+    let verified = s3_verifier
+        .verify_at(
+            SK,
+            "PUT",
+            "/bucket/my file.txt",
+            "uploadId=abc&partNumber=1",
+            &s3_headers,
+            b"hello",
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(verified.access_key, AK);
+    assert_eq!(verified.service, "s3");
+
+    let err = table_verifier
+        .verify_at(
+            SK,
+            "PUT",
+            "/bucket/my file.txt",
+            "uploadId=abc&partNumber=1",
+            &s3_headers,
+            b"hello",
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, SigV4ErrorKind::InvalidScope);
+
+    let dynamo_headers = signed_headers(
+        "dynamodb",
+        "POST",
+        "/",
+        "",
+        br#"{"TableName":"t"}"#,
+        AMZ_DATE,
+    );
+    assert!(
+        table_verifier
+            .verify_at(
+                SK,
+                "POST",
+                "/",
+                "",
+                &dynamo_headers,
+                br#"{"TableName":"t"}"#,
+                NOW
+            )
+            .is_ok()
+    );
+    let vec_headers = signed_headers(
+        "gamjavector",
+        "POST",
+        "/v1/tables/t/vectors/query",
+        "",
+        b"{}",
+        AMZ_DATE,
+    );
+    assert!(
+        table_verifier
+            .verify_at(
+                SK,
+                "POST",
+                "/v1/tables/t/vectors/query",
+                "",
+                &vec_headers,
+                b"{}",
+                NOW
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn enforces_clock_skew_payload_digest_signed_headers_and_signature() {
+    let verifier = SigV4Verifier::new("us-east-1", &["dynamodb"], 300);
+    let body = br#"{"TableName":"items"}"#;
+    let headers = signed_headers("dynamodb", "POST", "/", "", body, AMZ_DATE);
+
+    // Skew out of bounds
+    let skew_err = verifier
+        .verify_at(SK, "POST", "/", "", &headers, body, NOW + 301)
+        .unwrap_err();
+    assert_eq!(skew_err.kind, SigV4ErrorKind::ClockSkewExceeded);
+
+    // Tampered body fails payload digest check
+    let body_err = verifier
+        .verify_at(
+            SK,
+            "POST",
+            "/",
+            "",
+            &headers,
+            br#"{"TableName":"evil"}"#,
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(body_err.kind, SigV4ErrorKind::PayloadDigestMismatch);
+
+    // Wrong secret fails constant-time signature check
+    let sig_err = verifier
+        .verify_at("wrong-secret", "POST", "/", "", &headers, body, NOW)
+        .unwrap_err();
+    assert_eq!(sig_err.kind, SigV4ErrorKind::SignatureMismatch);
+
+    // Missing host in SignedHeaders rejected
+    let mut bad_signed = headers.clone();
+    bad_signed.insert(
+        "authorization",
+        format!(
+            "AWS4-HMAC-SHA256 Credential={AK}/20231114/us-east-1/dynamodb/aws4_request, SignedHeaders=x-amz-date, Signature={}",
+            "00".repeat(32)
+        )
+        .parse()
+        .unwrap(),
+    );
+    let hdr_err = verifier
+        .verify_at(SK, "POST", "/", "", &bad_signed, body, NOW)
+        .unwrap_err();
+    assert_eq!(hdr_err.kind, SigV4ErrorKind::MalformedAuthorization);
+}
+
+#[test]
+fn canonicalizes_uri_query_and_dates_accurately() {
+    assert_eq!(canonical_uri(""), "/");
+    assert_eq!(canonical_uri("/"), "/");
+    assert_eq!(canonical_uri("/bucket/a b/c%2fd"), "/bucket/a%20b/c%2Fd");
+    assert_eq!(
+        canonical_query("b=2&a=hello%20world&a=1&flag"),
+        "a=1&a=hello%20world&b=2&flag="
+    );
+    assert_eq!(
+        parse_amz_date("20240229T000000Z", "20240229").unwrap(),
+        1_709_164_800
+    );
+    assert!(parse_amz_date("20230229T000000Z", "20230229").is_err());
+}

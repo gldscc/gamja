@@ -60,7 +60,7 @@ pub(super) async fn serve_http_connection(
     let keep_alive = state.keep_alive;
     let deadline = Mutex::new(tokio::time::Instant::now() + timeout);
     let service = service_fn(|request: Request<Incoming>| {
-        *deadline.lock().unwrap() = tokio::time::Instant::now() + timeout;
+        *deadline.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now() + timeout;
         let peer = peer.clone();
         let state = state.clone();
         async move {
@@ -90,11 +90,11 @@ pub(super) async fn serve_http_connection(
     let connection = builder.serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
     loop {
-        let expires = *deadline.lock().unwrap();
+        let expires = *deadline.lock().unwrap_or_else(|e| e.into_inner());
         if tokio::time::timeout_at(expires, &mut connection)
             .await
             .is_ok()
-            || *deadline.lock().unwrap() <= expires
+            || *deadline.lock().unwrap_or_else(|e| e.into_inner()) <= expires
         {
             return;
         }
@@ -373,7 +373,8 @@ fn is_controller_json_path(path: &str) -> bool {
 fn json_error_response(status: u16, message: &str) -> Response<ResponseBody> {
     let body = serde_json::json!({ "error": message }).to_string();
     let mut response = Response::new(Full::new(Bytes::from(body)).boxed_unsync());
-    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/json"),
@@ -457,7 +458,8 @@ async fn dispatch_controller_json(
 
 pub(crate) fn response(status: u16, bytes: impl Into<Bytes>) -> Response<ResponseBody> {
     let mut response = Response::new(Full::new(bytes.into()).boxed_unsync());
-    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/x-gamja-rpc"),

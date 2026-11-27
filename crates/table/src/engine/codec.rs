@@ -9,7 +9,7 @@ use crate::{engine::write_tx::TableWriteTx, keys};
 use contracts::table::{
     AttributeValue, Item, KeyScalar, TableId, TableKey, decode_attribute_value, encode_item_into,
 };
-use model::{Error, Result};
+use model::{Error, Result, binary::ByteCursor};
 use volume::{Address, Snapshot};
 
 /// Inline B+Tree payload ceiling before spilling large items (up to 400 KiB) via chunked KV blobs.
@@ -62,11 +62,12 @@ fn parse_chunked_ptr(rest: &[u8]) -> Result<(TableId, usize, u32, [u8; 32])> {
     if rest.len() != 8 + 4 + 4 + 32 {
         return Err(corrupt("invalid chunked blob pointer length"));
     }
-    let table_id = TableId(u64::from_be_bytes(rest[0..8].try_into().unwrap()));
+    let mut cur = ByteCursor::new(rest);
+    let table_id = TableId(cur.read_u64_be()?);
     table_id.validate()?;
-    let total_len = u32::from_be_bytes(rest[8..12].try_into().unwrap()) as usize;
-    let chunk_count = u32::from_be_bytes(rest[12..16].try_into().unwrap());
-    let key_hash: [u8; 32] = rest[16..48].try_into().unwrap();
+    let total_len = cur.read_u32_be()? as usize;
+    let chunk_count = cur.read_u32_be()?;
+    let key_hash = cur.read_bytes::<32>()?;
     Ok((table_id, total_len, chunk_count, key_hash))
 }
 
@@ -227,7 +228,7 @@ pub(super) fn parse_overflow_ptr(rest: &[u8]) -> Result<(Address, usize)> {
         return Err(corrupt("invalid overflow row pointer length"));
     }
     let addr = Address::decode(&rest[..Address::ENCODED_BYTES])?;
-    let len = u32::from_be_bytes(rest[Address::ENCODED_BYTES..].try_into().unwrap()) as usize;
+    let len = model::binary::read_u32_be(&rest[Address::ENCODED_BYTES..])? as usize;
     Ok((addr, len))
 }
 
@@ -287,7 +288,7 @@ pub fn decode_vec_delta_into(raw: &[u8], expected_dim: usize, out: &mut Vec<f32>
             if rest.len() < 4 {
                 return Err(corrupt("truncated vec_delta dimension"));
             }
-            let dim = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let dim = model::binary::read_u32_be(&rest[..4])? as usize;
             if dim != expected_dim || rest.len() != 4 + dim * 4 {
                 return Err(corrupt("vec_delta dimension or payload length mismatch"));
             }
@@ -387,17 +388,13 @@ impl VecIndexManifest {
         if bytes.len() != PAYLOAD_LEN || &bytes[..6] != MANIFEST_MAGIC {
             return Err(corrupt("invalid vec_manifest header or payload length"));
         }
-        let vector_count = u64::from_be_bytes(bytes[6..14].try_into().unwrap());
-        let list_count = u32::from_be_bytes(bytes[14..18].try_into().unwrap());
-        let total_bytes = u64::from_be_bytes(bytes[18..26].try_into().unwrap());
-        let next_record_id = u64::from_be_bytes(bytes[26..34].try_into().unwrap());
-        let next_record_version = u64::from_be_bytes(bytes[34..42].try_into().unwrap());
+        let mut cur = ByteCursor::new(&bytes[6..]);
         Ok(Self {
-            vector_count,
-            list_count,
-            total_bytes,
-            next_record_id,
-            next_record_version,
+            vector_count: cur.read_u64_be()?,
+            list_count: cur.read_u32_be()?,
+            total_bytes: cur.read_u64_be()?,
+            next_record_id: cur.read_u64_be()?,
+            next_record_version: cur.read_u64_be()?,
         })
     }
 }
@@ -427,11 +424,12 @@ impl SpfreshMapEntry {
         if bytes.len() != Self::ENCODED_LEN {
             return Err(corrupt("invalid SpfreshMapEntry length"));
         }
+        let mut cur = ByteCursor::new(bytes);
         Ok(Self {
-            record_id: u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
-            list_id: u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
-            version: u64::from_be_bytes(bytes[12..20].try_into().unwrap()),
-            pk_hash: u64::from_be_bytes(bytes[20..28].try_into().unwrap()),
+            record_id: cur.read_u64_be()?,
+            list_id: cur.read_u32_be()?,
+            version: cur.read_u64_be()?,
+            pk_hash: cur.read_u64_be()?,
         })
     }
 }
@@ -440,9 +438,7 @@ impl SpfreshMapEntry {
 pub fn pk_hash_u64(pk: &KeyScalar) -> Result<u64> {
     let pk_ord = pk.encode_order_key()?;
     let digest = blake3::hash(&pk_ord);
-    Ok(u64::from_le_bytes(
-        digest.as_bytes()[..8].try_into().unwrap(),
-    ))
+    model::binary::read_u64_le(&digest.as_bytes()[..8])
 }
 
 /// Encodes a `TableKey` for `spfresh_id/<vidx_id>/<id_be>`.
@@ -510,41 +506,24 @@ impl SplitFenceState {
         if bytes.len() < 18 || &bytes[..6] != SPLIT_MAGIC {
             return Err(corrupt("invalid SplitFenceState header"));
         }
-        let epoch = u64::from_be_bytes(bytes[6..14].try_into().unwrap());
-        let sealed = match bytes[14] {
+        let mut cur = ByteCursor::new(&bytes[6..]);
+        let epoch = cur.read_u64_be()?;
+        let sealed = match cur.read_u8()? {
             0 => false,
             1 => true,
             _ => return Err(corrupt("invalid SplitFenceState sealed flag")),
         };
-        let start_len = u16::from_be_bytes(bytes[15..17].try_into().unwrap()) as usize;
-        let mut pos = 17usize;
-        if pos + start_len + 1 > bytes.len() {
-            return Err(corrupt("truncated SplitFenceState start_pk"));
-        }
-        let start_pk = bytes[pos..pos + start_len].to_vec();
-        pos += start_len;
-        let has_end = bytes[pos];
-        pos += 1;
-        let end_pk = match has_end {
+        let start_len = cur.read_u16_be()? as usize;
+        let start_pk = cur.read_slice(start_len)?.to_vec();
+        let end_pk = match cur.read_u8()? {
             0 => None,
             1 => {
-                if pos + 2 > bytes.len() {
-                    return Err(corrupt("truncated SplitFenceState end_pk len"));
-                }
-                let end_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-                pos += 2;
-                if pos + end_len > bytes.len() {
-                    return Err(corrupt("truncated SplitFenceState end_pk"));
-                }
-                let end = bytes[pos..pos + end_len].to_vec();
-                pos += end_len;
-                Some(end)
+                let end_len = cur.read_u16_be()? as usize;
+                Some(cur.read_slice(end_len)?.to_vec())
             }
             _ => return Err(corrupt("invalid SplitFenceState end flag")),
         };
-        if pos != bytes.len() {
-            return Err(corrupt("trailing bytes in SplitFenceState"));
-        }
+        cur.finish()?;
         Ok(Self {
             epoch,
             start_pk,
@@ -576,10 +555,11 @@ impl TableCounters {
         if bytes.len() != 30 || &bytes[..6] != COUNTERS_MAGIC {
             return Err(corrupt("invalid TableCounters record"));
         }
+        let mut cur = ByteCursor::new(&bytes[6..]);
         Ok(Self {
-            item_count: u64::from_be_bytes(bytes[6..14].try_into().unwrap()),
-            total_bytes: u64::from_be_bytes(bytes[14..22].try_into().unwrap()),
-            cdc_events_pending: u64::from_be_bytes(bytes[22..30].try_into().unwrap()),
+            item_count: cur.read_u64_be()?,
+            total_bytes: cur.read_u64_be()?,
+            cdc_events_pending: cur.read_u64_be()?,
         })
     }
 }

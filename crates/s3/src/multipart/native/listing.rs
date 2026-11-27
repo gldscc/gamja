@@ -35,7 +35,7 @@ pub(crate) async fn parts(
             if max == 0 {
                 return Ok((Vec::new(), false, None));
             }
-            let page = native(&state)
+            let page = native(&state)?
                 .records
                 .list(
                     &format!("p/{id}/"),
@@ -130,7 +130,7 @@ pub(crate) async fn uploads(
             if max == 0 {
                 return Ok((Vec::new(), None));
             }
-            let page = native(&state)
+            let page = native(&state)?
                 .records
                 .list(&search, after.as_deref(), (max + 1).min(128))
                 .map_err(error)?;

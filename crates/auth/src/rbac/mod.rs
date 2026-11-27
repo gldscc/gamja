@@ -202,7 +202,7 @@ impl Access {
                 continue;
             }
             if rule.deny {
-                let fixed = rule.object.split('*').next().unwrap();
+                let (fixed, _) = rule.object.split_once('*').unwrap_or((&rule.object, ""));
                 if fixed.starts_with(prefix) || prefix.starts_with(fixed) {
                     return false;
                 }
@@ -240,7 +240,7 @@ impl Access {
                 continue;
             }
             if rule.deny {
-                let fixed = rule.object.split('*').next().unwrap();
+                let (fixed, _) = rule.object.split_once('*').unwrap_or((&rule.object, ""));
                 // Disjoint literal prefixes cannot cover a key in this bucket.
                 if fixed.starts_with(&prefix) || prefix.starts_with(fixed) {
                     return false;
@@ -304,7 +304,9 @@ fn glob(pattern: &str, text: &str) -> bool {
         return pattern == text;
     }
     let mut parts = pattern.split('*').peekable();
-    let first = parts.next().unwrap();
+    let Some(first) = parts.next() else {
+        return false;
+    };
     let mut rest = if pattern.starts_with('*') {
         text
     } else {

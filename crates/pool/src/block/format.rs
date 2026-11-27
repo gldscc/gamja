@@ -31,16 +31,16 @@ impl Scope {
         prefix
     }
 
-    pub(super) fn from_sector_key(key: &[u8]) -> Self {
-        Self(key[..SCOPE_BYTES].try_into().expect("validated sector key"))
+    pub(super) fn from_sector_key(key: &[u8]) -> Result<Self> {
+        Ok(Self(model::binary::read_bytes::<SCOPE_BYTES>(
+            key.get(..SCOPE_BYTES).ok_or_else(corruption)?,
+        )?))
     }
 
     pub(super) fn volume(&self) -> VolumeId {
-        VolumeId(
-            self.0[SHARD_PREFIX_BYTES..]
-                .try_into()
-                .expect("scope volume"),
-        )
+        let mut volume = [0u8; 16];
+        volume.copy_from_slice(&self.0[SHARD_PREFIX_BYTES..]);
+        VolumeId(volume)
     }
 
     pub(super) fn key(&self) -> &[u8; SCOPE_BYTES] {
@@ -108,10 +108,10 @@ impl State {
             4 => Status::Staging,
             _ => return Err(corruption()),
         };
-        let owner_epoch = OwnerEpoch(u64::from_be_bytes(value[..8].try_into().unwrap()));
-        let bytes = u64::from_be_bytes(value[8..16].try_into().unwrap());
-        let generation = u64::from_be_bytes(value[16..24].try_into().unwrap());
-        let writer = value[24..40].try_into().unwrap();
+        let owner_epoch = OwnerEpoch(model::binary::read_u64_be(&value[..8])?);
+        let bytes = model::binary::read_u64_be(&value[8..16])?;
+        let generation = model::binary::read_u64_be(&value[16..24])?;
+        let writer = model::binary::read_bytes::<16>(&value[24..40])?;
         if owner_epoch.0 == 0
             || bytes == 0
             || !bytes.is_multiple_of(SECTOR_BYTES as u64)

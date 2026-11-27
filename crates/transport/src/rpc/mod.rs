@@ -3,12 +3,14 @@
 
 pub mod frame;
 pub mod http_ctrl;
+pub mod protocol;
 pub mod qos;
 pub mod quic;
 pub mod tcp_mux;
 
 use self::{
     frame::{RequestHead, STREAM_CHUNK_BYTES},
+    protocol::alloc_stream_id,
     qos::{opcode_for_route, tier_for_request},
     quic::QuicConnectFailure,
     tcp_mux::TcpMuxClient,
@@ -21,40 +23,43 @@ use std::{
     future::Future,
     io::{self, Read},
     net::SocketAddr,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicU32},
     time::Duration,
 };
 
-static RPC_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static RPC_RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+    OnceLock::new();
 
-pub(crate) fn rpc_runtime() -> &'static tokio::runtime::Runtime {
-    RPC_RUNTIME.get_or_init(|| {
+pub(crate) fn rpc_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    let entry = RPC_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("gamja-rpc-client")
             .enable_all()
             .build()
-            .expect("failed to initialize GJRPC01 client Tokio runtime")
-    })
+            .map_err(|err| format!("failed to initialize GJRPC01 client Tokio runtime: {err}"))
+    });
+    entry
+        .as_ref()
+        .map_err(|msg| Error::OutcomeUnknown(msg.clone()))
 }
 
 /// Execute an async RPC future safely from either a sync thread or inside an existing Tokio runtime.
-pub(crate) fn block_on_rpc<F, T>(fut: F) -> T
+pub(crate) fn block_on_rpc<F, T>(fut: F) -> Result<T>
 where
-    F: Future<Output = T> + Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
     T: Send + 'static,
 {
+    let rt = rpc_runtime()?;
     if tokio::runtime::Handle::try_current().is_ok() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rpc_runtime().spawn(async move {
+        rt.spawn(async move {
             let _ = tx.send(fut.await);
         });
-        rx.recv().expect("GJRPC01 runtime task dropped")
+        rx.recv()
+            .map_err(|_| Error::OutcomeUnknown("GJRPC01 runtime task dropped".into()))?
     } else {
-        rpc_runtime().block_on(fut)
+        rt.block_on(fut)
     }
 }
 
@@ -179,15 +184,6 @@ impl ActiveSession {
         match self {
             Self::Quic { conn, .. } => conn.close_reason().is_some(),
             Self::TcpMux(client) => client.is_closed(),
-        }
-    }
-
-    fn alloc_quic_stream_id(next_stream_id: &AtomicU32) -> u32 {
-        loop {
-            let id = next_stream_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
-                return id;
-            }
         }
     }
 }
@@ -325,8 +321,7 @@ impl RpcClient {
         declared_len: Option<u64>,
     ) -> Result<RpcResponse> {
         let session = self.get_or_connect()?;
-        let head = RequestHead::from_parts(path, declared_len, headers)?;
-        let head_bytes = head.encode()?;
+        let head_bytes = RequestHead::encode_parts(path, declared_len, headers)?;
         let opcode = opcode_for_route(path);
         let timeout = self.inner.timeout;
 
@@ -341,7 +336,7 @@ impl RpcClient {
                             next_stream_id,
                             ..
                         } => {
-                            let sid = ActiveSession::alloc_quic_stream_id(&next_stream_id);
+                            let sid = alloc_stream_id(&next_stream_id);
                             quic::execute_unary_or_stream(
                                 conn,
                                 quic::QuicCallSpec {
@@ -368,12 +363,13 @@ impl RpcClient {
                 res
             }
             RpcRequestBody::Reader(reader) => {
+                let rt = rpc_runtime()?;
                 let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
                 let (tokio_tx, tokio_rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
                 let qos = qos::tier_for_route(path);
 
                 // Bridge synchronous `&mut dyn Read` from caller thread into `rpc_runtime`.
-                rpc_runtime().spawn_blocking(move || {
+                rt.spawn_blocking(move || {
                     while let Ok(item) = std_rx.recv() {
                         if tokio_tx.blocking_send(item).is_err() {
                             return;
@@ -382,14 +378,14 @@ impl RpcClient {
                 });
 
                 let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<RpcResponse>>(1);
-                rpc_runtime().spawn(async move {
+                rt.spawn(async move {
                     let res = match session {
                         ActiveSession::Quic {
                             conn,
                             next_stream_id,
                             ..
                         } => {
-                            let sid = ActiveSession::alloc_quic_stream_id(&next_stream_id);
+                            let sid = alloc_stream_id(&next_stream_id);
                             quic::execute_unary_or_stream(
                                 conn,
                                 quic::QuicCallSpec {

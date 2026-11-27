@@ -25,6 +25,18 @@ pub(crate) struct Scope {
     pub published: std::sync::Mutex<Option<Node>>,
 }
 impl Scope {
+    pub fn published_node(&self) -> Option<Node> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    pub fn set_published(&self, node: Node) {
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(node);
+    }
     pub fn allowed(&self, path: &str, action: &str) -> bool {
         self.auth.permissions.allows(&self.share, path, action)
     }
@@ -83,7 +95,7 @@ pub(super) async fn handle(
         );
         r.headers_mut().insert(
             "content-type",
-            "application/xml; charset=utf-8".parse().unwrap(),
+            http::HeaderValue::from_static("application/xml; charset=utf-8"),
         );
         return Ok(r);
     }
@@ -360,19 +372,24 @@ pub(super) async fn handle(
     }
     r.headers_mut().insert(
         "content-security-policy",
-        "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
-            .parse()
-            .unwrap(),
+        http::HeaderValue::from_static(
+            "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
     );
     if matches!(scope.method.as_str(), "GET" | "HEAD") {
-        r.headers_mut()
-            .insert("content-disposition", "attachment".parse().unwrap());
+        r.headers_mut().insert(
+            "content-disposition",
+            http::HeaderValue::from_static("attachment"),
+        );
     }
-    r.headers_mut().insert("dav", "1, 2".parse().unwrap());
     r.headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
+        .insert("dav", http::HeaderValue::from_static("1, 2"));
     r.headers_mut()
-        .insert("x-content-type-options", "nosniff".parse().unwrap());
+        .insert("cache-control", http::HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(
+        "x-content-type-options",
+        http::HeaderValue::from_static("nosniff"),
+    );
     Ok(r.map(|inner| {
         body::Held {
             inner: Box::pin(inner),
@@ -389,9 +406,10 @@ async fn root(
     match request.method().as_str() {
         "OPTIONS" => {
             let mut r = response(200, Bytes::new());
-            r.headers_mut().insert("dav", "1, 2".parse().unwrap());
             r.headers_mut()
-                .insert("allow", "OPTIONS, PROPFIND".parse().unwrap());
+                .insert("dav", http::HeaderValue::from_static("1, 2"));
+            r.headers_mut()
+                .insert("allow", http::HeaderValue::from_static("OPTIONS, PROPFIND"));
             Ok(r)
         }
         "PROPFIND" => {
@@ -420,7 +438,7 @@ async fn root(
             let mut r = response(207, xml);
             r.headers_mut().insert(
                 "content-type",
-                "application/xml; charset=utf-8".parse().unwrap(),
+                http::HeaderValue::from_static("application/xml; charset=utf-8"),
             );
             Ok(r)
         }

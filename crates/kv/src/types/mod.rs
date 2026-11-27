@@ -106,7 +106,7 @@ macro_rules! le_numeric_type {
             where
                 Self: 'a,
             {
-                <$ty>::from_le_bytes(data.try_into().expect("validated numeric length"))
+                data.try_into().map(<$ty>::from_le_bytes).unwrap_or(0)
             }
 
             fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
@@ -144,7 +144,7 @@ impl Value for &str {
     where
         Self: 'a,
     {
-        std::str::from_utf8(data).expect("validated UTF-8 string")
+        std::str::from_utf8(data).unwrap_or("")
     }
 
     fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>

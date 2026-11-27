@@ -89,15 +89,15 @@ impl Quota {
         }
         let previous = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         self.reserve(bytes.len() as u64)?;
+        let parent = path.parent().ok_or_else(|| s3s::s3_error!(InternalError))?;
         let mut published = false;
         let result = (|| {
-            let mut temporary =
-                tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(internal)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(internal)?;
             temporary.write_all(&bytes).map_err(internal)?;
             temporary.as_file().sync_all().map_err(internal)?;
             temporary.persist(path).map_err(internal)?;
             published = true;
-            sync_dir(path.parent().unwrap())
+            sync_dir(parent)
         })();
         match result {
             Ok(()) => {
@@ -191,10 +191,10 @@ impl BodyHashes {
         }
     }
 
-    pub(super) fn finish(self, spool: &mut Spool) -> usize {
+    pub(super) fn finish(self, spool: &mut Spool) -> S3Result<usize> {
         let (digest, parallel_bytes) = match self.md5 {
             UploadMd5::Scalar(md5) => (md5.finalize().into(), 0),
-            UploadMd5::Batched(md5) => md5.finish(),
+            UploadMd5::Batched(md5) => md5.finish().map_err(internal)?,
         };
         spool.md5 = digest;
         spool.sha256 = match self.sha256 {
@@ -205,7 +205,7 @@ impl BodyHashes {
         let extra = self.additional.finalize();
         spool.crc32c = extra.checksum_crc32c;
         spool.crc64nvme = extra.checksum_crc64nvme;
-        parallel_bytes
+        Ok(parallel_bytes)
     }
 }
 
@@ -307,21 +307,19 @@ impl Spool {
         self.buffered.take()
     }
     pub fn persist(mut self, path: &Path) -> S3Result<()> {
+        let parent = path.parent().ok_or_else(|| s3s::s3_error!(InternalError))?;
         let previous = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if self.file.is_none() {
-            if self.bytes != 0 {
-                return Err(s3s::s3_error!(InternalError, "Missing nonempty spool"));
-            }
+        let file = match self.file.take() {
+            Some(file) => file,
             // Reference multipart keeps real data files, including durable empty parts.
-            let file = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(internal)?;
-            self.file = Some(file);
-        }
-        let file = self.file.take().unwrap();
+            None if self.bytes == 0 => tempfile::NamedTempFile::new_in(parent).map_err(internal)?,
+            None => return Err(s3s::s3_error!(InternalError, "Missing nonempty spool")),
+        };
         file.as_file().sync_all().map_err(internal)?;
         file.persist(path).map_err(internal)?;
         self.bytes = 0;
         self.quota.release(previous);
-        sync_dir(path.parent().unwrap())
+        sync_dir(parent)
     }
     pub fn reserve_output(&mut self, length: u64) -> S3Result<()> {
         self.quota.reserve(length)?;
@@ -553,7 +551,7 @@ impl Gateway {
             // Complete pending writes for the next reader; ObjectService owns durable publication.
             file.flush().await.map_err(internal)?;
         }
-        let md5_parallel_bytes = hashes.finish(&mut spool);
+        let md5_parallel_bytes = hashes.finish(&mut spool)?;
         drop(digest_activity);
         if let Some((_, input)) = prepared {
             let ((put, service), wait, parallel) = input.finish().await?;

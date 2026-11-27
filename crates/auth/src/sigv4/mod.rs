@@ -1,0 +1,347 @@
+//! Service-parameterized AWS SigV4 (`AWS4-HMAC-SHA256`) request verification and signing.
+
+mod canonical;
+mod crypto;
+#[cfg(test)]
+mod tests;
+
+pub use canonical::{canonical_query, canonical_uri, normalize_header_value, parse_amz_date};
+pub use crypto::{hex_decode_32, hex_encode_lower, sha256_hex};
+
+use canonical::{build_string_to_sign, parse_authorization, unix_now_secs, verify_payload_hash};
+use crypto::{constant_time_eq_32, hmac_sha256};
+use http::HeaderMap;
+use std::fmt;
+use zeroize::Zeroizing;
+
+/// SigV4 signing algorithm identifier.
+pub const SIGV4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
+/// Special `x-amz-content-sha256` value indicating an unsigned payload.
+pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
+
+/// Classification of SigV4 verification failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigV4ErrorKind {
+    MissingAuthorization,
+    InvalidHeader,
+    MalformedAuthorization,
+    InvalidScope,
+    MissingDate,
+    InvalidDate,
+    ClockSkewExceeded,
+    PayloadDigestMismatch,
+    MissingSignedHeader,
+    SignatureMismatch,
+}
+
+/// Structured error returned by [`SigV4Verifier`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SigV4Error {
+    pub kind: SigV4ErrorKind,
+    pub message: String,
+}
+
+impl SigV4Error {
+    pub(super) fn new(kind: SigV4ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SigV4Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SigV4Error {}
+
+impl From<SigV4Error> for model::Error {
+    fn from(_err: SigV4Error) -> Self {
+        Self::Unauthorized
+    }
+}
+
+/// Service-parameterized AWS SigV4 (`AWS4-HMAC-SHA256`) request verifier.
+#[derive(Clone, Debug)]
+pub struct SigV4Verifier {
+    region: String,
+    allowed_services: Vec<String>,
+    max_clock_skew_secs: u64,
+}
+
+/// Pre-validated SigV4 request awaiting credential lookup and HMAC signature verification.
+#[derive(Clone, Debug)]
+pub struct ValidatedRequest<'a> {
+    access_key: &'a str,
+    date: &'a str,
+    region: &'a str,
+    service: &'a str,
+    epoch_secs: u64,
+    payload_hash: String,
+    string_to_sign: String,
+    signature: [u8; 32],
+}
+
+/// Fully verified SigV4 caller identity metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRequest {
+    pub access_key: String,
+    pub region: String,
+    pub service: String,
+    pub date: String,
+    pub epoch_secs: u64,
+}
+
+impl SigV4Verifier {
+    /// Construct a verifier bound to `region`, `allowed_services` (e.g. `&["s3"]` or
+    /// `&["dynamodb", "gamjavector"]`), and `max_clock_skew_secs` (`0` disables skew enforcement).
+    pub fn new(
+        region: impl Into<String>,
+        allowed_services: &[&str],
+        max_clock_skew_secs: u64,
+    ) -> Self {
+        Self {
+            region: region.into(),
+            allowed_services: allowed_services.iter().map(|s| (*s).to_owned()).collect(),
+            max_clock_skew_secs,
+        }
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    pub fn allowed_services(&self) -> &[String] {
+        &self.allowed_services
+    }
+
+    pub fn max_clock_skew_secs(&self) -> u64 {
+        self.max_clock_skew_secs
+    }
+
+    /// Parse headers, validate credential scope, timestamp skew, payload digest, and signed
+    /// headers against the current system clock, returning a [`ValidatedRequest`] ready for
+    /// HMAC verification once the caller resolves the secret key.
+    pub fn parse_and_validate<'a>(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &'a HeaderMap,
+        body: &[u8],
+    ) -> Result<ValidatedRequest<'a>, SigV4Error> {
+        self.parse_and_validate_at(method, path, query, headers, body, unix_now_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::parse_and_validate`].
+    pub fn parse_and_validate_at<'a>(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &'a HeaderMap,
+        body: &[u8],
+        now_secs: u64,
+    ) -> Result<ValidatedRequest<'a>, SigV4Error> {
+        let auth_raw = canonical::single_header_str(headers, http::header::AUTHORIZATION)?
+            .ok_or_else(|| {
+                SigV4Error::new(
+                    SigV4ErrorKind::MissingAuthorization,
+                    "missing Authorization header",
+                )
+            })?;
+        let parsed = parse_authorization(auth_raw)?;
+        if parsed.region != self.region
+            || !self.allowed_services.iter().any(|s| s == parsed.service)
+        {
+            return Err(SigV4Error::new(
+                SigV4ErrorKind::InvalidScope,
+                "credential scope region or service mismatch",
+            ));
+        }
+
+        let amz_date = canonical::single_header_str(headers, "x-amz-date")?.ok_or_else(|| {
+            SigV4Error::new(SigV4ErrorKind::MissingDate, "missing x-amz-date header")
+        })?;
+        let epoch_secs = parse_amz_date(amz_date, parsed.date)?;
+        if self.max_clock_skew_secs > 0 && now_secs.abs_diff(epoch_secs) > self.max_clock_skew_secs
+        {
+            return Err(SigV4Error::new(
+                SigV4ErrorKind::ClockSkewExceeded,
+                "request timestamp skew exceeds limit",
+            ));
+        }
+
+        let payload_hash = verify_payload_hash(headers, body)?;
+        let string_to_sign = build_string_to_sign(
+            method,
+            path,
+            query,
+            headers,
+            &parsed.signed_headers,
+            amz_date,
+            parsed.date,
+            parsed.region,
+            parsed.service,
+            &payload_hash,
+        )?;
+
+        Ok(ValidatedRequest {
+            access_key: parsed.access_key,
+            date: parsed.date,
+            region: parsed.region,
+            service: parsed.service,
+            epoch_secs,
+            payload_hash,
+            string_to_sign,
+            signature: parsed.signature,
+        })
+    }
+
+    /// One-shot SigV4 verification using the current system clock.
+    pub fn verify(
+        &self,
+        secret_key: &str,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<VerifiedRequest, SigV4Error> {
+        self.verify_at(
+            secret_key,
+            method,
+            path,
+            query,
+            headers,
+            body,
+            unix_now_secs(),
+        )
+    }
+
+    /// One-shot SigV4 verification at an explicit Unix epoch timestamp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_at(
+        &self,
+        secret_key: &str,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+        now_secs: u64,
+    ) -> Result<VerifiedRequest, SigV4Error> {
+        let validated = self.parse_and_validate_at(method, path, query, headers, body, now_secs)?;
+        validated.verify_signature(secret_key)?;
+        Ok(VerifiedRequest {
+            access_key: validated.access_key.to_owned(),
+            region: validated.region.to_owned(),
+            service: validated.service.to_owned(),
+            date: validated.date.to_owned(),
+            epoch_secs: validated.epoch_secs,
+        })
+    }
+}
+
+impl ValidatedRequest<'_> {
+    pub fn access_key(&self) -> &str {
+        self.access_key
+    }
+
+    pub fn date(&self) -> &str {
+        self.date
+    }
+
+    pub fn region(&self) -> &str {
+        self.region
+    }
+
+    pub fn service(&self) -> &str {
+        self.service
+    }
+
+    pub fn epoch_secs(&self) -> u64 {
+        self.epoch_secs
+    }
+
+    pub fn payload_hash(&self) -> &str {
+        &self.payload_hash
+    }
+
+    /// Derive the SigV4 signing key and verify the request signature in constant time.
+    pub fn verify_signature(&self, secret_key: &str) -> Result<(), SigV4Error> {
+        let k_signing = derive_signing_key(secret_key, self.date, self.region, self.service);
+        let calculated = hmac_sha256(&*k_signing, self.string_to_sign.as_bytes());
+        if !constant_time_eq_32(&calculated, &self.signature) {
+            return Err(SigV4Error::new(
+                SigV4ErrorKind::SignatureMismatch,
+                "The request signature we calculated does not match the signature you provided.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Sign an HTTP request and return the full `AWS4-HMAC-SHA256 ...` `Authorization` header value.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_v4(
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    service: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &[(&str, &str)],
+    amz_date: &str,
+    payload_hash: &str,
+) -> String {
+    let date = amz_date.get(..8).unwrap_or(amz_date);
+    let mut normalized: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), normalize_header_value(v)))
+        .collect();
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut canonical_headers = String::new();
+    let mut signed_names = Vec::with_capacity(normalized.len());
+    for (k, v) in &normalized {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+        signed_names.push(k.as_str());
+    }
+    let signed_headers = signed_names.join(";");
+    let uri = canonical_uri(path);
+    let qs = canonical_query(query);
+    let canonical_request =
+        format!("{method}\n{uri}\n{qs}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "{SIGV4_ALGORITHM}\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let k_signing = derive_signing_key(secret_key, date, region, service);
+    let signature = hex_encode_lower(&hmac_sha256(&*k_signing, string_to_sign.as_bytes()));
+    format!(
+        "{SIGV4_ALGORITHM} Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    )
+}
+
+/// Derive the AWS SigV4 `aws4_request` signing key wrapped in [`Zeroizing`].
+pub fn derive_signing_key(
+    secret_key: &str,
+    date: &str,
+    region: &str,
+    service: &str,
+) -> Zeroizing<[u8; 32]> {
+    let k_secret = Zeroizing::new(format!("AWS4{secret_key}"));
+    let k_date = Zeroizing::new(hmac_sha256(k_secret.as_bytes(), date.as_bytes()));
+    let k_region = Zeroizing::new(hmac_sha256(&*k_date, region.as_bytes()));
+    let k_service = Zeroizing::new(hmac_sha256(&*k_region, service.as_bytes()));
+    Zeroizing::new(hmac_sha256(&*k_service, b"aws4_request"))
+}

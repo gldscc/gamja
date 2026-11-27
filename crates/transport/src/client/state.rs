@@ -171,7 +171,8 @@ impl StateStore for StateClient {
                 }
             }
             if !chunk.is_empty() {
-                let expected = declared_len.expect("declared length set before payload");
+                let expected = declared_len
+                    .ok_or_else(|| Error::Corruption("missing state value length".into()))?;
                 if value.len() + chunk.len() > expected {
                     return Err(Error::Corruption(
                         "remote state value exceeded declared length".into(),

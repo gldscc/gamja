@@ -32,7 +32,7 @@ impl NativeBlockShard {
         let state = match read {
             None => {
                 cached
-                    .expect("matching generation requires a cached scope")
+                    .ok_or_else(|| Error::Corruption("missing cached block scope".into()))?
                     .state
             }
             Some((generation, value)) => {

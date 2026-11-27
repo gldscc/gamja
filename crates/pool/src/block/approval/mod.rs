@@ -37,11 +37,7 @@ pub(crate) fn checkpointed_reference(key: &[u8], value: &[u8]) -> Result<Option<
     let Some(reference) = SectorReference::decode(value)? else {
         return Ok(None);
     };
-    let index = u64::from_be_bytes(
-        key[super::SCOPE_BYTES..]
-            .try_into()
-            .expect("sector key size"),
-    );
+    let index = model::binary::read_u64_be(&key[super::SCOPE_BYTES..])?;
     if index >= u64::MAX / SECTOR_BYTES as u64
         || !volume::journal::is_segment_address(reference.address)
     {

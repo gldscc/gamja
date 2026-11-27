@@ -64,8 +64,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if key.len() != 24 {
             return Err(corrupt("invalid pending filesystem operation"));
         }
-        let dataset = ::model::DatasetId(u64::from_be_bytes(key[..8].try_into().unwrap()));
-        let operation = ::model::OperationId(u128::from_be_bytes(key[8..].try_into().unwrap()));
+        let mut cursor = ::model::binary::ByteCursor::new(key);
+        let dataset = ::model::DatasetId(cursor.read_u64_be()?);
+        let operation = ::model::OperationId(cursor.read_u128_be()?);
         self.blob
             .apply_decision(&OperationDecision::Aborted(UploadRequest {
                 dataset_id: dataset,

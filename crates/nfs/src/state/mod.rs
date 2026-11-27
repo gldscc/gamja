@@ -1,129 +1,25 @@
 //! Bounded lease state and durable restart identities. No inode/path catalog is cached here.
+mod control;
 pub(crate) mod handoff;
 pub(crate) mod persistence;
+mod types;
+
 use crate::{filesystem::FileSystem, wire::*};
 use contracts::StateStore;
+use control::{Control, random, validate_limits};
+pub use control::{copy_cold_identity, frozen_handoff, pending_handoff};
 pub use handoff::HandoffToken;
-use std::{cell::Cell, sync::Arc};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OwnerKey {
-    pub kind: u8,
-    pub client: u64,
-    /// AUTH_SYS user ownership is independent of the machine-scoped clientid.
-    pub uid: u32,
-    pub name: Vec<u8>,
-}
-#[derive(Clone)]
-pub struct Cached {
-    pub sequence: u32,
-    pub digest: [u8; 32],
-    pub status: u32,
-    pub payload: Vec<u8>,
-    pub current: Option<(u64, u64)>,
-    pub token: Option<u64>,
-}
-pub struct Owner {
-    pub confirmed: bool,
-    pub cached: Option<Cached>,
-    pub touched: Instant,
-}
-impl Default for Owner {
-    fn default() -> Self {
-        Self {
-            confirmed: false,
-            cached: None,
-            touched: Instant::now(),
-        }
-    }
-}
-pub struct Client {
-    pub identity: [u8; 32],
-    pub owner_identity: [u8; 32],
-    pub confirm: [u8; 8],
-    pub uid: u32,
-    pub confirmed: bool,
-    pub touched: Instant,
-}
-pub struct Open {
-    pub inode: u64,
-    pub generation: u64,
-    pub owner: OwnerKey,
-    pub access: u32,
-    pub deny: u32,
-    pub sequence: u32,
-    pub confirmed: bool,
-}
-#[derive(Clone, Debug)]
-pub struct LockRange {
-    pub offset: u64,
-    pub end: u64,
-    pub kind: u32,
-}
-pub struct Lock {
-    pub inode: u64,
-    pub owner: OwnerKey,
-    pub open_token: u64,
-    pub sequence: u32,
-    pub ranges: Vec<LockRange>,
-}
-#[derive(Clone, Debug)]
-pub struct Denied {
-    pub offset: u64,
-    pub length: u64,
-    pub kind: u32,
-    pub client: u64,
-    pub owner: Vec<u8>,
-}
-
-const INLINE_PIN_CLIENTS: usize = 4;
-
-pub(crate) struct WritePins {
-    inline: [u64; INLINE_PIN_CLIENTS],
-    len: u8,
-    extra: Vec<u64>,
-}
-
-impl WritePins {
-    fn new() -> Self {
-        Self {
-            inline: [0; INLINE_PIN_CLIENTS],
-            len: 0,
-            extra: Vec::new(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn push_unique(&mut self, client: u64) -> bool {
-        let inline_len = usize::from(self.len).min(INLINE_PIN_CLIENTS);
-        if self.inline[..inline_len].contains(&client) || self.extra.contains(&client) {
-            return false;
-        }
-        if (self.len as usize) < INLINE_PIN_CLIENTS {
-            self.inline[self.len as usize] = client;
-            self.len += 1;
-        } else {
-            self.extra.push(client);
-        }
-        true
-    }
-
-    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
-        let inline_len = usize::from(self.len).min(INLINE_PIN_CLIENTS);
-        self.inline[..inline_len]
-            .iter()
-            .copied()
-            .chain(self.extra.iter().copied())
-    }
-}
+pub(crate) use types::WritePins;
+pub use types::{
+    Cached, Client, Denied, Lock, LockRange, Open, Owner, OwnerKey, range, write_lock,
+};
 
 pub struct State {
     pub secret: [u8; 32],
@@ -516,7 +412,9 @@ impl State {
         self.confirmed.insert(identity);
         if let Err(error) = self.persist() {
             self.confirmed = before;
-            self.clients.get_mut(&id).unwrap().confirmed = was_confirmed;
+            if let Some(client) = self.clients.get_mut(&id) {
+                client.confirmed = was_confirmed;
+            }
             return Err(error);
         }
         // A different client verifier with the same owner denotes a client reboot.
@@ -537,7 +435,10 @@ impl State {
                 }
             }
         }
-        self.clients.get_mut(&id).unwrap().confirmed = true;
+        self.clients
+            .get_mut(&id)
+            .ok_or(NfsError(STALE_CLIENTID))?
+            .confirmed = true;
         Ok(())
     }
     pub fn client(&mut self, id: u64) -> Result<()> {
@@ -582,11 +483,9 @@ impl State {
         for _ in 0..16 {
             let number = self.next_token;
             self.next_token = number.checked_add(1).ok_or(NfsError(RESOURCE))?;
-            let token = u64::from_be_bytes(
-                blake3::keyed_hash(&self.secret, &number.to_be_bytes()).as_bytes()[..8]
-                    .try_into()
-                    .unwrap(),
-            );
+            let hash = blake3::keyed_hash(&self.secret, &number.to_be_bytes());
+            let token = model::binary::read_u64_be(&hash.as_bytes()[..8])
+                .map_err(|_| NfsError(SERVERFAULT))?;
             if token != 0
                 && !self.opens.contains_key(&token)
                 && !self.locks.contains_key(&token)
@@ -609,10 +508,12 @@ impl State {
         StateId { sequence, other }
     }
     pub fn state_token(&self, id: StateId) -> Result<u64> {
-        if u32::from_be_bytes(id.other[..4].try_into().unwrap()) != self.epoch {
+        let mut cursor = model::binary::ByteCursor::new(&id.other);
+        let epoch = cursor.read_u32_be().map_err(|_| NfsError(STALE_STATEID))?;
+        if epoch != self.epoch {
             return Err(NfsError(STALE_STATEID));
         }
-        Ok(u64::from_be_bytes(id.other[4..].try_into().unwrap()))
+        cursor.read_u64_be().map_err(|_| NfsError(STALE_STATEID))
     }
     pub fn check_state_sequence(id: StateId, expected: u32) -> Result<()> {
         if id.sequence == expected {
@@ -650,13 +551,16 @@ impl State {
         // CLOSE can strand an old lock owner without touching that owner's timestamp.
         // Every OPEN/CLOSE/LOCK/LOCKU mutation passes here before changing active owners.
         self.next_expiry = None;
-        if !self.owners.contains_key(key) {
-            if self.owners.len() >= self.max_states {
-                return Err(NfsError(RESOURCE));
+        let owner_count = self.owners.len();
+        let owner = match self.owners.entry(key.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if owner_count >= self.max_states {
+                    return Err(NfsError(RESOURCE));
+                }
+                entry.insert(Owner::default())
             }
-            self.owners.insert(key.clone(), Owner::default());
-        }
-        let owner = self.owners.get_mut(key).unwrap();
+        };
         owner.touched = Instant::now();
         if let Some(cached) = &owner.cached {
             if sequence == cached.sequence {
@@ -714,195 +618,3 @@ impl State {
 }
 #[cfg(test)]
 mod expiry_tests;
-pub fn write_lock(kind: u32) -> bool {
-    kind == 2 || kind == 4
-}
-pub fn range(offset: u64, length: u64, kind: u32) -> Result<LockRange> {
-    if !(1..=4).contains(&kind) || length == 0 {
-        return Err(NfsError(INVAL));
-    }
-    let end = if length == u64::MAX {
-        u64::MAX
-    } else {
-        offset.checked_add(length).ok_or(NfsError(INVAL))?
-    };
-    if end <= offset {
-        return Err(NfsError(INVAL));
-    }
-    Ok(LockRange { offset, end, kind })
-}
-
-fn validate_limits(clients: usize, states: usize, lease: Duration) -> Result<()> {
-    if clients == 0 || clients > 1024 || states == 0 || states > 8192 || lease.is_zero() {
-        Err(NfsError(INVAL))
-    } else {
-        Ok(())
-    }
-}
-fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).map_err(|_| NfsError(SERVERFAULT))?;
-    if bytes.iter().all(|b| *b == 0) {
-        return Err(NfsError(RESOURCE));
-    }
-    Ok(bytes)
-}
-struct Control {
-    export: [u8; 16],
-    secret: [u8; 32],
-    epoch: u32,
-    sequence: u64,
-    owner: [u8; 16],
-    frozen: Option<[u8; 16]>,
-    identities: BTreeSet<[u8; 32]>,
-}
-
-/// Carry the filehandle signing identity and boot epoch to an offline successor.
-/// Existing client and lock state belongs to a planned handoff, not a cold move.
-pub fn copy_cold_identity(
-    source: Arc<dyn StateStore>,
-    target: Arc<dyn StateStore>,
-    export: [u8; 16],
-) -> Result<()> {
-    let source = persistence::Persistence::native(source, export);
-    let target = persistence::Persistence::native(target, export);
-    let incoming = source.load_control()?;
-    let existing = target.load_control()?;
-    let Some(incoming) = incoming else {
-        return if existing.is_none() {
-            Ok(())
-        } else {
-            Err(NfsError(STALE_CLIENTID))
-        };
-    };
-    let mut control = Control::decode(&incoming, export)?;
-    if control.frozen.is_some() {
-        return Err(NfsError(DELAY));
-    }
-    control.identities.clear();
-    control.sequence = 0;
-    let record = control.encode()?;
-    match existing {
-        None => target.replace_control(&record),
-        Some(existing) if existing.as_ref() == record => Ok(()),
-        Some(_) => Err(NfsError(STALE_CLIENTID)),
-    }
-}
-
-impl Control {
-    fn encode(&self) -> Result<Vec<u8>> {
-        if self.identities.len() > 2048 {
-            return Err(NfsError(RESOURCE));
-        }
-        let mut out = Encoder::default();
-        out.fixed(b"GAMJAN02");
-        out.fixed(&self.export);
-        out.fixed(&self.secret);
-        out.u32(self.epoch);
-        out.u64(self.sequence);
-        out.fixed(&self.owner);
-        out.bool(self.frozen.is_some());
-        out.fixed(&self.frozen.unwrap_or([0; 16]));
-        out.u32(self.identities.len() as u32);
-        for identity in &self.identities {
-            out.fixed(identity);
-        }
-        let sum = blake3::hash(&out.bytes);
-        out.fixed(sum.as_bytes());
-        Ok(out.bytes)
-    }
-    fn decode(bytes: &[u8], export: [u8; 16]) -> Result<Self> {
-        if bytes.len() < 32
-            || bytes.len() > 128 + 2048 * 32 + 256
-            || blake3::hash(&bytes[..bytes.len() - 32]).as_bytes() != &bytes[bytes.len() - 32..]
-        {
-            return Err(NfsError(SERVERFAULT));
-        }
-        let mut input = Decoder::new(&bytes[..bytes.len() - 32]);
-        let magic = input.fixed(8)?;
-        if magic != b"GAMJAN01" && magic != b"GAMJAN02" {
-            return Err(NfsError(SERVERFAULT));
-        }
-        if input.fixed(16)? != export {
-            return Err(NfsError(SERVERFAULT));
-        }
-        let secret = input.fixed(32)?.try_into().unwrap();
-        let epoch = input.u32()?;
-        let (sequence, owner, frozen) = if magic == b"GAMJAN02" {
-            let sequence = input.u64()?;
-            let owner = input.fixed(16)?.try_into().unwrap();
-            let present = input.bool()?;
-            let token = input.fixed(16)?.try_into().unwrap();
-            if !present && token != [0; 16] {
-                return Err(NfsError(SERVERFAULT));
-            }
-            (sequence, owner, if present { Some(token) } else { None })
-        } else {
-            (0, [0; 16], None)
-        };
-        let count = input.u32()? as usize;
-        if count > 2048 || count.checked_mul(32).is_none_or(|n| n > input.remaining()) {
-            return Err(NfsError(SERVERFAULT));
-        }
-        let mut identities = BTreeSet::new();
-        for _ in 0..count {
-            if !identities.insert(input.fixed(32)?.try_into().unwrap()) {
-                return Err(NfsError(SERVERFAULT));
-            }
-        }
-        input.finish()?;
-        Ok(Self {
-            export,
-            secret,
-            epoch,
-            sequence,
-            owner,
-            frozen,
-            identities,
-        })
-    }
-}
-
-/// Check an owner-private saved transfer before deciding between warm resume and crash grace.
-pub fn pending_handoff(
-    store: Arc<dyn contracts::StateStore>,
-    token: &HandoffToken,
-) -> Result<bool> {
-    let persistence = persistence::Persistence::native(store, token.export);
-    let Some(control) = persistence.load_control()? else {
-        return Err(NfsError(STALE_CLIENTID));
-    };
-    let control = Control::decode(&control, token.export)?;
-    let Some(id) = control.frozen else {
-        return Ok(false);
-    };
-    if id != token.id {
-        return Err(NfsError(STALE_CLIENTID));
-    }
-    let bytes = persistence.load_handoff(id)?.ok_or(NfsError(SERVERFAULT))?;
-    if blake3::hash(&bytes).as_bytes() != &token.digest {
-        return Err(NfsError(SERVERFAULT));
-    }
-    Ok(true)
-}
-
-/// Recover a planned transfer token from the authoritative raw protocol records after host restart.
-pub fn frozen_handoff(
-    store: Arc<dyn contracts::StateStore>,
-    export: [u8; 16],
-) -> Result<Option<HandoffToken>> {
-    let persistence = persistence::Persistence::native(store, export);
-    let Some(bytes) = persistence.load_control()? else {
-        return Ok(None);
-    };
-    let control = Control::decode(&bytes, export)?;
-    let Some(id) = control.frozen else {
-        return Ok(None);
-    };
-    let bytes = persistence.load_handoff(id)?.ok_or(NfsError(SERVERFAULT))?;
-    Ok(Some(HandoffToken {
-        export,
-        id,
-        digest: *blake3::hash(&bytes).as_bytes(),
-    }))
-}

@@ -1,0 +1,390 @@
+//! HTTP/1.1 JSON-over-mTLS & SSE handlers for outbox events, hooks, DLQ, telemetry,
+//! doctor/preflight, quotas, ILM, backup schedules, topology planning, and upgrade gates.
+
+mod mutations;
+
+pub use mutations::format_sse_stream;
+
+use crate::{
+    api::{
+        dispatch_with_roles, error_json, error_response, ok_json, parse_json, parse_optional_json,
+        propose_error_response, require_roles, run_blocking,
+    },
+    consensus::ConsensusEngine,
+    ops_ctrl,
+};
+use contracts::{
+    controller::PeerRole,
+    events::{CloudEvent, HookUpsertRequest, OutboxReplayRequest},
+    ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
+};
+use mutations::{
+    handle_delete_hook, handle_events_sse, handle_upsert_hook, handle_upsert_ilm,
+    handle_upsert_quota, handle_upsert_schedule,
+};
+use serde::Deserialize;
+use std::sync::Arc;
+use transport::{
+    ControllerHttpRequest, ControllerHttpResponse,
+    control::{
+        HookDlqReplayRequest, HookIdRequest, OutboxListRequest, TelemetryQueryRequest,
+        UpgradeTargetRequest,
+    },
+};
+
+const OPS_READ_ROLES: &[PeerRole] = &[
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::CliAdmin,
+    PeerRole::Agent,
+    PeerRole::GatewayS3,
+    PeerRole::CsiController,
+];
+
+const OPS_ADMIN_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin];
+
+#[derive(Debug, Default, Deserialize)]
+struct HookTestRequest {
+    hook_id: String,
+    #[serde(default)]
+    event: Option<CloudEvent>,
+}
+
+pub(crate) async fn handle_request(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    let (route_path, query) = match req.path.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (req.path.clone(), None),
+    };
+    match route_path.as_str() {
+        "/v1/ctrl/events/outbox" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            let body: OutboxListRequest = match parse_optional_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            if let Err(err) = body.validate() {
+                return error_response(err);
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match consensus
+                .store()
+                .list_outbox_events(body.since_seq, body.limit)
+            {
+                Ok(events) => ok_json(&events),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/events/replay" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            let body: OutboxReplayRequest = match parse_optional_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            if let Err(err) = body.validate() {
+                return error_response(err);
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            let records =
+                match consensus
+                    .store()
+                    .replay_outbox_events(body.from_seq, body.to_seq, body.limit)
+                {
+                    Ok(recs) => recs,
+                    Err(err) => return error_response(err),
+                };
+            if body.hook_id.is_some()
+                && consensus.is_leader()
+                && let Err(err) = consensus
+                    .hooks()
+                    .dispatch_outbox_records(consensus, &records, body.hook_id.as_deref())
+                    .await
+            {
+                return error_response(err);
+            }
+            ok_json(&records)
+        }
+        "/v1/events/stream" | "/v1/ctrl/events/stream" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            handle_events_sse(consensus, query.as_deref(), &req.body).await
+        }
+        "/v1/ctrl/hooks/list" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match consensus.store().list_hooks() {
+                Ok(hooks) => ok_json(&hooks),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/hooks/upsert" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "hook upsert worker failed",
+                move |peer, body: HookUpsertRequest| handle_upsert_hook(&consensus, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/hooks/delete" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "hook delete worker failed",
+                move |peer, body: HookIdRequest| handle_delete_hook(&consensus, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/hooks/dlq/list" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match consensus.store().list_hook_dlq() {
+                Ok(entries) => ok_json(&entries),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/hooks/dlq/replay" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_leader() {
+                return propose_error_response(err);
+            }
+            let body: HookDlqReplayRequest = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            if let Err(err) = body.validate() {
+                return error_response(err);
+            }
+            match consensus
+                .hooks()
+                .replay_dlq(consensus, &body.entry_id)
+                .await
+            {
+                Ok(record) => ok_json(&record),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/hooks/test" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_leader() {
+                return propose_error_response(err);
+            }
+            let body: HookTestRequest = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let check = HookIdRequest {
+                hook_id: body.hook_id.clone(),
+            };
+            if let Err(err) = check.validate() {
+                return error_response(err);
+            }
+            match consensus
+                .hooks()
+                .test_hook(consensus, &body.hook_id, body.event)
+                .await
+            {
+                Ok(record) => ok_json(&record),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/telemetry" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
+                return resp;
+            }
+            let body: TelemetryQueryRequest = match parse_optional_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match ops_ctrl::build_cluster_telemetry(consensus, body.window) {
+                Ok(summary) => ok_json(&summary),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/doctor" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            let consensus = consensus.clone();
+            run_blocking(
+                "doctor worker failed",
+                move || match ops_ctrl::build_doctor_report(&consensus) {
+                    Ok(report) => ok_json(&report),
+                    Err(err) => error_response(err),
+                },
+            )
+            .await
+        }
+        "/v1/ctrl/ops/preflight" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            let consensus = consensus.clone();
+            run_blocking(
+                "preflight worker failed",
+                move || match ops_ctrl::build_preflight_report(&consensus) {
+                    Ok(report) => ok_json(&report),
+                    Err(err) => error_response(err),
+                },
+            )
+            .await
+        }
+        "/v1/ctrl/ops/quotas/upsert" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "quota upsert worker failed",
+                move |peer, body: TenantQuota| handle_upsert_quota(&consensus, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/ops/quotas/list" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match consensus.store().list_tenant_quotas() {
+                Ok(quotas) => ok_json(&quotas),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/ilm/upsert" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "ilm upsert worker failed",
+                move |peer, body: IlmPolicy| handle_upsert_ilm(&consensus, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/ops/ilm/list" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match consensus.store().list_ilm_policies() {
+                Ok(policies) => ok_json(&policies),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/backups/schedule/upsert" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "backup schedule upsert worker failed",
+                move |peer, body: SnapshotSchedule| handle_upsert_schedule(&consensus, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/ops/backups/schedule/list" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match consensus.store().list_snapshot_schedules() {
+                Ok(schedules) => ok_json(&schedules),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/topology/plan" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match ops_ctrl::build_topology_plan(consensus) {
+                Ok(plan) => ok_json(&plan),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/upgrade/plan" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            let body: UpgradeTargetRequest = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            if let Err(err) = body.validate() {
+                return error_response(err);
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            match ops_ctrl::build_upgrade_plan(consensus, &body.target_version) {
+                Ok(plan) => ok_json(&plan),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/upgrade/verify" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "upgrade verify worker failed",
+                move |peer, body: UpgradeTargetRequest| {
+                    if let Err(err) = body.validate() {
+                        return error_response(err);
+                    }
+                    match ops_ctrl::verify_and_activate_upgrade(
+                        &consensus,
+                        &peer,
+                        &body.target_version,
+                    ) {
+                        Ok(report) => ok_json(&report),
+                        Err(err) => propose_error_response(err),
+                    }
+                },
+            )
+            .await
+        }
+        _ => error_json(404, "unknown controller ops API path"),
+    }
+}

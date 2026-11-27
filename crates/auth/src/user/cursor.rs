@@ -61,7 +61,7 @@ impl Authority {
         if bytes.len() != 12 + PAYLOAD + 16 {
             return Err(Error::InvalidArgument("invalid catalog cursor size"));
         }
-        let nonce = Nonce::assume_unique_for_key(bytes[..12].try_into().unwrap());
+        let nonce = Nonce::assume_unique_for_key(model::binary::read_bytes(&bytes[..12])?);
         let plain = self
             .cursor_key(cookie)?
             .open_in_place(
@@ -70,7 +70,7 @@ impl Authority {
                 &mut bytes[12..],
             )
             .map_err(|_| Error::InvalidArgument("catalog cursor expired or scope changed"))?;
-        let length = u16::from_be_bytes(plain[..2].try_into().unwrap()) as usize;
+        let length = model::binary::read_u16_be(&plain[..2])? as usize;
         if length > 4096 {
             return Err(Error::InvalidArgument("invalid cursor payload"));
         }

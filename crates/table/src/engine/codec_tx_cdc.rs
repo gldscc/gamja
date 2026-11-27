@@ -15,7 +15,7 @@ use contracts::table::{
     TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action,
     encode_item_into, encode_transact_action_into,
 };
-use model::{Error, Result};
+use model::{Error, Result, binary::ByteCursor};
 use volume::Snapshot;
 
 const LOCK_REC_MAGIC: &[u8; 6] = b"GJTL01";
@@ -91,50 +91,30 @@ impl PreparedTxRecord {
         if bytes.len() < HEADER_BYTES || &bytes[..6] != LOCK_REC_MAGIC {
             return Err(corrupt("invalid PreparedTxRecord header"));
         }
-        let tx_id = TransactId(bytes[6..22].try_into().unwrap());
+        let mut cur = ByteCursor::new(&bytes[6..]);
+        let tx_id = TransactId(cur.read_bytes::<16>()?);
         tx_id.validate()?;
-        let partition_id = PartitionId(u64::from_be_bytes(bytes[22..30].try_into().unwrap()));
+        let partition_id = PartitionId(cur.read_u64_be()?);
         partition_id.validate()?;
-        let table_id = TableId(u64::from_be_bytes(bytes[30..38].try_into().unwrap()));
+        let table_id = TableId(cur.read_u64_be()?);
         table_id.validate()?;
 
-        let mut pos = 38usize;
-        let row_len = read_bounded_len(bytes, &mut pos, MAX_LOCK_KEY_BYTES, "2pc row_key")?;
-        let row_key = bytes[pos..pos + row_len].to_vec();
-        pos += row_len;
+        let row_key = read_bounded_slice(&mut cur, MAX_LOCK_KEY_BYTES, "2pc row_key")?.to_vec();
+        let lock_key = read_bounded_slice(&mut cur, MAX_LOCK_KEY_BYTES, "2pc lock_key")?.to_vec();
 
-        let lock_len = read_bounded_len(bytes, &mut pos, MAX_LOCK_KEY_BYTES, "2pc lock_key")?;
-        let lock_key = bytes[pos..pos + lock_len].to_vec();
-        pos += lock_len;
-
-        let has_hash = *bytes
-            .get(pos)
-            .ok_or_else(|| corrupt("truncated 2pc expected_old_hash flag"))?;
-        pos += 1;
-        let expected_old_hash = match has_hash {
+        let expected_old_hash = match cur.read_u8()? {
             0 => None,
-            1 => {
-                if pos + 32 > bytes.len() {
-                    return Err(corrupt("truncated 2pc expected_old_hash"));
-                }
-                let hash: [u8; 32] = bytes[pos..pos + 32].try_into().unwrap();
-                pos += 32;
-                Some(hash)
-            }
+            1 => Some(cur.read_bytes::<32>()?),
             _ => return Err(corrupt("invalid 2pc expected_old_hash flag")),
         };
 
-        let act_len = read_bounded_len(
-            bytes,
-            &mut pos,
+        let act_slice = read_bounded_slice(
+            &mut cur,
             contracts::table::MAX_WIRE_FRAME_BYTES,
             "2pc action",
         )?;
-        let action = decode_transact_action(&bytes[pos..pos + act_len])?;
-        pos += act_len;
-        if pos != bytes.len() {
-            return Err(corrupt("trailing bytes in PreparedTxRecord"));
-        }
+        let action = decode_transact_action(act_slice)?;
+        cur.finish()?;
         Ok(Self {
             tx_id,
             partition_id,
@@ -147,18 +127,18 @@ impl PreparedTxRecord {
     }
 }
 
-fn read_bounded_len(bytes: &[u8], pos: &mut usize, max_len: usize, label: &str) -> Result<usize> {
-    if *pos + 4 > bytes.len() {
-        return Err(Error::Corruption(format!("truncated {label} length")));
-    }
-    let len = u32::from_be_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
-    *pos += 4;
-    if len > max_len || *pos + len > bytes.len() {
+fn read_bounded_slice<'a>(
+    cur: &mut ByteCursor<'a>,
+    max_len: usize,
+    label: &str,
+) -> Result<&'a [u8]> {
+    let len = cur.read_u32_be()? as usize;
+    if len > max_len {
         return Err(Error::Corruption(format!(
             "{label} length exceeds bound or payload"
         )));
     }
-    Ok(len)
+    cur.read_slice(len)
 }
 
 /// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage without double-copying.
@@ -237,54 +217,39 @@ pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
     if bytes.len() < 41 || &bytes[..6] != b"GJCD01" {
         return Err(corrupt("invalid CDC record magic"));
     }
-    let table_id = TableId(u64::from_be_bytes(bytes[6..14].try_into().unwrap()));
-    let partition_id = PartitionId(u64::from_be_bytes(bytes[14..22].try_into().unwrap()));
-    let sequence = u64::from_be_bytes(bytes[22..30].try_into().unwrap());
-    let timestamp_ms = u64::from_be_bytes(bytes[30..38].try_into().unwrap());
-    let kind = match bytes[38] {
+    let mut cur = ByteCursor::new(&bytes[6..]);
+    let table_id = TableId(cur.read_u64_be()?);
+    let partition_id = PartitionId(cur.read_u64_be()?);
+    let sequence = cur.read_u64_be()?;
+    let timestamp_ms = cur.read_u64_be()?;
+    let kind = match cur.read_u8()? {
         0 => CdcEventKind::Insert,
         1 => CdcEventKind::Modify,
         2 => CdcEventKind::Remove,
         _ => return Err(corrupt("invalid CDC event kind")),
     };
-    let mut pos = 39usize;
-    let pk_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-    pos += 2;
-    if pos + pk_len + 1 > bytes.len() {
-        return Err(corrupt("truncated CDC pk"));
-    }
-    let (pk, rem) = keys::decode_order_key(&bytes[pos..pos + pk_len])?;
+    let pk_len = cur.read_u16_be()? as usize;
+    let pk_slice = cur.read_slice(pk_len)?;
+    let (pk, rem) = keys::decode_order_key(pk_slice)?;
     if !rem.is_empty() {
         return Err(corrupt("trailing bytes in CDC pk"));
     }
-    pos += pk_len;
-    let has_sk = bytes[pos];
-    pos += 1;
-    let sk = match has_sk {
+    let sk = match cur.read_u8()? {
         0 => None,
         1 => {
-            if pos + 2 > bytes.len() {
-                return Err(corrupt("truncated CDC sk len"));
-            }
-            let sk_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-            pos += 2;
-            if pos + sk_len > bytes.len() {
-                return Err(corrupt("truncated CDC sk"));
-            }
-            let (sk_val, rem) = keys::decode_order_key(&bytes[pos..pos + sk_len])?;
+            let sk_len = cur.read_u16_be()? as usize;
+            let sk_slice = cur.read_slice(sk_len)?;
+            let (sk_val, rem) = keys::decode_order_key(sk_slice)?;
             if !rem.is_empty() {
                 return Err(corrupt("trailing bytes in CDC sk"));
             }
-            pos += sk_len;
             Some(sk_val)
         }
         _ => return Err(corrupt("invalid CDC sk flag")),
     };
-    let old_image = read_opt_item(bytes, &mut pos)?;
-    let new_image = read_opt_item(bytes, &mut pos)?;
-    if pos != bytes.len() {
-        return Err(corrupt("trailing bytes in CDC record"));
-    }
+    let old_image = read_opt_item(&mut cur)?;
+    let new_image = read_opt_item(&mut cur)?;
+    cur.finish()?;
     Ok(TableStreamRecord {
         table_id,
         partition_id,
@@ -314,25 +279,13 @@ fn write_opt_item(out: &mut Vec<u8>, item: Option<&Item>) -> Result<()> {
     Ok(())
 }
 
-fn read_opt_item(bytes: &[u8], pos: &mut usize) -> Result<Option<Item>> {
-    let tag = *bytes
-        .get(*pos)
-        .ok_or_else(|| corrupt("truncated CDC opt"))?;
-    *pos += 1;
-    match tag {
+fn read_opt_item(cur: &mut ByteCursor<'_>) -> Result<Option<Item>> {
+    match cur.read_u8()? {
         0 => Ok(None),
         1 => {
-            if *pos + 4 > bytes.len() {
-                return Err(corrupt("truncated CDC image length"));
-            }
-            let len = u32::from_be_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
-            *pos += 4;
-            if *pos + len > bytes.len() {
-                return Err(corrupt("truncated CDC image payload"));
-            }
-            let item = decode_item_bytes(&bytes[*pos..*pos + len])?;
-            *pos += len;
-            Ok(Some(item))
+            let len = cur.read_u32_be()? as usize;
+            let slice = cur.read_slice(len)?;
+            Ok(Some(decode_item_bytes(slice)?))
         }
         _ => Err(corrupt("invalid CDC opt tag")),
     }

@@ -253,8 +253,14 @@ impl State {
         };
         if record.grant != grant {
             verify_successor(&intent, &record.grant, &grant, lane)?;
-            if record.relocation.as_ref().unwrap().next.is_none() {
-                record.relocation.as_mut().unwrap().next = Some(grant.clone());
+            if record
+                .relocation
+                .as_ref()
+                .is_some_and(|relocation| relocation.next.is_none())
+            {
+                if let Some(relocation) = record.relocation.as_mut() {
+                    relocation.next = Some(grant.clone());
+                }
                 record.save(&path).map_err(status)?;
             }
             if matches!(

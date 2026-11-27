@@ -88,10 +88,14 @@ fn verify_raw_run(
     }
     let mut offset = 0;
     for (chunk, location) in chunks[..count].iter_mut().zip(locations) {
-        let location = location.unwrap();
+        let Some(location) = *location else {
+            return Ok(None);
+        };
         let end = offset + location.stored_bytes as usize;
         let stored = &raw[offset..end];
-        let payload = chunk.payload.as_ref().unwrap();
+        let Some(payload) = chunk.payload.as_ref() else {
+            return Ok(None);
+        };
         let equal = stored == payload.as_slice();
         // SharedRaw is the immutable ingress slice hashed into chunk.hash before publication.
         // Exact byte equality with that slice also verifies the stored digest.

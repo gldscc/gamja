@@ -1,0 +1,339 @@
+use super::{AutopilotEngine, AutopilotError};
+use crate::{
+    audit::AuditLog,
+    config::MAX_AGENT_STEPS,
+    policy::{
+        ActionTier, ApprovalCardStatus, HumanApprovalCard, PolicyDecision, PolicyGate,
+        ToolDefinition,
+    },
+    provider::{ChatMessage, ModelTier, ToolCall},
+    scrubber::{ScrubReport, scrub_json_value, scrub_outbound},
+};
+use std::sync::Arc;
+
+pub(super) struct LoopOutcome {
+    pub model_used: String,
+    pub escalated_to_deep: bool,
+    pub steps_taken: usize,
+    pub step_cap_reached: bool,
+    pub final_text: String,
+    pub executed_tier1: Vec<String>,
+    pub blocked_cards: Vec<HumanApprovalCard>,
+    pub rejected_forbidden_tools: Vec<String>,
+    pub scrub_report: ScrubReport,
+}
+
+impl AutopilotEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_llm_loop(
+        &mut self,
+        incident_id: Option<&str>,
+        system_prompt: &str,
+        user_prompt: &str,
+        tools: &[ToolDefinition],
+        initial_tier: ModelTier,
+        readonly_only: bool,
+        maintenance_active: bool,
+        now_ms: u64,
+    ) -> Result<LoopOutcome, AutopilotError> {
+        let max_steps = self
+            .client
+            .config()
+            .effective_max_steps()
+            .min(MAX_AGENT_STEPS);
+        let mut tier = initial_tier;
+        let mut escalated_to_deep = tier == ModelTier::Deep;
+        let mut messages = vec![
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(user_prompt),
+        ];
+        let mut ctx = LoopRunContext {
+            incident_id: incident_id.map(Arc::from),
+            evidence_summary: None,
+            user_prompt,
+            readonly_only,
+            maintenance_active,
+            now_ms,
+            executed_tier1: Vec::new(),
+            blocked_cards: Vec::new(),
+            rejected_forbidden_tools: Vec::new(),
+            total_scrub: ScrubReport::default(),
+        };
+        let mut steps_taken = 0;
+        let mut final_text = String::new();
+        let mut step_cap_reached = false;
+
+        while steps_taken < max_steps {
+            steps_taken += 1;
+            let actor = AuditLog::autopilot_actor(tier.model_name(self.client.config()));
+
+            let (resp, req_scrub) = self
+                .client
+                .chat_completion(tier, &messages, tools)
+                .await
+                .map_err(|e| AutopilotError::Provider(e.to_string()))?;
+            ctx.total_scrub.merge(&req_scrub);
+
+            let Some(choice) = resp.choices.into_iter().next() else {
+                return Err(AutopilotError::Provider(
+                    "LLM response contained zero choices".to_owned(),
+                ));
+            };
+
+            let assistant_msg = choice.message;
+            let has_calls = assistant_msg
+                .tool_calls
+                .as_ref()
+                .is_some_and(|c| !c.is_empty());
+
+            if !has_calls {
+                let content_ref = assistant_msg.content.as_deref().unwrap_or("");
+                if tier == ModelTier::Fast
+                    && requests_deep_escalation(content_ref)
+                    && steps_taken < max_steps
+                {
+                    tier = ModelTier::Deep;
+                    escalated_to_deep = true;
+                    self.audit.append(
+                        now_ms,
+                        actor,
+                        ActionTier::Tier0ReadOnly,
+                        "escalate_deep_rca",
+                        "escalated_to_deep",
+                    );
+                    messages.push(assistant_msg);
+                    messages.push(ChatMessage::user(
+                        "Escalated to deep RCA model. Provide final root-cause analysis and safe recommendation.",
+                    ));
+                    continue;
+                }
+                final_text = scrub_outbound(content_ref).sanitized;
+                break;
+            }
+
+            let calls = assistant_msg.tool_calls.clone().unwrap_or_default();
+            messages.push(assistant_msg);
+
+            for tc in calls {
+                if tc.function.name == "escalate_deep_rca" {
+                    tier = ModelTier::Deep;
+                    escalated_to_deep = true;
+                    self.audit.append(
+                        now_ms,
+                        actor.as_str(),
+                        ActionTier::Tier0ReadOnly,
+                        "escalate_deep_rca",
+                        "escalated_to_deep",
+                    );
+                    messages.push(ChatMessage::tool_result(
+                        tc.id,
+                        tc.function.name,
+                        r#"{"status":"escalated_to_deep"}"#,
+                    ));
+                    continue;
+                }
+                let result_msg = self.dispatch_tool_call(tc, &actor, &mut ctx).await;
+                messages.push(result_msg);
+            }
+
+            if steps_taken == max_steps {
+                step_cap_reached = true;
+                self.audit.append(
+                    now_ms,
+                    AuditLog::autopilot_actor(tier.model_name(self.client.config())),
+                    ActionTier::Tier0ReadOnly,
+                    "agent_loop",
+                    "step_cap_reached",
+                );
+                if final_text.is_empty() {
+                    final_text = "Autopilot stopped at maximum step cap (8 steps).".to_owned();
+                }
+            }
+        }
+
+        let model_used = tier.model_name(self.client.config()).to_owned();
+        Ok(LoopOutcome {
+            model_used,
+            escalated_to_deep,
+            steps_taken,
+            step_cap_reached,
+            final_text,
+            executed_tier1: ctx.executed_tier1,
+            blocked_cards: ctx.blocked_cards,
+            rejected_forbidden_tools: ctx.rejected_forbidden_tools,
+            scrub_report: ctx.total_scrub,
+        })
+    }
+
+    async fn dispatch_tool_call(
+        &mut self,
+        tc: ToolCall,
+        actor: &str,
+        ctx: &mut LoopRunContext<'_>,
+    ) -> ChatMessage {
+        let raw_name = tc.function.name;
+        let parsed_args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+            .unwrap_or_else(|_| serde_json::json!({ "raw": tc.function.arguments }));
+        let decision = PolicyGate::evaluate(&raw_name, &parsed_args, ctx.maintenance_active);
+
+        let payload = match decision {
+            PolicyDecision::ForbiddenDataRead { tool_name, reason } => {
+                ctx.rejected_forbidden_tools.push(tool_name.clone());
+                self.audit.append(
+                    ctx.now_ms,
+                    actor,
+                    ActionTier::Tier0ReadOnly,
+                    tool_name,
+                    "rejected_forbidden_tool",
+                );
+                serde_json::json!({ "error": "forbidden_data_read", "reason": reason }).to_string()
+            }
+            PolicyDecision::ExecuteTier0(t0) => {
+                let res = self.backend.execute_tier0(&t0).await;
+                let (status, payload) = match res {
+                    Ok(val) => {
+                        let (scrubbed, r) = scrub_json_value(&val);
+                        ctx.total_scrub.merge(&r);
+                        ("executed", scrubbed.to_string())
+                    }
+                    Err(e) => (
+                        "backend_error",
+                        serde_json::json!({ "error": e }).to_string(),
+                    ),
+                };
+                self.audit.append(
+                    ctx.now_ms,
+                    actor,
+                    ActionTier::Tier0ReadOnly,
+                    t0.name(),
+                    status,
+                );
+                payload
+            }
+            PolicyDecision::ExecuteTier1(t1) if ctx.readonly_only => {
+                self.audit.append(
+                    ctx.now_ms,
+                    actor,
+                    ActionTier::Tier1SafeAutonomous,
+                    t1.name(),
+                    "rejected_readonly_mode",
+                );
+                r#"{"error":"read_only_mode"}"#.to_owned()
+            }
+            PolicyDecision::ExecuteTier1(t1) => {
+                let action_name = t1.name();
+                let res = self.backend.execute_tier1(&t1).await;
+                let (status, payload) = match res {
+                    Ok(val) => {
+                        ctx.executed_tier1.push(action_name.to_owned());
+                        let (scrubbed, r) = scrub_json_value(&val);
+                        ctx.total_scrub.merge(&r);
+                        ("executed", scrubbed.to_string())
+                    }
+                    Err(e) => (
+                        "backend_error",
+                        serde_json::json!({ "error": e }).to_string(),
+                    ),
+                };
+                self.audit.append(
+                    ctx.now_ms,
+                    actor,
+                    ActionTier::Tier1SafeAutonomous,
+                    action_name,
+                    status,
+                );
+                payload
+            }
+            PolicyDecision::SuppressedByMaintenance {
+                action_name,
+                reason,
+            } => {
+                self.audit.append(
+                    ctx.now_ms,
+                    actor,
+                    ActionTier::Tier1SafeAutonomous,
+                    action_name,
+                    "suppressed_maintenance",
+                );
+                serde_json::json!({ "status": "suppressed_maintenance", "reason": reason })
+                    .to_string()
+            }
+            PolicyDecision::DeniedBounds {
+                action_name,
+                reason,
+            } => {
+                self.audit.append(
+                    ctx.now_ms,
+                    actor,
+                    ActionTier::Tier1SafeAutonomous,
+                    action_name,
+                    "denied_bounds",
+                );
+                serde_json::json!({ "error": "denied_bounds", "reason": reason }).to_string()
+            }
+            PolicyDecision::RequiresHumanApproval {
+                action,
+                blast_radius,
+                rollback_hint,
+            } => {
+                let card_id = format!("card-{:06}", self.next_card_seq);
+                self.next_card_seq += 1;
+                let action_name = action.name().to_owned();
+                let summary = ctx
+                    .evidence_summary
+                    .get_or_insert_with(|| Arc::from(scrub_outbound(ctx.user_prompt).sanitized));
+                let card = HumanApprovalCard {
+                    card_id: card_id.clone(),
+                    incident_id: ctx.incident_id.as_deref().map(str::to_owned),
+                    action,
+                    action_name: action_name.clone(),
+                    blast_radius,
+                    rollback_hint,
+                    evidence_summary: summary.as_ref().to_owned(),
+                    status: ApprovalCardStatus::Pending,
+                    created_at_ms: ctx.now_ms,
+                    decided_at_ms: None,
+                    decided_by: None,
+                    decision_reason: None,
+                };
+                self.cards.push(card.clone());
+                ctx.blocked_cards.push(card);
+                self.audit.append(
+                    ctx.now_ms,
+                    actor,
+                    ActionTier::Tier2HumanApprovalRequired,
+                    action_name,
+                    "blocked_requires_human_approval",
+                );
+                serde_json::json!({
+                    "status": "blocked_requires_human_approval",
+                    "card_id": card_id,
+                    "message": "Tier-2 or unrecognized action blocked; queued for human approval."
+                })
+                .to_string()
+            }
+        };
+
+        ChatMessage::tool_result(tc.id, raw_name, payload)
+    }
+}
+
+struct LoopRunContext<'a> {
+    incident_id: Option<Arc<str>>,
+    evidence_summary: Option<Arc<str>>,
+    user_prompt: &'a str,
+    readonly_only: bool,
+    maintenance_active: bool,
+    now_ms: u64,
+    executed_tier1: Vec<String>,
+    blocked_cards: Vec<HumanApprovalCard>,
+    rejected_forbidden_tools: Vec<String>,
+    total_scrub: ScrubReport,
+}
+
+fn requests_deep_escalation(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    lower.contains("escalate_deep_rca")
+        || lower.contains("\"needs_deep_rca\":true")
+        || lower.contains("\"needs_deep_rca\": true")
+}

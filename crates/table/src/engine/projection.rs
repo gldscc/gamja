@@ -17,7 +17,7 @@ use contracts::table::{
     Projection, TableId, TableKey, TableSchema, TableStreamRecord,
 };
 use model::{Error, Result};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// Reads a `TableSchema` from an active `TableWriteTx`.
 pub fn load_schema_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableSchema> {
@@ -143,7 +143,7 @@ pub fn apply_item_transition(
     if emit_cdc {
         let seq_key = keys::meta_key(table_id, b"cdc_seq")?;
         let cur_seq = match tx.get(&seq_key)? {
-            Some(b) if b.len() == 8 => u64::from_be_bytes(b.as_slice().try_into().unwrap()),
+            Some(b) if b.len() == 8 => model::binary::read_u64_be(b.as_slice())?,
             Some(_) => return Err(corrupt("invalid cdc_seq metadata length")),
             None => 0,
         };
@@ -226,11 +226,17 @@ fn extract_lsi_sk(item: &Item, lsi: &LocalSecondaryIndex) -> Result<Option<KeySc
     }
 }
 
-fn project_lsi_item(item: &Item, schema: &TableSchema, lsi: &LocalSecondaryIndex) -> Item {
+fn project_lsi_item<'a>(
+    item: &'a Item,
+    schema: &TableSchema,
+    lsi: &LocalSecondaryIndex,
+) -> Cow<'a, Item> {
     match &lsi.projection {
-        Projection::All => item.clone(),
-        Projection::KeysOnly => copy_attrs(item, key_attr_names(schema, lsi, &[])),
-        Projection::Include(extra) => copy_attrs(item, key_attr_names(schema, lsi, extra)),
+        Projection::All => Cow::Borrowed(item),
+        Projection::KeysOnly => Cow::Owned(copy_attrs(item, key_attr_names(schema, lsi, &[]))),
+        Projection::Include(extra) => {
+            Cow::Owned(copy_attrs(item, key_attr_names(schema, lsi, extra)))
+        }
     }
 }
 

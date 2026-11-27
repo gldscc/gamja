@@ -8,9 +8,10 @@ pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirectoryEn
     let name = std::str::from_utf8(&key[8..])
         .map_err(|_| corrupt("invalid directory name"))?
         .to_owned();
+    let mut cursor = ::model::binary::ByteCursor::new(value);
     Ok(DirectoryEntry {
-        inode: u64::from_be_bytes(value[..8].try_into().unwrap()),
-        cookie: u64::from_be_bytes(value[8..].try_into().unwrap()),
+        inode: cursor.read_u64_be()?,
+        cookie: cursor.read_u64_be()?,
         name,
     })
 }
@@ -91,7 +92,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if b.len() != 16 {
             return Err(corrupt("invalid directory entry"));
         }
-        Ok(u64::from_be_bytes(b[..8].try_into().unwrap()))
+        Ok(::model::binary::read_u64_be(&b[..8])?)
     }
     pub fn readdir(&self, inode: u64, after: u64, limit: usize) -> Result<DirectoryPage> {
         self.require_approval_healthy()?;
@@ -120,9 +121,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             if b.len() != 16 || v.value().len() < 9 || v.value().len() > 263 {
                 return Err(corrupt("invalid directory cookie"));
             }
-            let cookie = u64::from_be_bytes(b[8..].try_into().unwrap());
+            let cookie = ::model::binary::read_u64_be(&b[8..])?;
             let data = v.value();
-            let child = u64::from_be_bytes(data[..8].try_into().unwrap());
+            let child = ::model::binary::read_u64_be(&data[..8])?;
             let name = std::str::from_utf8(&data[8..])
                 .map_err(|_| corrupt("invalid directory name"))?
                 .to_owned();

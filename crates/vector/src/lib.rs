@@ -18,7 +18,7 @@ pub mod spfresh;
 #[cfg(test)]
 mod tests;
 
-pub use fastscan::{FastScanBlock32, QueryLut4};
+pub use fastscan::{AlignedBlock32, FastScanBlock32, QueryLut4};
 pub use fwht::FwhtRotator;
 pub use kmeans::{KmeansConfig, KmeansModel, train_kmeans};
 pub use model::{Error, Result};

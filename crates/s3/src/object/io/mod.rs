@@ -164,7 +164,11 @@ impl Gateway {
             )?;
             spool.reserve_output(length)?;
             let mut writer = LimitedWriter {
-                inner: spool.file.as_mut().unwrap().as_file_mut(),
+                inner: spool
+                    .file
+                    .as_mut()
+                    .ok_or_else(|| s3s::s3_error!(InternalError, "Missing download spool"))?
+                    .as_file_mut(),
                 remaining: length,
             };
             state

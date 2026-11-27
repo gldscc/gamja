@@ -1,7 +1,7 @@
 //! Format shared by existing durable route publishers. A witness and its exact
 //! route bytes are installed atomically after the owner's fence/copy proof.
 use contracts::{StateCondition, StateMutation, StateStore};
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, binary::ByteCursor};
 
 const PREFIX: &str = "published-owner/";
 
@@ -39,13 +39,22 @@ impl PublishedOwner {
     pub fn decode(route: &[u8], record: &[u8]) -> Result<Self> {
         let invalid =
             || Error::Corruption("owner publication differs from its durable route".into());
-        if record.len() != 73 || record[0] != 1 || record[41..] != ChunkId::from_bytes(route).0 {
+        if record.len() != 73 {
             return Err(invalid());
         }
-        let source = record[1..17].try_into().expect("validated witness");
-        let destination = record[17..33].try_into().expect("validated witness");
-        let epoch = u64::from_be_bytes(record[33..41].try_into().expect("validated witness"));
-        if source == [0; 16] || destination == [0; 16] || epoch <= 1 {
+        let mut cursor = ByteCursor::new(record);
+        let version = cursor.read_u8().map_err(|_| invalid())?;
+        let source = cursor.read_bytes::<16>().map_err(|_| invalid())?;
+        let destination = cursor.read_bytes::<16>().map_err(|_| invalid())?;
+        let epoch = cursor.read_u64_be().map_err(|_| invalid())?;
+        let route_hash = cursor.read_bytes::<32>().map_err(|_| invalid())?;
+        cursor.finish().map_err(|_| invalid())?;
+        if version != 1
+            || route_hash != ChunkId::from_bytes(route).0
+            || source == [0; 16]
+            || destination == [0; 16]
+            || epoch <= 1
+        {
             return Err(invalid());
         }
         Ok(Self {

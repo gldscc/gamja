@@ -7,6 +7,11 @@ use crate::{Error, Result, simd};
 /// Number of vectors packed into a single transposed FastScan block.
 pub const FASTSCAN_BLOCK_LANES: usize = 32;
 
+/// 32-byte aligned transposed FastScan32 code slice for zero-split SIMD loads.
+#[repr(C, align(32))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AlignedBlock32(pub [u8; FASTSCAN_BLOCK_LANES]);
+
 /// Transposed 4-bit code block storing up to 32 vectors across `padded_dim` dimensions.
 ///
 /// For each dimension pair `p in 0..(padded_dim / 2)`, stores 32 bytes where byte `v`
@@ -15,7 +20,7 @@ pub const FASTSCAN_BLOCK_LANES: usize = 32;
 #[derive(Debug, Clone)]
 pub struct FastScanBlock32 {
     padded_dim: usize,
-    data: Vec<u8>,
+    blocks: Vec<AlignedBlock32>,
 }
 
 impl FastScanBlock32 {
@@ -34,7 +39,7 @@ impl FastScanBlock32 {
         }
         Ok(Self {
             padded_dim,
-            data: vec![0u8; Self::block_bytes(padded_dim)],
+            blocks: vec![AlignedBlock32::default(); padded_dim / 2],
         })
     }
 
@@ -46,32 +51,54 @@ impl FastScanBlock32 {
 
     /// Zeros all packed code bytes in this block.
     pub fn clear(&mut self) {
-        self.data.fill(0);
+        self.blocks.fill(AlignedBlock32::default());
     }
 
-    /// Returns the packed transposed byte slice.
+    /// Returns the 32-byte-aligned packed transposed blocks (one per dimension pair).
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.data
+    pub fn as_blocks(&self) -> &[AlignedBlock32] {
+        &self.blocks
     }
 
-    /// Returns the mutable packed transposed byte slice.
+    /// Returns the mutable 32-byte-aligned packed transposed blocks.
     #[inline]
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.data
+    pub fn as_blocks_mut(&mut self) -> &mut [AlignedBlock32] {
+        &mut self.blocks
+    }
+
+    /// Copies serialized transposed block bytes (`len == block_bytes(self.padded_dim)`) into `self`.
+    pub fn copy_from_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != Self::block_bytes(self.padded_dim) {
+            return Err(Error::InvalidArgument(
+                "FastScanBlock32 source bytes length mismatch",
+            ));
+        }
+        let (chunks, _) = bytes.as_chunks::<FASTSCAN_BLOCK_LANES>();
+        for (dst, chunk) in self.blocks.iter_mut().zip(chunks.iter()) {
+            dst.0.copy_from_slice(chunk);
+        }
+        Ok(())
+    }
+
+    /// Appends the serialized transposed block bytes into `out`.
+    pub fn write_bytes_to(&self, out: &mut Vec<u8>) {
+        out.reserve(Self::block_bytes(self.padded_dim));
+        for block in &self.blocks {
+            out.extend_from_slice(&block.0);
+        }
     }
 
     /// Packs a single vector's nibble-packed 4-bit code (`len == padded_dim / 2`) into `lane`.
     pub fn pack_vector(&mut self, lane: usize, per_vec_code: &[u8]) -> Result<()> {
-        pack_vector_into_block(&mut self.data, self.padded_dim, lane, per_vec_code)
+        pack_vector_into_blocks(&mut self.blocks, self.padded_dim, lane, per_vec_code)
     }
 
-    /// Packs `count <= 32` contiguous per-vector codes into `dst_block`, zeroing unused lanes.
+    /// Packs `count <= 32` contiguous per-vector codes into `dst_blocks`, zeroing unused lanes.
     pub fn pack_from_codes(
         codes_flat: &[u8],
         count: usize,
         padded_dim: usize,
-        dst_block: &mut [u8],
+        dst_blocks: &mut [AlignedBlock32],
     ) -> Result<()> {
         if padded_dim < 2 || !padded_dim.is_multiple_of(2) {
             return Err(Error::InvalidArgument(
@@ -89,16 +116,16 @@ impl FastScanBlock32 {
                 "FastScanBlock32 source codes length mismatch",
             ));
         }
-        if dst_block.len() != Self::block_bytes(padded_dim) {
+        if dst_blocks.len() != code_bytes {
             return Err(Error::InvalidArgument(
                 "FastScanBlock32 destination buffer length mismatch",
             ));
         }
-        dst_block.fill(0);
+        dst_blocks.fill(AlignedBlock32::default());
         for lane in 0..count {
             let src = &codes_flat[lane * code_bytes..(lane + 1) * code_bytes];
-            for (pair, &byte) in src.iter().enumerate() {
-                dst_block[pair * FASTSCAN_BLOCK_LANES + lane] = byte;
+            for (dst, &byte) in dst_blocks.iter_mut().zip(src.iter()) {
+                dst.0[lane] = byte;
             }
         }
         Ok(())
@@ -107,13 +134,13 @@ impl FastScanBlock32 {
     /// Accumulates quantized 4-bit LUT dot sums across all 32 vector lanes into `out_u32`.
     #[inline]
     pub fn accumulate(&self, query_lut: &QueryLut4, out_u32: &mut [u32; FASTSCAN_BLOCK_LANES]) {
-        simd::fastscan32_accumulate(&self.data, query_lut.luts(), out_u32);
+        simd::fastscan32_accumulate_blocks(&self.blocks, query_lut.luts(), out_u32);
     }
 }
 
-/// Packs one per-vector code (`len == padded_dim / 2`) into `lane` of a raw `FastScanBlock32` buffer.
-pub(crate) fn pack_vector_into_block(
-    dst_block: &mut [u8],
+/// Packs one per-vector code (`len == padded_dim / 2`) into `lane` of aligned `FastScanBlock32` blocks.
+pub(crate) fn pack_vector_into_blocks(
+    dst_blocks: &mut [AlignedBlock32],
     padded_dim: usize,
     lane: usize,
     per_vec_code: &[u8],
@@ -122,15 +149,13 @@ pub(crate) fn pack_vector_into_block(
         return Err(Error::InvalidArgument("FastScanBlock32 lane out of bounds"));
     }
     let code_bytes = padded_dim / 2;
-    if per_vec_code.len() != code_bytes
-        || dst_block.len() != FastScanBlock32::block_bytes(padded_dim)
-    {
+    if per_vec_code.len() != code_bytes || dst_blocks.len() != code_bytes {
         return Err(Error::InvalidArgument(
             "FastScanBlock32 pack buffer length mismatch",
         ));
     }
-    for (pair, &byte) in per_vec_code.iter().enumerate() {
-        dst_block[pair * FASTSCAN_BLOCK_LANES + lane] = byte;
+    for (dst, &byte) in dst_blocks.iter_mut().zip(per_vec_code.iter()) {
+        dst.0[lane] = byte;
     }
     Ok(())
 }
@@ -223,5 +248,19 @@ impl QueryLut4 {
     pub fn estimate_dot(&self, acc_u32: u32, scale: f32, offset: f32) -> f32 {
         let sum_qk = self.lut_bias + self.lut_scale * (acc_u32 as f32);
         offset * self.sum_q + scale * sum_qk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, size_of};
+
+    #[test]
+    fn aligned_block32_layout_is_exact() {
+        assert_eq!(size_of::<AlignedBlock32>(), 32);
+        assert_eq!(align_of::<AlignedBlock32>(), 32);
+        let block = FastScanBlock32::new(128).unwrap();
+        assert_eq!(block.as_blocks().as_ptr().align_offset(32), 0);
     }
 }

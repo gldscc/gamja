@@ -18,7 +18,7 @@ use contracts::table::{
     UpdateItemReq, UpdateItemResp,
 };
 use model::{Error, Result};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 impl TableEngine {
     pub(crate) fn put_item_impl(&self, req: &PutItemReq) -> Result<PutItemResp> {
@@ -273,10 +273,12 @@ impl TableEngine {
                 let schema = load_schema_tx(tx, table_ops.table_id)?;
                 for op in &table_ops.ops {
                     let key = match op {
-                        BatchWriteOp::Put(item) => TableKey::from_item(item, &schema.key_schema)?,
+                        BatchWriteOp::Put(item) => {
+                            Cow::Owned(TableKey::from_item(item, &schema.key_schema)?)
+                        }
                         BatchWriteOp::Delete(key) => {
                             validate_key_against_schema(key, &schema.key_schema)?;
-                            key.clone()
+                            Cow::Borrowed(key)
                         }
                     };
                     let r_key = keys::row_key(table_ops.table_id, &key)?;

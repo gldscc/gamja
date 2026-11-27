@@ -164,9 +164,10 @@ fn parse_roots(pem: &[u8]) -> Result<RootCertStore> {
 }
 
 pub(crate) fn writer_id(certificate_der: &[u8]) -> [u8; 16] {
-    blake3::hash(certificate_der).as_bytes()[..16]
-        .try_into()
-        .unwrap()
+    let hash = blake3::hash(certificate_der);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hash.as_bytes()[..16]);
+    out
 }
 
 /// Derive the writer identity from the leaf certificate presented to a block owner.

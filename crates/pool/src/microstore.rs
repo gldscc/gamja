@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::Pool;
-use model::{DatasetId, Error, Result};
+use model::{CachePadded, DatasetId, Error, Result};
 use placement::MediaClass;
 use std::{
     collections::BTreeSet,
@@ -109,10 +109,10 @@ pub struct MicroStoreShard {
 /// Consistent BLAKE3 router across physical-disk-backed [`MicroStoreShard`] instances with
 /// live hot-disk addition.
 pub struct MicroStoreRouter {
-    shards: RwLock<Arc<Vec<Arc<MicroStoreShard>>>>,
+    shards: CachePadded<RwLock<Arc<Vec<Arc<MicroStoreShard>>>>>,
     config: MicroStoreConfig,
     image_capacity: u64,
-    next_shard_id: AtomicU32,
+    next_shard_id: CachePadded<AtomicU32>,
     registered_disks: Mutex<BTreeSet<String>>,
     add_lock: Mutex<()>,
 }
@@ -141,20 +141,21 @@ impl MicroStoreRouter {
 
         for disk in disks {
             validate_disk_spec(&disk)?;
-            if !seen_disks.insert(disk.disk_id.clone()) {
+            if seen_disks.contains(&disk.disk_id) {
                 return Err(Error::InvalidArgument(
                     "duplicate disk_id in MicroStoreRouter::open",
                 ));
             }
-            let opened = open_disk_shards(&config, &disk, image_capacity, &mut next_id)?;
+            seen_disks.insert(disk.disk_id.clone());
+            let opened = open_disk_shards(&config, disk, image_capacity, &mut next_id)?;
             initial_shards.extend(opened);
         }
 
         Ok(Self {
-            shards: RwLock::new(Arc::new(initial_shards)),
+            shards: CachePadded::new(RwLock::new(Arc::new(initial_shards))),
             config,
             image_capacity,
-            next_shard_id: AtomicU32::new(next_id),
+            next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
             registered_disks: Mutex::new(seen_disks),
             add_lock: Mutex::new(()),
         })
@@ -203,9 +204,10 @@ impl MicroStoreRouter {
         }
 
         let mut candidate_next_id = self.next_shard_id.load(Ordering::Acquire);
+        let disk_id = disk.disk_id.clone();
         let new_shards = open_disk_shards(
             &self.config,
-            &disk,
+            disk,
             self.image_capacity,
             &mut candidate_next_id,
         )?;
@@ -215,7 +217,7 @@ impl MicroStoreRouter {
             let mut registered = self.registered_disks.lock().map_err(|_| {
                 Error::OutcomeUnknown("micro-store disk registry lock poisoned".into())
             })?;
-            registered.insert(disk.disk_id);
+            registered.insert(disk_id);
         }
 
         // Swap the live Arc<Vec<...>> atomically after all disk I/O has completed.
@@ -233,24 +235,25 @@ impl MicroStoreRouter {
     }
 
     fn route_with_domain(&self, domain: &[u8], key: &[u8]) -> Arc<MicroStoreShard> {
-        let snapshot = self.shards();
-        debug_assert!(!snapshot.is_empty());
+        let shards = self.shards.read().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(!shards.is_empty());
         let mut best_idx = 0usize;
         let mut best_score = (0u64, 0u32);
-        for (idx, shard) in snapshot.iter().enumerate() {
+        for (idx, shard) in shards.iter().enumerate() {
             let mut hasher = blake3::Hasher::new();
             hasher.update(domain);
             hasher.update(&shard.shard_id.to_be_bytes());
             hasher.update(key);
             let digest = hasher.finalize();
-            let score = u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap());
+            let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *digest.as_bytes();
+            let score = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
             let rank = (score, shard.shard_id);
             if idx == 0 || rank > best_score {
                 best_score = rank;
                 best_idx = idx;
             }
         }
-        snapshot[best_idx].clone()
+        Arc::clone(&shards[best_idx])
     }
 }
 
@@ -278,24 +281,26 @@ fn validate_disk_spec(disk: &DiskSpec) -> Result<()> {
 
 fn open_disk_shards(
     config: &MicroStoreConfig,
-    disk: &DiskSpec,
+    disk: DiskSpec,
     image_capacity: u64,
     next_shard_id: &mut u32,
 ) -> Result<Vec<Arc<MicroStoreShard>>> {
-    let count = config.shard_count_for(disk)?;
+    let count = config.shard_count_for(&disk)?;
     let mut created = Vec::with_capacity(count);
     let mut id_cursor = *next_shard_id;
+    let media_class = disk.media_class;
+    let disk_id = disk.disk_id;
 
     let disk_approval_root = if let Some(root) = &config.approval_root {
         fs::create_dir_all(root)?;
-        let disk_dir = root.join(&disk.disk_id);
+        let disk_dir = root.join(&disk_id);
         fs::create_dir_all(&disk_dir)?;
         Some(disk_dir)
     } else {
         None
     };
 
-    let targets = resolve_shard_targets(disk, count)?;
+    let targets = resolve_shard_targets(disk.control_path, disk.devices, count)?;
     for (local_idx, paths) in targets.into_iter().enumerate() {
         let shard_id = id_cursor;
         id_cursor = id_cursor.checked_add(1).ok_or(Error::ResourceExhausted(
@@ -316,8 +321,8 @@ fn open_disk_shards(
         let store = pool.raw_store();
         created.push(Arc::new(MicroStoreShard {
             shard_id,
-            disk_id: disk.disk_id.clone(),
-            media_class: disk.media_class,
+            disk_id: disk_id.clone(),
+            media_class,
             store,
             pool,
         }));
@@ -327,39 +332,43 @@ fn open_disk_shards(
     Ok(created)
 }
 
-fn resolve_shard_targets(disk: &DiskSpec, count: usize) -> Result<Vec<Vec<PathBuf>>> {
+fn resolve_shard_targets(
+    control_path: PathBuf,
+    devices: Vec<PathBuf>,
+    count: usize,
+) -> Result<Vec<Vec<PathBuf>>> {
     if count == 1 {
-        let meta = fs::symlink_metadata(&disk.control_path);
+        let meta = fs::symlink_metadata(&control_path);
         match meta {
             Ok(m) if m.is_dir() => {
-                let shard_dir = disk.control_path.join("shard-000");
+                let shard_dir = control_path.join("shard-000");
                 fs::create_dir_all(&shard_dir)?;
                 return Ok(vec![vec![shard_dir.join("pool.img")]]);
             }
             Ok(_) | Err(_) => {
-                if disk.devices.is_empty() {
-                    return Ok(vec![vec![disk.control_path.clone()]]);
+                if devices.is_empty() {
+                    return Ok(vec![vec![control_path]]);
                 }
-                return Ok(vec![disk.devices.clone()]);
+                return Ok(vec![devices]);
             }
         }
     }
 
     // Multi-shard disk (NVMe / SSD with K > 1):
     // 1. If caller supplied K distinct backing device paths in `disk.devices`, bind 1:1.
-    if disk.devices.len() == count {
-        let unique: BTreeSet<&PathBuf> = disk.devices.iter().collect();
+    if devices.len() == count {
+        let unique: BTreeSet<&PathBuf> = devices.iter().collect();
         if unique.len() == count {
-            return Ok(disk.devices.iter().map(|p| vec![p.clone()]).collect());
+            return Ok(devices.into_iter().map(|p| vec![p]).collect());
         }
     }
 
     // 2. Otherwise provision K independent shard directories/images under `control_path`
     // (or `<control_path>.shards` when `control_path` is an existing regular file).
-    let base_dir = match fs::symlink_metadata(&disk.control_path) {
-        Ok(m) if m.is_dir() => disk.control_path.clone(),
+    let base_dir = match fs::symlink_metadata(&control_path) {
+        Ok(m) if m.is_dir() => control_path,
         Ok(m) if m.is_file() => {
-            let mut os = disk.control_path.as_os_str().to_os_string();
+            let mut os = control_path.into_os_string();
             os.push(".shards");
             PathBuf::from(os)
         }
@@ -368,7 +377,7 @@ fn resolve_shard_targets(disk: &DiskSpec, count: usize) -> Result<Vec<Vec<PathBu
                 "multi-shard raw block disk requires K distinct device paths or a mounted directory",
             ));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => disk.control_path.clone(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => control_path,
         Err(err) => return Err(err.into()),
     };
 

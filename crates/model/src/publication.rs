@@ -94,62 +94,57 @@ pub fn encode_publication_result(object: &ObjectInfo) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 pub const MAX_PUBLICATION_RESULT_BYTES: usize = 256 + 4096 + MAX_APPLICATION_METADATA_BYTES;
-pub fn decode_publication_result(mut bytes: &[u8]) -> Result<ObjectInfo> {
+pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
     fn corrupt() -> Error {
         Error::Corruption("invalid publication result".into())
     }
-    fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
-        if bytes.len() < N {
-            return Err(corrupt());
-        }
-        let (head, rest) = bytes.split_at(N);
-        *bytes = rest;
-        Ok(head.try_into().unwrap())
-    }
-    if bytes.len() > MAX_PUBLICATION_RESULT_BYTES || take::<1>(&mut bytes)? != [1] {
+    if bytes.len() > MAX_PUBLICATION_RESULT_BYTES {
         return Err(corrupt());
     }
-    let dataset_id = DatasetId(u64::from_be_bytes(take(&mut bytes)?));
-    let length = u16::from_be_bytes(take(&mut bytes)?) as usize;
-    if length == 0 || length > 4096 || bytes.len() < length {
+    let mut cursor = crate::binary::ByteCursor::new(bytes);
+    if cursor.read_u8()? != 1 {
         return Err(corrupt());
     }
-    let key = std::str::from_utf8(&bytes[..length])
-        .map_err(|_| corrupt())?
-        .to_owned();
-    bytes = &bytes[length..];
-    let generation = u64::from_be_bytes(take(&mut bytes)?);
-    let size = u64::from_be_bytes(take(&mut bytes)?);
-    let version = ObjectVersion(take(&mut bytes)?);
-    let content_hash = match take::<1>(&mut bytes)?[0] {
+    let dataset_id = DatasetId(cursor.read_u64_be()?);
+    let length = cursor.read_u16_be()? as usize;
+    if length == 0 || length > 4096 {
+        return Err(corrupt());
+    }
+    let key = cursor.read_str(length)?.to_owned();
+    let generation = cursor.read_u64_be()?;
+    let size = cursor.read_u64_be()?;
+    let version = ObjectVersion(cursor.read_bytes()?);
+    let content_hash = match cursor.read_u8()? {
         0 => None,
-        1 => Some(ChunkId(take(&mut bytes)?)),
+        1 => Some(ChunkId(cursor.read_bytes()?)),
         _ => return Err(corrupt()),
     };
-    let reference = match take::<1>(&mut bytes)?[0] {
+    let reference = match cursor.read_u8()? {
         0 => ObjectReference::Blob(PreparedReceipt {
-            dataset_id: DatasetId(u64::from_be_bytes(take(&mut bytes)?)),
-            operation_id: OperationId(u128::from_be_bytes(take(&mut bytes)?)),
-            content_hash: ChunkId(take(&mut bytes)?),
-            logical_bytes: u64::from_be_bytes(take(&mut bytes)?),
+            dataset_id: DatasetId(cursor.read_u64_be()?),
+            operation_id: OperationId(cursor.read_u128_be()?),
+            content_hash: ChunkId(cursor.read_bytes()?),
+            logical_bytes: cursor.read_u64_be()?,
         }),
         1 => ObjectReference::File(FileReference {
-            export_id: take(&mut bytes)?,
-            inode: u64::from_be_bytes(take(&mut bytes)?),
-            generation: u64::from_be_bytes(take(&mut bytes)?),
-            change: u64::from_be_bytes(take(&mut bytes)?),
+            export_id: cursor.read_bytes()?,
+            inode: cursor.read_u64_be()?,
+            generation: cursor.read_u64_be()?,
+            change: cursor.read_u64_be()?,
         }),
         _ => return Err(corrupt()),
     };
-    let modified = match take::<1>(&mut bytes)?[0] {
+    let modified = match cursor.read_u8()? {
         0 => None,
-        1 => Some(u64::from_be_bytes(take(&mut bytes)?)),
+        1 => Some(cursor.read_u64_be()?),
         _ => return Err(corrupt()),
     };
-    let length = u32::from_be_bytes(take(&mut bytes)?) as usize;
-    if length > MAX_APPLICATION_METADATA_BYTES || bytes.len() != length {
+    let length = cursor.read_u32_be()? as usize;
+    if length > MAX_APPLICATION_METADATA_BYTES {
         return Err(corrupt());
     }
+    let metadata = cursor.read_slice(length)?.to_vec();
+    cursor.finish()?;
     let mut object = match reference {
         ObjectReference::Blob(receipt) => ObjectInfo::from_blob(
             CommittedObject {
@@ -158,7 +153,7 @@ pub fn decode_publication_result(mut bytes: &[u8]) -> Result<ObjectInfo> {
                 generation,
                 receipt,
             },
-            bytes.to_vec(),
+            metadata,
         )?,
         ObjectReference::File(file) => ObjectInfo::from_file(
             dataset_id,
@@ -166,7 +161,7 @@ pub fn decode_publication_result(mut bytes: &[u8]) -> Result<ObjectInfo> {
             file,
             size,
             content_hash,
-            bytes.to_vec(),
+            metadata,
             modified,
         )?,
     };

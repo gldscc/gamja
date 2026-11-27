@@ -138,14 +138,15 @@ fn response(status: u16, text: impl Into<Bytes>) -> auth::webdav::Reply {
             .map_err(|e| match e {})
             .boxed_unsync(),
     );
-    *r.status_mut() = http::StatusCode::from_u16(status).unwrap();
+    *r.status_mut() =
+        http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
     r.headers_mut().insert(
         "content-security-policy",
-        "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
-            .parse()
-            .unwrap(),
+        http::HeaderValue::from_static(
+            "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
     );
     r.headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
+        .insert("cache-control", http::HeaderValue::from_static("no-store"));
     r
 }

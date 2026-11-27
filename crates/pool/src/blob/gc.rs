@@ -47,8 +47,8 @@ pub(crate) fn decode_retired(
     Ok(PreparedReceipt {
         dataset_id: dataset,
         operation_id: operation,
-        content_hash: ChunkId(bytes[1..33].try_into().unwrap()),
-        logical_bytes: u64::from_be_bytes(bytes[33..].try_into().unwrap()),
+        content_hash: ChunkId(model::binary::read_bytes::<32>(&bytes[1..33])?),
+        logical_bytes: model::binary::read_u64_be(&bytes[33..])?,
     })
 }
 pub(crate) fn decode_retired_key(key: &[u8]) -> Result<(DatasetId, OperationId)> {
@@ -57,8 +57,8 @@ pub(crate) fn decode_retired_key(key: &[u8]) -> Result<(DatasetId, OperationId)>
         .filter(|key| key.len() == 24)
         .ok_or_else(|| Error::Corruption("invalid retired body key".into()))?;
     Ok((
-        DatasetId(u64::from_be_bytes(key[..8].try_into().unwrap())),
-        OperationId(u128::from_be_bytes(key[8..].try_into().unwrap())),
+        DatasetId(model::binary::read_u64_be(&key[..8])?),
+        OperationId(model::binary::read_u128_be(&key[8..])?),
     ))
 }
 pub(crate) fn decode_manifest_key(key: &[u8]) -> Result<(DatasetId, OperationId, u64)> {
@@ -68,9 +68,9 @@ pub(crate) fn decode_manifest_key(key: &[u8]) -> Result<(DatasetId, OperationId,
         .filter(|key| key.len() == 32)
         .ok_or_else(|| Error::Corruption("invalid Manifest key".into()))?;
     Ok((
-        DatasetId(u64::from_be_bytes(key[..8].try_into().unwrap())),
-        OperationId(u128::from_be_bytes(key[8..24].try_into().unwrap())),
-        u64::from_be_bytes(key[24..].try_into().unwrap()),
+        DatasetId(model::binary::read_u64_be(&key[..8])?),
+        OperationId(model::binary::read_u128_be(&key[8..24])?),
+        model::binary::read_u64_be(&key[24..])?,
     ))
 }
 pub(crate) fn decode_index_key(key: &[u8]) -> Result<(DatasetId, ChunkId)> {
@@ -80,8 +80,8 @@ pub(crate) fn decode_index_key(key: &[u8]) -> Result<(DatasetId, ChunkId)> {
         .filter(|key| key.len() == 40)
         .ok_or_else(|| Error::Corruption("invalid native hash-index key".into()))?;
     Ok((
-        DatasetId(u64::from_be_bytes(key[..8].try_into().unwrap())),
-        ChunkId(key[8..].try_into().unwrap()),
+        DatasetId(model::binary::read_u64_be(&key[..8])?),
+        ChunkId(model::binary::read_bytes::<32>(&key[8..])?),
     ))
 }
 

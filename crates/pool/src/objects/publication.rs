@@ -110,8 +110,10 @@ impl Publications {
                         "paired native object publication lock poisoned".into(),
                     )));
                 };
-                if waiting.as_ref().is_some_and(|peer| peer.ticket == ticket) {
-                    return Publication::Single(waiting.take().unwrap().encoded);
+                if waiting.as_ref().is_some_and(|peer| peer.ticket == ticket)
+                    && let Some(peer) = waiting.take()
+                {
+                    return Publication::Single(peer.encoded);
                 }
                 drop(waiting);
                 receiver

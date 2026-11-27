@@ -125,7 +125,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 pub fn run_args(args: &[OsString]) -> Result<()> {
     let (global, positional) = extract_global_flags(args)?;
     let ctx_output = resolve_context_output(global.context.as_deref())?;
-    let legacy_format = global.output.or(ctx_output).unwrap_or(OutputFormat::Json);
+    let output_format = global.output.or(ctx_output).unwrap_or(OutputFormat::Json);
     let dx_format = global.output.or(ctx_output).unwrap_or(OutputFormat::Table);
 
     match positional.as_slice() {
@@ -157,7 +157,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
                 )
             ) =>
         {
-            remote::run_with_options(text(cmd)?, rest, global.context.as_deref(), legacy_format)
+            remote::run_with_options(text(cmd)?, rest, global.context.as_deref(), output_format)
         }
         [cmd, rest @ ..]
             if matches!(

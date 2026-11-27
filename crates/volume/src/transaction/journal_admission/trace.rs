@@ -21,12 +21,8 @@ pub(super) struct History {
 }
 
 impl History {
-    pub(super) fn start(&mut self, class: Class, deferred: Option<WaitLog>) -> u8 {
-        let slot = self
-            .active
-            .iter()
-            .position(Option::is_none)
-            .expect("one trace per journal slot");
+    pub(super) fn start(&mut self, class: Class, deferred: Option<WaitLog>) -> Option<u8> {
+        let slot = self.active.iter().position(Option::is_none)?;
         self.active[slot] = Some(Lease {
             request: trace::current().map_or(0, |request| request.id()),
             class,
@@ -34,7 +30,7 @@ impl History {
             released_ns: 0,
         });
         self.deferred[slot] = deferred;
-        slot as u8
+        Some(slot as u8)
     }
 
     pub(super) fn release(&mut self, slot: u8) -> Option<WaitLog> {
@@ -157,11 +153,11 @@ mod tests {
     #[test]
     fn timeout_links_original_released_and_current_holders() {
         let mut history = History::default();
-        let first = history.start(Class::S3, None);
-        history.start(Class::Nfs, None);
+        let first = history.start(Class::S3, None).unwrap();
+        history.start(Class::Nfs, None).unwrap();
         let start = history.snapshot();
         assert!(history.release(first).is_none());
-        assert_eq!(history.start(Class::Block, None), first);
+        assert_eq!(history.start(Class::Block, None), Some(first));
         let capture = history.capture(start, true).unwrap();
         assert_eq!(capture.start[0].unwrap().class, Class::S3);
         assert_eq!(capture.active[0].unwrap().class, Class::Block);
@@ -175,7 +171,7 @@ mod tests {
             .unwrap()
             .for_waiter(Class::Block, Duration::from_millis(3), true, true);
         assert!(history.release(first).is_none());
-        assert_eq!(history.start(Class::Block, Some(accepted)), first);
+        assert_eq!(history.start(Class::Block, Some(accepted)), Some(first));
         assert!(history.release(first).unwrap().accepted);
     }
 }

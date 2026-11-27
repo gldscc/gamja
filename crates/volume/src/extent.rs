@@ -39,7 +39,7 @@ impl ExtentRef {
             return Err(Error::Corruption("invalid ExtentRef magic".into()));
         }
         let address = Address::decode(&bytes[4..28])?;
-        let byte_len = u32::from_be_bytes(bytes[28..32].try_into().unwrap());
+        let byte_len = model::binary::read_u32_be(&bytes[28..32])?;
         if byte_len == 0 {
             return Err(Error::Corruption(
                 "ExtentRef byte_len must be nonzero".into(),
@@ -53,7 +53,7 @@ impl ExtentRef {
                 "ExtentRef range exceeds segment capacity".into(),
             ));
         }
-        let flags = u32::from_be_bytes(bytes[32..36].try_into().unwrap());
+        let flags = model::binary::read_u32_be(&bytes[32..36])?;
         Ok(Self {
             address,
             byte_len,

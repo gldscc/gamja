@@ -57,9 +57,7 @@ pub(crate) fn encode_request_header(cmd: u8) -> [u8; REQUEST_HEADER_BYTES] {
 }
 
 pub(crate) fn parse_request_header(header: &[u8; REQUEST_HEADER_BYTES]) -> Result<u8> {
-    if &header[..8] != REQUEST_MAGIC
-        || u16::from_le_bytes(header[8..10].try_into().unwrap()) != VERSION
-    {
+    if &header[..8] != REQUEST_MAGIC || model::binary::read_u16_le(&header[8..10])? != VERSION {
         return Err(Error::InvalidArgument("unsupported RPC request version"));
     }
     Ok(header[10])
@@ -243,9 +241,9 @@ pub(crate) fn decode_apply_request(bytes: &[u8]) -> Result<Vec<StateMutation>> {
         let condition = match read_u8(bytes, &mut pos)? {
             0 => StateCondition::Any,
             1 => StateCondition::Missing,
-            2 => StateCondition::Revision(ChunkId(
-                take_slice(bytes, &mut pos, 32)?.try_into().unwrap(),
-            )),
+            2 => StateCondition::Revision(ChunkId(model::binary::read_bytes(take_slice(
+                bytes, &mut pos, 32,
+            )?)?)),
             _ => return Err(Error::InvalidArgument("invalid state condition tag")),
         };
         let value = match read_u8(bytes, &mut pos)? {
@@ -312,9 +310,7 @@ pub(crate) fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8> {
 }
 
 pub(crate) fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        take_slice(bytes, pos, 4)?.try_into().unwrap(),
-    ))
+    model::binary::read_u32_le(take_slice(bytes, pos, 4)?)
 }
 
 pub(crate) fn take_slice<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {

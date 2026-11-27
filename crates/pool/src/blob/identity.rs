@@ -8,9 +8,7 @@ use model::{DatasetId, Error, OperationId, Result};
 
 pub(super) fn counter(tx: &mut volume::Transaction<'_>) -> Result<u128> {
     match tx.get(&keys::operation_counter())? {
-        Some(value) if value.len() == 16 => {
-            Ok(u128::from_be_bytes(value.as_ref().try_into().unwrap()))
-        }
+        Some(value) if value.len() == 16 => model::binary::read_u128_be(value.as_ref()),
         Some(_) => Err(corrupt("invalid native operation counter")),
         None => Ok(1),
     }

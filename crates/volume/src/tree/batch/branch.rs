@@ -53,16 +53,19 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
         )?;
         start = end;
         if result.changed {
-            if emitter.is_none() {
-                append_tail = index + 1 == children.len() && result.append_tail;
-                let mut output = pack::Branches::with_balance(level, !append_tail);
-                for previous in children.iter().take(index).cloned() {
-                    output.push(writer, previous)?;
+            let out = match emitter.as_mut() {
+                Some(out) => out,
+                None => {
+                    append_tail = index + 1 == children.len() && result.append_tail;
+                    let mut output = pack::Branches::with_balance(level, !append_tail);
+                    for previous in children.iter().take(index).cloned() {
+                        output.push(writer, previous)?;
+                    }
+                    emitter.insert(output)
                 }
-                emitter = Some(output);
-            }
+            };
             for child in result.children {
-                emitter.as_mut().unwrap().push(writer, child)?;
+                out.push(writer, child)?;
             }
         } else if let Some(emitter) = &mut emitter {
             emitter.push(writer, child.clone())?;

@@ -153,7 +153,11 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 _ => {}
             }
         }
-        let next_cursor = more.then(|| objects.last().unwrap().key.clone());
+        let next_cursor = if more {
+            objects.last().map(|object| object.key.clone())
+        } else {
+            None
+        };
         Ok(Some(ObjectPage {
             objects,
             next_cursor,

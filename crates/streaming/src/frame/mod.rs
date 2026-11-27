@@ -119,7 +119,9 @@ impl FrameWriter {
         Ok(())
     }
     fn payload_buffer(&mut self) -> Result<Buffer> {
-        if self.copy_pool.is_none() {
+        let copy_pool = if let Some(pool) = &self.copy_pool {
+            pool
+        } else {
             let config = crate::Config {
                 buffer_bytes: self.pool.size(),
                 buffer_count: self.pool.count(),
@@ -130,9 +132,9 @@ impl FrameWriter {
                 .as_ref()
                 .map(|reserve| reserve(charge))
                 .transpose()?;
-            self.copy_pool = Some(Pool::new(config, reservation)?);
-        }
-        Ok(self.copy_pool.as_ref().unwrap().acquire()?)
+            self.copy_pool.insert(Pool::new(config, reservation)?)
+        };
+        Ok(copy_pool.acquire()?)
     }
 }
 impl FrameSink for FrameWriter {
@@ -154,7 +156,7 @@ impl FrameSink for FrameWriter {
     fn push_copy(&mut self, credit: FrameCredit, bytes: &[u8]) -> Result<()> {
         let credit = self.credit(credit)?;
         self.check_payload_length(bytes.len())?;
-        let copied = self.payload_buffer()?.copy(bytes);
+        let copied = self.payload_buffer()?.copy(bytes)?;
         self.send(credit, copied)
     }
     fn try_fill_frame(

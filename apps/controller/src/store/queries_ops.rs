@@ -92,6 +92,6 @@ impl ControllerStore {
     }
 
     pub fn feature_gate(&self) -> ClusterFeatureGate {
-        self.snapshot.load().feature_gate.clone()
+        (*self.snapshot.load().feature_gate).clone()
     }
 }

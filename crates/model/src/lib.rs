@@ -1,8 +1,11 @@
 //! Transport-independent identifiers, operation decisions, and errors.
+pub mod binary;
+pub mod cache_padded;
 pub mod io;
 pub mod lock_order;
 mod object;
 mod publication;
+pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use lock_order::{
     LockDomain, OrderedMutex, OrderedMutexGuard, OrderedRwLock, OrderedRwLockReadGuard,
     OrderedRwLockWriteGuard,

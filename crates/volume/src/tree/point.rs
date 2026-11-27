@@ -60,7 +60,10 @@ impl<'a> BranchPage<'a> {
             decoder.address()?;
         }
         decoder.finish()?;
-        bounds.validate_keys(reader, &first.unwrap(), &previous.unwrap())?;
+        let (Some(first), Some(previous)) = (first, previous) else {
+            return Err(corrupt("empty branch page"));
+        };
+        bounds.validate_keys(reader, &first, &previous)?;
         Ok(page)
     }
 

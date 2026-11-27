@@ -77,9 +77,10 @@ impl Authority {
         };
         if method == Method::GET && (path == "/" || path == "/console") {
             let mut response = super::text(303, "");
-            response
-                .headers_mut()
-                .insert("location", "/console/".parse().unwrap());
+            response.headers_mut().insert(
+                http::header::LOCATION,
+                http::HeaderValue::from_static("/console/"),
+            );
             return Ok(Some(response));
         }
         if method == Method::GET && path == "/console/api/cluster/snapshot" {
@@ -98,12 +99,13 @@ impl Authority {
             }
             let mut response = Response::new(Full::new(Bytes::from(bytes)));
             response.headers_mut().insert(
-                "content-type",
-                "application/json; charset=utf-8".parse().unwrap(),
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json; charset=utf-8"),
             );
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
             security(&mut response);
             return Ok(Some(response));
         }
@@ -141,12 +143,13 @@ impl Authority {
             }
             let mut response = Response::new(Full::new(Bytes::from(bytes)));
             response.headers_mut().insert(
-                "content-type",
-                "application/json; charset=utf-8".parse().unwrap(),
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json; charset=utf-8"),
             );
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
             security(&mut response);
             return Ok(Some(response));
         }
@@ -216,12 +219,13 @@ impl Authority {
             }
             let mut response = Response::new(Full::new(Bytes::from(bytes)));
             response.headers_mut().insert(
-                "content-type",
-                "application/json; charset=utf-8".parse().unwrap(),
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json; charset=utf-8"),
             );
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
             security(&mut response);
             return Ok(Some(response));
         }
@@ -253,9 +257,10 @@ impl Authority {
                     .parse()
                     .map_err(|_| Error::InvalidArgument("invalid console asset type"))?,
             );
-            response
-                .headers_mut()
-                .insert("cache-control", "no-cache".parse().unwrap());
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-cache"),
+            );
             security(&mut response);
             return Ok(Some(response));
         }
@@ -266,16 +271,24 @@ impl Authority {
 pub(super) fn security<B>(response: &mut Response<B>) {
     for (name, value) in [
         (
-            "content-security-policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            http::header::CONTENT_SECURITY_POLICY,
+            http::HeaderValue::from_static(
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            ),
         ),
-        ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
-        ("x-frame-options", "DENY"),
+        (
+            http::header::X_CONTENT_TYPE_OPTIONS,
+            http::HeaderValue::from_static("nosniff"),
+        ),
+        (
+            http::header::REFERRER_POLICY,
+            http::HeaderValue::from_static("no-referrer"),
+        ),
+        (
+            http::header::X_FRAME_OPTIONS,
+            http::HeaderValue::from_static("DENY"),
+        ),
     ] {
-        response.headers_mut().insert(
-            http::header::HeaderName::from_static(name),
-            value.parse().unwrap(),
-        );
+        response.headers_mut().insert(name, value);
     }
 }

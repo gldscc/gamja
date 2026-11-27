@@ -33,7 +33,11 @@ fn decode_attr_inner(val: &Value, depth: usize) -> Result<AttributeValue, Dynamo
             "AttributeValue object must contain exactly one type tag",
         ));
     }
-    let (tag, inner) = obj.iter().next().expect("len == 1");
+    let Some((tag, inner)) = obj.iter().next() else {
+        return Err(DynamoError::validation(
+            "AttributeValue object must contain exactly one type tag",
+        ));
+    };
     let decoded = match tag.as_str() {
         "S" => AttributeValue::S(
             inner

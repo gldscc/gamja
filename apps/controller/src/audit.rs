@@ -123,11 +123,11 @@ pub fn verify_stored_audit_chain(
     let mut entries = Vec::new();
     for row in audit_table.iter()? {
         let (k, v) = row?;
-        let key_bytes = k.value();
-        if key_bytes.len() != 8 {
-            return Err(Error::Corruption("corrupt audit_log key length".into()));
-        }
-        let key_seq = u64::from_be_bytes(key_bytes.try_into().unwrap());
+        let key_bytes: [u8; 8] = k
+            .value()
+            .try_into()
+            .map_err(|_| Error::Corruption("corrupt audit_log key length".into()))?;
+        let key_seq = u64::from_be_bytes(key_bytes);
         let entry: AuditEntry = serde_json::from_slice(v.value())
             .map_err(|_| Error::Corruption("corrupt audit_log entry JSON".into()))?;
         if entry.seq != key_seq {

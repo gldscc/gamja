@@ -16,7 +16,10 @@ pub fn range_offset(seed: u64, iteration: usize, length: u64, range: u64) -> u64
     hash.update(&seed.to_le_bytes());
     hash.update(&(iteration as u64).to_le_bytes());
     let bytes = hash.finalize();
-    u64::from_le_bytes(bytes.as_bytes()[..8].try_into().unwrap()) % (length - range + 1)
+    let raw = bytes.as_bytes();
+    u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]) % (length - range + 1)
 }
 pub struct Verifier {
     expected: blake3::OutputReader,

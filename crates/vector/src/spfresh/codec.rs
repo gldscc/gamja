@@ -230,7 +230,7 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
         out.extend_from_slice(&pk.to_le_bytes());
     }
     for block in &list.packed_fastscan {
-        out.extend_from_slice(block.as_bytes());
+        block.write_bytes_to(&mut out);
     }
     out.extend_from_slice(&list.rabitq4_metas);
     out.extend_from_slice(&list.std_codes);
@@ -317,7 +317,7 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
     for _ in 0..block_count {
         let slice = cur.read_bytes(block_bytes)?;
         let mut block = FastScanBlock32::new(padded_dim)?;
-        block.as_bytes_mut().copy_from_slice(slice);
+        block.copy_from_bytes(slice)?;
         packed_fastscan.push(block);
     }
 
@@ -501,8 +501,7 @@ impl<'a> ByteCursor<'a> {
     }
 
     fn read_u64(&mut self) -> Result<u64> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+        model::binary::read_u64_le(self.read_bytes(8)?)
     }
 
     fn read_f32_vec(&mut self, count: usize) -> Result<Vec<f32>> {

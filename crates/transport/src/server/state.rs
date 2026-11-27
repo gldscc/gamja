@@ -46,9 +46,11 @@ pub(super) async fn handle(
         }
     }
 
-    let header: [u8; state_wire::REQUEST_HEADER_BYTES] = prefix[..state_wire::REQUEST_HEADER_BYTES]
-        .try_into()
-        .unwrap();
+    let header: [u8; state_wire::REQUEST_HEADER_BYTES] =
+        match model::binary::read_bytes(&prefix[..state_wire::REQUEST_HEADER_BYTES]) {
+            Ok(header) => header,
+            Err(error) => return reply_error(error),
+        };
     let cmd = match state_wire::parse_request_header(&header) {
         Ok(cmd) => cmd,
         Err(error) => return reply_error(error),

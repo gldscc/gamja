@@ -2,6 +2,7 @@ mod pods;
 
 use super::{OUT_OF_SERVICE, https};
 use crate::DRIVER;
+use http::{Method, Uri};
 use model::{Error, Result};
 pub(super) use pods::PodIdentity;
 use serde::Deserialize;
@@ -10,13 +11,12 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
-use ureq::{Agent, http::Uri};
 
 const MAX_ATTACHMENTS: usize = 8192;
 
 pub(super) struct Kubernetes {
     origin: String,
-    agent: Agent,
+    agent: https::Agent,
     token: PathBuf,
 }
 
@@ -201,14 +201,20 @@ impl Kubernetes {
             {"op":"add", "path":"/spec/taints", "value":node.spec.taints}
         ])).map_err(|_| Error::InvalidArgument("invalid out-of-service patch"))?;
         let session = self.session()?;
-        let response = self
-            .agent
-            .patch(format!("{}/api/v1/nodes/{name}", self.origin))
-            .header("authorization", session.auth.as_str())
-            .header("content-type", "application/json-patch+json")
-            .send(&patch[..])
-            .map_err(|_| https::unavailable("Kubernetes out-of-service patch failed"))?;
-        if !response.status().is_success() {
+        let uri: Uri = format!("{}/api/v1/nodes/{name}", self.origin)
+            .parse()
+            .map_err(|_| Error::InvalidArgument("invalid Kubernetes worker URI"))?;
+        let response = self.agent.send(
+            Method::PATCH,
+            &uri,
+            &[
+                ("authorization", session.auth.as_str()),
+                ("content-type", "application/json-patch+json"),
+            ],
+            &patch,
+            "Kubernetes out-of-service patch failed",
+        )?;
+        if !response.status.is_success() {
             return Err(Error::Conflict(
                 "Kubernetes did not accept the exact worker snapshot".into(),
             ));
@@ -224,14 +230,14 @@ impl Session<'_> {
         max: usize,
         failure: &'static str,
     ) -> Result<T> {
-        let response = self
-            .api
-            .agent
-            .get(format!("{}{path}", self.api.origin))
-            .header("authorization", self.auth.as_str())
-            .call()
-            .map_err(|_| https::unavailable(failure))?;
-        https::decode(response, max)
+        let uri: Uri = format!("{}{path}", self.api.origin)
+            .parse()
+            .map_err(|_| Error::InvalidArgument("invalid Kubernetes request URI"))?;
+        let response =
+            self.api
+                .agent
+                .get(&uri, &[("authorization", self.auth.as_str())], max, failure)?;
+        https::decode(&response)
     }
 
     fn list<T: serde::de::DeserializeOwned>(
@@ -243,19 +249,21 @@ impl Session<'_> {
         max: usize,
         failure: &'static str,
     ) -> Result<Page<T>> {
-        let mut request = self
-            .api
-            .agent
-            .get(format!("{}{path}", self.api.origin))
-            .query("limit", limit)
-            .header("authorization", self.auth.as_str());
+        let mut url = format!("{}{path}?", self.api.origin);
+        https::push_query(&mut url, "limit", limit);
         if !cursor.is_empty() {
-            request = request.query("continue", cursor);
+            https::push_query(&mut url, "continue", cursor);
         }
         for &(key, value) in selectors {
-            request = request.query(key, value);
+            https::push_query(&mut url, key, value);
         }
-        let response = request.call().map_err(|_| https::unavailable(failure))?;
-        https::decode(response, max)
+        let uri: Uri = url
+            .parse()
+            .map_err(|_| Error::InvalidArgument("invalid Kubernetes list URI"))?;
+        let response =
+            self.api
+                .agent
+                .get(&uri, &[("authorization", self.auth.as_str())], max, failure)?;
+        https::decode(&response)
     }
 }

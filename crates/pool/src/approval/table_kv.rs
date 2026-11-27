@@ -46,7 +46,7 @@ pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<Tabl
     if bytes.len() < 8 || &bytes[..4] != TKV1_MAGIC {
         return Err(Error::Corruption("invalid TKV1 batch header".into()));
     }
-    let count = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let count = model::binary::read_u32_be(&bytes[4..8])? as usize;
     let max_ops = store.limits().write_limit().operations;
     if count > max_ops {
         return Err(Error::InvalidArgument(
@@ -71,7 +71,7 @@ pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<Tabl
         if pos + 4 > bytes.len() {
             return Err(Error::Corruption("truncated TKV1 key length".into()));
         }
-        let klen = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let klen = model::binary::read_u32_be(&bytes[pos..pos + 4])? as usize;
         pos += 4;
         if klen > MAX_KEY_BYTES {
             return Err(Error::InvalidArgument("TKV1 key exceeds max key bytes"));
@@ -94,7 +94,7 @@ pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<Tabl
                 if pos + 4 > bytes.len() {
                     return Err(Error::Corruption("truncated TKV1 value length".into()));
                 }
-                let vlen = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                let vlen = model::binary::read_u32_be(&bytes[pos..pos + 4])? as usize;
                 pos += 4;
                 if vlen > MAX_VALUE_BYTES {
                     return Err(Error::InvalidArgument("TKV1 value exceeds max value bytes"));
@@ -129,8 +129,8 @@ pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<Tabl
                         "truncated TKV1 extent flags or length".into(),
                     ));
                 }
-                let flags = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
-                let plen = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                let flags = model::binary::read_u32_be(&bytes[pos..pos + 4])?;
+                let plen = model::binary::read_u32_be(&bytes[pos + 4..pos + 8])? as usize;
                 pos += 8;
                 if plen == 0 {
                     return Err(Error::InvalidArgument(
@@ -268,9 +268,9 @@ fn decode_mutation_header(mutation: &[u8]) -> Result<(u64, usize, usize)> {
             "invalid TKV1 approval mutation header".into(),
         ));
     }
-    let table_id = u64::from_be_bytes(mutation[4..12].try_into().unwrap());
-    let payload_len = u32::from_be_bytes(mutation[12..16].try_into().unwrap()) as usize;
-    let op_count = u32::from_be_bytes(mutation[16..20].try_into().unwrap()) as usize;
+    let table_id = model::binary::read_u64_be(&mutation[4..12])?;
+    let payload_len = model::binary::read_u32_be(&mutation[12..16])? as usize;
+    let op_count = model::binary::read_u32_be(&mutation[16..20])? as usize;
     Ok((table_id, payload_len, op_count))
 }
 

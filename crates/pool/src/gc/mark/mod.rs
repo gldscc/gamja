@@ -52,7 +52,8 @@ impl Marks {
     }
     fn find(&self, key: &Key) -> Result<(u64, Option<u64>)> {
         let hash = blake3::hash(key);
-        let start = u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap()) % self.slots;
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hash.as_bytes();
+        let start = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) % self.slots;
         let mut ordinal = u64::MAX;
         let mut page = [0; PAGE_BYTES];
         for probe in 0..self.probes {
@@ -277,7 +278,8 @@ impl OnlineMarks {
 
     fn find(&mut self, key: &Key) -> Result<(u64, Option<u64>)> {
         let hash = blake3::hash(key);
-        let start = u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap()) % self.slots;
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hash.as_bytes();
+        let start = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) % self.slots;
         let mut ordinal = u64::MAX;
         let mut page = [0u8; PAGE_BYTES];
         for probe in 0..self.probes {

@@ -387,16 +387,14 @@ impl S3GatewayConfig {
         let Some(boot) = &self.bootstrap else {
             return BootstrapConfig::from_env();
         };
-        let has_ctrl = !boot.controller_seeds.is_empty();
-        let has_agent = boot.agent_addr.is_some();
-        match (has_ctrl, has_agent) {
-            (true, true) => Err(Error::InvalidArgument(
+        match (!boot.controller_seeds.is_empty(), boot.agent_addr.clone()) {
+            (true, Some(_)) => Err(Error::InvalidArgument(
                 "controller_seeds and agent_addr are mutually exclusive",
             )),
-            (false, false) => Err(Error::InvalidArgument(
+            (false, None) => Err(Error::InvalidArgument(
                 "must configure either GAMJA_CONTROLLER or GAMJA_AGENT",
             )),
-            (true, false) => Ok(BootstrapConfig {
+            (true, None) => Ok(BootstrapConfig {
                 mode: BootstrapMode::Cluster {
                     controller_seeds: boot.controller_seeds.clone(),
                     join_token: boot.join_token.as_ref().map(|t| Zeroizing::new(t.clone())),
@@ -415,8 +413,7 @@ impl S3GatewayConfig {
                     background_poll_interval: Duration::from_secs(5),
                 },
             }),
-            (false, true) => {
-                let agent_addr = boot.agent_addr.clone().expect("checked");
+            (false, Some(agent_addr)) => {
                 let _ = transport::bootstrap::parse_direct_agent_endpoint(&agent_addr)?;
                 let bearer_token = if let Some(tok) = &boot.agent_token {
                     Some(Zeroizing::new(tok.clone()))

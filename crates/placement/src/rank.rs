@@ -15,7 +15,9 @@ pub fn score(key: ChunkId, pool: [u8; 16], weight: u8) -> u64 {
         .map(|ticket| {
             input[48] = ticket;
             let hash = ChunkId::from_bytes(&input);
-            u64::from_be_bytes(hash.0[..8].try_into().expect("fixed hash prefix"))
+            hash.0
+                .split_first_chunk::<8>()
+                .map_or(0, |(prefix, _)| u64::from_be_bytes(*prefix))
         })
         .max()
         .unwrap_or(0)
@@ -122,9 +124,14 @@ pub(crate) fn pick_child(
 /// Fold a 256-bit `ChunkId` into a 64-bit deterministic seed.
 #[inline]
 pub fn seed_from_chunk(key: ChunkId) -> u64 {
-    let w0 = u64::from_le_bytes(key.0[0..8].try_into().expect("8 bytes"));
-    let w1 = u64::from_le_bytes(key.0[8..16].try_into().expect("8 bytes"));
-    let w2 = u64::from_le_bytes(key.0[16..24].try_into().expect("8 bytes"));
-    let w3 = u64::from_le_bytes(key.0[24..32].try_into().expect("8 bytes"));
-    splitmix64(w0 ^ splitmix64(w1) ^ splitmix64(w2 ^ 0x517c_c1b7_2722_0a95) ^ w3)
+    let (chunks, _) = key.0.as_chunks::<8>();
+    if let [c0, c1, c2, c3] = chunks {
+        let w0 = u64::from_le_bytes(*c0);
+        let w1 = u64::from_le_bytes(*c1);
+        let w2 = u64::from_le_bytes(*c2);
+        let w3 = u64::from_le_bytes(*c3);
+        splitmix64(w0 ^ splitmix64(w1) ^ splitmix64(w2 ^ 0x517c_c1b7_2722_0a95) ^ w3)
+    } else {
+        0
+    }
 }

@@ -78,26 +78,31 @@ impl SamlConfig {
 
     pub fn resolved_sp_entity_id(&self, public_origin: &url::Url) -> String {
         self.sp_entity_id.clone().unwrap_or_else(|| {
-            public_origin
-                .join("auth/saml/metadata")
-                .expect("validated origin")
-                .to_string()
+            public_origin.join("auth/saml/metadata").map_or_else(
+                |_| {
+                    format!(
+                        "{}/auth/saml/metadata",
+                        public_origin.as_str().trim_end_matches('/')
+                    )
+                },
+                Into::into,
+            )
         })
     }
 }
 
 impl Authority {
-    fn saml_acs_url(&self) -> url::Url {
+    fn saml_acs_url(&self) -> Result<url::Url> {
         self.config
             .public_origin
             .join("auth/saml/acs")
-            .expect("validated origin")
+            .map_err(|_| Error::Unauthorized)
     }
 
     pub fn saml_metadata(&self) -> Result<String> {
         let config = self.config.saml.as_ref().ok_or(Error::NotFound)?;
         let sp_id = config.resolved_sp_entity_id(&self.config.public_origin);
-        let acs = self.saml_acs_url();
+        let acs = self.saml_acs_url()?;
         Ok(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <md:EntityDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"{}\">\
@@ -132,7 +137,7 @@ impl Authority {
         .await?;
         let issue_instant = crate::http::iso8601(crate::now()?);
         let sp_id = config.resolved_sp_entity_id(&self.config.public_origin);
-        let acs = self.saml_acs_url();
+        let acs = self.saml_acs_url()?;
         let authn_request = format!(
             "<samlp:AuthnRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" \
 xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" \
@@ -219,7 +224,7 @@ AssertionConsumerServiceURL=\"{}\">\
             .await?;
 
         if let Some(dest) = response_el.attr("Destination")
-            && dest != self.saml_acs_url().as_str()
+            && dest != self.saml_acs_url()?.as_str()
         {
             return Err(Error::Unauthorized);
         }
@@ -300,7 +305,7 @@ AssertionConsumerServiceURL=\"{}\">\
                 return Err(Error::Unauthorized);
             }
             if let Some(recipient) = scd.attr("Recipient")
-                && recipient != self.saml_acs_url().as_str()
+                && recipient != self.saml_acs_url()?.as_str()
             {
                 return Err(Error::Unauthorized);
             }

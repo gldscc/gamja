@@ -78,8 +78,8 @@ impl AlignedPair {
     }
 
     pub(crate) fn split_pages(&self) -> (&[u8; PAGE_BYTES], &[u8; PAGE_BYTES]) {
-        let (a, b) = self.0.split_at(PAGE_BYTES);
-        (a.try_into().unwrap(), b.try_into().unwrap())
+        let (chunks, _) = self.0.as_chunks::<PAGE_BYTES>();
+        (&chunks[0], &chunks[1])
     }
 }
 
@@ -102,6 +102,7 @@ pub(crate) struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
     capacity: usize,
+    layout: Layout,
     _lease: Option<MemoryLease>,
 }
 
@@ -134,6 +135,7 @@ impl AlignedBuf {
             ptr,
             len,
             capacity: len,
+            layout,
             _lease: lease,
         })
     }
@@ -193,11 +195,9 @@ impl DerefMut for AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        let layout = Layout::from_size_align(self.capacity, DIRECT_ALIGN)
-            .expect("validated aligned buffer layout");
-        // SAFETY: `self.ptr` was allocated with `alloc::alloc_zeroed(layout)` using the exact same
-        // `self.capacity` and `DIRECT_ALIGN` and has not yet been deallocated.
-        unsafe { alloc::dealloc(self.ptr.as_ptr(), layout) };
+        // SAFETY: `self.ptr` was allocated with `alloc::alloc_zeroed(self.layout)` using the exact
+        // same `self.layout` and has not yet been deallocated.
+        unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
     }
 }
 

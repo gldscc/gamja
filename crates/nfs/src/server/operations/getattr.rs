@@ -4,7 +4,7 @@ use crate::{
     filesystem::{Attributes, FileSystem},
     server::Config,
     state::State,
-    wire::{Encoder, Result, attributes},
+    wire::{Encoder, NfsError, Result, SERVERFAULT, attributes},
 };
 
 const FSID: u64 = 1 << 8;
@@ -48,10 +48,10 @@ impl Snapshot {
             &[]
         };
         let fsid = if requested & FSID != 0 {
-            if self.fsid.is_none() {
-                self.fsid = Some(fs.fsid(self.attrs.inode)?);
+            match self.fsid {
+                Some(fsid) => fsid,
+                None => *self.fsid.insert(fs.fsid(self.attrs.inode)?),
             }
-            self.fsid.unwrap()
         } else {
             [0; 16]
         };
@@ -84,7 +84,7 @@ pub(in crate::server) fn encode(
         }
         cached
             .as_mut()
-            .unwrap()
+            .ok_or(NfsError(SERVERFAULT))?
             .encode(requested, fs, state, config)
     } else {
         Snapshot::new(attrs(current, fs)?).encode(requested, fs, state, config)

@@ -18,7 +18,10 @@ use contracts::{
 };
 use kv::Database;
 use model::{Error, Result};
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 use transport::control::Placement;
 
 pub fn default_cluster_feature_gate() -> ClusterFeatureGate {
@@ -49,32 +52,34 @@ pub struct PartitionDirectory {
 }
 
 /// Immutable wait-free read projection published atomically via `ArcSwap` after committed mutations.
+/// All collection fields use `Arc` structural sharing (`Arc::make_mut`) so untouched maps/rings
+/// incur zero heap allocations on commit.
 #[derive(Clone, Debug)]
 pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) meta: RaftMeta,
     pub(in crate::store) last_cursor: (u64, AuthorityTerm),
     pub(in crate::store) earliest_order: u64,
-    pub(in crate::store) ca_root: Option<CaRootRecord>,
-    pub(in crate::store) join_tokens: BTreeMap<[u8; 16], JoinTokenRecord>,
-    pub(in crate::store) join_token_summaries: Vec<JoinTokenSummary>,
-    pub(in crate::store) agents_by_replica: BTreeMap<ReplicaId, AgentRecord>,
-    pub(in crate::store) agents_by_node: BTreeMap<String, AgentRecord>,
-    pub(in crate::store) agents_sorted: Vec<AgentRecord>,
-    pub(in crate::store) replica_groups: BTreeMap<ReplicaGroupId, ReplicaGroupRecord>,
-    pub(in crate::store) placements: BTreeMap<[u8; 28], Placement>,
+    pub(in crate::store) ca_root: Option<Arc<CaRootRecord>>,
+    pub(in crate::store) join_tokens: Arc<BTreeMap<[u8; 16], JoinTokenRecord>>,
+    pub(in crate::store) join_token_summaries: Arc<Vec<JoinTokenSummary>>,
+    pub(in crate::store) agents_by_replica: Arc<BTreeMap<ReplicaId, AgentRecord>>,
+    pub(in crate::store) agents_by_node: Arc<BTreeMap<String, ReplicaId>>,
+    pub(in crate::store) agents_sorted: Arc<Vec<AgentRecord>>,
+    pub(in crate::store) replica_groups: Arc<BTreeMap<ReplicaGroupId, ReplicaGroupRecord>>,
+    pub(in crate::store) placements: Arc<BTreeMap<[u8; 28], Placement>>,
     pub(in crate::store) issued_certs_count: usize,
-    pub(in crate::store) table_catalog: TableCatalog,
-    pub(in crate::store) partition_directory: PartitionDirectory,
-    pub(in crate::store) placement_policies: BTreeMap<String, PlacementPolicyRecord>,
-    pub(in crate::store) delta_ring: VecDeque<TopologyDelta>,
+    pub(in crate::store) table_catalog: Arc<TableCatalog>,
+    pub(in crate::store) partition_directory: Arc<PartitionDirectory>,
+    pub(in crate::store) placement_policies: Arc<BTreeMap<String, PlacementPolicyRecord>>,
+    pub(in crate::store) delta_ring: Arc<VecDeque<TopologyDelta>>,
     pub(in crate::store) max_delta_ring: usize,
-    pub(in crate::store) outbox: VecDeque<OutboxEventRecord>,
-    pub(in crate::store) hooks: BTreeMap<String, StoredHookConfig>,
-    pub(in crate::store) hook_dlq: BTreeMap<String, HookDlqEntry>,
-    pub(in crate::store) quotas: BTreeMap<String, TenantQuota>,
-    pub(in crate::store) ilm_policies: BTreeMap<String, IlmPolicy>,
-    pub(in crate::store) snapshot_schedules: BTreeMap<String, SnapshotSchedule>,
-    pub(in crate::store) feature_gate: ClusterFeatureGate,
+    pub(in crate::store) outbox: Arc<VecDeque<OutboxEventRecord>>,
+    pub(in crate::store) hooks: Arc<BTreeMap<String, StoredHookConfig>>,
+    pub(in crate::store) hook_dlq: Arc<BTreeMap<String, HookDlqEntry>>,
+    pub(in crate::store) quotas: Arc<BTreeMap<String, TenantQuota>>,
+    pub(in crate::store) ilm_policies: Arc<BTreeMap<String, IlmPolicy>>,
+    pub(in crate::store) snapshot_schedules: Arc<BTreeMap<String, SnapshotSchedule>>,
+    pub(in crate::store) feature_gate: Arc<ClusterFeatureGate>,
 }
 
 impl Default for ControllerReadSnapshot {
@@ -84,26 +89,26 @@ impl Default for ControllerReadSnapshot {
             last_cursor: (0, AuthorityTerm::ZERO),
             earliest_order: 0,
             ca_root: None,
-            join_tokens: BTreeMap::new(),
-            join_token_summaries: Vec::new(),
-            agents_by_replica: BTreeMap::new(),
-            agents_by_node: BTreeMap::new(),
-            agents_sorted: Vec::new(),
-            replica_groups: BTreeMap::new(),
-            placements: BTreeMap::new(),
+            join_tokens: Arc::new(BTreeMap::new()),
+            join_token_summaries: Arc::new(Vec::new()),
+            agents_by_replica: Arc::new(BTreeMap::new()),
+            agents_by_node: Arc::new(BTreeMap::new()),
+            agents_sorted: Arc::new(Vec::new()),
+            replica_groups: Arc::new(BTreeMap::new()),
+            placements: Arc::new(BTreeMap::new()),
             issued_certs_count: 0,
-            table_catalog: TableCatalog::default(),
-            partition_directory: PartitionDirectory::default(),
-            placement_policies: BTreeMap::new(),
-            delta_ring: VecDeque::new(),
+            table_catalog: Arc::new(TableCatalog::default()),
+            partition_directory: Arc::new(PartitionDirectory::default()),
+            placement_policies: Arc::new(BTreeMap::new()),
+            delta_ring: Arc::new(VecDeque::new()),
             max_delta_ring: MAX_DELTA_RING,
-            outbox: VecDeque::new(),
-            hooks: BTreeMap::new(),
-            hook_dlq: BTreeMap::new(),
-            quotas: BTreeMap::new(),
-            ilm_policies: BTreeMap::new(),
-            snapshot_schedules: BTreeMap::new(),
-            feature_gate: default_cluster_feature_gate(),
+            outbox: Arc::new(VecDeque::new()),
+            hooks: Arc::new(BTreeMap::new()),
+            hook_dlq: Arc::new(BTreeMap::new()),
+            quotas: Arc::new(BTreeMap::new()),
+            ilm_policies: Arc::new(BTreeMap::new()),
+            snapshot_schedules: Arc::new(BTreeMap::new()),
+            feature_gate: Arc::new(default_cluster_feature_gate()),
         }
     }
 }
@@ -218,109 +223,163 @@ impl ControllerReadSnapshot {
         delta: SnapshotDelta,
     ) -> Self {
         let prev_revision = self.meta.revision;
+        let record_ring = meta.revision > prev_revision;
         let mut next = self.with_cursor_and_meta(meta, log);
+
         if let Some(ca_root) = delta.ca_root {
-            next.ca_root = Some(ca_root);
+            next.ca_root = Some(Arc::new(ca_root));
         }
-        let mut tokens_changed = false;
-        for tok in delta.join_tokens {
-            next.join_tokens.insert(tok.token_id, tok);
-            tokens_changed = true;
-        }
-        for tok_id in delta.evicted_tokens {
-            if next.join_tokens.remove(&tok_id).is_some() {
-                tokens_changed = true;
+
+        if !delta.join_tokens.is_empty() || !delta.evicted_tokens.is_empty() {
+            let tokens = Arc::make_mut(&mut next.join_tokens);
+            let mut changed = false;
+            for tok in delta.join_tokens {
+                tokens.insert(tok.token_id, tok);
+                changed = true;
+            }
+            for tok_id in delta.evicted_tokens {
+                if tokens.remove(&tok_id).is_some() {
+                    changed = true;
+                }
+            }
+            if changed {
+                next.rebuild_join_token_summaries();
             }
         }
-        if tokens_changed {
-            next.rebuild_join_token_summaries();
-        }
-        let mut agents_changed = false;
-        for replica_id in &delta.removed_agents {
-            if next.agents_by_replica.remove(replica_id).is_some() {
-                agents_changed = true;
-            }
-        }
+
         let mut dedup_agents: BTreeMap<ReplicaId, AgentRecord> = BTreeMap::new();
-        for agent in delta.agents {
-            dedup_agents.insert(agent.replica_id, agent.clone());
-            next.agents_by_replica.insert(agent.replica_id, agent);
-            agents_changed = true;
+        if !delta.removed_agents.is_empty() || !delta.agents.is_empty() {
+            let by_replica = Arc::make_mut(&mut next.agents_by_replica);
+            let mut agents_changed = false;
+            for replica_id in &delta.removed_agents {
+                if by_replica.remove(replica_id).is_some() {
+                    agents_changed = true;
+                }
+            }
+            if record_ring {
+                for agent in delta.agents {
+                    dedup_agents.insert(agent.replica_id, agent);
+                }
+                for (&rid, agent) in &dedup_agents {
+                    by_replica.insert(rid, agent.clone());
+                    agents_changed = true;
+                }
+            } else {
+                for agent in delta.agents {
+                    by_replica.insert(agent.replica_id, agent);
+                    agents_changed = true;
+                }
+            }
+            if agents_changed {
+                next.rebuild_agent_projections();
+            }
         }
-        if agents_changed {
-            next.rebuild_agent_projections();
-        }
-        for gid in &delta.removed_groups {
-            next.replica_groups.remove(gid);
-        }
+
         let mut dedup_groups: BTreeMap<ReplicaGroupId, ReplicaGroupRecord> = BTreeMap::new();
-        for group in delta.replica_groups {
-            dedup_groups.insert(group.group_id, group.clone());
-            next.replica_groups.insert(group.group_id, group);
+        if !delta.removed_groups.is_empty() || !delta.replica_groups.is_empty() {
+            let groups = Arc::make_mut(&mut next.replica_groups);
+            for gid in &delta.removed_groups {
+                groups.remove(gid);
+            }
+            if record_ring {
+                for group in delta.replica_groups {
+                    dedup_groups.insert(group.group_id, group);
+                }
+                for (&gid, group) in &dedup_groups {
+                    groups.insert(gid, group.clone());
+                }
+            } else {
+                for group in delta.replica_groups {
+                    groups.insert(group.group_id, group);
+                }
+            }
         }
-        for (key, placement) in delta.placements {
-            next.placements.insert(key, placement);
+
+        if !delta.placements.is_empty() {
+            let placements = Arc::make_mut(&mut next.placements);
+            for (key, placement) in delta.placements {
+                placements.insert(key, placement);
+            }
         }
         if let Some(count) = delta.issued_certs_count {
             next.issued_certs_count = count;
         }
-        for (table_id, name) in delta.delete_tables {
-            next.table_catalog.tables.remove(&name);
-            next.table_catalog.table_ids.remove(&table_id);
-        }
-        for schema in delta.upsert_tables {
-            next.table_catalog
-                .table_ids
-                .insert(schema.id, schema.name.clone());
-            next.table_catalog
-                .tables
-                .insert(schema.name.clone(), schema);
-        }
-        for table_id in delta.delete_directories {
-            next.partition_directory.partitions.remove(&table_id);
-        }
-        for dir in delta.upsert_directories {
-            next.partition_directory
-                .partitions
-                .insert(dir.table_id, dir);
-        }
-        for policy in delta.upsert_policies {
-            next.placement_policies
-                .insert(policy.policy_id.clone(), policy);
-        }
-        for evt in delta.outbox_events {
-            next.outbox.push_back(evt);
-            while next.outbox.len() > MAX_OUTBOX_EVENTS {
-                next.outbox.pop_front();
+        if !delta.delete_tables.is_empty() || !delta.upsert_tables.is_empty() {
+            let catalog = Arc::make_mut(&mut next.table_catalog);
+            for (table_id, name) in delta.delete_tables {
+                catalog.tables.remove(&name);
+                catalog.table_ids.remove(&table_id);
+            }
+            for schema in delta.upsert_tables {
+                catalog.table_ids.insert(schema.id, schema.name.clone());
+                catalog.tables.insert(schema.name.clone(), schema);
             }
         }
-        for id in delta.delete_hooks {
-            next.hooks.remove(&id);
+        if !delta.delete_directories.is_empty() || !delta.upsert_directories.is_empty() {
+            let dirs = Arc::make_mut(&mut next.partition_directory);
+            for table_id in delta.delete_directories {
+                dirs.partitions.remove(&table_id);
+            }
+            for dir in delta.upsert_directories {
+                dirs.partitions.insert(dir.table_id, dir);
+            }
         }
-        for hook in delta.upsert_hooks {
-            next.hooks.insert(hook.id.clone(), hook);
+        if !delta.upsert_policies.is_empty() {
+            let policies = Arc::make_mut(&mut next.placement_policies);
+            for policy in delta.upsert_policies {
+                policies.insert(policy.policy_id.clone(), policy);
+            }
         }
-        for id in delta.delete_hook_dlq {
-            next.hook_dlq.remove(&id);
+        if !delta.outbox_events.is_empty() {
+            let outbox = Arc::make_mut(&mut next.outbox);
+            for evt in delta.outbox_events {
+                outbox.push_back(evt);
+                while outbox.len() > MAX_OUTBOX_EVENTS {
+                    outbox.pop_front();
+                }
+            }
         }
-        for entry in delta.upsert_hook_dlq {
-            next.hook_dlq.insert(entry.entry_id.clone(), entry);
+        if !delta.delete_hooks.is_empty() || !delta.upsert_hooks.is_empty() {
+            let hooks = Arc::make_mut(&mut next.hooks);
+            for id in delta.delete_hooks {
+                hooks.remove(&id);
+            }
+            for hook in delta.upsert_hooks {
+                hooks.insert(hook.id.clone(), hook);
+            }
         }
-        for quota in delta.upsert_quotas {
-            next.quotas.insert(quota.tenant_id.clone(), quota);
+        if !delta.delete_hook_dlq.is_empty() || !delta.upsert_hook_dlq.is_empty() {
+            let dlq = Arc::make_mut(&mut next.hook_dlq);
+            for id in delta.delete_hook_dlq {
+                dlq.remove(&id);
+            }
+            for entry in delta.upsert_hook_dlq {
+                dlq.insert(entry.entry_id.clone(), entry);
+            }
         }
-        for policy in delta.upsert_ilm_policies {
-            next.ilm_policies.insert(policy.policy_id.clone(), policy);
+        if !delta.upsert_quotas.is_empty() {
+            let quotas = Arc::make_mut(&mut next.quotas);
+            for quota in delta.upsert_quotas {
+                quotas.insert(quota.tenant_id.clone(), quota);
+            }
         }
-        for sched in delta.upsert_snapshot_schedules {
-            next.snapshot_schedules
-                .insert(sched.schedule_id.clone(), sched);
+        if !delta.upsert_ilm_policies.is_empty() {
+            let policies = Arc::make_mut(&mut next.ilm_policies);
+            for policy in delta.upsert_ilm_policies {
+                policies.insert(policy.policy_id.clone(), policy);
+            }
+        }
+        if !delta.upsert_snapshot_schedules.is_empty() {
+            let schedules = Arc::make_mut(&mut next.snapshot_schedules);
+            for sched in delta.upsert_snapshot_schedules {
+                schedules.insert(sched.schedule_id.clone(), sched);
+            }
         }
         if let Some(gate) = delta.feature_gate {
-            next.feature_gate = gate;
+            next.feature_gate = Arc::new(gate);
         }
 
-        if meta.revision > prev_revision {
+        if record_ring {
             let mut unavailable = delta.unavailable_replicas;
             unavailable.sort();
             unavailable.dedup();
@@ -335,9 +394,11 @@ impl ControllerReadSnapshot {
                 unavailable_replicas: unavailable,
                 requires_full_resync: false,
             };
-            next.delta_ring.push_back(topo_delta);
-            while next.delta_ring.len() > next.max_delta_ring.max(1) {
-                next.delta_ring.pop_front();
+            let max_ring = next.max_delta_ring.max(1);
+            let ring = Arc::make_mut(&mut next.delta_ring);
+            ring.push_back(topo_delta);
+            while ring.len() > max_ring {
+                ring.pop_front();
             }
         }
         next
@@ -350,7 +411,7 @@ impl ControllerReadSnapshot {
             .map(JoinTokenRecord::summary)
             .collect();
         out.sort_by_key(|s| (s.created_at_ms, s.token_id));
-        self.join_token_summaries = out;
+        self.join_token_summaries = Arc::new(out);
     }
 
     fn rebuild_agent_projections(&mut self) {
@@ -360,10 +421,10 @@ impl ControllerReadSnapshot {
         for agent in &sorted {
             by_node
                 .entry(agent.node_id.clone())
-                .or_insert_with(|| agent.clone());
+                .or_insert(agent.replica_id);
         }
-        self.agents_sorted = sorted;
-        self.agents_by_node = by_node;
+        self.agents_sorted = Arc::new(sorted);
+        self.agents_by_node = Arc::new(by_node);
     }
 }
 
@@ -379,6 +440,7 @@ pub(in crate::store) fn build_snapshot_from_db(
         .get(super::CA_ROOT_KEY)?
         .map(|val| {
             serde_json::from_slice::<CaRootRecord>(val.value())
+                .map(Arc::new)
                 .map_err(|_| Error::Corruption("corrupt ca_state root record".into()))
         })
         .transpose()?;
@@ -528,26 +590,26 @@ pub(in crate::store) fn build_snapshot_from_db(
         last_cursor: log.last_cursor(meta.applied_order, meta.applied_term),
         earliest_order: log.earliest_order(),
         ca_root,
-        join_tokens,
-        join_token_summaries: Vec::new(),
-        agents_by_replica,
-        agents_by_node: BTreeMap::new(),
-        agents_sorted: Vec::new(),
-        replica_groups,
-        placements,
+        join_tokens: Arc::new(join_tokens),
+        join_token_summaries: Arc::new(Vec::new()),
+        agents_by_replica: Arc::new(agents_by_replica),
+        agents_by_node: Arc::new(BTreeMap::new()),
+        agents_sorted: Arc::new(Vec::new()),
+        replica_groups: Arc::new(replica_groups),
+        placements: Arc::new(placements),
         issued_certs_count,
-        table_catalog,
-        partition_directory,
-        placement_policies,
-        delta_ring: VecDeque::new(),
+        table_catalog: Arc::new(table_catalog),
+        partition_directory: Arc::new(partition_directory),
+        placement_policies: Arc::new(placement_policies),
+        delta_ring: Arc::new(VecDeque::new()),
         max_delta_ring: MAX_DELTA_RING,
-        outbox,
-        hooks,
-        hook_dlq,
-        quotas,
-        ilm_policies,
-        snapshot_schedules,
-        feature_gate,
+        outbox: Arc::new(outbox),
+        hooks: Arc::new(hooks),
+        hook_dlq: Arc::new(hook_dlq),
+        quotas: Arc::new(quotas),
+        ilm_policies: Arc::new(ilm_policies),
+        snapshot_schedules: Arc::new(snapshot_schedules),
+        feature_gate: Arc::new(feature_gate),
     };
     snapshot.rebuild_join_token_summaries();
     snapshot.rebuild_agent_projections();

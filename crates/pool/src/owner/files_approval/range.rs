@@ -64,15 +64,15 @@ pub(super) fn decode<'a>(
     if bytes.len() < HEADER || !bytes.starts_with(KIND) {
         return Err(corrupt());
     }
-    let read64 = |at| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
+    let read64 = |at| model::binary::read_u64_be(&bytes[at..at + 8]);
     let edit = ApprovedWrite {
-        inode: read64(12),
-        generation: read64(20),
-        predecessor_change: read64(28),
-        offset: read64(36),
+        inode: read64(12)?,
+        generation: read64(20)?,
+        predecessor_change: read64(28)?,
+        offset: read64(36)?,
         timestamp: Time {
-            seconds: read64(44) as i64,
-            nanos: u32::from_be_bytes(bytes[52..56].try_into().unwrap()),
+            seconds: read64(44)? as i64,
+            nanos: model::binary::read_u32_be(&bytes[52..56])?,
         },
         bytes: u32::try_from(record.payload_bytes()).map_err(|_| corrupt())?,
     };
@@ -276,11 +276,11 @@ fn stage_fragment(
         let memory = pool.store.reserve_memory(BLOCK_BYTES)?;
         let mut block = vec![0; BLOCK_BYTES];
         match source {
-            Some(WriteSource::Block(old)) => pool.blob.read_files_block_in(
-                tx,
-                &old,
-                block.as_mut_slice().try_into().expect("Files block size"),
-            )?,
+            Some(WriteSource::Block(old)) => {
+                let block_arr: &mut [u8; BLOCK_BYTES] =
+                    block.as_mut_slice().try_into().map_err(|_| corrupt())?;
+                pool.blob.read_files_block_in(tx, &old, block_arr)?;
+            }
             Some(WriteSource::Base {
                 receipt,
                 offset,

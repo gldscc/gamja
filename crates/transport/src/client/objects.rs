@@ -96,7 +96,7 @@ impl ObjectClient {
             .message(wire::OBJECT_CLONE_PATH, e, |d| match d.u8()? {
                 0 => Ok(None),
                 1 => {
-                    let domain_id: [u8; 16] = d.take(16)?.try_into().unwrap();
+                    let domain_id: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
                     let max_bytes = d.u64()?;
                     Ok(Some(CloneCapabilities {
                         domain_id,
@@ -129,7 +129,7 @@ impl ObjectClient {
         self.connection
             .decode_with_limit(response, limit, |reply| match reply.u8()? {
                 0 => Ok(None),
-                1 => Ok(Some(reply.take(32)?.try_into().unwrap())),
+                1 => Ok(Some(model::binary::read_bytes(reply.take(32)?)?)),
                 _ => Err(Error::Corruption(
                     "invalid object activation digest tag".into(),
                 )),
