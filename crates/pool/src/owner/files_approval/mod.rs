@@ -283,9 +283,7 @@ pub(crate) fn dataset(decision: &Decision<'_>) -> Result<DatasetId> {
     if !matches(decision) || decision.mutation.len() < 12 {
         return Err(corrupt());
     }
-    let dataset = DatasetId(u64::from_be_bytes(
-        decision.mutation[4..12].try_into().unwrap(),
-    ));
+    let dataset = DatasetId(model::binary::read_u64_be(&decision.mutation[4..12])?);
     if dataset == crate::SYSTEM_DATASET {
         return Err(corrupt());
     }

@@ -107,11 +107,13 @@ pub(crate) async fn complete(
             let mut total = 0u64;
             let mut digest = Md5::new();
             for (index, part) in parts.iter().enumerate() {
-                let number = part.part_number.unwrap();
+                let number = part
+                    .part_number
+                    .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
                 let stored: StoredPart =
                     load_json(&part_path(&dir, number)).map_err(|_| s3s::s3_error!(InvalidPart))?;
                 if stored.number != number
-                    || part.e_tag.as_ref().unwrap().as_strong() != Some(stored.etag.as_str())
+                    || part.e_tag.as_ref().and_then(ETag::as_strong) != Some(stored.etag.as_str())
                 {
                     return Err(s3s::s3_error!(InvalidPart));
                 }
@@ -257,7 +259,7 @@ impl Read for PartsReader {
                 }
                 self.current = None;
             }
-            if self.current.is_none() {
+            let Some(file) = self.current.as_mut() else {
                 let Some((path, length, etag)) = self.parts.next() else {
                     return Ok(0);
                 };
@@ -271,12 +273,10 @@ impl Read for PartsReader {
                 self.current = Some(file);
                 self.remaining = length;
                 self.etag = etag;
-                if length == 0 {
-                    continue;
-                }
-            }
+                continue;
+            };
             let count = buffer.len().min(self.remaining as usize);
-            let count = self.current.as_mut().unwrap().read(&mut buffer[..count])?;
+            let count = file.read(&mut buffer[..count])?;
             if count == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,

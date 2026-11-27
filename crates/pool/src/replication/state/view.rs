@@ -200,11 +200,10 @@ impl ManifestView {
                     Error::ResourceExhausted("manifest projection allocation failed".into())
                 })?;
                 slots.resize_with(WINDOW, || None);
-                *guard = Some(ManifestSlots {
+                guard.insert(ManifestSlots {
                     slots,
                     _memory: table_mem,
-                });
-                guard.as_mut().expect("initialized manifest slot table")
+                })
             }
         };
         *table.slots.get_mut(slot).ok_or_else(|| {

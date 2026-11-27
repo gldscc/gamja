@@ -62,7 +62,8 @@ pub(super) fn remove_upload(state: &State, dir: &Path) -> S3Result<()> {
         state.quota.remove(&entry.path())?;
     }
     fs::remove_dir(dir).map_err(internal)?;
-    sync_dir(dir.parent().unwrap())
+    let parent = dir.parent().ok_or_else(|| s3s::s3_error!(InternalError))?;
+    sync_dir(parent)
 }
 pub(crate) async fn create(
     gateway: &Gateway,
@@ -110,7 +111,7 @@ pub(crate) async fn create(
                 created,
                 touched: created,
                 metadata: ObjectMeta {
-                    version: 2,
+                    version: contracts::object_meta::S3_METADATA_VERSION,
                     etag: String::new(),
                     content_type: req
                         .input
@@ -131,7 +132,8 @@ pub(crate) async fn create(
                 let _ = remove_upload(&state, &dir);
                 return Err(error);
             }
-            sync_dir(dir.parent().unwrap())?;
+            let parent = dir.parent().ok_or_else(|| s3s::s3_error!(InternalError))?;
+            sync_dir(parent)?;
             Ok((bucket, key, id))
         })
         .await?;

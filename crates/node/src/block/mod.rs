@@ -70,16 +70,23 @@ impl BlockFrontend {
         offset: u64,
         bytes: usize,
     ) -> Result<impl Iterator<Item = RoutedBlockSpan<'_>>> {
+        for &shard in self.layout.active_shards() {
+            if self.routes.get(shard).is_none() {
+                return Err(Error::Conflict(
+                    "block volume has no active route for a shard".into(),
+                ));
+            }
+        }
         let spans = self
             .layout
             .segments_with_limit(offset, bytes, self.max_io_bytes)?;
-        Ok(spans.map(|span| {
-            let (access, owner) = self.target(span.shard);
-            RoutedBlockSpan {
+        Ok(spans.filter_map(|span| {
+            let (access, owner) = self.target(span.shard)?;
+            Some(RoutedBlockSpan {
                 span,
                 access,
                 owner,
-            }
+            })
         }))
     }
 
@@ -89,7 +96,7 @@ impl BlockFrontend {
             .active_shards()
             .iter()
             .copied()
-            .map(|shard| self.target(shard))
+            .filter_map(|shard| self.target(shard))
     }
 
     pub fn read(&self, offset: u64, output: &mut [u8]) -> Result<()> {
@@ -165,12 +172,9 @@ impl BlockFrontend {
         Ok(())
     }
 
-    fn target(&self, shard: ShardId) -> (Access, &dyn BlockOwner) {
-        let route = self
-            .routes
-            .get(shard)
-            .expect("active stripe routes validated at attachment");
-        (
+    fn target(&self, shard: ShardId) -> Option<(Access, &dyn BlockOwner)> {
+        let route = self.routes.get(shard)?;
+        Some((
             Access {
                 volume: self.layout.volume(),
                 shard,
@@ -178,7 +182,7 @@ impl BlockFrontend {
                 attachment: self.attachment,
             },
             route.owner.as_ref(),
-        )
+        ))
     }
 }
 

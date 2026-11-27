@@ -62,7 +62,7 @@ pub(super) fn frame_bytes(value: &[u8]) -> Result<usize> {
     if !value.starts_with(HEADER) || value.len() <= HEADER_BYTES {
         return Err(corrupt());
     }
-    let bytes = u32::from_be_bytes(value[4..8].try_into().expect("validated header")) as usize;
+    let bytes = model::binary::read_u32_be(&value[4..8])? as usize;
     if !supported_size(bytes) || value.len() >= bytes {
         return Err(corrupt());
     }
@@ -116,11 +116,13 @@ impl ReadFrames {
         if start >= limit || start > index {
             return Err(corrupt());
         }
-        if self
+        let decoded = if self
             .cached
             .as_ref()
-            .is_none_or(|frame| frame.start != start)
+            .is_some_and(|frame| frame.start == start)
         {
+            self.cached.as_mut()
+        } else {
             let frame = view
                 .get(&scope.sector(FRAME_FLAG | start))?
                 .ok_or_else(corrupt)?;
@@ -137,18 +139,20 @@ impl ReadFrames {
                     _memory: view.reserve_memory(DECODER_SCRATCH)?,
                 });
             }
-            let decoded = self.cached.as_mut().expect("decoder initialized");
-            decoded
-                .decoder
-                .replace_output(std::mem::take(&mut decoded.bytes))?;
-            if let Err(error) = decoded.decoder.decode(ZSTD, &frame[HEADER_BYTES..], bytes) {
-                self.cached = None;
-                return Err(error);
+            if let Some(decoded) = self.cached.as_mut() {
+                decoded
+                    .decoder
+                    .replace_output(std::mem::take(&mut decoded.bytes))?;
+                if let Err(error) = decoded.decoder.decode(ZSTD, &frame[HEADER_BYTES..], bytes) {
+                    self.cached = None;
+                    return Err(error);
+                }
+                decoded.bytes = decoded.decoder.take_output();
+                decoded.start = start;
             }
-            decoded.bytes = decoded.decoder.take_output();
-            decoded.start = start;
-        }
-        let decoded = self.cached.as_ref().expect("frame decoded");
+            self.cached.as_mut()
+        };
+        let decoded = decoded.ok_or_else(corrupt)?;
         let off = usize::try_from(index - start)
             .ok()
             .filter(|index| *index < decoded.bytes.len() / SECTOR_BYTES)

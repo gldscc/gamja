@@ -311,7 +311,13 @@ impl Shard {
         };
         if repair {
             let committed = this.recover(checkpointed)?;
-            this.state.get_mut().unwrap().committed = committed;
+            let Ok(state) = this.state.get_mut() else {
+                this.fence();
+                return Err(Error::OutcomeUnknown(
+                    "shard state lock poisoned; journal fenced".into(),
+                ));
+            };
+            state.committed = committed;
         } else {
             this.verify_settled(checkpointed)?;
             this.segments.publish(checkpointed.tail);
@@ -456,7 +462,9 @@ impl Shard {
         if part != 0 {
             hash.update(&[part]);
         }
-        u128::from_be_bytes(hash.finalize().as_bytes()[..16].try_into().unwrap()) >> 1
+        let mut first16 = [0u8; 16];
+        first16.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+        u128::from_be_bytes(first16) >> 1
     }
 
     fn stage_checkpoint_cursor(

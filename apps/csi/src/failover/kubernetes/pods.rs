@@ -69,19 +69,23 @@ impl Session<'_> {
             "preconditions": {"uid": pod.uid, "resourceVersion": pod.resource_version}
         }))
         .map_err(|_| Error::InvalidArgument("invalid Pod delete options"))?;
-        let response = self
-            .api
-            .agent
-            .delete(format!(
-                "{}/api/v1/namespaces/{}/pods/{}",
-                self.api.origin, pod.namespace, pod.name,
-            ))
-            .header("authorization", self.auth.as_str())
-            .header("content-type", "application/json")
-            .force_send_body()
-            .send(&delete_options[..])
-            .map_err(|_| https::unavailable("Pod eviction completion failed"))?;
-        match response.status().as_u16() {
+        let uri: http::Uri = format!(
+            "{}/api/v1/namespaces/{}/pods/{}",
+            self.api.origin, pod.namespace, pod.name,
+        )
+        .parse()
+        .map_err(|_| Error::InvalidArgument("invalid Pod eviction URI"))?;
+        let response = self.api.agent.send(
+            http::Method::DELETE,
+            &uri,
+            &[
+                ("authorization", self.auth.as_str()),
+                ("content-type", "application/json"),
+            ],
+            &delete_options,
+            "Pod eviction completion failed",
+        )?;
+        match response.status.as_u16() {
             200 | 202 => {
                 eprintln!(
                     "csi_failover pod_eviction_completed namespace={:?} pod={}",

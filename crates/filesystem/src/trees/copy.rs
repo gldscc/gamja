@@ -275,11 +275,14 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .transpose()?;
             crate::object::check_condition(source_condition, src.as_ref())?;
             let mut parent = directory(&tx, to)?;
-            let existing = entry(&tx, to, target)?;
-            let current = existing.map(|(id, _)| node_in(&tx, id)).transpose()?;
-            crate::object::check_condition(target_condition, current.as_ref())?;
-            if let Some((id, cookie)) = existing {
-                let mut old = current.unwrap();
+            let existing = entry(&tx, to, target)?
+                .map(|(id, cookie)| node_in(&tx, id).map(|node| (id, cookie, node)))
+                .transpose()?;
+            crate::object::check_condition(
+                target_condition,
+                existing.as_ref().map(|(_, _, node)| node),
+            )?;
+            if let Some((id, cookie, mut old)) = existing {
                 if old.attrs.kind != Kind::Directory {
                     return Err(Error::NotDirectory);
                 }

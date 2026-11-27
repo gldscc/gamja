@@ -16,7 +16,7 @@ use contracts::table::{
     Item, KeySchema, QueryReq, QueryResp, ScanReq, ScanResp, TableKey, TableSchema,
 };
 use model::{Error, Result};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 use volume::Snapshot;
 
 const MAX_FILTER_SCAN_FACTOR: usize = 32;
@@ -36,11 +36,11 @@ impl TableEngine {
             ),
         };
         let target_key_schema = match lsi_spec {
-            None => schema.key_schema.clone(),
-            Some(lsi) => KeySchema {
+            None => Cow::Borrowed(&schema.key_schema),
+            Some(lsi) => Cow::Owned(KeySchema {
                 partition_key: schema.key_schema.partition_key.clone(),
                 sort_key: Some(lsi.sort_key.clone()),
-            },
+            }),
         };
         let parsed = CompiledKeyCondition::compile(&req.key_condition, &target_key_schema)?;
         if req.consistent_read {
@@ -286,22 +286,9 @@ fn execute_lsi_query(
             key_prefix.extend_from_slice(&lsi_sk.encode_order_key()?);
             key_prefix.push(b'/');
             if req.scan_index_forward {
-                keys::prefix_end(&key_prefix).map(|end| {
-                    // Step back 1 byte so exclusive scan starts at `end` or after `key_prefix`.
-                    // Wait: `scan_snapshot_range` takes `after_exclusive` — passing `end` skips
-                    // `end` itself if a key equals `end`; since `lsi_key` has `key_prefix + base_sk`,
-                    // no key equals `key_prefix`, and `lsi_key` < `end`. Using `end` as `after_exclusive`
-                    // when `forward == true`? Wait: if we subtract 1 or use `key_prefix`?
-                    // Actually, all keys with `lsi_sk` start with `key_prefix` and are `< end`.
-                    // So `end` is >= all keys with `lsi_sk` and <= all keys with `> lsi_sk`!
-                    // Wait: if `end` happens to equal the next `lsi_sk`'s first byte? No, `lsi_sk`
-                    // is followed by `b'/'` (0x2F), and `key_prefix` ends with `b'/'`, so `end` ends
-                    // with `0x30` ('0'), while the next `lsi_sk` starts with `0x10`/`0x20`/`0x30` (same len or prefix).
-                    // Even safer: append `[0xFF; 8]` to `key_prefix` as `after_exclusive` for forward!
-                    let mut hi = key_prefix.clone();
-                    hi.extend_from_slice(&[0xFF; 8]);
-                    let _ = end;
-                    hi
+                keys::prefix_end(&key_prefix).map(|_| {
+                    key_prefix.extend_from_slice(&[0xFF; 8]);
+                    key_prefix
                 })
             } else {
                 Some(key_prefix)

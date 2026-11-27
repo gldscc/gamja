@@ -113,7 +113,7 @@ impl Sweep {
         let Some(index) = sector_index(row.key()) else {
             return Ok(());
         };
-        let scope = Scope::from_sector_key(row.key());
+        let scope = Scope::from_sector_key(row.key())?;
         if index >= u64::MAX - 1 {
             return Ok(());
         }
@@ -277,9 +277,7 @@ impl ReadRows for &mut Transaction<'_> {
 
 fn sector_index(key: &[u8]) -> Option<u64> {
     let key: &[u8; SECTOR_KEY_BYTES] = key.try_into().ok()?;
-    Some(u64::from_be_bytes(
-        key[SCOPE_BYTES..].try_into().expect("sector index"),
-    ))
+    model::binary::read_u64_be(&key[SCOPE_BYTES..]).ok()
 }
 
 fn references(mut rows: impl ReadRows, scope: &Scope, start: u64, count: usize) -> Result<bool> {

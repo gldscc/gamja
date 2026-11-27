@@ -1,4 +1,4 @@
-use contracts::object_meta::{self, ObjectMetaV2, S3_METADATA_VERSION};
+use contracts::object_meta::{self, ObjectMeta as WireObjectMeta, S3_METADATA_VERSION};
 use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::{S3Result, dto::Timestamp};
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ pub(crate) struct ObjectMeta {
     pub checksums: HashMap<String, String>,
 }
 
-impl From<&ObjectMeta> for ObjectMetaV2 {
+impl From<&ObjectMeta> for WireObjectMeta {
     fn from(meta: &ObjectMeta) -> Self {
         Self {
             checksums: meta
@@ -42,8 +42,8 @@ impl From<&ObjectMeta> for ObjectMetaV2 {
     }
 }
 
-impl From<ObjectMetaV2> for ObjectMeta {
-    fn from(meta: ObjectMetaV2) -> Self {
+impl From<WireObjectMeta> for ObjectMeta {
+    fn from(meta: WireObjectMeta) -> Self {
         Self {
             version: meta.version,
             etag: meta.etag,
@@ -81,7 +81,7 @@ pub(crate) fn encode_meta(metadata: &ObjectMeta) -> S3Result<Vec<u8>> {
             "Invalid persisted Content-Encoding"
         ));
     }
-    let wire = ObjectMetaV2::from(metadata);
+    let wire = WireObjectMeta::from(metadata);
     object_meta::encode(&wire).map_err(|error| match error {
         model::Error::InvalidArgument(_) => s3s::s3_error!(MetadataTooLarge),
         _ => s3s::s3_error!(InternalError),

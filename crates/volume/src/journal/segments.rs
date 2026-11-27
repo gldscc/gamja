@@ -65,7 +65,8 @@ impl Segments {
     }
 
     fn generation(&self) -> u64 {
-        u64::from_be_bytes(self.identity.incarnation[..8].try_into().unwrap()) | 1
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = self.identity.incarnation;
+        u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) | 1
     }
 
     fn address(&self, segment: u64, offset: u32) -> Address {

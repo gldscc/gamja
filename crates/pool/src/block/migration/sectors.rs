@@ -45,7 +45,7 @@ impl<'a> Sectors<'a> {
             return Ok(None);
         };
         let key: &[u8; SECTOR_KEY_BYTES] = row.key().try_into().map_err(|_| invalid_sector())?;
-        let index = u64::from_be_bytes(key[SCOPE_BYTES..].try_into().expect("sector key size"));
+        let index = model::binary::read_u64_be(&key[SCOPE_BYTES..])?;
         if index & cold::FRAME_FLAG != 0 {
             // Frames and move witnesses sort after all logical sectors.
             return Ok(None);
@@ -95,7 +95,10 @@ pub(super) fn copy(
                 if prior.as_ref() != Some(&sector) {
                     return Err(conflict("staged Block sector differs from source"));
                 }
-                prior = prior_rows.as_mut().expect("open staged stream").next()?;
+                prior = match prior_rows.as_mut() {
+                    Some(rows) => rows.next()?,
+                    None => None,
+                };
                 if prior.is_none() {
                     prior_rows = None;
                 }

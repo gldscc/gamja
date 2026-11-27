@@ -20,7 +20,7 @@ impl Encoder {
         while !message.is_char_boundary(end) {
             end -= 1
         }
-        self.string(&message[..end]).expect("bounded error string");
+        let _ = self.string(&message[..end]);
     }
 }
 impl Decoder<'_> {
@@ -48,5 +48,5 @@ impl Decoder<'_> {
 pub(crate) fn response(error: &Error) -> Vec<u8> {
     let mut encoder = Encoder::error();
     encoder.domain_error(error);
-    encoder.finish().expect("bounded error response")
+    encoder.finish().unwrap_or_default()
 }

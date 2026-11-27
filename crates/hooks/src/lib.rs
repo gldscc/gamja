@@ -12,5 +12,8 @@ pub use engine::{
     HookDispatchReport, HookDispatcher, HookDispatcherConfig, HookEngine, wildcard_match,
 };
 pub use error::{HookError, Result};
-pub use format::{derive_dedup_key, format_hook_payload};
+pub use format::{
+    DiscordFormatter, OpsgenieFormatter, PagerDutyFormatter, SlackFormatter, TargetFormatter,
+    TeamsFormatter, WebhookFormatter, derive_dedup_key, format_hook_payload, formatter_for,
+};
 pub use secret::{GAMJA_SIGNATURE_HEADER, HookSecret, sign_hmac_sha256, verify_hmac_sha256};

@@ -24,15 +24,41 @@ const BOUNCE_CHUNK_BYTES: usize = 256 * 1024;
 
 thread_local! {
     static RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
+    static BOUNCE_BUF: RefCell<Option<AlignedBuf>> = const { RefCell::new(None) };
 }
 
 fn with_ring<T>(f: impl FnOnce(&mut IoUring) -> io::Result<T>) -> io::Result<T> {
     RING.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(IoUring::new(RING_ENTRIES)?);
+        let ring = match slot.as_mut() {
+            Some(ring) => ring,
+            None => slot.insert(IoUring::new(RING_ENTRIES)?),
+        };
+        f(ring)
+    })
+}
+
+fn with_bounce_buf<T>(
+    aligned_len: usize,
+    f: impl FnOnce(&mut AlignedBuf) -> io::Result<T>,
+) -> io::Result<T> {
+    BOUNCE_BUF.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            let needs_alloc = slot.as_ref().is_none_or(|buf| buf.capacity() < aligned_len);
+            if needs_alloc {
+                let buf = AlignedBuf::new_zeroed(aligned_len.max(DIRECT_ALIGN), None)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                *slot = Some(buf);
+            }
+            if let Some(buf) = slot.as_mut() {
+                buf.set_len(aligned_len)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                return f(buf);
+            }
         }
-        f(slot.as_mut().expect("initialized thread-local io_uring"))
+        let mut buf = AlignedBuf::new_zeroed(aligned_len, None)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        f(&mut buf)
     })
 }
 
@@ -122,6 +148,12 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
         let last = count - 1;
         {
             let mut sq = ring.submission();
+            if sq.capacity() - sq.len() < count {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "io_uring SQ full",
+                ));
+            }
             for (idx, op) in ops.iter_mut().enumerate() {
                 let (mut sqe, link) = match op {
                     DirectOp::Read {
@@ -279,21 +311,21 @@ pub(super) fn read_at(file: &IoFile, offset: u64, output: &mut [u8]) -> io::Resu
         return Ok(avail);
     }
 
-    let mut bounce =
-        AlignedBuf::new_zeroed(aligned_len, None).map_err(|e| io::Error::other(e.to_string()))?;
-    let mut ops = [DirectOp::Read {
-        file,
-        offset: aligned_start,
-        buf: bounce.as_mut_slice(),
-        link: false,
-    }];
-    let read = submit_batch(&mut ops)?.result(0)?;
-    if read <= lead {
-        return Ok(0);
-    }
-    let avail = (read - lead).min(max_len);
-    output[..avail].copy_from_slice(&bounce[lead..lead + avail]);
-    Ok(avail)
+    with_bounce_buf(aligned_len, |bounce| {
+        let mut ops = [DirectOp::Read {
+            file,
+            offset: aligned_start,
+            buf: bounce.as_mut_slice(),
+            link: false,
+        }];
+        let read = submit_batch(&mut ops)?.result(0)?;
+        if read <= lead {
+            return Ok(0);
+        }
+        let avail = (read - lead).min(max_len);
+        output[..avail].copy_from_slice(&bounce[lead..lead + avail]);
+        Ok(avail)
+    })
 }
 
 pub(super) fn write_at(file: &IoFile, offset: u64, input: &[u8]) -> io::Result<usize> {
@@ -325,16 +357,16 @@ pub(super) fn write_at(file: &IoFile, offset: u64, input: &[u8]) -> io::Result<u
             }];
             return submit_batch(&mut ops)?.result(0);
         }
-        let mut bounce = AlignedBuf::new_zeroed(aligned_len, None)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        bounce.copy_from_slice(&input[..aligned_len]);
-        let mut ops = [DirectOp::Write {
-            file,
-            offset,
-            buf: bounce.as_slice(),
-            link: false,
-        }];
-        return submit_batch(&mut ops)?.result(0);
+        return with_bounce_buf(aligned_len, |bounce| {
+            bounce.copy_from_slice(&input[..aligned_len]);
+            let mut ops = [DirectOp::Write {
+                file,
+                offset,
+                buf: bounce.as_slice(),
+                link: false,
+            }];
+            submit_batch(&mut ops)?.result(0)
+        });
     }
 
     // Sub-page or unaligned write (e.g., FaultAction::Tear or test corruption):

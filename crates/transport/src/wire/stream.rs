@@ -42,7 +42,7 @@ pub(crate) fn terminal(result: Result<()>) -> Bytes {
         Err(error) => {
             let mut e = Encoder::raw();
             e.domain_error(&error);
-            (2, e.finish().expect("bounded stream error"))
+            (2, e.finish().unwrap_or_default())
         }
     };
     let mut b = Vec::with_capacity(payload.len() + 5);
@@ -75,9 +75,7 @@ pub(crate) fn decode_bounded(
 ) -> Result<u64> {
     let mut header = [0u8; 10];
     read_stream_exact(reader, &mut header, "rpc_stream_prefix", max_bytes, 0)?;
-    if &header[..8] != STREAM_MAGIC
-        || u16::from_le_bytes(header[8..].try_into().unwrap()) != VERSION
-    {
+    if &header[..8] != STREAM_MAGIC || model::binary::read_u16_le(&header[8..])? != VERSION {
         return Err(Error::Corruption("unsupported RPC stream version".into()));
     }
     let mut received = 0u64;
@@ -85,7 +83,7 @@ pub(crate) fn decode_bounded(
     loop {
         let mut frame = [0; 5];
         read_stream_exact(reader, &mut frame, "rpc_frame_header", max_bytes, received)?;
-        let length = u32::from_le_bytes(frame[1..].try_into().unwrap()) as usize;
+        let length = model::binary::read_u32_le(&frame[1..])? as usize;
         match frame[0] {
             0 if length == 0 => {
                 let mut extra = [0; 1];
@@ -145,16 +143,14 @@ fn decode_stream(
 ) -> Result<()> {
     let mut header = [0u8; 10];
     read_stream_exact(reader, &mut header, "rpc_stream_prefix", expected, 0)?;
-    if &header[..8] != STREAM_MAGIC
-        || u16::from_le_bytes(header[8..].try_into().unwrap()) != VERSION
-    {
+    if &header[..8] != STREAM_MAGIC || model::binary::read_u16_le(&header[8..])? != VERSION {
         return Err(Error::Corruption("unsupported RPC stream version".into()));
     }
     let mut received = 0u64;
     loop {
         let mut frame = [0; 5];
         read_stream_exact(reader, &mut frame, "rpc_frame_header", expected, received)?;
-        let length = u32::from_le_bytes(frame[1..].try_into().unwrap()) as usize;
+        let length = model::binary::read_u32_le(&frame[1..])? as usize;
         match frame[0] {
             0 if length == 0 => {
                 if received != expected {

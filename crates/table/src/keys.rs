@@ -466,7 +466,7 @@ pub fn decode_ttl_key(table_id: TableId, raw: &[u8]) -> Result<(u64, TableKey)> 
     if rest.len() < 9 || rest[8] != b'/' {
         return Err(Error::Corruption("truncated ttl key timestamp".into()));
     }
-    let ts = u64::from_be_bytes(rest[..8].try_into().unwrap());
+    let ts = model::binary::read_u64_be(&rest[..8])?;
     let key = decode_pk_slash_sk(&rest[9..])?;
     Ok((ts, key))
 }
@@ -480,7 +480,7 @@ pub fn decode_cdc_key(table_id: TableId, raw: &[u8]) -> Result<u64> {
     if rest.len() != 8 {
         return Err(Error::Corruption("invalid cdc sequence key length".into()));
     }
-    Ok(u64::from_be_bytes(rest.try_into().unwrap()))
+    model::binary::read_u64_be(rest)
 }
 
 fn decode_pk_slash_sk(rest: &[u8]) -> Result<TableKey> {

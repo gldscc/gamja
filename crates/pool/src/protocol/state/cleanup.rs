@@ -28,9 +28,7 @@ impl Records {
     fn counter(tx: &mut volume::Transaction<'_>, key: &[u8]) -> Result<u64> {
         match tx.get(key)? {
             None => Ok(0),
-            Some(value) if value.len() == 8 => {
-                Ok(u64::from_be_bytes(value.as_ref().try_into().unwrap()))
-            }
+            Some(value) if value.len() == 8 => model::binary::read_u64_be(value.as_ref()),
             Some(_) => Err(Error::Corruption("invalid protocol cleanup counter".into())),
         }
     }

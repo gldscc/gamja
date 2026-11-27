@@ -111,8 +111,11 @@ impl ApprovalJournal {
             });
         }
 
-        let final_order = records.last().expect("non-empty batch").order;
-        let final_term = records.last().expect("non-empty batch").term;
+        let last_record = records.last().ok_or(Error::InvalidArgument(
+            "replicated approval batch size outside lane bound",
+        ))?;
+        let final_order = last_record.order;
+        let final_term = last_record.term;
         let shard = &self.lanes[0];
         let published = shard
             .publish_batch(&mut payloads, |_| self.healthy())
@@ -147,7 +150,10 @@ impl ApprovalJournal {
                 ))
             })?;
         }
-        let last_seq = published.last().expect("non-empty batch").sequence();
+        let last_seq = published
+            .last()
+            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
+            .sequence();
         self.visible[0].store(last_seq, Ordering::SeqCst);
         self.term.store(final_term, Ordering::Release);
         self.order.store(final_order, Ordering::Release);
@@ -294,7 +300,10 @@ impl Lane<'_> {
             })?;
         }
         // Publish the lane's contiguous visibility frontier once all batch items are projected.
-        let last_seq = published.last().expect("non-empty batch").sequence();
+        let last_seq = published
+            .last()
+            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
+            .sequence();
         self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
         Ok((self.index, published))
     }
@@ -436,7 +445,10 @@ impl Lane<'_> {
                 ))
             })?;
         }
-        let last_seq = published.last().expect("non-empty batch").sequence();
+        let last_seq = published
+            .last()
+            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
+            .sequence();
         self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
         self.journal.term.store(term, Ordering::Release);
         self.journal.order.store(final_order, Ordering::Release);

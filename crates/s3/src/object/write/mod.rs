@@ -88,7 +88,7 @@ pub(crate) async fn put(
             req.input.key,
             spool,
             ObjectMeta {
-                version: 2,
+                version: contracts::object_meta::S3_METADATA_VERSION,
                 etag: etag.clone(),
                 content_type: req
                     .input

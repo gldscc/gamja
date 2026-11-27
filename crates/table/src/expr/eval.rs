@@ -472,6 +472,18 @@ fn extract_sk(
 
 /// Extracts only the projected paths from `item`, preserving map hierarchy and list order.
 pub fn apply_projection(item: &Item, paths: &[AttrPath]) -> Result<Item> {
+    apply_projection_iter(item, paths.iter())
+}
+
+/// Extracts only the projected path references from `item` without cloning `AttrPath` values.
+pub fn apply_projection_refs(item: &Item, paths: &[&AttrPath]) -> Result<Item> {
+    apply_projection_iter(item, paths.iter().copied())
+}
+
+fn apply_projection_iter<'a>(
+    item: &Item,
+    paths: impl IntoIterator<Item = &'a AttrPath>,
+) -> Result<Item> {
     let mut root = BTreeMap::new();
     for path in paths {
         if let Some(val) = resolve_path(item, path) {

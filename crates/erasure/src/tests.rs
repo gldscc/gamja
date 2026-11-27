@@ -7,7 +7,7 @@ use crate::{
         GF_EXP, GF_INV, GF_LOG, PRIMITIVE_POLY, gf_add, gf_div, gf_inv, gf_mul, gf_mul_table,
         gf_pow, invert_square, mat_mul, select_and_invert_rows,
     },
-    reconstruct_verified, simd,
+    reconstruct_verified,
 };
 
 /// Deterministic pseudo-random byte generator (xorshift64*) for reproducible tests.
@@ -128,53 +128,7 @@ fn galois_tables_and_arithmetic_exhaustive() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Bit-for-bit SIMD vs Scalar tests (all 256 coeffs + boundaries + misalignment)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn simd_matches_scalar_all_256_coeffs_and_boundaries() {
-    let boundary_lengths = [
-        0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 127, 128, 129, 255, 257, 1025,
-        4127,
-    ];
-    let src_backing = deterministic_bytes(0xCAFE_BABE, 4127 + 16);
-    let dst_backing = deterministic_bytes(0xDEAD_BEEF, 4127 + 16);
-
-    for &len in &boundary_lengths {
-        // Deliberately test unaligned +3/+5 slice offsets.
-        let src = &src_backing[3..3 + len];
-        let init_dst = &dst_backing[5..5 + len];
-
-        let mut xor_simd = init_dst.to_vec();
-        let mut xor_scalar = init_dst.to_vec();
-        simd::xor_slices(&mut xor_simd, src);
-        simd::xor_slices_scalar(&mut xor_scalar, src);
-        assert_eq!(xor_simd, xor_scalar, "xor_slices mismatch len={len}");
-
-        for coeff in 0u8..=255 {
-            let mut dst_simd = init_dst.to_vec();
-            let mut dst_scalar = init_dst.to_vec();
-            simd::gf_mul_add(&mut dst_simd, src, coeff);
-            simd::gf_mul_add_scalar(&mut dst_scalar, src, coeff);
-            assert_eq!(
-                dst_simd, dst_scalar,
-                "gf_mul_add mismatch len={len} coeff={coeff}"
-            );
-
-            let mut dst_simd = init_dst.to_vec();
-            let mut dst_scalar = init_dst.to_vec();
-            simd::gf_mul_slice(&mut dst_simd, src, coeff);
-            simd::gf_mul_slice_scalar(&mut dst_scalar, src, coeff);
-            assert_eq!(
-                dst_simd, dst_scalar,
-                "gf_mul_slice mismatch len={len} coeff={coeff}"
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 3. Reed-Solomon RS(k, m) tests
+// 2. Reed-Solomon RS(k, m) tests
 // ---------------------------------------------------------------------------
 
 fn verify_rs_combinations(k: usize, m: usize, shard_len: usize) {

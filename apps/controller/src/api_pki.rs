@@ -2,7 +2,10 @@
 //! separated from `api.rs` to keep every module compact.
 
 use crate::{
-    api::{ApiState, error_json, error_response, ok_json, propose_error_response},
+    api::{
+        ApiState, GuardedMutation, error_json, error_response, ok_json, propose_error_response,
+        run_guarded_op,
+    },
     audit::AuditInput,
     ca::{self, JoinTokenRecord},
     store::ControllerCommand,
@@ -14,7 +17,7 @@ use contracts::controller::{
 use transport::{
     ControllerHttpResponse,
     control::{Owner, Placement},
-    pki::{JoinToken, PeerPrincipal, unix_now_ms, unix_now_secs},
+    pki::{JoinToken, PeerPrincipal, unix_now_secs},
 };
 
 pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerHttpResponse {
@@ -164,61 +167,49 @@ pub(crate) fn handle_issue_token(
     peer: PeerPrincipal,
     spec: JoinTokenSpec,
 ) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = spec.validate() {
-        return error_response(err);
-    }
-    let ca = match state.consensus.store().get_ca_root() {
-        Ok(Some(root)) => root,
-        Ok(None) => return error_json(503, "controller Root CA is not initialized"),
-        Err(err) => return error_response(err),
-    };
-    let token = match JoinToken::generate(ca.ca_sha256_pin) {
-        Ok(t) => t,
-        Err(err) => return error_response(err),
-    };
-    let now_ms = unix_now_ms();
-    let record = JoinTokenRecord {
-        token_id: token.token_id,
-        secret_hash: token.secret_hash(),
-        role: spec.role,
-        node_hint: spec.node_hint.clone(),
-        created_by: peer.node_id.clone(),
-        created_at_ms: now_ms,
-        expires_at_ms: now_ms.saturating_add(spec.ttl_secs.saturating_mul(1_000)),
-        max_uses: spec.max_uses,
-        used_count: 0,
-        revoked: false,
-    };
-    let summary = record.summary();
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor: peer.node_id,
-        actor_role: peer.role,
-        action: "join_token_issue".into(),
-        target: spec
-            .node_hint
-            .unwrap_or_else(|| format!("role:{}", spec.role.as_str())),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!("max_uses={} ttl_secs={}", spec.max_uses, spec.ttl_secs),
-    };
-    let committed = match state
-        .consensus
-        .propose(ControllerCommand::IssueJoinToken { record, audit })
-    {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&IssuedJoinToken {
-        token: token.encode().to_string(),
-        summary,
-    })
+    run_guarded_op(
+        &state.consensus,
+        &peer,
+        spec,
+        |s| s.validate(),
+        |ctx, s| {
+            let ca = ctx.consensus.store().get_ca_root()?.ok_or_else(|| {
+                crate::consensus::ProposeError::NoQuorum(
+                    "controller Root CA is not initialized".into(),
+                )
+            })?;
+            let token = JoinToken::generate(ca.ca_sha256_pin)?;
+            let record = JoinTokenRecord {
+                token_id: token.token_id,
+                secret_hash: token.secret_hash(),
+                role: s.role,
+                node_hint: s.node_hint.clone(),
+                created_by: ctx.peer.node_id.clone(),
+                created_at_ms: ctx.now_ms,
+                expires_at_ms: ctx.now_ms.saturating_add(s.ttl_secs.saturating_mul(1_000)),
+                max_uses: s.max_uses,
+                used_count: 0,
+                revoked: false,
+            };
+            let summary = record.summary();
+            let target = s
+                .node_hint
+                .unwrap_or_else(|| format!("role:{}", s.role.as_str()));
+            let audit = ctx.audit(
+                "join_token_issue",
+                target,
+                format!("max_uses={} ttl_secs={}", s.max_uses, s.ttl_secs),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::IssueJoinToken { record, audit },
+                IssuedJoinToken {
+                    token: token.encode().to_string(),
+                    summary,
+                },
+            ))
+        },
+        |_, _| {},
+    )
 }
 
 pub(crate) fn handle_list_tokens(state: &ApiState) -> ControllerHttpResponse {
@@ -236,33 +227,27 @@ pub(crate) fn handle_revoke_token(
     peer: PeerPrincipal,
     req: RevokeJoinTokenRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = req.validate() {
-        return error_response(err);
-    }
-    let audit = AuditInput {
-        timestamp_ms: unix_now_ms(),
-        actor: peer.node_id,
-        actor_role: peer.role,
-        action: "join_token_revoke".into(),
-        target: format!("{:02x?}", req.token_id),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: "join token revoked".into(),
-    };
-    let committed = match state.consensus.propose(ControllerCommand::RevokeJoinToken {
-        token_id: req.token_id,
-        audit,
-    }) {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&serde_json::json!({ "revoked": true }))
+    run_guarded_op(
+        &state.consensus,
+        &peer,
+        req,
+        |r| r.validate(),
+        |ctx, r| {
+            let audit = ctx.audit(
+                "join_token_revoke",
+                format!("{:02x?}", r.token_id),
+                "join token revoked",
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::RevokeJoinToken {
+                    token_id: r.token_id,
+                    audit,
+                },
+                serde_json::json!({ "revoked": true }),
+            ))
+        },
+        |_, _| {},
+    )
 }
 
 pub(crate) fn handle_list_audit(state: &ApiState, req: AuditListRequest) -> ControllerHttpResponse {
@@ -288,33 +273,24 @@ pub(crate) fn handle_register_owner(
     peer: PeerPrincipal,
     owner: Owner,
 ) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = owner.validate() {
-        return error_response(err);
-    }
-    let audit = AuditInput {
-        timestamp_ms: unix_now_ms(),
-        actor: peer.node_id,
-        actor_role: peer.role,
-        action: "owner_register".into(),
-        target: owner.address.to_string(),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!("dataset={} epoch={}", owner.dataset, owner.epoch),
-    };
-    let committed = match state
-        .consensus
-        .propose(ControllerCommand::RegisterOwner { owner, audit })
-    {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&serde_json::json!({ "ok": true }))
+    run_guarded_op(
+        &state.consensus,
+        &peer,
+        owner,
+        |o| o.validate(),
+        |ctx, o| {
+            let audit = ctx.audit(
+                "owner_register",
+                o.address.to_string(),
+                format!("dataset={} epoch={}", o.dataset, o.epoch),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::RegisterOwner { owner: o, audit },
+                serde_json::json!({ "ok": true }),
+            ))
+        },
+        |_, _| {},
+    )
 }
 
 pub(crate) fn handle_create_placement(
@@ -322,36 +298,27 @@ pub(crate) fn handle_create_placement(
     peer: PeerPrincipal,
     placement: Placement,
 ) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = placement.validate() {
-        return error_response(err);
-    }
-    let audit = AuditInput {
-        timestamp_ms: unix_now_ms(),
-        actor: peer.node_id,
-        actor_role: peer.role,
-        action: "placement_create".into(),
-        target: format!(
-            "dataset={}/shard={}",
-            placement.owner.dataset, placement.shard
-        ),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: placement.owner.address.to_string(),
-    };
-    let committed = match state
-        .consensus
-        .propose(ControllerCommand::CreatePlacement { placement, audit })
-    {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&serde_json::json!({ "ok": true }))
+    run_guarded_op(
+        &state.consensus,
+        &peer,
+        placement,
+        |p| p.validate(),
+        |ctx, p| {
+            let audit = ctx.audit(
+                "placement_create",
+                format!("dataset={}/shard={}", p.owner.dataset, p.shard),
+                p.owner.address.to_string(),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::CreatePlacement {
+                    placement: p,
+                    audit,
+                },
+                serde_json::json!({ "ok": true }),
+            ))
+        },
+        |_, _| {},
+    )
 }
 
 pub(crate) fn handle_authorize_placement(

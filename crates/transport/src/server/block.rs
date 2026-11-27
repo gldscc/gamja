@@ -127,11 +127,11 @@ fn dispatch_admin(
     recovery: &mut bool,
 ) -> Result<Vec<u8>> {
     let (command, mut decoder) = Decoder::request(bytes)?;
-    let volume = contracts::block::VolumeId(decoder.take(16)?.try_into().unwrap());
+    let volume = contracts::block::VolumeId(model::binary::read_bytes(decoder.take(16)?)?);
     volume.validate()?;
     let shard = contracts::routing::ShardId(decoder.u32()?);
     let epoch = contracts::routing::OwnerEpoch(decoder.u64()?);
-    let pool: [u8; 16] = decoder.take(16)?.try_into().unwrap();
+    let pool: [u8; 16] = model::binary::read_bytes(decoder.take(16)?)?;
     if epoch.0 == 0 || shard != admin.shard() || pool != admin.pool_id() {
         return Err(Error::InvalidArgument(
             "Block administration scope does not match owner",
@@ -140,11 +140,11 @@ fn dispatch_admin(
     match command {
         block::RELOCATE => {
             let action = block::decode_action(&mut decoder)?;
-            let id = decoder.take(16)?.try_into().unwrap();
-            let target_pool = decoder.take(16)?.try_into().unwrap();
+            let id = model::binary::read_bytes(decoder.take(16)?)?;
+            let target_pool = model::binary::read_bytes(decoder.take(16)?)?;
             let attachment = contracts::block::Attachment {
                 generation: decoder.u64()?,
-                writer: decoder.take(16)?.try_into().unwrap(),
+                writer: model::binary::read_bytes(decoder.take(16)?)?,
             };
             attachment.validate()?;
             decoder.finish()?;
@@ -186,7 +186,7 @@ fn dispatch_admin(
         block::GRANT | block::REVOKE => {
             let attachment = contracts::block::Attachment {
                 generation: decoder.u64()?,
-                writer: decoder.take(16)?.try_into().unwrap(),
+                writer: model::binary::read_bytes(decoder.take(16)?)?,
             };
             attachment.validate()?;
             decoder.finish()?;
@@ -205,14 +205,14 @@ fn dispatch_admin(
         }
         block::VERIFY_RELOCATION | block::ACTIVATE_RELOCATION => {
             let proof = contracts::block::Relocation {
-                source_pool: decoder.take(16)?.try_into().unwrap(),
+                source_pool: model::binary::read_bytes(decoder.take(16)?)?,
                 bytes: decoder.u64()?,
                 writer_generation: decoder.u64()?,
             };
             if command == block::ACTIVATE_RELOCATION {
                 let attachment = contracts::block::Attachment {
                     generation: proof.writer_generation,
-                    writer: decoder.take(16)?.try_into().unwrap(),
+                    writer: model::binary::read_bytes(decoder.take(16)?)?,
                 };
                 decoder.finish()?;
                 admin.activate_relocation(volume, epoch, proof, attachment)?;

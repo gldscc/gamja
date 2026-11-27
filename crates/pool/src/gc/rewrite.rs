@@ -37,23 +37,26 @@ pub(super) fn run(
         if cursor.as_ref().is_some_and(|entry| {
             left.as_ref().is_none_or(|left| entry.0 < left.0)
                 && right.as_ref().is_none_or(|right| entry.0 < right.0)
-        }) {
-            let row = cursor.take().unwrap();
+        }) && let Some(row) = cursor.take()
+        {
             builder.push(group, &row.0, &row.1)?;
             add(&mut stats.output_rows, 1)?;
             continue;
         }
         let row = match (&left, &right) {
             (None, None) => break,
-            (Some(_), None) => left.take().unwrap(),
-            (None, Some(_)) => right.take().unwrap(),
+            (Some(_), None) => left.take(),
+            (None, Some(_)) => right.take(),
             (Some(a), Some(b)) => match a.0.cmp(&b.0) {
-                std::cmp::Ordering::Less => left.take().unwrap(),
-                std::cmp::Ordering::Greater => right.take().unwrap(),
+                std::cmp::Ordering::Less => left.take(),
+                std::cmp::Ordering::Greater => right.take(),
                 std::cmp::Ordering::Equal => {
                     return Err(corrupt("new retired marker duplicates existing record"));
                 }
             },
+        };
+        let Some(row) = row else {
+            break;
         };
         builder.push(group, &row.0, &row.1)?;
         add(&mut stats.output_rows, 1)?;

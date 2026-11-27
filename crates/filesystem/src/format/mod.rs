@@ -77,11 +77,12 @@ pub(crate) fn decode_receipt(b: &[u8]) -> Result<PreparedReceipt> {
     if b.len() != RECEIPT_BYTES {
         return Err(corrupt("invalid block receipt"));
     }
+    let mut cursor = ::model::binary::ByteCursor::new(b);
     Ok(PreparedReceipt {
-        dataset_id: DatasetId(u64::from_be_bytes(b[..8].try_into().unwrap())),
-        operation_id: OperationId(u128::from_be_bytes(b[8..24].try_into().unwrap())),
-        content_hash: ChunkId(b[24..56].try_into().unwrap()),
-        logical_bytes: u64::from_be_bytes(b[56..].try_into().unwrap()),
+        dataset_id: DatasetId(cursor.read_u64_be()?),
+        operation_id: OperationId(cursor.read_u128_be()?),
+        content_hash: ChunkId(cursor.read_bytes()?),
+        logical_bytes: cursor.read_u64_be()?,
     })
 }
 
@@ -133,60 +134,53 @@ pub(crate) fn encode_node(n: &Node) -> Vec<u8> {
     b
 }
 
-pub(crate) fn decode_node(mut b: &[u8]) -> Result<Node> {
+pub(crate) fn decode_node(b: &[u8]) -> Result<Node> {
     if b.len() > MAX_NODE_BYTES {
         return Err(corrupt("oversized inode"));
     }
-    fn take<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
-        if b.len() < N {
-            return Err(corrupt("truncated inode"));
-        }
-        let (v, r) = b.split_at(N);
-        *b = r;
-        Ok(v.try_into().unwrap())
-    }
-    let version = take::<1>(&mut b)?[0];
+    let mut cursor = ::model::binary::ByteCursor::new(b);
+    let version = cursor.read_u8()?;
     if version != 3 {
         return Err(corrupt("unknown inode format"));
     }
-    let inode = u64::from_be_bytes(take(&mut b)?);
-    let generation = u64::from_be_bytes(take(&mut b)?);
-    let size = u64::from_be_bytes(take(&mut b)?);
-    let change = u64::from_be_bytes(take(&mut b)?);
-    let parent = u64::from_be_bytes(take(&mut b)?);
-    let kind = match take::<1>(&mut b)?[0] {
+    let inode = cursor.read_u64_be()?;
+    let generation = cursor.read_u64_be()?;
+    let size = cursor.read_u64_be()?;
+    let change = cursor.read_u64_be()?;
+    let parent = cursor.read_u64_be()?;
+    let kind = match cursor.read_u8()? {
         0 => Kind::File,
         1 => Kind::Directory,
         2 => Kind::Symlink,
         _ => return Err(corrupt("invalid inode kind")),
     };
-    let mode = u32::from_be_bytes(take(&mut b)?);
-    let uid = u32::from_be_bytes(take(&mut b)?);
-    let gid = u32::from_be_bytes(take(&mut b)?);
-    let nlink = u32::from_be_bytes(take(&mut b)?);
-    fn time(b: &mut &[u8]) -> Result<Time> {
-        let seconds = i64::from_be_bytes(take(b)?);
-        let nanos = u32::from_be_bytes(take(b)?);
+    let mode = cursor.read_u32_be()?;
+    let uid = cursor.read_u32_be()?;
+    let gid = cursor.read_u32_be()?;
+    let nlink = cursor.read_u32_be()?;
+    fn time(cursor: &mut ::model::binary::ByteCursor<'_>) -> Result<Time> {
+        let seconds = i64::from_be_bytes(cursor.read_bytes()?);
+        let nanos = cursor.read_u32_be()?;
         if nanos >= 1_000_000_000 {
             return Err(corrupt("invalid inode time"));
         }
         Ok(Time { seconds, nanos })
     }
-    let atime = time(&mut b)?;
-    let mtime = time(&mut b)?;
-    let ctime = time(&mut b)?;
-    let present = take::<1>(&mut b)?[0];
-    let verifier = take(&mut b)?;
+    let atime = time(&mut cursor)?;
+    let mtime = time(&mut cursor)?;
+    let ctime = time(&mut cursor)?;
+    let present = cursor.read_u8()?;
+    let verifier = cursor.read_bytes()?;
     if present > 1 {
         return Err(corrupt("invalid verifier flag"));
     }
     let exclusive_verifier = if present == 1 { Some(verifier) } else { None };
-    let data_change = u64::from_be_bytes(take(&mut b)?);
-    let (base, base_visible) = match take::<1>(&mut b)?[0] {
+    let data_change = cursor.read_u64_be()?;
+    let (base, base_visible) = match cursor.read_u8()? {
         0 => (None, 0),
         1 => {
-            let base = decode_receipt(&take::<64>(&mut b)?)?;
-            let visible = u64::from_be_bytes(take(&mut b)?);
+            let base = decode_receipt(cursor.read_slice(RECEIPT_BYTES)?)?;
+            let visible = cursor.read_u64_be()?;
             if kind != Kind::File || visible > base.logical_bytes {
                 return Err(corrupt("invalid base extent"));
             }
@@ -194,13 +188,11 @@ pub(crate) fn decode_node(mut b: &[u8]) -> Result<Node> {
         }
         _ => return Err(corrupt("invalid base flag")),
     };
-    let len = u32::from_be_bytes(take(&mut b)?) as usize;
-    if len > 4096 || len != b.len() || inode == 0 || generation == 0 {
+    let len = cursor.read_u32_be()? as usize;
+    if len > 4096 || len != cursor.len() || inode == 0 || generation == 0 {
         return Err(corrupt("invalid inode length or ID"));
     }
-    let target = std::str::from_utf8(b)
-        .map_err(|_| corrupt("invalid symlink encoding"))?
-        .to_owned();
+    let target = cursor.read_str(len)?.to_owned();
     Ok(Node {
         data_change,
         base,

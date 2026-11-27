@@ -68,11 +68,31 @@ fn load<T: serde::de::DeserializeOwned>(store: &dyn StateStore, key: &str) -> Re
         })
         .transpose()
 }
+fn sentinel_lock(
+    path: &DavPath,
+    principal: String,
+    expires: u64,
+    shared: bool,
+    deep: bool,
+) -> DavLock {
+    DavLock {
+        token: String::new(),
+        path: Box::new(path.clone()),
+        principal: Some(principal),
+        owner: None,
+        timeout_at: Some(UNIX_EPOCH + Duration::from_secs(expires)),
+        timeout: Some(Duration::from_secs(expires.saturating_sub(now()))),
+        shared,
+        deep,
+    }
+}
 impl Record {
-    fn dav(&self) -> DavLock {
-        DavLock {
+    fn dav(&self) -> Result<DavLock> {
+        let path = DavPath::new(&request::path::url(&self.path))
+            .map_err(|_| Error::Corruption("invalid DAV lock path".into()))?;
+        Ok(DavLock {
             token: self.token.clone(),
-            path: Box::new(DavPath::new(&request::path::url(&self.path)).unwrap()),
+            path: Box::new(path),
             principal: Some(self.principal.clone()),
             owner: self
                 .owner
@@ -83,7 +103,7 @@ impl Record {
             timeout: Some(Duration::from_secs(self.expires.saturating_sub(now()))),
             shared: self.shared,
             deep: self.deep,
-        }
+        })
     }
 }
 impl Locks {
@@ -147,6 +167,7 @@ impl DavLockSystem for Locks {
         shared: bool,
         deep: bool,
     ) -> LsFuture<'_, std::result::Result<DavLock, DavLock>> {
+        let dav_path = path.clone();
         let path = relative(path);
         let timeout = timeout
             .unwrap_or(Duration::from_secs(600))
@@ -161,16 +182,13 @@ impl DavLockSystem for Locks {
             .ok()
             .filter(|s| !s.is_empty());
         Box::pin(async move {
-            let sentinel = Record {
-                path: path.clone(),
-                token: String::new(),
-                principal: scope.0.auth.owner.clone(),
-                owner: None,
-                expires: now() + timeout,
+            let sentinel = sentinel_lock(
+                &dav_path,
+                scope.0.auth.owner.clone(),
+                now() + timeout,
                 shared,
                 deep,
-            }
-            .dav();
+            );
             if owner.as_ref().is_some_and(|s| s.len() > 2048) {
                 return Err(sentinel);
             }
@@ -181,7 +199,7 @@ impl DavLockSystem for Locks {
                 if covers(&old.path, &path, old.deep) || covers(&path, &old.path, deep) {
                     covering += 1;
                     if !shared || !old.shared || covering >= 32 {
-                        return Err(old.dav());
+                        return Err(old.dav().unwrap_or_else(|_| sentinel.clone()));
                     }
                 }
             }
@@ -225,17 +243,18 @@ impl DavLockSystem for Locks {
                     bytes[6] = (bytes[6] & 0x0f) | 0x40;
                     bytes[8] = (bytes[8] & 0x3f) | 0x80;
                     let h = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                    let token = format!(
-                        "urn:uuid:{}-{}-{}-{}-{}",
+                    let id = format!(
+                        "{}-{}-{}-{}-{}",
                         &h[..8],
                         &h[8..12],
                         &h[12..16],
                         &h[16..20],
                         &h[20..]
                     );
+                    let token = format!("urn:uuid:{id}");
                     let record = Record {
                         path,
-                        token: token.clone(),
+                        token,
                         principal: owner_id,
                         owner,
                         expires: now() + timeout,
@@ -245,13 +264,13 @@ impl DavLockSystem for Locks {
                     control.count += 1;
                     state.records.apply(&[
                         contracts::StateMutation {
-                            key: format!("{}{}", prefix, token.strip_prefix("urn:uuid:").unwrap()),
+                            key: format!("{prefix}{id}"),
                             condition: contracts::StateCondition::Missing,
                             value: Some(encode(&record)?),
                         },
                         mutation("control".into(), Some(encode(&control)?)),
                     ])?;
-                    Ok(record.dav())
+                    record.dav()
                 })
                 .await
                 .map_err(|_| sentinel)
@@ -325,7 +344,7 @@ impl DavLockSystem for Locks {
                     }
                     old.expires = now() + timeout;
                     state.records.save(&key, &encode(&old)?)?;
-                    Ok(old.dav())
+                    old.dav()
                 })
                 .await
                 .map_err(|_| ())
@@ -340,21 +359,12 @@ impl DavLockSystem for Locks {
         tokens: &[String],
     ) -> LsFuture<'_, std::result::Result<(), DavLock>> {
         let scope = self.clone();
+        let dav_path = path.clone();
         let path = relative(path);
         let tokens = tokens.to_vec();
         Box::pin(async move {
-            let rows = scope.scan().await.map_err(|_| {
-                Record {
-                    path: path.clone(),
-                    token: String::new(),
-                    principal: String::new(),
-                    owner: None,
-                    expires: now(),
-                    shared: false,
-                    deep,
-                }
-                .dav()
-            })?;
+            let sentinel = sentinel_lock(&dav_path, String::new(), now(), false, deep);
+            let rows = scope.scan().await.map_err(|_| sentinel.clone())?;
             let applicable = rows
                 .into_iter()
                 .filter(|r| covers(&r.path, &path, r.deep) || covers(&path, &r.path, deep))
@@ -364,14 +374,14 @@ impl DavLockSystem for Locks {
                     r.principal == scope.0.auth.owner && tokens.iter().any(|t| t == &r.token)
                 };
                 if !lock.shared && !valid(lock) {
-                    return Err(lock.dav());
+                    return Err(lock.dav().unwrap_or_else(|_| sentinel.clone()));
                 }
                 if lock.shared
                     && !applicable
                         .iter()
                         .any(|r| r.path == lock.path && r.shared && valid(r))
                 {
-                    return Err(lock.dav());
+                    return Err(lock.dav().unwrap_or_else(|_| sentinel.clone()));
                 }
             }
             Ok(())
@@ -386,7 +396,7 @@ impl DavLockSystem for Locks {
                 .into_iter()
                 .filter(|r| covers(&r.path, &path, r.deep))
                 .take(32)
-                .map(|r| r.dav())
+                .filter_map(|r| r.dav().ok())
                 .collect()
         })
     }

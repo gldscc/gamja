@@ -13,7 +13,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -42,24 +42,23 @@ impl Drop for FlusherGuard<'_> {
 impl ConsensusEngine {
     /// Ensure this node is currently Leader (and CA is bootstrapped); else return `ProposeError::NotLeader`.
     pub fn require_leader(&self) -> std::result::Result<AuthorityTerm, ProposeError> {
-        let (role, term, redirect, needs_ca) = {
+        let (term, needs_ca) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let redirect = LeaderRedirect {
-                leader_id: st.leader_id,
-                leader_addr: st.leader_addr.clone(),
-                term: AuthorityTerm(st.current_term),
-                message: if st.leader_addr.is_some() {
-                    "redirecting to active controller leader".into()
-                } else {
-                    "controller quorum unavailable: no active leader".into()
-                },
-            };
-            (st.role, st.current_term, redirect, !st.ca_initialized)
+            if st.role != ConsensusRole::Leader {
+                return Err(ProposeError::NotLeader(LeaderRedirect {
+                    leader_id: st.leader_id,
+                    leader_addr: st.leader_addr.as_deref().map(str::to_owned),
+                    term: AuthorityTerm(st.current_term),
+                    message: if st.leader_addr.is_some() {
+                        "redirecting to active controller leader".into()
+                    } else {
+                        "controller quorum unavailable: no active leader".into()
+                    },
+                }));
+            }
+            (st.current_term, !st.ca_initialized)
         };
-        if role != ConsensusRole::Leader {
-            return Err(ProposeError::NotLeader(redirect));
-        }
-        if !self.config.peers.is_empty() {
+        if !self.peers.is_empty() {
             let expired = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.last_quorum_ack.elapsed()
@@ -84,7 +83,7 @@ impl ConsensusEngine {
     pub fn require_readable_quorum(
         &self,
     ) -> std::result::Result<(AuthorityTerm, ReplicaId, String), ProposeError> {
-        if self.config.peers.is_empty() {
+        if self.peers.is_empty() {
             let term = AuthorityTerm(
                 self.state
                     .lock()
@@ -94,7 +93,7 @@ impl ConsensusEngine {
             return Ok((
                 term,
                 self.config.replica_id,
-                self.config.advertise_addr.clone(),
+                self.advertise_addr.as_ref().to_owned(),
             ));
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,15 +111,15 @@ impl ConsensusEngine {
                 Ok((
                     AuthorityTerm(st.current_term),
                     self.config.replica_id,
-                    self.config.advertise_addr.clone(),
+                    self.advertise_addr.as_ref().to_owned(),
                 ))
             }
             ConsensusRole::Follower => {
                 let lease_window = Duration::from_millis(self.config.election_timeout_max_ms);
-                if let (Some(lid), Some(laddr)) = (st.leader_id, st.leader_addr.clone())
+                if let (Some(lid), Some(laddr)) = (st.leader_id, st.leader_addr.as_deref())
                     && st.last_leader_contact.elapsed() <= lease_window
                 {
-                    Ok((AuthorityTerm(st.current_term), lid, laddr))
+                    Ok((AuthorityTerm(st.current_term), lid, laddr.to_owned()))
                 } else {
                     Err(ProposeError::NoQuorum(
                         "controller follower lacks active leader quorum lease".into(),
@@ -197,10 +196,17 @@ impl ConsensusEngine {
                 waiters.push(item.tx);
             }
             let single = cmds.len() == 1;
+            let mut cmd_iter = cmds.into_iter();
+            let Some(first_cmd) = cmd_iter.next() else {
+                continue;
+            };
             let proposal = if single {
-                cmds.into_iter().next().expect("non-empty batch")
+                first_cmd
             } else {
-                ControllerCommand::Batch { commands: cmds }
+                let mut all = Vec::with_capacity(1 + cmd_iter.len());
+                all.push(first_cmd);
+                all.extend(cmd_iter);
+                ControllerCommand::Batch { commands: all }
             };
 
             let result = {
@@ -220,12 +226,22 @@ impl ConsensusEngine {
                     }
                 }
                 Ok(outcome) => {
-                    for tx in waiters {
+                    let mut iter = waiters.into_iter().peekable();
+                    while let Some(tx) = iter.next() {
+                        if iter.peek().is_none() {
+                            let _ = tx.send(Ok(outcome));
+                            break;
+                        }
                         let _ = tx.send(Ok(outcome.clone()));
                     }
                 }
                 Err(err) => {
-                    for tx in waiters {
+                    let mut iter = waiters.into_iter().peekable();
+                    while let Some(tx) = iter.next() {
+                        if iter.peek().is_none() {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
                         let _ = tx.send(Err(clone_propose_error(&err)));
                     }
                 }
@@ -242,7 +258,7 @@ impl ConsensusEngine {
             if st.role != ConsensusRole::Leader {
                 return Err(ProposeError::NotLeader(LeaderRedirect {
                     leader_id: st.leader_id,
-                    leader_addr: st.leader_addr.clone(),
+                    leader_addr: st.leader_addr.as_deref().map(str::to_owned),
                     term: AuthorityTerm(st.current_term),
                     message: if st.leader_addr.is_some() {
                         "not leader; follow leader_addr".into()
@@ -254,10 +270,10 @@ impl ConsensusEngine {
             AuthorityTerm(st.current_term)
         };
 
-        let batch = self.store.stage_leader_batch(term, &command)?;
+        let batch = Arc::new(self.store.stage_leader_batch(term, &command)?);
         let target_order = batch.last_order();
 
-        if !self.config.peers.is_empty() {
+        if !self.peers.is_empty() {
             match self.replicate_batch_to_quorum(&batch) {
                 Ok(()) => {}
                 Err(err) => {
@@ -279,7 +295,7 @@ impl ConsensusEngine {
         }
 
         // Push commit index to followers promptly (best-effort async fire-and-forget).
-        if !self.config.peers.is_empty() {
+        if !self.peers.is_empty() {
             self.fire_commit_heartbeat(term, meta.committed_order);
         }
 
@@ -318,18 +334,18 @@ impl ConsensusEngine {
 
     fn replicate_batch_to_quorum(
         &self,
-        batch: &ReplicatedBatch,
+        batch: &Arc<ReplicatedBatch>,
     ) -> std::result::Result<(), ProposeError> {
         let quorum = self.config.quorum();
         let (tx, rx) = std::sync::mpsc::channel();
-        let peers = self.config.peers.clone();
-        let total_peers = peers.len();
+        let total_peers = self.peers.len();
 
-        for peer in peers {
+        for peer in self.peers.iter() {
+            let peer = Arc::clone(peer);
             let tx = tx.clone();
-            let store = self.store.clone();
-            let tls = self.tls.clone();
-            let batch = batch.clone();
+            let store = Arc::clone(&self.store);
+            let tls = Arc::clone(&self.tls);
+            let batch = Arc::clone(batch);
             let _ = thread::spawn(move || {
                 let res = replicate_to_single_peer(&peer, &tls, &store, &batch);
                 let _ = tx.send((peer.replica_id, res));

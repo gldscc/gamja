@@ -119,9 +119,15 @@ impl Drop for CsiSocket {
 }
 
 async fn shutdown() {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("CSI SIGTERM handler");
-    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+        }
+        Err(error) => {
+            eprintln!("gamja-csi: SIGTERM handler unavailable: {error}");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
 
 async fn controller(config: &Path) -> Result<(), Box<dyn std::error::Error>> {

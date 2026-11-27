@@ -101,12 +101,12 @@ struct Loaded<T> {
     bytes: contracts::StateValue,
 }
 
-fn native(state: &crate::server::State) -> &crate::PersistentState {
+fn native(state: &crate::server::State) -> s3s::S3Result<&crate::PersistentState> {
     state
         .config
         .persistent_state
         .as_ref()
-        .expect("native multipart backend selected")
+        .ok_or_else(|| s3s::s3_error!(InternalError, "native multipart backend not selected"))
 }
 fn data_key(upload: &str, data: &str) -> String {
     format!("data/{upload}/{data}")

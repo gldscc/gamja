@@ -159,8 +159,20 @@ pub(super) fn dispatch(
         shared,
     )
 }
+fn handle_inode(handle: &[u8]) -> Option<u64> {
+    handle
+        .get(..8)
+        .and_then(|bytes| model::binary::read_u64_be(bytes).ok())
+}
+
 fn original(bytes: &[u8], shared: &Shared, state: &mut crate::state::State) -> Vec<u8> {
-    let call = rpc::decode(bytes, shared.config.root_squash).expect("validated batch RPC");
+    let Ok(call) = rpc::decode(bytes, shared.config.root_squash) else {
+        let xid = bytes
+            .get(..4)
+            .and_then(|bytes| model::binary::read_u32_be(bytes).ok())
+            .unwrap_or(0);
+        return rpc::accepted(xid, 4, &[]);
+    };
     rpc::accepted(
         call.xid,
         0,
@@ -210,7 +222,9 @@ fn coordinate(
         }
         receive::Marker::Present => {}
     }
-    let inode = u64::from_be_bytes(first_write.handle[..8].try_into().unwrap());
+    let Some(inode) = handle_inode(first_write.handle) else {
+        return Ok(None);
+    };
     let Some(Ok(limit)) = shared.fs.write_batch_limit(inode) else {
         shared
             .batches
@@ -240,6 +254,7 @@ fn coordinate(
             frame: first,
             parsed: first_write,
             digest: first_digest,
+            inode,
         },
         limit.min(MAX_RECORDS),
         peer,
@@ -257,6 +272,7 @@ struct FirstWrite<'a> {
     frame: &'a [u8],
     parsed: pair::shape::Write<'a>,
     digest: [u8; 32],
+    inode: u64,
 }
 
 fn prepare(
@@ -271,8 +287,8 @@ fn prepare(
         frame: first,
         parsed: first_write,
         digest: first_digest,
+        inode,
     } = first;
-    let inode = u64::from_be_bytes(first_write.handle[..8].try_into().unwrap());
     // Only this connection reads the socket. Keep the first preview unconsumed,
     // and defer its result until the first RPC has passed replay and state checks.
     let mut preflight = Some(input.preview(inode, shared));
@@ -379,7 +395,7 @@ fn prepare(
                 let same_principal = candidate.principal.uid == first_write.principal.uid
                     && candidate.principal.gid == first_write.principal.gid
                     && candidate.principal.groups == first_write.principal.groups;
-                let candidate_inode = u64::from_be_bytes(candidate.handle[..8].try_into().unwrap());
+                let candidate_inode = handle_inode(candidate.handle)?;
                 let separate = |other_inode: u64, offset: u64| {
                     // Eligible records each address one aligned 64 KiB block.
                     other_inode != candidate_inode || offset != candidate.offset
@@ -436,11 +452,17 @@ fn prepare(
             handle: candidate_handle,
         });
     }
-    let parsed: Vec<_> = std::iter::once(first_write)
-        .chain(held.iter().map(|r| {
-            pair::shape::parse(r.frame.body(), &shared.config).expect("validated batch record")
-        }))
-        .collect();
+    let mut parsed = Vec::with_capacity(1 + held.len());
+    parsed.push(first_write);
+    for record in &held {
+        let Some(write) = pair::shape::parse(record.frame.body(), &shared.config) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid batch record",
+            ));
+        };
+        parsed.push(write);
+    }
     let writes: Vec<_> = parsed.iter().map(|r| (r.offset, r.data)).collect();
     let mut handles = [handle; MAX_RECORDS];
     for (entry, record) in handles[1..].iter_mut().zip(&held) {

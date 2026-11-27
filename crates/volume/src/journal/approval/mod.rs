@@ -58,15 +58,11 @@ impl<T> BatchItems<T> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.items[..self.len]
-            .iter()
-            .map(|slot| slot.as_ref().expect("populated batch slot"))
+        self.items[..self.len].iter().flatten()
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.items[..self.len]
-            .iter_mut()
-            .map(|slot| slot.as_mut().expect("populated batch slot"))
+        self.items[..self.len].iter_mut().flatten()
     }
 }
 
@@ -75,14 +71,20 @@ impl<T> Index<usize> for BatchItems<T> {
 
     fn index(&self, index: usize) -> &Self::Output {
         assert!(index < self.len, "batch index out of bounds");
-        self.items[index].as_ref().expect("populated batch slot")
+        let Some(item) = self.items[index].as_ref() else {
+            unreachable!("populated batch slot");
+        };
+        item
     }
 }
 
 impl<T> IndexMut<usize> for BatchItems<T> {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         assert!(index < self.len, "batch index out of bounds");
-        self.items[index].as_mut().expect("populated batch slot")
+        let Some(item) = self.items[index].as_mut() else {
+            unreachable!("populated batch slot");
+        };
+        item
     }
 }
 
@@ -99,7 +101,7 @@ impl<T> Iterator for BatchIntoIter<T> {
         if self.index >= self.len {
             return None;
         }
-        let item = self.items[self.index].take().expect("populated batch slot");
+        let item = self.items[self.index].take()?;
         self.index += 1;
         Some(item)
     }
@@ -221,8 +223,9 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         let bit = 1 << slot;
         let mut before = 0;
         visit_bits(self.active, |index, predecessor| {
-            let entry = self.entries[index].as_mut().expect("live approval slot");
-            if conflicts(accesses, entry.footprint.as_ref()) {
+            if let Some(entry) = self.entries[index].as_mut()
+                && conflicts(accesses, entry.footprint.as_ref())
+            {
                 before |= predecessor;
                 entry.after |= bit;
             }
@@ -244,7 +247,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         F: AsRef<[Access<R>]>,
     {
         let receipt = self.register_canonical(footprint)?;
-        let entry = self.entry(receipt).expect("just registered approval slot");
+        let entry = self.entry(receipt)?;
         entry.phase = Phase::BarrierWaiting;
         Ok(receipt)
     }
@@ -294,16 +297,14 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         Some((mask.rotate_right(self.next_ready).trailing_zeros() + self.next_ready) % 64)
     }
 
-    fn pop_slot(&mut self, slot: u32) -> (Receipt, D) {
-        let entry = self.entries[slot as usize]
-            .as_mut()
-            .expect("ready approval slot");
+    fn pop_slot(&mut self, slot: u32) -> Option<(Receipt, D)> {
+        let entry = self.entries[slot as usize].as_mut()?;
         let Phase::Prepared(decision) = std::mem::replace(&mut entry.phase, Phase::Running) else {
-            unreachable!("ready approval has a prepared decision");
+            return None;
         };
         self.ready &= !(1 << slot);
         self.next_ready = (slot + 1) % 64;
-        (entry.receipt, decision)
+        Some((entry.receipt, decision))
     }
 
     fn next_is_barrier(&self) -> Option<bool> {
@@ -313,7 +314,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
 
     fn take_barrier(&mut self) -> Option<(Receipt, D)> {
         let slot = self.next_slot_in(self.ready & self.barriers)?;
-        Some(self.pop_slot(slot))
+        self.pop_slot(slot)
     }
 
     /// Pop up to `limit.min(MAX_BATCH)` ready non-barrier mutations.
@@ -326,7 +327,10 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             let Some(slot) = self.next_slot_in(self.ready & !self.barriers) else {
                 break;
             };
-            batch.push(self.pop_slot(slot));
+            let Some(item) = self.pop_slot(slot) else {
+                break;
+            };
+            batch.push(item);
         }
         batch
     }
@@ -344,7 +348,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         if !matches!(self.entry(receipt)?.phase, Phase::Running) {
             return Err(Error::Conflict("approval has not been dispatched".into()));
         }
-        Ok(self.release(receipt).footprint)
+        Ok(self.release(receipt)?.footprint)
     }
 
     /// Only work that has never reached a publisher can be abandoned.
@@ -354,7 +358,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
                 "approval outcome must be settled by its executor".into(),
             ));
         }
-        let entry = self.release(receipt);
+        let entry = self.release(receipt)?;
         let decision = match entry.phase {
             Phase::Prepared(decision) => Some(decision),
             _ => None,
@@ -370,30 +374,28 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             .ok_or_else(|| Error::Conflict("approval receipt is no longer active".into()))
     }
 
-    fn release(&mut self, receipt: Receipt) -> Entry<F, D> {
+    fn release(&mut self, receipt: Receipt) -> Result<Entry<F, D>> {
         let bit = 1 << receipt.slot;
         let entry = self.entries[receipt.slot as usize]
             .take()
-            .expect("released approval slot");
+            .ok_or_else(|| Error::Conflict("approval receipt is no longer active".into()))?;
         self.active &= !bit;
         self.ready &= !bit;
         self.barriers &= !bit;
         visit_bits(entry.before, |index, _| {
-            self.entries[index]
-                .as_mut()
-                .expect("predecessor approval slot")
-                .after &= !bit;
-        });
-        visit_bits(entry.after, |index, successor| {
-            let entry = self.entries[index]
-                .as_mut()
-                .expect("successor approval slot");
-            entry.before &= !bit;
-            if entry.before == 0 && matches!(entry.phase, Phase::Prepared(_)) {
-                self.ready |= successor;
+            if let Some(predecessor) = self.entries[index].as_mut() {
+                predecessor.after &= !bit;
             }
         });
-        entry
+        visit_bits(entry.after, |index, successor| {
+            if let Some(entry) = self.entries[index].as_mut() {
+                entry.before &= !bit;
+                if entry.before == 0 && matches!(entry.phase, Phase::Prepared(_)) {
+                    self.ready |= successor;
+                }
+            }
+        });
+        Ok(entry)
     }
 }
 

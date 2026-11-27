@@ -79,7 +79,10 @@ fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -
 
 #[test]
 fn high_concurrency_lock_free_reads_hot_cache_writes_and_elastic_reclaim() -> Result<()> {
-    assert_eq!(std::mem::align_of::<PaddedEpochShard>(), 64);
+    assert_eq!(
+        std::mem::align_of::<PaddedEpochShard>(),
+        model::CACHE_LINE_ALIGN
+    );
 
     let dir = tempfile::tempdir()?;
     let mut limits = Limits::for_memory_budget(4 * 1024 * 1024)?;

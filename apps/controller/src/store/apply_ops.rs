@@ -39,10 +39,10 @@ pub(super) fn append_outbox_event_in_tx(
         let mut stale_keys = Vec::new();
         for row in tbl.iter()? {
             let (k, _) = row?;
-            if k.value().len() == 8 {
-                let seq = u64::from_be_bytes(k.value().try_into().unwrap());
+            if let Ok(bytes) = <[u8; 8]>::try_from(k.value()) {
+                let seq = u64::from_be_bytes(bytes);
                 if seq <= prune_before {
-                    stale_keys.push(k.value().to_vec());
+                    stale_keys.push(bytes.to_vec());
                 } else {
                     break;
                 }

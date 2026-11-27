@@ -166,9 +166,9 @@ impl ShardStore for ReplicationClient {
                 }
             }
             if !chunk.is_empty() {
-                let parsed = meta
-                    .as_ref()
-                    .expect("ShardMeta decoded before payload bytes");
+                let parsed = meta.as_ref().ok_or_else(|| {
+                    Error::Corruption("missing ShardMeta before payload bytes".into())
+                })?;
                 let next = received_payload
                     .checked_add(chunk.len() as u64)
                     .ok_or_else(|| Error::Corruption("GetShard payload length overflow".into()))?;

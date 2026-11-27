@@ -36,8 +36,8 @@ fn error(scope: &Scope, e: Error) -> FsError {
 impl Files {
     async fn node(&self, path: &str) -> FsResult<Node> {
         if path == self.0.source {
-            if let Some(n) = self.0.published.lock().unwrap().as_ref() {
-                return Ok(n.clone());
+            if let Some(n) = self.0.published_node() {
+                return Ok(n);
             }
             if let Some(n) = &self.0.source_node {
                 return Ok(n.clone());
@@ -319,6 +319,11 @@ impl Files {
             .filter(|(p, _)| *p == to)
             .and_then(|(_, n)| n.as_ref())
             .map(|n| n.version.clone());
+        let collection_epoch = if moving && node.kind == "directory" {
+            Some(self.0.collection_epoch.ok_or(FsError::GeneralFailure)?)
+        } else {
+            None
+        };
         let permit = self
             .0
             .state
@@ -332,7 +337,7 @@ impl Files {
             .stack_size(1024 * 1024)
             .spawn(move || {
                 let _permit = permit;
-                let result = if moving && node.kind == "directory" {
+                let result = if let Some(epoch) = collection_epoch {
                     f.move_collection(
                         auth::user::storage::Collection {
                             share: &s,
@@ -340,7 +345,7 @@ impl Files {
                             source_version: &node.version,
                             target: &to,
                             target_version: target.as_deref(),
-                            epoch: scope.collection_epoch.unwrap(),
+                            epoch,
                             recursive: true,
                         },
                         &scope.cancel,

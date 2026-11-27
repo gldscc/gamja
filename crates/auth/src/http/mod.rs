@@ -4,13 +4,18 @@ mod containers;
 #[cfg(test)]
 mod proxy_tests;
 mod registry;
+mod routes;
 mod storage;
 mod usage;
 mod user;
 mod webdav;
+mod wire;
+
+pub(crate) use wire::{form, iso8601};
+
 use crate::Authority;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use model::{Error, Result};
@@ -26,6 +31,8 @@ use tokio::{
     sync::{Semaphore, watch},
     task::JoinHandle,
 };
+use wire::{body, body_json, catalog_json, field, json, request_cookie, sts_error, text};
+
 pub struct RunningServer {
     address: SocketAddr,
     stop: watch::Sender<bool>,
@@ -260,12 +267,14 @@ impl Authority {
                 .preview_placement(body(request).await?.to_vec())
                 .await?;
             let mut response = Response::new(Full::new(Bytes::from(value)));
-            response
-                .headers_mut()
-                .insert("content-type", "application/json".parse().unwrap());
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
             console::security(&mut response);
             return Ok(response);
         }
@@ -306,12 +315,14 @@ impl Authority {
             }
             let mut response = Response::new(Full::new(Bytes::from(value)));
             *response.status_mut() = http::StatusCode::ACCEPTED;
-            response
-                .headers_mut()
-                .insert("content-type", "application/json".parse().unwrap());
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
             console::security(&mut response);
             return Ok(response);
         }
@@ -359,12 +370,13 @@ impl Authority {
             }
             let mut response = Response::new(Full::new(Bytes::from(reply)));
             response.headers_mut().insert(
-                "content-type",
-                "application/json; charset=utf-8".parse().unwrap(),
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json; charset=utf-8"),
             );
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
             console::security(&mut response);
             return Ok(response);
         }
@@ -403,460 +415,18 @@ impl Authority {
         {
             return Ok(response);
         }
-        match (method.as_str(), path.as_str()) {
-            ("GET", "/auth/rbac") => {
-                self.require_resource(&cookie, None, "rbac", "get", "policy")
-                    .await?;
-                match self.active_rbac() {
-                    Some(p) => json(
-                        &serde_json::json!({"configured":true,"revision":p.revision(),"settings":p.settings()}),
-                    ),
-                    None => json(&serde_json::json!({"configured":false})),
-                }
-            }
-            ("POST", "/auth/rbac") => {
-                let settings: crate::rbac::Settings = body_json(request).await?;
-                let revision = self.update_rbac(&cookie, &csrf, settings).await?;
-                json(&serde_json::json!({"ok":true,"revision":revision}))
-            }
-            ("POST", "/auth/rbac/simulate") => {
-                let req: crate::rbac::range::SimulateRequest = body_json(request).await?;
-                let range = self.simulate_viewer_range(&cookie, &csrf, req).await?;
-                json(&range)
-            }
-            ("GET", "/auth/range") => json(&self.viewer_range(&cookie).await?),
-            ("GET", "/auth/directory") => json(&self.list_directory(&cookie).await?),
-            ("POST", "/auth/scim/tokens") => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct CreateToken {
-                    name: String,
-                }
-                let input: CreateToken = body_json(request).await?;
-                json(&self.issue_scim_token(&cookie, &csrf, &input.name).await?)
-            }
-            ("POST", "/auth/scim/tokens/revoke") => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct RevokeToken {
-                    id: String,
-                }
-                let input: RevokeToken = body_json(request).await?;
-                self.revoke_scim_token(&cookie, &csrf, &input.id).await?;
-                Ok(text(204, ""))
-            }
-            ("POST", "/auth/scim/users/status") => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct UserStatus {
-                    id: String,
-                    active: bool,
-                }
-                let input: UserStatus = body_json(request).await?;
-                self.set_scim_user_active(&cookie, &csrf, &input.id, input.active)
-                    .await?;
-                Ok(text(204, ""))
-            }
-            ("GET", "/auth/saml/metadata") => {
-                let xml = self.saml_metadata()?;
-                let mut response = text(200, &xml);
-                response.headers_mut().insert(
-                    "content-type",
-                    "application/samlmetadata+xml; charset=utf-8"
-                        .parse()
-                        .unwrap(),
-                );
-                Ok(response)
-            }
-            ("GET", "/auth/saml/start") => {
-                let start = self.saml_start().await?;
-                let mut response = text(302, "");
-                response.headers_mut().insert(
-                    "location",
-                    start
-                        .authorization_url
-                        .parse()
-                        .map_err(|_| Error::Unauthorized)?,
-                );
-                let secure = self.config.public_origin.scheme() == "https";
-                set_cookie(
-                    &mut response,
-                    "gamja_saml_pending",
-                    &start.pending_cookie,
-                    if secure { "None" } else { "Lax" },
-                    secure,
-                    300,
-                )?;
-                Ok(response)
-            }
-            ("POST", "/auth/saml/acs") => {
-                let raw = body(request).await?;
-                let fields = form(&raw)?;
-                let saml_resp = field(&fields, "SAMLResponse")?;
-                let relay_state = fields.get("RelayState").map(String::as_str);
-                let session = self.saml_acs(saml_resp, relay_state, &saml_pending).await?;
-                let mut response = if console_navigation {
-                    let mut response = text(303, "");
-                    response
-                        .headers_mut()
-                        .insert("location", "/console/".parse().unwrap());
-                    response
-                } else {
-                    json(&session)?
-                };
-                let secure = self.config.public_origin.scheme() == "https";
-                set_cookie(
-                    &mut response,
-                    "gamja_session",
-                    &session.cookie,
-                    "Strict",
-                    secure,
-                    self.config.session_ttl.as_secs(),
-                )?;
-                set_cookie(
-                    &mut response,
-                    "gamja_saml_pending",
-                    "",
-                    if secure { "None" } else { "Lax" },
-                    secure,
-                    0,
-                )?;
-                Ok(response)
-            }
-            ("GET", "/auth/status") => json(&self.status().await?),
-            ("GET", "/auth/session") => json(&self.user_session(&cookie).await?),
-            ("GET", "/auth/oidc/start") => {
-                let start = self.oidc_start().await?;
-                let mut response = text(302, "");
-                response.headers_mut().insert(
-                    "location",
-                    start
-                        .authorization_url
-                        .parse()
-                        .map_err(|_| Error::Unauthorized)?,
-                );
-                set_cookie(
-                    &mut response,
-                    "gamja_oidc_pending",
-                    &start.pending_cookie,
-                    "Lax",
-                    self.config.public_origin.scheme() == "https",
-                    300,
-                )?;
-                Ok(response)
-            }
-            ("GET", "/auth/oidc/callback") => {
-                let fields = form(query.as_bytes())?;
-                let session = self
-                    .oidc_callback(field(&fields, "state")?, field(&fields, "code")?, &pending)
-                    .await?;
-                let mut response = if console_navigation {
-                    let mut response = text(303, "");
-                    response
-                        .headers_mut()
-                        .insert("location", "/console/".parse().unwrap());
-                    response
-                } else {
-                    json(&session)?
-                };
-                set_cookie(
-                    &mut response,
-                    "gamja_session",
-                    &session.cookie,
-                    "Strict",
-                    self.config.public_origin.scheme() == "https",
-                    self.config.session_ttl.as_secs(),
-                )?;
-                set_cookie(
-                    &mut response,
-                    "gamja_oidc_pending",
-                    "",
-                    "Lax",
-                    self.config.public_origin.scheme() == "https",
-                    0,
-                )?;
-                Ok(response)
-            }
-            ("POST", "/auth/local/login") => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Login {
-                    username: String,
-                    password: String,
-                }
-                let login: Login = body_json(request).await?;
-                let session = self
-                    .local_login(
-                        peer,
-                        &login.username,
-                        zeroize::Zeroizing::new(login.password),
-                    )
-                    .await?;
-                let mut response = json(&session)?;
-                set_cookie(
-                    &mut response,
-                    "gamja_session",
-                    &session.cookie,
-                    "Strict",
-                    self.config.public_origin.scheme() == "https",
-                    self.config.session_ttl.as_secs(),
-                )?;
-                Ok(response)
-            }
-            ("POST", "/auth/logout") => {
-                self.logout(&cookie, &csrf).await?;
-                let mut response = text(204, "");
-                set_cookie(
-                    &mut response,
-                    "gamja_session",
-                    "",
-                    "Strict",
-                    self.config.public_origin.scheme() == "https",
-                    0,
-                )?;
-                Ok(response)
-            }
-            ("POST", "/auth/admin/disable") => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Disable {
-                    disabled: bool,
-                }
-                let value: Disable = body_json(request).await?;
-                self.set_admin_disabled(&cookie, &csrf, value.disabled)
-                    .await?;
-                Ok(text(204, ""))
-            }
-            ("POST", "/auth/mapping") => {
-                let mapping = body_json(request).await?;
-                self.upsert_mapping(&cookie, &csrf, mapping).await?;
-                Ok(text(204, ""))
-            }
-            ("POST", "/auth/revoke") => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Revoke {
-                    access_key_id: String,
-                }
-                let value: Revoke = body_json(request).await?;
-                self.revoke(&cookie, &csrf, &value.access_key_id).await?;
-                Ok(text(204, ""))
-            }
-            ("POST", "/") | ("POST", "/sts") => {
-                let body = body(request).await?;
-                let fields = form(&body)?;
-                if fields.keys().any(|key| {
-                    ![
-                        "Action",
-                        "Version",
-                        "RoleArn",
-                        "RoleSessionName",
-                        "WebIdentityToken",
-                        "DurationSeconds",
-                    ]
-                    .contains(&key.as_str())
-                }) {
-                    return Err(Error::InvalidArgument(
-                        "unsupported STS parameter; session policy parameters are not implemented",
-                    ));
-                }
-                if field(&fields, "Action")? != "AssumeRoleWithWebIdentity"
-                    || field(&fields, "Version")? != "2011-06-15"
-                {
-                    return Err(Error::InvalidArgument("unsupported STS action"));
-                }
-                let duration = fields
-                    .get("DurationSeconds")
-                    .map(|v| v.parse::<u64>())
-                    .transpose()
-                    .map_err(|_| Error::InvalidArgument("invalid duration"))?
-                    .unwrap_or(3600);
-                let credential = self
-                    .assume_role_with_web_identity(
-                        field(&fields, "WebIdentityToken")?,
-                        field(&fields, "RoleArn")?,
-                        field(&fields, "RoleSessionName")?,
-                        duration,
-                    )
-                    .await?;
-                let xml = format!(
-                    "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser></AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>",
-                    escape(&credential.access_key_id),
-                    escape(&credential.secret_access_key),
-                    escape(&credential.session_token),
-                    iso8601(credential.expiration),
-                    escape(&credential.principal),
-                    escape(field(&fields, "RoleArn")?),
-                    crate::random(16)?
-                );
-                let mut response = text(200, &xml);
-                response
-                    .headers_mut()
-                    .insert("content-type", "text/xml; charset=utf-8".parse().unwrap());
-                Ok(response)
-            }
-            _ => Err(Error::NotFound),
-        }
-    }
-}
-fn request_cookie(request: &Request<Incoming>, name: &str) -> Option<String> {
-    let value = request.headers().get("cookie")?.to_str().ok()?;
-    if value.len() > 2048 {
-        return None;
-    }
-    let mut found = None;
-    for part in value.split(';') {
-        if let Some((key, value)) = part.trim().split_once('=')
-            && key == name
-        {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(value.to_owned());
-        }
-    }
-    found
-}
-async fn body(request: Request<Incoming>) -> Result<Bytes> {
-    Limited::new(request.into_body(), 64 * 1024)
-        .collect()
-        .await
-        .map(|body| body.to_bytes())
-        .map_err(|_| Error::InvalidArgument("body exceeds64KiB or incomplete"))
-}
-async fn body_json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
-    serde_json::from_slice(&body(request).await?)
-        .map_err(|_| Error::InvalidArgument("invalid JSON body"))
-}
-pub(crate) fn form(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
-    let mut fields = std::collections::BTreeMap::new();
-    for (key, value) in url::form_urlencoded::parse(bytes) {
-        if fields.len() >= 32
-            || key.len() > 128
-            || fields
-                .insert(key.into_owned(), value.into_owned())
-                .is_some()
-        {
-            return Err(Error::InvalidArgument("duplicate or excessive form fields"));
-        }
-    }
-    Ok(fields)
-}
-fn field<'a>(fields: &'a std::collections::BTreeMap<String, String>, key: &str) -> Result<&'a str> {
-    fields
-        .get(key)
-        .map(String::as_str)
-        .ok_or(Error::InvalidArgument("missing required form field"))
-}
-fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff")
-        .body(Full::new(Bytes::copy_from_slice(value.as_bytes())))
-        .unwrap()
-}
-fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
-    let encoded = serde_json::to_string(value).map_err(|e| Error::Backend(Box::new(e)))?;
-    let mut response = text(200, &encoded);
-    response
-        .headers_mut()
-        .insert("content-type", "application/json".parse().unwrap());
-    Ok(response)
-}
-fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
-    struct Buffer(Vec<u8>);
-    impl std::io::Write for Buffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len().saturating_add(bytes.len()) > 512 * 1024 {
-                return Err(std::io::Error::other("catalog response bound"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut buffer = Buffer(Vec::new());
-    serde_json::to_writer(&mut buffer, value)
-        .map_err(|_| Error::ResourceExhausted("catalog response exceeds512KiB".into()))?;
-    let mut response = Response::new(Full::new(Bytes::from(buffer.0)));
-    for (name, value) in [
-        ("content-type", "application/json"),
-        ("cache-control", "no-store"),
-        ("x-content-type-options", "nosniff"),
-    ] {
-        response.headers_mut().insert(
-            http::header::HeaderName::from_static(name),
-            value.parse().unwrap(),
-        );
-    }
-    console::security(&mut response);
-    Ok(response)
-}
-fn set_cookie(
-    response: &mut Response<Full<Bytes>>,
-    name: &str,
-    value: &str,
-    same_site: &str,
-    secure: bool,
-    age: u64,
-) -> Result<()> {
-    response.headers_mut().append(
-        "set-cookie",
-        format!(
-            "{name}={value}; HttpOnly; Path=/; SameSite={same_site}; Max-Age={age}{}",
-            if secure { "; Secure" } else { "" }
+        self.handle_auth_or_sts(
+            request,
+            peer,
+            &method,
+            &path,
+            &query,
+            &cookie,
+            &pending,
+            &saml_pending,
+            &csrf,
+            console_navigation,
         )
-        .parse()
-        .map_err(|_| Error::Unauthorized)?,
-    );
-    Ok(())
-}
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-fn sts_error(error: &Error) -> Response<Full<Bytes>> {
-    let (status, code) = match error {
-        Error::Unauthorized => (403, "AccessDenied"),
-        Error::InvalidArgument(_) => (400, "ValidationError"),
-        Error::ResourceExhausted(_) => (429, "Throttling"),
-        _ => (503, "InternalFailure"),
-    };
-    let mut response = text(
-        status,
-        &format!(
-            "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>{code}</Code><Message>Request denied</Message></Error><RequestId>unavailable</RequestId></ErrorResponse>"
-        ),
-    );
-    response
-        .headers_mut()
-        .insert("content-type", "text/xml; charset=utf-8".parse().unwrap());
-    response
-}
-// Gregorian civil-date conversion, unix seconds (not token parsing or cryptography).
-pub(crate) fn iso8601(seconds: u64) -> String {
-    let days = (seconds / 86400) as i64 + 719468;
-    let era = days / 146097;
-    let day = days - era * 146097;
-    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
-    let mut y = year + era * 400;
-    let doy = day - (365 * year + year / 4 - year / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    y += i64::from(m <= 2);
-    let s = seconds % 86400;
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        s / 3600,
-        s / 60 % 60,
-        s % 60
-    )
+        .await
+    }
 }

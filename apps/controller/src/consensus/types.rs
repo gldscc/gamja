@@ -6,7 +6,7 @@ use contracts::{controller::LeaderRedirect, replication::ReplicaId};
 use model::Error;
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::mpsc::SyncSender,
+    sync::{Arc, mpsc::SyncSender},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -39,7 +39,7 @@ pub(super) struct ConsensusState {
     pub(super) role: ConsensusRole,
     pub(super) current_term: u64,
     pub(super) leader_id: Option<ReplicaId>,
-    pub(super) leader_addr: Option<String>,
+    pub(super) leader_addr: Option<Arc<str>>,
     pub(super) election_deadline: Instant,
     pub(super) last_quorum_ack: Instant,
     pub(super) last_leader_contact: Instant,

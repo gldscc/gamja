@@ -17,7 +17,6 @@ pub mod webdav;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
-use hmac::{Hmac, Mac};
 use model::{Error, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -202,7 +201,7 @@ impl Authority {
             .await?
         {
             let policy = Arc::new(rbac::Policy::new(settings)?);
-            *this.rbac_runtime.write().unwrap() = Some(policy);
+            *this.rbac_runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(policy);
         }
         if let Some(password) = password {
             this.bootstrap_admin(password).await?;
@@ -251,20 +250,11 @@ impl Authority {
         })?
     }
     pub(crate) fn signature(&self, domain: &str, message: &[u8]) -> [u8; 32] {
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.master.as_ref())
-            .expect("HMAC accepts any key length");
-        mac.update(domain.as_bytes());
-        mac.update(&[0]);
-        mac.update(message);
-        mac.finalize().into_bytes().into()
+        hmac_sha256_parts(self.master.as_ref(), &[domain.as_bytes(), &[0], message])
     }
     pub(crate) fn verify_signature(&self, domain: &str, message: &[u8], tag: &[u8]) -> bool {
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.master.as_ref())
-            .expect("HMAC accepts any key length");
-        mac.update(domain.as_bytes());
-        mac.update(&[0]);
-        mac.update(message);
-        mac.verify_slice(tag).is_ok()
+        let expected = self.signature(domain, message);
+        saml::xml::constant_time_eq(&expected, tag)
     }
     pub(crate) async fn load(
         &self,
@@ -293,7 +283,10 @@ impl Authority {
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
     pub(crate) fn active_rbac(&self) -> Option<Arc<rbac::Policy>> {
-        self.rbac_runtime.read().unwrap().clone()
+        self.rbac_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub async fn status(&self) -> Result<Status> {
         let _permit = self.enter()?;
@@ -341,6 +334,30 @@ pub(crate) fn random(bytes: usize) -> Result<String> {
 }
 pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+pub(crate) fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut k_pad = Zeroizing::new([0u8; 64]);
+    if key.len() > 64 {
+        k_pad[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
+    for i in 0..64 {
+        ipad[i] ^= k_pad[i];
+        opad[i] ^= k_pad[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(*ipad);
+    for part in parts {
+        inner.update(part);
+    }
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(*opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
 }
 pub(crate) fn secure_url(url: &url::Url, allow_loopback: bool) -> bool {
     url.scheme() == "https"

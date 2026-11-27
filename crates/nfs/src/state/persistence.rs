@@ -207,11 +207,15 @@ fn pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
     {
         return Err(NfsError(SERVERFAULT));
     }
-    let length = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut cursor = model::binary::ByteCursor::new(&bytes[8..44]);
+    let length = cursor.read_u32_be().map_err(|_| NfsError(SERVERFAULT))? as usize;
     if length > 128 + 2048 * 32 + 256 {
         return Err(NfsError(SERVERFAULT));
     }
-    Ok((bytes[12..44].try_into().unwrap(), length))
+    let digest = cursor
+        .read_bytes::<32>()
+        .map_err(|_| NfsError(SERVERFAULT))?;
+    Ok((digest, length))
 }
 fn read_file(path: &Path, max: usize) -> Result<Option<StateValue>> {
     match File::open(path) {

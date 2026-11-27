@@ -1,0 +1,205 @@
+use super::{ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, format, owned, range_end};
+use model::{Error, PreparedReceipt, Result};
+use std::{
+    borrow::Borrow,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
+use volume::{Snapshot, budget::MemoryLease};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeFrameStats {
+    pub ranges: u64,
+    pub chunks: u64,
+    pub logical_bytes: u64,
+    pub live_chunk_loans: usize,
+    pub peak_chunk_loans: usize,
+}
+
+#[derive(Default)]
+pub(in crate::blob) struct FrameCounters {
+    pub(super) ranges: AtomicU64,
+    pub(super) chunks: AtomicU64,
+    pub(super) logical_bytes: AtomicU64,
+    pub(super) live: AtomicUsize,
+    pub(super) peak: AtomicUsize,
+}
+
+impl NativeBlob {
+    pub fn frame_read_stats(&self) -> NativeFrameStats {
+        let c = &self.inner.frame_reads;
+        NativeFrameStats {
+            ranges: c.ranges.load(Ordering::Relaxed),
+            chunks: c.chunks.load(Ordering::Relaxed),
+            logical_bytes: c.logical_bytes.load(Ordering::Relaxed),
+            live_chunk_loans: c.live.load(Ordering::Relaxed),
+            peak_chunk_loans: c.peak.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(super) fn range_frames(
+        &self,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        self.range_frames_with(
+            receipt,
+            offset,
+            length,
+            sink,
+            || self.store().reserve_memory(READ_BYTES),
+            || self.manifest_from(receipt, offset),
+        )
+    }
+
+    pub(crate) fn read_frames_at(
+        &self,
+        snapshot: &Snapshot,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        if self.store().limits().max_read_views < 2 {
+            return Err(Error::InvalidArgument(
+                "owned frames require two native read views",
+            ));
+        }
+        self.check_snapshot(snapshot)?;
+        self.range_frames_with(
+            receipt,
+            offset,
+            length,
+            sink,
+            || snapshot.reserve_memory(READ_BYTES),
+            || self.manifest_borrowed(snapshot, receipt, offset),
+        )
+    }
+
+    fn range_frames_with<S: Borrow<Snapshot>>(
+        &self,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn contracts::frames::FrameSink,
+        reserve: impl FnOnce() -> Result<MemoryLease>,
+        manifest: impl FnOnce() -> Result<ManifestCursor<S>>,
+    ) -> Result<()> {
+        let end = range_end(receipt, offset, length)?;
+        let memory = reserve()?;
+        let cursor = manifest()?;
+        self.frames_cursor(cursor, offset, end, memory, sink)
+    }
+
+    fn frames_cursor(
+        &self,
+        cursor: ManifestCursor<impl Borrow<Snapshot>>,
+        offset: u64,
+        end: u64,
+        memory: MemoryLease,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        if offset == end {
+            return Ok(());
+        }
+        check_frame_capacity(sink)?;
+        let scope = owned::Scope::new(
+            memory,
+            cursor.export.snapshot().try_clone()?,
+            self.inner.frame_reads.clone(),
+        );
+        self.emit_frames(cursor, offset, end, &scope, sink)
+    }
+
+    pub(super) fn emit_frames(
+        &self,
+        mut cursor: ManifestCursor<impl Borrow<Snapshot>>,
+        offset: u64,
+        end: u64,
+        scope: &Arc<owned::Scope>,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        let receipt = cursor.receipt.clone();
+        self.inner
+            .frame_reads
+            .ranges
+            .fetch_add(1, Ordering::Relaxed);
+        let _producer = owned::Producer(scope.clone());
+        let mut reader = owned::Reader::default();
+        let whole = offset == 0 && end == receipt.logical_bytes;
+        let mut digest = whole.then(|| WholeDigest::new(cursor.expected_chunks));
+        let mut position = offset;
+        while position < end {
+            // A producer credit is part of the same two queued/in-flight slots.
+            let mut credit = Some(sink.reserve_credit()?);
+            let entry = cursor
+                .next_chunk()?
+                .ok_or_else(|| format::corrupt("native Manifest ended before requested range"))?;
+            let chunk_end = entry.logical_offset + u64::from(entry.logical_bytes);
+            if chunk_end <= offset {
+                continue;
+            }
+            if entry.logical_offset > position {
+                return Err(format::corrupt("native Manifest has a range gap"));
+            }
+            let location = cursor.locator(entry.handle)?;
+            if location.logical_bytes != entry.logical_bytes {
+                return Err(format::corrupt("Manifest and locator lengths differ"));
+            }
+            let raw = reader.read(cursor.export.snapshot(), location, scope.acquire())?;
+            self.inner
+                .frame_reads
+                .chunks
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .frame_reads
+                .logical_bytes
+                .fetch_add(raw.len() as u64, Ordering::Relaxed);
+            if let Some(digest) = &mut digest {
+                digest.observe(&raw, location.hash);
+            }
+            let to = chunk_end.min(end);
+            if to == end
+                && let Some(digest) = digest.take()
+            {
+                digest.finish(&mut cursor)?;
+            }
+            let mut from = (position - entry.logical_offset) as usize;
+            let until = (to - entry.logical_offset) as usize;
+            while from < until {
+                let token = match credit.take() {
+                    Some(token) => token,
+                    None => sink.reserve_credit()?,
+                };
+                let next = (from + sink.frame_bytes()).min(until);
+                sink.push(token, raw.slice(from..next))?;
+                from = next;
+            }
+            position = to;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check_frame_capacity(sink: &dyn contracts::frames::FrameSink) -> Result<()> {
+    if sink.frame_bytes() == 0 {
+        return Err(Error::InvalidArgument("zero frame capacity"));
+    }
+    Ok(())
+}
+
+impl contracts::frames::VerifiedBlobSource for NativeBlob {
+    fn read_range_frames(
+        &self,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        self.range_frames(receipt, offset, length, sink)
+    }
+}

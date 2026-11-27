@@ -41,16 +41,15 @@ pub(super) fn metadata_at(
     if b.len() < 44 || b.len() > 44 + ::model::MAX_APPLICATION_METADATA_BYTES {
         return Err(corrupt("invalid object application metadata"));
     }
-    let stored = u64::from_be_bytes(b[..8].try_into().unwrap());
+    let mut cursor = ::model::binary::ByteCursor::new(b);
+    let stored = cursor.read_u64_be()?;
     if stored != node.data_change {
         return Ok((None, Vec::new()));
     }
-    let len = u32::from_be_bytes(b[40..44].try_into().unwrap()) as usize;
-    if len != b.len() - 44 {
+    let hash = ChunkId(cursor.read_bytes()?);
+    let len = cursor.read_u32_be()? as usize;
+    if len != cursor.len() {
         return Err(corrupt("invalid application metadata length"));
     }
-    Ok((
-        Some(ChunkId(b[8..40].try_into().unwrap())),
-        b[44..].to_vec(),
-    ))
+    Ok((Some(hash), cursor.remaining().to_vec()))
 }

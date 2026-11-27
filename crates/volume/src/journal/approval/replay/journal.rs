@@ -131,7 +131,9 @@ impl ApprovalJournal {
         let mut writer = Some(store.begin_write()?);
         let (count, last_order, last_term, ends) =
             merge(&mut streams, maximum, |lane, record, decision| {
-                let tx = writer.take().expect("checkpoint owns its writer");
+                let tx = writer
+                    .take()
+                    .ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
                 let (tx, applied) = apply(&context, tx, lane, record, decision)?;
                 writer = Some(tx);
                 Ok(applied)
@@ -141,7 +143,7 @@ impl ApprovalJournal {
                 "first approval does not fit a checkpoint".into(),
             ));
         }
-        let mut tx = writer.expect("checkpoint owns its writer");
+        let mut tx = writer.ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
         for (index, shard) in self.lanes.iter().enumerate() {
             shard.stage_checkpoint_cursor(&mut tx, starts[index], ends[index])?;
         }

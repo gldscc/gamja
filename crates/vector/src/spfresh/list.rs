@@ -258,8 +258,6 @@ impl PostingList {
         if self.packed_fastscan.is_empty() {
             return;
         }
-        let padded_dim = self.packed_fastscan[0].padded_dim();
-        let num_pairs = padded_dim / 2;
         let dst_block = slot / FASTSCAN_BLOCK_LANES;
         let dst_lane = slot % FASTSCAN_BLOCK_LANES;
         let src_block = last / FASTSCAN_BLOCK_LANES;
@@ -267,26 +265,23 @@ impl PostingList {
 
         if slot != last {
             if src_block == dst_block {
-                let data = self.packed_fastscan[dst_block].as_bytes_mut();
-                for pair in 0..num_pairs {
-                    let val = data[pair * FASTSCAN_BLOCK_LANES + src_lane];
-                    data[pair * FASTSCAN_BLOCK_LANES + dst_lane] = val;
-                    data[pair * FASTSCAN_BLOCK_LANES + src_lane] = 0;
+                for block in self.packed_fastscan[dst_block].as_blocks_mut() {
+                    let val = block.0[src_lane];
+                    block.0[dst_lane] = val;
+                    block.0[src_lane] = 0;
                 }
             } else {
                 let (left, right) = self.packed_fastscan.split_at_mut(src_block);
-                let dst_bytes = left[dst_block].as_bytes_mut();
-                let src_bytes = right[0].as_bytes_mut();
-                for pair in 0..num_pairs {
-                    let val = src_bytes[pair * FASTSCAN_BLOCK_LANES + src_lane];
-                    dst_bytes[pair * FASTSCAN_BLOCK_LANES + dst_lane] = val;
-                    src_bytes[pair * FASTSCAN_BLOCK_LANES + src_lane] = 0;
+                let dst_blocks = left[dst_block].as_blocks_mut();
+                let src_blocks = right[0].as_blocks_mut();
+                for (dst, src) in dst_blocks.iter_mut().zip(src_blocks.iter_mut()) {
+                    dst.0[dst_lane] = src.0[src_lane];
+                    src.0[src_lane] = 0;
                 }
             }
         } else {
-            let data = self.packed_fastscan[src_block].as_bytes_mut();
-            for pair in 0..num_pairs {
-                data[pair * FASTSCAN_BLOCK_LANES + src_lane] = 0;
+            for block in self.packed_fastscan[src_block].as_blocks_mut() {
+                block.0[src_lane] = 0;
             }
         }
 

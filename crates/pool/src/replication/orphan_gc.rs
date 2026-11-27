@@ -251,14 +251,11 @@ impl OrphanShardGc {
                 // latest committed manifest, drop the obsolete pending-delete entry without
                 // touching the live shard. Fail closed on manifest lookup failure!
                 if let Some(mstore) = manifests {
-                    let manifest_opt = match manifest_cache.get(&entry.key.segment) {
-                        Some(cached) => cached,
-                        None => {
+                    let manifest_opt = match manifest_cache.entry(entry.key.segment) {
+                        std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(v) => {
                             let loaded = mstore.get_manifest(entry.key.segment)?;
-                            manifest_cache.insert(entry.key.segment, loaded);
-                            manifest_cache
-                                .get(&entry.key.segment)
-                                .expect("just inserted manifest")
+                            v.insert(loaded)
                         }
                     };
                     let still_assigned = manifest_opt.as_ref().is_some_and(|m| {
@@ -326,15 +323,12 @@ impl OrphanShardGc {
             // Phase 1: fail-closed classification against committed Tier 1 manifests.
             for entry in entries {
                 report.scanned_shards += 1;
-                let manifest_opt = match manifest_cache.get(&entry.key.segment) {
-                    Some(cached) => cached,
-                    None => {
+                let manifest_opt = match manifest_cache.entry(entry.key.segment) {
+                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
                         // Fail-closed: propagate any manifest store lookup error BEFORE any delete!
                         let loaded = manifest_view.get_manifest(entry.key.segment)?;
-                        manifest_cache.insert(entry.key.segment, loaded);
-                        manifest_cache
-                            .get(&entry.key.segment)
-                            .expect("just inserted manifest")
+                        v.insert(loaded)
                     }
                 };
 

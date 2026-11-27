@@ -97,11 +97,14 @@ impl<'a> Decoder<'a> {
         self.position = end;
         Ok(bytes)
     }
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.fixed(N)?.try_into().map_err(|_| NfsError(BADXDR))
+    }
     pub fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_be_bytes(self.fixed(4)?.try_into().unwrap()))
+        Ok(u32::from_be_bytes(self.array()?))
     }
     pub fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_be_bytes(self.fixed(8)?.try_into().unwrap()))
+        Ok(u64::from_be_bytes(self.array()?))
     }
     pub fn bool(&mut self) -> Result<bool> {
         match self.u32()? {
@@ -202,7 +205,7 @@ impl StateId {
     pub fn decode(input: &mut Decoder<'_>) -> Result<Self> {
         Ok(Self {
             sequence: input.u32()?,
-            other: input.fixed(12)?.try_into().unwrap(),
+            other: input.array()?,
         })
     }
     pub fn encode(self, out: &mut Encoder) {

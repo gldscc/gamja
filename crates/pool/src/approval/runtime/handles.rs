@@ -197,7 +197,10 @@ impl Pending<'_> {
         validator_bytes: usize,
     ) -> Result<Completion> {
         let (sender, receiver) = oneshot::channel();
-        let mut memory = self.memory.take().expect("pending request has memory");
+        let mut memory = self
+            .memory
+            .take()
+            .ok_or_else(|| Error::OutcomeUnknown("pending request missing memory".into()))?;
         memory.resize(memory.bytes().saturating_add(validator_bytes))?;
         let trace = self.trace.take();
         let queued = trace.as_ref().map(|trace| trace.span(Stage::ApprovalQueue));
@@ -212,7 +215,9 @@ impl Pending<'_> {
             },
         };
         let executor = &self.runtime.bound.shared.executor;
-        let receipt = self.receipt.expect("pending request has receipt");
+        let receipt = self
+            .receipt
+            .ok_or_else(|| Error::OutcomeUnknown("pending request missing receipt".into()))?;
         if matches!(
             envelope.action,
             Action::Flush(..) | Action::Control(..) | Action::FileCommit(..)

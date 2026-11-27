@@ -442,19 +442,19 @@ impl AgentNode {
             if let Some(interval) = repl.sweep_interval() {
                 workers.register(
                     HealerWorker::start(repl.clone(), &owner.raw_store(), interval)?
-                        .into_supervised(),
+                        .into_supervised()?,
                 );
             }
             if let Some(interval) = repl.orphan_scrub_interval() {
                 workers.register(
                     OrphanGcWorker::start(repl.clone(), &owner.raw_store(), interval)?
-                        .into_supervised(),
+                        .into_supervised()?,
                 );
             }
             if let Some(interval) = repl.auto_seal_interval() {
                 workers.register(
                     AutoSealWorker::start(repl.clone(), &owner.raw_store(), interval)?
-                        .into_supervised(),
+                        .into_supervised()?,
                 );
             }
         }

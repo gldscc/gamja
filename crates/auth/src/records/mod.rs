@@ -94,7 +94,7 @@ pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
             .load(COUNTERS)?
             .ok_or_else(|| Error::Corruption("authority counters missing".into()))?;
         decode::<Counters>(&counts)?;
-        Ok(record[8..].try_into().unwrap())
+        model::binary::read_bytes(&record[8..])
     })
     .await
     .map_err(|_| Error::ResourceExhausted("authority initialization worker failed".into()))?

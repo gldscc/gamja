@@ -12,7 +12,10 @@ use contracts::replication::{
     AuthorityTerm, ErasureScheme, MAX_SHARDS_PER_STRIPE, ReplicaGroupId, ReplicaId, SegmentId,
     ShardDigest, ShardKey, ShardPlacement, StripeManifest, StripeState,
 };
-use model::{ChunkId, Error, Result};
+use model::{
+    ChunkId, Error, Result,
+    binary::{read_bytes, read_u16_le, read_u64_be, read_u64_le},
+};
 
 struct BinaryReader<'a> {
     bytes: &'a [u8],
@@ -41,7 +44,7 @@ impl<'a> BinaryReader<'a> {
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
-        Ok(self.take(N)?.try_into().unwrap())
+        read_bytes::<N>(self.take(N)?)
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -88,9 +91,9 @@ pub(super) fn decode_manifest_mutation(mutation: &[u8]) -> Result<(SegmentId, u6
             "invalid RPL1 stripe manifest mutation".into(),
         ));
     }
-    let segment = SegmentId(mutation[4..20].try_into().unwrap());
+    let segment = SegmentId(read_bytes::<16>(&mutation[4..20])?);
     segment.validate()?;
-    let manifest_epoch = u64::from_be_bytes(mutation[20..28].try_into().unwrap());
+    let manifest_epoch = read_u64_be(&mutation[20..28])?;
     if manifest_epoch == 0 {
         return Err(Error::Corruption(
             "RPL1 stripe manifest epoch must be nonzero".into(),
@@ -154,7 +157,7 @@ pub(super) fn decode_stripe_key(key: &[u8]) -> Result<SegmentId> {
     if key.len() != STRIPE_PREFIX.len() + 16 || !key.starts_with(STRIPE_PREFIX) {
         return Err(Error::Corruption("invalid stripe manifest key".into()));
     }
-    let seg = SegmentId(key[STRIPE_PREFIX.len()..].try_into().unwrap());
+    let seg = SegmentId(read_bytes::<16>(&key[STRIPE_PREFIX.len()..])?);
     seg.validate()?;
     Ok(seg)
 }
@@ -184,12 +187,12 @@ pub(super) fn decode_meta(bytes: &[u8]) -> Result<ReplMeta> {
         ));
     }
     let meta = ReplMeta {
-        version: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
-        group: ReplicaGroupId(bytes[6..22].try_into().unwrap()),
-        replica: ReplicaId(bytes[22..38].try_into().unwrap()),
-        current_term: AuthorityTerm(u64::from_le_bytes(bytes[38..46].try_into().unwrap())),
-        committed_order: u64::from_le_bytes(bytes[46..54].try_into().unwrap()),
-        committed_term: AuthorityTerm(u64::from_le_bytes(bytes[54..62].try_into().unwrap())),
+        version: read_u16_le(&bytes[4..6])?,
+        group: ReplicaGroupId(read_bytes::<16>(&bytes[6..22])?),
+        replica: ReplicaId(read_bytes::<16>(&bytes[22..38])?),
+        current_term: AuthorityTerm(read_u64_le(&bytes[38..46])?),
+        committed_order: read_u64_le(&bytes[46..54])?,
+        committed_term: AuthorityTerm(read_u64_le(&bytes[54..62])?),
     };
     meta.validate()?;
     Ok(meta)
@@ -391,14 +394,14 @@ pub(super) fn decode_pending_delete_key(raw: &[u8]) -> Result<(ShardKey, Replica
         return Err(Error::Corruption("invalid pending shard delete key".into()));
     }
     let p = PENDING_SHARD_DELETE_PREFIX.len();
-    let segment = SegmentId(raw[p..p + 16].try_into().unwrap());
+    let segment = SegmentId(read_bytes::<16>(&raw[p..p + 16])?);
     let shard_index = raw[p + 16];
     let key = ShardKey {
         segment,
         shard_index,
     };
     key.validate()?;
-    let target_replica = ReplicaId(raw[p + 17..p + 33].try_into().unwrap());
+    let target_replica = ReplicaId(read_bytes::<16>(&raw[p + 17..p + 33])?);
     target_replica.validate()?;
     Ok((key, target_replica))
 }
@@ -436,7 +439,7 @@ pub(super) fn decode_pending_delete(bytes: &[u8]) -> Result<StoredPendingShardDe
             "corrupt pending shard delete: invalid magic".into(),
         ));
     }
-    let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+    let version = read_u16_le(&bytes[4..6])?;
     if version != PENDING_DELETE_CODEC_VERSION {
         return Err(Error::Corruption(
             "unsupported pending shard delete binary version".into(),
@@ -456,15 +459,15 @@ pub(super) fn decode_pending_delete(bytes: &[u8]) -> Result<StoredPendingShardDe
     let record = StoredPendingShardDelete {
         entry: PendingShardDelete {
             key: ShardKey {
-                segment: SegmentId(bytes[6..22].try_into().unwrap()),
+                segment: SegmentId(read_bytes::<16>(&bytes[6..22])?),
                 shard_index: bytes[22],
             },
-            target_replica: ReplicaId(bytes[23..39].try_into().unwrap()),
-            enqueued_at_ms: u64::from_le_bytes(bytes[39..47].try_into().unwrap()),
-            grace_until_ms: u64::from_le_bytes(bytes[47..55].try_into().unwrap()),
+            target_replica: ReplicaId(read_bytes::<16>(&bytes[23..39])?),
+            enqueued_at_ms: read_u64_le(&bytes[39..47])?,
+            grace_until_ms: read_u64_le(&bytes[47..55])?,
             reason,
         },
-        shard_bytes: u64::from_le_bytes(bytes[56..64].try_into().unwrap()),
+        shard_bytes: read_u64_le(&bytes[56..64])?,
     };
     record.entry.validate()?;
     Ok(record)

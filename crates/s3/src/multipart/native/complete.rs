@@ -114,7 +114,9 @@ pub(crate) async fn complete(
             publication_hash.update(b"gamja/s3/multipart/immutable-input/v1\0");
             publication_hash.update(signature.as_bytes());
             for (index, selected) in parts.iter().enumerate() {
-                let number = selected.part_number.unwrap();
+                let number = selected
+                    .part_number
+                    .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
                 let record = load_part(&state, &upload.value, number)?
                     .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
                 let part = record.value.part;

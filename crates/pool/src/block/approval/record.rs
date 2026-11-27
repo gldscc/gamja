@@ -68,10 +68,10 @@ impl Entry {
             return Err(corrupt());
         }
         let span = Range {
-            shard: ShardId(u32::from_be_bytes(mutation[4..8].try_into().unwrap())),
-            volume: VolumeId(mutation[8..24].try_into().unwrap()),
-            first: u64::from_be_bytes(mutation[24..32].try_into().unwrap()),
-            count: u32::from_be_bytes(mutation[32..36].try_into().unwrap()) as usize,
+            shard: ShardId(model::binary::read_u32_be(&mutation[4..8])?),
+            volume: VolumeId(model::binary::read_bytes::<16>(&mutation[8..24])?),
+            first: model::binary::read_u64_be(&mutation[24..32])?,
+            count: model::binary::read_u32_be(&mutation[32..36])? as usize,
         };
         if !(1..=MAX_SECTORS).contains(&span.count)
             || span
@@ -153,7 +153,8 @@ impl SectorReference {
             return Err(corrupt());
         }
         let address = Address::decode(&value[4..4 + Address::ENCODED_BYTES])?;
-        let digest = value[4 + Address::ENCODED_BYTES..].try_into().unwrap();
+        let digest =
+            model::binary::read_bytes::<DIGEST_BYTES>(&value[4 + Address::ENCODED_BYTES..])?;
         Ok(Some(Self { address, digest }))
     }
 
@@ -175,9 +176,10 @@ impl SectorReference {
 }
 
 fn digest(bytes: &[u8]) -> [u8; DIGEST_BYTES] {
-    blake3::hash(bytes).as_bytes()[..DIGEST_BYTES]
-        .try_into()
-        .unwrap()
+    let hash = blake3::hash(bytes);
+    let mut out = [0; DIGEST_BYTES];
+    out.copy_from_slice(&hash.as_bytes()[..DIGEST_BYTES]);
+    out
 }
 
 fn corrupt() -> Error {

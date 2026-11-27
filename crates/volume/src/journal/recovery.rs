@@ -101,7 +101,9 @@ impl Shard {
                     }
                     if complete {
                         for m in 0..batch_len {
-                            let mut record = slots[i + m].take().expect("verified batch member");
+                            let Some(mut record) = slots[i + m].take() else {
+                                return Err(corrupt("shard publication batch member missing"));
+                            };
                             tail = self.advance(tail, record.extent())?;
                             record.cut = tail;
                             self.verify(&record)?;
@@ -120,7 +122,9 @@ impl Shard {
                     let Some(rel) = slots[i + 1..valid_len].iter().position(Option::is_some) else {
                         break;
                     };
-                    let first_present = slots[i + 1 + rel].as_ref().expect("found present slot");
+                    let Some(first_present) = slots[i + 1 + rel].as_ref() else {
+                        break;
+                    };
                     let batch_len = usize::from(first_present.batch_len);
                     let batch_end = i + batch_len;
                     let is_torn_tail = first_present.batch_start == expected_seq

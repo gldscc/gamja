@@ -64,7 +64,10 @@ impl fmt::Display for HookSecret {
 
 /// Compute `sha256=<64-char hex>` HMAC-SHA256 signature for `payload` using `secret`.
 pub fn sign_hmac_sha256(secret: &[u8], payload: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts any key length");
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
+        // HMAC-SHA256 accepts keys of any length; unreachable for Hmac<Sha256>.
+        return String::new();
+    };
     mac.update(payload);
     let digest = mac.finalize().into_bytes();
     format!("sha256={}", hex::encode(digest))
@@ -81,7 +84,9 @@ pub fn verify_hmac_sha256(secret: &[u8], payload: &[u8], signature_header: &str)
     let Ok(expected) = hex::decode(hex_part) else {
         return false;
     };
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts any key length");
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
+        return false;
+    };
     mac.update(payload);
     mac.verify_slice(&expected).is_ok()
 }

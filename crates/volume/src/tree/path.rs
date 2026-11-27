@@ -33,7 +33,10 @@ impl Bounds {
             .or(self.upper.as_ref())
     }
     fn validate<R: PageRead + ?Sized>(&self, reader: &R, node: &Node) -> Result<()> {
-        self.validate_keys(reader, node.min(), node.max())
+        let Some((min, max)) = node.min_max() else {
+            return Err(corrupt("empty tree node"));
+        };
+        self.validate_keys(reader, min, max)
     }
     pub(super) fn validate_keys<R: PageRead + ?Sized, T: AsRef<[u8]>>(
         &self,

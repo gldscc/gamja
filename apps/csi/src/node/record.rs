@@ -43,7 +43,9 @@ impl Record {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let parent = path.parent().expect("private record has parent");
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("private record has no parent"))?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&mut temporary, self).map_err(io::Error::other)?;
         temporary.flush()?;
@@ -53,7 +55,10 @@ impl Record {
     }
 
     pub fn remove(path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("private record has no parent"))?;
         std::fs::remove_file(path)?;
-        File::open(path.parent().expect("private record has parent"))?.sync_all()
+        File::open(parent)?.sync_all()
     }
 }

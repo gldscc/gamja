@@ -126,7 +126,7 @@ pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<B
                     })
                     .await
                     .map_err(|e| error(&fs.0, e))?;
-            *fs.0.published.lock().unwrap() = Some(node.clone());
+            fs.0.set_published(node.clone());
         }
         return Ok(Box::new(File {
             scope: fs.0.clone(),
@@ -343,23 +343,15 @@ impl DavFile for File {
     }
     fn flush(&mut self) -> FsFuture<'_, ()> {
         Box::pin(async move {
-            if self.sender.is_none() {
+            let Some(sender) = self.sender.take() else {
                 return Ok(());
-            }
+            };
             if !self.scope.body_complete.load(Ordering::Acquire)
                 || self.expected.is_some_and(|n| n != self.written)
             {
-                self.sender.take();
                 return Err(FsError::GeneralFailure);
             }
-            if self
-                .sender
-                .take()
-                .unwrap()
-                .send(Frame::Commit)
-                .await
-                .is_err()
-            {
+            if sender.send(Frame::Commit).await.is_err() {
                 return Err(self.stopped().await);
             }
             let node = self
@@ -370,7 +362,7 @@ impl DavFile for File {
                 .map_err(|_| FsError::GeneralFailure)?
                 .map_err(|e| error(&self.scope, e))?;
             self.node = node.clone();
-            *self.scope.published.lock().unwrap() = Some(node);
+            self.scope.set_published(node);
             Ok(())
         })
     }

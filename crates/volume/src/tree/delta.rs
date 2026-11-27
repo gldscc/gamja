@@ -26,35 +26,42 @@ impl Tree {
         let mut new = next.cursor(Some(prefix))?;
         let mut left = prefix_row(&mut old, before, prefix)?;
         let mut right = prefix_row(&mut new, after, prefix)?;
-        while left.is_some() || right.is_some() {
-            let ordering = match (&left, &right) {
-                (Some((a, _)), Some((b, _))) => match (a, b) {
-                    (Key::Inline(la), Key::Inline(rb)) => la.as_slice().cmp(rb.as_slice()),
-                    _ => a.read(before)?.cmp(&b.read(after)?),
-                },
-                (Some(_), None) => Ordering::Less,
-                _ => Ordering::Greater,
-            };
-            match ordering {
-                Ordering::Less => {
-                    let (key, _) = left.take().expect("old row precedes new row");
+        loop {
+            match (left.take(), right.take()) {
+                (None, None) => break,
+                (Some((key, _)), None) => {
                     visit_key(before, &key, None, &mut visit)?;
                     left = prefix_row(&mut old, before, prefix)?;
                 }
-                Ordering::Greater => {
-                    let (key, value) = right.take().expect("new row precedes old row");
+                (None, Some((key, value))) => {
                     visit_key_value(after, &key, &value, &mut visit)?;
                     right = prefix_row(&mut new, after, prefix)?;
                 }
-                Ordering::Equal => {
-                    let (_, old_value) = left.take().expect("matching old row");
-                    let (key, value) = right.take().expect("matching new row");
-                    if old_value != value {
-                        visit_key_value(after, &key, &value, &mut visit)?;
+                (Some((left_key, old_value)), Some((right_key, new_value))) => {
+                    let ordering = match (&left_key, &right_key) {
+                        (Key::Inline(la), Key::Inline(rb)) => la.as_slice().cmp(rb.as_slice()),
+                        _ => left_key.read(before)?.cmp(&right_key.read(after)?),
+                    };
+                    match ordering {
+                        Ordering::Less => {
+                            right = Some((right_key, new_value));
+                            visit_key(before, &left_key, None, &mut visit)?;
+                            left = prefix_row(&mut old, before, prefix)?;
+                        }
+                        Ordering::Greater => {
+                            left = Some((left_key, old_value));
+                            visit_key_value(after, &right_key, &new_value, &mut visit)?;
+                            right = prefix_row(&mut new, after, prefix)?;
+                        }
+                        Ordering::Equal => {
+                            if old_value != new_value {
+                                visit_key_value(after, &right_key, &new_value, &mut visit)?;
+                            }
+                            old.skip_shared(before, &mut new, after)?;
+                            left = prefix_row(&mut old, before, prefix)?;
+                            right = prefix_row(&mut new, after, prefix)?;
+                        }
                     }
-                    old.skip_shared(before, &mut new, after)?;
-                    left = prefix_row(&mut old, before, prefix)?;
-                    right = prefix_row(&mut new, after, prefix)?;
                 }
             }
         }

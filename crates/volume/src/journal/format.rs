@@ -78,10 +78,10 @@ impl Extent {
             return Err(corrupt("invalid journal extent length"));
         }
         let extent = Self {
-            incarnation: bytes[..16].try_into().unwrap(),
-            offset: number(bytes, 16),
-            bytes: number(bytes, 24),
-            hash: bytes[32..].try_into().unwrap(),
+            incarnation: model::binary::read_bytes(&bytes[..16])?,
+            offset: number(bytes, 16)?,
+            bytes: number(bytes, 24)?,
+            hash: model::binary::read_bytes(&bytes[32..])?,
         };
         if extent.incarnation == [0; 16]
             || extent.offset < PAGE_BYTES as u64
@@ -157,8 +157,11 @@ fn valid(p: &[u8], magic: &[u8; 8]) -> bool {
     &p[..8] == magic && blake3::hash(&p[..proof]).as_bytes() == &p[proof..]
 }
 
-fn number(p: &[u8], offset: usize) -> u64 {
-    u64::from_be_bytes(p[offset..offset + 8].try_into().unwrap())
+fn number(p: &[u8], offset: usize) -> Result<u64> {
+    let slice = p
+        .get(offset..offset + 8)
+        .ok_or_else(|| corrupt("truncated journal field"))?;
+    model::binary::read_u64_be(slice)
 }
 
 impl Identity {
@@ -176,9 +179,9 @@ impl Identity {
             return Err(corrupt("invalid shard journal header"));
         }
         let identity = Self {
-            pool: p[8..24].try_into().unwrap(),
-            incarnation: p[24..40].try_into().unwrap(),
-            shard: u16::from_be_bytes(p[40..42].try_into().unwrap()),
+            pool: model::binary::read_bytes(&p[8..24])?,
+            incarnation: model::binary::read_bytes(&p[24..40])?,
+            shard: model::binary::read_u16_be(&p[40..42])?,
         };
         if identity.pool == [0; 16]
             || identity.incarnation == [0; 16]
@@ -195,8 +198,8 @@ impl Identity {
             return Err(corrupt("shard checkpoint belongs to another journal"));
         }
         let cursor = Cursor {
-            sequence: number(bytes, 16),
-            tail: number(bytes, 24),
+            sequence: number(bytes, 16)?,
+            tail: number(bytes, 24)?,
         };
         if !Self::fits(cursor.tail)
             || !cursor.tail.is_multiple_of(HEADER)
@@ -260,25 +263,25 @@ impl Record {
         if p[8..24] != identity.incarnation {
             return Err(corrupt("publication belongs to another shard"));
         }
-        let size = u32::from_be_bytes(p[80..84].try_into().unwrap()) as usize;
+        let size = model::binary::read_u32_be(&p[80..84])? as usize;
         if size == 0 || size > MAX_MUTATION_BYTES {
             return Err(corrupt("publication mutation exceeds page"));
         }
-        let batch_start = number(p, 84);
-        let batch_len = u16::from_be_bytes(p[92..94].try_into().unwrap());
+        let batch_start = number(p, 84)?;
+        let batch_len = model::binary::read_u16_be(&p[92..94])?;
         if p[94..96] != [0, 0] {
             return Err(corrupt("nonzero reserved publication header field"));
         }
         let record = Self {
             incarnation: identity.incarnation,
-            offset: number(p, 32),
-            bytes: number(p, 40),
-            payload_hash: p[48..80].try_into().unwrap(),
+            offset: number(p, 32)?,
+            bytes: number(p, 40)?,
+            payload_hash: model::binary::read_bytes(&p[48..80])?,
             mutation: Cow::Owned(p[MUTATION..MUTATION + size].to_vec()),
             batch_start,
             batch_len,
             cut: Cursor {
-                sequence: number(p, 24),
+                sequence: number(p, 24)?,
                 ..Cursor::EMPTY
             },
         };

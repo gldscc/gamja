@@ -392,7 +392,7 @@ impl TableEngine {
         if raw_id.len() != 8 {
             return Err(codec::corrupt("invalid table_name id pointer"));
         }
-        let id = TableId(u64::from_be_bytes(raw_id.as_ref().try_into().unwrap()));
+        let id = TableId(model::binary::read_u64_be(raw_id.as_ref())?);
         self.get_table_schema(id)
     }
 

@@ -79,8 +79,8 @@ pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
     let header = Header {
         kind: page[10],
         level: page[11],
-        count: u16::from_le_bytes(page[12..14].try_into().unwrap()) as usize,
-        used: u16::from_le_bytes(page[14..16].try_into().unwrap()) as usize,
+        count: model::binary::read_u16_le(&page[12..14])? as usize,
+        used: model::binary::read_u16_le(&page[14..16])? as usize,
     };
     if header.used > BODY_BYTES
         || page[48..HEADER_BYTES].iter().any(|b| *b != 0)
@@ -144,10 +144,10 @@ impl<'a> Decoder<'a> {
         Ok(self.take(1)?[0])
     }
     pub fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        model::binary::read_u16_le(self.take(2)?)
     }
     pub fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        model::binary::read_u32_le(self.take(4)?)
     }
     pub fn address(&mut self) -> Result<Address> {
         let value = Address::decode(self.take(Address::ENCODED_BYTES)?)?;

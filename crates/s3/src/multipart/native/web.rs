@@ -186,7 +186,7 @@ impl Uploads {
                     next_part: None,
                 });
             }
-            let page = native(&state)
+            let page = native(&state)?
                 .records
                 .list(&format!("p/{id}/"), Some(&part_key(&id, after)), 64)
                 .map_err(error)?;
@@ -247,14 +247,14 @@ impl Uploads {
             {
                 return Err(s3s::s3_error!(InvalidArgument));
             }
-            let page = native(&state)
+            let page = native(&state)?
                 .records
                 .list(&prefix, after.as_deref(), 20)
                 .map_err(error)?;
             let mut sessions = Vec::new();
             for k in &page.keys {
                 let id = {
-                    let raw = native(&state)
+                    let raw = native(&state)?
                         .records
                         .load(k)
                         .map_err(error)?

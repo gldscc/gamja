@@ -260,7 +260,11 @@ impl CreditGate {
             _ => None,
         };
         Ok(CreditLease {
-            gate: self.clone(),
+            gate: if bytes > 0 || mem.is_some() {
+                Some(self.clone())
+            } else {
+                None
+            },
             bytes,
             _memory: mem,
         })
@@ -362,10 +366,20 @@ impl CreditGate {
 }
 
 /// RAII lease holding connection receive credit and optional [`MemoryReserve`] guard.
+#[must_use = "CreditLease releases receive credit and memory reserve when dropped"]
 pub struct CreditLease {
-    gate: Arc<CreditGate>,
+    gate: Option<Arc<CreditGate>>,
     bytes: usize,
     _memory: Option<Box<dyn Send + Sync>>,
+}
+
+impl std::fmt::Debug for CreditLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreditLease")
+            .field("bytes", &self.bytes)
+            .field("has_memory_guard", &self._memory.is_some())
+            .finish()
+    }
 }
 
 impl CreditLease {
@@ -373,11 +387,25 @@ impl CreditLease {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Explicitly release this credit lease before scope exit.
+    #[allow(dead_code)]
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self._memory = None;
+        if let Some(gate) = self.gate.take() {
+            gate.release(bytes);
+        }
+    }
 }
 
 impl Drop for CreditLease {
     fn drop(&mut self) {
-        self.gate.release(self.bytes);
+        self.release_inner();
     }
 }
 

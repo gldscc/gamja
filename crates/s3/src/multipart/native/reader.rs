@@ -56,13 +56,12 @@ impl Read for PartsReader {
                 .current
                 .as_ref()
                 .is_some_and(|part| part.offset == part.record.part.bytes)
+                && let Some(part) = self.current.take()
+                && hex::encode(part.hash.finalize()) != part.record.part.etag
             {
-                let part = self.current.take().unwrap();
-                if hex::encode(part.hash.finalize()) != part.record.part.etag {
-                    return Err(io_error("checksum mismatch"));
-                }
+                return Err(io_error("checksum mismatch"));
             }
-            if self.current.is_none() {
+            let Some(current) = self.current.as_mut() else {
                 let Some(selected) = self.selected.get(self.index) else {
                     return Ok(0);
                 };
@@ -85,6 +84,7 @@ impl Read for PartsReader {
                 }
                 crate::server::spool::safe_id(&record.part.data).map_err(io_error)?;
                 let object = native(&self.state)
+                    .map_err(io_error)?
                     .parts
                     .head_object(
                         model::DatasetId(record.dataset),
@@ -100,16 +100,14 @@ impl Read for PartsReader {
                     offset: 0,
                     hash: Md5::new(),
                 });
-                if self.current.as_ref().unwrap().record.part.bytes == 0 {
-                    continue;
-                }
-            }
-            let current = self.current.as_mut().unwrap();
+                continue;
+            };
             let size = (current.record.part.bytes - current.offset)
                 .min(output.len() as u64)
                 .min(64 * 1024) as usize;
             let mut cursor = io::Cursor::new(&mut output[..size]);
             native(&self.state)
+                .map_err(io_error)?
                 .parts
                 .get_range(&current.object, current.offset, size as u64, &mut cursor)
                 .map_err(io_error)?;

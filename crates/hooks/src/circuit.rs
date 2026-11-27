@@ -25,6 +25,14 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// Explicit state-machine inputs for [`CircuitBreaker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CircuitEvent {
+    Request { now_ms: u64 },
+    Success,
+    Failure { now_ms: u64 },
+}
+
 /// Deterministic per-hook circuit breaker state machine.
 #[derive(Clone, Debug)]
 pub struct CircuitBreaker {
@@ -49,10 +57,39 @@ impl CircuitBreaker {
         self.state
     }
 
+    /// Evaluate whether a delivery attempt is admitted at `now_ms`, advancing the state machine.
     pub fn allow_request(&mut self, now_ms: u64) -> bool {
-        match self.state {
-            CircuitState::Closed => true,
-            CircuitState::Open { opened_at_ms } => {
+        self.step(CircuitEvent::Request { now_ms })
+    }
+
+    /// Record a successful delivery, transitioning the state machine back to [`CircuitState::Closed`].
+    pub fn record_success(&mut self) {
+        self.step(CircuitEvent::Success);
+    }
+
+    /// Record a failed delivery at `now_ms`, tripping or re-opening the circuit as needed.
+    pub fn record_failure(&mut self, now_ms: u64) {
+        self.step(CircuitEvent::Failure { now_ms });
+    }
+
+    fn step(&mut self, event: CircuitEvent) -> bool {
+        match (self.state, event) {
+            // Closed: admit all requests; reset failures on success; trip to Open at threshold.
+            (CircuitState::Closed, CircuitEvent::Request { .. }) => true,
+            (CircuitState::Closed, CircuitEvent::Success) => {
+                self.consecutive_failures = 0;
+                true
+            }
+            (CircuitState::Closed, CircuitEvent::Failure { now_ms }) => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.consecutive_failures >= self.config.failure_threshold {
+                    self.transition_open(now_ms);
+                }
+                false
+            }
+
+            // Open: reject until cooldown elapses, then transition Open -> HalfOpen(probe_in_flight=true).
+            (CircuitState::Open { opened_at_ms }, CircuitEvent::Request { now_ms }) => {
                 if now_ms.saturating_sub(opened_at_ms) >= self.config.cooldown_ms {
                     self.state = CircuitState::HalfOpen {
                         probe_in_flight: true,
@@ -62,39 +99,97 @@ impl CircuitBreaker {
                     false
                 }
             }
-            CircuitState::HalfOpen { probe_in_flight } => {
-                if probe_in_flight {
-                    false
-                } else {
-                    self.state = CircuitState::HalfOpen {
-                        probe_in_flight: true,
-                    };
-                    true
-                }
+            (CircuitState::Open { .. }, CircuitEvent::Success) => {
+                self.transition_closed();
+                true
+            }
+            (CircuitState::Open { .. }, CircuitEvent::Failure { now_ms }) => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.transition_open(now_ms);
+                false
+            }
+
+            // HalfOpen: allow at most one probe; success closes circuit, failure re-opens immediately.
+            (
+                CircuitState::HalfOpen {
+                    probe_in_flight: false,
+                },
+                CircuitEvent::Request { .. },
+            ) => {
+                self.state = CircuitState::HalfOpen {
+                    probe_in_flight: true,
+                };
+                true
+            }
+            (
+                CircuitState::HalfOpen {
+                    probe_in_flight: true,
+                },
+                CircuitEvent::Request { .. },
+            ) => false,
+            (CircuitState::HalfOpen { .. }, CircuitEvent::Success) => {
+                self.transition_closed();
+                true
+            }
+            (CircuitState::HalfOpen { .. }, CircuitEvent::Failure { now_ms }) => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.transition_open(now_ms);
+                false
             }
         }
     }
 
-    pub fn record_success(&mut self) {
+    fn transition_closed(&mut self) {
         self.consecutive_failures = 0;
         self.state = CircuitState::Closed;
     }
 
-    pub fn record_failure(&mut self, now_ms: u64) {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        match self.state {
-            CircuitState::HalfOpen { .. } => {
-                self.state = CircuitState::Open {
-                    opened_at_ms: now_ms,
-                };
+    fn transition_open(&mut self, opened_at_ms: u64) {
+        self.state = CircuitState::Open { opened_at_ms };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_state_machine_transitions() {
+        let mut cb = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 2,
+            cooldown_ms: 1_000,
+        });
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.allow_request(100));
+
+        cb.record_failure(200);
+        assert_eq!(cb.state(), CircuitState::Closed);
+        cb.record_failure(300);
+        assert_eq!(cb.state(), CircuitState::Open { opened_at_ms: 300 });
+
+        assert!(!cb.allow_request(1_299));
+        assert!(cb.allow_request(1_300));
+        assert_eq!(
+            cb.state(),
+            CircuitState::HalfOpen {
+                probe_in_flight: true
             }
-            CircuitState::Closed | CircuitState::Open { .. } => {
-                if self.consecutive_failures >= self.config.failure_threshold {
-                    self.state = CircuitState::Open {
-                        opened_at_ms: now_ms,
-                    };
-                }
+        );
+        // Second concurrent probe is rejected while probe_in_flight is true.
+        assert!(!cb.allow_request(1_301));
+
+        // Probe failure re-opens immediately.
+        cb.record_failure(1_350);
+        assert_eq!(
+            cb.state(),
+            CircuitState::Open {
+                opened_at_ms: 1_350
             }
-        }
+        );
+
+        // Cooldown elapses again -> probe succeeds -> Closed.
+        assert!(cb.allow_request(2_350));
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
     }
 }

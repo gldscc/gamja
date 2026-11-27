@@ -1,15 +1,15 @@
 //! Atomic `UpdateExpression` execution, exact decimal arithmetic, and `ReturnValues`.
 
+pub use super::decimal::decimal_add;
 use super::{
     ast::{AttrPath, PathSegment, UpdatePlan, UpdateValueExpr},
-    eval::{apply_projection, resolve_path},
+    eval::{apply_projection_refs, resolve_path},
 };
 use contracts::table::{
-    AttributeValue, Item, KeySchema, MAX_NUMBER_STR_BYTES, ReturnValues, TableKey, cmp_number_str,
-    encode_canonical_number, validate_item,
+    AttributeValue, Item, KeySchema, ReturnValues, TableKey, cmp_number_str, validate_item,
 };
 use model::{Error, Result};
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
 
 /// Applies a compiled `UpdatePlan` atomically against `current`, returning `(new_item, returned)`.
 pub fn apply_update(
@@ -124,7 +124,7 @@ fn compute_update_return(
                 return Ok(None);
             };
             let paths = updated_paths(plan);
-            let projected = apply_projection(old, &paths)?;
+            let projected = apply_projection_refs(old, &paths)?;
             Ok(if projected.is_empty() {
                 None
             } else {
@@ -133,7 +133,7 @@ fn compute_update_return(
         }
         ReturnValues::UpdatedNew => {
             let paths = updated_paths(plan);
-            let projected = apply_projection(new_item, &paths)?;
+            let projected = apply_projection_refs(new_item, &paths)?;
             Ok(if projected.is_empty() {
                 None
             } else {
@@ -143,14 +143,14 @@ fn compute_update_return(
     }
 }
 
-fn updated_paths(plan: &UpdatePlan) -> Vec<AttrPath> {
+fn updated_paths(plan: &UpdatePlan) -> Vec<&AttrPath> {
     let mut out = Vec::with_capacity(
         plan.sets.len() + plan.removes.len() + plan.adds.len() + plan.deletes.len(),
     );
-    out.extend(plan.sets.iter().map(|s| s.path.clone()));
-    out.extend(plan.removes.iter().cloned());
-    out.extend(plan.adds.iter().map(|a| a.path.clone()));
-    out.extend(plan.deletes.iter().map(|d| d.path.clone()));
+    out.extend(plan.sets.iter().map(|s| &s.path));
+    out.extend(plan.removes.iter());
+    out.extend(plan.adds.iter().map(|a| &a.path));
+    out.extend(plan.deletes.iter().map(|d| &d.path));
     out
 }
 
@@ -231,29 +231,65 @@ fn eval_update_value(
             }
         }
         UpdateValueExpr::Plus(lhs, rhs) => {
-            let a = eval_update_value(lhs, item, values)?;
-            let b = eval_update_value(rhs, item, values)?;
-            match (&a, &b) {
-                (AttributeValue::N(na), AttributeValue::N(nb)) => {
-                    Ok(AttributeValue::N(decimal_add(na, nb, false)?))
-                }
-                _ => Err(Error::InvalidArgument(
-                    "'+' arithmetic operands must both be numbers",
-                )),
-            }
+            let na = eval_number_cow(
+                lhs,
+                item,
+                values,
+                "'+' arithmetic operands must both be numbers",
+            )?;
+            let nb = eval_number_cow(
+                rhs,
+                item,
+                values,
+                "'+' arithmetic operands must both be numbers",
+            )?;
+            Ok(AttributeValue::N(decimal_add(&na, &nb, false)?))
         }
         UpdateValueExpr::Minus(lhs, rhs) => {
-            let a = eval_update_value(lhs, item, values)?;
-            let b = eval_update_value(rhs, item, values)?;
-            match (&a, &b) {
-                (AttributeValue::N(na), AttributeValue::N(nb)) => {
-                    Ok(AttributeValue::N(decimal_add(na, nb, true)?))
-                }
-                _ => Err(Error::InvalidArgument(
-                    "'-' arithmetic operands must both be numbers",
-                )),
-            }
+            let na = eval_number_cow(
+                lhs,
+                item,
+                values,
+                "'-' arithmetic operands must both be numbers",
+            )?;
+            let nb = eval_number_cow(
+                rhs,
+                item,
+                values,
+                "'-' arithmetic operands must both be numbers",
+            )?;
+            Ok(AttributeValue::N(decimal_add(&na, &nb, true)?))
         }
+    }
+}
+
+fn eval_number_cow<'a>(
+    expr: &'a UpdateValueExpr,
+    item: &'a Item,
+    values: &'a BTreeMap<String, AttributeValue>,
+    type_err: &'static str,
+) -> Result<Cow<'a, str>> {
+    let borrowed = match expr {
+        UpdateValueExpr::Path(path) => resolve_path(item, path).ok_or(Error::InvalidArgument(
+            "referenced path in update expression does not exist",
+        ))?,
+        UpdateValueExpr::Value(name) => values
+            .get(name)
+            .ok_or(Error::InvalidArgument("missing expression attribute value"))?,
+        UpdateValueExpr::IfNotExists { path, fallback } => match resolve_path(item, path) {
+            Some(existing) => existing,
+            None => return eval_number_cow(fallback, item, values, type_err),
+        },
+        _ => {
+            return match eval_update_value(expr, item, values)? {
+                AttributeValue::N(n) => Ok(Cow::Owned(n)),
+                _ => Err(Error::InvalidArgument(type_err)),
+            };
+        }
+    };
+    match borrowed {
+        AttributeValue::N(n) => Ok(Cow::Borrowed(n.as_str())),
+        _ => Err(Error::InvalidArgument(type_err)),
     }
 }
 
@@ -358,7 +394,11 @@ fn set_at_path(item: &mut Item, path: &AttrPath, val: AttributeValue) -> Result<
         ));
     };
     if rest.is_empty() {
-        item.insert(name.clone(), val);
+        if let Some(slot) = item.get_mut(name) {
+            *slot = val;
+        } else {
+            item.insert(name.clone(), val);
+        }
         return Ok(());
     }
     let child = item.get_mut(name).ok_or(Error::InvalidArgument(
@@ -372,11 +412,17 @@ fn set_nested(
     segments: &[PathSegment],
     val: AttributeValue,
 ) -> Result<()> {
-    let (first, rest) = segments.split_first().unwrap();
+    let Some((first, rest)) = segments.split_first() else {
+        return Ok(());
+    };
     match (cur, first) {
         (AttributeValue::M(map), PathSegment::Attr(name)) => {
             if rest.is_empty() {
-                map.insert(name.clone(), val);
+                if let Some(slot) = map.get_mut(name) {
+                    *slot = val;
+                } else {
+                    map.insert(name.clone(), val);
+                }
                 Ok(())
             } else {
                 let next = map.get_mut(name).ok_or(Error::InvalidArgument(
@@ -426,7 +472,9 @@ fn remove_at_path(item: &mut Item, path: &AttrPath) -> Result<()> {
 }
 
 fn remove_nested(cur: &mut AttributeValue, segments: &[PathSegment]) {
-    let (first, rest) = segments.split_first().unwrap();
+    let Some((first, rest)) = segments.split_first() else {
+        return;
+    };
     match (cur, first) {
         (AttributeValue::M(map), PathSegment::Attr(name)) => {
             if rest.is_empty() {
@@ -446,175 +494,4 @@ fn remove_nested(cur: &mut AttributeValue, segments: &[PathSegment]) {
         }
         _ => {}
     }
-}
-
-#[derive(Clone)]
-struct ParsedDecimal {
-    negative: bool,
-    // Value is (-1)^negative * int_digits * 10^scale
-    digits: Vec<u8>,
-    scale: i32,
-}
-
-fn parse_decimal(raw: &str) -> Result<ParsedDecimal> {
-    let mut check = Vec::new();
-    encode_canonical_number(raw, &mut check)?;
-    let bytes = raw.as_bytes();
-    let (negative, rest) = match bytes[0] {
-        b'-' => (true, &raw[1..]),
-        b'+' => (false, &raw[1..]),
-        _ => (false, raw),
-    };
-    let (mantissa, exp_str) = match rest.find(['e', 'E']) {
-        Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
-        None => (rest, None),
-    };
-    let exp: i32 = match exp_str {
-        Some(s) => s
-            .parse::<i32>()
-            .map_err(|_| Error::InvalidArgument("invalid decimal exponent"))?,
-        None => 0,
-    };
-    let (int_part, frac_part) = match mantissa.find('.') {
-        Some(pos) => (&mantissa[..pos], Some(&mantissa[pos + 1..])),
-        None => (mantissa, None),
-    };
-    let frac_len = frac_part.map_or(0, str::len) as i32;
-    let mut digits = Vec::with_capacity(int_part.len() + frac_part.map_or(0, str::len));
-    for b in int_part
-        .bytes()
-        .chain(frac_part.into_iter().flat_map(|f| f.bytes()))
-    {
-        digits.push(b - b'0');
-    }
-    Ok(ParsedDecimal {
-        negative,
-        digits,
-        scale: exp - frac_len,
-    })
-}
-
-/// Exact base-10 decimal addition (`a + b` or `a - b`).
-pub fn decimal_add(a_raw: &str, b_raw: &str, subtract: bool) -> Result<String> {
-    let a = parse_decimal(a_raw)?;
-    let mut b = parse_decimal(b_raw)?;
-    if subtract {
-        b.negative = !b.negative;
-    }
-    let min_scale = a.scale.min(b.scale);
-    let shift_a = (a.scale - min_scale) as usize;
-    let shift_b = (b.scale - min_scale) as usize;
-    if shift_a > 256 || shift_b > 256 {
-        return Err(Error::InvalidArgument(
-            "decimal arithmetic exponent spread exceeds 256 digits",
-        ));
-    }
-    let da = scale_digits(&a.digits, shift_a);
-    let db = scale_digits(&b.digits, shift_b);
-
-    let (res_neg, res_digits) = if a.negative == b.negative {
-        (a.negative, add_unsigned(&da, &db))
-    } else {
-        match cmp_unsigned(&da, &db) {
-            Ordering::Equal => return Ok("0".to_owned()),
-            Ordering::Greater => (a.negative, sub_unsigned(&da, &db)),
-            Ordering::Less => (b.negative, sub_unsigned(&db, &da)),
-        }
-    };
-    format_scaled_decimal(res_neg, &res_digits, min_scale)
-}
-
-fn scale_digits(digits: &[u8], trailing_zeros: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(digits.len() + trailing_zeros);
-    out.extend_from_slice(digits);
-    out.resize(digits.len() + trailing_zeros, 0);
-    strip_leading_zeros(out)
-}
-
-fn strip_leading_zeros(mut digits: Vec<u8>) -> Vec<u8> {
-    let first = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
-    digits.drain(..first);
-    digits
-}
-
-fn cmp_unsigned(a: &[u8], b: &[u8]) -> Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-
-fn add_unsigned(a: &[u8], b: &[u8]) -> Vec<u8> {
-    let max_len = a.len().max(b.len());
-    let mut out = Vec::with_capacity(max_len + 1);
-    let mut carry = 0u8;
-    for i in 0..max_len {
-        let da = if i < a.len() { a[a.len() - 1 - i] } else { 0 };
-        let db = if i < b.len() { b[b.len() - 1 - i] } else { 0 };
-        let sum = da + db + carry;
-        out.push(sum % 10);
-        carry = sum / 10;
-    }
-    if carry > 0 {
-        out.push(carry);
-    }
-    out.reverse();
-    strip_leading_zeros(out)
-}
-
-fn sub_unsigned(a: &[u8], b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(a.len());
-    let mut borrow = 0i8;
-    for i in 0..a.len() {
-        let da = a[a.len() - 1 - i] as i8;
-        let db = if i < b.len() {
-            b[b.len() - 1 - i] as i8
-        } else {
-            0
-        };
-        let mut diff = da - db - borrow;
-        if diff < 0 {
-            diff += 10;
-            borrow = 1;
-        } else {
-            borrow = 0;
-        }
-        out.push(diff as u8);
-    }
-    out.reverse();
-    strip_leading_zeros(out)
-}
-
-fn format_scaled_decimal(negative: bool, digits: &[u8], mut scale: i32) -> Result<String> {
-    if digits.is_empty() {
-        return Ok("0".to_owned());
-    }
-    let mut end = digits.len();
-    while end > 0 && digits[end - 1] == 0 {
-        end -= 1;
-        scale += 1;
-    }
-    let trimmed = &digits[..end];
-    let ascii: String = trimmed.iter().map(|&d| (b'0' + d) as char).collect();
-    let sign = if negative { "-" } else { "" };
-
-    let out = if scale == 0 {
-        format!("{sign}{ascii}")
-    } else if scale > 0 && (scale as usize) <= 16 {
-        format!("{sign}{ascii}{}", "0".repeat(scale as usize))
-    } else if scale < 0 && ((-scale) as usize) < ascii.len() {
-        let split = ascii.len() - ((-scale) as usize);
-        format!("{sign}{}.{}", &ascii[..split], &ascii[split..])
-    } else if scale < 0 && ((-scale) as usize) <= 32 {
-        let zeros = "0".repeat((-scale) as usize - ascii.len());
-        format!("{sign}0.{zeros}{ascii}")
-    } else {
-        format!("{sign}{ascii}e{scale}")
-    };
-
-    if out.len() > MAX_NUMBER_STR_BYTES {
-        return Err(Error::InvalidArgument(
-            "arithmetic result exceeds max number string length",
-        ));
-    }
-    let mut check = Vec::new();
-    encode_canonical_number(&out, &mut check)?;
-    Ok(out)
 }

@@ -142,10 +142,7 @@ pub fn encode(
             4 => values.u64(attrs.size),
             5 | 6 | 9 | 15 | 17 | 18 | 26 | 34 => values.bool(true),
             7 | 16 => values.bool(false),
-            8 => {
-                values.u64(u64::from_be_bytes(export[..8].try_into().unwrap()));
-                values.u64(u64::from_be_bytes(export[8..].try_into().unwrap()));
-            }
+            8 => values.fixed(&export),
             10 => values.u32(lease),
             11 => values.u32(OK),
             19 => values.opaque(handle),

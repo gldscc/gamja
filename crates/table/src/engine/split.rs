@@ -327,97 +327,45 @@ fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot> {
     if bytes.len() < 18 || &bytes[..6] != SPLIT_SNAP_MAGIC {
         return Err(corrupt("invalid split snapshot magic"));
     }
-    let epoch = u64::from_be_bytes(bytes[6..14].try_into().unwrap());
-    let schema_len = u32::from_be_bytes(bytes[14..18].try_into().unwrap()) as usize;
-    let mut pos = 18usize;
-    if pos + schema_len + 2 > bytes.len() {
-        return Err(corrupt("truncated split snapshot schema"));
-    }
-    let schema = decode_table_schema(&bytes[pos..pos + schema_len])?;
-    pos += schema_len;
-    let start_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-    pos += 2;
-    if pos + start_len + 1 > bytes.len() {
-        return Err(corrupt("truncated split snapshot start_pk"));
-    }
-    let start_pk = bytes[pos..pos + start_len].to_vec();
-    pos += start_len;
-    let has_end = bytes[pos];
-    pos += 1;
-    let end_pk = match has_end {
+    let mut cur = model::binary::ByteCursor::new(&bytes[6..]);
+    let epoch = cur.read_u64_be()?;
+    let schema_len = cur.read_u32_be()? as usize;
+    let schema = decode_table_schema(cur.read_slice(schema_len)?)?;
+    let start_len = cur.read_u16_be()? as usize;
+    let start_pk = cur.read_slice(start_len)?.to_vec();
+    let end_pk = match cur.read_u8()? {
         0 => None,
         1 => {
-            if pos + 2 > bytes.len() {
-                return Err(corrupt("truncated split snapshot end_pk len"));
-            }
-            let end_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-            pos += 2;
-            if pos + end_len > bytes.len() {
-                return Err(corrupt("truncated split snapshot end_pk"));
-            }
-            let e = bytes[pos..pos + end_len].to_vec();
-            pos += end_len;
-            Some(e)
+            let end_len = cur.read_u16_be()? as usize;
+            Some(cur.read_slice(end_len)?.to_vec())
         }
         _ => return Err(corrupt("invalid split snapshot end flag")),
     };
-    if pos + 4 > bytes.len() {
-        return Err(corrupt("truncated split snapshot row count"));
-    }
-    let row_count = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-    pos += 4;
+    let row_count = cur.read_u32_be()? as usize;
     let mut rows = Vec::with_capacity(row_count.min(4096));
     for _ in 0..row_count {
-        if pos + 2 > bytes.len() {
-            return Err(corrupt("truncated split row pk len"));
-        }
-        let pk_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-        pos += 2;
-        if pos + pk_len + 1 > bytes.len() {
-            return Err(corrupt("truncated split row pk"));
-        }
-        let (pk, rem) = keys::decode_order_key(&bytes[pos..pos + pk_len])?;
+        let pk_len = cur.read_u16_be()? as usize;
+        let (pk, rem) = keys::decode_order_key(cur.read_slice(pk_len)?)?;
         if !rem.is_empty() {
             return Err(corrupt("trailing bytes in split row pk"));
         }
-        pos += pk_len;
-        let has_sk = bytes[pos];
-        pos += 1;
-        let sk = match has_sk {
+        let sk = match cur.read_u8()? {
             0 => None,
             1 => {
-                if pos + 2 > bytes.len() {
-                    return Err(corrupt("truncated split row sk len"));
-                }
-                let sk_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-                pos += 2;
-                if pos + sk_len > bytes.len() {
-                    return Err(corrupt("truncated split row sk"));
-                }
-                let (sk_val, rem) = keys::decode_order_key(&bytes[pos..pos + sk_len])?;
+                let sk_len = cur.read_u16_be()? as usize;
+                let (sk_val, rem) = keys::decode_order_key(cur.read_slice(sk_len)?)?;
                 if !rem.is_empty() {
                     return Err(corrupt("trailing bytes in split row sk"));
                 }
-                pos += sk_len;
                 Some(sk_val)
             }
             _ => return Err(corrupt("invalid split row sk flag")),
         };
-        if pos + 4 > bytes.len() {
-            return Err(corrupt("truncated split row item len"));
-        }
-        let item_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        if pos + item_len > bytes.len() {
-            return Err(corrupt("truncated split row item"));
-        }
-        let item = decode_item_bytes(&bytes[pos..pos + item_len])?;
-        pos += item_len;
+        let item_len = cur.read_u32_be()? as usize;
+        let item = decode_item_bytes(cur.read_slice(item_len)?)?;
         rows.push((TableKey { pk, sk }, item));
     }
-    if pos != bytes.len() {
-        return Err(corrupt("trailing bytes in split snapshot"));
-    }
+    cur.finish()?;
     Ok(DecodedSplitSnapshot {
         schema,
         epoch,

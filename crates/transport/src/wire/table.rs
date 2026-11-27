@@ -367,7 +367,7 @@ fn take_u32(cur: &mut &[u8]) -> Result<u32> {
     }
     let (head, rest) = cur.split_at(4);
     *cur = rest;
-    Ok(u32::from_be_bytes(head.try_into().unwrap()))
+    model::binary::read_u32_be(head)
 }
 
 fn take_u64(cur: &mut &[u8]) -> Result<u64> {
@@ -376,5 +376,5 @@ fn take_u64(cur: &mut &[u8]) -> Result<u64> {
     }
     let (head, rest) = cur.split_at(8);
     *cur = rest;
-    Ok(u64::from_be_bytes(head.try_into().unwrap()))
+    model::binary::read_u64_be(head)
 }

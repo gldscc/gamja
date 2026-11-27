@@ -60,10 +60,9 @@ impl ReplayLog {
             return;
         }
         while !self.can_append(response.len()) {
-            let entry = self
-                .entries
-                .pop_front()
-                .expect("unavailable capacity in a nonempty log");
+            let Some(entry) = self.entries.pop_front() else {
+                return;
+            };
             self.bytes -= entry.response.len();
         }
         self.append(peer, digest, response);

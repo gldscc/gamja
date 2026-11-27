@@ -32,8 +32,9 @@ impl MetadataStore {
             if key.len() < 9 || key.len() > 4104 {
                 return Err(corrupt("invalid namespace key"));
             }
-            let dataset = DatasetId(u64::from_be_bytes(key[..8].try_into().unwrap()));
-            let name = std::str::from_utf8(&key[8..])
+            let mut cursor = binary::ByteCursor::new(key);
+            let dataset = DatasetId(cursor.read_u64_be()?);
+            let name = std::str::from_utf8(cursor.remaining())
                 .map_err(|_| corrupt("invalid namespace key encoding"))?;
             result.push(decode_object(v.value(), dataset, name)?);
         }
@@ -72,8 +73,9 @@ pub fn visit_snapshot_receipts(
         if key.len() < 9 || key.len() > 8 + MAX_KEY_BYTES {
             return Err(corrupt("invalid namespace root key"));
         }
-        let dataset = DatasetId(u64::from_be_bytes(key[..8].try_into().unwrap()));
-        let name = std::str::from_utf8(&key[8..])
+        let mut cursor = binary::ByteCursor::new(key);
+        let dataset = DatasetId(cursor.read_u64_be()?);
+        let name = std::str::from_utf8(cursor.remaining())
             .map_err(|_| corrupt("invalid namespace root encoding"))?;
         let object = decode_object(value.value(), dataset, name)?;
         count = count

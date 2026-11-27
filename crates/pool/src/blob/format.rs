@@ -87,12 +87,12 @@ impl Stage {
         };
         let stage = Self {
             kind,
-            epoch: u64::from_be_bytes(b[5..13].try_into().unwrap()),
-            logical: u64::from_be_bytes(b[13..21].try_into().unwrap()),
-            chunks: u64::from_be_bytes(b[21..29].try_into().unwrap()),
-            hash: ChunkId(b[29..61].try_into().unwrap()),
+            epoch: model::binary::read_u64_be(&b[5..13])?,
+            logical: model::binary::read_u64_be(&b[13..21])?,
+            chunks: model::binary::read_u64_be(&b[21..29])?,
+            hash: ChunkId(model::binary::read_bytes::<32>(&b[29..61])?),
             shared: if b.len() == 77 {
-                Some(ManifestId(u128::from_be_bytes(b[61..].try_into().unwrap())))
+                Some(ManifestId(model::binary::read_u128_be(&b[61..])?))
             } else {
                 None
             },
@@ -173,9 +173,9 @@ impl SharedManifest {
             return Err(corrupt("invalid shared Manifest header"));
         }
         let value = Self {
-            logical: u64::from_be_bytes(bytes[1..9].try_into().unwrap()),
-            chunks: u64::from_be_bytes(bytes[9..17].try_into().unwrap()),
-            hash: ChunkId(bytes[17..].try_into().unwrap()),
+            logical: model::binary::read_u64_be(&bytes[1..9])?,
+            chunks: model::binary::read_u64_be(&bytes[9..17])?,
+            hash: ChunkId(model::binary::read_bytes::<32>(&bytes[17..])?),
         };
         if (value.logical == 0) != (value.chunks == 0)
             || value.chunks > value.logical
@@ -216,9 +216,9 @@ impl Locator {
             dataset_id,
             handle,
             codec: b[1],
-            logical_bytes: u32::from_be_bytes(b[2..6].try_into().unwrap()),
-            stored_bytes: u32::from_be_bytes(b[6..10].try_into().unwrap()),
-            hash: ChunkId(b[10..42].try_into().unwrap()),
+            logical_bytes: model::binary::read_u32_be(&b[2..6])?,
+            stored_bytes: model::binary::read_u32_be(&b[6..10])?,
+            hash: ChunkId(model::binary::read_bytes::<32>(&b[10..42])?),
             address: Address::decode(&b[42..])?,
         };
         if location.logical_bytes == 0
@@ -289,8 +289,8 @@ impl Block {
         };
         for (index, entry) in b[2..].as_chunks::<12>().0.iter().enumerate() {
             let item = Item {
-                handle: u64::from_be_bytes(entry[..8].try_into().unwrap()),
-                length: u32::from_be_bytes(entry[8..].try_into().unwrap()),
+                handle: model::binary::read_u64_be(&entry[..8])?,
+                length: model::binary::read_u32_be(&entry[8..])?,
             };
             if item.handle == 0 || item.length == 0 || item.length as usize > chunking::MAX_BYTES {
                 return Err(corrupt("invalid native Manifest entry"));
@@ -310,7 +310,7 @@ pub(crate) fn handle(b: &[u8]) -> Result<u64> {
     if b.len() != 8 {
         return Err(corrupt("invalid native handle record"));
     }
-    let value = u64::from_be_bytes(b.try_into().unwrap());
+    let value = model::binary::read_u64_be(b)?;
     if value == 0 {
         return Err(corrupt("zero native handle"));
     }

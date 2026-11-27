@@ -64,25 +64,29 @@ impl Overlay {
                     !self.entries.contains_key(key)
                 })?;
             }
-            let take_overlay = match (overlay, stored.as_ref()) {
-                (Some((key, _)), Some(row)) => {
-                    if reverse {
-                        key.as_slice() > row.key.as_slice()
+            let row = match (overlay, stored.take()) {
+                (Some((key, value)), Some(stored_row)) => {
+                    let take_overlay = if reverse {
+                        key.as_slice() > stored_row.key.as_slice()
                     } else {
-                        key.as_slice() < row.key.as_slice()
+                        key.as_slice() < stored_row.key.as_slice()
+                    };
+                    if take_overlay {
+                        stored = Some(stored_row);
+                        let row = read::retain_row(inner, key, value)?;
+                        overlay = next_overlay();
+                        row
+                    } else {
+                        stored_row
                     }
                 }
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
+                (Some((key, value)), None) => {
+                    let row = read::retain_row(inner, key, value)?;
+                    overlay = next_overlay();
+                    row
+                }
+                (None, Some(stored_row)) => stored_row,
                 (None, None) => break,
-            };
-            let row = if take_overlay {
-                let (key, value) = overlay.unwrap();
-                let row = read::retain_row(inner, key, value)?;
-                overlay = next_overlay();
-                row
-            } else {
-                stored.take().unwrap()
             };
             if lease
                 .bytes()

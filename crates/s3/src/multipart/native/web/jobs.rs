@@ -14,7 +14,11 @@ struct Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        self.jobs.active.lock().unwrap().remove(&self.id);
+        self.jobs
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
         self.jobs.changed.notify_one();
     }
 }
@@ -65,7 +69,7 @@ impl Uploads {
             )
             .or_else(|failure| {
                 // A retry observes the same durable checksum. Do not rewrite it with another value.
-                if native(&state)
+                if native(&state)?
                     .records
                     .load(&format!("w/{id}"))
                     .map_err(error)?
@@ -83,14 +87,20 @@ impl Uploads {
     pub async fn kick(&self) -> S3Result<()> {
         let g = self.gateway()?;
         if g.state.closing.load(std::sync::atomic::Ordering::Acquire)
-            || !g.state.web_jobs.active.lock().unwrap().is_empty()
+            || !g
+                .state
+                .web_jobs
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
         {
             return Ok(());
         }
         let state = g.state.clone();
         let next = g
             .blocking(move || {
-                let page = native(&state).records.list("w/", None, 1).map_err(error)?;
+                let page = native(&state)?.records.list("w/", None, 1).map_err(error)?;
                 let Some(key) = page.keys.first() else {
                     return Ok(None);
                 };
@@ -99,12 +109,15 @@ impl Uploads {
                     .ok_or_else(|| s3s::s3_error!(InternalError))?
                     .to_owned();
                 let Some(u) = load::<Upload>(&state, &upload_key(&id))? else {
-                    native(&state).records.remove(key).map_err(error)?;
+                    native(&state)?.records.remove(key).map_err(error)?;
                     return Ok(None);
                 };
-                let checksum = u.value.web.as_ref().and_then(|w| w.completion.clone());
-                if matches!(u.value.phase, Phase::Done | Phase::Aborting) || checksum.is_none() {
-                    native(&state).records.remove(key).map_err(error)?;
+                let Some(checksum) = u.value.web.as_ref().and_then(|w| w.completion.clone()) else {
+                    native(&state)?.records.remove(key).map_err(error)?;
+                    return Ok(None);
+                };
+                if matches!(u.value.phase, Phase::Done | Phase::Aborting) {
+                    native(&state)?.records.remove(key).map_err(error)?;
                     return Ok(None);
                 }
                 let target = Target {
@@ -114,11 +127,16 @@ impl Uploads {
                     owner: u.value.session.owner,
                     lease: None,
                 };
-                Ok(Some((id, target, checksum.unwrap())))
+                Ok(Some((id, target, checksum)))
             })
             .await?;
         if let Some((id, target, checksum)) = next {
-            let mut active = g.state.web_jobs.active.lock().unwrap();
+            let mut active = g
+                .state
+                .web_jobs
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if g.state.closing.load(std::sync::atomic::Ordering::Acquire) || !active.is_empty() {
                 return Ok(());
             }
@@ -137,7 +155,7 @@ impl Uploads {
                 let _result = g
                     .blocking(move || {
                         let Some(mut upload) = load::<Upload>(&state, &upload_key(&id))? else {
-                            native(&state)
+                            native(&state)?
                                 .records
                                 .remove(&format!("w/{id}"))
                                 .map_err(error)?;
@@ -152,7 +170,12 @@ impl Uploads {
                     .await;
                 // Shutdown leaves the durable request for the next owner if metadata admission closed.
             });
-            let mut handles = g.state.web_jobs.handles.lock().unwrap();
+            let mut handles = g
+                .state
+                .web_jobs
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             handles.retain(|h| !h.is_finished());
             handles.push(handle);
         }

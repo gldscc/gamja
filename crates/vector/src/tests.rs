@@ -321,8 +321,8 @@ fn spfresh_codec_roundtrip_and_tamper_checks() {
     assert_eq!(decoded_list.raw_vecs, list.raw_vecs);
     assert_eq!(decoded_list.packed_fastscan.len(), 1);
     assert_eq!(
-        decoded_list.packed_fastscan[0].as_bytes(),
-        list.packed_fastscan[0].as_bytes()
+        decoded_list.packed_fastscan[0].as_blocks(),
+        list.packed_fastscan[0].as_blocks()
     );
 
     // Tamper and truncation checks on PostingList (fail-closed).
@@ -799,8 +799,8 @@ fn fastscan32_simd_vs_scalar_parity() {
 
             let mut out_simd = [0xFFFF_FFFFu32; 32];
             let mut out_scalar = [0xEEEE_EEEEu32; 32];
-            simd::fastscan32_accumulate(block.as_bytes(), qlut.luts(), &mut out_simd);
-            simd::fastscan32_lut_scalar(block.as_bytes(), qlut.luts(), &mut out_scalar);
+            simd::fastscan32_accumulate_blocks(block.as_blocks(), qlut.luts(), &mut out_simd);
+            simd::fastscan32_lut_blocks_scalar(block.as_blocks(), qlut.luts(), &mut out_scalar);
             assert_eq!(
                 out_simd, out_scalar,
                 "FastScan32 SIMD vs scalar mismatch at dim={dim} padded_dim={padded_dim}"
@@ -921,7 +921,7 @@ fn fastscan32_microbenchmark_simd_vs_scalar() {
         let t_simd = std::time::Instant::now();
         let mut sum_simd = 0u64;
         for _ in 0..iters {
-            simd::fastscan32_accumulate(block.as_bytes(), qlut.luts(), &mut out_simd);
+            simd::fastscan32_accumulate_blocks(block.as_blocks(), qlut.luts(), &mut out_simd);
             sum_simd = sum_simd.wrapping_add(out_simd[0] as u64);
         }
         let elapsed_simd = t_simd.elapsed();
@@ -929,7 +929,7 @@ fn fastscan32_microbenchmark_simd_vs_scalar() {
         let t_scalar = std::time::Instant::now();
         let mut sum_scalar = 0u64;
         for _ in 0..iters {
-            simd::fastscan32_lut_scalar(block.as_bytes(), qlut.luts(), &mut out_scalar);
+            simd::fastscan32_lut_blocks_scalar(block.as_blocks(), qlut.luts(), &mut out_scalar);
             sum_scalar = sum_scalar.wrapping_add(out_scalar[0] as u64);
         }
         let elapsed_scalar = t_scalar.elapsed();

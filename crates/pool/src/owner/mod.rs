@@ -436,6 +436,15 @@ impl Pool {
             ));
         }
         self.check_files_move(dataset)?;
+        {
+            let files = self
+                .files
+                .lock()
+                .map_err(|_| Error::ResourceExhausted("filesystem registry is poisoned".into()))?;
+            if let Some(existing) = files.get(&dataset).and_then(Weak::upgrade) {
+                return Ok(existing);
+            }
+        }
         let approval_factory = self
             .files_approval
             .lock()

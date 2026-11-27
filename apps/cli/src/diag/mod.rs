@@ -1,0 +1,452 @@
+//! Local & cluster preflight, doctor diagnostics, secret redaction,
+//! and pure-Rust 512-byte POSIX USTAR `.tar.zst` diagnostic bundle builder.
+
+mod bundle;
+#[cfg(test)]
+mod tests;
+
+pub use bundle::{redact_secrets_text, write_ustar_entry};
+
+use crate::{
+    output::{OutputFormat, print_output},
+    remote::ConnectionFlags,
+    text,
+};
+use bundle::build_diag_bundle;
+use contracts::ops::{
+    DoctorCheckItem, DoctorCheckStatus, DoctorReport, PreflightReport, ZeroKnobLimits,
+    compute_zero_knob_limits,
+};
+use model::{Error, Result};
+use serde::Serialize;
+use std::{
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HostInfo {
+    pub os: String,
+    pub arch: String,
+    pub hostname: String,
+    pub cpu_cores: usize,
+    pub total_ram_bytes: u64,
+    pub cgroup_ram_limit_bytes: Option<u64>,
+    pub nvme_disks: usize,
+    pub nofile_soft: Option<u64>,
+    pub nofile_hard: Option<u64>,
+}
+
+pub fn run_preflight(
+    conn: &ConnectionFlags,
+    args: &[OsString],
+    format: OutputFormat,
+) -> Result<()> {
+    let state_dir = parse_state_dir_flag(args)?;
+    let report = build_preflight_report(conn, state_dir.as_deref())?;
+    print_output(format, &report)
+}
+
+pub fn run_doctor(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+    let state_dir = parse_state_dir_flag(args)?;
+    let report = build_doctor_report(conn, state_dir.as_deref())?;
+    print_output(format, &report)
+}
+
+pub fn run_diag(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+    let mut out_path: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut ring_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match text(&args[i])? {
+            "--out" | "-o" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or(Error::InvalidArgument("--out requires <bundle.tar.zst>"))?;
+                out_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--state-dir" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or(Error::InvalidArgument("--state-dir requires a path"))?;
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--config" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or(Error::InvalidArgument("--config requires a file path"))?;
+                config_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--telemetry-ring" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or(Error::InvalidArgument("--telemetry-ring requires a path"))?;
+                ring_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>] [--telemetry-ring <dir-or-file>]",
+                ));
+            }
+        }
+    }
+    let out_path = out_path.ok_or(Error::InvalidArgument(
+        "usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]",
+    ))?;
+
+    let summary = build_diag_bundle(
+        conn,
+        &out_path,
+        state_dir.as_deref(),
+        config_path.as_deref(),
+        ring_path.as_deref(),
+    )?;
+    print_output(format, &summary)
+}
+
+fn parse_state_dir_flag(args: &[OsString]) -> Result<Option<PathBuf>> {
+    match args {
+        [] => Ok(None),
+        [flag, dir] if flag == "--state-dir" => Ok(Some(PathBuf::from(dir))),
+        _ => Err(Error::InvalidArgument(
+            "expected optional [--state-dir <dir>]",
+        )),
+    }
+}
+
+pub fn collect_host_info() -> (HostInfo, ZeroKnobLimits) {
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let total_ram_bytes = detect_total_ram_bytes();
+    let cgroup_ram_limit_bytes = detect_cgroup_ram_limit(total_ram_bytes);
+    let nvme_disks = detect_nvme_disks();
+    let (nofile_soft, nofile_hard) = detect_nofile_limits();
+    let limits = compute_zero_knob_limits(
+        total_ram_bytes,
+        cpu_cores,
+        nvme_disks,
+        cgroup_ram_limit_bytes,
+    );
+    let info = HostInfo {
+        os: env::consts::OS.to_owned(),
+        arch: env::consts::ARCH.to_owned(),
+        hostname: detect_hostname(),
+        cpu_cores,
+        total_ram_bytes,
+        cgroup_ram_limit_bytes,
+        nvme_disks,
+        nofile_soft,
+        nofile_hard,
+    };
+    (info, limits)
+}
+
+pub(super) fn build_preflight_report(
+    conn: &ConnectionFlags,
+    state_dir: Option<&Path>,
+) -> Result<PreflightReport> {
+    let now_ms = unix_now_ms();
+    let (host, limits) = collect_host_info();
+    let mut checks = local_checks(&host, &limits, state_dir);
+
+    if conn.has_controller() {
+        match conn.connect_controller().and_then(|c| c.preflight_report()) {
+            Ok(remote) => {
+                for item in remote.checks {
+                    checks.push(item);
+                }
+            }
+            Err(err) => {
+                checks.push(DoctorCheckItem {
+                    id: "controller_preflight".into(),
+                    category: "controller".into(),
+                    status: DoctorCheckStatus::Fail,
+                    summary: format!("controller preflight RPC failed: {err}"),
+                    remediation: Some("Verify controller seeds and mTLS PKI directory".into()),
+                });
+            }
+        }
+    }
+
+    let ready = !checks.iter().any(|c| c.status == DoctorCheckStatus::Fail);
+    Ok(PreflightReport {
+        generated_at_ms: now_ms,
+        ready,
+        checks,
+        limits: Some(limits),
+    })
+}
+
+pub(super) fn build_doctor_report(
+    conn: &ConnectionFlags,
+    state_dir: Option<&Path>,
+) -> Result<DoctorReport> {
+    let now_ms = unix_now_ms();
+    let (host, limits) = collect_host_info();
+    let mut checks = local_checks(&host, &limits, state_dir);
+
+    if conn.has_controller() {
+        match conn.connect_controller().and_then(|c| c.doctor_report()) {
+            Ok(remote) => checks.extend(remote.checks),
+            Err(err) => checks.push(DoctorCheckItem {
+                id: "controller_doctor".into(),
+                category: "controller".into(),
+                status: DoctorCheckStatus::Fail,
+                summary: format!("controller doctor RPC failed: {err}"),
+                remediation: Some("Verify controller leader reachability and PKI certs".into()),
+            }),
+        }
+    } else if conn.has_agent() {
+        match conn.connect_agent().and_then(|a| {
+            use contracts::agent::AgentAdmin;
+            a.status()
+        }) {
+            Ok(status) => checks.push(DoctorCheckItem {
+                id: "agent_connectivity".into(),
+                category: "agent".into(),
+                status: DoctorCheckStatus::Pass,
+                summary: format!(
+                    "agent {} reachable (state={:?})",
+                    status.node_id, status.node_state
+                ),
+                remediation: None,
+            }),
+            Err(err) => checks.push(DoctorCheckItem {
+                id: "agent_connectivity".into(),
+                category: "agent".into(),
+                status: DoctorCheckStatus::Fail,
+                summary: format!("agent RPC failed: {err}"),
+                remediation: Some("Verify GAMJA_AGENT address and TLS/token".into()),
+            }),
+        }
+    }
+
+    Ok(DoctorReport::from_checks(now_ms, checks))
+}
+
+fn local_checks(
+    host: &HostInfo,
+    limits: &ZeroKnobLimits,
+    state_dir: Option<&Path>,
+) -> Vec<DoctorCheckItem> {
+    let mut checks = Vec::new();
+    let nofile_item = match host.nofile_soft {
+        Some(soft) if soft >= limits.max_open_files => DoctorCheckItem {
+            id: "local_nofile".into(),
+            category: "os".into(),
+            status: DoctorCheckStatus::Pass,
+            summary: format!(
+                "RLIMIT_NOFILE={soft} >= recommended {}",
+                limits.max_open_files
+            ),
+            remediation: None,
+        },
+        Some(soft) if soft >= 1024 => DoctorCheckItem {
+            id: "local_nofile".into(),
+            category: "os".into(),
+            status: DoctorCheckStatus::Warn,
+            summary: format!(
+                "RLIMIT_NOFILE={soft} is below zero-knob target {}",
+                limits.max_open_files
+            ),
+            remediation: Some(format!("Raise ulimit -n to >= {}", limits.max_open_files)),
+        },
+        Some(soft) => DoctorCheckItem {
+            id: "local_nofile".into(),
+            category: "os".into(),
+            status: DoctorCheckStatus::Fail,
+            summary: format!("RLIMIT_NOFILE={soft} is critically low (<1024)"),
+            remediation: Some("Increase LimitNOFILE in systemd or container runtime".into()),
+        },
+        None => DoctorCheckItem {
+            id: "local_nofile".into(),
+            category: "os".into(),
+            status: DoctorCheckStatus::Warn,
+            summary: "unable to determine RLIMIT_NOFILE".into(),
+            remediation: None,
+        },
+    };
+    checks.push(nofile_item);
+
+    let ram_status = if limits.effective_ram_bytes >= 512 * 1024 * 1024 {
+        DoctorCheckStatus::Pass
+    } else if limits.effective_ram_bytes > 0 {
+        DoctorCheckStatus::Warn
+    } else {
+        DoctorCheckStatus::Fail
+    };
+    checks.push(DoctorCheckItem {
+        id: "local_memory_cgroup".into(),
+        category: "resources".into(),
+        status: ram_status,
+        summary: format!(
+            "effective_ram={} MiB (cgroup={:?}), page_cache={} MiB, write_buf={} MiB",
+            limits.effective_ram_bytes / (1024 * 1024),
+            host.cgroup_ram_limit_bytes.map(|b| b / (1024 * 1024)),
+            limits.page_cache_bytes / (1024 * 1024),
+            limits.write_buffer_bytes / (1024 * 1024),
+        ),
+        remediation: None,
+    });
+
+    let check_dir = state_dir.map(PathBuf::from).unwrap_or_else(env::temp_dir);
+    let writable = fs::create_dir_all(&check_dir).is_ok() && {
+        let probe = check_dir.join(format!(".gamja-preflight-{}", std::process::id()));
+        let ok = File::create(&probe).is_ok();
+        let _ = fs::remove_file(&probe);
+        ok
+    };
+    checks.push(DoctorCheckItem {
+        id: "local_disk_writable".into(),
+        category: "storage".into(),
+        status: if writable {
+            DoctorCheckStatus::Pass
+        } else {
+            DoctorCheckStatus::Fail
+        },
+        summary: format!(
+            "directory {} writable={writable}, nvme_disks={}",
+            check_dir.display(),
+            host.nvme_disks
+        ),
+        remediation: if writable {
+            None
+        } else {
+            Some("Check directory permissions and mount state".into())
+        },
+    });
+
+    checks.push(DoctorCheckItem {
+        id: "zero_knob_compute".into(),
+        category: "tuning".into(),
+        status: DoctorCheckStatus::Pass,
+        summary: format!(
+            "cores={}, workers={}, io_queues={}, scrub_iops_limit={}",
+            host.cpu_cores, limits.worker_threads, limits.io_queues, limits.scrub_iops_limit
+        ),
+        remediation: None,
+    });
+    checks
+}
+
+fn detect_total_ram_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if kb > 0 {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+        && out.status.success()
+        && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+    {
+        return bytes;
+    }
+    8 * 1024 * 1024 * 1024
+}
+
+fn detect_cgroup_ram_limit(total_ram: u64) -> Option<u64> {
+    for path in [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ] {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let t = raw.trim();
+            if t == "max" {
+                continue;
+            }
+            if let Ok(v) = t.parse::<u64>()
+                && v > 0
+                && v < total_ram.saturating_mul(2)
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn detect_nvme_disks() -> usize {
+    #[cfg(target_os = "linux")]
+    if let Ok(rd) = fs::read_dir("/sys/block") {
+        let count = rd
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                s.starts_with("nvme") || e.path().join("device").exists()
+            })
+            .count();
+        if count > 0 {
+            return count;
+        }
+    }
+    1
+}
+
+fn detect_nofile_limits() -> (Option<u64>, Option<u64>) {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = fs::read_to_string("/proc/self/limits") {
+        for line in raw.lines() {
+            if line.starts_with("Max open files") {
+                let nums: Vec<u64> = line
+                    .split_whitespace()
+                    .filter_map(|w| w.parse::<u64>().ok())
+                    .collect();
+                if nums.len() >= 2 {
+                    return (Some(nums[0]), Some(nums[1]));
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("sh").args(["-c", "ulimit -n"]).output()
+        && out.status.success()
+        && let Ok(soft) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+    {
+        return (Some(soft), Some(soft));
+    }
+    (None, None)
+}
+
+fn detect_hostname() -> String {
+    env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".to_owned())
+}
+
+pub(super) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

@@ -22,11 +22,12 @@ impl Address {
         if b.len() != 24 {
             return Err(Error::Corruption("invalid physical address length".into()));
         }
+        let mut cursor = model::binary::ByteCursor::new(b);
         let address = Self {
-            device: u32::from_be_bytes(b[..4].try_into().unwrap()),
-            segment: u64::from_be_bytes(b[4..12].try_into().unwrap()),
-            generation: u64::from_be_bytes(b[12..20].try_into().unwrap()),
-            offset: u32::from_be_bytes(b[20..].try_into().unwrap()),
+            device: cursor.read_u32_be()?,
+            segment: cursor.read_u64_be()?,
+            generation: cursor.read_u64_be()?,
+            offset: cursor.read_u32_be()?,
         };
         if address.generation == 0 || address.offset as u64 >= crate::SEGMENT_BYTES {
             return Err(Error::Corruption("invalid physical address".into()));

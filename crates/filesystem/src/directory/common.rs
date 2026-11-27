@@ -65,10 +65,8 @@ pub(crate) fn entry(tx: &WriteTransaction, parent: u64, name: &str) -> Result<Op
             if b.len() != 16 {
                 return Err(corrupt("invalid directory entry"));
             }
-            Ok((
-                u64::from_be_bytes(b[..8].try_into().unwrap()),
-                u64::from_be_bytes(b[8..].try_into().unwrap()),
-            ))
+            let mut cursor = ::model::binary::ByteCursor::new(b);
+            Ok((cursor.read_u64_be()?, cursor.read_u64_be()?))
         })
         .transpose()
 }

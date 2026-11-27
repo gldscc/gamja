@@ -120,8 +120,8 @@ impl Lane {
                 }
             })
         });
-        if let Some(reply) = reply {
-            let _ = reply.send(second.expect("claimed follower has an approval outcome"));
+        if let (Some(reply), Some(second)) = (reply, second) {
+            let _ = reply.send(second);
         }
         first
     }

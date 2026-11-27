@@ -59,12 +59,11 @@ pub(crate) const LOCK_LEVEL_PIN_POLICY: u8 = 40;
 const EPOCH_SHARDS: usize = 64;
 
 /// Cache-line-padded per-shard EBR epoch RwLock so hot physical reads never share cache lines.
-#[repr(align(64))]
-pub(crate) struct PaddedEpochShard(pub(crate) parking_lot::RwLock<()>);
+pub(crate) struct PaddedEpochShard(pub(crate) model::CachePadded<parking_lot::RwLock<()>>);
 
 impl Default for PaddedEpochShard {
     fn default() -> Self {
-        Self(parking_lot::RwLock::new(()))
+        Self(model::CachePadded::new(parking_lot::RwLock::new(())))
     }
 }
 

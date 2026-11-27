@@ -184,21 +184,22 @@ impl Policy {
 }
 fn glob(pattern: &str, text: &str) -> bool {
     let (mut p, mut t, mut star, mut checkpoint) = (0, 0, None, 0);
-    while t < text.len() {
+    while let Some(tc) = text[t..].chars().next() {
         let pc = pattern[p..].chars().next();
-        let tc = text[t..].chars().next().unwrap();
-        if pc == Some('?') || pc == Some(tc) {
-            p += pc.unwrap().len_utf8();
+        if let Some(ch) = pc
+            && (ch == '?' || ch == tc)
+        {
+            p += ch.len_utf8();
             t += tc.len_utf8();
         } else if pc == Some('*') {
             star = Some(p);
             p += 1;
             checkpoint = t;
         } else if let Some(position) = star {
-            if checkpoint >= text.len() {
+            let Some(skip) = text[checkpoint..].chars().next() else {
                 return false;
-            }
-            checkpoint += text[checkpoint..].chars().next().unwrap().len_utf8();
+            };
+            checkpoint += skip.len_utf8();
             t = checkpoint;
             p = position + 1;
         } else {

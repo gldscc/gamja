@@ -1,0 +1,258 @@
+use contracts::table::TableId;
+use parking_lot::Mutex;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+use vector::spfresh::{PostingList, PostingListId};
+
+pub(crate) const DEFAULT_COLD_CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) type ColdCacheKey = (TableId, u32, PostingListId, u64);
+
+#[derive(Clone)]
+struct S3CacheEntry {
+    list: Arc<PostingList>,
+    bytes: usize,
+    freq: u8,
+    in_main: bool,
+}
+
+struct S3FifoState {
+    max_bytes: usize,
+    small_bytes: usize,
+    main_bytes: usize,
+    ghost_bytes: usize,
+    entries: HashMap<ColdCacheKey, S3CacheEntry>,
+    small_queue: VecDeque<ColdCacheKey>,
+    main_queue: VecDeque<ColdCacheKey>,
+    ghost_queue: VecDeque<(ColdCacheKey, usize)>,
+    ghost_set: HashSet<ColdCacheKey>,
+}
+
+impl S3FifoState {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            small_bytes: 0,
+            main_bytes: 0,
+            ghost_bytes: 0,
+            entries: HashMap::new(),
+            small_queue: VecDeque::new(),
+            main_queue: VecDeque::new(),
+            ghost_queue: VecDeque::new(),
+            ghost_set: HashSet::new(),
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.small_bytes + self.main_bytes
+    }
+
+    fn small_cap(&self) -> usize {
+        (self.max_bytes / 10).max(1)
+    }
+
+    fn get(&mut self, key: &ColdCacheKey) -> Option<Arc<PostingList>> {
+        let entry = self.entries.get_mut(key)?;
+        entry.freq = entry.freq.saturating_add(1).min(3);
+        Some(Arc::clone(&entry.list))
+    }
+
+    fn insert(&mut self, key: ColdCacheKey, list: Arc<PostingList>, bytes: usize) {
+        if self.max_bytes == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.freq = existing.freq.saturating_add(1).min(3);
+            existing.list = list;
+            return;
+        }
+        while self.total_bytes().saturating_add(bytes) > self.max_bytes {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        if self.ghost_set.remove(&key) {
+            self.main_bytes = self.main_bytes.saturating_add(bytes);
+            self.main_queue.push_back(key);
+            self.entries.insert(
+                key,
+                S3CacheEntry {
+                    list,
+                    bytes,
+                    freq: 0,
+                    in_main: true,
+                },
+            );
+        } else {
+            self.small_bytes = self.small_bytes.saturating_add(bytes);
+            self.small_queue.push_back(key);
+            self.entries.insert(
+                key,
+                S3CacheEntry {
+                    list,
+                    bytes,
+                    freq: 0,
+                    in_main: false,
+                },
+            );
+        }
+    }
+
+    fn evict_one(&mut self) -> bool {
+        let main_cap = self.max_bytes.saturating_sub(self.small_cap());
+        if self.small_bytes > self.small_cap() || self.main_queue.is_empty() {
+            while let Some(k) = self.small_queue.pop_front() {
+                let Some(entry) = self.entries.get_mut(&k) else {
+                    continue;
+                };
+                if entry.in_main {
+                    continue;
+                }
+                if entry.freq > 0 {
+                    entry.freq = 0;
+                    entry.in_main = true;
+                    let b = entry.bytes;
+                    self.small_bytes = self.small_bytes.saturating_sub(b);
+                    self.main_bytes = self.main_bytes.saturating_add(b);
+                    self.main_queue.push_back(k);
+                    if self.main_bytes > main_cap {
+                        return self.evict_from_main();
+                    }
+                    continue;
+                }
+                if let Some(removed) = self.entries.remove(&k) {
+                    self.small_bytes = self.small_bytes.saturating_sub(removed.bytes);
+                    self.push_ghost(k, removed.bytes);
+                    return true;
+                }
+            }
+        }
+        self.evict_from_main()
+    }
+
+    fn evict_from_main(&mut self) -> bool {
+        while let Some(k) = self.main_queue.pop_front() {
+            let Some(entry) = self.entries.get_mut(&k) else {
+                continue;
+            };
+            if entry.freq > 0 {
+                entry.freq -= 1;
+                self.main_queue.push_back(k);
+                continue;
+            }
+            if let Some(removed) = self.entries.remove(&k) {
+                self.main_bytes = self.main_bytes.saturating_sub(removed.bytes);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_ghost(&mut self, key: ColdCacheKey, bytes: usize) {
+        if self.ghost_set.insert(key) {
+            self.ghost_bytes = self.ghost_bytes.saturating_add(bytes);
+            self.ghost_queue.push_back((key, bytes));
+            while self.ghost_bytes > self.max_bytes {
+                if let Some((old_k, old_b)) = self.ghost_queue.pop_front() {
+                    self.ghost_set.remove(&old_k);
+                    self.ghost_bytes = self.ghost_bytes.saturating_sub(old_b);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn invalidate_matching(&mut self, pred: impl Fn(TableId, u32) -> bool) {
+        let Self {
+            small_bytes,
+            main_bytes,
+            ghost_bytes,
+            entries,
+            small_queue,
+            main_queue,
+            ghost_queue,
+            ghost_set,
+            ..
+        } = self;
+        entries.retain(|&(tid, vid, _, _), e| {
+            let keep = !pred(tid, vid);
+            if !keep {
+                if e.in_main {
+                    *main_bytes = main_bytes.saturating_sub(e.bytes);
+                } else {
+                    *small_bytes = small_bytes.saturating_sub(e.bytes);
+                }
+            }
+            keep
+        });
+        small_queue.retain(|&(tid, vid, _, _)| !pred(tid, vid));
+        main_queue.retain(|&(tid, vid, _, _)| !pred(tid, vid));
+        ghost_set.retain(|&(tid, vid, _, _)| !pred(tid, vid));
+        ghost_queue.retain(|&((tid, vid, _, _), b)| {
+            let keep = !pred(tid, vid);
+            if !keep {
+                *ghost_bytes = ghost_bytes.saturating_sub(b);
+            }
+            keep
+        });
+    }
+
+    fn invalidate_index(&mut self, table_id: TableId, vidx_id: u32) {
+        self.invalidate_matching(|tid, vid| tid == table_id && vid == vidx_id);
+    }
+}
+
+/// Bounded S3-FIFO (Small FIFO + Main FIFO + Ghost queue) cache for Cold Tier 2 posting lists.
+pub struct ColdPostingCache {
+    state: Mutex<S3FifoState>,
+}
+
+impl ColdPostingCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(S3FifoState::new(max_bytes)),
+        }
+    }
+
+    pub fn get(&self, key: &ColdCacheKey) -> Option<Arc<PostingList>> {
+        self.state.lock().get(key)
+    }
+
+    pub fn insert(&self, key: ColdCacheKey, list: Arc<PostingList>, approx_bytes: usize) {
+        self.state.lock().insert(key, list, approx_bytes);
+    }
+
+    pub fn invalidate_index(&self, table_id: TableId, vidx_id: u32) {
+        self.state.lock().invalidate_index(table_id, vidx_id);
+    }
+
+    pub fn invalidate_table(&self, table_id: TableId) {
+        self.state
+            .lock()
+            .invalidate_matching(|tid, _| tid == table_id);
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.state.lock().total_bytes()
+    }
+
+    pub fn cached_count(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+}
+
+pub(crate) fn approx_posting_list_mem_bytes(list: &PostingList) -> usize {
+    std::mem::size_of::<PostingList>()
+        + list.centroid.len() * 4
+        + list.record_ids.len() * 24
+        + list
+            .packed_fastscan
+            .iter()
+            .map(|b| vector::FastScanBlock32::block_bytes(b.padded_dim()))
+            .sum::<usize>()
+        + list.rabitq4_metas.len()
+        + list.std_codes.len()
+        + list.std_metas.len()
+}

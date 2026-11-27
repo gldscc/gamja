@@ -420,7 +420,11 @@ pub(crate) fn handle_transact_write(
                 "TransactItem must contain exactly one operation",
             ));
         }
-        let (kind, inner) = e.iter().next().expect("len == 1");
+        let Some((kind, inner)) = e.iter().next() else {
+            return Err(DynamoError::validation(
+                "TransactItem must contain exactly one operation",
+            ));
+        };
         let inner_obj = inner
             .as_object()
             .ok_or_else(|| DynamoError::validation("TransactItem operation must be an object"))?;

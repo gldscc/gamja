@@ -65,15 +65,19 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 return Err(Error::Stale);
             }
             let mut parent_node = directory(&tx, parent)?;
-            let old = entry(&tx, parent, name)?;
-            let current = old.map(|(id, _)| node_in(&tx, id)).transpose()?;
-            check_condition(condition, current.as_ref())?;
-            if current.as_ref().is_some_and(|n| n.attrs.kind != Kind::File) {
+            let existing = entry(&tx, parent, name)?
+                .map(|(id, cookie)| node_in(&tx, id).map(|node| (id, cookie, node)))
+                .transpose()?;
+            check_condition(condition, existing.as_ref().map(|(_, _, n)| n))?;
+            if existing
+                .as_ref()
+                .is_some_and(|(_, _, n)| n.attrs.kind != Kind::File)
+            {
                 return Err(Error::IsDirectory);
             }
-            let ownership = current
+            let ownership = existing
                 .as_ref()
-                .map(|n| (n.attrs.uid, n.attrs.gid, n.attrs.mode));
+                .map(|(_, _, n)| (n.attrs.uid, n.attrs.gid, n.attrs.mode));
             let mut node = node_in(&tx, inode)?;
             if let Some(properties) = properties {
                 let bytes = crate::properties::encode(properties)?;
@@ -81,11 +85,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     .map_err(backend)?
                     .insert(inode, bytes.as_slice())
                     .map_err(backend)?;
-            } else if let Some((old, _)) = old {
-                crate::properties::copy_in(&tx, old, inode)?;
+            } else if let Some((old_id, _, _)) = &existing {
+                crate::properties::copy_in(&tx, *old_id, inode)?;
             }
-            if let Some((old_id, cookie)) = old {
-                let mut old_node = current.unwrap();
+            let old_id = existing.as_ref().map(|(id, _, _)| *id);
+            if let Some((_, cookie, mut old_node)) = existing {
                 old_node.attrs.nlink = old_node
                     .attrs
                     .nlink
@@ -94,7 +98,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 old_node.touch(false)?;
                 save_node(&tx, &old_node)?;
                 erase_entry(&tx, parent, name, cookie)?;
-                let _ = old_id;
             }
             node.parent = parent;
             node.attrs.nlink = 1;
@@ -135,7 +138,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 super::StageOutcome::New(attributes, hash)
             };
             tx.commit().map_err(uncertain)?;
-            if let Some((id, _)) = old {
+            if let Some(id) = old_id {
                 let _inode = self.locks[id as usize % 64]
                     .write()
                     .map_err(|_| Error::Resource)?;

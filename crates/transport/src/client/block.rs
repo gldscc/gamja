@@ -367,7 +367,7 @@ impl BlockImport for BlockAdminClient {
                 .map(|_| {
                     Ok(RelocationRow {
                         index: d.u64()?,
-                        digest: d.take(32)?.try_into().unwrap(),
+                        digest: model::binary::read_bytes(d.take(32)?)?,
                     })
                 })
                 .collect()

@@ -11,8 +11,11 @@ pub(crate) use types::ControllerTlsMaterial;
 pub use types::{ConsensusRole, ProposeError};
 
 use crate::{
-    autopilot_ctrl::EventRing, config::ControllerConfig, hooks_ctrl::ControllerHooks,
-    liveness::LivenessLeaseTable, store::ControllerStore,
+    autopilot_ctrl::EventRing,
+    config::{ControllerConfig, ControllerPeerConfig},
+    hooks_ctrl::ControllerHooks,
+    liveness::LivenessLeaseTable,
+    store::ControllerStore,
 };
 use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
@@ -32,8 +35,10 @@ use zeroize::Zeroizing;
 /// Thread-safe Raft-lite consensus & quorum replication coordinator for `gamja-controller`.
 pub struct ConsensusEngine {
     pub(in crate::consensus) config: ControllerConfig,
+    pub(in crate::consensus) advertise_addr: Arc<str>,
+    pub(in crate::consensus) peers: Arc<[Arc<ControllerPeerConfig>]>,
     pub(in crate::consensus) store: Arc<ControllerStore>,
-    pub(in crate::consensus) tls: ControllerTlsMaterial,
+    pub(in crate::consensus) tls: Arc<ControllerTlsMaterial>,
     pub(in crate::consensus) state: Mutex<ConsensusState>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
@@ -77,8 +82,11 @@ impl ConsensusEngine {
         } else {
             ConsensusRole::Follower
         };
+        let advertise_addr: Arc<str> = Arc::from(config.advertise_addr.as_str());
+        let peers: Arc<[Arc<ControllerPeerConfig>]> =
+            config.peers.iter().cloned().map(Arc::new).collect();
         let (leader_id, leader_addr) = if is_single {
-            (Some(config.replica_id), Some(config.advertise_addr.clone()))
+            (Some(config.replica_id), Some(Arc::clone(&advertise_addr)))
         } else {
             (None, None)
         };
@@ -96,12 +104,14 @@ impl ConsensusEngine {
 
         let engine = Arc::new(Self {
             config,
+            advertise_addr,
+            peers,
             store,
-            tls: ControllerTlsMaterial {
+            tls: Arc::new(ControllerTlsMaterial {
                 ca_pem,
                 cert_pem,
                 key_pem,
-            },
+            }),
             state: Mutex::new(ConsensusState {
                 role: initial_role,
                 current_term: meta.current_term,
@@ -216,7 +226,7 @@ impl ConsensusEngine {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         LeaderRedirect {
             leader_id: st.leader_id,
-            leader_addr: st.leader_addr.clone(),
+            leader_addr: st.leader_addr.as_deref().map(str::to_owned),
             term: AuthorityTerm(st.current_term),
             message: message.to_owned(),
         }
@@ -254,7 +264,7 @@ impl ConsensusEngine {
         &self,
         higher_term: u64,
         leader_id: Option<ReplicaId>,
-        leader_addr: Option<String>,
+        leader_addr: Option<Arc<str>>,
     ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if higher_term > st.current_term {

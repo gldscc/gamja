@@ -45,10 +45,10 @@ impl Authority {
                 let mut r = text(status, "WebDAV request denied");
                 if status == 401 {
                     r.headers_mut().insert(
-                        "www-authenticate",
-                        "Basic realm=\"Gamja WebDAV (OIDC token)\", charset=\"UTF-8\""
-                            .parse()
-                            .unwrap(),
+                        http::header::WWW_AUTHENTICATE,
+                        http::HeaderValue::from_static(
+                            "Basic realm=\"Gamja WebDAV (OIDC token)\", charset=\"UTF-8\"",
+                        ),
                     );
                 }
                 storage::transfer::boxed(r)

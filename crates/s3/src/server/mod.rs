@@ -561,24 +561,29 @@ fn report_cleanup(result: std::result::Result<S3Result<usize>, tokio::task::Join
     }
 }
 
+fn static_xml_error(status: http::StatusCode, body: &'static str) -> http::Response<Body> {
+    let mut response = http::Response::new(Body::from(bytes::Bytes::from_static(body.as_bytes())));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/xml"),
+    );
+    response.headers_mut().insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("close"),
+    );
+    response
+}
+
 fn overload() -> http::Response<Body> {
-    http::Response::builder()
-        .status(503)
-        .header("content-type", "application/xml")
-        .header("connection", "close")
-        .body(Body::from(
-            "<Error><Code>SlowDown</Code><Message>Request capacity exceeded</Message></Error>"
-                .to_owned(),
-        ))
-        .unwrap()
+    static_xml_error(
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        "<Error><Code>SlowDown</Code><Message>Request capacity exceeded</Message></Error>",
+    )
 }
 fn timeout_response() -> http::Response<Body> {
-    http::Response::builder()
-        .status(408)
-        .header("content-type", "application/xml")
-        .header("connection", "close")
-        .body(Body::from(
-            "<Error><Code>RequestTimeout</Code></Error>".to_owned(),
-        ))
-        .unwrap()
+    static_xml_error(
+        http::StatusCode::REQUEST_TIMEOUT,
+        "<Error><Code>RequestTimeout</Code></Error>",
+    )
 }

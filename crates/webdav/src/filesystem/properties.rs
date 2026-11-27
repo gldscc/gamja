@@ -64,7 +64,7 @@ impl Files {
             })
             .await
             .map_err(|e| error(&self.0, e))?;
-        *self.0.published.lock().unwrap() = Some(modified);
+        self.0.set_published(modified);
         Ok(patch
             .into_iter()
             .map(|(_, p)| (http::StatusCode::OK, p))

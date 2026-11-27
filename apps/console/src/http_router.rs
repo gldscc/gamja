@@ -7,6 +7,7 @@
 //! loopback listener.
 
 use crate::{
+    admin::authorize_admin_http,
     autopilot_service::{AskRequest, AutopilotService, RejectRequest, TicketIngestPayload},
     config::ConsoleConfig,
     ops_proxy::{HookTestRequest, OpsProxyService},
@@ -17,7 +18,7 @@ use contracts::{
     events::HookUpsertRequest,
     ops::{IlmPolicy, RollupWindow, SnapshotSchedule, TenantQuota},
 };
-use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::{Frame, Incoming},
@@ -198,32 +199,9 @@ impl RouterState {
         let method = req.method().clone();
         let query = req.uri().query().unwrap_or("").to_owned();
         let headers = req.headers().clone();
-
-        if method == Method::POST {
-            let origin = headers
-                .get("origin")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if origin != self.cfg.public_origin {
-                return Err(Error::Unauthorized);
-            }
-        }
-
-        let cookie = request_cookie(&headers, "gamja_session").unwrap_or_default();
-        let session = self.authority.console_session(&cookie).await?;
-        if !session.is_admin {
-            return Err(Error::Unauthorized);
-        }
-
-        if method == Method::POST {
-            let csrf = headers
-                .get("x-csrf-token")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !ct_eq(csrf.as_bytes(), session.csrf_token.as_bytes()) {
-                return Err(Error::Unauthorized);
-            }
-        }
+        let session =
+            authorize_admin_http(&self.authority, &method, &headers, &self.cfg.public_origin)
+                .await?;
 
         if method == Method::GET && path == "/console/api/events/stream" {
             return self.handle_sse(&query).await;
@@ -434,11 +412,13 @@ impl RouterState {
         let stream = ReceiverFrameStream { rx };
         let mut resp = Response::new(BoxBody::new(stream));
         resp.headers_mut().insert(
-            "content-type",
-            "text/event-stream; charset=utf-8".parse().unwrap(),
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
         );
-        resp.headers_mut()
-            .insert("cache-control", "no-store".parse().unwrap());
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
         apply_security_headers(&mut resp);
         Ok(resp)
     }
@@ -546,58 +526,34 @@ fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
     map
 }
 
-fn request_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    let raw = headers.get("cookie")?.to_str().ok()?;
-    if raw.len() > 2048 {
-        return None;
-    }
-    let mut found = None;
-    for part in raw.split(';') {
-        if let Some((k, v)) = part.trim().split_once('=')
-            && k == name
-        {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(v.to_owned());
-        }
-    }
-    found
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn json_response(val: &serde_json::Value) -> Result<Response<BoxBody>> {
     let encoded = serde_json::to_vec(val).map_err(|e| Error::Backend(Box::new(e)))?;
     let mut resp = Response::new(BoxBody::new(Full::new(Bytes::from(encoded))));
     resp.headers_mut().insert(
-        "content-type",
-        "application/json; charset=utf-8".parse().unwrap(),
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    resp.headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
     apply_security_headers(&mut resp);
     Ok(resp)
 }
 
 fn boxed_text(status: u16, msg: &str) -> Response<BoxBody> {
-    let mut resp = Response::builder()
-        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .header("content-type", "text/plain; charset=utf-8")
-        .header("cache-control", "no-store")
-        .body(BoxBody::new(Full::new(Bytes::copy_from_slice(
-            msg.as_bytes(),
-        ))))
-        .unwrap();
+    let mut resp = Response::new(BoxBody::new(Full::new(Bytes::copy_from_slice(
+        msg.as_bytes(),
+    ))));
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
     apply_security_headers(&mut resp);
     resp
 }
@@ -630,8 +586,8 @@ fn apply_security_headers<B>(response: &mut Response<B>) {
         ("x-frame-options", "DENY"),
     ] {
         response.headers_mut().insert(
-            http::header::HeaderName::from_static(name),
-            value.parse().unwrap(),
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
         );
     }
 }

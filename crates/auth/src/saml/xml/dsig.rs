@@ -1,0 +1,230 @@
+use super::{Element, c14n::canonicalize_exc_c14n};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use model::{Error, Result};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug)]
+pub(crate) enum PublicKeyAlgorithm {
+    RsaSha256,
+    EcdsaP256Sha256,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CertPublicKey {
+    pub alg: PublicKeyAlgorithm,
+    pub key_bytes: Vec<u8>,
+}
+
+/// Extract public key bytes (`RSAPublicKey` DER or uncompressed P-256 point) from X.509 PEM cert.
+pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
+    let start_marker = "-----BEGIN CERTIFICATE-----";
+    let end_marker = "-----END CERTIFICATE-----";
+    let start = pem
+        .find(start_marker)
+        .ok_or(Error::InvalidArgument("missing PEM certificate header"))?;
+    let body_start = start + start_marker.len();
+    let end = pem[body_start..]
+        .find(end_marker)
+        .ok_or(Error::InvalidArgument("missing PEM certificate footer"))?;
+    let b64: String = pem[body_start..body_start + end]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if b64.is_empty() || b64.len() > 32 * 1024 {
+        return Err(Error::InvalidArgument("invalid PEM certificate size"));
+    }
+    let der = STANDARD
+        .decode(b64)
+        .map_err(|_| Error::InvalidArgument("invalid base64 certificate"))?;
+    let (_, cert_body) = der_tlv(&der, 0x30)?;
+    let (_, tbs_body) = der_tlv(cert_body, 0x30)?;
+    let mut rest = tbs_body;
+    if rest.first() == Some(&0xA0) {
+        let (after, _) = der_any(rest)?;
+        rest = after;
+    }
+    for _ in 0..5 {
+        let (after, _) = der_any(rest)?;
+        rest = after;
+    }
+    let (_, spki_body) = der_tlv(rest, 0x30)?;
+    let (spki_rest, alg_body) = der_tlv(spki_body, 0x30)?;
+    let (_, oid_bytes) = der_tlv(alg_body, 0x06)?;
+    let (_, bit_string) = der_tlv(spki_rest, 0x03)?;
+    if bit_string.is_empty() || bit_string[0] != 0 {
+        return Err(Error::InvalidArgument("invalid SPKI bit string"));
+    }
+    let key_bytes = bit_string[1..].to_vec();
+    // OID 1.2.840.113549.1.1.1 (rsaEncryption)
+    const RSA_OID: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+    // OID 1.2.840.10045.2.1 (ecPublicKey)
+    const EC_OID: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    let alg = if oid_bytes == RSA_OID {
+        PublicKeyAlgorithm::RsaSha256
+    } else if oid_bytes == EC_OID {
+        PublicKeyAlgorithm::EcdsaP256Sha256
+    } else {
+        return Err(Error::InvalidArgument(
+            "unsupported SAML certificate key algorithm (use RSA or P-256)",
+        ));
+    };
+    Ok(CertPublicKey { alg, key_bytes })
+}
+
+fn der_any(input: &[u8]) -> Result<(&[u8], &[u8])> {
+    if input.len() < 2 {
+        return Err(Error::InvalidArgument("truncated DER element"));
+    }
+    der_tlv(input, input[0])
+}
+
+fn der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8])> {
+    if input.len() < 2 || input[0] != expected_tag {
+        return Err(Error::InvalidArgument("unexpected DER tag"));
+    }
+    let first_len = input[1];
+    let (len, offset) = if first_len & 0x80 == 0 {
+        (first_len as usize, 2usize)
+    } else {
+        let count = (first_len & 0x7F) as usize;
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return Err(Error::InvalidArgument("invalid DER length"));
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + count] {
+            len = (len << 8) | b as usize;
+        }
+        (len, 2 + count)
+    };
+    let end = offset
+        .checked_add(len)
+        .filter(|e| *e <= input.len())
+        .ok_or(Error::InvalidArgument("truncated DER payload"))?;
+    Ok((&input[end..], &input[offset..end]))
+}
+
+/// Verify enveloped XMLDSig signature on either an Assertion or an enclosing Response.
+pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) -> Result<()> {
+    let signature = target.find_local("Signature").ok_or(Error::Unauthorized)?;
+    let signed_info = signature
+        .find_local("SignedInfo")
+        .ok_or(Error::Unauthorized)?;
+    let sig_method = signed_info
+        .find_local("SignatureMethod")
+        .and_then(|el| el.attr("Algorithm"))
+        .ok_or(Error::Unauthorized)?;
+    let reference = signed_info
+        .find_local("Reference")
+        .ok_or(Error::Unauthorized)?;
+    let uri = reference.attr("URI").ok_or(Error::Unauthorized)?;
+    let target_id = target.attr("ID").ok_or(Error::Unauthorized)?;
+    if uri != format!("#{target_id}") {
+        return Err(Error::Unauthorized);
+    }
+
+    let mut inclusive_prefixes = BTreeSet::new();
+    let mut enveloped_ok = false;
+    if let Some(transforms) = reference.find_local("Transforms") {
+        for t in transforms.children_elements() {
+            if t.local == "Transform" {
+                let alg = t.attr("Algorithm").unwrap_or("");
+                if alg == "http://www.w3.org/2000/09/xmldsig#enveloped-signature" {
+                    enveloped_ok = true;
+                } else if alg == "http://www.w3.org/2001/10/xml-exc-c14n#"
+                    && let Some(inc) = t.find_local("InclusiveNamespaces")
+                    && let Some(list) = inc.attr("PrefixList")
+                {
+                    for p in list.split_whitespace() {
+                        inclusive_prefixes.insert(if p == "#default" {
+                            String::new()
+                        } else {
+                            p.to_owned()
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !enveloped_ok {
+        return Err(Error::Unauthorized);
+    }
+
+    let digest_alg = reference
+        .find_local("DigestMethod")
+        .and_then(|el| el.attr("Algorithm"))
+        .ok_or(Error::Unauthorized)?;
+    if digest_alg != "http://www.w3.org/2001/04/xmlenc#sha256" {
+        return Err(Error::Unauthorized);
+    }
+    let expected_digest_b64: String = reference
+        .find_local("DigestValue")
+        .ok_or(Error::Unauthorized)?
+        .text()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let expected_digest = STANDARD
+        .decode(expected_digest_b64)
+        .map_err(|_| Error::Unauthorized)?;
+
+    let c14n_target = canonicalize_exc_c14n(target, true, &inclusive_prefixes);
+    let actual_digest = Sha256::digest(c14n_target.as_bytes());
+    if expected_digest.len() != actual_digest.len()
+        || !constant_time_eq(&expected_digest, actual_digest.as_slice())
+    {
+        return Err(Error::Unauthorized);
+    }
+
+    let mut si_prefixes = BTreeSet::new();
+    if let Some(c14n) = signed_info.find_local("CanonicalizationMethod")
+        && let Some(inc) = c14n.find_local("InclusiveNamespaces")
+        && let Some(list) = inc.attr("PrefixList")
+    {
+        for p in list.split_whitespace() {
+            si_prefixes.insert(if p == "#default" {
+                String::new()
+            } else {
+                p.to_owned()
+            });
+        }
+    }
+    let c14n_signed_info = canonicalize_exc_c14n(signed_info, false, &si_prefixes);
+
+    let sig_b64: String = signature
+        .find_local("SignatureValue")
+        .ok_or(Error::Unauthorized)?
+        .text()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let sig_bytes = STANDARD.decode(sig_b64).map_err(|_| Error::Unauthorized)?;
+
+    let verifier_alg: &dyn ring::signature::VerificationAlgorithm =
+        match (&cert_key.alg, sig_method) {
+            (
+                PublicKeyAlgorithm::RsaSha256,
+                "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            ) => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            (
+                PublicKeyAlgorithm::EcdsaP256Sha256,
+                "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
+            ) => &ring::signature::ECDSA_P256_SHA256_ASN1,
+            _ => return Err(Error::Unauthorized),
+        };
+    let pub_key = ring::signature::UnparsedPublicKey::new(verifier_alg, &cert_key.key_bytes);
+    pub_key
+        .verify(c14n_signed_info.as_bytes(), &sig_bytes)
+        .map_err(|_| Error::Unauthorized)
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

@@ -1,5 +1,8 @@
 use super::*;
-use crate::state::Open;
+use crate::{
+    filesystem::SetAttributes,
+    state::{Open, OwnerKey},
+};
 
 pub(super) fn execute(
     op: u32,
@@ -11,12 +14,8 @@ pub(super) fn execute(
     config: &Config,
 ) -> OpResult {
     let start = input.position();
-    let sequence = if op == 18 || op == 4 {
-        Some(input.u32()?)
-    } else {
-        None
-    };
     if op == 18 {
+        let sequence = input.u32()?;
         let access_bits = input.u32()?;
         let deny = input.u32()?;
         let client = input.u64()?;
@@ -32,7 +31,7 @@ pub(super) fn execute(
                         create = Some((mode, bits, set, None));
                     }
                     2 => {
-                        let verifier = input.fixed(8)?.try_into().unwrap();
+                        let verifier = input.array::<8>()?;
                         create = Some((mode, 0, SetAttributes::default(), Some(verifier)));
                     }
                     _ => return Err(BADXDR.into()),
@@ -78,7 +77,7 @@ pub(super) fn execute(
         return sequenced(
             state,
             key.clone(),
-            sequence.unwrap(),
+            sequence,
             digest,
             current,
             None,
@@ -180,7 +179,7 @@ pub(super) fn execute(
                     .find(|(_, open)| open.inode == target.inode && open.owner == key)
                     .map(|(token, _)| *token);
                 let token = if let Some(token) = existing {
-                    let open = state.opens.get_mut(&token).unwrap();
+                    let open = state.opens.get_mut(&token).ok_or(NfsError(BAD_STATEID))?;
                     open.access |= access_bits;
                     open.deny |= deny;
                     open.sequence = open.sequence.wrapping_add(1);
@@ -207,7 +206,11 @@ pub(super) fn execute(
                     token
                 };
                 if claim == 1 {
-                    state.owners.get_mut(&key).unwrap().confirmed = true;
+                    state
+                        .owners
+                        .get_mut(&key)
+                        .ok_or(NfsError(SERVERFAULT))?
+                        .confirmed = true;
                 }
                 let mut out = Encoder::default();
                 state
@@ -221,10 +224,11 @@ pub(super) fn execute(
             },
         );
     }
-    let id = StateId::decode(input)?;
-    let sequence = match sequence {
-        Some(sequence) => sequence,
-        None => input.u32()?,
+    let (id, sequence) = if op == 4 {
+        let sequence = input.u32()?;
+        (StateId::decode(input)?, sequence)
+    } else {
+        (StateId::decode(input)?, input.u32()?)
     };
     let access_bits = if op == 21 {
         Some((input.u32()?, input.u32()?))
@@ -258,10 +262,14 @@ pub(super) fn execute(
                     if open.confirmed {
                         return Err(BAD_STATEID.into());
                     }
-                    let open = state.opens.get_mut(&token).unwrap();
+                    let open = state.opens.get_mut(&token).ok_or(NfsError(BAD_STATEID))?;
                     open.confirmed = true;
                     open.sequence = open.sequence.wrapping_add(1);
-                    state.owners.get_mut(&key).unwrap().confirmed = true;
+                    state
+                        .owners
+                        .get_mut(&key)
+                        .ok_or(NfsError(SERVERFAULT))?
+                        .confirmed = true;
                     let mut out = Encoder::default();
                     state
                         .stateid(token, state.opens[&token].sequence)
@@ -269,12 +277,12 @@ pub(super) fn execute(
                     Ok(out)
                 }
                 21 => {
-                    let (access_bits, deny) = access_bits.unwrap();
+                    let (access_bits, deny) = access_bits.ok_or(NfsError(SERVERFAULT))?;
                     if access_bits == 0 || access_bits & !open.access != 0 || deny & !open.deny != 0
                     {
                         return Err(INVAL.into());
                     }
-                    let open = state.opens.get_mut(&token).unwrap();
+                    let open = state.opens.get_mut(&token).ok_or(NfsError(BAD_STATEID))?;
                     open.access = access_bits;
                     open.deny = deny;
                     open.sequence = open.sequence.wrapping_add(1);

@@ -63,9 +63,7 @@ pub fn visit_live_receipts(
                 ));
             }
             read_registration(Some(value.as_slice()))?;
-            let dataset = DatasetId(u64::from_be_bytes(
-                key[CATALOGUE.len()..].try_into().unwrap(),
-            ));
+            let dataset = DatasetId(model::binary::read_u64_be(&key[CATALOGUE.len()..])?);
             if dataset == crate::SYSTEM_DATASET {
                 return Err(Error::Corruption(
                     "filesystem catalogue uses reserved protocol dataset".into(),
@@ -85,7 +83,10 @@ pub fn visit_live_receipts(
                 })
             })?;
         }
-        cursor = source.retain_bytes(&page.entries.last().unwrap().0)?;
+        let Some(last) = page.entries.last() else {
+            break;
+        };
+        cursor = source.retain_bytes(&last.0)?;
         if page.next_cursor.is_none() {
             break;
         }

@@ -266,7 +266,10 @@ impl Runtime {
                                 .zip(frame_storage[..survivor_count].iter_mut())
                             {
                                 let batch_index = survivor_indices[s_idx];
-                                match stage_slot.as_mut().expect("prepared survivor stage") {
+                                let Some(stage) = stage_slot.as_mut() else {
+                                    continue;
+                                };
+                                match stage {
                                     PreparedStage::Block(stage) => {
                                         let (epoch, encoded, body) = stage.batch_parts();
                                         let frames: &[&[u8]] = if body.is_empty() {
@@ -344,7 +347,12 @@ impl Runtime {
                                     |s_idx: usize,
                                      payload: volume::journal::approval::Payload<'_>,
                                      record: &volume::journal::Record| {
-                                        match contexts[s_idx].as_mut().expect("survivor context") {
+                                        let Some(ctx) = contexts[s_idx].as_mut() else {
+                                            return Err(Error::OutcomeUnknown(
+                                                "missing survivor context".into(),
+                                            ));
+                                        };
+                                        match ctx {
                                             PreparedContext::Block(_, ctx) => {
                                                 ctx.project(&shared.block, payload, record)
                                             }
@@ -427,20 +435,22 @@ impl Runtime {
                                     for (s_idx, &batch_index) in
                                         survivor_indices[..survivor_count].iter().enumerate()
                                     {
-                                        let outcome = match contexts[s_idx]
-                                            .take()
-                                            .expect("committed survivor context")
-                                        {
-                                            PreparedContext::Block(owner, ctx) => {
+                                        let outcome = match contexts[s_idx].take() {
+                                            Some(PreparedContext::Block(owner, ctx)) => {
                                                 ctx.record_access(&owner);
                                                 Ok(Outcome::Complete)
                                             }
-                                            PreparedContext::Files(_)
-                                            | PreparedContext::Manifest(_)
-                                            | PreparedContext::TableKv(_) => Ok(Outcome::Complete),
-                                            PreparedContext::Put(mut ctx) => ctx
+                                            Some(
+                                                PreparedContext::Files(_)
+                                                | PreparedContext::Manifest(_)
+                                                | PreparedContext::TableKv(_),
+                                            ) => Ok(Outcome::Complete),
+                                            Some(PreparedContext::Put(mut ctx)) => ctx
                                                 .take_object()
                                                 .map(|object| Outcome::Object(Box::new(object))),
+                                            None => Err(Error::OutcomeUnknown(
+                                                "missing committed survivor context".into(),
+                                            )),
                                         };
                                         outcomes[batch_index] = Some(outcome);
                                     }
@@ -453,9 +463,9 @@ impl Runtime {
                                 }
                             }
                         } else if survivor_count != 0 {
-                            let fence_error = publication
-                                .healthy()
-                                .expect_err("publication already fenced");
+                            let fence_error = publication.healthy().err().unwrap_or_else(|| {
+                                Error::OutcomeUnknown("approval publication is fenced".into())
+                            });
                             for &batch_index in &survivor_indices[..survivor_count] {
                                 outcomes[batch_index] =
                                     Some(Err(replicate_batch_error(&fence_error)));
@@ -464,7 +474,9 @@ impl Runtime {
 
                         let mut batch_outcomes = BatchOutcomes::new();
                         for idx in 0..count {
-                            let receipt = receipts[idx].expect("batch item receipt");
+                            let Some(receipt) = receipts[idx] else {
+                                continue;
+                            };
                             let outcome = outcomes[idx].take().unwrap_or_else(|| {
                                 Err(Error::OutcomeUnknown(
                                     "approval batch item did not settle".into(),

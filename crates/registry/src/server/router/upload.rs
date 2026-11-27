@@ -175,7 +175,10 @@ async fn append_or_finish(
         })
         .await?;
     if value.phase == "complete" {
-        let digest = value.digest.as_ref().unwrap();
+        let digest = value
+            .digest
+            .as_deref()
+            .ok_or_else(|| Error::new(500, "UNKNOWN", "completed upload missing digest"))?;
         let mut response = upload_reply(gateway, &value, 201);
         wire::header(
             &mut response,

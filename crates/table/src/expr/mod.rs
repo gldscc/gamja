@@ -1,6 +1,7 @@
 //! DynamoDB-compatible expression compiler and zero-copy evaluator.
 
 pub mod ast;
+mod decimal;
 pub mod eval;
 pub mod lexer;
 pub mod parser;

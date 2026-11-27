@@ -47,12 +47,12 @@ pub(crate) fn encode(e: &mut Encoder, access: Access) {
 
 pub(crate) fn decode(d: &mut Decoder<'_>) -> Result<Access> {
     let access = Access {
-        volume: VolumeId(d.take(16)?.try_into().unwrap()),
+        volume: VolumeId(model::binary::read_bytes(d.take(16)?)?),
         shard: ShardId(d.u32()?),
         owner_epoch: OwnerEpoch(d.u64()?),
         attachment: Attachment {
             generation: d.u64()?,
-            writer: d.take(16)?.try_into().unwrap(),
+            writer: model::binary::read_bytes(d.take(16)?)?,
         },
     };
     access.volume.validate()?;
@@ -78,11 +78,11 @@ pub(crate) fn decode_import(
     Ok(RelocationImport {
         volume,
         epoch,
-        source_pool: d.take(16)?.try_into().unwrap(),
+        source_pool: model::binary::read_bytes(d.take(16)?)?,
         bytes: d.u64()?,
         attachment: Attachment {
             generation: d.u64()?,
-            writer: d.take(16)?.try_into().unwrap(),
+            writer: model::binary::read_bytes(d.take(16)?)?,
         },
     })
 }

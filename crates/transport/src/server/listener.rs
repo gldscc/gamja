@@ -449,29 +449,29 @@ fn start_multiplex_internal_opts(
                 let result = loop {
                     tokio::select! {
                         _ = &mut stopped => break Ok(()),
-                        _ = async { state.block_checkpoint.as_ref().unwrap().notified().await },
+                        _ = opt_notified(state.block_checkpoint.as_deref()),
                             if state.block_checkpoint.is_some() && background.is_none() => {
                                 background = block::start_checkpoint(&state);
                             }
-                        _ = async { checkpoint_timer.as_mut().unwrap().tick().await },
+                        _ = opt_tick(checkpoint_timer.as_mut()),
                             if checkpoint_timer.is_some() && background.is_none() => {
                                 background = block::start_checkpoint(&state);
                             }
-                        _ = async { state.attachment_recovery.as_ref().unwrap().notified().await },
+                        _ = opt_notified(state.attachment_recovery.as_deref()),
                             if state.attachment_recovery.is_some() && background.is_none() => {
                                 background = block::start_attachment_recovery(&state);
                             }
-                        _ = async { lease_prune_timer.as_mut().unwrap().tick().await },
+                        _ = opt_tick(lease_prune_timer.as_mut()),
                             if lease_prune_timer.is_some() => {
                                 state.catalog_leases.prune_expired();
                             }
-                        done = async { background.as_mut().unwrap().await }, if background.is_some() => {
+                        Some(done) = opt_join(background.as_mut()), if background.is_some() => {
                             background = None;
                             if let Err(error) = block::background_result(done) {
                                 break Err(error);
                             }
                         }
-                        incoming_quic = async { quic_endpoint.as_ref().unwrap().accept().await },
+                        incoming_quic = opt_accept_quic(quic_endpoint.as_ref()),
                             if quic_endpoint.is_some() => {
                                 while tasks.try_join_next().is_some() {}
                                 let Some(incoming) = incoming_quic else { continue; };
@@ -566,4 +566,36 @@ fn start_multiplex_internal_opts(
         stop: Some(stop),
         thread: Some(thread),
     })
+}
+
+async fn opt_notified(notify: Option<&tokio::sync::Notify>) {
+    match notify {
+        Some(n) => n.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn opt_tick(interval: Option<&mut tokio::time::Interval>) {
+    match interval {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn opt_join<T>(
+    handle: Option<&mut tokio::task::JoinHandle<T>>,
+) -> Option<std::result::Result<T, tokio::task::JoinError>> {
+    match handle {
+        Some(h) => Some(h.await),
+        None => std::future::pending().await,
+    }
+}
+
+async fn opt_accept_quic(endpoint: Option<&quinn::Endpoint>) -> Option<quinn::Incoming> {
+    match endpoint {
+        Some(ep) => ep.accept().await,
+        None => std::future::pending().await,
+    }
 }

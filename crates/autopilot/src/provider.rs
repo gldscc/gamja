@@ -25,6 +25,68 @@ impl ModelTier {
     }
 }
 
+/// Strategy trait encapsulating provider-specific endpoint and HTTP header decoration.
+pub trait ProviderStrategy: Send + Sync {
+    fn endpoint(&self, cfg: &AutopilotConfig) -> String {
+        format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'))
+    }
+
+    fn decorate_request(
+        &self,
+        req: reqwest::RequestBuilder,
+        cfg: &AutopilotConfig,
+    ) -> reqwest::RequestBuilder {
+        if let Some(api_key) = &cfg.api_key
+            && !api_key.is_empty()
+        {
+            return req.bearer_auth(api_key.expose_secret());
+        }
+        req
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OpenRouterStrategy;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OpenAiCompatStrategy;
+
+static OPENROUTER_STRATEGY: OpenRouterStrategy = OpenRouterStrategy;
+static OPENAI_COMPAT_STRATEGY: OpenAiCompatStrategy = OpenAiCompatStrategy;
+
+impl ProviderStrategy for OpenRouterStrategy {
+    fn decorate_request(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        cfg: &AutopilotConfig,
+    ) -> reqwest::RequestBuilder {
+        if let Some(api_key) = &cfg.api_key
+            && !api_key.is_empty()
+        {
+            req = req.bearer_auth(api_key.expose_secret());
+        }
+        if let Some(referer) = &cfg.http_referer {
+            req = req.header("HTTP-Referer", referer);
+        }
+        if let Some(title) = &cfg.x_title {
+            req = req.header("X-Title", title);
+        }
+        req
+    }
+}
+
+impl ProviderStrategy for OpenAiCompatStrategy {}
+
+impl LlmProvider {
+    /// Resolve the [`ProviderStrategy`] implementation for this configured provider.
+    pub fn strategy(self) -> &'static dyn ProviderStrategy {
+        match self {
+            Self::OpenRouter => &OPENROUTER_STRATEGY,
+            Self::OpenAiCompat => &OPENAI_COMPAT_STRATEGY,
+        }
+    }
+}
+
 /// Chat message matching OpenAI/OpenRouter chat-completions schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -101,6 +163,16 @@ pub struct ChatCompletionRequest {
     pub tools: Vec<ToolDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BorrowedChatCompletionRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    #[serde(skip_serializing_if = "<[ToolDefinition]>::is_empty")]
+    tools: &'a [ToolDefinition],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -193,11 +265,11 @@ impl LlmClient {
             .map(|m| scrub_message(m, &mut total_report))
             .collect();
 
-        let req_payload = ChatCompletionRequest {
-            model: tier.model_name(&self.config).to_owned(),
-            messages: scrubbed_messages,
-            tools: tools.to_vec(),
-            tool_choice: (!tools.is_empty()).then(|| "auto".to_owned()),
+        let req_payload = BorrowedChatCompletionRequest {
+            model: tier.model_name(&self.config),
+            messages: &scrubbed_messages,
+            tools,
+            tool_choice: (!tools.is_empty()).then_some("auto"),
         };
 
         let raw_json =
@@ -205,25 +277,9 @@ impl LlmClient {
         let (final_json, pass2_report) = scrub_json_value(&raw_json);
         total_report.merge(&pass2_report);
 
-        let endpoint = format!(
-            "{}/chat/completions",
-            self.config.base_url.trim_end_matches('/')
-        );
-        let mut req = http.post(&endpoint).json(&final_json);
-
-        if let Some(api_key) = &self.config.api_key
-            && !api_key.is_empty()
-        {
-            req = req.bearer_auth(api_key.expose_secret());
-        }
-        if self.config.provider == LlmProvider::OpenRouter {
-            if let Some(referer) = &self.config.http_referer {
-                req = req.header("HTTP-Referer", referer);
-            }
-            if let Some(title) = &self.config.x_title {
-                req = req.header("X-Title", title);
-            }
-        }
+        let strategy = self.config.provider.strategy();
+        let endpoint = strategy.endpoint(&self.config);
+        let req = strategy.decorate_request(http.post(&endpoint).json(&final_json), &self.config);
 
         let resp = req
             .send()

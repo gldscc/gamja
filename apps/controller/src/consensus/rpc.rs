@@ -10,7 +10,7 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 impl ConsensusEngine {
     // -----------------------------------------------------------------------
@@ -83,7 +83,7 @@ impl ConsensusEngine {
             st.current_term = meta.current_term;
             st.role = ConsensusRole::Follower;
             st.leader_id = Some(req.leader);
-            st.leader_addr = Some(req.leader_addr);
+            st.leader_addr = Some(Arc::from(req.leader_addr.as_str()));
             let now = Instant::now();
             st.last_leader_contact = now;
             st.election_deadline = now + random_election_timeout(&self.config);
@@ -122,11 +122,10 @@ impl QuorumReplica for ConsensusEngine {
         if let ReplicateReply::Accepted { term, .. } = reply {
             let now = Instant::now();
             let leader_addr = self
-                .config
                 .peers
                 .iter()
                 .find(|p| p.replica_id == batch.leader)
-                .map(|p| p.addr.clone());
+                .map(|p| Arc::from(p.addr.as_str()));
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if term.0 >= st.current_term {
                 st.current_term = term.0;

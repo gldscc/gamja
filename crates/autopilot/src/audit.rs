@@ -136,6 +136,7 @@ impl AuditLog {
             &status,
             &prev_hash,
         );
+        let idx = self.entries.len();
         self.entries.push(AuditEntry {
             seq,
             timestamp_ms,
@@ -146,7 +147,7 @@ impl AuditLog {
             prev_hash,
             entry_hash,
         });
-        self.entries.last().expect("just pushed")
+        &self.entries[idx]
     }
 
     /// Format canonical AI actor string `autopilot:<model>`.

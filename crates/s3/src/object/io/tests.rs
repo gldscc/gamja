@@ -193,8 +193,9 @@ async fn read_admission_bounds_opens_drops_bad_headers_withholds_terminal_error_
     assert_eq!(backend.live.load(Ordering::SeqCst), 0);
     assert_eq!(gateway.state.read_workers.available_permits(), 2);
 
-    // Content-Encoding normalization bounds and backward-compatible v2 metadata encoding.
+    // Content-Encoding normalization bounds and canonical metadata encoding.
     use crate::object::{ObjectMeta, encode_meta, encoding::normalize};
+    use contracts::object_meta::S3_METADATA_VERSION;
     assert_eq!(
         normalize(Some("gzip, br"), false).unwrap().as_deref(),
         Some("gzip, br")
@@ -220,8 +221,8 @@ async fn read_admission_bounds_opens_drops_bad_headers_withholds_terminal_error_
     assert!(normalize(Some("gzip, aws-chunked"), false).is_err());
     assert!(normalize(Some(&"a".repeat(513)), false).is_err());
     assert!(normalize(Some(&vec!["gzip"; 17].join(",")), false).is_err());
-    let v2 = serde_json::json!({"version":2,"etag":"old","content_type":"application/octet-stream","metadata":{},"modified":0});
-    let meta: ObjectMeta = serde_json::from_value(v2).unwrap();
+    let raw_meta = serde_json::json!({"version":S3_METADATA_VERSION,"etag":"old","content_type":"application/octet-stream","metadata":{},"modified":0});
+    let meta: ObjectMeta = serde_json::from_value(raw_meta).unwrap();
     assert!(meta.content_encoding.is_none());
     assert!(
         serde_json::to_value(&meta)

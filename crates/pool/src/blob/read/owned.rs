@@ -47,7 +47,7 @@ impl Scope {
         let live = self.counters.live.fetch_add(1, Ordering::Relaxed) + 1;
         self.counters.peak.fetch_max(live, Ordering::Relaxed);
         Loan {
-            bytes: Some(state.free.pop().unwrap_or_default()),
+            bytes: state.free.pop().unwrap_or_default(),
             scope: self.clone(),
         }
     }
@@ -64,18 +64,18 @@ impl Drop for Producer {
     }
 }
 pub(super) struct Loan {
-    bytes: Option<Vec<u8>>,
+    bytes: Vec<u8>,
     scope: Arc<Scope>,
 }
 impl AsRef<[u8]> for Loan {
     fn as_ref(&self) -> &[u8] {
-        self.bytes.as_deref().unwrap()
+        &self.bytes
     }
 }
 impl Drop for Loan {
     fn drop(&mut self) {
         let mut state = self.scope.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = self.bytes.take().unwrap_or_default();
+        let bytes = std::mem::take(&mut self.bytes);
         if !state.closed {
             state.free.push(bytes);
         } else {
@@ -117,7 +117,7 @@ impl Reader {
             return Err(format::corrupt("native chunk exceeds bounded length"));
         }
         if location.codec == compression::RAW {
-            let bytes = loan.bytes.as_mut().unwrap();
+            let bytes = &mut loan.bytes;
             resize(bytes, stored)?;
             snapshot.read_bytes(location.address, bytes)?;
             let raw = self.decoder.decode(location.codec, bytes, logical)?;
@@ -127,7 +127,8 @@ impl Reader {
         } else {
             resize(&mut self.encoded, stored)?;
             snapshot.read_bytes(location.address, &mut self.encoded)?;
-            self.decoder.replace_output(loan.bytes.take().unwrap())?;
+            self.decoder
+                .replace_output(std::mem::take(&mut loan.bytes))?;
             let checked = self
                 .decoder
                 .decode(location.codec, &self.encoded, logical)
@@ -138,9 +139,9 @@ impl Reader {
                         Err(format::corrupt("native chunk digest mismatch"))
                     }
                 });
-            loan.bytes = Some(self.decoder.take_output());
+            loan.bytes = self.decoder.take_output();
             checked?;
-            if loan.bytes.as_ref().unwrap().capacity() > MAX {
+            if loan.bytes.capacity() > MAX {
                 return Err(format::corrupt("decoded allocation exceeds bounded chunk"));
             }
         }

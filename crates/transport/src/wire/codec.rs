@@ -227,21 +227,19 @@ impl<'a> Decoder<'a> {
         Ok(self.take(1)?[0])
     }
     pub fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        model::binary::read_u16_le(self.take(2)?)
     }
     pub fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        model::binary::read_u32_le(self.take(4)?)
     }
     pub fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        model::binary::read_u64_le(self.take(8)?)
     }
     pub fn dataset(&mut self) -> Result<DatasetId> {
         Ok(DatasetId(self.u64()?))
     }
     pub fn operation(&mut self) -> Result<OperationId> {
-        Ok(OperationId(u128::from_le_bytes(
-            self.take(16)?.try_into().unwrap(),
-        )))
+        Ok(OperationId(model::binary::read_u128_le(self.take(16)?)?))
     }
     pub fn string(&mut self) -> Result<String> {
         let length = self.u32()? as usize;
@@ -280,8 +278,8 @@ impl<'a> Decoder<'a> {
         let request = model::PublicationRequest {
             dataset_id: self.dataset()?,
             key: self.string()?,
-            request_id: ChunkId(self.take(32)?.try_into().unwrap()),
-            signature: ChunkId(self.take(32)?.try_into().unwrap()),
+            request_id: ChunkId(model::binary::read_bytes(self.take(32)?)?),
+            signature: ChunkId(model::binary::read_bytes(self.take(32)?)?),
             condition: self.condition()?,
             application_metadata: self.metadata()?,
         };
@@ -302,7 +300,7 @@ impl<'a> Decoder<'a> {
             0 => Ok(ObjectCondition::Any),
             1 => Ok(ObjectCondition::Missing),
             2 => Ok(ObjectCondition::Version(ObjectVersion(
-                self.take(32)?.try_into().unwrap(),
+                model::binary::read_bytes(self.take(32)?)?,
             ))),
             _ => Err(Error::InvalidArgument("invalid RPC object condition")),
         }
@@ -311,7 +309,7 @@ impl<'a> Decoder<'a> {
         Ok(PreparedReceipt {
             dataset_id: self.dataset()?,
             operation_id: self.operation()?,
-            content_hash: ChunkId(self.take(32)?.try_into().unwrap()),
+            content_hash: ChunkId(model::binary::read_bytes(self.take(32)?)?),
             logical_bytes: self.u64()?,
         })
     }

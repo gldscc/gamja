@@ -121,16 +121,30 @@ impl Pool {
     }
 }
 impl Buffer {
-    pub fn copy(mut self, input: &[u8]) -> Bytes {
-        self.data.as_mut().unwrap()[..input.len()].copy_from_slice(input);
-        self.seal(input.len())
+    pub fn copy(mut self, input: &[u8]) -> Result<Bytes> {
+        let data = self.data.as_mut().ok_or(Error::InvalidArgument(
+            "stream credit buffer has no payload",
+        ))?;
+        if input.len() > data.len() {
+            return Err(Error::InvalidArgument(
+                "stream payload exceeds buffer capacity",
+            ));
+        }
+        data[..input.len()].copy_from_slice(input);
+        Ok(self.seal(input.len()))
     }
     pub fn fill(
         mut self,
         length: usize,
         fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
     ) -> Result<Bytes> {
-        fill(&mut self.data.as_mut().unwrap()[..length])?;
+        let data = self.data.as_mut().ok_or(Error::InvalidArgument(
+            "stream credit buffer has no payload",
+        ))?;
+        let slice = data.get_mut(..length).ok_or(Error::InvalidArgument(
+            "stream payload exceeds buffer capacity",
+        ))?;
+        fill(slice)?;
         Ok(self.seal(length))
     }
     fn seal(mut self, length: usize) -> Bytes {
@@ -140,7 +154,9 @@ impl Buffer {
 }
 impl AsRef<[u8]> for Buffer {
     fn as_ref(&self) -> &[u8] {
-        &self.data.as_ref().unwrap()[..self.length]
+        self.data
+            .as_deref()
+            .map_or(&[][..], |data| &data[..self.length.min(data.len())])
     }
 }
 impl Drop for Buffer {

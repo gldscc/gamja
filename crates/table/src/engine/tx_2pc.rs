@@ -19,7 +19,7 @@ use contracts::table::{
     TransactWriteReq, TransactWriteResp,
 };
 use model::{Error, Result};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 impl TableEngine {
     pub(crate) fn transact_write_impl(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
@@ -57,7 +57,7 @@ impl TableEngine {
                         "client_request_token reused with different transaction payload".into(),
                     ));
                 }
-                let ts = u64::from_be_bytes(raw[32..40].try_into().unwrap());
+                let ts = model::binary::read_u64_be(&raw[32..40])?;
                 return Ok(ts);
             }
 
@@ -285,15 +285,20 @@ fn action_table_id(action: &TransactWriteAction) -> TableId {
     }
 }
 
-fn extract_action_key(action: &TransactWriteAction, schema: &TableSchema) -> Result<TableKey> {
+fn extract_action_key<'a>(
+    action: &'a TransactWriteAction,
+    schema: &TableSchema,
+) -> Result<Cow<'a, TableKey>> {
     match action {
         TransactWriteAction::ConditionCheck { key, .. }
         | TransactWriteAction::Update { key, .. }
         | TransactWriteAction::Delete { key, .. } => {
             validate_key_against_schema(key, &schema.key_schema)?;
-            Ok(key.clone())
+            Ok(Cow::Borrowed(key))
         }
-        TransactWriteAction::Put { item, .. } => TableKey::from_item(item, &schema.key_schema),
+        TransactWriteAction::Put { item, .. } => {
+            Ok(Cow::Owned(TableKey::from_item(item, &schema.key_schema)?))
+        }
     }
 }
 

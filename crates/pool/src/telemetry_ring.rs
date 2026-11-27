@@ -473,7 +473,7 @@ fn scan_ring_records(
             }
             file.seek(SeekFrom::Start(rec_abs))?;
             file.read_exact(&mut rec_buf[..RECORD_HEADER_BYTES])?;
-            let payload_len = u32::from_le_bytes(rec_buf[20..24].try_into().unwrap()) as usize;
+            let payload_len = model::binary::read_u32_le(&rec_buf[20..24])? as usize;
             let total_len = RECORD_HEADER_BYTES + payload_len;
             if payload_len > MAX_RING_RECORD_BYTES || rec_abs + total_len as u64 > effective_len {
                 on_corrupt();

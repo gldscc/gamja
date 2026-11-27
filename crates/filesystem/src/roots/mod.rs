@@ -79,7 +79,7 @@ pub fn visit_snapshot_receipts(
         if key.len() != 16 {
             return Err(corrupt("invalid dirty block key"));
         }
-        let inode = u64::from_be_bytes(key[..8].try_into().unwrap());
+        let inode = ::model::binary::read_u64_be(&key[..8])?;
         if validated_inode != Some(inode) {
             let owner = nodes
                 .get(inode)?

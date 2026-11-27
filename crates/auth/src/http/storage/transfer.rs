@@ -113,12 +113,14 @@ impl Authority {
                 .map_err(|never| match never {})
                 .boxed_unsync(),
         );
-        response
-            .headers_mut()
-            .insert("content-type", "application/octet-stream".parse().unwrap());
-        response
-            .headers_mut()
-            .insert("content-length", node.size.to_string().parse().unwrap());
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/octet-stream"),
+        );
+        response.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from(node.size),
+        );
         let name = url::form_urlencoded::byte_serialize(node.name.as_bytes())
             .collect::<String>()
             .replace('+', "%20");
@@ -128,9 +130,10 @@ impl Authority {
                 .parse()
                 .map_err(|_| Error::InvalidArgument("invalid file name"))?,
         );
-        response
-            .headers_mut()
-            .insert("cache-control", "no-store".parse().unwrap());
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
         super::super::console::security(&mut response);
         if request.method() == http::Method::HEAD || node.size == 0 {
             return Ok(response);

@@ -1,0 +1,172 @@
+//! SPFresh LIRE (Lightweight Incremental RE-balancing) online split/merge/reassignment engine.
+
+#![forbid(unsafe_code)]
+
+mod rebalance;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rebalance::LireState;
+
+use super::{CentroidDirectory, PostingListId, VectorRecordId, list::PostingList};
+use crate::{Error, Result};
+
+const MAX_REBALANCE_ROUNDS: usize = 8;
+
+/// Lazy storage abstraction used by [`apply_mutations`] to load only touched posting lists.
+pub trait PostingStorage {
+    fn load_list(&mut self, list_id: PostingListId) -> Result<PostingList>;
+}
+
+/// Simple in-memory [`PostingStorage`] implementation for tests and microbenchmarks.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryPostingStorage {
+    lists: BTreeMap<PostingListId, PostingList>,
+}
+
+impl InMemoryPostingStorage {
+    /// Creates an empty in-memory posting storage.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies a [`LireOutcome`] atomically to this in-memory store.
+    pub fn apply(&mut self, outcome: &LireOutcome) {
+        for id in &outcome.deleted_list_ids {
+            self.lists.remove(id);
+        }
+        for list in &outcome.updated_lists {
+            self.lists.insert(list.list_id, list.clone());
+        }
+    }
+
+    /// Returns a reference to the stored posting list for `list_id`.
+    pub fn get(&self, list_id: PostingListId) -> Option<&PostingList> {
+        self.lists.get(&list_id)
+    }
+
+    /// Number of posting lists currently stored.
+    pub fn len(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// Returns `true` if no posting lists are stored.
+    pub fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+}
+
+impl PostingStorage for InMemoryPostingStorage {
+    fn load_list(&mut self, list_id: PostingListId) -> Result<PostingList> {
+        self.lists.get(&list_id).cloned().ok_or(Error::NotFound)
+    }
+}
+
+/// Vector insert or update mutation applied incrementally by LIRE.
+#[derive(Debug, Clone, Copy)]
+pub struct VectorUpsert<'a> {
+    pub id: VectorRecordId,
+    pub version: u64,
+    pub pk_hash: u64,
+    pub old_list_id: Option<PostingListId>,
+    pub vector: &'a [f32],
+}
+
+/// Vector deletion mutation applied incrementally by LIRE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorDelete {
+    pub id: VectorRecordId,
+    pub list_id: PostingListId,
+}
+
+/// Atomic delta output from [`apply_mutations`].
+#[derive(Debug, Clone)]
+pub struct LireOutcome {
+    pub directory: CentroidDirectory,
+    pub updated_lists: Vec<PostingList>,
+    pub deleted_list_ids: Vec<PostingListId>,
+    pub moved_records: Vec<(VectorRecordId, PostingListId, u64)>,
+    pub splits: u64,
+    pub merges: u64,
+    pub reassigned_vectors: u64,
+}
+
+/// Incrementally applies `upserts` and `deletes` to `dir` + `storage`, running bounded
+/// LIRE split (with `k_neighbors` boundary reassignment) and LIRE merge.
+pub fn apply_mutations<S: PostingStorage>(
+    dir: &CentroidDirectory,
+    storage: &mut S,
+    upserts: &[VectorUpsert<'_>],
+    deletes: &[VectorDelete],
+) -> Result<LireOutcome> {
+    dir.config.validate()?;
+    for u in upserts {
+        if u.vector.len() != dir.config.dim {
+            return Err(Error::InvalidArgument("upsert vector dimension mismatch"));
+        }
+    }
+
+    if upserts.is_empty() && deletes.is_empty() {
+        return Ok(LireOutcome {
+            directory: dir.clone(),
+            updated_lists: Vec::new(),
+            deleted_list_ids: Vec::new(),
+            moved_records: Vec::new(),
+            splits: 0,
+            merges: 0,
+            reassigned_vectors: 0,
+        });
+    }
+
+    let original_list_ids: BTreeSet<PostingListId> =
+        dir.entries.iter().map(|e| e.list_id).collect();
+    let mut state = LireState::new(dir.clone());
+
+    // 1. Delete explicit tombstones and stale copies for updated records.
+    for del in deletes {
+        state.remove_from_list(storage, del.list_id, del.id)?;
+    }
+
+    // Deduplicate upserts by record_id (last write wins), while removing any stale old_list_id.
+    let mut dedup_upserts: BTreeMap<VectorRecordId, usize> = BTreeMap::new();
+    for (idx, u) in upserts.iter().enumerate() {
+        if let Some(old_id) = u.old_list_id {
+            state.remove_from_list(storage, old_id, u.id)?;
+        }
+        dedup_upserts.insert(u.id, idx);
+    }
+    let effective_upserts: Vec<&VectorUpsert<'_>> =
+        dedup_upserts.values().map(|&idx| &upserts[idx]).collect();
+
+    // 2. Seed initial list(s) if directory is currently empty.
+    if state.dir.entries.is_empty() && !effective_upserts.is_empty() {
+        state.seed_initial_lists(&effective_upserts)?;
+    }
+
+    // 3. Append upserts directly to nearest centroid's posting list (no full rebuild).
+    for u in &effective_upserts {
+        let target_id = state
+            .dir
+            .assign_nearest(u.vector)
+            .ok_or(Error::InvalidArgument("no posting lists in directory"))?;
+        state.append_to_list(storage, target_id, u.id, u.version, u.pk_hash, u.vector)?;
+    }
+
+    // 4. Bounded LIRE split + merge rebalancing loop.
+    for _round in 0..MAX_REBALANCE_ROUNDS {
+        let mut did_work = false;
+        if state.run_splits(storage)? {
+            did_work = true;
+        }
+        if state.run_merges(storage)? {
+            did_work = true;
+        }
+        if !did_work {
+            break;
+        }
+    }
+    // Always conclude with a split pass so max_list_size is never left violated.
+    let _ = state.run_splits(storage)?;
+
+    state.finish(&original_list_ids)
+}

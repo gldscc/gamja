@@ -79,7 +79,11 @@ impl Preparation {
     pub(super) async fn feed(&mut self, bytes: &Bytes) -> S3Result<Duration> {
         if let Some(task) = &self.task {
             let began = self.trace.then(Instant::now);
-            let sent = task.sender.as_ref().unwrap().send(bytes.clone()).await;
+            let sender = task
+                .sender
+                .as_ref()
+                .ok_or_else(|| s3_error!(InternalError, "PUT preparation sender missing"))?;
+            let sent = sender.send(bytes.clone()).await;
             let elapsed = began.map_or(Duration::ZERO, |began| began.elapsed());
             self.wait += elapsed;
             if sent.is_err() {
@@ -91,11 +95,11 @@ impl Preparation {
             }
             return Ok(elapsed);
         }
-        let elapsed = feed(
-            self.inline.as_deref_mut().expect("inline PUT preparation"),
-            bytes,
-            self.trace,
-        )?;
+        let inline = self
+            .inline
+            .as_deref_mut()
+            .ok_or_else(|| s3_error!(InternalError, "inline PUT preparation missing"))?;
+        let elapsed = feed(inline, bytes, self.trace)?;
         self.service += elapsed;
         Ok(elapsed)
     }
@@ -118,14 +122,11 @@ impl Preparation {
 
     pub(super) async fn finish(mut self) -> S3Result<(Prepared, Duration, bool)> {
         self.finish_task().await?;
-        Ok((
-            (
-                self.inline.take().expect("finished PUT preparation"),
-                self.service,
-            ),
-            self.wait,
-            self.used_task,
-        ))
+        let inline = self
+            .inline
+            .take()
+            .ok_or_else(|| s3_error!(InternalError, "finished PUT preparation missing"))?;
+        Ok(((inline, self.service), self.wait, self.used_task))
     }
 }
 

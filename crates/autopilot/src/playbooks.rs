@@ -34,6 +34,37 @@ pub trait ClusterBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<serde_json::Value, String>>;
 }
 
+/// Template step in a deterministic pre-flight [`EvidencePlaybook`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybookStep {
+    ClusterHealth,
+    NodeMetrics,
+    ScrubStatus,
+    ExplainPlacement,
+    LogMetadata { limit: usize },
+}
+
+impl PlaybookStep {
+    fn materialize(self, subject: &str, subj_opt: Option<&str>) -> Tier0Tool {
+        match self {
+            Self::ClusterHealth => Tier0Tool::GetClusterHealth,
+            Self::NodeMetrics => Tier0Tool::GetNodeMetrics {
+                node_id: subj_opt.map(str::to_owned),
+            },
+            Self::ScrubStatus => Tier0Tool::GetScrubStatus {
+                target: subj_opt.map(str::to_owned),
+            },
+            Self::ExplainPlacement => Tier0Tool::ExplainPlacement {
+                key_or_group: subject.to_owned(),
+            },
+            Self::LogMetadata { limit } => Tier0Tool::ListLogMetadata {
+                node_id: subj_opt.map(str::to_owned),
+                limit: Some(limit),
+            },
+        }
+    }
+}
+
 /// Supported deterministic pre-flight diagnostic playbooks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,38 +89,64 @@ impl PlaybookKind {
         }
     }
 
+    /// Static step template for this playbook kind.
+    pub const fn steps(self) -> &'static [PlaybookStep] {
+        match self {
+            Self::DiskIoSlow => &[
+                PlaybookStep::ClusterHealth,
+                PlaybookStep::NodeMetrics,
+                PlaybookStep::ScrubStatus,
+                PlaybookStep::LogMetadata { limit: 8 },
+            ],
+            Self::QuorumDegraded => &[
+                PlaybookStep::ClusterHealth,
+                PlaybookStep::ExplainPlacement,
+                PlaybookStep::NodeMetrics,
+                PlaybookStep::LogMetadata { limit: 8 },
+            ],
+            Self::HighTailLatency => &[
+                PlaybookStep::ClusterHealth,
+                PlaybookStep::NodeMetrics,
+                PlaybookStep::ExplainPlacement,
+                PlaybookStep::LogMetadata { limit: 8 },
+            ],
+            Self::ScrubChecksumMismatch => &[
+                PlaybookStep::ScrubStatus,
+                PlaybookStep::ExplainPlacement,
+                PlaybookStep::NodeMetrics,
+                PlaybookStep::LogMetadata { limit: 8 },
+            ],
+            Self::CapacityPressure => &[
+                PlaybookStep::ClusterHealth,
+                PlaybookStep::NodeMetrics,
+                PlaybookStep::LogMetadata { limit: 8 },
+            ],
+            Self::AuthSpike => &[
+                PlaybookStep::ClusterHealth,
+                PlaybookStep::LogMetadata { limit: 12 },
+            ],
+        }
+    }
+
     /// Infer playbook from an [`AlertEvent`]'s `event_type` or `summary`.
     pub fn from_alert(alert: &AlertEvent) -> Option<Self> {
-        let et = alert.event_type.to_ascii_lowercase();
-        let sum = alert.summary.to_ascii_lowercase();
-        let combined = format!("{et} {sum}");
-        if combined.contains("disk_io_slow")
-            || combined.contains("io_slow")
-            || combined.contains("nvme")
-            || combined.contains("gray_failure")
-        {
+        let contains_any = |needles: &[&str]| {
+            needles.iter().any(|n| {
+                contains_ascii_icase(&alert.event_type, n)
+                    || contains_ascii_icase(&alert.summary, n)
+            })
+        };
+        if contains_any(&["disk_io_slow", "io_slow", "nvme", "gray_failure"]) {
             Some(Self::DiskIoSlow)
-        } else if combined.contains("quorum")
-            || combined.contains("raft")
-            || combined.contains("partition")
-        {
+        } else if contains_any(&["quorum", "raft", "partition"]) {
             Some(Self::QuorumDegraded)
-        } else if combined.contains("tail_latency") || combined.contains("latency") {
+        } else if contains_any(&["tail_latency", "latency"]) {
             Some(Self::HighTailLatency)
-        } else if combined.contains("scrub")
-            || combined.contains("checksum")
-            || combined.contains("bit_rot")
-        {
+        } else if contains_any(&["scrub", "checksum", "bit_rot"]) {
             Some(Self::ScrubChecksumMismatch)
-        } else if combined.contains("capacity")
-            || combined.contains("quota")
-            || combined.contains("disk_full")
-        {
+        } else if contains_any(&["capacity", "quota", "disk_full"]) {
             Some(Self::CapacityPressure)
-        } else if combined.contains("auth")
-            || combined.contains("unauthorized")
-            || combined.contains("401")
-        {
+        } else if contains_any(&["auth", "unauthorized", "401"]) {
             Some(Self::AuthSpike)
         } else {
             None
@@ -98,83 +155,57 @@ impl PlaybookKind {
 
     /// Bounded sequence of safe Tier-0 metadata queries executed BEFORE calling the LLM.
     pub fn preflight_queries(self, subject: &str) -> Vec<Tier0Tool> {
-        let subj = if subject.trim().is_empty() {
-            None
-        } else {
-            Some(subject.to_owned())
-        };
-        match self {
-            Self::DiskIoSlow => vec![
-                Tier0Tool::GetClusterHealth,
-                Tier0Tool::GetNodeMetrics {
-                    node_id: subj.clone(),
-                },
-                Tier0Tool::GetScrubStatus {
-                    target: subj.clone(),
-                },
-                Tier0Tool::ListLogMetadata {
-                    node_id: subj,
-                    limit: Some(8),
-                },
-            ],
-            Self::QuorumDegraded => vec![
-                Tier0Tool::GetClusterHealth,
-                Tier0Tool::ExplainPlacement {
-                    key_or_group: subject.to_owned(),
-                },
-                Tier0Tool::GetNodeMetrics {
-                    node_id: subj.clone(),
-                },
-                Tier0Tool::ListLogMetadata {
-                    node_id: subj,
-                    limit: Some(8),
-                },
-            ],
-            Self::HighTailLatency => vec![
-                Tier0Tool::GetClusterHealth,
-                Tier0Tool::GetNodeMetrics {
-                    node_id: subj.clone(),
-                },
-                Tier0Tool::ExplainPlacement {
-                    key_or_group: subject.to_owned(),
-                },
-                Tier0Tool::ListLogMetadata {
-                    node_id: subj,
-                    limit: Some(8),
-                },
-            ],
-            Self::ScrubChecksumMismatch => vec![
-                Tier0Tool::GetScrubStatus {
-                    target: subj.clone(),
-                },
-                Tier0Tool::ExplainPlacement {
-                    key_or_group: subject.to_owned(),
-                },
-                Tier0Tool::GetNodeMetrics {
-                    node_id: subj.clone(),
-                },
-                Tier0Tool::ListLogMetadata {
-                    node_id: subj,
-                    limit: Some(8),
-                },
-            ],
-            Self::CapacityPressure => vec![
-                Tier0Tool::GetClusterHealth,
-                Tier0Tool::GetNodeMetrics {
-                    node_id: subj.clone(),
-                },
-                Tier0Tool::ListLogMetadata {
-                    node_id: subj,
-                    limit: Some(8),
-                },
-            ],
-            Self::AuthSpike => vec![
-                Tier0Tool::GetClusterHealth,
-                Tier0Tool::ListLogMetadata {
-                    node_id: subj,
-                    limit: Some(12),
-                },
-            ],
+        let subj_opt = (!subject.trim().is_empty()).then_some(subject);
+        self.steps()
+            .iter()
+            .map(|step| step.materialize(subject, subj_opt))
+            .collect()
+    }
+}
+
+/// Template-method coordinator executing a bounded Tier-0 [`PlaybookKind`] before LLM calls.
+pub struct EvidencePlaybook {
+    kind: PlaybookKind,
+}
+
+impl EvidencePlaybook {
+    pub const fn new(kind: PlaybookKind) -> Self {
+        Self { kind }
+    }
+
+    /// Template workflow: build Tier-0 queries -> execute bounded backend calls -> scrub & cap.
+    pub async fn collect(
+        &self,
+        subject: &str,
+        backend: &dyn ClusterBackend,
+        now_ms: u64,
+    ) -> EvidenceBundle {
+        let mut items = Vec::new();
+        let mut truncated = false;
+
+        for tool in self.kind.preflight_queries(subject) {
+            if items.len() >= MAX_PREFLIGHT_ITEMS {
+                truncated = true;
+                break;
+            }
+            let raw = match backend.execute_tier0(&tool).await {
+                Ok(val) => val.to_string(),
+                Err(err) => format!("error: {err}"),
+            };
+            let scrubbed = scrub_outbound(&raw).sanitized;
+            let bounded = truncate_utf8(&scrubbed, MAX_EVIDENCE_VALUE_BYTES, &mut truncated);
+            items.push(EvidenceItem {
+                tool: tool.name().to_owned(),
+                summary: bounded,
+            });
+        }
+
+        EvidenceBundle {
+            playbook: self.kind,
+            collected_at_ms: now_ms,
+            items,
+            truncated,
+            zero_data_payload_reads: true,
         }
     }
 }
@@ -203,33 +234,18 @@ pub async fn collect_preflight_evidence(
     backend: &dyn ClusterBackend,
     now_ms: u64,
 ) -> EvidenceBundle {
-    let mut items = Vec::new();
-    let mut truncated = false;
+    EvidencePlaybook::new(playbook)
+        .collect(subject, backend, now_ms)
+        .await
+}
 
-    for tool in playbook.preflight_queries(subject) {
-        if items.len() >= MAX_PREFLIGHT_ITEMS {
-            truncated = true;
-            break;
-        }
-        let raw = match backend.execute_tier0(&tool).await {
-            Ok(val) => val.to_string(),
-            Err(err) => format!("error: {err}"),
-        };
-        let scrubbed = scrub_outbound(&raw).sanitized;
-        let bounded = truncate_utf8(&scrubbed, MAX_EVIDENCE_VALUE_BYTES, &mut truncated);
-        items.push(EvidenceItem {
-            tool: tool.name().to_owned(),
-            summary: bounded,
-        });
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
     }
-
-    EvidenceBundle {
-        playbook,
-        collected_at_ms: now_ms,
-        items,
-        truncated,
-        zero_data_payload_reads: true,
-    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize, truncated: &mut bool) -> String {

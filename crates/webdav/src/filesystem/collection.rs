@@ -14,6 +14,7 @@ impl Files {
         let node = self.0.source_node.clone().ok_or(FsError::NotFound)?;
         self.require(&source, "get")?;
         self.require(&to, "put")?;
+        let epoch = self.0.collection_epoch.ok_or(FsError::GeneralFailure)?;
         let scope = self.0.clone();
         let target = scope
             .destination
@@ -39,7 +40,7 @@ impl Files {
                         source_version: &node.version,
                         target: &to,
                         target_version: target.as_deref(),
-                        epoch: scope.collection_epoch.unwrap(),
+                        epoch,
                         recursive: scope.recursive,
                     },
                     &scope.cancel,

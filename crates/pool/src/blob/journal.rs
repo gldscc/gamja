@@ -117,10 +117,10 @@ impl Frame {
     pub(crate) fn decode(bytes: &[u8; FRAME_BYTES]) -> Result<Self> {
         let frame = Self {
             codec: bytes[0],
-            logical: u32::from_be_bytes(bytes[1..5].try_into().unwrap()),
-            stored: u32::from_be_bytes(bytes[5..9].try_into().unwrap()),
-            hash: ChunkId(bytes[9..41].try_into().unwrap()),
-            checksum: ChunkId(bytes[41..73].try_into().unwrap()),
+            logical: model::binary::read_u32_be(&bytes[1..5])?,
+            stored: model::binary::read_u32_be(&bytes[5..9])?,
+            hash: ChunkId(model::binary::read_bytes::<32>(&bytes[9..41])?),
+            checksum: ChunkId(model::binary::read_bytes::<32>(&bytes[41..73])?),
         };
         if frame.logical == 0
             || frame.logical as usize > chunking::MAX_BYTES
@@ -207,13 +207,17 @@ impl EncodedBlob {
                 match &chunk.payload {
                     None => {}
                     Some(Payload::SharedRaw(_)) => {
-                        while chunks
-                            .peek()
-                            .is_some_and(|next| matches!(next.payload, Some(Payload::SharedRaw(_))))
-                        {
-                            position += chunks.next().unwrap().logical as usize;
+                        while let Some(next) = chunks.peek() {
+                            if !matches!(next.payload, Some(Payload::SharedRaw(_))) {
+                                break;
+                            }
+                            position += next.logical as usize;
+                            let _ = chunks.next();
                         }
-                        return Some(&self.body_backing.as_ref().unwrap()[start..position]);
+                        return self
+                            .body_backing
+                            .as_deref()
+                            .and_then(|backing| backing.get(start..position));
                     }
                     Some(payload) => return Some(payload.as_slice()),
                 }

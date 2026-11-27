@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use model::CachePadded;
 use parking_lot::RwLock;
 
 use shard::{CachedPage, ENTRY_BYTES, ReclaimTier, Shard, address_hash, is_branch_page};
@@ -62,8 +63,8 @@ fn plan_geometry(cache_bytes: usize) -> CacheGeometry {
             break;
         }
         let actual_slots = shards * slots_per_shard;
-        let metadata_bytes =
-            shards * (size_of::<RwLock<Shard>>() + Shard::metadata_bytes(slots_per_shard));
+        let metadata_bytes = shards
+            * (size_of::<CachePadded<RwLock<Shard>>>() + Shard::metadata_bytes(slots_per_shard));
         if metadata_bytes
             .checked_add(actual_slots.saturating_mul(ENTRY_BYTES))
             .is_some_and(|total| total <= cache_bytes)
@@ -101,12 +102,12 @@ pub struct CacheTelemetry {
 /// and `Cache` registers as an elastic `Reclaimer` to yield memory under `Class::General`
 /// pressure in strict ROI order: `Small` -> `Main` (cold/warm Regular) -> `Branch`.
 pub(crate) struct Cache {
-    shards: Box<[RwLock<Shard>]>,
+    shards: Box<[CachePadded<RwLock<Shard>>]>,
     shard_mask: usize,
-    reclaim_cursor: AtomicUsize,
-    hits: AtomicU64,
-    misses: AtomicU64,
-    promotions: AtomicU64,
+    reclaim_cursor: CachePadded<AtomicUsize>,
+    hits: CachePadded<AtomicU64>,
+    misses: CachePadded<AtomicU64>,
+    promotions: CachePadded<AtomicU64>,
     _metadata_lease: Lease,
     #[cfg(test)]
     slots_per_shard: usize,
@@ -119,17 +120,17 @@ impl Cache {
         let geometry = plan_geometry(budget.limits().cache_bytes);
         let metadata_lease = budget.reserve(geometry.metadata_bytes, Class::Cache)?;
         let shards = (0..geometry.shards)
-            .map(|_| RwLock::new(Shard::new(geometry.slots_per_shard)))
+            .map(|_| CachePadded::new(RwLock::new(Shard::new(geometry.slots_per_shard))))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let shard_mask = geometry.shards.saturating_sub(1);
         let cache = Arc::new(Self {
             shards,
             shard_mask,
-            reclaim_cursor: AtomicUsize::new(0),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            promotions: AtomicU64::new(0),
+            reclaim_cursor: CachePadded::new(AtomicUsize::new(0)),
+            hits: CachePadded::new(AtomicU64::new(0)),
+            misses: CachePadded::new(AtomicU64::new(0)),
+            promotions: CachePadded::new(AtomicU64::new(0)),
             _metadata_lease: metadata_lease,
             #[cfg(test)]
             slots_per_shard: geometry.slots_per_shard,
@@ -332,7 +333,8 @@ impl Cache {
         assert!(slots > 0);
         let shards = choose_shard_count(slots);
         let slots_per_shard = slots.div_ceil(shards);
-        let meta = shards * (size_of::<RwLock<Shard>>() + Shard::metadata_bytes(slots_per_shard));
+        let meta = shards
+            * (size_of::<CachePadded<RwLock<Shard>>>() + Shard::metadata_bytes(slots_per_shard));
         meta + shards * slots_per_shard * ENTRY_BYTES
     }
 }

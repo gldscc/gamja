@@ -31,7 +31,7 @@ pub(crate) fn verify(p: &[u8; PAGE_BYTES], device: u32, bank: u8, page: usize) -
     let mut hash = blake3::Hasher::new();
     hash.update(&p[..32]);
     hash.update(&p[64..]);
-    let epoch = u64::from_be_bytes(p[16..24].try_into().unwrap());
+    let epoch = model::binary::read_u64_be(&p[16..24])?;
     if &p[..8] != MAGIC
         || p[8..12] != format::FORMAT_VERSION.to_be_bytes()
         || p[12] != bank

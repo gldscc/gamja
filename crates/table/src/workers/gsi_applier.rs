@@ -1,0 +1,147 @@
+use super::decode_u64_meta;
+use crate::{
+    engine::{
+        TableEngine, WriteContext, WriteOpKind,
+        codec::decode_cdc_from_snapshot,
+        projection::{load_counters_tx, save_counters_tx},
+        store_io::scan_snapshot_range,
+    },
+    keys,
+};
+use contracts::table::{AckCdcReq, PollCdcReq, PollCdcResp, TableId, TableStreamRecord};
+use model::Result;
+
+/// Ordered CDC outbox consumer and idempotent GSI applier.
+pub struct GsiApplier<'a> {
+    engine: &'a TableEngine,
+}
+
+impl<'a> GsiApplier<'a> {
+    pub fn new(engine: &'a TableEngine) -> Self {
+        Self { engine }
+    }
+
+    /// Polls ordered `/cdc/` records strictly after `req.after_sequence` up to `req.limit`.
+    pub fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
+        req.validate()?;
+        let _schema = self.engine.get_table_schema(req.table_id)?;
+        let snap = self.engine.store.snapshot()?;
+        let raw_seq = snap.get(&keys::meta_key(req.table_id, b"cdc_seq")?)?;
+        let high_watermark = decode_u64_meta(raw_seq.as_deref(), "invalid cdc_seq metadata")?;
+        let start = keys::cdc_key(req.table_id, req.after_sequence.saturating_add(1))?;
+        let end = keys::prefix_end(&keys::cdc_prefix(req.table_id)?);
+        let mut records = Vec::new();
+        scan_snapshot_range(&snap, &start, end.as_deref(), None, true, |_k, v| {
+            let rec = decode_cdc_from_snapshot(&snap, v)?;
+            records.push(rec);
+            Ok(records.len() < req.limit)
+        })?;
+        Ok(PollCdcResp {
+            records,
+            high_watermark,
+        })
+    }
+
+    /// Idempotently advances the durable CDC watermark and prunes acknowledged records.
+    pub fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
+        req.validate()?;
+        let _schema = self.engine.get_table_schema(req.table_id)?;
+        let ctx = WriteContext {
+            table_id: req.table_id,
+            kind: WriteOpKind::CdcAck,
+        };
+        self.engine.bridge.before_write(&ctx)?;
+
+        let snap = self.engine.store.snapshot()?;
+        let ack_key = keys::meta_key(req.table_id, b"cdc_ack")?;
+        let raw_ack = snap.get(&ack_key)?;
+        let cur_ack = decode_u64_meta(raw_ack.as_deref(), "invalid cdc_ack metadata")?;
+        if req.up_to_sequence <= cur_ack {
+            return Ok(());
+        }
+        let mut del_keys = Vec::new();
+        let prefix = keys::cdc_prefix(req.table_id)?;
+        let upper = keys::cdc_key(req.table_id, req.up_to_sequence.saturating_add(1))?;
+        scan_snapshot_range(&snap, &prefix, Some(&upper), None, true, |k, _v| {
+            del_keys.push(k.to_vec());
+            Ok(true)
+        })?;
+        drop(snap);
+
+        let max_ops = (self.engine.store.limits().write_limit().operations / 2).max(16);
+        let deleted_total = del_keys.len() as u64;
+        self.engine.execute_write_tx(req.table_id, &ctx, |tx| {
+            let latest_raw = tx.get(&ack_key)?;
+            let latest_ack = decode_u64_meta(latest_raw.as_deref(), "invalid cdc_ack metadata")?;
+            if req.up_to_sequence <= latest_ack {
+                return Ok(());
+            }
+            tx.put(&ack_key, &req.up_to_sequence.to_be_bytes())?;
+            let first = del_keys.len().min(max_ops.saturating_sub(2));
+            for dk in &del_keys[..first] {
+                if let Some(raw) = tx.get(dk)? {
+                    crate::engine::codec::cleanup_chunked_blob_tx(tx, Some(&raw), 0)?;
+                }
+                tx.delete(dk)?;
+            }
+            let mut counters = load_counters_tx(tx, req.table_id)?;
+            counters.cdc_events_pending = counters.cdc_events_pending.saturating_sub(deleted_total);
+            save_counters_tx(tx, req.table_id, &counters)?;
+            Ok(())
+        })?;
+
+        let first = del_keys.len().min(max_ops.saturating_sub(2));
+        for chunk in del_keys[first..].chunks(max_ops) {
+            self.engine.execute_write_tx(req.table_id, &ctx, |tx| {
+                for dk in chunk {
+                    if let Some(raw) = tx.get(dk)? {
+                        crate::engine::codec::cleanup_chunked_blob_tx(tx, Some(&raw), 0)?;
+                    }
+                    tx.delete(dk)?;
+                }
+                Ok(())
+            })?;
+        }
+        self.engine
+            .bridge
+            .after_commit(&ctx, self.engine.store.generation()?)?;
+        Ok(())
+    }
+
+    /// Consumes up to `limit` unacknowledged CDC records from `table_id`, invokes `apply`, and
+    /// advances the durable ack watermark idempotently.
+    pub fn apply_cdc_batch<F>(&self, table_id: TableId, limit: usize, mut apply: F) -> Result<usize>
+    where
+        F: FnMut(&TableStreamRecord) -> Result<()>,
+    {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let snap = self.engine.store.snapshot()?;
+        let ack_key = keys::meta_key(table_id, b"cdc_ack")?;
+        let raw_ack = snap.get(&ack_key)?;
+        let cur_ack = decode_u64_meta(raw_ack.as_deref(), "invalid cdc_ack metadata")?;
+        drop(snap);
+
+        let polled = self.poll_cdc(&PollCdcReq {
+            table_id,
+            partition_id: self.engine.default_partition_id,
+            after_sequence: cur_ack,
+            limit: limit.min(contracts::table::MAX_CDC_POLL_LIMIT),
+        })?;
+        if polled.records.is_empty() {
+            return Ok(0);
+        }
+        let mut last_seq = cur_ack;
+        for rec in &polled.records {
+            apply(rec)?;
+            last_seq = rec.sequence;
+        }
+        self.ack_cdc(&AckCdcReq {
+            table_id,
+            partition_id: self.engine.default_partition_id,
+            up_to_sequence: last_seq,
+        })?;
+        Ok(polled.records.len())
+    }
+}

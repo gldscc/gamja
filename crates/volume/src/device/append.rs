@@ -15,23 +15,25 @@ impl Group {
         let address = self.start_allocation(index, offset, false)?;
         let mut consumed = 0;
         while consumed < bytes.len() {
-            if self.pending.is_none() {
-                let at = offset + consumed as u64;
-                let full = (bytes.len() - consumed) / PAGE_BYTES * PAGE_BYTES;
-                if full != 0 {
-                    self.write_pages(index, at, &bytes[consumed..consumed + full])?;
-                    consumed += full;
-                    self.finish_allocation(index, at + full as u64);
-                    continue;
+            let pending = match self.pending.as_mut() {
+                Some(pending) => pending,
+                None => {
+                    let at = offset + consumed as u64;
+                    let full = (bytes.len() - consumed) / PAGE_BYTES * PAGE_BYTES;
+                    if full != 0 {
+                        self.write_pages(index, at, &bytes[consumed..consumed + full])?;
+                        consumed += full;
+                        self.finish_allocation(index, at + full as u64);
+                        continue;
+                    }
+                    self.pending.insert(Pending {
+                        device: index,
+                        offset: at,
+                        used: 0,
+                        bytes: AlignedPage::zeroed(),
+                    })
                 }
-                self.pending = Some(Pending {
-                    device: index,
-                    offset: at,
-                    used: 0,
-                    bytes: AlignedPage::zeroed(),
-                });
-            }
-            let pending = self.pending.as_mut().unwrap();
+            };
             let count = (PAGE_BYTES - pending.used).min(bytes.len() - consumed);
             pending.bytes[pending.used..pending.used + count]
                 .copy_from_slice(&bytes[consumed..consumed + count]);
@@ -52,16 +54,19 @@ impl Group {
         let (index, offset) = self.allocation(PAGE_BYTES, true)?;
         self.prepare_metadata_pair(index, offset)?;
         let address = self.start_allocation(index, offset, true)?;
-        if self.metadata_pair.is_some() && !self.maintenance && self.fault.is_none() {
-            let pair = self.metadata_pair.as_mut().unwrap();
+        if !self.maintenance
+            && self.fault.is_none()
+            && let Some(pair) = self.metadata_pair.as_mut()
+        {
             if pair.used == 0 {
                 pair.device = index;
                 pair.offset = offset;
             }
             pair.bytes[pair.used..pair.used + PAGE_BYTES].copy_from_slice(page);
             pair.used += PAGE_BYTES;
+            let full = pair.used == metadata_pair::BYTES;
             self.finish_allocation(index, offset + PAGE_BYTES as u64);
-            if self.metadata_pair.as_ref().unwrap().used == metadata_pair::BYTES {
+            if full {
                 self.flush_metadata_pair()?;
             }
         } else {

@@ -365,7 +365,7 @@ impl<B> Body<B> {
                     return Err(::model::Error::Corruption("invalid file block key".into()));
                 }
                 (
-                    u64::from_be_bytes(key[8..].try_into().unwrap()),
+                    ::model::binary::read_u64_be(&key[8..])?,
                     decode_receipt(value.value()).map_err(storage)?,
                 )
             };

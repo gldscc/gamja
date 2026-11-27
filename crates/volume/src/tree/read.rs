@@ -244,7 +244,9 @@ impl Cursor {
             };
             let address = children[index].address;
             let bounds = frame.bounds.child(&children, index);
-            self.frames.last_mut().unwrap().index = index;
+            if let Some(last) = self.frames.last_mut() {
+                last.index = index;
+            }
             self.descend(reader, address, bounds, level - 1)?;
             return Ok(true);
         }

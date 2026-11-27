@@ -318,7 +318,7 @@ pub fn peek_centroid_directory_version(
         && raw.len() >= 56
         && raw[..8] == DIRECTORY_MAGIC
     {
-        return Ok(Some(u64::from_le_bytes(raw[44..52].try_into().unwrap())));
+        return Ok(Some(model::binary::read_u64_le(&raw[44..52])?));
     }
     let bytes = decode_raw_or_chunked_snap(snap, &raw)?;
     let dir = CentroidDirectory::decode(&bytes)?;

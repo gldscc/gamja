@@ -93,11 +93,9 @@ pub(crate) async fn tags(
             Ok((tags, next, _memory))
         })
         .await?;
-    let mut response = wire::reply(
-        200,
-        serde_json::to_vec(&json!({"name":out_repo,"tags":tags})).unwrap(),
-        "application/json",
-    );
+    let bytes = serde_json::to_vec(&json!({"name": out_repo, "tags": tags}))
+        .map_err(|_| Error::new(500, "UNKNOWN", "failed to encode tags response"))?;
+    let mut response = wire::reply(200, bytes, "application/json");
     if let Some(last) = next {
         wire::header(
             &mut response,
@@ -163,8 +161,10 @@ pub(crate) async fn referrers(
                         descriptor["artifactType"] = artifact.into();
                     }
                     if !record.annotations.is_empty() {
-                        descriptor["annotations"] =
-                            serde_json::to_value(record.annotations).unwrap();
+                        descriptor["annotations"] = serde_json::to_value(record.annotations)
+                            .map_err(|_| {
+                                Error::new(500, "UNKNOWN", "failed to encode manifest annotations")
+                            })?;
                     }
                     descriptors.push(descriptor);
                     if descriptors.len() >= n {
@@ -188,7 +188,12 @@ pub(crate) async fn referrers(
             Ok((descriptors, next, _memory))
         })
         .await?;
-    let bytes=serde_json::to_vec(&json!({"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":descriptors})).unwrap();
+    let bytes = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": descriptors
+    }))
+    .map_err(|_| Error::new(500, "UNKNOWN", "failed to encode referrers response"))?;
     if bytes.len() > gateway.state.config.max_manifest_bytes {
         return Err(Error::new(413, "SIZE_INVALID", "referrers page too large"));
     }
@@ -252,11 +257,9 @@ pub(crate) async fn catalog(gateway: &Gateway, fields: BTreeMap<String, String>)
             Ok((names, next, _memory))
         })
         .await?;
-    let mut response = wire::reply(
-        200,
-        serde_json::to_vec(&json!({"repositories":repositories})).unwrap(),
-        "application/json",
-    );
+    let bytes = serde_json::to_vec(&json!({"repositories": repositories}))
+        .map_err(|_| Error::new(500, "UNKNOWN", "failed to encode catalog response"))?;
+    let mut response = wire::reply(200, bytes, "application/json");
     if let Some(last) = next {
         wire::header(&mut response, "link", &link("/v2/_catalog", n, &last, None));
     }

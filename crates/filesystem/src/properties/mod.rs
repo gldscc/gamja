@@ -33,41 +33,37 @@ pub(crate) fn encode(properties: &[FileProperty]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-pub(crate) fn decode(mut bytes: &[u8]) -> Result<Vec<FileProperty>> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<FileProperty>> {
     if bytes.len() > 32 * 1024 || bytes.first() != Some(&1) || bytes.len() < 3 {
         return Err(corrupt("invalid property record"));
     }
-    let count = u16::from_be_bytes(bytes[1..3].try_into().unwrap()) as usize;
-    bytes = &bytes[3..];
+    let mut cursor = ::model::binary::ByteCursor::new(&bytes[1..]);
+    let count = cursor.read_u16_be()? as usize;
     if count > 64 {
         return Err(corrupt("property count exceeds64"));
     }
-    fn take(bytes: &mut &[u8]) -> Result<Vec<u8>> {
-        if bytes.len() < 4 {
-            return Err(corrupt("short property length"));
-        }
-        let n = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-        *bytes = &bytes[4..];
-        if n > bytes.len() {
-            return Err(corrupt("short property value"));
-        }
-        let out = bytes[..n].to_vec();
-        *bytes = &bytes[n..];
-        Ok(out)
+    fn take(cursor: &mut ::model::binary::ByteCursor<'_>) -> Result<Vec<u8>> {
+        let n = cursor
+            .read_u32_be()
+            .map_err(|_| corrupt("short property length"))? as usize;
+        Ok(cursor
+            .read_slice(n)
+            .map_err(|_| corrupt("short property value"))?
+            .to_vec())
     }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let namespace = String::from_utf8(take(&mut bytes)?)
+        let namespace = String::from_utf8(take(&mut cursor)?)
             .map_err(|_| corrupt("invalid property namespace"))?;
         let name =
-            String::from_utf8(take(&mut bytes)?).map_err(|_| corrupt("invalid property name"))?;
+            String::from_utf8(take(&mut cursor)?).map_err(|_| corrupt("invalid property name"))?;
         out.push(FileProperty {
             namespace,
             name,
-            value: take(&mut bytes)?,
+            value: take(&mut cursor)?,
         });
     }
-    if !bytes.is_empty() {
+    if !cursor.is_empty() {
         return Err(corrupt("trailing property bytes"));
     }
     encode(&out)?;

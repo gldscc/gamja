@@ -119,7 +119,9 @@ impl Control {
         let mut body = self.cluster.to_vec();
         body.extend_from_slice(name.as_bytes());
         let hash = ChunkId::from_bytes(&body);
-        config::hex(hash.0[..16].try_into().expect("volume ID prefix"))
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&hash.0[..16]);
+        config::hex(prefix)
     }
 
     fn reserved(&self) -> model::Result<(usize, BTreeMap<String, u64>)> {
@@ -137,12 +139,12 @@ impl Control {
                 };
                 for route in volume.routes.iter().chain(staging) {
                     let entry = used.entry(route.pool.clone()).or_default();
+                    let shard_bytes =
+                        layout.shard_bytes(ShardId(route.shard)).ok_or_else(|| {
+                            Error::Corruption("CSI volume layout missing shard".into())
+                        })?;
                     *entry = entry
-                        .checked_add(
-                            layout
-                                .shard_bytes(ShardId(route.shard))
-                                .expect("validated layout"),
-                        )
+                        .checked_add(shard_bytes)
                         .ok_or_else(|| Error::Corruption("CSI reservations overflow".into()))?;
                 }
             }
@@ -157,8 +159,9 @@ impl Control {
         size: u64,
         used: &BTreeMap<String, u64>,
     ) -> Result<[Route; 2], Rejection> {
-        let first = stripe_lane_bytes(size, STRIPE_BYTES, 2, 0).expect("two-lane layout");
-        let candidates = |lane, bytes| {
+        let first = stripe_lane_bytes(size, STRIPE_BYTES, 2, 0)
+            .ok_or(Rejection::Limit("volume layout is invalid for two lanes"))?;
+        let candidates = |lane, bytes| -> Result<Vec<(u64, &Target)>, Rejection> {
             let mut eligible = self
                 .targets
                 .values()
@@ -173,10 +176,22 @@ impl Control {
                 .collect::<Vec<_>>();
             if self.rendezvous {
                 let key = placement::block_key(volume, lane);
-                eligible.sort_by_cached_key(|(_, target)| {
-                    let pool = config::identity(&target.route.pool).expect("validated CSI Pool");
-                    std::cmp::Reverse((placement::score(key, pool, target.weight), pool))
-                });
+                let mut scored = eligible
+                    .into_iter()
+                    .map(|(projected, target)| {
+                        let pool = config::identity(&target.route.pool)?;
+                        Ok((
+                            std::cmp::Reverse((placement::score(key, pool, target.weight), pool)),
+                            projected,
+                            target,
+                        ))
+                    })
+                    .collect::<model::Result<Vec<_>>>()?;
+                scored.sort_by_key(|(rank, _, _)| *rank);
+                eligible = scored
+                    .into_iter()
+                    .map(|(_, projected, target)| (projected, target))
+                    .collect();
             } else {
                 eligible.sort_unstable_by(|(a, left), (b, right)| {
                     (u128::from(*a) * u128::from(right.capacity))
@@ -185,10 +200,10 @@ impl Control {
                         .then_with(|| left.route.pool.cmp(&right.route.pool))
                 });
             }
-            eligible
+            Ok(eligible)
         };
-        let second = candidates(1, size - first);
-        for (_, a) in candidates(0, first) {
+        let second = candidates(1, size - first)?;
+        for (_, a) in candidates(0, first)? {
             if let Some((_, b)) = second.iter().find(|(_, b)| {
                 a.route.shard != b.route.shard && (a.node.is_none() || a.node != b.node)
             }) {
@@ -245,13 +260,10 @@ impl Control {
         };
         if record.phase == Phase::Creating {
             self.each(&record, |route, owner, layout| {
-                owner.create(
-                    layout.volume(),
-                    OwnerEpoch(route.epoch),
-                    layout
-                        .shard_bytes(ShardId(route.shard))
-                        .expect("validated layout"),
-                )
+                let shard_bytes = layout
+                    .shard_bytes(ShardId(route.shard))
+                    .ok_or_else(|| Error::Corruption("CSI volume layout missing shard".into()))?;
+                owner.create(layout.volume(), OwnerEpoch(route.epoch), shard_bytes)
             })?;
             record.phase = Phase::Ready;
             self.ledger.save(&record)?;

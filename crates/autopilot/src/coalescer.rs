@@ -2,7 +2,7 @@
 
 use contracts::events::{CloudEvent, EventSeverity};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// Normalized alert fed into [`IncidentCoalescer`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,19 +75,14 @@ pub enum CoalesceDecision {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct IncidentKey {
-    cluster: String,
-    zone: String,
-    subject: String,
-}
-
 /// Groups correlated/flapping alerts on `(cluster, zone, subject)` inside a `window_ms` window.
+///
+/// Keyed by `Arc<str>` subject so duplicate-alert lookups borrow `&str` with zero key allocations.
 #[derive(Clone, Debug)]
 pub struct IncidentCoalescer {
     window_ms: u64,
     next_seq: u64,
-    active: HashMap<IncidentKey, CoalescedIncident>,
+    active_by_subject: HashMap<Arc<str>, Vec<CoalescedIncident>>,
 }
 
 impl IncidentCoalescer {
@@ -95,7 +90,7 @@ impl IncidentCoalescer {
         Self {
             window_ms: window_secs.max(1).saturating_mul(1000),
             next_seq: 1,
-            active: HashMap::new(),
+            active_by_subject: HashMap::new(),
         }
     }
 
@@ -104,24 +99,26 @@ impl IncidentCoalescer {
     }
 
     pub fn active_incidents(&self) -> Vec<&CoalescedIncident> {
-        self.active.values().collect()
+        self.active_by_subject
+            .values()
+            .flat_map(|list| list.iter())
+            .collect()
     }
 
     pub fn get(&self, incident_id: &str) -> Option<&CoalescedIncident> {
-        self.active
+        self.active_by_subject
             .values()
+            .flat_map(|list| list.iter())
             .find(|inc| inc.incident_id == incident_id)
     }
 
     /// Ingest an alert, opening a root ticket or suppressing a duplicate within the window.
     pub fn ingest(&mut self, alert: &AlertEvent) -> CoalesceDecision {
-        let key = IncidentKey {
-            cluster: alert.cluster.clone(),
-            zone: alert.zone.clone(),
-            subject: alert.subject.clone(),
-        };
-
-        if let Some(existing) = self.active.get_mut(&key) {
+        if let Some(bucket) = self.active_by_subject.get_mut(alert.subject.as_str())
+            && let Some(existing) = bucket
+                .iter_mut()
+                .find(|inc| inc.cluster == alert.cluster && inc.zone == alert.zone)
+        {
             let within_window = alert.timestamp_ms >= existing.first_seen_ms
                 && alert.timestamp_ms.saturating_sub(existing.first_seen_ms) <= self.window_ms;
             if within_window {
@@ -137,18 +134,32 @@ impl IncidentCoalescer {
                 if !existing.correlated_event_ids.contains(&alert.event_id) {
                     existing.correlated_event_ids.push(alert.event_id.clone());
                 }
-                existing.latest_summary = alert.summary.clone();
+                existing.latest_summary.clear();
+                existing.latest_summary.push_str(&alert.summary);
                 return CoalesceDecision::SuppressedDuplicate {
                     incident_id: existing.incident_id.clone(),
                     alert_count: existing.alert_count,
                     suppressed_duplicates: existing.suppressed_duplicates,
                 };
             }
+            let incident = Self::build_incident(&mut self.next_seq, alert);
+            *existing = incident.clone();
+            return CoalesceDecision::NewRoot(incident);
         }
 
-        let incident_id = format!("inc-{:06}", self.next_seq);
-        self.next_seq += 1;
-        let incident = CoalescedIncident {
+        let incident = Self::build_incident(&mut self.next_seq, alert);
+        let subject_key: Arc<str> = Arc::from(alert.subject.as_str());
+        self.active_by_subject
+            .entry(subject_key)
+            .or_default()
+            .push(incident.clone());
+        CoalesceDecision::NewRoot(incident)
+    }
+
+    fn build_incident(next_seq: &mut u64, alert: &AlertEvent) -> CoalescedIncident {
+        let incident_id = format!("inc-{:06}", *next_seq);
+        *next_seq += 1;
+        CoalescedIncident {
             incident_id,
             cluster: alert.cluster.clone(),
             zone: alert.zone.clone(),
@@ -162,9 +173,7 @@ impl IncidentCoalescer {
             root_event_id: alert.event_id.clone(),
             correlated_event_ids: vec![alert.event_id.clone()],
             latest_summary: alert.summary.clone(),
-        };
-        self.active.insert(key, incident.clone());
-        CoalesceDecision::NewRoot(incident)
+        }
     }
 }
 

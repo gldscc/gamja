@@ -164,30 +164,30 @@ impl Registry {
         {
             return Err(corrupt("invalid native table registry header"));
         }
-        let key = Kind::from_byte(bytes[4])?;
-        let value = Kind::from_byte(bytes[5])?;
-        let rows = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-        let mut offset = 16;
+        let mut cursor = model::binary::ByteCursor::new(bytes);
+        let _ = cursor.read_bytes::<4>()?;
+        let key = Kind::from_byte(cursor.read_u8()?)?;
+        let value = Kind::from_byte(cursor.read_u8()?)?;
+        let _ = cursor.read_bytes::<2>()?;
+        let rows = cursor.read_u64_be()?;
         let mut name = || -> Result<String> {
-            let raw = bytes
-                .get(offset..offset + 2)
-                .ok_or_else(|| corrupt("truncated native table registry"))?;
-            let len = u16::from_be_bytes(raw.try_into().unwrap()) as usize;
-            offset += 2;
+            let len = cursor
+                .read_u16_be()
+                .map_err(|_| corrupt("truncated native table registry"))?
+                as usize;
             if len == 0 || len > MAX_NAME {
                 return Err(corrupt("invalid native table typename length"));
             }
-            let raw = bytes
-                .get(offset..offset + len)
-                .ok_or_else(|| corrupt("truncated native table typename"))?;
-            offset += len;
+            let raw = cursor
+                .read_slice(len)
+                .map_err(|_| corrupt("truncated native table typename"))?;
             Ok(std::str::from_utf8(raw)
                 .map_err(|_| corrupt("invalid native table typename"))?
                 .to_owned())
         };
         let key_name = name()?;
         let value_name = name()?;
-        if offset != bytes.len() {
+        if !cursor.is_empty() {
             return Err(corrupt("trailing native table registry bytes"));
         }
         Ok(Self {

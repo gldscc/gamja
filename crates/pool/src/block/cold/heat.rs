@@ -38,8 +38,26 @@ impl Heat {
     }
 
     fn segment_key(volume: VolumeId, offset: u64) -> u64 {
-        let left = u64::from_le_bytes(volume.0[..8].try_into().expect("volume prefix"));
-        let right = u64::from_le_bytes(volume.0[8..].try_into().expect("volume suffix"));
+        let [
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+        ] = volume.0;
+        let left = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+        let right = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
         (left ^ right.rotate_left(23) ^ (offset / SEGMENT_BYTES))
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }

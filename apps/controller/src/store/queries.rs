@@ -21,7 +21,7 @@ use transport::control::Placement;
 
 impl ControllerStore {
     pub fn get_ca_root(&self) -> Result<Option<CaRootRecord>> {
-        Ok(self.snapshot.load().ca_root.clone())
+        Ok(self.snapshot.load().ca_root.as_deref().cloned())
     }
 
     pub fn get_join_token(&self, token_id: &[u8; 16]) -> Result<Option<JoinTokenRecord>> {
@@ -29,15 +29,20 @@ impl ControllerStore {
     }
 
     pub fn list_join_tokens(&self) -> Result<Vec<JoinTokenSummary>> {
-        Ok(self.snapshot.load().join_token_summaries.clone())
+        Ok((*self.snapshot.load().join_token_summaries).clone())
     }
 
     pub fn list_agents(&self) -> Result<Vec<AgentRecord>> {
-        Ok(self.snapshot.load().agents_sorted.clone())
+        Ok((*self.snapshot.load().agents_sorted).clone())
     }
 
     pub fn find_agent_by_node_id(&self, node_id: &str) -> Result<Option<AgentRecord>> {
-        Ok(self.snapshot.load().agents_by_node.get(node_id).cloned())
+        let snap = self.snapshot.load();
+        Ok(snap
+            .agents_by_node
+            .get(node_id)
+            .and_then(|rid| snap.agents_by_replica.get(rid))
+            .cloned())
     }
 
     pub fn find_agent_by_replica_id(&self, replica_id: ReplicaId) -> Result<Option<AgentRecord>> {
@@ -123,12 +128,12 @@ impl ControllerStore {
 
     /// Wait-free snapshot clone of the full `TableCatalog`.
     pub fn table_catalog(&self) -> TableCatalog {
-        self.snapshot.load().table_catalog.clone()
+        (*self.snapshot.load().table_catalog).clone()
     }
 
     /// Wait-free snapshot clone of the full `PartitionDirectory`.
     pub fn partition_directory(&self) -> PartitionDirectory {
-        self.snapshot.load().partition_directory.clone()
+        (*self.snapshot.load().partition_directory).clone()
     }
 
     pub fn get_table_by_name(&self, name: &str) -> Result<Option<TableSchema>> {
@@ -288,7 +293,7 @@ impl ControllerStore {
             let merged_map: BTreeMap<ReplicaId, &AgentRecord> =
                 merged_agents.iter().map(|a| (a.replica_id, a)).collect();
 
-            for d in &snap.delta_ring {
+            for d in snap.delta_ring.iter() {
                 if d.to_revision <= since_revision {
                     continue;
                 }

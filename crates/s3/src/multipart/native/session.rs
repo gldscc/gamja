@@ -52,7 +52,7 @@ pub(crate) async fn create(
                     created,
                     touched: created,
                     metadata: ObjectMeta {
-                        version: 2,
+                        version: contracts::object_meta::S3_METADATA_VERSION,
                         etag: String::new(),
                         content_type: req
                             .input
@@ -150,7 +150,7 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    let pending = native(state)
+    let pending = native(state)?
         .records
         .list("q/", pending_after.as_deref(), remaining.min(64))
         .map_err(error)?;
@@ -177,7 +177,7 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
     if remaining == 0 {
         return Ok(removed);
     }
-    let jobs = native(state)
+    let jobs = native(state)?
         .records
         .list("g/", gc_after.as_deref(), remaining.min(32))
         .map_err(error)?;
@@ -205,7 +205,7 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
     if remaining == 0 {
         return Ok(removed);
     }
-    let expired = native(state)
+    let expired = native(state)?
         .records
         .list("t/", ttl_after.as_deref(), remaining.min(64))
         .map_err(error)?;

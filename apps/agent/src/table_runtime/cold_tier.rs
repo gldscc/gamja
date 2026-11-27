@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use table::engine::vector_tiering::ColdVectorTierPort;
 use volume::Store;
@@ -22,9 +22,15 @@ pub struct InMemoryManifestStore {
     manifests: Mutex<BTreeMap<SegmentId, StripeManifest>>,
 }
 
+impl InMemoryManifestStore {
+    fn lock_manifests(&self) -> MutexGuard<'_, BTreeMap<SegmentId, StripeManifest>> {
+        self.manifests.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl ManifestStore for InMemoryManifestStore {
     fn get_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
-        Ok(self.manifests.lock().unwrap().get(&segment).cloned())
+        Ok(self.lock_manifests().get(&segment).cloned())
     }
 
     fn list_manifests(
@@ -32,7 +38,7 @@ impl ManifestStore for InMemoryManifestStore {
         after: Option<SegmentId>,
         limit: usize,
     ) -> Result<Vec<StripeManifest>> {
-        let guard = self.manifests.lock().unwrap();
+        let guard = self.lock_manifests();
         Ok(guard
             .iter()
             .filter(|&(seg, _)| after.is_none_or(|a| *seg > a))
@@ -47,7 +53,7 @@ impl ManifestStore for InMemoryManifestStore {
         expected_epoch: Option<u64>,
     ) -> Result<()> {
         manifest.validate()?;
-        let mut guard = self.manifests.lock().unwrap();
+        let mut guard = self.lock_manifests();
         if let Some(expected) = expected_epoch {
             let current = guard.get(&manifest.segment).map_or(0, |m| m.manifest_epoch);
             if current != expected {
@@ -61,7 +67,7 @@ impl ManifestStore for InMemoryManifestStore {
     }
 
     fn delete_manifest(&self, segment: SegmentId, expected_epoch: Option<u64>) -> Result<bool> {
-        let mut guard = self.manifests.lock().unwrap();
+        let mut guard = self.lock_manifests();
         if let Some(expected) = expected_epoch
             && let Some(cur) = guard.get(&segment)
             && cur.manifest_epoch != expected
@@ -74,7 +80,7 @@ impl ManifestStore for InMemoryManifestStore {
     }
 
     fn count_manifests(&self) -> Result<u64> {
-        Ok(self.manifests.lock().unwrap().len() as u64)
+        Ok(self.lock_manifests().len() as u64)
     }
 }
 

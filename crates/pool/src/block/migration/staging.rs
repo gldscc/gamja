@@ -30,19 +30,19 @@ impl Progress {
         let (sequence, digest) = match value.len() {
             8 => (0, [0; 32]),
             RECORD_BYTES => (
-                u64::from_be_bytes(value[8..16].try_into().unwrap()),
-                value[16..].try_into().unwrap(),
+                model::binary::read_u64_be(&value[8..16])?,
+                model::binary::read_bytes::<32>(&value[16..])?,
             ),
             _ => return Err(Error::Corruption("invalid Block import revision".into())),
         };
         Ok(Self {
-            revision: u64::from_be_bytes(value[..8].try_into().unwrap()),
+            revision: model::binary::read_u64_be(&value[..8])?,
             sequence,
             digest,
         })
     }
 
-    fn expect(self, revision: u64, sequence: u64) -> Result<Self> {
+    fn verify_cursor(self, revision: u64, sequence: u64) -> Result<Self> {
         if self.revision != revision || self.sequence != sequence {
             return Err(conflict("Block import revision or sequence changed"));
         }
@@ -167,12 +167,12 @@ impl NativeBlockShard {
                 {
                     return Ok(false);
                 }
-                prior.expect(revision, sequence - 1)?;
+                prior.verify_cursor(revision, sequence - 1)?;
                 Ok(true)
             })?;
         let view = self.store.snapshot()?;
         self.import_progress(&scope, import, |key| view.get(key))?
-            .expect(revision, sequence)?;
+            .verify_cursor(revision, sequence)?;
         for change in changes {
             if view.get(&scope.sector(change.index))?.as_deref()
                 != change.data.map(<[u8; SECTOR_BYTES]>::as_slice)
@@ -266,7 +266,7 @@ impl BlockImport for NativeBlockShard {
         }
         let view = self.store.snapshot()?;
         let progress = self.import_progress(&scope, import, |key| view.get(key))?;
-        progress.expect(revision, progress.sequence)?;
+        progress.verify_cursor(revision, progress.sequence)?;
         let start = after.map(|index| scope.sector(index));
         let mut rows = Export::from_snapshot(
             &view,
@@ -324,7 +324,7 @@ impl BlockImport for NativeBlockShard {
         let scope = self.import_scope(import)?;
         let view = self.store.snapshot()?;
         self.import_progress(&scope, import, |key| view.get(key))?
-            .expect(revision, sequence)?;
+            .verify_cursor(revision, sequence)?;
         Ok(())
     }
 
@@ -333,7 +333,7 @@ impl BlockImport for NativeBlockShard {
         let view = self.store.snapshot()?;
         let progress = self
             .import_progress(&scope, import, |key| view.get(key))?
-            .expect(revision, sequence)?;
+            .verify_cursor(revision, sequence)?;
         drop(view);
         self.publish_relocation(
             &scope,
@@ -349,7 +349,5 @@ pub(super) fn sector_index(key: &[u8]) -> Result<u64> {
     let key: &[u8; SECTOR_KEY_BYTES] = key
         .try_into()
         .map_err(|_| Error::Corruption("invalid Block import sector key".into()))?;
-    Ok(u64::from_be_bytes(
-        key[SCOPE_BYTES..].try_into().expect("sector key"),
-    ))
+    model::binary::read_u64_be(&key[SCOPE_BYTES..])
 }

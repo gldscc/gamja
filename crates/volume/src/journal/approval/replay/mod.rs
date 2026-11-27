@@ -197,8 +197,9 @@ impl<'a> Decision<'a> {
     pub fn decode(record: &'a Record) -> Result<Self> {
         let bytes = record.mutation();
         if bytes.len() > HEADER && &bytes[..4] == MAGIC {
-            let order = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
-            let epoch = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
+            let mut cursor = model::binary::ByteCursor::new(&bytes[4..]);
+            let order = cursor.read_u64_be()?;
+            let epoch = cursor.read_u64_be()?;
             if order == 0 {
                 return Err(Error::Corruption("invalid Store approval order".into()));
             }
@@ -207,15 +208,16 @@ impl<'a> Decision<'a> {
                 epoch,
                 term: 0,
                 origin: None,
-                mutation: &bytes[HEADER..],
+                mutation: cursor.remaining(),
             });
         }
         if bytes.len() > REPLICATED_HEADER && &bytes[..4] == REPLICATED_MAGIC {
-            let order = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
-            let epoch = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
-            let term = u64::from_be_bytes(bytes[20..28].try_into().unwrap());
-            let origin_incarnation: [u8; 16] = bytes[28..44].try_into().unwrap();
-            let origin_sequence = u64::from_be_bytes(bytes[44..52].try_into().unwrap());
+            let mut cursor = model::binary::ByteCursor::new(&bytes[4..]);
+            let order = cursor.read_u64_be()?;
+            let epoch = cursor.read_u64_be()?;
+            let term = cursor.read_u64_be()?;
+            let origin_incarnation: [u8; 16] = cursor.read_bytes()?;
+            let origin_sequence = cursor.read_u64_be()?;
             if order == 0 || term == 0 || origin_incarnation == [0; 16] || origin_sequence == 0 {
                 return Err(Error::Corruption(
                     "invalid replicated Store approval header".into(),
@@ -226,7 +228,7 @@ impl<'a> Decision<'a> {
                 epoch,
                 term,
                 origin: Some((origin_incarnation, origin_sequence)),
-                mutation: &bytes[REPLICATED_HEADER..],
+                mutation: cursor.remaining(),
             });
         }
         Err(Error::Corruption("invalid Store approval decision".into()))

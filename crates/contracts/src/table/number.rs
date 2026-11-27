@@ -100,7 +100,13 @@ impl CanonicalNumber {
                 digits: Vec::new(),
             });
         };
-        let last_nonzero = all_digits.iter().rposition(|&b| b != b'0').unwrap();
+        let Some(last_nonzero) = all_digits.iter().rposition(|&b| b != b'0') else {
+            return Ok(Self {
+                negative: false,
+                exponent: 0,
+                digits: Vec::new(),
+            });
+        };
         let digits = all_digits[first_nonzero..=last_nonzero].to_vec();
         let shift = (int_part.len() as i32) - (first_nonzero as i32);
         let exponent = explicit_exp

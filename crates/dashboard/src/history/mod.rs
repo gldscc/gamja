@@ -69,7 +69,9 @@ impl Ring {
                 writes: 0,
             });
         }
-        let b = self.buckets.back_mut().unwrap();
+        let Some(b) = self.buckets.back_mut() else {
+            return;
+        };
         if let Some(v) = sample.read_iops {
             b.read_sum += v;
             b.reads += 1;

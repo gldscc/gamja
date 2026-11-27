@@ -207,12 +207,19 @@ impl Batched {
         let mut prepare = Some(prepare);
         let mut prepared = None;
         while !bytes.is_empty() {
-            let input = self.input.as_mut().unwrap();
+            let input = self
+                .input
+                .as_mut()
+                .ok_or_else(|| io::Error::other("MD5 batch input missing"))?;
             let amount = bytes.len().min(WINDOW - input.buffer.len());
             input.buffer.extend_from_slice(&bytes[..amount]);
             bytes = &bytes[amount..];
             if input.buffer.len() == WINDOW {
-                let job = queue.register(self.input.take().unwrap());
+                let input = self
+                    .input
+                    .take()
+                    .ok_or_else(|| io::Error::other("MD5 batch input missing"))?;
+                let job = queue.register(input);
                 let mut completed = match (job, prepare.take()) {
                     (Ok(job), Some(prepare)) => {
                         // Resolve the digest even when dispatch must wait for the
@@ -236,12 +243,14 @@ impl Batched {
         }
         Ok(match prepare {
             Some(prepare) => prepare.await,
-            None => prepared.unwrap(),
+            None => prepared.ok_or_else(|| io::Error::other("MD5 batch preparation missing"))?,
         })
     }
 
-    pub(super) fn finish(self) -> ([u8; 16], usize) {
-        let mut input = self.input.unwrap();
+    pub(super) fn finish(self) -> io::Result<([u8; 16], usize)> {
+        let mut input = self
+            .input
+            .ok_or_else(|| io::Error::other("MD5 batch input missing"))?;
         let (full, tail) = input.buffer.as_chunks::<64>();
         md5::block_api::compress(&mut input.state, full);
         let mut pad = [[0; 64]; 2];
@@ -254,7 +263,7 @@ impl Batched {
         for (out, word) in result.as_chunks_mut::<4>().0.iter_mut().zip(input.state) {
             *out = word.to_le_bytes();
         }
-        (result, input.parallel_bytes)
+        Ok((result, input.parallel_bytes))
     }
 }
 
@@ -289,7 +298,7 @@ mod tests {
                     .await?;
             }
             assert_eq!(calls, bytes.len().div_ceil(step));
-            assert_eq!(batched.finish().0, expected);
+            assert_eq!(batched.finish()?.0, expected);
         }
 
         for count in [2, 4] {
@@ -316,7 +325,7 @@ mod tests {
                     input: Some(input),
                     bytes: WINDOW as u64,
                 }
-                .finish()
+                .finish()?
                 .0;
                 let expected: [u8; 16] = md5::Md5::digest(bytes).into();
                 assert_eq!(got, expected);

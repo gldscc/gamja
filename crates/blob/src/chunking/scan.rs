@@ -1,13 +1,13 @@
 //! Resume the canonical FastCDC v2020 pair scan over a growing chunk prefix.
 use super::{MAX_BYTES, MIN_BYTES, TARGET_BYTES};
 use fastcdc::v2020::{Normalization, get_gear_with_seed, select_masks};
-use std::{borrow::Cow, sync::OnceLock};
+use std::sync::OnceLock;
 
 struct Parameters {
     strict: u64,
     relaxed: u64,
-    gear: &'static [u64; 256],
-    shifted: &'static [u64; 256],
+    gear: [u64; 256],
+    shifted: [u64; 256],
 }
 
 pub struct Scanner {
@@ -21,14 +21,20 @@ impl Default for Scanner {
         static PARAMETERS: OnceLock<Parameters> = OnceLock::new();
         let parameters = PARAMETERS.get_or_init(|| {
             let (strict, relaxed) = select_masks(TARGET_BYTES, Normalization::Level1);
-            let (Cow::Borrowed(gear), Cow::Borrowed(shifted)) = get_gear_with_seed(0) else {
-                unreachable!("the unseeded FastCDC tables are static");
-            };
+            let (gear_src, shifted_src) = get_gear_with_seed(0);
+            let mut gear = [0u64; 256];
+            let mut shifted = [0u64; 256];
+            for (dst, src) in gear.iter_mut().zip(gear_src.iter()) {
+                *dst = *src;
+            }
+            for (dst, src) in shifted.iter_mut().zip(shifted_src.iter()) {
+                *dst = *src;
+            }
             Parameters {
                 strict,
                 relaxed,
-                gear: gear.try_into().expect("FastCDC table has 256 entries"),
-                shifted: shifted.try_into().expect("FastCDC table has 256 entries"),
+                gear,
+                shifted,
             }
         });
         Self {
@@ -63,8 +69,8 @@ impl Scanner {
         let shifted_mask = mask << 1;
         let mut hash = self.hash;
         let mut offset = self.offset;
-        let gear = self.parameters.gear;
-        let shifted = self.parameters.shifted;
+        let gear = &self.parameters.gear;
+        let shifted = &self.parameters.shifted;
         let (blocks, remainder) = input[offset..end].as_chunks::<8>();
         for &[a, b, c, d, e, f, g, h] in blocks {
             let h0 = (hash << 2).wrapping_add(shifted[a as usize]);

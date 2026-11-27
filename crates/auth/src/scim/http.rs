@@ -91,23 +91,42 @@ pub(super) fn validate_scim_text(value: &str, max: usize) -> Result<()> {
 }
 
 pub(super) fn scim_empty(status: u16) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff")
-        .body(Full::new(Bytes::new()))
-        .unwrap()
+    let mut response = Response::new(Full::new(Bytes::new()));
+    if let Ok(code) = http::StatusCode::from_u16(status) {
+        *response.status_mut() = code;
+    }
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        http::header::X_CONTENT_TYPE_OPTIONS,
+        http::HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 pub(super) fn scim_json(status: u16, value: &impl Serialize) -> Result<Response<Full<Bytes>>> {
     let encoded = serde_json::to_string(value).map_err(|e| Error::Backend(Box::new(e)))?;
-    Ok(Response::builder()
-        .status(status)
-        .header("content-type", "application/scim+json; charset=utf-8")
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff")
-        .body(Full::new(Bytes::copy_from_slice(encoded.as_bytes())))
-        .unwrap())
+    let mut response = Response::new(Full::new(Bytes::copy_from_slice(encoded.as_bytes())));
+    if let Ok(code) = http::StatusCode::from_u16(status) {
+        *response.status_mut() = code;
+    }
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/scim+json; charset=utf-8"),
+    );
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        http::header::X_CONTENT_TYPE_OPTIONS,
+        http::HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
 }
 
 pub(super) fn scim_error(

@@ -337,17 +337,21 @@ impl CowRelocation<'_> {
             };
             match ordering {
                 Ordering::Less => {
-                    let sector = left.take().unwrap();
-                    batch.push(sector.index, Some(sector.page))?;
+                    if let Some(sector) = left.take() {
+                        batch.push(sector.index, Some(sector.page))?;
+                    }
                     left = source.next()?;
                 }
                 Ordering::Greater => {
-                    batch.push(right.take().unwrap().index, None)?;
+                    if let Some(r) = right.take() {
+                        batch.push(r.index, None)?;
+                    }
                     right = rows.next()?;
                 }
                 Ordering::Equal => {
-                    let sector = left.take().unwrap();
-                    if blake3::hash(&sector.page).as_bytes() != &right.take().unwrap().digest {
+                    if let (Some(sector), Some(r)) = (left.take(), right.take())
+                        && blake3::hash(&sector.page).as_bytes() != &r.digest
+                    {
                         batch.push(sector.index, Some(sector.page))?;
                     }
                     left = source.next()?;

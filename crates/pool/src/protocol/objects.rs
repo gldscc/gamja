@@ -103,16 +103,10 @@ impl ObjectService for UserObjects {
 }
 impl ObjectCloning for UserObjects {
     fn domain_id(&self) -> [u8; 16] {
-        self.0
-            .cloning()
-            .expect("advertised clone capability")
-            .domain_id()
+        self.0.cloning().map_or([0; 16], ObjectCloning::domain_id)
     }
     fn max_bytes(&self) -> u64 {
-        self.0
-            .cloning()
-            .expect("advertised clone capability")
-            .max_bytes()
+        self.0.cloning().map_or(0, ObjectCloning::max_bytes)
     }
     fn clone_object(
         &self,
@@ -302,14 +296,10 @@ impl ObjectCloning for ScopedObjects {
     fn domain_id(&self) -> [u8; 16] {
         self.inner
             .cloning()
-            .expect("advertised clone capability")
-            .domain_id()
+            .map_or([0; 16], ObjectCloning::domain_id)
     }
     fn max_bytes(&self) -> u64 {
-        self.inner
-            .cloning()
-            .expect("advertised clone capability")
-            .max_bytes()
+        self.inner.cloning().map_or(0, ObjectCloning::max_bytes)
     }
     fn clone_object(
         &self,

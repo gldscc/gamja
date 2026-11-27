@@ -97,7 +97,13 @@ pub(crate) async fn handle(
                 .map(|value| value.to_str())
                 .transpose()
                 .map_err(|_| Error::invalid_manifest())?
-                .map(|value| value.split(';').next().unwrap().trim().to_owned());
+                .map(|value| {
+                    value
+                        .split_once(';')
+                        .map_or(value, |(head, _)| head)
+                        .trim()
+                        .to_owned()
+                });
             let location_repo = repo.clone();
             let (record, memory) = gateway
                 .work(move |state| {
@@ -252,7 +258,7 @@ pub(crate) async fn handle(
             if let Some(accept) = headers.get("accept") {
                 let accept = accept.to_str().map_err(|_| Error::invalid_manifest())?;
                 if !accept.split(',').any(|value| {
-                    let value = value.split(';').next().unwrap().trim();
+                    let value = value.split_once(';').map_or(value, |(head, _)| head).trim();
                     value == "*/*" || value == record.media || value == "application/*"
                 }) {
                     return Err(Error::new(

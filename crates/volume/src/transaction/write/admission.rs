@@ -144,7 +144,9 @@ impl Store {
         let immediately = admission.writers == 0 && waiting == 0;
         let fenced_before_admission = self.is_fenced();
         let draining = admission.is_closed();
-        let queue = admission.queue.as_mut().expect("commit queue enabled");
+        let Some(queue) = admission.queue.as_mut() else {
+            return Err(Error::Conflict("writer commit queue is not enabled".into()));
+        };
         if fenced_before_admission || draining {
             queue.deny(class);
             return Err(if fenced_before_admission {
@@ -175,8 +177,7 @@ impl Store {
                     && admission
                         .queue
                         .as_ref()
-                        .expect("commit queue enabled")
-                        .is_next(ticket)
+                        .is_some_and(|queue| queue.is_next(ticket))
                 {
                     break Ok(());
                 }
@@ -189,11 +190,9 @@ impl Store {
                     .0;
             };
             admission.waiters -= 1;
-            admission
-                .queue
-                .as_mut()
-                .expect("commit queue enabled")
-                .finish(ticket, began.elapsed(), result.is_ok());
+            if let Some(queue) = admission.queue.as_mut() {
+                queue.finish(ticket, began.elapsed(), result.is_ok());
+            }
             if let Err(error) = result {
                 self.inner.changed.notify_all();
                 return Err(error);

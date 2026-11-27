@@ -75,12 +75,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     if value.len() != 16 {
                         return Err(corrupt("invalid retired directory entry"));
                     }
+                    let mut cursor = ::model::binary::ByteCursor::new(value);
                     rows.push((
                         std::str::from_utf8(&key.value()[8..])
                             .map_err(|_| Error::Invalid)?
                             .to_owned(),
-                        u64::from_be_bytes(value[..8].try_into().unwrap()),
-                        u64::from_be_bytes(value[8..].try_into().unwrap()),
+                        cursor.read_u64_be()?,
+                        cursor.read_u64_be()?,
                     ));
                 }
                 rows
