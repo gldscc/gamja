@@ -1,62 +1,55 @@
-# Gamja Docker Compose MSA 운영 매뉴얼
+# Gamja Docker Compose MSA Runbook
 
-이 디렉터리는 Gamja의 **2-Zone / 4-Port MSA 네트워크 토폴로지**, 컴포넌트별 최소 비루트(`10001:10001`) Dockerfile, 프로파일 기반 단일 노드 Compose(`compose.yaml`), 컨트롤러 없는 단일 노드 Direct 우회 모드(`compose.direct.yaml`), 그리고 3-노드 HA 로컬 랩(`compose.ha.yaml`)을 제공한다. 모든 명령은 `deploy/docker` 디렉터리에서 최신 Docker Compose v2로 실행한다.
+This directory provides Gamja's **2-Zone / 4-Port MSA network topology**, 10 minimal non-root (`10001:10001`) component Dockerfiles, a profile-based single-node stack (`compose.yaml`), a controller-free single-node direct bypass overlay (`compose.direct.yaml`), and a 3-node HA local lab (`compose.ha.yaml`). Run all Compose commands from `deploy/docker` using Docker Compose v2.
 
----
+## 1. 2-Zone / 4-Port Network Topology
 
-## 1. 2-Zone / 4-Port 네트워크 토폴로지
-
-| Zone / 네트워크 | 속성 | 호스트 공개 포트 | 내부 컴포넌트 및 포트 |
+| Network Zone | Isolation | Published Host Ports | Internal Services & Ports |
 | --- | --- | --- | --- |
-| **Zone 1 (`gamja-public`)** | 외부 클라이언트 진입망 | **`:443` (HTTPS)** → `gamja-proxy` (Caddy)<br>**`:2049` (TCP, 선택)** → `gamja-gw-nfs` (`--profile nfs`) | `gamja-gw-s3:9000`, `gamja-console:8080`, `gamja-gw-registry:5000`, `gamja-gw-webdav:8081` (호스트 미공개) |
-| **Zone 2 (`gamja-internal`)** | **`internal: true`** (외부 차단, 호스트 포트 0개) | **없음 (절대 외부 공개 금지)** | **`:7000` (mTLS)** → `gamja-agent` (단일 멀티플렉스 RPC)<br>**`:7443` (mTLS)** → `gamja-controller` (쿼럼 HA·CA·감사 로그)<br>`:9090` (내부 전용 `/livez`, `/readyz`, `/metrics`) |
+| **Zone 1 (`gamja-public`)** | Edge-facing bridge | **`:443` (HTTPS)** -> `gamja-proxy` (Caddy)<br>**`:2049` (TCP, optional)** -> `gamja-gw-nfs` (`--profile nfs`) | `gamja-gw-s3:9000`, `gamja-console:8080`, `gamja-gw-registry:5000`, `gamja-gw-webdav:8081`, `gamja-gw-table:8000` (not published to host) |
+| **Zone 2 (`gamja-internal`)** | **`internal: true`** (no internet/host routing) | **None (never publish externally)** | **`:7000` (`GJRPC01` mTLS)** -> `gamja-agent`<br>**`:7443` (mTLS)** -> `gamja-controller`<br>`:9090` (internal `/livez`, `/readyz`, `/metrics`) |
 
-- `gamja-proxy`는 `gamja-public`에만 연결되므로 `gamja-agent:7000`이나 `gamja-controller:7443`에 네트워크 경로 자체가 존재하지 않는다.
-- `gamja-controller`와 `gamja-agent`는 `gamja-internal`에만 연결되며 어떠한 호스트 포트도 열지 않는다.
-- 모든 컨테이너는 `user: "10001:10001"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, 메모리/PID 상한 및 `GLIBC_TUNABLES`가 적용된 최소 Debian Bookworm Slim 이미지로 동작한다.
+- `gamja-proxy` attaches only to `gamja-public` and has no network route to `gamja-agent:7000` or `gamja-controller:7443`.
+- `gamja-controller` and `gamja-agent` attach only to `gamja-internal` and publish zero host ports.
+- All containers run on Debian Bookworm Slim with `user: "10001:10001"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit`, memory caps, and `GLIBC_TUNABLES`.
 
----
+## 2. Build Images and Initialize Storage Explicitly
 
-## 2. 이미지 빌드 및 명시적 초기화
-
-저장소는 시작 시 자동으로 디스크를 포맷하지 않는다. 먼저 환경 파일과 초기 관리자 비밀번호 파일을 준비하고, `--profile init`으로 스토리지 이미지와 컨트롤러 Root CA/PKI를 명시적으로 초기화한다.
+Gamja never auto-formats storage on startup. Prepare `.env` and the bootstrap admin password file, then run the `--profile init` containers once.
 
 ```sh
-# 1) 환경 설정 및 관리자 초기 비밀번호 준비
+# 1) Configure environment and bootstrap admin password
 cp .env.example .env
 install -d -m 0700 secrets
 openssl rand -base64 32 > secrets/admin-password
 chmod 0444 secrets/admin-password
 
-# 2) Compose 구문 및 설정 렌더링 검증
+# 2) Validate Compose rendering
 docker compose --env-file .env config --quiet
 
-# 3) 컴포넌트별 MSA 이미지 빌드 (저장소 루트에서 `mise run build docker` 사용 가능)
+# 3) Build per-component MSA images (or run `mise run build docker` from repo root)
 docker compose --env-file .env build
-docker compose --env-file .env --profile init --profile nfs --profile registry --profile webdav build
+docker compose --env-file .env --profile init --profile nfs --profile registry --profile webdav --profile table build
 
-# 4) 스토리지 Pool 이미지 및 컨트롤러 PKI 1회 초기화 (network_mode: none)
+# 4) Initialize the pool image and controller Root CA/PKI once (network_mode: none)
 docker compose --env-file .env --profile init run --rm init-storage
 docker compose --env-file .env --profile init run --rm init-controller
 ```
 
-> **보안 참고**: `secrets/` 디렉터리는 반드시 `0700`으로 유지한다. 컨테이너 내부 UID `10001`이 `/run/secrets/bootstrap_admin`을 읽을 수 있도록 파일 모드는 `0444`(또는 Linux 호스트에서 `chown 10001:10001 && chmod 0400`)로 설정한다. 평문 비밀번호를 `.env`나 YAML에 기록하지 않는다. `GAMJA_ADMIN_BOOTSTRAP_PASSWORD`와 `GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE`은 동시에 지정할 수 없다.
+Keep `secrets/` at mode `0700`. Give `secrets/admin-password` mode `0444` (or `chown 10001:10001 && chmod 0400` on Linux) so UID `10001` can read `/run/secrets/bootstrap_admin`. Never store plaintext passwords in `.env` or YAML, and do not set both `GAMJA_ADMIN_BOOTSTRAP_PASSWORD` and `GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE`.
 
-`init-controller`는 `ca.crt`, `tls.crt`, `tls.key`, `ca-seed.json`을 `controller-state` 볼륨의 `/var/lib/gamja/controller/pki`에 원자적(`0600`)으로 기록하고, MITM 방지를 위한 `ca_sha256_pin`을 출력한다.
+`init-controller` atomically writes `ca.crt`, `tls.crt`, `tls.key`, and `ca-seed.json` (`0600`) into `/var/lib/gamja/controller/pki` inside `controller-state` and prints the `ca_sha256_pin`.
 
----
+## 3. Start Controller and Issue Join Tokens
 
-## 3. 컨트롤러 기동 및 Join Token 발급·폐기
-
-기본 프로파일은 `gamja-controller`, `gamja-agent`, `gamja-console`, `gamja-gw-s3`, `gamja-proxy` 5개 서비스다. 최초 기동 시에는 컨트롤러를 먼저 띄운 뒤, 각 역할(role)별 **일회용 Join Token**을 발급하여 `.env`에 넣고 나머지 서비스를 기동한다.
+The default profile starts `gamja-controller`, `gamja-agent`, `gamja-console`, `gamja-gw-s3`, and `gamja-proxy`. Start `gamja-controller` first, issue one-time join tokens per role, save them to `.env`, and start the remaining services:
 
 ```sh
-# 1) 컨트롤러 기동 및 준비 확인
+# 1) Start the controller and wait until healthy
 docker compose --env-file .env up -d gamja-controller
 docker compose --env-file .env ps gamja-controller
 
-# 2) 각 역할별 일회용 Join Token 발급 (CA SHA-256 핀 포함: gjt1.<id>.<secret>.<ca_pin>)
-# 컨트롤러의 부트스트랩 PKI 또는 발급된 CliAdmin PKI로 실행한다.
+# 2) Issue one-time join tokens (format: gjt1.<id>.<secret>.<ca_pin>)
 docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki agent gamja-agent-1 900 1
 
@@ -67,53 +60,48 @@ docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki gateway-s3 gamja-gw-s3-1 900 1
 ```
 
-또는 슬림 CLI(`gamja`) 컨테이너로 발급·조회·폐기할 수 있다:
+List or revoke unused tokens at any time:
 
 ```sh
-# 토큰 목록 조회
 docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token list https://gamja-controller:7443 /var/lib/gamja/controller/pki
 
-# 미사용·유출 토큰 즉시 폐기 (32자리 hex token_id 지정)
 docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token revoke https://gamja-controller:7443 /var/lib/gamja/controller/pki <TOKEN_ID_32HEX>
 ```
 
-발급된 토큰 문자열(`gjt1...`)을 `.env`의 `GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_JOIN_TOKEN`, `GAMJA_GW_S3_JOIN_TOKEN`에 기록한 뒤 기본 스택을 기동한다:
+Set `GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_JOIN_TOKEN`, and `GAMJA_GW_S3_JOIN_TOKEN` in `.env`, then start the stack:
 
 ```sh
 docker compose --env-file .env up -d
 ```
 
-- 각 컴포넌트는 최초 부팅 시 로컬에서 ECDSA P-256 키쌍을 생성하고 공개키+PoP 서명만 컨트롤러로 제출해 SPIFFE URI SAN(`spiffe://gamja.local/role/<role>/id/<node_id>`)이 담긴 30일 인증서를 발급받아 자신의 `*-pki` 볼륨(`/run/gamja/pki`)에 `0600`으로 저장한다.
-- 사용이 끝난 일회용 토큰은 즉시 소진(재사용 시 `401`/`409` 거부)된다. 등록 완료 후에는 `.env`의 `GAMJA_*_JOIN_TOKEN` 값을 비워 두어도 영속화된 `*-pki` 볼륨으로 재기동 및 20일 시점 백그라운드 자동 갱신이 수행된다.
+- On first boot, each service generates a local ECDSA P-256 keypair and submits its public key with a proof-of-possession signature to obtain a 30-day certificate with a SPIFFE URI SAN (`spiffe://gamja.local/role/<role>/id/<node_id>`), persisted in `*-pki` (`/run/gamja/pki`, mode `0600`).
+- Join tokens are single-use (`401`/`409` on replay). Once enrolled, you can clear `GAMJA_*_JOIN_TOKEN` in `.env`; restarts reuse the persisted `*-pki` volume and auto-renew after 20 days.
 
----
+## 4. Optional Protocol Profiles (NFS / Registry / WebDAV / Table)
 
-## 4. 프로파일별 프로토콜 게이트웨이 기동 (NFS / Registry / WebDAV)
-
-필요한 프로토콜만 선택적으로 활성화할 수 있다. 최초 활성화 전 해당 역할의 Join Token(`gateway-nfs`, `gateway-registry`, `gateway-webdav`)을 발급해 `.env`에 설정한다.
+Enable extra gateways selectively. Before first start, issue a join token for that role (`gateway-nfs`, `gateway-registry`, `gateway-webdav`, `gateway-table`) and add it to `.env`.
 
 ### 4.1 NFSv4 (`--profile nfs`, TCP `:2049`)
 
 ```sh
-# 신뢰할 NFS 클라이언트 IP/CIDR을 .env에 명시 (기본: 172.30.94.1/32)
+# Set trusted NFS client IP/CIDRs in .env (default: 172.30.94.1/32)
 # GAMJA_NFS_ALLOWED_PEERS=172.30.94.1/32,10.20.30.0/24
 docker compose --env-file .env --profile nfs up -d gamja-gw-nfs
 ```
 
-- `:2049`는 호스트 루프백(`127.0.0.1:2049`)에만 바인딩된다. Linux NFSv4 클라이언트는 `mount -t nfs4 -o vers=4.0,proto=tcp,port=2049 127.0.0.1:/ /mnt/gamja`로 마운트한다.
-- NFS `AUTH_SYS`는 OIDC와 분리되어 있으므로 반드시 신뢰할 수 있는 IP/CIDR만 `GAMJA_NFS_ALLOWED_PEERS`에 허용한다.
+`:2049` binds to `127.0.0.1:2049` on the host. On Linux, mount with `mount -t nfs4 -o vers=4.0,proto=tcp,port=2049 127.0.0.1:/ /mnt/gamja`. Because NFS `AUTH_SYS` is separate from OIDC, only allow trusted client CIDRs in `GAMJA_NFS_ALLOWED_PEERS`.
 
-### 4.2 OCI 컨테이너 레지스트리 (`--profile registry`, `/v2/*`)
+### 4.2 OCI Container Registry (`--profile registry`, `/v2/*`)
 
 ```sh
-# .env에 역할 기반 저장소 권한 JSON 설정 (빈 배열은 기본 전체 거부)
+# Configure repository RBAC JSON in .env (empty array denies all by default)
 # GAMJA_REGISTRY_ROLES_JSON='[{"name":"engineering","enabled":true,"groups_any":["engineering"],"repositories":[{"repository":"engineering/*","pull":true,"push":true}]}]'
 docker compose --env-file .env --profile registry up -d gamja-gw-registry
 ```
 
-- `gamja-proxy`가 `https://localhost/v2/*` 요청을 `gamja-gw-registry:5000`으로 전달한다. 호스트에 별도 포트를 열지 않는다.
+`gamja-proxy` routes `https://localhost/v2/*` to `gamja-gw-registry:5000` without opening an extra host port.
 
 ### 4.3 WebDAV (`--profile webdav`, `/dav/*`)
 
@@ -121,97 +109,74 @@ docker compose --env-file .env --profile registry up -d gamja-gw-registry
 docker compose --env-file .env --profile webdav up -d gamja-gw-webdav
 ```
 
-- `gamja-proxy`가 `https://localhost/dav/*` 요청을 `gamja-gw-webdav:8081`로 전달한다. `Authorization`, `Destination`, `If`, Lock 헤더가 보존된다.
+`gamja-proxy` forwards `https://localhost/dav/*` to `gamja-gw-webdav:8081` while preserving `Authorization`, `Destination`, `If`, and Lock headers.
 
-### 4.4 전체 프로파일 동시 실행
+### 4.4 DynamoDB-Compatible Table & Vector Search (`--profile table`)
 
 ```sh
-docker compose --env-file .env --profile nfs --profile registry --profile webdav up -d
+docker compose --env-file .env --profile table up -d gamja-gw-table
 ```
 
----
+`gamja-proxy` forwards requests carrying `X-Amz-Target` or matching `/v1/tables/*` to `gamja-gw-table:8000` over HTTPS on `:443`.
 
-## 5. Console 접속 및 S3 클라이언트 연결
-
-`gamja-proxy`(Caddy)는 `https://localhost`(기본 포트 `443`)에서 Console, S3, Registry(`/v2/*`), WebDAV(`/dav/*`)를 단일 HTTPS 오리진으로 라우팅한다.
+### 4.5 Start All Profiles Together
 
 ```sh
-# Caddy 로컬 루트 CA 인증서 내보내기
+docker compose --env-file .env --profile nfs --profile registry --profile webdav --profile table up -d
+```
+
+## 5. Console Login and S3 Client Access
+
+`gamja-proxy` (Caddy) serves Console, S3, Registry (`/v2/*`), WebDAV (`/dav/*`), and Table/Vector on `https://localhost` (`:443`).
+
+```sh
+# Export Caddy's local root CA certificate
 docker compose --env-file .env cp gamja-proxy:/data/caddy/pki/authorities/local/root.crt ./local-ca.crt
 
-# Console 응답 확인
+# Verify Console reachability
 curl --cacert ./local-ca.crt https://localhost/console/
 ```
 
-- 브라우저에서 `./local-ca.crt`를 신뢰 저장소에 등록한 뒤 `https://localhost/console/`로 접속한다.
-- 초기 복구 계정은 `admin`이며 비밀번호는 `secrets/admin-password` 파일 내용이다.
-- S3 클라이언트는 `AWS_CA_BUNDLE=./local-ca.crt`, 엔드포인트 `https://localhost`(path-style)를 사용한다. 서명된 S3 요청(`Authorization: ...s3/aws4_request` 또는 presigned query)은 `/console/*`·`/v2/*`·`/dav/*`보다 우선하여 `gamja-gw-s3:9000`으로 전달된다.
-- Console의 클러스터 운영 기능(Join Token 발급/폐기, 노드 Cordon/Drain, 온라인 GC, 복제 Step-Down/Promote)은 **4-Layer Guarded Admin Ops**(Admin RBAC + `Origin`/CSRF + 60초 HMAC 2-Step Preview/Confirm + 컨트롤러 BLAKE3 해시 체인 감사 로그)로 보호된다.
+- Trust `./local-ca.crt` in your browser and open `https://localhost/console/`. The recovery username is `admin` and the password is in `secrets/admin-password`.
+- Configure S3 clients with `AWS_CA_BUNDLE=./local-ca.crt` and path-style endpoint `https://localhost`. Signed S3 requests (`Authorization: ...s3/aws4_request` or presigned queries) match before `/console/*`, `/v2/*`, `/dav/*`, and `/v1/tables/*` and route to `gamja-gw-s3:9000`.
+- Cluster admin actions in Console (join tokens, node cordon/drain, online GC, replication step-down/promote) are gated by Admin RBAC, `Origin`/CSRF checks, 60-second HMAC 2-step Preview/Confirm, and the controller's BLAKE3 hash-chained audit log.
 
----
+## 6. Stateless Gateway Rolling Restarts
 
-## 6. 게이트웨이 무중단 롤링 재시작
-
-`gamja-gw-s3`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-console`은 완전 무상태(stateless)이며, 스토리지 소유권과 영속 상태는 `gamja-agent`에 격리되어 있다.
+`gamja-gw-s3`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, and `gamja-console` hold no durable state. Storage ownership stays isolated in `gamja-agent`.
 
 ```sh
-# 예: S3 게이트웨이와 Console만 새 이미지로 롤링 재시작 (gamja-agent 미재시작)
+# Example: rebuild and restart only S3 gateway and Console without touching gamja-agent
 docker compose --env-file .env build gamja-gw-s3 gamja-console
 docker compose --env-file .env up -d --no-deps --force-recreate gamja-gw-s3 gamja-console
 ```
 
-- `SIGTERM` 수신 시 게이트웨이는 즉시 `/readyz`를 `503`으로 내리고 `GAMJA_DRAIN_TIMEOUT_SECS`(기본 30초) 동안 진행 중인 요청을 안전하게 마무리한다.
-- 이 과정에서 `gamja-agent`의 PID·저장소 세대(generation)는 전혀 변경되지 않으며, 진행 중인 `gamja-gw-nfs`의 NFSv4.0 클라이언트 리스·잠금 및 Block I/O도 중단되지 않는다.
+On `SIGTERM`, gateways flip `/readyz` to `503` and drain in-flight requests for `GAMJA_DRAIN_TIMEOUT_SECS` (default 30s) while `gamja-agent` keeps its PID, store generation, NFS leases, and block I/O uninterrupted.
 
----
+## 7. Health Probes and `:9090/metrics`
 
-## 7. Prometheus `:9090/metrics` 및 헬스 프로브 관측
-
-모든 9개 MSA 바이너리는 `gamja-internal` 전용 `:9090` 포트에서 lock-free HTTP 엔드포인트를 제공한다.
-
-- `GET /livez`: 프로세스 생존 응답 (`200 OK`)
-- `GET /readyz`: 준비 상태 및 펜싱/유지보수 여부 반영 (`200 OK` / `503 Service Unavailable`)
-- `GET /metrics`: OpenMetrics/Prometheus 0.0.4 exposition (`gamja_node_ready`, `gamja_agent_node_state`, `gamja_store_ops_total`, `gamja_store_op_latency_seconds_bucket`, `gamja_disk_bytes`, `gamja_gc_oldest_pinned_snapshot_age_seconds`, `gamja_gc_pending_free_segments`, `gamja_memory_bytes`, `gamja_cache_s3fifo_*`, `gamja_memory_elastic_*`, `gamja_repl_*`, `gamja_ec_*`, `gamja_rpc_*`)
-
-컨테이너 내부 또는 `gamja-internal`에 연결된 내부 Prometheus에서 스크래핑한다:
+All running MSA daemons expose lock-free `/livez`, `/readyz`, and Prometheus/OpenMetrics `/metrics` on `:9090` inside `gamja-internal`:
 
 ```sh
-# 각 서비스의 준비 상태 직접 프로브 (호스트 미공개)
 docker compose --env-file .env exec gamja-agent /usr/local/bin/gamja-agent probe http://127.0.0.1:9090/readyz
 docker compose --env-file .env exec gamja-controller /usr/local/bin/gamja-controller probe http://127.0.0.1:9090/readyz
 ```
 
-Prometheus `scrape_configs` 예시(`gamja-internal` 네트워크에 Prometheus 컨테이너 배치 시):
+See [../observability/README.md](../observability/README.md) for Prometheus scrape targets, alert rules, and the Grafana cluster overview dashboard.
 
-```yaml
-scrape_configs:
-  - job_name: gamja-msa
-    static_configs:
-      - targets:
-          - gamja-controller:9090
-          - gamja-agent:9090
-          - gamja-console:9090
-          - gamja-gw-s3:9090
-          - gamja-gw-nfs:9090
-          - gamja-gw-registry:9090
-          - gamja-gw-webdav:9090
-```
+## 8. Drain, Offline Maintenance, and Backups
 
----
-
-## 8. 드레인, 오프라인 유지보수 및 백업
-
-### 8.1 온라인 Cordon / Drain 및 GC
+### 8.1 Online Cordon / Drain and GC
 
 ```sh
-# 노드 신규 배치 차단(cordon) → 드레인(drain) → 복구(uncordon)
+# Drain an agent before maintenance
 docker compose --env-file .env run --rm --no-deps \
   -v controller-state:/var/lib/gamja/controller:ro \
   -e GAMJA_CONTROLLER=https://gamja-controller:7443 \
   -e GAMJA_PKI_DIR=/var/lib/gamja/controller/pki \
   init-storage node drain gamja-agent-1 "planned maintenance"
 
-# 온라인 GC 트리거 (드라이런 또는 실행)
+# Trigger online GC (dry-run)
 docker compose --env-file .env run --rm --no-deps \
   -v controller-state:/var/lib/gamja/controller:ro \
   -e GAMJA_CONTROLLER=https://gamja-controller:7443 \
@@ -219,70 +184,59 @@ docker compose --env-file .env run --rm --no-deps \
   init-storage gc gamja-agent-1 --dry-run
 ```
 
-### 8.2 오프라인 GC 및 볼륨 백업
+### 8.2 Offline Inspection and Cold Volume Backup
 
-오프라인 물리 정리(`gc-physical`)·오프라인 GC(`gc-offline`)·이미지 파일 백업 전에는 `gamja-agent`를 안전하게 중지(`stop`)해 배타적 볼륨 잠금을 해제한다.
+Stop `gamja-agent` cleanly before offline pool maintenance or backing up `agent-data` so the exclusive store lock is released after checkpointing:
 
 ```sh
-# 1) 에이전트 정상 드레인 종료 (stop_grace_period 동안 checkpoint 및 디바이스 핸들 해제)
+# 1) Stop the agent cleanly
 docker compose --env-file .env stop gamja-agent
 
-# 2) 오프라인 검사/GC 실행 (CLI 컨테이너, 네트워크 없음)
+# 2) Inspect offline pool (network_mode: none)
 docker compose --env-file .env --profile init run --rm \
   --entrypoint /usr/local/bin/gamja init-storage \
   storage info /etc/gamja/offline.toml
 
-# 3) Named Volume 콜드 백업 예시 (agent-data + controller-state)
+# 3) Cold-backup the agent-data named volume
 docker run --rm -v gamja-msa_agent-data:/src:ro -v "$PWD/backups:/dst" \
   debian:bookworm-slim tar -czf /dst/agent-data-$(date +%Y%m%d%H%M%S).tar.gz -C /src .
 
-# 4) 에이전트 재기동
+# 4) Restart the agent
 docker compose --env-file .env start gamja-agent
 ```
 
-`docker compose down`은 명명된 볼륨(`agent-data`, `controller-state`, `*-pki`, `caddy-data`)을 보존한다.
+`docker compose down` preserves named volumes (`agent-data`, `controller-state`, `*-pki`, `caddy-data`).
 
----
+## 9. Single-Node Direct Mode (`compose.direct.yaml`)
 
-## 9. 단일 노드 Direct 우회 모드 (`compose.direct.yaml`)
-
-`gamja-controller` 없이 소규모 단일 노드를 바로 운영하려면 `compose.direct.yaml` 오버레이를 결합한다. 모든 게이트웨이와 Console은 `GAMJA_AGENT=gamja-agent:7000`과 정적 mTLS 디렉터리(`GAMJA_DIRECT_TLS_DIR=./secrets/direct-tls`)로 에이전트에 직접 연결한다.
+To run a single-node stack without `gamja-controller`, combine `compose.yaml` with `compose.direct.yaml`. Gateways and Console connect directly to `gamja-agent:7000` using static mTLS credentials in `GAMJA_DIRECT_TLS_DIR` (`./secrets/direct-tls/{ca.crt,tls.crt,tls.key}` with SANs for `gamja-agent` and `172.30.95.10`):
 
 ```sh
-# 1) ./secrets/direct-tls/{ca.crt,tls.crt,tls.key} 준비 (SAN에 gamja-agent 및 172.30.95.10 포함)
-# 2) 스토리지 초기화 (컨트롤러 초기화 불필요)
 docker compose --env-file .env -f compose.yaml -f compose.direct.yaml --profile init run --rm init-storage
-
-# 3) 컨트롤러 0대로 기동
 docker compose --env-file .env -f compose.yaml -f compose.direct.yaml up -d
 ```
 
-- `GAMJA_CONTROLLER`와 `GAMJA_AGENT`는 상호 배타적이며, 둘 다 설정되면 모든 바이너리가 fail-closed로 즉시 거부한다.
+`GAMJA_CONTROLLER` and `GAMJA_AGENT` are mutually exclusive; setting both causes binaries to exit fail-closed at startup.
 
----
+## 10. 3-Node HA Local Lab (`compose.ha.yaml`)
 
-## 10. 3-노드 HA 로컬 랩 (`compose.ha.yaml`)
-
-로컬에서 **3-노드 쿼럼 컨트롤러(`r=3 / q=2`)**와 **3-노드 스토리지 에이전트**의 리더 선출, 자동 장애 전환(< 3초), `control_outage` 데이터면 무중단 경계를 검증하려면 `compose.ha.yaml`을 사용한다.
+Use `compose.ha.yaml` to test a **3-node quorum controller ensemble (`r=3 / q=2`)** and **3 storage agents**:
 
 ```sh
 compose_ha() { docker compose --env-file .env -f compose.yaml -f compose.ha.yaml "$@"; }
 
-# 1) 3-노드 컨트롤러 앙상블 CA/PKI 원자적 초기화 + 3개 에이전트 이미지 생성
+# 1) Initialize 3-node controller PKI and 3 agent pool images
 compose_ha --profile init run --rm init-ha-controllers
 compose_ha --profile init run --rm init-ha-storage-1
 compose_ha --profile init run --rm init-ha-storage-2
 compose_ha --profile init run --rm init-ha-storage-3
 
-# 2) 3-노드 컨트롤러 기동 및 쿼럼 선출 확인
+# 2) Start the 3-node controller quorum
 compose_ha up -d gamja-controller-1 gamja-controller-2 gamja-controller-3
 
-# 3) 각 에이전트(1~3) 및 게이트웨이용 Join Token 발급 후 .env에 기록
-#    (GAMJA_AGENT_1_JOIN_TOKEN, GAMJA_AGENT_2_JOIN_TOKEN, GAMJA_AGENT_3_JOIN_TOKEN 등)
+# 3) Issue join tokens for agents 1-3 and gateways, record them in .env, then start all services
 compose_ha up -d
 ```
 
-### 장애 전환 및 `control_outage` 검증 시나리오
-
-1. **컨트롤러 1대 장애 (`1 of 3` 손실)**: `compose_ha kill gamja-controller-1` 실행 시 남은 2대가 3초 이내 새 리더를 선출하며 제어면·데이터면 모두 무중단으로 유지된다.
-2. **컨트롤러 2대 장애 (`2 of 3` 손실 = `control_outage`)**: `compose_ha kill gamja-controller-2` 추가 실행 시 신규 토큰 발급·등록·배치 변경은 `503`으로 fail-closed 되지만, 기존 S3/NFS/Registry/WebDAV 데이터면 I/O는 캐시된 토폴로지와 `:7000` mTLS로 100% 중단 없이 계속 동작한다.
+- **1-of-3 controller loss**: `compose_ha kill gamja-controller-1` triggers a new Raft leader election in under 3 seconds with zero control-plane or data-plane interruption.
+- **2-of-3 controller loss (`control_outage`)**: `compose_ha kill gamja-controller-2` causes new enrollments, token operations, and topology mutations to fail closed (`503`), while existing S3, NFS, Registry, WebDAV, and Table traffic continues uninterrupted over `:7000` mTLS using cached topology.

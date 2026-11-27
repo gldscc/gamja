@@ -1,103 +1,36 @@
-# 한 Store 안의 쓰기 승인 경계
+# Write-Approval Domains and Conflict Scheduling
 
-현재 Block COW 쓰기는 `NativeBlockShard::mutate`에서 Store 트랜잭션을 열고,
-Volume이 한 writer와 COW 루트를 통해 게시한다. Sector 저널의 작은 쓰기는
-저널에 먼저 승인되며, 체크포인트가 해당 결정을 COW에 재생한다. Files와 S3에도
-저널 승인 경로가 있지만, 같은 저널 샤드의 게시에는 하나의 순서가 있고
-기존 범위를 벗어나면 COW 경로로 돌아갈 수 있다. 모든 내구성 호출은 같은
-backing 장치의 제출 한도와 장치 배리어를 공유한다.
+Every `volume::Store` coordinates concurrent mutations across Block, Filesystem (NFS/WebDAV), S3, and Table/Vector workloads through a shared approval boundary in [`crates/volume/src/journal/approval/`](../../crates/volume/src/journal/approval/mod.rs) and [`crates/pool/src/approval/`](../../crates/pool/src/approval/owner.rs). The goal is deterministic conflict ordering, zero lock holds across disk I/O, and atomic checkpoint advancement into the Store's COW B+Tree.
 
-## 충돌과 메모리
+## Logical Conflict Footprints
 
-| 계약 | 충돌 판정 | 함께 보호할 상태 |
+Mutations declare their complete logical footprint before acquiring execution lanes:
+
+| Domain | Conflict Predicate | Jointly Protected State |
 | --- | --- | --- |
-| Block | 볼륨과 논리 섹터 범위의 교집합 | grant 변경, 소유권 전환, 볼륨 크기, FLUSH 장벽 |
-| Files | 파일 ID·세대와 바이트 범위의 교집합 | truncate, EOF 연장, 삭제, 파일 크기·changeid 게시 |
-| S3 | 버킷·객체 키의 일치 | 조건부 갱신, 버전 생성, 삭제와 multipart 완료 |
-| 공유 본문 | 청크 ID와 실제 참조 변경 | 후보 청크 등록, 임시 pin, 참조 증감, 회수 |
+| **Block** | `(volume_id, logical_sector_range)` intersection | Writer grants, ownership transitions, volume size, `FLUSH` barriers |
+| **Files (NFS / WebDAV)** | `(inode, generation, byte_range)` intersection | `truncate`, EOF extension, unlink/rename, monotonic `changeid` and size |
+| **Objects (S3 / Registry)** | `(dataset, key)` equality | Conditional PUT/CAS, versioning, deletion, multipart completion |
+| **Table / Vector** | `(table_id, partition_key_range)` | Item CAS, GSI updates, 2PC prepare/commit locks, SPFresh posting updates |
 
-요청이 바꾸는 논리 범위로 충돌을 계산한다. 양쪽 접근이 쓰기 또는 범위 전체
-변경을 포함하고 겹칠 때만 같은 순서를 사용한다. 파일의 배치와 메타데이터에는
-동일 inode의 독립적인 범위 게시 이후에도 단조로운 changeid가 필요하다.
-파일 크기를 바꾸지 않는 쓰기의 속성은 게시 순번 기준으로 합쳐야 하며, EOF와
-truncate의 변경은 해당 inode의 영향받는 범위를 함께 보호한다.
+Two operations serialize only when their footprints intersect and at least one is a write (or `FLUSH` / barrier). Non-conflicting operations execute concurrently across independent lanes.
 
-분할 수와 진행 중인 예약 수를 기존 Store 예산으로 제한한다. 모든 섹터나
-모든 객체 키에 락을 할당하지 않는다. 요청은 현재 가진 크레딧 아래에서
-범위와 pin을 등록하고, 예산이 없으면 기존 대기 또는 거절을 반환한다.
-여러 경계를 필요로 하는 요청은 적용 전에 정해진 순서로 전체 예약을 잡는다.
+## Bounded Conflict Scheduler (`Schedule`)
 
-### 제한된 비동기 실행
+1. **Admission outside locks**: Large payloads are hashed, compressed, and staged under the Store's `MemoryLease` budget before entering the scheduler. The scheduler slot holds only the sorted half-open footprint intervals and a reference to the prepared payload or durable location.
+2. **Deterministic dependency DAG**: On admission, a new slot compares its sorted intervals against currently active slots (`A` active slots, at most `F` intervals per request: `O(1 + A*F)` comparison cost, `O(1 + A)` for single-range requests). Directed edges flow strictly from earlier to later slots, making cycles impossible.
+3. **Zero-starvation dispatch**: Slots with zero remaining predecessors appear in a machine-word ready bitmask. Idle lane workers select ready slots in `O(1)` time with rotating cursor start indices, grouping up to `MAX_BATCH = 8` mutually non-conflicting mutations (`BatchItems<T>`) per lane commit. Barriers (`FLUSH`) execute via a separate bitmask without consuming a data lane.
+4. **Cancellation and ambiguity**: Canceling a slot before dispatch clears its dependency edges and unblocks successors. Once a physical append begins, an `OutcomeUnknown` result fences the affected authority until reopen/recovery resolves whether the slot committed.
 
-본문 준비는 충돌 대기 앞에서 기존 바이트 크레딧으로 제한한다. 상태 판단이나
-게시가 필요한 단계만 기존 요청 크레딧으로 실행 후보에 등록한다. 요청의 상태
-범위를 고정 슬롯에 참조로 두고, 선행·후속 의존성과 실행 가능 슬롯은 비트
-집합으로 표현한다. 같은 상태에 접근하고 하나 이상이 쓰기인 경우에만 의존성을
-추가한다. 키의 해시 충돌은 실제 키 비교로 해소한다. 완료 이벤트는 실제 후속
-요청만 갱신한다. 디스크 호출과 영속화 중에는 조정 락을 보유하지 않는다.
+## Dual-Lane `ApprovalJournal` and Checkpoints
 
-자원별 범위는 등록 전에 정렬하고, 겹치지 않는 반열린 구간으로 정규화한다.
-겹치는 읽기와 쓰기는 겹치는 부분만 쓰기로 표시한다. 슬롯 수 K 중 실제 활성
-수 A만 방문한다. 요청당 최대 범위 수를 F로 두면 두 범위 목록을 한 번씩 훑어
-등록에 O(1 + A·F)번 비교한다. 일반 단일 범위 요청끼리는 O(1 + A)다.
-정렬되지 않은 범위의 전처리는 O(F log F)이며 등록 락 밖에서 수행한다.
-가변 길이 키의 비교 비용은 별도다.
+[`ApprovalJournal`](../../crates/volume/src/journal/approval/mod.rs) writes durable approval records across two independent lanes per Store:
 
-실행 선택은 O(1), 완료는 직접 후속 수 d에 대해 O(d + 1)이다. K가 한
-기계어 비트 수 이하면 스케줄러 메타데이터는 O(K) 워드다. 범위는 기존 요청의
-메모리에서 참조한다.
+- **Lane assignment at dispatch**: Slots receive physical sequence numbers only after dependencies clear and payload preparation finishes, preventing head-of-line stalls behind slow payload uploads.
+- **Monotonic replay sequences**: Conflicting mutations across the two lanes never run concurrently; the second waits until the first finishes both journal durability and read-view publication. Each committed record gets an atomic monotonic `replay_seq`, allowing crash recovery to merge-sort the two lanes streaming one record per lane at a time.
+- **Double-checked checkpoint cut**: Checkpoint advancement samples the per-lane visible `replay_seq` twice and advances the COW B+Tree root only up to the contiguous confirmed cut. Both the logical B+Tree updates and the persisted `Checkpoint` watermark commit in one COW transaction before old journal slots are recycled.
 
-증명 범위는 **선택한 충돌 순서를 유지하는 모든 실행**이다. 각 간선은 더
-일찍 등록한 요청에서 나중 요청으로 향하므로 순환이 없다. 진행 중인 선행자가
-없으면 즉시 실행 가능하고, 마지막 선행자의 완료가 실행 가능 상태를 만든다.
-따라서 상태 범위가 정확하고 자원 크레딧이 있으면 이 순서에 필요하지 않은
-스케줄러 대기는 없다. 충돌 요청의 순서를 동적으로 재선택하는 스케줄링과
-장치 큐의 지연은 이 증명의 범위 밖이다.
+## Further Reading
 
-[실행 순서 참조 모델](../../dev/verification/store-commit-schedule.rs)은
-Store 제품 경로와 별도로 이 성질을 시험한다. 운영 연결에서는 FLUSH 대상의
-누락 없는 확정, writer 세대 재검증, 승인 기록의 원자적 게시와 장애 복구를
-함께 구현해야 한다.
-
-## 기록과 게시
-
-1. 현재 권한과 소유권을 확인하고 충돌 범위를 예약한다. 본문을 요청별 불변
-   위치에 기록하며, 이때 다른 범위의 메타데이터 게시 락을 보유하지 않는다.
-2. 본문이 영속화된 작업의 승인 기록에 논리 변경, 참조 위치, 소유 epoch를
-   넣고 두 증거를 영속화한다. 여러 기록이 같은 장치 장벽을 사용할 수 있으나
-   승인 준비가 끝난 집합만 묶는다.
-3. 승인 기록의 변경을 해당 범위의 읽기 뷰에 원자적으로 게시한 뒤 ACK한다.
-   다중 섹터 쓰기와 객체 버전 전체가 응답의 최소 원자 단위다. 여러 승인
-   단위에 걸친 요청은 같은 결정의 모든 부분이 확인되기 전에는 보이지 않아야
-   한다. COW 반영은 승인된 변경의 체크포인트로 처리한다.
-4. Block FLUSH는 같은 볼륨에 장벽을 설치하고 이전 제출의 승인 결과를 모든
-   관련 범위에서 확인한다. writer 변경은 이전 grant로 실행 중인 범위를
-   정리하고 새 epoch를 영속 게시한다. 재시도에서 결과가 불확실한 쓰기를
-   성공이나 새 쓰기로 간주하지 않는다.
-
-## 재개방과 회수
-
-재시작할 때 체크포인트의 승인 순번과 소유 epoch를 읽는다. 각 승인 단위의
-증거·본문을 검증하고, 다중 단위 변경은 최종 결정을 확인한 뒤 해당 순서로
-복구한다. 부분 준비 위치는 가시 뷰에 포함하지 않는다. 체크포인트의 라이브
-참조, 재생에 필요한 승인, 진행 중인 읽기와 본문 준비 pin이 모두 사라진
-위치만 회수한다. 공유 청크는 마지막 참조가 사라진 결정이 영속화되기 전까지
-기존 위치에서 읽을 수 있어야 한다.
-
-## 두 섹터 승인 시험
-
-Sector 저널의 기존 원자 2섹터 승인 형식으로 연속된 8 KiB 쓰기를 게시하는
-후보를 시험했다. 두 페이지가 모두 데이터를 가지고 segment 전환이 필요한
-경우를 제외했을 때, Store writer를 잡은 상태에서도 두 페이지의 승인·FLUSH가
-끝났다. 이 경로의 최종 승인은 여전히 기존 저널 writer와 append 슬롯을 사용했다.
-
-같은 SSD·Store·한도의 혼합 부하에서 NFS WRITE+fsync p99가 11.17 ms에서
-116.28 ms로 올랐다. 별도 진단에서 102.99 ms가 걸린 NFS 요청은
-`journal_slots`로 거부돼 100.12 ms 뒤 재전송됐다. 기존 Block COW ACK의
-대기를 기존 저널 입장 경계로 옮기면서 새 경합이 생겼으므로 이 후보는 철회했다.
-
-범위별 승인 단위, 범위 간 복구와 공유 청크의 최종 참조 전환은 미구현이다.
-같은 Store에서 독립 요청의 준비와 게시를 각각 정지시키는 시험, 겹치는 쓰기의
-순서, FLUSH·writer 차단·강제 종료와 같은 SSD 비교를 완료 근거로 삼는다.
-
-[시험과 재현 패치](../../dev/verification/2026-11-23-sector-wide-approval-shared-store.json)
+- [`crates/volume/src/journal/approval/README.md`](../../crates/volume/src/journal/approval/README.md) — detailed scheduler bitmask and replay invariants.
+- [`crates/volume/src/transaction/overlay_wal.rs`](../../crates/volume/src/transaction/overlay_wal.rs) — RPO=0 write-ahead log (`*.overlay.wal`) protecting buffered delta overlays before COW B+Tree merge.

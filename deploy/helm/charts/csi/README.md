@@ -114,12 +114,12 @@ private Unix sockets while Controller and Node keep serving.
 
 | Container | Command |
 | --- | --- |
-| Controller | `gamja-block-csi relocate-lane /socket/csi.sock prepare request.toml` |
-| Controller, optional | `gamja-block-csi relocate-lane /socket/csi.sock catch-up request.toml` |
-| Node holding the device | `gamja-block-csi relocate-lane /plugin/csi.sock hold request.toml > held.json` |
-| Controller | `gamja-block-csi relocate-lane /socket/csi.sock cut-over held.json > grant.json` |
-| Node holding the device | `gamja-block-csi relocate-lane /plugin/csi.sock resume request.toml grant.json > resumed.json` |
-| Controller | `gamja-block-csi relocate-lane /socket/csi.sock complete resumed.json` |
+| Controller | `gamja-csi relocate-lane /socket/csi.sock prepare request.toml` |
+| Controller, optional | `gamja-csi relocate-lane /socket/csi.sock catch-up request.toml` |
+| Node holding the device | `gamja-csi relocate-lane /plugin/csi.sock hold request.toml > held.json` |
+| Controller | `gamja-csi relocate-lane /socket/csi.sock cut-over held.json > grant.json` |
+| Node holding the device | `gamja-csi relocate-lane /plugin/csi.sock resume request.toml grant.json > resumed.json` |
+| Controller | `gamja-csi relocate-lane /socket/csi.sock complete resumed.json` |
 
 Transfer the generated receipt and grant files between the stated containers.
 The Controller reserves destination capacity during `prepare` and blocks ordinary
@@ -262,16 +262,17 @@ epoch. Stop CSI Node on the attached worker and stop the CSI controller before
 opening their respective state with the maintenance commands. Keep the workload
 Pod and PVC attached.
 
-1. Run `hold-relocation <node.toml> <intent.toml>` on the attached worker. This
+1. Run `gamja-csi hold-relocation <node.toml> <intent.toml>` on the attached worker. This
    freezes the device queue and flushes all active owners.
-2. Run `fence-relocation <controller.toml> <intent.toml>` against the controller
-   ledger. Once fencing succeeds, stop the source and destination Block owners
-   and use `gamja native block move-cow-volume` on the exclusively opened Pools.
+2. Run `gamja-csi fence-relocation <controller.toml> <intent.toml>` against the controller
+   ledger. Once fencing succeeds, migrate the fenced shard data to the destination
+   Pool before cutover (for live single-lane moves between running `gamja-agent`
+   owners without stopping the CSI pods, prefer `gamja-csi relocate-lane` above).
 3. Start the owners and capture the JSON from
-   `publish-live-relocation <controller.toml> <intent.toml>`. The controller
+   `gamja-csi publish-live-relocation <controller.toml> <intent.toml>`. The controller
    verifies the destination proof, publishes the new route, and grants the same
    worker the next writer generation.
-4. Run `resume-relocation <node.toml> <intent.toml> <grant.json>` on the worker.
+4. Run `gamja-csi resume-relocation <node.toml> <intent.toml> <grant.json>` on the worker.
    The worker records the successor, replaces the paused device's connections,
    and resumes the same device. Use the new grant for the existing
    VolumeAttachment's `gamja.grant` attachment metadata before restoring the

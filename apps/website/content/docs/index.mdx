@@ -1,21 +1,45 @@
 ---
-title: 감자 스토리지
-description: 한 노드에서 시작하는 S3·NFS·Block·OCI 스토리지의 사용 방법과 운영 범위.
+title: Gamja Storage
+description: A 6-in-1 distributed Rust storage system with zero external databases, 10-binary MSA isolation, and hybrid vector search.
 ---
 
-감자는 메모리와 디스크 쓰기를 아끼도록 설계한 Rust 저장 엔진입니다. 객체, 공유 파일, 블록 볼륨, 컨테이너 이미지를 다룹니다. 기본 배포는 로컬 Pool을 여는 저장 프로세스 하나입니다.
+Gamja is a distributed storage engine written in Rust. It serves six storage interfaces from one Micro-Store core without relying on external databases, metadata stores, or runtime agents.
 
-| 하려는 일 | 접속 방법 | 데이터 주소 |
-| --- | --- | --- |
-| 앱에서 파일과 백업을 업로드 | S3 | 버킷과 객체 키 |
-| 서버끼리 폴더를 공유 | NFSv4.0 | export와 파일 경로 |
-| 볼륨의 지정 범위를 읽고 쓰기 | Native Block RPC | 볼륨 ID와 바이트 오프셋 |
-| CI에서 컨테이너 이미지를 배포 | OCI Registry | 저장소와 태그 또는 digest |
+| Interface | Binary & Port | What It Stores | Primary Use |
+| --- | --- | --- | --- |
+| S3 | `gamja-gw-s3` (`:9000` -> `:443`) | Buckets and object keys | App data, backups, shared Files |
+| CSI Block | `gamja-csi` + `drivers/block` | Raw Block volumes & offsets | Kubernetes `ReadWriteOnce` PVCs via `blk-mq`/kTLS |
+| NFSv4.0 | `gamja-gw-nfs` (`:2049`) | POSIX files & directories | Multi-host shared mounts (`FILE_SYNC`) |
+| WebDAV | `gamja-gw-webdav` (`:8081` -> `/dav/*`) | Shared files & locks | Authenticated HTTP file access |
+| OCI Registry | `gamja-gw-registry` (`:5000` -> `/v2/*`) | Container manifests & blobs | CI/CD image push, pull, referrers |
+| Table & Vector RAG | `gamja-gw-table` (`:8000`) | DynamoDB items, dense/sparse/MV vectors | Atomic structured records + hybrid RAG |
 
-S3 버킷과 NFS export를 같은 Files 데이터셋에 연결하면 두 경로에서 같은 파일을 읽고 쓸 수 있습니다. Block 볼륨과 OCI 저장소는 각 인터페이스의 데이터 모델과 권한을 따릅니다.
+## Design Principles
 
-- [빠른 시작](/docs/quickstart/)에서 로컬 이미지를 초기화하고 첫 서버를 띄웁니다.
-- [접속 방식](/docs/interfaces/)에서 지원 작업과 공유 데이터셋 설정을 확인합니다.
-- [저장 엔진](/docs/architecture/)에서 메모리·쓰기 승인·복구·장치 배치를 그림으로 봅니다.
-- [운영](/docs/operations/)에서 drain, 재시작과 장치 작업 순서를 확인합니다.
-- [벤치마크](/docs/benchmarks/)에서 최신 실측의 조건과 결과를 확인합니다.
+- **Zero external databases.** Metadata, chunk indexes, leases, locks, and vector indexes live in a single copy-on-write engine (`volume::Store` + `kv`). There is no external etcd, FoundationDB, SQLite, or key-value dependency.
+- **10-binary MSA isolation.** Control (`gamja-controller` on `:7443`) and data (`gamja-agent` on `:7000`) are separated from stateless protocol gateways (`gamja-gw-*`), `gamja-console` (`:8080`), `gamja-csi`, and the operator CLI (`gamja`). `.config/checks/dag.sh` verifies Cargo dependency boundaries across all 10 binaries on every build.
+- **Safety without runtime surprises.** Every workspace crate outside audited arch-isolated SIMD and `io_uring` leaves compiles with `#![forbid(unsafe_code)]`. Non-test code across 935 Rust files contains `0` `.unwrap()` or `.expect()` calls.
+- **RPO=0 write approval.** Client writes flush payload bytes and an explicit approval proof in `OverlayWal` before returning `ACK`. Checkpointing merges deltas into the COW B+Tree asynchronously without blocking reads or stalling healthy disks.
+- **Zero-knob erasure tiering.** `ErasurePolicy::Auto` scales Tier 1 quorum (`1..=3` replicas) and Tier 2 cold erasure coding from `RS(2,1)` up to `LRC(12,2,2)` based on healthy cluster size, while blocking silent durability downgrades fail-closed.
+
+## When to Use Gamja
+
+Gamja fits teams that want one storage deployment for object, file, block, container, and RAG vector workloads without operating separate Ceph, MinIO, etcd, and vector database clusters. Strict 2-Zone network separation keeps control (`:7443`) and storage (`:7000`) off public interfaces.
+
+## Honest Scope and Limits
+
+Gamja's correctness and crash-recovery guarantees are verified on macOS ARM64 and Linux ARM64 CI (`669` fast tests, `136` durability tests with real OS sync, `40` console UI tests, and `6` deterministic chaos scenarios on `main`). Several areas remain outside current qualification:
+
+- Multi-host bare-metal NVMe long-duration soak testing
+- External vector benchmarks on BEIR or MS MARCO (current numbers use a deterministic seeded 2,048-document corpus)
+- NFSv4.1, Kerberos/GSS authentication, and full AWS IAM policy evaluation
+- Multi-region active-active geo-replication
+
+## Where to Go Next
+
+- [Quickstart](/docs/quickstart/) — Boot the 2-Zone MSA stack in Docker Compose or Helm, or run the Hybrid Vector RAG example.
+- [Architecture](/docs/architecture/) — Control vs. data plane, `GJRPC01`, Micro-Stores, `OverlayWal`, `ErasurePolicy::Auto`, and `O(log N)` placement.
+- [Interfaces](/docs/interfaces/) — Protocol coverage, shared S3/NFS datasets, `drivers/block`, and DynamoDB + Hybrid Vector RAG.
+- [Operations](/docs/operations/) — `gamja` CLI diagnostics, CloudEvents webhooks, `_gamja_ops`, PITR backups, `ClusterFeatureGate`, and 3-tier Policy Gate autopilot.
+- [Benchmarks](/docs/benchmarks/) — Measured `main` latencies, QPS, and reproduction commands.
+- [Dev & Chaos Lab](/docs/lab/) — `mise` verification gates, `dev/chaos` fault injection, and `examples/rag/`.
