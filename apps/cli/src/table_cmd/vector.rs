@@ -6,15 +6,15 @@ use super::{
     vector_parse::{build_create_table_request, build_hybrid_query_req, build_multivec_query_req},
 };
 use crate::{
-    output::{OutputFormat, print_output},
-    remote::ConnectionFlags,
+    output::OutputFormat,
+    remote::{ConnectionFlags, RemoteTarget},
     text,
 };
 use contracts::table::{
-    ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
-    MultiVectorIndexSpec, MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
-    PartitionDirectorySnapshot, PayloadIndexSpec, QueryPlanInfo, ScoredTableItem, SparseIndexSpec,
-    TableSchema, VectorIndexSpec, VectorSearchPort,
+    ExecutionPath, FusionStrategy, HybridQueryResp, HybridScoredItem, MultiVectorIndexSpec,
+    MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PayloadIndexSpec,
+    QueryPlanInfo, ScoredTableItem, SparseIndexSpec, TableSchema, VectorIndexSpec,
+    VectorSearchPort,
 };
 use model::{Error, Result};
 use serde::Serialize;
@@ -61,17 +61,13 @@ fn cmd_create(
 ) -> Result<()> {
     let (req, dry_run) = build_create_table_request(table, args)?;
     if dry_run {
-        return print_output(
-            format,
-            &serde_json::json!({
-                "dry_run": true,
-                "request": req,
-            }),
-        );
+        return format.present(&serde_json::json!({
+            "dry_run": true,
+            "request": req,
+        }));
     }
     let ctrl = conn.connect_controller()?;
-    let reply = ctrl.create_table(&req)?;
-    print_output(format, &reply)
+    format.present(&ctrl.create_table(&req)?)
 }
 
 fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Result<()> {
@@ -84,7 +80,7 @@ fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Re
         payload_indexes: schema.payload_indexes,
         multi_vector_indexes: schema.multi_vector_indexes,
     };
-    print_output(format, &view)
+    format.present(&view)
 }
 
 fn cmd_hybrid(
@@ -95,8 +91,13 @@ fn cmd_hybrid(
 ) -> Result<()> {
     let (schema, dir, pool) = resolve_target_and_pool(conn, table)?;
     let req = build_hybrid_query_req(schema.id, args)?;
-    let resp = dispatch_hybrid(&pool, dir.as_ref(), &req)?;
-    print_output(format, &resp)
+    let resp = dispatch_partitions(
+        &pool,
+        dir.as_ref(),
+        |client| client.hybrid_query(&req),
+        |r| merge_hybrid(r, req.fusion, req.top_k),
+    )?;
+    format.present(&resp)
 }
 
 fn cmd_multivec(
@@ -107,93 +108,69 @@ fn cmd_multivec(
 ) -> Result<()> {
     let (schema, dir, pool) = resolve_target_and_pool(conn, table)?;
     let req = build_multivec_query_req(schema.id, args)?;
-    let resp = dispatch_multivec(&pool, dir.as_ref(), &req)?;
-    print_output(format, &resp)
+    let resp = dispatch_partitions(
+        &pool,
+        dir.as_ref(),
+        |client| client.multi_vector_query(&req),
+        |r| merge_multivec(r, req.top_k),
+    )?;
+    format.present(&resp)
 }
 
 fn resolve_schema_only(conn: &ConnectionFlags, table: &str) -> Result<TableSchema> {
-    if conn.has_controller() {
-        let ctrl = conn.connect_controller()?;
-        return Ok(resolve_controller_table(&ctrl, table)?.schema);
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => Ok(resolve_controller_table(&ctrl, table)?.schema),
+        RemoteTarget::Agent(_) => {
+            let pool = build_direct_pool(conn)?;
+            let client = pool.table_client()?;
+            resolve_agent_schema(&client, table)
+        }
     }
-    if conn.has_agent() {
-        let pool = build_direct_pool(conn)?;
-        let client = pool.table_client()?;
-        return resolve_agent_schema(&client, table);
-    }
-    Err(Error::InvalidArgument(
-        "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-    ))
 }
 
 fn resolve_target_and_pool(
     conn: &ConnectionFlags,
     table: &str,
 ) -> Result<(TableSchema, Option<PartitionDirectorySnapshot>, AgentPool)> {
-    if conn.has_controller() {
-        let ctrl = conn.connect_controller()?;
-        let desc = resolve_controller_table(&ctrl, table)?;
-        let pool = build_controller_agent_pool(conn, &ctrl)?;
-        return Ok((desc.schema, Some(desc.directory), pool));
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => {
+            let desc = resolve_controller_table(&ctrl, table)?;
+            let pool = build_controller_agent_pool(conn, &ctrl)?;
+            Ok((desc.schema, Some(desc.directory), pool))
+        }
+        RemoteTarget::Agent(_) => {
+            let pool = build_direct_pool(conn)?;
+            let client = pool.table_client()?;
+            let schema = resolve_agent_schema(&client, table)?;
+            let dir = client.get_directory(schema.id).ok();
+            Ok((schema, dir, pool))
+        }
     }
-    if conn.has_agent() {
-        let pool = build_direct_pool(conn)?;
-        let client = pool.table_client()?;
-        let schema = resolve_agent_schema(&client, table)?;
-        let dir = client.get_directory(schema.id).ok();
-        return Ok((schema, dir, pool));
-    }
-    Err(Error::InvalidArgument(
-        "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-    ))
 }
 
-fn dispatch_hybrid(
+fn dispatch_partitions<R>(
     pool: &AgentPool,
     dir: Option<&PartitionDirectorySnapshot>,
-    req: &HybridQueryReq,
-) -> Result<HybridQueryResp> {
+    call: impl Fn(&transport::TableClient) -> Result<R>,
+    merge: impl FnOnce(Vec<R>) -> Result<R>,
+) -> Result<R> {
     let Some(snapshot) = dir.filter(|d| !d.partitions.is_empty()) else {
-        return pool.table_client()?.hybrid_query(req);
+        return call(&pool.table_client()?);
     };
-    if snapshot.partitions.len() == 1 {
+    if let [only] = snapshot.partitions.as_slice() {
         let client = pool
-            .table_client_for_group(snapshot.partitions[0].group_id)
+            .table_client_for_group(only.group_id)
             .or_else(|_| pool.table_client())?;
-        return client.hybrid_query(req);
+        return call(&client);
     }
     let mut responses = Vec::with_capacity(snapshot.partitions.len());
     for part in &snapshot.partitions {
         let client = pool
             .table_client_for_group(part.group_id)
             .or_else(|_| pool.table_client())?;
-        responses.push(client.hybrid_query(req)?);
+        responses.push(call(&client)?);
     }
-    merge_hybrid(responses, req.fusion, req.top_k)
-}
-
-fn dispatch_multivec(
-    pool: &AgentPool,
-    dir: Option<&PartitionDirectorySnapshot>,
-    req: &MultiVectorQueryReq,
-) -> Result<MultiVectorQueryResp> {
-    let Some(snapshot) = dir.filter(|d| !d.partitions.is_empty()) else {
-        return pool.table_client()?.multi_vector_query(req);
-    };
-    if snapshot.partitions.len() == 1 {
-        let client = pool
-            .table_client_for_group(snapshot.partitions[0].group_id)
-            .or_else(|_| pool.table_client())?;
-        return client.multi_vector_query(req);
-    }
-    let mut responses = Vec::with_capacity(snapshot.partitions.len());
-    for part in &snapshot.partitions {
-        let client = pool
-            .table_client_for_group(part.group_id)
-            .or_else(|_| pool.table_client())?;
-        responses.push(client.multi_vector_query(req)?);
-    }
-    merge_multivec(responses, req.top_k)
+    merge(responses)
 }
 
 fn merge_hybrid(

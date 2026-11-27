@@ -1,9 +1,5 @@
-use super::{ConnectionFlags, admin_op_request};
-use crate::{
-    decode_hex, number,
-    output::{OutputFormat, print_output},
-    text,
-};
+use super::{ConnectionFlags, RemoteTarget, admin_op_request};
+use crate::{ArgCursor, decode_hex, number, output::OutputFormat, text};
 use contracts::{
     agent::{
         AgentAdmin, NodeState, NodeStateRequest, OnlineGcRequest, PromoteTermRequest,
@@ -45,30 +41,24 @@ pub(super) fn cmd_node(
         }
     };
     let request = NodeStateRequest { state, reason };
-    if conn.has_controller() {
-        let ctrl = conn.connect_controller()?;
-        let reply = ctrl.admin_execute(&admin_op_request(
-            conn,
-            AdminOpKind::SetNodeState {
-                target_node_id,
-                request,
-            },
-        )?)?;
-        print_output(format, &reply)
-    } else if conn.has_agent() {
-        let agent = conn.connect_agent()?;
-        let next = agent.set_node_state(request)?;
-        print_output(
-            format,
-            &serde_json::json!({
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => {
+            let reply = ctrl.admin_execute(&admin_op_request(
+                conn,
+                AdminOpKind::SetNodeState {
+                    target_node_id,
+                    request,
+                },
+            )?)?;
+            format.present(&reply)
+        }
+        RemoteTarget::Agent(agent) => {
+            let next = agent.set_node_state(request)?;
+            format.present(&serde_json::json!({
                 "node_id": target_node_id,
                 "node_state": next,
-            }),
-        )
-    } else {
-        Err(Error::InvalidArgument(
-            "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-        ))
+            }))
+        }
     }
 }
 
@@ -78,9 +68,8 @@ pub(super) fn cmd_repl(
     format: OutputFormat,
 ) -> Result<()> {
     match args {
-        [sub, rest @ ..] if sub == "status" && rest.len() <= 1 => {
-            if conn.has_controller() {
-                let ctrl = conn.connect_controller()?;
+        [sub, rest @ ..] if sub == "status" && rest.len() <= 1 => match conn.connect_target()? {
+            RemoteTarget::Controller(ctrl) => {
                 let snap = ctrl.cluster_snapshot()?;
                 if let Some(node_os) = rest.first() {
                     let target = text(node_os)?;
@@ -89,37 +78,24 @@ pub(super) fn cmd_repl(
                         .into_iter()
                         .find(|a| a.node_id == target)
                         .ok_or(Error::NotFound)?;
-                    print_output(
-                        format,
-                        &serde_json::json!({
-                            "node_id": agent.node_id,
-                            "role": agent.role,
-                            "replication": agent.last_status.and_then(|s| s.replication),
-                        }),
-                    )
+                    format.present(&serde_json::json!({
+                        "node_id": agent.node_id,
+                        "role": agent.role,
+                        "replication": agent.last_status.and_then(|s| s.replication),
+                    }))
                 } else {
-                    print_output(
-                        format,
-                        &serde_json::json!({
-                            "replica_groups": snap.replica_groups,
-                            "agents": snap.agents.into_iter().map(|a| serde_json::json!({
-                                "node_id": a.node_id,
-                                "role": a.role,
-                                "replication": a.last_status.and_then(|s| s.replication),
-                            })).collect::<Vec<_>>(),
-                        }),
-                    )
+                    format.present(&serde_json::json!({
+                        "replica_groups": snap.replica_groups,
+                        "agents": snap.agents.into_iter().map(|a| serde_json::json!({
+                            "node_id": a.node_id,
+                            "role": a.role,
+                            "replication": a.last_status.and_then(|s| s.replication),
+                        })).collect::<Vec<_>>(),
+                    }))
                 }
-            } else if conn.has_agent() {
-                let agent = conn.connect_agent()?;
-                let status = agent.replication_status()?;
-                print_output(format, &status)
-            } else {
-                Err(Error::InvalidArgument(
-                    "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-                ))
             }
-        }
+            RemoteTarget::Agent(agent) => format.present(&agent.replication_status()?),
+        },
         [sub, node_os] if sub == "reconcile" => {
             let target_node_id = text(node_os)?.to_owned();
             validate_node_id(&target_node_id)?;
@@ -129,11 +105,9 @@ pub(super) fn cmd_repl(
                     conn,
                     AdminOpKind::TriggerReconcile { target_node_id },
                 )?)?;
-                print_output(format, &reply)
+                format.present(&reply)
             } else {
-                let agent = conn.connect_agent()?;
-                let report = agent.trigger_reconcile()?;
-                print_output(format, &report)
+                format.present(&conn.connect_agent()?.trigger_reconcile()?)
             }
         }
         [sub, node_os, group_os, term_os, rest @ ..] if sub == "step-down" => {
@@ -169,11 +143,9 @@ pub(super) fn cmd_repl(
                         request,
                     },
                 )?)?;
-                print_output(format, &reply)
+                format.present(&reply)
             } else {
-                let agent = conn.connect_agent()?;
-                let reply = agent.planned_step_down(request)?;
-                print_output(format, &reply)
+                format.present(&conn.connect_agent()?.planned_step_down(request)?)
             }
         }
         [sub, node_os, group_os, term_os, min_order_os] if sub == "promote" => {
@@ -199,11 +171,9 @@ pub(super) fn cmd_repl(
                         request,
                     },
                 )?)?;
-                print_output(format, &reply)
+                format.present(&reply)
             } else {
-                let agent = conn.connect_agent()?;
-                let reply = agent.promote_term(request)?;
-                print_output(format, &reply)
+                format.present(&conn.connect_agent()?.promote_term(request)?)
             }
         }
         [sub, rest @ ..] if sub == "force-recover" => {
@@ -211,40 +181,25 @@ pub(super) fn cmd_repl(
             let mut target: Option<ReplicaId> = None;
             let mut confirm_subquorum_recovery = false;
             let mut reason = String::new();
-            let mut i = 0;
-            while i < rest.len() {
-                match text(&rest[i])? {
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
                     "--group" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--group requires a 32-hex group ID"))?;
-                        group = Some(ReplicaGroupId(decode_hex::<16>(
-                            text(v)?,
-                            "invalid 32-hex replica group ID",
-                        )?));
-                        i += 2;
+                        group = Some(ReplicaGroupId(
+                            cursor.next_parsed("--group requires a 32-hex group ID", |s| {
+                                decode_hex::<16>(s, "invalid 32-hex replica group ID")
+                            })?,
+                        ));
                     }
                     "--target" => {
-                        let v = rest.get(i + 1).ok_or(Error::InvalidArgument(
-                            "--target requires a 32-hex replica ID",
-                        ))?;
-                        target = Some(ReplicaId(decode_hex::<16>(
-                            text(v)?,
-                            "invalid 32-hex replica ID",
-                        )?));
-                        i += 2;
+                        target = Some(ReplicaId(
+                            cursor.next_parsed("--target requires a 32-hex replica ID", |s| {
+                                decode_hex::<16>(s, "invalid 32-hex replica ID")
+                            })?,
+                        ));
                     }
-                    "--confirm-subquorum-recovery" => {
-                        confirm_subquorum_recovery = true;
-                        i += 1;
-                    }
-                    "--reason" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--reason requires a value"))?;
-                        reason = text(v)?.to_owned();
-                        i += 2;
-                    }
+                    "--confirm-subquorum-recovery" => confirm_subquorum_recovery = true,
+                    "--reason" => reason = cursor.next_string("--reason requires a value")?,
                     _ => {
                         return Err(Error::InvalidArgument(
                             "usage: gamja repl force-recover --group <id> --target <replica-id> --confirm-subquorum-recovery [--reason <text>]",
@@ -264,19 +219,14 @@ pub(super) fn cmd_repl(
                 ));
             }
             let ctrl = conn.connect_controller()?;
-            let actor = conn
-                .operator
-                .clone()
-                .unwrap_or_else(|| "gamja-cli".to_owned());
             let req = ForceRecoverRequest {
                 group_id,
                 target_replica,
                 confirm_subquorum_recovery,
-                actor,
+                actor: conn.operator_actor(),
                 reason,
             };
-            let reply = ctrl.force_recover(&req)?;
-            print_output(format, &reply)
+            format.present(&ctrl.force_recover(&req)?)
         }
         _ => Err(Error::InvalidArgument(
             "usage: gamja repl <status [node-id] | reconcile <node-id> | step-down <node-id> <group-32hex> <expected-term> | promote <node-id> <group-32hex> <new-term> <min-order> | force-recover --group <id> --target <replica-id> --confirm-subquorum-recovery>",
@@ -297,19 +247,12 @@ pub(super) fn cmd_gc(
     let target_node_id = text(node_os)?.to_owned();
     validate_node_id(&target_node_id)?;
     let mut request = OnlineGcRequest::default();
-    let mut i = 0;
-    while i < rest.len() {
-        match text(&rest[i])? {
-            "--dry-run" => {
-                request.dry_run = true;
-                i += 1;
-            }
+    let mut cursor = ArgCursor::new(rest);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--dry-run" => request.dry_run = true,
             "--timeout-ms" => {
-                let v = rest
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--timeout-ms requires milliseconds"))?;
-                request.mark_timeout_ms = number(v)?;
-                i += 2;
+                request.mark_timeout_ms = cursor.next_num("--timeout-ms requires milliseconds")?;
             }
             _ => return Err(Error::InvalidArgument("unknown gc flag")),
         }
@@ -323,10 +266,8 @@ pub(super) fn cmd_gc(
                 request,
             },
         )?)?;
-        print_output(format, &reply)
+        format.present(&reply)
     } else {
-        let agent = conn.connect_agent()?;
-        let report = agent.trigger_online_gc(request)?;
-        print_output(format, &report)
+        format.present(&conn.connect_agent()?.trigger_online_gc(request)?)
     }
 }

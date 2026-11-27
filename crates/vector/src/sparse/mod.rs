@@ -18,7 +18,10 @@ pub use codec::{
 pub use tokenizer::{
     is_cjk, term_id, tokenize_for_bm25, tokenize_unicode_cjk, tokenize_unicode_cjk_tokens,
 };
-pub use wand::{BlockMaxWandIndex, SearchStats};
+pub use wand::{
+    BlockMaxWandIndex, SearchStats, SparseScoreMode, WandSearchScratch,
+    wand_search_lists_with_scratch,
+};
 
 /// Normalization strategy for [`weighted_linear_fuse_with_norm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

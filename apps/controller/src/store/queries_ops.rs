@@ -21,7 +21,7 @@ impl ControllerStore {
             .iter()
             .filter(|rec| rec.seq > since_seq)
             .take(limit)
-            .cloned()
+            .map(|rec| (**rec).clone())
             .collect())
     }
 
@@ -37,7 +37,7 @@ impl ControllerStore {
             .iter()
             .filter(|rec| rec.seq >= from_seq && to_seq.is_none_or(|max_seq| rec.seq <= max_seq))
             .take(limit)
-            .cloned()
+            .map(|rec| (**rec).clone())
             .collect())
     }
 
@@ -47,28 +47,56 @@ impl ControllerStore {
             .load()
             .hooks
             .values()
-            .map(StoredHookConfig::to_masked_config)
+            .map(|h| h.to_masked_config())
             .collect())
     }
 
     pub fn list_hooks_internal(&self) -> Result<Vec<StoredHookConfig>> {
-        Ok(self.snapshot.load().hooks.values().cloned().collect())
+        Ok(self
+            .snapshot
+            .load()
+            .hooks
+            .values()
+            .map(|h| (**h).clone())
+            .collect())
     }
 
     pub fn get_hook_internal(&self, hook_id: &str) -> Result<Option<StoredHookConfig>> {
-        Ok(self.snapshot.load().hooks.get(hook_id).cloned())
+        Ok(self
+            .snapshot
+            .load()
+            .hooks
+            .get(hook_id)
+            .map(|h| (**h).clone()))
     }
 
     pub fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
-        Ok(self.snapshot.load().hook_dlq.values().cloned().collect())
+        Ok(self
+            .snapshot
+            .load()
+            .hook_dlq
+            .values()
+            .map(|e| (**e).clone())
+            .collect())
     }
 
     pub fn get_hook_dlq(&self, entry_id: &str) -> Result<Option<HookDlqEntry>> {
-        Ok(self.snapshot.load().hook_dlq.get(entry_id).cloned())
+        Ok(self
+            .snapshot
+            .load()
+            .hook_dlq
+            .get(entry_id)
+            .map(|e| (**e).clone()))
     }
 
     pub fn list_tenant_quotas(&self) -> Result<Vec<TenantQuota>> {
-        Ok(self.snapshot.load().quotas.values().cloned().collect())
+        Ok(self
+            .snapshot
+            .load()
+            .quotas
+            .values()
+            .map(|q| (**q).clone())
+            .collect())
     }
 
     pub fn list_ilm_policies(&self) -> Result<Vec<IlmPolicy>> {
@@ -77,7 +105,7 @@ impl ControllerStore {
             .load()
             .ilm_policies
             .values()
-            .cloned()
+            .map(|p| (**p).clone())
             .collect())
     }
 
@@ -87,7 +115,7 @@ impl ControllerStore {
             .load()
             .snapshot_schedules
             .values()
-            .cloned()
+            .map(|s| (**s).clone())
             .collect())
     }
 

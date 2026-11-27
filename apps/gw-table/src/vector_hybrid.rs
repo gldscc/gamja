@@ -31,16 +31,14 @@ pub fn handle_rest_hybrid_search(
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let table_name = match table_override {
-        Some(t) => t,
-        None => extract_table_name_field(body)?,
-    };
-    let schema = executor.resolve_schema(table_name)?;
-    let (req, pk_hint) = decode_hybrid_query_req(body, &schema)?;
-    let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
-    admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = execute_hybrid_query(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
-    Ok(encode_hybrid_resp(&resp, &schema, false))
+    dispatch_hybrid_search(
+        table_override,
+        body,
+        executor,
+        vector_backend,
+        admission,
+        false,
+    )
 }
 
 /// Handle `X-Amz-Target: GamjaVector_20260101.HybridSearch` / `GamjaVector_20250101.HybridSearch`.
@@ -50,13 +48,7 @@ pub fn handle_target_hybrid_search(
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let table_name = extract_table_name_field(body)?;
-    let schema = executor.resolve_schema(table_name)?;
-    let (req, pk_hint) = decode_hybrid_query_req(body, &schema)?;
-    let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
-    admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = execute_hybrid_query(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
-    Ok(encode_hybrid_resp(&resp, &schema, true))
+    dispatch_hybrid_search(None, body, executor, vector_backend, admission, true)
 }
 
 /// Handle REST `POST /v1/vector/multivec` or `POST /v1/tables/{table}/vectors/multivec`.
@@ -67,16 +59,14 @@ pub fn handle_rest_multivec_search(
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let table_name = match table_override {
-        Some(t) => t,
-        None => extract_table_name_field(body)?,
-    };
-    let schema = executor.resolve_schema(table_name)?;
-    let (req, pk_hint) = decode_multivec_query_req(body, &schema)?;
-    let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
-    admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = execute_multivec_query(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
-    Ok(encode_multivec_resp(&resp, &schema, false))
+    dispatch_multivec_search(
+        table_override,
+        body,
+        executor,
+        vector_backend,
+        admission,
+        false,
+    )
 }
 
 /// Handle `X-Amz-Target: GamjaVector_20260101.MultiVectorSearch` / `GamjaVector_20250101.MultiVectorSearch`.
@@ -86,13 +76,47 @@ pub fn handle_target_multivec_search(
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let table_name = extract_table_name_field(body)?;
+    dispatch_multivec_search(None, body, executor, vector_backend, admission, true)
+}
+
+fn dispatch_hybrid_search(
+    table_override: Option<&str>,
+    body: &Value,
+    executor: &dyn PartitionExecutor,
+    vector_backend: &dyn VectorGatewayBackend,
+    admission: &TableAdmissionController,
+    pascal_case: bool,
+) -> Result<Value, DynamoError> {
+    let table_name = match table_override {
+        Some(t) => t,
+        None => extract_table_name_field(body)?,
+    };
+    let schema = executor.resolve_schema(table_name)?;
+    let (req, pk_hint) = decode_hybrid_query_req(body, &schema)?;
+    let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
+    admission.admit_read(schema.id, schema.throughput, rcu)?;
+    let resp = execute_hybrid_query(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
+    Ok(encode_hybrid_resp(&resp, &schema, pascal_case))
+}
+
+fn dispatch_multivec_search(
+    table_override: Option<&str>,
+    body: &Value,
+    executor: &dyn PartitionExecutor,
+    vector_backend: &dyn VectorGatewayBackend,
+    admission: &TableAdmissionController,
+    pascal_case: bool,
+) -> Result<Value, DynamoError> {
+    let table_name = match table_override {
+        Some(t) => t,
+        None => extract_table_name_field(body)?,
+    };
     let schema = executor.resolve_schema(table_name)?;
     let (req, pk_hint) = decode_multivec_query_req(body, &schema)?;
     let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
     admission.admit_read(schema.id, schema.throughput, rcu)?;
     let resp = execute_multivec_query(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
-    Ok(encode_multivec_resp(&resp, &schema, true))
+    Ok(encode_multivec_resp(&resp, &schema, pascal_case))
 }
 
 fn execute_hybrid_query(
@@ -197,7 +221,7 @@ pub(crate) fn merge_hybrid_responses(
     top_k: usize,
 ) -> HybridQueryResp {
     let mut plans = Vec::with_capacity(resps.len());
-    let mut dedup: HashMap<Vec<u8>, (HybridScoredItem, Vec<u8>)> = HashMap::new();
+    let mut dedup: HashMap<Vec<u8>, HybridScoredItem> = HashMap::new();
 
     for resp in resps {
         if let Some(p) = resp.plan {
@@ -205,7 +229,7 @@ pub(crate) fn merge_hybrid_responses(
         }
         for hit in resp.items {
             let kbytes = canonical_key_bytes(&hit.key);
-            if let Some((existing, _)) = dedup.get_mut(&kbytes) {
+            if let Some(existing) = dedup.get_mut(&kbytes) {
                 if hit.score.total_cmp(&existing.score) == Ordering::Greater {
                     existing.score = hit.score;
                 }
@@ -215,12 +239,13 @@ pub(crate) fn merge_hybrid_responses(
                 existing.dense_rank = min_opt_rank(existing.dense_rank, hit.dense_rank);
                 existing.sparse_rank = min_opt_rank(existing.sparse_rank, hit.sparse_rank);
             } else {
-                dedup.insert(kbytes.clone(), (hit, kbytes));
+                dedup.insert(kbytes, hit);
             }
         }
     }
 
-    let mut entries: Vec<(HybridScoredItem, Vec<u8>)> = dedup.into_values().collect();
+    let mut entries: Vec<(HybridScoredItem, Vec<u8>)> =
+        dedup.into_iter().map(|(k, h)| (h, k)).collect();
     if let FusionStrategy::Rrf { k } = fusion {
         apply_global_rrf(&mut entries, k);
     }
@@ -289,7 +314,7 @@ pub(crate) fn merge_multivec_responses(
     top_k: usize,
 ) -> MultiVectorQueryResp {
     let mut plans = Vec::with_capacity(resps.len());
-    let mut dedup: HashMap<Vec<u8>, (ScoredTableItem, Vec<u8>)> = HashMap::new();
+    let mut dedup: HashMap<Vec<u8>, ScoredTableItem> = HashMap::new();
 
     for resp in resps {
         if let Some(p) = resp.plan {
@@ -297,7 +322,7 @@ pub(crate) fn merge_multivec_responses(
         }
         for hit in resp.items {
             let kbytes = canonical_key_bytes(&hit.key);
-            if let Some((existing, _)) = dedup.get_mut(&kbytes) {
+            if let Some(existing) = dedup.get_mut(&kbytes) {
                 if hit.score.total_cmp(&existing.score) == Ordering::Greater {
                     existing.score = hit.score;
                     if hit.item.is_some() {
@@ -307,12 +332,13 @@ pub(crate) fn merge_multivec_responses(
                     existing.item = hit.item;
                 }
             } else {
-                dedup.insert(kbytes.clone(), (hit, kbytes));
+                dedup.insert(kbytes, hit);
             }
         }
     }
 
-    let mut entries: Vec<(ScoredTableItem, Vec<u8>)> = dedup.into_values().collect();
+    let mut entries: Vec<(ScoredTableItem, Vec<u8>)> =
+        dedup.into_iter().map(|(k, h)| (h, k)).collect();
     entries.sort_by(|(a, ak), (b, bk)| b.score.total_cmp(&a.score).then_with(|| ak.cmp(bk)));
     entries.truncate(top_k);
     MultiVectorQueryResp {

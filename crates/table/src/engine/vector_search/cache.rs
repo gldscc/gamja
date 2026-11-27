@@ -30,7 +30,7 @@ pub(super) struct CachedPostingEntry {
 /// `ColdVectorManifest`, and `pk_ord -> (lists, vec_ids)` index.
 pub(crate) struct CachedSpfreshIndex {
     pub(super) global_version: u64,
-    pub(super) directory: Arc<CentroidDirectory>,
+    pub(crate) directory: Arc<CentroidDirectory>,
     pub(super) cold_manifest: Option<Arc<ColdVectorManifest>>,
     lists: RwLock<HashMap<PostingListId, CachedPostingEntry>>,
     pub(super) pk_index: HashMap<Vec<u8>, PkPostingIndex>,
@@ -71,7 +71,8 @@ impl CachedSpfreshIndex {
             pairs.sort_unstable_by_key(|&(id, _)| id);
             let vec_ids: Vec<VectorRecordId> = pairs.iter().map(|&(id, _)| id).collect();
             let vec_lists: Vec<PostingListId> = pairs.iter().map(|&(_, lid)| lid).collect();
-            let mut lists = vec_lists.clone();
+            let mut lists = Vec::with_capacity(vec_lists.len());
+            lists.extend_from_slice(&vec_lists);
             lists.sort_unstable();
             lists.dedup();
             pk_index.insert(
@@ -88,7 +89,7 @@ impl CachedSpfreshIndex {
             global_version: directory.global_version,
             directory: Arc::new(directory),
             cold_manifest,
-            lists: RwLock::new(HashMap::new()),
+            lists: RwLock::new(HashMap::with_capacity(nlist_hint(&pk_index))),
             pk_index,
             record_to_doc,
         }))
@@ -129,9 +130,17 @@ impl CachedSpfreshIndex {
     }
 }
 
-pub(super) struct LoadedSearchList {
-    pub(super) list: Arc<PostingList>,
-    pub(super) raw_base_addr: Option<Address>,
-    pub(super) raw_byte_len: u32,
-    pub(super) is_cold: bool,
+fn nlist_hint(pk_index: &HashMap<Vec<u8>, PkPostingIndex>) -> usize {
+    pk_index
+        .values()
+        .map(|entry| entry.lists.len())
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) struct LoadedSearchList {
+    pub(crate) list: Arc<PostingList>,
+    pub(crate) raw_base_addr: Option<Address>,
+    pub(crate) raw_byte_len: u32,
+    pub(crate) is_cold: bool,
 }

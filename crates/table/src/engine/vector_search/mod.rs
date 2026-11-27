@@ -3,12 +3,9 @@
 mod cache;
 mod delta;
 
-pub(crate) use cache::CachedSpfreshIndex;
+pub(crate) use cache::{CachedSpfreshIndex, LoadedSearchList};
 
-use self::{
-    cache::LoadedSearchList,
-    delta::{cmp_table_key, scan_hot_vec_delta},
-};
+use self::delta::{cmp_table_key, scan_hot_vec_delta};
 use crate::{
     engine::{
         TableEngine,
@@ -93,9 +90,9 @@ impl TableEngine {
         let metric = to_vector_metric(vidx.metric);
 
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
-        let mut candidates: Vec<(f32, TableKey)> = Vec::new();
         let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };
         let delta_cap = req.top_k.saturating_mul(filter_multiplier).max(1);
+        let mut candidates: Vec<(f32, TableKey)> = Vec::with_capacity(delta_cap);
 
         scan_hot_vec_delta(
             &snap,
@@ -147,6 +144,7 @@ impl TableEngine {
                 continue;
             }
             let r_key = keys::row_key(req.table_id, &key)?;
+            self.vector_perf.record_item_hydration_read();
             let Some(raw_row) = snap.get(&r_key)? else {
                 continue;
             };
@@ -193,7 +191,7 @@ impl TableEngine {
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let metric = to_vector_metric(vidx.metric);
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
-        let mut candidates: Vec<(f32, TableKey)> = Vec::new();
+        let mut candidates: Vec<(f32, TableKey)> = Vec::with_capacity(top_k);
         scan_hot_vec_delta(
             snap,
             table_id,
@@ -226,7 +224,7 @@ impl TableEngine {
         Ok(candidates)
     }
 
-    fn get_or_open_spfresh_index(
+    pub(crate) fn get_or_open_spfresh_index(
         &self,
         snap: &Snapshot,
         table_id: TableId,
@@ -434,9 +432,6 @@ impl TableEngine {
     where
         F: FnMut(u64) -> bool,
     {
-        let dim = cached.directory.config.dim;
-        let raw_encoding = cached.directory.config.raw_encoding;
-        let raw_stride = raw_encoding.bytes_per_vec(dim);
         let loaded_meta: RefCell<HashMap<PostingListId, LoadedSearchList>> = RefCell::new(
             HashMap::with_capacity(params.nprobe.min(cached.directory.entries.len())),
         );
@@ -449,100 +444,19 @@ impl TableEngine {
                 candidate_lists,
                 allow_id,
                 |list_id| {
-                    if let Some(cold_manifest) = cached.cold_manifest.as_ref()
-                        && cold_manifest.lists.contains_key(&list_id)
-                    {
-                        let list =
-                            self.load_cold_posting_list(table_id, vidx_id, cold_manifest, list_id)?;
-                        loaded_meta.borrow_mut().insert(
-                            list_id,
-                            LoadedSearchList {
-                                list: Arc::clone(&list),
-                                raw_base_addr: None,
-                                raw_byte_len: 0,
-                                is_cold: true,
-                            },
-                        );
-                        return Ok(list);
-                    }
-                    let entry = cached.get_or_load_hot_entry(snap, table_id, vidx_id, list_id)?;
-                    loaded_meta.borrow_mut().insert(
+                    let list = self.load_search_list_meta(
+                        snap,
+                        cached,
+                        table_id,
+                        vidx_id,
                         list_id,
-                        LoadedSearchList {
-                            list: Arc::clone(&entry.list),
-                            raw_base_addr: entry.raw_base_addr,
-                            raw_byte_len: entry.raw_byte_len,
-                            is_cold: false,
-                        },
-                    );
-                    Ok(entry.list)
+                        &mut loaded_meta.borrow_mut(),
+                    )?;
+                    Ok(list)
                 },
                 |targets, out_f32| {
                     let meta = loaded_meta.borrow();
-                    let mut hot_targets: Vec<(usize, Address)> = Vec::new();
-                    let mut cold_targets: Vec<(usize, PostingListId, usize)> = Vec::new();
-
-                    for (out_idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
-                        let info = meta.get(&list_id).ok_or(Error::NotFound)?;
-                        if info.list.record_ids.get(slot) != Some(&record_id) {
-                            return Err(corrupt("rerank slot record_id mismatch"));
-                        }
-                        if info.is_cold {
-                            cold_targets.push((out_idx, list_id, slot));
-                        } else {
-                            let base_addr = info.raw_base_addr.ok_or_else(|| {
-                                corrupt("hot posting list missing companion raw extent")
-                            })?;
-                            let end_byte = (slot + 1)
-                                .checked_mul(raw_stride)
-                                .ok_or_else(|| corrupt("hot raw vector offset overflow"))?;
-                            if end_byte > info.raw_byte_len as usize {
-                                return Err(corrupt("hot raw vector slot out of bounds"));
-                            }
-                            let offset =
-                                base_addr
-                                    .offset
-                                    .checked_add((slot * raw_stride) as u32)
-                                    .ok_or_else(|| corrupt("hot raw extent address overflow"))?;
-                            let addr = Address {
-                                offset,
-                                ..base_addr
-                            };
-                            hot_targets.push((out_idx, addr));
-                        }
-                    }
-
-                    if !hot_targets.is_empty() {
-                        let mut raw_buf = vec![0u8; hot_targets.len() * raw_stride];
-                        let mut batch: Vec<(Address, &mut [u8])> = hot_targets
-                            .iter()
-                            .zip(raw_buf.chunks_exact_mut(raw_stride))
-                            .map(|(&(_, addr), slot_buf)| (addr, slot_buf))
-                            .collect();
-                        snap.read_bytes_batch(&mut batch)?;
-                        for (&(out_idx, _), raw_slice) in
-                            hot_targets.iter().zip(raw_buf.chunks_exact(raw_stride))
-                        {
-                            decode_raw_slice_to_f32(
-                                raw_encoding,
-                                raw_slice,
-                                &mut out_f32[out_idx * dim..(out_idx + 1) * dim],
-                            );
-                        }
-                    }
-
-                    if !cold_targets.is_empty() {
-                        let cold_manifest = cached.cold_manifest.as_ref().ok_or(Error::NotFound)?;
-                        self.fetch_cold_raw_vectors(
-                            cold_manifest,
-                            raw_encoding,
-                            dim,
-                            &cold_targets,
-                            out_f32,
-                        )?;
-                    }
-
-                    Ok(())
+                    self.fetch_raw_rerank_vectors(snap, cached, &meta, targets, out_f32)
                 },
                 scratch,
             )
@@ -554,6 +468,126 @@ impl TableEngine {
                 .fetch_add(1, AtomicOrdering::Relaxed);
         }
         Ok((hits, probed))
+    }
+
+    pub(crate) fn load_search_list_meta(
+        &self,
+        snap: &Snapshot,
+        cached: &CachedSpfreshIndex,
+        table_id: TableId,
+        vidx_id: u32,
+        list_id: PostingListId,
+        loaded_meta: &mut HashMap<PostingListId, LoadedSearchList>,
+    ) -> Result<Arc<vector::spfresh::PostingList>> {
+        if let Some(existing) = loaded_meta.get(&list_id) {
+            return Ok(Arc::clone(&existing.list));
+        }
+        if let Some(cold_manifest) = cached.cold_manifest.as_ref()
+            && cold_manifest.lists.contains_key(&list_id)
+        {
+            let list = self.load_cold_posting_list(table_id, vidx_id, cold_manifest, list_id)?;
+            loaded_meta.insert(
+                list_id,
+                LoadedSearchList {
+                    list: Arc::clone(&list),
+                    raw_base_addr: None,
+                    raw_byte_len: 0,
+                    is_cold: true,
+                },
+            );
+            return Ok(list);
+        }
+        let entry = cached.get_or_load_hot_entry(snap, table_id, vidx_id, list_id)?;
+        loaded_meta.insert(
+            list_id,
+            LoadedSearchList {
+                list: Arc::clone(&entry.list),
+                raw_base_addr: entry.raw_base_addr,
+                raw_byte_len: entry.raw_byte_len,
+                is_cold: false,
+            },
+        );
+        Ok(entry.list)
+    }
+
+    pub(crate) fn fetch_raw_rerank_vectors(
+        &self,
+        snap: &Snapshot,
+        cached: &CachedSpfreshIndex,
+        meta: &HashMap<PostingListId, LoadedSearchList>,
+        targets: &[(PostingListId, usize, VectorRecordId)],
+        out_f32: &mut [f32],
+    ) -> Result<()> {
+        let dim = cached.directory.config.dim;
+        let raw_encoding = cached.directory.config.raw_encoding;
+        let raw_stride = raw_encoding.bytes_per_vec(dim);
+        let mut hot_targets: Vec<(usize, Address)> = Vec::with_capacity(targets.len());
+        let mut cold_targets: Vec<(usize, PostingListId, usize)> = if cached.cold_manifest.is_some()
+        {
+            Vec::with_capacity(targets.len())
+        } else {
+            Vec::new()
+        };
+
+        for (out_idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
+            let info = meta.get(&list_id).ok_or(Error::NotFound)?;
+            if info.list.record_ids.get(slot) != Some(&record_id) {
+                return Err(corrupt("rerank slot record_id mismatch"));
+            }
+            if info.is_cold {
+                cold_targets.push((out_idx, list_id, slot));
+            } else {
+                let base_addr = info
+                    .raw_base_addr
+                    .ok_or_else(|| corrupt("hot posting list missing companion raw extent"))?;
+                let end_byte = (slot + 1)
+                    .checked_mul(raw_stride)
+                    .ok_or_else(|| corrupt("hot raw vector offset overflow"))?;
+                if end_byte > info.raw_byte_len as usize {
+                    return Err(corrupt("hot raw vector slot out of bounds"));
+                }
+                let offset = base_addr
+                    .offset
+                    .checked_add((slot * raw_stride) as u32)
+                    .ok_or_else(|| corrupt("hot raw extent address overflow"))?;
+                hot_targets.push((
+                    out_idx,
+                    Address {
+                        offset,
+                        ..base_addr
+                    },
+                ));
+            }
+        }
+
+        if !hot_targets.is_empty() {
+            let mut raw_buf = vec![0u8; hot_targets.len() * raw_stride];
+            let mut batch: Vec<(Address, &mut [u8])> = Vec::with_capacity(hot_targets.len());
+            batch.extend(
+                hot_targets
+                    .iter()
+                    .zip(raw_buf.chunks_exact_mut(raw_stride))
+                    .map(|(&(_, addr), slot_buf)| (addr, slot_buf)),
+            );
+            snap.read_bytes_batch(&mut batch)?;
+            for (&(out_idx, _), raw_slice) in
+                hot_targets.iter().zip(raw_buf.chunks_exact(raw_stride))
+            {
+                decode_raw_slice_to_f32(
+                    raw_encoding,
+                    raw_slice,
+                    &mut out_f32[out_idx * dim..(out_idx + 1) * dim],
+                );
+            }
+        }
+
+        if !cold_targets.is_empty() {
+            let cold_manifest = cached.cold_manifest.as_ref().ok_or(Error::NotFound)?;
+            cold_targets.sort_unstable_by_key(|&(_, list_id, slot)| (list_id, slot));
+            self.fetch_cold_raw_vectors(cold_manifest, raw_encoding, dim, &cold_targets, out_f32)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -583,6 +617,7 @@ fn collect_hits(
     shadowed: &HashSet<TableKey>,
     out: &mut Vec<(f32, TableKey)>,
 ) -> Result<()> {
+    out.reserve(hits.len());
     for hit in hits {
         let id_key = keys::spfresh_id_key(table_id, vidx_id, hit.id)?;
         let raw_key = snap

@@ -1,0 +1,216 @@
+use super::{
+    ControllerReadSnapshot, PartitionDirectory, TableCatalog, default_cluster_feature_gate,
+};
+use crate::ca::{CaRootRecord, JoinTokenRecord};
+use crate::store::{
+    AGENTS, CA_ROOT_KEY, CA_STATE, HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, ISSUED_CERTS, JOIN_TOKENS,
+    MAX_DELTA_RING, MAX_OUTBOX_EVENTS, OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS,
+    PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS, SNAPSHOT_SCHEDULES,
+    TABLE_CATALOG, TENANT_QUOTAS,
+    catchup::CatchupLog,
+    commands::{RaftMeta, StoredHookConfig},
+};
+use contracts::{
+    controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
+    events::{HookDlqEntry, OutboxEventRecord},
+    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+    table::{PartitionDirectorySnapshot, TableSchema},
+};
+use kv::{Database, ReadTransaction, TableDefinition};
+use model::{Error, Result};
+use serde::de::DeserializeOwned;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
+use transport::control::Placement;
+
+fn load_arc_map<T: DeserializeOwned>(
+    tx: &ReadTransaction,
+    table: TableDefinition<&[u8], &[u8]>,
+    err_msg: &'static str,
+    key_fn: impl Fn(&T) -> &str,
+) -> Result<BTreeMap<Arc<str>, Arc<T>>> {
+    let tbl = tx.open_table(table)?;
+    let mut out = BTreeMap::new();
+    for row in tbl.iter()? {
+        let (_, val) = row?;
+        let rec: T =
+            serde_json::from_slice(val.value()).map_err(|_| Error::Corruption(err_msg.into()))?;
+        let key: Arc<str> = Arc::from(key_fn(&rec));
+        out.insert(key, Arc::new(rec));
+    }
+    Ok(out)
+}
+
+pub(in crate::store) fn build_snapshot_from_db(
+    db: &Database,
+    meta: &RaftMeta,
+    log: &CatchupLog,
+) -> Result<ControllerReadSnapshot> {
+    let tx = db.begin_read()?;
+
+    let ca_tbl = tx.open_table(CA_STATE)?;
+    let ca_root = ca_tbl
+        .get(CA_ROOT_KEY)?
+        .map(|val| {
+            serde_json::from_slice::<CaRootRecord>(val.value())
+                .map(Arc::new)
+                .map_err(|_| Error::Corruption("corrupt ca_state root record".into()))
+        })
+        .transpose()?;
+
+    let tok_tbl = tx.open_table(JOIN_TOKENS)?;
+    let mut join_tokens = BTreeMap::new();
+    for row in tok_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: JoinTokenRecord = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt join_tokens record".into()))?;
+        join_tokens.insert(rec.token_id, Arc::new(rec));
+    }
+
+    let agents_tbl = tx.open_table(AGENTS)?;
+    let mut agents_by_replica = BTreeMap::new();
+    for row in agents_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: AgentRecord = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt agents record".into()))?;
+        agents_by_replica.insert(rec.replica_id, Arc::new(rec));
+    }
+
+    let grp_tbl = tx.open_table(REPLICA_GROUPS)?;
+    let mut replica_groups = BTreeMap::new();
+    for row in grp_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: ReplicaGroupRecord = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt replica_groups record".into()))?;
+        replica_groups.insert(rec.group_id, Arc::new(rec));
+    }
+
+    let plc_tbl = tx.open_table(PLACEMENTS)?;
+    let mut placements = BTreeMap::new();
+    for row in plc_tbl.iter()? {
+        let (k, val) = row?;
+        let key: [u8; 28] = k
+            .value()
+            .try_into()
+            .map_err(|_| Error::Corruption("corrupt placements key length".into()))?;
+        let rec: Placement = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt placements record".into()))?;
+        placements.insert(key, Arc::new(rec));
+    }
+
+    let certs_tbl = tx.open_table(ISSUED_CERTS)?;
+    let issued_certs_count = certs_tbl.len()? as usize;
+
+    let tables_tbl = tx.open_table(TABLE_CATALOG)?;
+    let mut table_catalog = TableCatalog::default();
+    for row in tables_tbl.iter()? {
+        let (_, val) = row?;
+        let schema: TableSchema = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt table_catalog record".into()))?;
+        table_catalog
+            .table_ids
+            .insert(schema.id, schema.name.clone());
+        table_catalog.tables.insert(schema.name.clone(), schema);
+    }
+
+    let dirs_tbl = tx.open_table(PARTITION_DIRECTORIES)?;
+    let mut partition_directory = PartitionDirectory::default();
+    for row in dirs_tbl.iter()? {
+        let (_, val) = row?;
+        let dir: PartitionDirectorySnapshot = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt partition_directories record".into()))?;
+        partition_directory.partitions.insert(dir.table_id, dir);
+    }
+
+    let placement_policies = load_arc_map(
+        &tx,
+        PLACEMENT_POLICIES,
+        "corrupt placement_policies record",
+        |p: &PlacementPolicyRecord| p.policy_id.as_str(),
+    )?;
+
+    let outbox_tbl = tx.open_table(OUTBOX_EVENTS)?;
+    let mut outbox = VecDeque::new();
+    for row in outbox_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: OutboxEventRecord = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt outbox_events record".into()))?;
+        outbox.push_back(Arc::new(rec));
+        while outbox.len() > MAX_OUTBOX_EVENTS {
+            outbox.pop_front();
+        }
+    }
+
+    let hooks = load_arc_map(
+        &tx,
+        HOOK_CONFIGS,
+        "corrupt hook_configs record",
+        |h: &StoredHookConfig| h.id.as_str(),
+    )?;
+    let hook_dlq = load_arc_map(
+        &tx,
+        HOOK_DLQ,
+        "corrupt hook_dlq record",
+        |e: &HookDlqEntry| e.entry_id.as_str(),
+    )?;
+    let quotas = load_arc_map(
+        &tx,
+        TENANT_QUOTAS,
+        "corrupt tenant_quotas record",
+        |q: &TenantQuota| q.tenant_id.as_str(),
+    )?;
+    let ilm_policies = load_arc_map(
+        &tx,
+        ILM_POLICIES,
+        "corrupt ilm_policies record",
+        |p: &IlmPolicy| p.policy_id.as_str(),
+    )?;
+    let snapshot_schedules = load_arc_map(
+        &tx,
+        SNAPSHOT_SCHEDULES,
+        "corrupt snapshot_schedules record",
+        |s: &SnapshotSchedule| s.schedule_id.as_str(),
+    )?;
+
+    let ops_tbl = tx.open_table(OPS_STATE)?;
+    let feature_gate = ops_tbl
+        .get(OPS_FEATURE_GATE_KEY)?
+        .map(|val| {
+            serde_json::from_slice::<ClusterFeatureGate>(val.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state feature_gate record".into()))
+        })
+        .transpose()?
+        .unwrap_or_else(default_cluster_feature_gate);
+
+    let mut snapshot = ControllerReadSnapshot {
+        meta: meta.clone(),
+        last_cursor: log.last_cursor(meta.applied_order, meta.applied_term),
+        earliest_order: log.earliest_order(),
+        ca_root,
+        join_tokens: Arc::new(join_tokens),
+        join_token_summaries: Arc::new(Vec::new()),
+        agents_by_replica: Arc::new(agents_by_replica),
+        agents_by_node: Arc::new(BTreeMap::new()),
+        agents_sorted: Arc::new(Vec::new()),
+        replica_groups: Arc::new(replica_groups),
+        placements: Arc::new(placements),
+        issued_certs_count,
+        table_catalog: Arc::new(table_catalog),
+        partition_directory: Arc::new(partition_directory),
+        placement_policies: Arc::new(placement_policies),
+        delta_ring: Arc::new(VecDeque::new()),
+        max_delta_ring: MAX_DELTA_RING,
+        outbox: Arc::new(outbox),
+        hooks: Arc::new(hooks),
+        hook_dlq: Arc::new(hook_dlq),
+        quotas: Arc::new(quotas),
+        ilm_policies: Arc::new(ilm_policies),
+        snapshot_schedules: Arc::new(snapshot_schedules),
+        feature_gate: Arc::new(feature_gate),
+    };
+    snapshot.rebuild_join_token_summaries();
+    snapshot.rebuild_agent_projections();
+    Ok(snapshot)
+}

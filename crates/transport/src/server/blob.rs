@@ -8,38 +8,32 @@ use std::sync::Arc;
 pub(super) async fn prepare(
     request: RpcRequest,
     service: Arc<dyn BlobPort + Send + Sync>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    work::upload_class(
-        request.into_body(),
-        &state,
-        Class::Other,
-        35,
-        move |input| {
-            let mut prefix = [0u8; 35];
-            input.read_exact(&mut prefix)?;
-            let (command, mut d) = Decoder::request(&prefix)?;
-            if command != wire::PREPARE {
-                return Err(Error::InvalidArgument("invalid Blob prepare command"));
-            }
-            let dataset = d.dataset()?;
-            let operation = d.operation()?;
-            d.finish()?;
-            let receipt = service.prepare(dataset, operation, input)?;
-            let mut e = Encoder::response();
-            e.receipt(&receipt);
-            e.finish()
-        },
-    )
+    work::upload_class(request.into_body(), state, Class::Other, 35, move |input| {
+        let mut prefix = [0u8; 35];
+        input.read_exact(&mut prefix)?;
+        let (command, mut d) = Decoder::request(&prefix)?;
+        if command != wire::PREPARE {
+            return Err(Error::InvalidArgument("invalid Blob prepare command"));
+        }
+        let dataset = d.dataset()?;
+        let operation = d.operation()?;
+        d.finish()?;
+        let receipt = service.prepare(dataset, operation, input)?;
+        let mut e = Encoder::response();
+        e.receipt(&receipt);
+        e.finish()
+    })
     .await
 }
 
 pub(super) async fn apply(
     request: RpcRequest,
     service: Arc<dyn BlobPort + Send + Sync>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), &state, Class::Other, move |bytes| {
+    work::message_class(request.into_body(), state, Class::Other, move |bytes| {
         let (command, mut d) = Decoder::request(bytes)?;
         if command != wire::APPLY {
             return Err(Error::InvalidArgument("invalid Blob decision command"));
@@ -55,9 +49,9 @@ pub(super) async fn apply(
 pub(super) async fn read(
     request: RpcRequest,
     service: Arc<dyn BlobPort + Send + Sync>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit_class(&state, Class::Other, wire::MAX_MESSAGE).await {
+    let permit = match work::admit_class(state, Class::Other, wire::MAX_MESSAGE).await {
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
     };

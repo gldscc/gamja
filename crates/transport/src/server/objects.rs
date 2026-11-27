@@ -47,9 +47,9 @@ pub(super) fn activation(body: &InboundBody, digest: Option<[u8; 32]>) -> Respon
 pub(super) async fn call(
     request: RpcRequest,
     service: Arc<dyn ObjectService>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), &state, Class::S3, move |bytes| {
+    work::message_class(request.into_body(), state, Class::S3, move |bytes| {
         dispatch(service.as_ref(), bytes)
     })
     .await
@@ -58,9 +58,9 @@ pub(super) async fn call(
 pub(super) async fn clone_op(
     request: RpcRequest,
     service: Arc<dyn ObjectService>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), &state, Class::S3, move |bytes| {
+    work::message_class(request.into_body(), state, Class::S3, move |bytes| {
         let (command, mut d) = Decoder::request(bytes)?;
         if command != wire::CLONE_OBJECT {
             return Err(Error::InvalidArgument("invalid object clone command"));
@@ -164,12 +164,12 @@ fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
 pub(super) async fn write(
     request: RpcRequest,
     service: Arc<dyn ObjectService>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
     let max_stream_bytes = state.config.max_stream_bytes;
     work::upload_class(
         request.into_body(),
-        &state,
+        state,
         Class::S3,
         4 + wire::MAX_OBJECT_WRITE_HEADER,
         move |input| {
@@ -213,9 +213,9 @@ pub(super) async fn write(
 pub(super) async fn read(
     request: RpcRequest,
     service: Arc<dyn ObjectService>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit_class(&state, Class::S3, wire::MAX_MESSAGE).await {
+    let permit = match work::admit_class(state, Class::S3, wire::MAX_MESSAGE).await {
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
     };

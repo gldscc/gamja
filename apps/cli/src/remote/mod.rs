@@ -9,10 +9,11 @@
 mod cluster_ops;
 
 use crate::{
+    ArgCursor,
     context::ContextsFile,
-    decode_hex, encode_hex, number,
-    output::{OutputFormat, print_output},
-    text,
+    decode_hex, encode_hex,
+    output::{OutputFormat, print_json_str, print_output},
+    read_tls_dir, text,
 };
 use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
 use contracts::{
@@ -41,6 +42,11 @@ pub struct ConnectionFlags {
     pub operator: Option<String>,
 }
 
+pub enum RemoteTarget {
+    Controller(ControllerClient),
+    Agent(Box<AgentClient>),
+}
+
 impl ConnectionFlags {
     pub fn parse(args: &[OsString]) -> Result<(Self, Vec<OsString>)> {
         Self::parse_with_context(args, None)
@@ -52,110 +58,68 @@ impl ConnectionFlags {
     ) -> Result<(Self, Vec<OsString>)> {
         let mut flags = Self::default();
         let mut positional = Vec::with_capacity(args.len());
-        let mut i = 0;
-        while i < args.len() {
-            let arg = text(&args[i])?;
+        let mut cursor = ArgCursor::new(args);
+        while let Some(arg) = cursor.next_flag()? {
             match arg {
                 "--controller" => {
-                    let val = args.get(i + 1).ok_or(Error::InvalidArgument(
-                        "--controller requires a comma-separated URL list",
-                    ))?;
-                    for seed in text(val)?
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
+                    let raw =
+                        cursor.next_str("--controller requires a comma-separated URL list")?;
+                    for seed in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                         flags.controller_seeds.push(seed.to_owned());
                     }
-                    i += 2;
                 }
                 "--pki-dir" => {
-                    let val = args
-                        .get(i + 1)
-                        .ok_or(Error::InvalidArgument("--pki-dir requires a path"))?;
-                    flags.pki_dir = Some(PathBuf::from(val));
-                    i += 2;
+                    flags.pki_dir = Some(cursor.next_path("--pki-dir requires a path")?);
                 }
                 "--agent" => {
-                    let val = args
-                        .get(i + 1)
-                        .ok_or(Error::InvalidArgument("--agent requires host:port"))?;
-                    let addr: SocketAddr = text(val)?
-                        .parse()
-                        .map_err(|_| Error::InvalidArgument("invalid --agent socket address"))?;
-                    flags.agent_addr = Some(addr);
-                    i += 2;
+                    flags.agent_addr =
+                        Some(cursor.next_parsed("--agent requires host:port", |s| {
+                            s.parse().map_err(|_| {
+                                Error::InvalidArgument("invalid --agent socket address")
+                            })
+                        })?);
                 }
                 "--tls-dir" => {
-                    let val = args
-                        .get(i + 1)
-                        .ok_or(Error::InvalidArgument("--tls-dir requires a path"))?;
-                    flags.tls_dir = Some(PathBuf::from(val));
-                    i += 2;
+                    flags.tls_dir = Some(cursor.next_path("--tls-dir requires a path")?);
                 }
                 "--token" => {
-                    let val = args
-                        .get(i + 1)
-                        .ok_or(Error::InvalidArgument("--token requires a bearer token"))?;
-                    flags.token = Some(text(val)?.to_owned());
-                    i += 2;
+                    flags.token = Some(cursor.next_string("--token requires a bearer token")?);
                 }
                 "--console" => {
-                    let val = args
-                        .get(i + 1)
-                        .ok_or(Error::InvalidArgument("--console requires an HTTP URL"))?;
-                    flags.console_url = Some(text(val)?.to_owned());
-                    i += 2;
+                    flags.console_url = Some(cursor.next_string("--console requires an HTTP URL")?);
                 }
-                _ => {
-                    positional.push(args[i].clone());
-                    i += 1;
-                }
+                _ => positional.push(OsString::from(arg)),
             }
         }
 
         if flags.controller_seeds.is_empty()
             && flags.agent_addr.is_none()
-            && let Ok(raw) = env::var("GAMJA_CONTROLLER")
+            && let Some(raw) = env_non_empty("GAMJA_CONTROLLER")
         {
             for seed in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 flags.controller_seeds.push(seed.to_owned());
             }
         }
-        if flags.pki_dir.is_none()
-            && let Ok(raw) = env::var("GAMJA_PKI_DIR")
-            && !raw.trim().is_empty()
-        {
-            flags.pki_dir = Some(PathBuf::from(raw.trim()));
+        if flags.pki_dir.is_none() {
+            flags.pki_dir = env_non_empty("GAMJA_PKI_DIR").map(PathBuf::from);
         }
         if flags.agent_addr.is_none()
             && flags.controller_seeds.is_empty()
-            && let Ok(raw) = env::var("GAMJA_AGENT")
-            && !raw.trim().is_empty()
+            && let Some(raw) = env_non_empty("GAMJA_AGENT")
         {
             flags.agent_addr = Some(
-                raw.trim()
-                    .parse()
+                raw.parse()
                     .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT socket address"))?,
             );
         }
-        if flags.tls_dir.is_none()
-            && let Ok(raw) = env::var("GAMJA_TLS_DIR")
-            && !raw.trim().is_empty()
-        {
-            flags.tls_dir = Some(PathBuf::from(raw.trim()));
+        if flags.tls_dir.is_none() {
+            flags.tls_dir = env_non_empty("GAMJA_TLS_DIR").map(PathBuf::from);
         }
-        if flags.token.is_none()
-            && let Ok(raw) = env::var("GAMJA_AGENT_TOKEN")
-            && !raw.trim().is_empty()
-        {
-            flags.token = Some(raw.trim().to_owned());
+        if flags.token.is_none() {
+            flags.token = env_non_empty("GAMJA_AGENT_TOKEN");
         }
-        if flags.console_url.is_none()
-            && let Ok(raw) = env::var("GAMJA_CONSOLE")
-            && !raw.trim().is_empty()
-        {
-            flags.console_url = Some(raw.trim().to_owned());
+        if flags.console_url.is_none() {
+            flags.console_url = env_non_empty("GAMJA_CONSOLE");
         }
 
         if let Some((_, prof)) = ContextsFile::load_default()?.resolve(context_name)? {
@@ -199,6 +163,24 @@ impl ConnectionFlags {
         self.agent_addr.is_some()
     }
 
+    pub fn operator_actor(&self) -> String {
+        self.operator
+            .clone()
+            .unwrap_or_else(|| "gamja-cli".to_owned())
+    }
+
+    pub fn connect_target(&self) -> Result<RemoteTarget> {
+        if self.has_controller() {
+            Ok(RemoteTarget::Controller(self.connect_controller()?))
+        } else if self.has_agent() {
+            Ok(RemoteTarget::Agent(Box::new(self.connect_agent()?)))
+        } else {
+            Err(Error::InvalidArgument(
+                "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
+            ))
+        }
+    }
+
     pub fn connect_controller(&self) -> Result<ControllerClient> {
         if self.controller_seeds.is_empty() {
             return Err(Error::InvalidArgument(
@@ -218,9 +200,7 @@ impl ConnectionFlags {
         ))?;
         let tls_dir = self.tls_dir.as_deref().or(self.pki_dir.as_deref());
         if let Some(dir) = tls_dir {
-            let ca = std::fs::read(dir.join("ca.crt"))?;
-            let cert = std::fs::read(dir.join("tls.crt"))?;
-            let key = std::fs::read(dir.join("tls.key"))?;
+            let (ca, cert, key) = read_tls_dir(dir)?;
             let cfg = if let Some(tok) = &self.token {
                 ClientConfig::new(addr, tok)
             } else {
@@ -234,6 +214,13 @@ impl ConnectionFlags {
             AgentClient::with_config(ClientConfig::new(addr, tok))
         }
     }
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 pub fn run(command: &str, args: &[OsString]) -> Result<()> {
@@ -274,47 +261,29 @@ pub fn run_with_options(
 }
 
 fn cmd_status(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
-    if conn.has_controller() {
-        let ctrl = conn.connect_controller()?;
-        let snap = ctrl.cluster_snapshot()?;
-        print_output(format, &snap)
-    } else if conn.has_agent() {
-        let agent = conn.connect_agent()?;
-        let status = agent.status()?;
-        print_output(format, &status)
-    } else {
-        Err(Error::InvalidArgument(
-            "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-        ))
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => format.present(&ctrl.cluster_snapshot()?),
+        RemoteTarget::Agent(agent) => format.present(&agent.status()?),
     }
 }
 
 fn cmd_nodes(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
-    if conn.has_controller() {
-        let ctrl = conn.connect_controller()?;
-        let snap = ctrl.cluster_snapshot()?;
-        print_output(
-            format,
-            &serde_json::json!({
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => {
+            let snap = ctrl.cluster_snapshot()?;
+            format.present(&serde_json::json!({
                 "cluster_id": snap.cluster_id,
                 "controllers": snap.controllers,
                 "agents": snap.agents,
-            }),
-        )
-    } else if conn.has_agent() {
-        let agent = conn.connect_agent()?;
-        let status = agent.status()?;
-        print_output(
-            format,
-            &serde_json::json!({
+            }))
+        }
+        RemoteTarget::Agent(agent) => {
+            let status = agent.status()?;
+            format.present(&serde_json::json!({
                 "mode": "direct",
                 "agents": [status],
-            }),
-        )
-    } else {
-        Err(Error::InvalidArgument(
-            "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-        ))
+            }))
+        }
     }
 }
 
@@ -342,32 +311,16 @@ fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
             let mut node_hint: Option<String> = None;
             let mut ttl_secs: u64 = 900;
             let mut max_uses: u32 = 1;
-            let mut i = 0;
-            while i < rest.len() {
-                match text(&rest[i])? {
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
                     "--node-id" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--node-id requires a value"))?;
-                        let id = text(v)?.to_owned();
+                        let id = cursor.next_string("--node-id requires a value")?;
                         validate_node_id(&id)?;
                         node_hint = Some(id);
-                        i += 2;
                     }
-                    "--ttl" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--ttl requires seconds"))?;
-                        ttl_secs = number(v)?;
-                        i += 2;
-                    }
-                    "--max-uses" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--max-uses requires a count"))?;
-                        max_uses = number(v)?;
-                        i += 2;
-                    }
+                    "--ttl" => ttl_secs = cursor.next_num("--ttl requires seconds")?,
+                    "--max-uses" => max_uses = cursor.next_num("--max-uses requires a count")?,
                     _ => return Err(Error::InvalidArgument("unknown join-token issue flag")),
                 }
             }
@@ -405,39 +358,23 @@ fn cmd_audit(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
     let ctrl = conn.connect_controller()?;
     let mut after_seq: u64 = 0;
     let mut limit: usize = 64;
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--after-seq" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--after-seq requires a number"))?;
-                after_seq = number(v)?;
-                i += 2;
-            }
-            "--limit" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--limit requires a number"))?;
-                limit = number(v)?;
-                i += 2;
-            }
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--after-seq" => after_seq = cursor.next_num("--after-seq requires a number")?,
+            "--limit" => limit = cursor.next_num("--limit requires a number")?,
             _ => return Err(Error::InvalidArgument("unknown audit flag")),
         }
     }
     let reply = ctrl.list_audit(&AuditListRequest { after_seq, limit })?;
-    print_output(format, &reply)
+    format.present(&reply)
 }
 
 pub(super) fn admin_op_request(conn: &ConnectionFlags, op: AdminOpKind) -> Result<AdminOpRequest> {
     let canonical = serde_json::to_vec(&op).map_err(|e| Error::Backend(Box::new(e)))?;
     let confirmation_digest = encode_hex(&model::ChunkId::from_bytes(&canonical).0);
-    let actor = conn
-        .operator
-        .clone()
-        .unwrap_or_else(|| "gamja-cli".to_owned());
     Ok(AdminOpRequest {
-        actor,
+        actor: conn.operator_actor(),
         confirmation_digest,
         op,
     })
@@ -447,27 +384,19 @@ fn cmd_topology(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
     match args {
         [sub] if (sub == "plan" || sub == "cluster") && conn.has_controller() => {
             let ctrl = conn.connect_controller()?;
-            let plan = ctrl.topology_plan()?;
-            print_output(format, &plan)
+            format.present(&ctrl.topology_plan()?)
         }
         [sub, inventory] if sub == "plan" || sub == "plan-placement" => {
-            let raw = placement::plan_json(Path::new(inventory))?;
-            let val: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
-            print_output(format, &val)
+            print_json_str(format, &placement::plan_json(Path::new(inventory))?)
         }
-        [sub, inventory] if sub == "plan-quorum" => {
-            let raw = placement::replication::plan_quorum_json(Path::new(inventory))?;
-            let val: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
-            print_output(format, &val)
-        }
-        [sub, inventory] if sub == "plan-stripe" => {
-            let raw = placement::replication::plan_stripe_json(Path::new(inventory))?;
-            let val: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
-            print_output(format, &val)
-        }
+        [sub, inventory] if sub == "plan-quorum" => print_json_str(
+            format,
+            &placement::replication::plan_quorum_json(Path::new(inventory))?,
+        ),
+        [sub, inventory] if sub == "plan-stripe" => print_json_str(
+            format,
+            &placement::replication::plan_stripe_json(Path::new(inventory))?,
+        ),
         _ => Err(Error::InvalidArgument(
             "usage: gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]",
         )),

@@ -4,7 +4,10 @@ use std::collections::HashSet;
 
 use crate::{
     DistanceMetric,
-    multivec::{MultiVectorCompression, MultiVectorIndex, max_sim_exact, max_sim_metric_exact},
+    multivec::{
+        MultiVectorCompression, MultiVectorIndex, MultiVectorSearchScratch, max_sim_exact,
+        max_sim_metric_exact,
+    },
 };
 
 struct Rng(u64);
@@ -135,4 +138,18 @@ fn multivector_index_exact_and_rabitq4_accuracy_and_filtering() {
     assert!(rq4_idx.remove_doc(19));
     assert!(!rq4_idx.remove_doc(19));
     assert_eq!(rq4_idx.len(), 29);
+
+    // Scratch-reusing searches produce identical results for both ExactF32 and RaBitQ4.
+    let mut mv_scratch = MultiVectorSearchScratch::new();
+    assert_eq!(mv_scratch.reserved_bytes(), 0);
+    let exact_scratch_hits = exact_idx
+        .search_with_scratch(&query_refs, 5, None, &mut mv_scratch)
+        .unwrap();
+    assert_eq!(exact_scratch_hits, exact_hits);
+    let rq4_expected = rq4_idx.search(&query_refs, 3, Some(&allowed)).unwrap();
+    let rq4_scratch_hits = rq4_idx
+        .search_with_scratch(&query_refs, 3, Some(&allowed), &mut mv_scratch)
+        .unwrap();
+    assert_eq!(rq4_scratch_hits, rq4_expected);
+    assert!(mv_scratch.reserved_bytes() > 0);
 }

@@ -30,18 +30,7 @@ pub fn max_sim_exact(query: &[&[f32]], doc: &[&[f32]]) -> f32 {
     if query.is_empty() || doc.is_empty() {
         return 0.0;
     }
-    let mut total = 0.0f32;
-    for q in query {
-        let mut best = f32::NEG_INFINITY;
-        for d in doc {
-            let sim = simd::dot_f32(q, d);
-            if sim > best {
-                best = sim;
-            }
-        }
-        total += best;
-    }
-    total
+    max_sim_with_metric(query, || doc.iter().copied(), DistanceMetric::Dot)
 }
 
 /// Computes exact late-interaction `MaxSim` under `metric` (`Dot`, `Cosine`, or `-L2^2`),
@@ -70,26 +59,45 @@ pub fn max_sim_metric_exact(
             return Err(Error::InvalidArgument("document token dimension mismatch"));
         }
     }
+    Ok(max_sim_with_metric(query, || doc.iter().copied(), metric))
+}
+
+#[inline]
+fn max_sim_iter<'a, Q, I, F, S>(query: &[Q], doc_tokens: F, sim_fn: S) -> f32
+where
+    Q: AsRef<[f32]>,
+    I: Iterator<Item = &'a [f32]>,
+    F: Fn() -> I,
+    S: Fn(&[f32], &[f32]) -> f32,
+{
     let mut total = 0.0f32;
     for q in query {
+        let q_slice = q.as_ref();
         let mut best = f32::NEG_INFINITY;
-        for d in doc {
-            let sim = exact_pair_similarity(q, d, metric);
+        for d in doc_tokens() {
+            let sim = sim_fn(q_slice, d);
             if sim > best {
                 best = sim;
             }
         }
         total += best;
     }
-    Ok(total)
+    total
 }
 
 #[inline]
-fn exact_pair_similarity(q: &[f32], d: &[f32], metric: DistanceMetric) -> f32 {
+fn max_sim_with_metric<'a, Q, I, F>(query: &[Q], doc_tokens: F, metric: DistanceMetric) -> f32
+where
+    Q: AsRef<[f32]>,
+    I: Iterator<Item = &'a [f32]>,
+    F: Fn() -> I,
+{
     match metric {
-        DistanceMetric::Dot => simd::dot_f32(q, d),
-        DistanceMetric::Cosine => 1.0 - simd::cosine_distance_f32(q, d),
-        DistanceMetric::L2 => -simd::l2_squared_f32(q, d),
+        DistanceMetric::Dot => max_sim_iter(query, doc_tokens, simd::dot_f32),
+        DistanceMetric::Cosine => max_sim_iter(query, doc_tokens, |q, d| {
+            1.0 - simd::cosine_distance_f32(q, d)
+        }),
+        DistanceMetric::L2 => max_sim_iter(query, doc_tokens, |q, d| -simd::l2_squared_f32(q, d)),
     }
 }
 
@@ -113,10 +121,14 @@ pub enum MultiVectorDoc {
 impl MultiVectorDoc {
     /// Creates an `ExactF32` [`MultiVectorDoc`] from token slices.
     pub fn from_f32_tokens(dim: usize, tokens: &[&[f32]]) -> Result<Self> {
+        Self::from_f32_slices(dim, tokens)
+    }
+
+    pub(crate) fn from_f32_slices<T: AsRef<[f32]>>(dim: usize, tokens: &[T]) -> Result<Self> {
         validate_tokens(dim, tokens)?;
         let mut flat = Vec::with_capacity(tokens.len() * dim);
         for tok in tokens {
-            flat.extend_from_slice(tok);
+            flat.extend_from_slice(tok.as_ref());
         }
         Ok(Self::ExactF32 {
             dim,
@@ -127,6 +139,13 @@ impl MultiVectorDoc {
 
     /// Creates a quantized `RaBitQ4` [`MultiVectorDoc`] packed into [`FastScanBlock32`] blocks.
     pub fn from_rabitq4_tokens(quantizer: &RaBitQ4Quantizer, tokens: &[&[f32]]) -> Result<Self> {
+        Self::from_rabitq4_slices(quantizer, tokens)
+    }
+
+    pub(crate) fn from_rabitq4_slices<T: AsRef<[f32]>>(
+        quantizer: &RaBitQ4Quantizer,
+        tokens: &[T],
+    ) -> Result<Self> {
         let dim = quantizer.dim();
         validate_tokens(dim, tokens)?;
 
@@ -146,8 +165,15 @@ impl MultiVectorDoc {
         let mut scratch = Vec::with_capacity(padded_dim);
 
         for (idx, tok) in tokens.iter().enumerate() {
-            let norm_sq = simd::dot_f32(tok, tok);
-            quantizer.encode_with_scratch(tok, norm_sq, &mut per_code, &mut meta, &mut scratch)?;
+            let tok_slice = tok.as_ref();
+            let norm_sq = simd::dot_f32(tok_slice, tok_slice);
+            quantizer.encode_with_scratch(
+                tok_slice,
+                norm_sq,
+                &mut per_code,
+                &mut meta,
+                &mut scratch,
+            )?;
             let block_idx = idx / FASTSCAN_BLOCK_LANES;
             let lane = idx % FASTSCAN_BLOCK_LANES;
             blocks[block_idx].pack_vector(lane, &per_code)?;
@@ -181,6 +207,14 @@ impl MultiVectorDoc {
 
     /// Evaluates exact `MaxSim` against `query` tokens (only for `ExactF32` documents).
     pub fn score_exact(&self, query: &[&[f32]], metric: DistanceMetric) -> Result<f32> {
+        self.score_exact_slices(query, metric)
+    }
+
+    pub(crate) fn score_exact_slices<Q: AsRef<[f32]>>(
+        &self,
+        query: &[Q],
+        metric: DistanceMetric,
+    ) -> Result<f32> {
         match self {
             Self::ExactF32 {
                 dim,
@@ -191,22 +225,15 @@ impl MultiVectorDoc {
                     return Ok(0.0);
                 }
                 for q in query {
-                    if q.len() != *dim {
+                    if q.as_ref().len() != *dim {
                         return Err(Error::InvalidArgument("query token dimension mismatch"));
                     }
                 }
-                let mut total = 0.0f32;
-                for q in query {
-                    let mut best = f32::NEG_INFINITY;
-                    for d in flat.chunks_exact(*dim) {
-                        let sim = exact_pair_similarity(q, d, metric);
-                        if sim > best {
-                            best = sim;
-                        }
-                    }
-                    total += best;
-                }
-                Ok(total)
+                Ok(max_sim_with_metric(
+                    query,
+                    || flat.chunks_exact(*dim),
+                    metric,
+                ))
             }
             Self::RaBitQ4 { .. } => Err(Error::InvalidArgument(
                 "score_exact requires ExactF32 MultiVectorDoc",
@@ -273,7 +300,7 @@ impl MultiVectorDoc {
     }
 }
 
-pub(crate) fn validate_tokens(dim: usize, tokens: &[&[f32]]) -> Result<()> {
+pub(crate) fn validate_tokens<T: AsRef<[f32]>>(dim: usize, tokens: &[T]) -> Result<()> {
     if dim == 0 {
         return Err(Error::InvalidArgument(
             "multi-vector dimension must be >= 1",
@@ -285,12 +312,13 @@ pub(crate) fn validate_tokens(dim: usize, tokens: &[&[f32]]) -> Result<()> {
         ));
     }
     for tok in tokens {
-        if tok.len() != dim {
+        let slice = tok.as_ref();
+        if slice.len() != dim {
             return Err(Error::InvalidArgument(
                 "multi-vector token dimension mismatch",
             ));
         }
-        if tok.iter().any(|v| !v.is_finite()) {
+        if slice.iter().any(|v| !v.is_finite()) {
             return Err(Error::InvalidArgument(
                 "multi-vector token contains non-finite value",
             ));

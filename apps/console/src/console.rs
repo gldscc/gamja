@@ -16,6 +16,7 @@ use autopilot::AutopilotConfig;
 use contracts::{ObjectService, files::FilesPort};
 use dashboard::{Dashboard, Settings as DashboardSettings};
 use model::{DatasetId, Error, Result};
+use serde::Serialize;
 use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr},
@@ -35,6 +36,24 @@ struct ConsoleApp {
     dashboard: Arc<Dashboard>,
     provider: Arc<ClusterProvider>,
     admin: Arc<AdminGuard>,
+}
+
+fn spawn_json_blocking<T, F>(
+    worker_label: &'static str,
+    task: F,
+) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'static>>
+where
+    T: Serialize,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || {
+            let reply = task()?;
+            serde_json::to_vec(&reply).map_err(|e| Error::Backend(Box::new(e)))
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted(worker_label.into()))?
+    })
 }
 
 impl ConsoleUi for ConsoleApp {
@@ -61,14 +80,9 @@ impl ConsoleUi for ConsoleApp {
     }
 
     fn cluster_snapshot(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        let provider = self.provider.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let view = provider.cluster_view()?;
-                serde_json::to_vec(&view).map_err(|e| Error::Backend(Box::new(e)))
-            })
-            .await
-            .map_err(|_| Error::ResourceExhausted("cluster snapshot worker failed".into()))?
+        let provider = Arc::clone(&self.provider);
+        spawn_json_blocking("cluster snapshot worker failed", move || {
+            provider.cluster_view()
         })
     }
 
@@ -77,14 +91,9 @@ impl ConsoleUi for ConsoleApp {
         after_seq: u64,
         limit: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        let admin = self.admin.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let reply = admin.list_audit(after_seq, limit)?;
-                serde_json::to_vec(&reply).map_err(|e| Error::Backend(Box::new(e)))
-            })
-            .await
-            .map_err(|_| Error::ResourceExhausted("audit list worker failed".into()))?
+        let admin = Arc::clone(&self.admin);
+        spawn_json_blocking("audit list worker failed", move || {
+            admin.list_audit(after_seq, limit)
         })
     }
 
@@ -94,16 +103,11 @@ impl ConsoleUi for ConsoleApp {
         session_id: String,
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        let admin = self.admin.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let req: AdminOpPreviewRequest = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::InvalidArgument("invalid admin op preview JSON"))?;
-                let reply = admin.preview(&actor, &session_id, req)?;
-                serde_json::to_vec(&reply).map_err(|e| Error::Backend(Box::new(e)))
-            })
-            .await
-            .map_err(|_| Error::ResourceExhausted("admin op preview worker failed".into()))?
+        let admin = Arc::clone(&self.admin);
+        spawn_json_blocking("admin op preview worker failed", move || {
+            let req: AdminOpPreviewRequest = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::InvalidArgument("invalid admin op preview JSON"))?;
+            admin.preview(&actor, &session_id, req)
         })
     }
 
@@ -113,16 +117,11 @@ impl ConsoleUi for ConsoleApp {
         session_id: String,
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        let admin = self.admin.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let req: AdminOpExecuteRequest = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::InvalidArgument("invalid admin op execute JSON"))?;
-                let reply = admin.execute(&actor, &session_id, req)?;
-                serde_json::to_vec(&reply).map_err(|e| Error::Backend(Box::new(e)))
-            })
-            .await
-            .map_err(|_| Error::ResourceExhausted("admin op execute worker failed".into()))?
+        let admin = Arc::clone(&self.admin);
+        spawn_json_blocking("admin op execute worker failed", move || {
+            let req: AdminOpExecuteRequest = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::InvalidArgument("invalid admin op execute JSON"))?;
+            admin.execute(&actor, &session_id, req)
         })
     }
 
@@ -162,7 +161,30 @@ impl ConsoleNode {
         std::fs::create_dir_all(&config.upload_work_directory)?;
 
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let mut auth_cfg = config.build_auth_config()?;
+        let router_cfg = RouterConfig::from_console(&config)?;
+
+        let ConsoleConfig {
+            bind,
+            metrics_bind,
+            agent_wait_seconds,
+            interval_seconds,
+            history_samples,
+            allow_direct_admin,
+            drain_timeout_seconds,
+            upload_work_directory,
+            max_upload_bytes,
+            max_pending_upload_bytes,
+            max_upload_sessions,
+            upload_ttl_seconds,
+            nfs_public_host,
+            nfs_public_port,
+            registry_endpoint,
+            registry_roles,
+            ..
+        } = config;
+
+        let wait_timeout = Duration::from_secs(agent_wait_seconds);
         let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -177,93 +199,92 @@ impl ConsoleNode {
         let web_state = Arc::new(pool.pooled_state("web-multipart")?);
 
         let bucket_storage = Arc::new(RemoteBucketStorage::new(
-            catalog.clone(),
-            user_objects.clone(),
+            Arc::clone(&catalog) as _,
+            Arc::clone(&user_objects),
         ));
         let pool_for_files = pool.clone();
         let files_factory = Arc::new(move |dataset: DatasetId| -> Arc<dyn FilesPort> {
             Arc::new(pool_for_files.pooled_files(Some(dataset)))
         });
         let file_share_storage = Arc::new(RemoteFileShareStorage::new(
-            catalog.clone(),
+            Arc::clone(&catalog) as _,
             files_factory,
-            config.nfs_public_host.clone(),
-            config.nfs_public_port,
+            nfs_public_host,
+            nfs_public_port,
         ));
-        let registry_view = if let Some(reg_endpoint) = &config.registry_endpoint {
+        let registry_view = if let Some(reg_endpoint) = registry_endpoint {
             let reg_objects: Arc<dyn ObjectService> =
                 Arc::new(pool.pooled_objects(None, Some("protocol:registry"))?);
             let reg_records = Arc::new(pool.pooled_state("registry")?);
-            let reg_work = config.upload_work_directory.join("registry-view");
+            let reg_work = upload_work_directory.join("registry-view");
             std::fs::create_dir_all(&reg_work)?;
             Some(RemoteRegistryView::new(
                 reg_objects,
                 reg_records,
                 reg_work,
-                reg_endpoint.clone(),
-                config.registry_roles.clone(),
+                reg_endpoint,
+                registry_roles,
             )?)
         } else {
             None
         };
         let usage_provider = Arc::new(ConsoleUsageProvider::new(
-            bucket_storage.clone(),
-            file_share_storage.clone(),
-            registry_view.clone(),
+            Arc::clone(&bucket_storage),
+            Arc::clone(&file_share_storage),
+            registry_view.as_ref().map(Arc::clone),
         ));
 
         let provider = Arc::new(
-            ClusterProvider::new(pool.clone(), controller.clone(), config.allow_direct_admin)
-                .with_usage(usage_provider.clone()),
+            ClusterProvider::new(pool.clone(), controller.clone(), allow_direct_admin)
+                .with_usage(Arc::clone(&usage_provider) as _),
         );
         let dashboard = Dashboard::new(
-            provider.clone(),
+            Arc::clone(&provider) as _,
             DashboardSettings {
-                interval: Duration::from_secs(config.interval_seconds),
-                history_samples: config.history_samples,
+                interval: Duration::from_secs(interval_seconds),
+                history_samples,
             },
         )
         .await?;
         let admin = Arc::new(AdminGuard::new(
             pool.clone(),
             controller.clone(),
-            config.allow_direct_admin,
+            allow_direct_admin,
         )?);
         let autopilot = Arc::new(AutopilotService::with_config(
             autopilot_config,
-            provider.clone(),
+            Arc::clone(&provider),
             controller.clone(),
             pool.clone(),
-            config.allow_direct_admin,
+            allow_direct_admin,
         )?);
-        let ops_proxy = Arc::new(OpsProxyService::new(provider.clone(), controller)?);
+        let ops_proxy = Arc::new(OpsProxyService::new(Arc::clone(&provider), controller)?);
         let console_ui: Arc<dyn ConsoleUi> = Arc::new(ConsoleApp {
             dashboard,
             provider,
             admin,
         });
 
-        let mut upload_cfg = s3::Config::new(config.upload_work_directory.clone());
+        let mut upload_cfg = s3::Config::new(upload_work_directory);
         upload_cfg.persistent_state = Some(s3::PersistentState {
             records: web_state,
             parts: web_parts,
         });
-        upload_cfg.max_object_bytes = config.max_upload_bytes;
-        upload_cfg.max_spool_bytes = config.max_pending_upload_bytes;
-        upload_cfg.max_multipart_uploads = config.max_upload_sessions;
-        upload_cfg.multipart_ttl = Duration::from_secs(config.upload_ttl_seconds);
-        let uploads_engine = s3::Gateway::native_uploads(user_objects.clone(), upload_cfg)?;
+        upload_cfg.max_object_bytes = max_upload_bytes;
+        upload_cfg.max_spool_bytes = max_pending_upload_bytes;
+        upload_cfg.max_multipart_uploads = max_upload_sessions;
+        upload_cfg.multipart_ttl = Duration::from_secs(upload_ttl_seconds);
+        let uploads_engine = s3::Gateway::native_uploads(Arc::clone(&user_objects), upload_cfg)?;
         let remote_uploads = Arc::new(RemoteUploads::new(
-            catalog.clone(),
+            Arc::clone(&catalog) as _,
             user_objects,
             uploads_engine.uploads(),
-            config.max_upload_bytes,
+            max_upload_bytes,
         ));
 
-        let mut auth_cfg = config.build_auth_config()?;
         auth_cfg.console = Some(console_ui);
         auth_cfg.containers = Some(catalog);
-        auth_cfg.user_catalog = Some(bucket_storage.clone());
+        auth_cfg.user_catalog = Some(Arc::clone(&bucket_storage) as _);
         auth_cfg.user_objects = Some(bucket_storage);
         auth_cfg.user_files = Some(file_share_storage);
         auth_cfg.user_usage = Some(usage_provider);
@@ -273,17 +294,15 @@ impl ConsoleNode {
         }
 
         let authority = auth::Authority::new(identity_state, auth_cfg).await?;
-        let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
+        let drain_timeout = Duration::from_secs(drain_timeout_seconds);
         let internal_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let server = authority
-            .clone()
+        let server = Arc::clone(&authority)
             .serve_with_shutdown_timeout(internal_bind, drain_timeout)
             .await?;
-        let router_cfg = RouterConfig::from_console(&config)?;
         let router = start_router(
-            config.bind,
+            bind,
             server.local_addr(),
-            authority.clone(),
+            Arc::clone(&authority),
             autopilot,
             ops_proxy,
             router_cfg,
@@ -294,7 +313,7 @@ impl ConsoleNode {
 
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
+            start_gateway_metrics(metrics_bind, Arc::clone(&ready), pool)?;
 
         Ok(Self {
             http_addr,

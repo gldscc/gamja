@@ -11,24 +11,35 @@ use hyper::Response;
 use model::{Error, io::Class};
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+enum ReadOnlyRoute {
+    Status,
+    Telemetry,
+    Other,
+}
+
 pub(super) async fn read_only(
     request: RpcRequest,
     service: Arc<dyn AgentAdmin>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let path = request.path().to_owned();
-    work::message_class(request.into_body(), &state, Class::Control, move |bytes| {
+    let route = match request.path() {
+        agent_wire::PATH_STATUS => ReadOnlyRoute::Status,
+        agent_wire::PATH_TELEMETRY => ReadOnlyRoute::Telemetry,
+        _ => ReadOnlyRoute::Other,
+    };
+    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
         let (cmd, d) = Decoder::request(bytes)?;
         d.finish()?;
-        match (path.as_str(), cmd) {
-            (agent_wire::PATH_STATUS, agent_wire::CMD_STATUS) => {
+        match (route, cmd) {
+            (ReadOnlyRoute::Status, agent_wire::CMD_STATUS) => {
                 agent_wire::encode_json_response(&service.status()?)
             }
-            (agent_wire::PATH_TELEMETRY, agent_wire::CMD_TELEMETRY) => {
+            (ReadOnlyRoute::Telemetry, agent_wire::CMD_TELEMETRY) => {
                 agent_wire::encode_json_response(&service.telemetry()?)
             }
             (
-                agent_wire::PATH_STATUS | agent_wire::PATH_TELEMETRY,
+                ReadOnlyRoute::Status | ReadOnlyRoute::Telemetry,
                 agent_wire::CMD_REPLICATION_STATUS,
             ) => agent_wire::encode_json_response(&service.replication_status()?),
             _ => Err(Error::InvalidArgument(
@@ -42,9 +53,9 @@ pub(super) async fn read_only(
 pub(super) async fn admin(
     request: RpcRequest,
     service: Arc<dyn AgentAdmin>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), &state, Class::Control, move |bytes| {
+    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
         let (cmd, mut d) = Decoder::request(bytes)?;
         match cmd {
             agent_wire::CMD_TRIGGER_ONLINE_GC => {

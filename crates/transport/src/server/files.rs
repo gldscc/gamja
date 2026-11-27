@@ -15,9 +15,9 @@ pub(super) async fn call(
     request: RpcRequest,
     port: Arc<dyn FilesPort>,
     lease: Option<Box<dyn Send + Sync>>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), &state, Class::Nfs, move |bytes| {
+    work::message_class(request.into_body(), state, Class::Nfs, move |bytes| {
         let _lease = lease;
         dispatch(port.as_ref(), bytes)
     })
@@ -231,9 +231,9 @@ pub(super) async fn read(
     request: RpcRequest,
     port: Arc<dyn FilesPort>,
     lease: Option<Box<dyn Send + Sync>>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit_class(&state, Class::Nfs, 4 * wire::FRAME_BYTES).await {
+    let permit = match work::admit_class(state, Class::Nfs, 4 * wire::FRAME_BYTES).await {
         Ok(p) => p,
         Err(e) => return reply_error(e),
     };
@@ -285,13 +285,13 @@ pub(super) async fn write(
     request: RpcRequest,
     port: Arc<dyn FilesPort>,
     lease: Option<Box<dyn Send + Sync>>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
     let max_stream = state.config.max_stream_bytes;
     let memory_reserve = state.config.memory_reserve.clone();
     work::upload_class(
         request.into_body(),
-        &state,
+        state,
         Class::Nfs,
         4 + files_wire::MAX_WRITE_HEADER_BYTES,
         move |input| {

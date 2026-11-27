@@ -531,3 +531,288 @@ fn cost_based_payload_optimizer_switches_prefilter_vs_postfilter_ivf_bitmap() ->
     }
     Ok(())
 }
+
+#[test]
+fn zero_item_hydration_reads_across_all_branches_and_scratch_reuse() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("zero-hydration.img"), 64 << 20)?;
+    let engine = TableEngine::new(store.clone());
+    let tid = TableId(703);
+    let schema = hybrid_schema(tid, "zero-hydration");
+    engine.create_table(&schema)?;
+
+    for batch_start in (0..320usize).step_by(20) {
+        let ops = (batch_start..batch_start + 20)
+            .map(|i| {
+                let is_needle = i < 3;
+                let angle = (i as f32) * 0.02;
+                let emb = [angle.cos(), angle.sin(), 0.1, 0.0];
+                let cat = if is_needle { "needle" } else { "haystack" };
+                let body = if is_needle {
+                    "needle ultra rare signal"
+                } else {
+                    "haystack common bulk text"
+                };
+                BatchWriteOp::Put(make_hybrid_item(
+                    "z",
+                    i as i64,
+                    emb,
+                    body,
+                    vec![(1, 1.0), (2, if is_needle { 3.0 } else { 0.5 })],
+                    cat,
+                    i as i64,
+                    true,
+                    &[cat],
+                ))
+            })
+            .collect();
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps { table_id: tid, ops }],
+        })?;
+    }
+
+    let prefilter_req = |include_item: bool| HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("needle".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: Some(PayloadPredicate::Eq {
+            attribute: "category".into(),
+            value: PayloadValue::Keyword("needle".into()),
+        }),
+        top_k: 5,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item,
+        explain: true,
+    };
+
+    // PreFilterExact on hot vec_delta (before SpfreshMaintainer) must do 0 item hydration reads.
+    let h0 = engine.atomic_vector_perf_metrics().item_hydration_reads();
+    let hot_pre = engine.hybrid_query(&prefilter_req(false))?;
+    assert_eq!(hot_pre.items.len(), 3);
+    assert!(hot_pre.items.iter().all(|h| h.item.is_none()));
+    assert_eq!(
+        hot_pre.plan.expect("hot pre plan").execution_path,
+        ExecutionPath::PayloadPreFilterExact
+    );
+    assert_eq!(
+        engine.atomic_vector_perf_metrics().item_hydration_reads(),
+        h0
+    );
+
+    // Compact dense vectors into SPFresh posting lists and warm caches.
+    SpfreshMaintainer::new(&engine).maintain_once(tid, "dense_idx")?;
+
+    let dense_req = |include_item: bool| HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
+        sparse_index: None,
+        sparse_vector: None,
+        text_query: None,
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: None,
+        top_k: 4,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item,
+        explain: true,
+    };
+    let sparse_req = |include_item: bool| HybridQueryReq {
+        table_id: tid,
+        dense_index: None,
+        dense_vector: None,
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("needle rare".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: None,
+        top_k: 4,
+        nprobe: None,
+        ef_search: None,
+        consistent_read: false,
+        include_item,
+        explain: true,
+    };
+    let hybrid_req = |include_item: bool, fusion: FusionStrategy| HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("haystack common".into()),
+        fusion,
+        payload_filter: None,
+        top_k: 4,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item,
+        explain: true,
+    };
+    let postfilter_req = |include_item: bool| HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("haystack".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: Some(PayloadPredicate::Eq {
+            attribute: "category".into(),
+            value: PayloadValue::Keyword("haystack".into()),
+        }),
+        top_k: 4,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item,
+        explain: true,
+    };
+    let mv_req = |include_item: bool, filtered: bool| MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_f32".into(),
+        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        payload_filter: filtered.then(|| PayloadPredicate::Eq {
+            attribute: "category".into(),
+            value: PayloadValue::Keyword("needle".into()),
+        }),
+        top_k: 4,
+        consistent_read: false,
+        include_item,
+        explain: true,
+    };
+
+    // Warm all caches before comparing store read counts.
+    let _ = engine.hybrid_query(&dense_req(false))?;
+    let _ = engine.hybrid_query(&sparse_req(false))?;
+    let _ = engine.hybrid_query(&hybrid_req(false, FusionStrategy::Rrf { k: 60 }))?;
+    let _ = engine.hybrid_query(&prefilter_req(false))?;
+    let _ = engine.hybrid_query(&postfilter_req(false))?;
+    let _ = engine.multi_vector_query(&mv_req(false, true))?;
+
+    let hybrid_cases = [
+        (
+            "dense",
+            dense_req(false),
+            dense_req(true),
+            ExecutionPath::DenseOnly,
+        ),
+        (
+            "sparse",
+            sparse_req(false),
+            sparse_req(true),
+            ExecutionPath::SparseWand,
+        ),
+        (
+            "hybrid_rrf",
+            hybrid_req(false, FusionStrategy::Rrf { k: 60 }),
+            hybrid_req(true, FusionStrategy::Rrf { k: 60 }),
+            ExecutionPath::HybridRrf,
+        ),
+        (
+            "hybrid_linear",
+            hybrid_req(
+                false,
+                FusionStrategy::WeightedLinear {
+                    dense_weight: 0.5,
+                    sparse_weight: 0.5,
+                },
+            ),
+            hybrid_req(
+                true,
+                FusionStrategy::WeightedLinear {
+                    dense_weight: 0.5,
+                    sparse_weight: 0.5,
+                },
+            ),
+            ExecutionPath::HybridLinear,
+        ),
+        (
+            "prefilter_spfresh",
+            prefilter_req(false),
+            prefilter_req(true),
+            ExecutionPath::PayloadPreFilterExact,
+        ),
+        (
+            "postfilter_ivf",
+            postfilter_req(false),
+            postfilter_req(true),
+            ExecutionPath::PostFilterIvfBitmap,
+        ),
+    ];
+
+    for (label, no_item_req, with_item_req, expected_path) in hybrid_cases {
+        let h_before = engine.atomic_vector_perf_metrics().item_hydration_reads();
+        let s_before = store.telemetry().reads;
+        let no_item = engine.hybrid_query(&no_item_req)?;
+        let s_no_item = store.telemetry().reads - s_before;
+        assert_eq!(
+            engine.atomic_vector_perf_metrics().item_hydration_reads(),
+            h_before,
+            "{label}: expected 0 hydration reads when include_item=false"
+        );
+        assert!(
+            !no_item.items.is_empty(),
+            "{label}: expected non-empty hits"
+        );
+        assert!(no_item.items.iter().all(|h| h.item.is_none()));
+        assert_eq!(no_item.plan.expect("plan").execution_path, expected_path);
+
+        let h_before_yes = engine.atomic_vector_perf_metrics().item_hydration_reads();
+        let s_before_yes = store.telemetry().reads;
+        let with_item = engine.hybrid_query(&with_item_req)?;
+        let s_with_item = store.telemetry().reads - s_before_yes;
+        assert_eq!(with_item.items.len(), no_item.items.len());
+        assert!(with_item.items.iter().all(|h| h.item.is_some()));
+        assert_eq!(
+            engine.atomic_vector_perf_metrics().item_hydration_reads() - h_before_yes,
+            with_item.items.len() as u64,
+            "{label}: expected exact top-k hydration reads when include_item=true"
+        );
+        assert!(
+            s_with_item >= s_no_item + with_item.items.len() as u64,
+            "{label}: store reads should reflect skipped row hydration ({s_with_item} vs {s_no_item})"
+        );
+    }
+
+    for (label, filtered) in [("mv_unfiltered", false), ("mv_filtered", true)] {
+        let h_before = engine.atomic_vector_perf_metrics().item_hydration_reads();
+        let s_before = store.telemetry().reads;
+        let no_item = engine.multi_vector_query(&mv_req(false, filtered))?;
+        let s_no_item = store.telemetry().reads - s_before;
+        assert_eq!(
+            engine.atomic_vector_perf_metrics().item_hydration_reads(),
+            h_before,
+            "{label}: expected 0 hydration reads when include_item=false"
+        );
+        assert!(!no_item.items.is_empty());
+        assert!(no_item.items.iter().all(|h| h.item.is_none()));
+
+        let h_before_yes = engine.atomic_vector_perf_metrics().item_hydration_reads();
+        let s_before_yes = store.telemetry().reads;
+        let with_item = engine.multi_vector_query(&mv_req(true, filtered))?;
+        let s_with_item = store.telemetry().reads - s_before_yes;
+        assert_eq!(with_item.items.len(), no_item.items.len());
+        assert!(with_item.items.iter().all(|h| h.item.is_some()));
+        assert_eq!(
+            engine.atomic_vector_perf_metrics().item_hydration_reads() - h_before_yes,
+            with_item.items.len() as u64
+        );
+        assert!(s_with_item >= s_no_item + with_item.items.len() as u64);
+    }
+
+    let (wand_bytes, mv_bytes) = crate::engine::hybrid_search::hybrid_scratch_reserved_bytes();
+    assert!(wand_bytes > 0, "WandSearchScratch should retain capacity");
+    assert!(
+        mv_bytes > 0,
+        "MultiVectorSearchScratch should retain capacity"
+    );
+    Ok(())
+}

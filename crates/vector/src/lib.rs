@@ -32,7 +32,8 @@ pub use fwht::FwhtRotator;
 pub use kmeans::{KmeansConfig, KmeansModel, train_kmeans};
 pub use model::{Error, Result};
 pub use multivec::{
-    MultiVectorCompression, MultiVectorDoc, MultiVectorIndex, max_sim_exact, max_sim_metric_exact,
+    MultiVectorCompression, MultiVectorDoc, MultiVectorIndex, MultiVectorSearchScratch,
+    max_sim_exact, max_sim_metric_exact,
 };
 pub use payload::{
     DocBitset, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType, PayloadIndex,
@@ -44,9 +45,9 @@ pub use quantizer::{
 };
 pub use rabitq4::RaBitQ4Quantizer;
 pub use sparse::{
-    BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, HybridFuseHit, LinearNorm, SearchStats, rrf_fuse,
-    rrf_fuse_detailed, tokenize_for_bm25, tokenize_unicode_cjk, weighted_linear_fuse,
-    weighted_linear_fuse_with_norm,
+    BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, HybridFuseHit, LinearNorm, SearchStats,
+    WandSearchScratch, rrf_fuse, rrf_fuse_detailed, tokenize_for_bm25, tokenize_unicode_cjk,
+    weighted_linear_fuse, weighted_linear_fuse_with_norm,
 };
 pub use spfresh::search::{SearchHit, SearchParams, SearchScratch};
 

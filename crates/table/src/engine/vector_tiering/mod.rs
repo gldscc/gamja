@@ -128,6 +128,7 @@ pub struct AtomicVectorPerfMetrics {
     pub spfresh_splits_total: AtomicU64,
     pub spfresh_merges_total: AtomicU64,
     pub rabitq4_fastscan_queries_total: AtomicU64,
+    pub(crate) item_hydration_reads_total: AtomicU64,
 }
 
 /// Point-in-time snapshot of [`AtomicVectorPerfMetrics`].
@@ -165,6 +166,18 @@ impl AtomicVectorPerfMetrics {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(removed).saturating_add(added))
             });
+    }
+
+    #[inline]
+    pub(crate) fn record_item_hydration_read(&self) {
+        self.item_hydration_reads_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn item_hydration_reads(&self) -> u64 {
+        self.item_hydration_reads_total.load(Ordering::Relaxed)
     }
 }
 

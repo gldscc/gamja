@@ -1,0 +1,338 @@
+//! Block-Max WAND sparse retrieval index, public types, and facade API.
+
+#![forbid(unsafe_code)]
+
+pub mod index;
+pub mod search;
+
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::{BTreeMap, BinaryHeap, HashMap},
+};
+
+use super::bm25::{Bm25Params, PostingList, bm25_idf, bm25_tf};
+use crate::{Error, Result};
+
+pub use search::wand_search_lists_with_scratch;
+
+/// Execution counters collected during Block-Max WAND search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchStats {
+    pub postings_visited: usize,
+    pub blocks_skipped: usize,
+    pub docs_scored: usize,
+}
+
+/// Scoring mode for Block-Max WAND traversal over posting lists.
+#[derive(Debug, Clone, Copy)]
+pub enum SparseScoreMode<'a> {
+    Bm25 {
+        doc_lens: &'a HashMap<u64, u32>,
+        avg_dl: f32,
+        params: Bm25Params,
+        num_docs: u64,
+    },
+    Dot,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ScoredDoc {
+    pub(super) score: f32,
+    pub(super) doc_id: u64,
+}
+
+impl PartialEq for ScoredDoc {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.doc_id == other.doc_id
+    }
+}
+
+impl Eq for ScoredDoc {}
+
+impl Ord for ScoredDoc {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.doc_id.cmp(&self.doc_id))
+    }
+}
+
+impl PartialOrd for ScoredDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CursorState {
+    pub(super) list_idx: usize,
+    pub(super) block_idx: usize,
+    pub(super) pos_in_block: usize,
+    pub(super) doc_id: u64,
+    pub(super) exhausted: bool,
+    pub(super) term_scale: f32,
+    pub(super) term_max_ub: f32,
+}
+
+/// Reusable per-worker sparse WAND search buffers eliminating per-query cursor, heap, and merge allocations.
+#[derive(Debug, Default)]
+pub struct WandSearchScratch {
+    pub(super) merged_bm25: Vec<(u32, u32)>,
+    pub(super) merged_dot: Vec<(u32, f32)>,
+    pub(super) cursors: Vec<CursorState>,
+    pub(super) heap: BinaryHeap<Reverse<ScoredDoc>>,
+    pub(super) scored_buf: Vec<ScoredDoc>,
+    pub(super) last_stats: SearchStats,
+}
+
+impl WandSearchScratch {
+    /// Creates an empty [`WandSearchScratch`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Execution stats recorded by the most recent WAND search using this scratch.
+    #[inline]
+    pub fn last_stats(&self) -> SearchStats {
+        self.last_stats
+    }
+
+    /// Total heap byte capacity currently retained across reusable buffers.
+    pub fn reserved_bytes(&self) -> usize {
+        self.merged_bm25.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.merged_dot.capacity() * std::mem::size_of::<(u32, f32)>()
+            + self.cursors.capacity() * std::mem::size_of::<CursorState>()
+            + self.heap.capacity() * std::mem::size_of::<Reverse<ScoredDoc>>()
+            + self.scored_buf.capacity() * std::mem::size_of::<ScoredDoc>()
+    }
+}
+
+/// Block-Max WAND sparse index supporting BM25 and learned sparse (SPLADE) inner-product retrieval.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockMaxWandIndex {
+    pub(crate) params: Bm25Params,
+    pub(crate) lists: BTreeMap<u32, PostingList>,
+    pub(crate) doc_lens: HashMap<u64, u32>,
+    pub(crate) doc_terms: HashMap<u64, Vec<u32>>,
+    pub(crate) total_doc_len: u64,
+}
+
+impl Default for BlockMaxWandIndex {
+    fn default() -> Self {
+        Self::with_default_bm25()
+    }
+}
+
+impl BlockMaxWandIndex {
+    /// Creates an empty [`BlockMaxWandIndex`] with validated BM25 parameters.
+    pub fn new(params: Bm25Params) -> Result<Self> {
+        params.validate()?;
+        Ok(Self {
+            params,
+            lists: BTreeMap::new(),
+            doc_lens: HashMap::new(),
+            doc_terms: HashMap::new(),
+            total_doc_len: 0,
+        })
+    }
+
+    /// Creates an empty [`BlockMaxWandIndex`] using default BM25 parameters (`k1 = 1.2`, `b = 0.75`).
+    pub fn with_default_bm25() -> Self {
+        Self {
+            params: Bm25Params::default(),
+            lists: BTreeMap::new(),
+            doc_lens: HashMap::new(),
+            doc_terms: HashMap::new(),
+            total_doc_len: 0,
+        }
+    }
+
+    /// Returns configured BM25 parameters.
+    pub fn params(&self) -> Bm25Params {
+        self.params
+    }
+
+    /// Number of indexed documents.
+    #[inline]
+    pub fn num_docs(&self) -> usize {
+        self.doc_lens.len()
+    }
+
+    /// Average indexed document length (at least `1.0`).
+    #[inline]
+    pub fn avg_doc_len(&self) -> f32 {
+        if self.doc_lens.is_empty() {
+            return 1.0;
+        }
+        (self.total_doc_len as f64 / self.doc_lens.len() as f64).max(1.0) as f32
+    }
+
+    /// Total number of postings across all inverted lists.
+    pub fn total_postings(&self) -> usize {
+        self.lists.values().map(PostingList::total_postings).sum()
+    }
+
+    /// Executes exact Top-K BM25 retrieval using Block-Max WAND.
+    pub fn search_bm25<F: FnMut(u64) -> bool>(
+        &self,
+        query_terms: &[(u32, u32)],
+        top_k: usize,
+        filter: F,
+    ) -> Result<Vec<(u64, f32)>> {
+        let mut scratch = WandSearchScratch::new();
+        self.search_bm25_with_scratch(query_terms, top_k, filter, &mut scratch)
+    }
+
+    /// Executes exact Top-K BM25 retrieval using Block-Max WAND and returns execution stats.
+    pub fn search_bm25_with_stats<F: FnMut(u64) -> bool>(
+        &self,
+        query_terms: &[(u32, u32)],
+        top_k: usize,
+        filter: F,
+    ) -> Result<(Vec<(u64, f32)>, SearchStats)> {
+        let mut scratch = WandSearchScratch::new();
+        let hits = self.search_bm25_with_scratch(query_terms, top_k, filter, &mut scratch)?;
+        Ok((hits, scratch.last_stats()))
+    }
+
+    /// Executes exact Top-K inner-product retrieval over sparse vectors using Block-Max WAND.
+    pub fn search_sparse_dot<F: FnMut(u64) -> bool>(
+        &self,
+        query_sv: &[(u32, f32)],
+        top_k: usize,
+        filter: F,
+    ) -> Result<Vec<(u64, f32)>> {
+        let mut scratch = WandSearchScratch::new();
+        self.search_sparse_dot_with_scratch(query_sv, top_k, filter, &mut scratch)
+    }
+
+    /// Executes exact Top-K inner-product retrieval using Block-Max WAND and returns execution stats.
+    pub fn search_sparse_dot_with_stats<F: FnMut(u64) -> bool>(
+        &self,
+        query_sv: &[(u32, f32)],
+        top_k: usize,
+        filter: F,
+    ) -> Result<(Vec<(u64, f32)>, SearchStats)> {
+        let mut scratch = WandSearchScratch::new();
+        let hits = self.search_sparse_dot_with_scratch(query_sv, top_k, filter, &mut scratch)?;
+        Ok((hits, scratch.last_stats()))
+    }
+
+    /// Reference exhaustive brute-force BM25 scorer (for verification/testing).
+    pub fn brute_force_bm25<F: FnMut(u64) -> bool>(
+        &self,
+        query_terms: &[(u32, u32)],
+        top_k: usize,
+        mut filter: F,
+    ) -> Result<Vec<(u64, f32)>> {
+        if top_k == 0 || self.doc_lens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut merged = Vec::new();
+        merge_bm25_terms(query_terms, &mut merged);
+        let n = self.doc_lens.len() as u64;
+        let avg_dl = self.avg_doc_len();
+        let mut scores: HashMap<u64, f32> = HashMap::new();
+        for (tid, qtf) in merged {
+            let Some(list) = self.lists.get(&tid) else {
+                continue;
+            };
+            let scale = bm25_idf(list.doc_freq, n) * (qtf as f32);
+            if scale <= 0.0 {
+                continue;
+            }
+            for blk in &list.blocks {
+                for (&doc_id, &w) in blk.doc_ids.iter().zip(blk.weights.iter()) {
+                    let dl = self.doc_lens.get(&doc_id).copied().unwrap_or(1) as f32;
+                    *scores.entry(doc_id).or_insert(0.0) +=
+                        scale * bm25_tf(w, dl, avg_dl, self.params);
+                }
+            }
+        }
+        Ok(collect_top_k(scores, top_k, &mut filter))
+    }
+
+    /// Reference exhaustive brute-force sparse inner-product scorer (for verification/testing).
+    pub fn brute_force_sparse_dot<F: FnMut(u64) -> bool>(
+        &self,
+        query_sv: &[(u32, f32)],
+        top_k: usize,
+        mut filter: F,
+    ) -> Result<Vec<(u64, f32)>> {
+        let mut merged = Vec::new();
+        merge_dot_terms(query_sv, &mut merged)?;
+        if top_k == 0 || self.doc_lens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut scores: HashMap<u64, f32> = HashMap::new();
+        for (tid, qw) in merged {
+            let Some(list) = self.lists.get(&tid) else {
+                continue;
+            };
+            for blk in &list.blocks {
+                for (&doc_id, &w) in blk.doc_ids.iter().zip(blk.weights.iter()) {
+                    *scores.entry(doc_id).or_insert(0.0) += qw * w;
+                }
+            }
+        }
+        Ok(collect_top_k(scores, top_k, &mut filter))
+    }
+}
+
+fn collect_top_k<F: FnMut(u64) -> bool>(
+    scores: HashMap<u64, f32>,
+    top_k: usize,
+    filter: &mut F,
+) -> Vec<(u64, f32)> {
+    let mut ranked: Vec<ScoredDoc> = scores
+        .into_iter()
+        .filter(|(doc_id, _)| filter(*doc_id))
+        .map(|(doc_id, score)| ScoredDoc { score, doc_id })
+        .collect();
+    ranked.sort_by(|a, b| b.cmp(a));
+    ranked.truncate(top_k);
+    ranked.into_iter().map(|s| (s.doc_id, s.score)).collect()
+}
+
+pub(super) fn merge_bm25_terms(query_terms: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    for &(tid, qtf) in query_terms {
+        if qtf > 0 {
+            out.push((tid, qtf));
+        }
+    }
+    coalesce_sorted_terms(out, u32::saturating_add);
+}
+
+pub(super) fn merge_dot_terms(query_sv: &[(u32, f32)], out: &mut Vec<(u32, f32)>) -> Result<()> {
+    out.clear();
+    for &(tid, qw) in query_sv {
+        if !qw.is_finite() || qw < 0.0 {
+            return Err(Error::InvalidArgument(
+                "sparse query weight must be finite and non-negative",
+            ));
+        }
+        if qw > 0.0 {
+            out.push((tid, qw));
+        }
+    }
+    coalesce_sorted_terms(out, |a, b| a + b);
+    Ok(())
+}
+
+fn coalesce_sorted_terms<W: Copy>(out: &mut Vec<(u32, W)>, combine: fn(W, W) -> W) {
+    if out.len() <= 1 {
+        return;
+    }
+    out.sort_unstable_by_key(|&(tid, _)| tid);
+    let mut write = 0usize;
+    for read in 1..out.len() {
+        if out[read].0 == out[write].0 {
+            out[write].1 = combine(out[write].1, out[read].1);
+        } else {
+            write += 1;
+            out[write] = out[read];
+        }
+    }
+    out.truncate(write + 1);
+}
