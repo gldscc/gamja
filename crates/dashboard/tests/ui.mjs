@@ -2303,3 +2303,179 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
     setLocale('en');
   }
 });
+
+test('ErasurePolicy::Auto banner, Observability & Hooks panel, and AI Ops Autopilot panel render EN/KO, paginate, and escape XSS', async () => {
+  const { cluster } = await import('../ui/app/views/cluster.mjs');
+  const { setLocale } = await import('../ui/app/i18n.mjs');
+
+  const erasureStatus = {
+    policy: 'auto',
+    healthy_nodes: 6,
+    parity_layout: 'RS(4+2) · 4 data + 2 parity',
+    node_tolerance: 2,
+    active_policy_id: 'default',
+    resolution: {
+      tier1_replicas: 3,
+      tier2_scheme: 'RS_4_2',
+      single_node_disk_ec: false,
+      upgrade_blocked_reason: null,
+      next_upgrade_hint: 'add 4 more healthy node(s) (need 10) to upgrade from RS(4,2) to RS(8,2)',
+    },
+  };
+
+  const ovHtml = overview(snapshot, { erasureStatus });
+  assert(ovHtml.includes('id="erasure-auto-card"'));
+  assert(ovHtml.includes('ErasurePolicy::Auto Protection'));
+  assert(ovHtml.includes('RS(4+2) · 4 data + 2 parity'));
+  assert(ovHtml.includes('2 concurrent fault(s)'));
+  assert(ovHtml.includes('upgrade from RS(4,2) to RS(8,2)'));
+
+  const clHtml = cluster(snapshot, { erasureStatus });
+  assert(clHtml.includes('id="erasure-auto-card"'));
+
+  const opsState = {
+    telemetryWindow: '5m',
+    opsTelemetry: {
+      captured_at_ms: 1700000000000,
+      window: '5m',
+      total_nodes: 6,
+      healthy_nodes: 5,
+      degraded_nodes: 1,
+      total_capacity_bytes: 1099511627776,
+      used_capacity_bytes: 549755813888,
+      total_iops: 4200,
+      total_bandwidth_bps: 256000000,
+      p99_latency_us: 840,
+    },
+    outboxEvents: Array.from({ length: 7 }, (_, i) => ({
+      seq: i + 1,
+      created_at_ms: 1700000000000 + i * 1000,
+      event: {
+        specversion: '1.0',
+        id: `evt-${i + 1}`,
+        source: 'gamja-controller',
+        type: i === 0 ? 'io.gamja.xss.<script>alert(1)</script>' : 'io.gamja.node.state_changed',
+        time_ms: 1700000000000 + i * 1000,
+        subject: `node-0${i + 1}`,
+        severity: i === 0 ? 'critical' : 'warning',
+        data: { summary: `event-summary-${i + 1}` },
+      },
+    })),
+    hooksList: [
+      {
+        id: 'slack-ops',
+        name: 'Ops <img src=x> Slack',
+        preset: 'slack',
+        url: 'https://hooks.slack.com/services/T00/B00/XX',
+        secret_masked: '****1234',
+        enabled: true,
+      },
+    ],
+    hookDlq: [
+      {
+        entry_id: 'dlq-001',
+        hook_id: 'slack-ops',
+        attempts: 3,
+        last_error: 'HTTP 502 upstream',
+        event: { type: 'io.gamja.disk.io_slow' },
+      },
+    ],
+    autopilotStatus: {
+      configured: true,
+      mode: 'enabled',
+      provider: 'openrouter',
+      fast_model: 'google/gemini-2.5-flash',
+      deep_model: 'anthropic/claude-sonnet-4',
+      coalesce_window_secs: 60,
+      incidents: [
+        {
+          incident_id: 'inc-000001',
+          cluster: 'prod-kr',
+          zone: 'az-a',
+          subject: 'node-01',
+          alert_count: 4,
+          suppressed_duplicates: 3,
+          max_severity: 'critical',
+          latest_summary: 'NVMe tail latency spike',
+        },
+      ],
+      cards: [
+        {
+          card_id: 'card-000001',
+          incident_id: 'inc-000001',
+          action_name: 'DecommissionNode',
+          blast_radius: 'Permanent node removal for <script>node-01</script>',
+          rollback_hint: 'Re-join node-01 with fresh join token',
+          evidence_summary: 'nvme0 p99 > 250ms',
+          status: 'pending',
+          created_at_ms: 1700000000000,
+        },
+      ],
+      pending_count: 1,
+      audit_head_hash: 'abcdef0123456789abcdef0123456789',
+      chain_valid: true,
+      audit_entries: [
+        {
+          seq: 1,
+          timestamp_ms: 1700000000000,
+          actor: 'autopilot:google/gemini-2.5-flash',
+          tier: 'tier2_human_approval_required',
+          action: 'DecommissionNode',
+          status: 'blocked_requires_human_approval',
+          entry_hash: 'abcdef0123456789abcdef0123456789',
+        },
+      ],
+    },
+    autopilotAnswer: {
+      model_used: 'google/gemini-2.5-flash',
+      escalated_to_deep: true,
+      steps_taken: 3,
+      answer: 'Root cause isolated to NVMe queue depth saturation on node-01.',
+      scrub_report: { total_redactions: 2 },
+    },
+  };
+
+  const actHtml = activity(snapshot, opsState);
+  assert(actHtml.includes('id="ops-observability-panel"'));
+  assert(actHtml.includes('data-telemetry-window="5m" class="active"'));
+  assert(actHtml.includes('4,200'));
+  assert(actHtml.includes('840 µs'));
+  assert(actHtml.includes('data-pagination="OutboxEvents"'));
+  assert(actHtml.includes('data-hook-test="slack-ops"'));
+  assert(actHtml.includes('data-hook-dlq-replay="dlq-001"'));
+  for (const preset of ['Webhook', 'Slack', 'Discord', 'Teams', 'PagerDuty', 'Opsgenie']) {
+    assert(actHtml.includes(preset), `missing hook preset ${preset}`);
+  }
+  assert(!actHtml.includes('<script>alert(1)</script>'));
+  assert(!actHtml.includes('<img src=x>'));
+  assert(!actHtml.includes('<script>node-01</script>'));
+
+  assert(actHtml.includes('id="autopilot-panel"'));
+  assert(actHtml.includes('id="autopilot-ask-form"'));
+  assert(actHtml.includes('id="autopilot-answer-box"'));
+  assert(actHtml.includes('inc-000001'));
+  assert(actHtml.includes('3 suppressed'));
+  assert(actHtml.includes('data-approval-card="card-000001"'));
+  assert(actHtml.includes('data-autopilot-approve="card-000001"'));
+  assert(actHtml.includes('data-autopilot-reject="card-000001"'));
+  assert(actHtml.includes('Re-join node-01 with fresh join token'));
+  assert(actHtml.includes('Verified'));
+
+  setLocale('ko');
+  try {
+    const koOv = overview(snapshot, { erasureStatus });
+    assert(koOv.includes('ErasurePolicy::Auto 보호 정책'));
+    assert(koOv.includes('2 개 동시 장애 허용'));
+    const koAct = activity(snapshot, opsState);
+    assert(koAct.includes('실시간 텔레메트리 롤업'));
+    assert(koAct.includes('CloudEvents 스트림 및 아웃박스'));
+    assert(koAct.includes('네이티브 알림 훅'));
+    assert(koAct.includes('AI Ops 오토파일럿'));
+    assert(koAct.includes('인간 승인 대기열 (Tier-2 게이트)'));
+    assert(koAct.includes('오토파일럿 BLAKE3 감사 추적'));
+    assert(koAct.includes('테스트 전송'));
+    assert(koAct.includes('재전송'));
+  } finally {
+    setLocale('en');
+  }
+});

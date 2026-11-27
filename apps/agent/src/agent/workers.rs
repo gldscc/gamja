@@ -1,6 +1,7 @@
 use super::{
     admin::AgentAdminService,
     maintenance::ActiveMaintenanceTracker,
+    telemetry_engine::AgentTelemetryEngine,
     tree::{HeartbeatTarget, TreeSyncState},
 };
 use crate::{catalog::Catalog, lifecycle::ReplicationCluster};
@@ -239,6 +240,18 @@ pub(super) fn scrubber_loop(
         };
         if let Err(err) = res {
             eprintln!("gamja-agent: background P2 bit-rot scrub tick skipped: {err}");
+        }
+    }
+}
+
+pub(super) fn telemetry_loop(
+    engine: Arc<AgentTelemetryEngine>,
+    signal: ShutdownSignal,
+    interval: Duration,
+) {
+    while signal.wait_interval(interval) {
+        if let Err(err) = engine.sample_once() {
+            eprintln!("gamja-agent: background P2 telemetry sampling skipped: {err}");
         }
     }
 }

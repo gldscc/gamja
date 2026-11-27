@@ -32,15 +32,15 @@ check_forbidden() {
 }
 
 echo "Verifying strict MSA Cargo DAG isolation across all 10 binaries..."
-check_forbidden gamja-controller  all    pool filesystem objects erasure table vector s3 nfs registry webdav auth dashboard tonic
-check_forbidden gamja-agent       all    s3 nfs registry webdav auth dashboard tonic
-check_forbidden gamja-gw-s3       all    pool volume kv filesystem erasure table vector nfs registry webdav dashboard tonic
-check_forbidden gamja-gw-nfs      all    pool volume kv filesystem erasure table vector s3 registry webdav auth dashboard tonic
-check_forbidden gamja-gw-registry all    pool volume kv filesystem erasure table vector s3 nfs webdav dashboard tonic
-check_forbidden gamja-gw-webdav   all    pool volume kv filesystem erasure table vector s3 nfs registry dashboard tonic
-check_forbidden gamja-gw-table    all    pool volume kv filesystem erasure table vector s3 nfs registry webdav dashboard tonic
+check_forbidden gamja-controller  all    pool filesystem objects erasure table vector s3 nfs registry webdav auth dashboard tonic autopilot
+check_forbidden gamja-agent       all    s3 nfs registry webdav auth dashboard tonic hooks autopilot
+check_forbidden gamja-gw-s3       all    pool volume kv filesystem erasure table vector nfs registry webdav dashboard tonic hooks autopilot
+check_forbidden gamja-gw-nfs      all    pool volume kv filesystem erasure table vector s3 registry webdav auth dashboard tonic hooks autopilot
+check_forbidden gamja-gw-registry all    pool volume kv filesystem erasure table vector s3 nfs webdav dashboard tonic hooks autopilot
+check_forbidden gamja-gw-webdav   all    pool volume kv filesystem erasure table vector s3 nfs registry dashboard tonic hooks autopilot
+check_forbidden gamja-gw-table    all    pool volume kv filesystem erasure table vector s3 nfs registry webdav dashboard tonic hooks autopilot
 check_forbidden gamja-console     all    pool volume kv filesystem erasure table vector nfs webdav objects metadata tonic
-check_forbidden gamja-csi         normal pool table vector s3 nfs registry webdav auth dashboard
-check_forbidden gamja             all    table vector s3 nfs registry webdav auth dashboard tonic gamja-controller
-check_forbidden gamja             direct table vector s3 nfs registry webdav auth dashboard filesystem objects node metadata kv erasure storage blob
+check_forbidden gamja-csi         normal pool table vector s3 nfs registry webdav auth dashboard hooks autopilot
+check_forbidden gamja             all    table vector s3 nfs registry webdav auth dashboard tonic gamja-controller hooks autopilot
+check_forbidden gamja             direct table vector s3 nfs registry webdav auth dashboard filesystem objects node metadata kv erasure storage blob hooks autopilot
 echo "All 10 MSA binary DAG isolation checks PASSED."

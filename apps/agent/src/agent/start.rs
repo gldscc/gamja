@@ -2,13 +2,17 @@ use super::{
     admin::AgentAdminService,
     maintenance::ActiveMaintenanceTracker,
     node::AgentNode,
+    telemetry_engine::AgentTelemetryEngine,
     tree::TreeSyncState,
-    workers::{epoch_watch_loop, heartbeat_loop, maintenance_loop, online_gc_loop, scrubber_loop},
+    workers::{
+        epoch_watch_loop, heartbeat_loop, maintenance_loop, online_gc_loop, scrubber_loop,
+        telemetry_loop,
+    },
 };
 use crate::{
     block::BlockHandle,
     catalog::{AdmittedObjects, Catalog, StateUploadActivity, UserObjectRouter},
-    config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
+    config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16, resolve_zero_knob_limits},
     lifecycle::{
         ApprovalWorkers, AutoSealWorker, HealerWorker, OrphanGcWorker, ReplicationCluster,
     },
@@ -44,6 +48,18 @@ impl AgentNode {
     pub fn start(config: AgentConfig) -> Result<Self> {
         config.validate()?;
         let limits = config.limits.build()?;
+        let zero_knob = resolve_zero_knob_limits(&config, &limits);
+        eprintln!(
+            "gamja-agent zero-knob tuning: node_id={} effective_ram_bytes={} max_connections={} memtable_budget_bytes={} wal_group_commit_max={} rebuild_iops_cap={} scrub_iops_cap={} background_worker_threads={}",
+            config.node_id,
+            zero_knob.hardware.effective_ram_bytes,
+            zero_knob.max_connections,
+            zero_knob.memtable_budget_bytes,
+            zero_knob.wal_group_commit_max,
+            zero_knob.rebuild_iops_cap,
+            zero_knob.scrub_iops_cap,
+            zero_knob.background_worker_threads,
+        );
 
         let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
         let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
@@ -265,7 +281,17 @@ impl AgentNode {
             config.gc.to_online_gc_config(),
         )?);
 
-        let scrubber = Arc::new(pool::BitRotScrubber::new(owner.raw_store())?);
+        let scrub_cfg = pool::ScrubConfig {
+            source: format!("gamja-agent/{}", config.node_id),
+            max_extents_per_tick: (zero_knob.scrub_iops_cap as usize).clamp(64, 4096),
+            ..pool::ScrubConfig::default()
+        };
+        let scrubber = Arc::new(pool::BitRotScrubber::with_config(
+            owner.raw_store(),
+            scrub_cfg,
+        )?);
+        let telemetry_engine = Arc::new(AgentTelemetryEngine::open(&config, owner.raw_store())?);
+        let _ = telemetry_engine.sample_once();
 
         let admin = Arc::new(AgentAdminService {
             node_id: config.node_id.clone(),
@@ -384,8 +410,10 @@ impl AgentNode {
             cfg
         };
         server_cfg.allow_console_admin = config.allow_console_admin;
-        server_cfg.max_workers = (config.max_blocking_workers * 2).clamp(4, 32);
-        server_cfg.max_connections = 128;
+        server_cfg.max_workers = (config.max_blocking_workers * 2)
+            .max(zero_knob.background_worker_threads)
+            .clamp(4, 32);
+        server_cfg.max_connections = zero_knob.max_connections.clamp(1, 1024);
         server_cfg.node_credits = credits;
         server_cfg.memory_reserve = Some(Arc::new(move |bytes| {
             Ok(Box::new(store_for_mem.reserve_memory(bytes)?))
@@ -518,6 +546,13 @@ impl AgentNode {
             Ok(())
         })?;
 
+        // Background `P2` telemetry sampling & `_gamja_ops` rollup worker (`gamja-telemetry`).
+        let telem_ref = telemetry_engine.clone();
+        workers.spawn("gamja-telemetry", move |signal| {
+            telemetry_loop(telem_ref, signal, Duration::from_secs(10));
+            Ok(())
+        })?;
+
         // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).
         table_runtime.spawn_workers(&workers)?;
 
@@ -567,6 +602,8 @@ impl AgentNode {
             scrubber,
             maintenance,
             tree_state,
+            zero_knob,
+            telemetry_engine: Some(telemetry_engine),
             catalog: Some(catalog),
             root_files,
             block_handle: block_handle_slot,

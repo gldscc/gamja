@@ -5,15 +5,100 @@ use crate::{
 use contracts::{
     agent::NodeState,
     controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
+    events::{
+        CloudEvent, HookConfig, HookDlqEntry, HookEventFilter, HookTargetPreset, HookUpsertRequest,
+        mask_secret,
+    },
+    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use transport::control::{GroupPromotionResult, Owner, Placement};
 
 const fn default_cluster_epoch() -> u64 {
     1
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Persisted webhook target configuration (`HOOK_CONFIGS` table); `Debug` redacts `secret`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredHookConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub preset: HookTargetPreset,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dedup_window_secs: u64,
+    #[serde(default)]
+    pub filter: HookEventFilter,
+}
+
+impl StoredHookConfig {
+    pub fn from_upsert(req: &HookUpsertRequest) -> Self {
+        Self {
+            id: req.id.clone(),
+            name: req.name.clone(),
+            preset: req.preset,
+            url: req.url.clone(),
+            secret: req.secret.clone(),
+            enabled: req.enabled,
+            dedup_window_secs: req.dedup_window_secs,
+            filter: req.filter.clone(),
+        }
+    }
+
+    pub fn to_upsert_request(&self) -> HookUpsertRequest {
+        HookUpsertRequest {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            preset: self.preset,
+            url: self.url.clone(),
+            secret: self.secret.clone(),
+            enabled: self.enabled,
+            dedup_window_secs: self.dedup_window_secs,
+            filter: self.filter.clone(),
+        }
+    }
+
+    pub fn to_masked_config(&self) -> HookConfig {
+        HookConfig {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            preset: self.preset,
+            url: self.url.clone(),
+            secret_masked: self.secret.as_deref().map(mask_secret),
+            enabled: self.enabled,
+            dedup_window_secs: self.dedup_window_secs,
+            filter: self.filter.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for StoredHookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredHookConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("preset", &self.preset)
+            .field("url", &self.url)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("enabled", &self.enabled)
+            .field("dedup_window_secs", &self.dedup_window_secs)
+            .field("filter", &self.filter)
+            .finish()
+    }
 }
 
 /// Durable consensus, discovery revision, and audit-chain cursor persisted in `raft_meta`.
@@ -35,6 +120,8 @@ pub struct RaftMeta {
     pub next_partition_id: u64,
     #[serde(default = "default_cluster_epoch")]
     pub cluster_epoch: u64,
+    #[serde(default)]
+    pub outbox_head_seq: u64,
 }
 
 impl Default for RaftMeta {
@@ -51,6 +138,7 @@ impl Default for RaftMeta {
             next_table_id: 0,
             next_partition_id: 0,
             cluster_epoch: default_cluster_epoch(),
+            outbox_head_seq: 0,
         }
     }
 }
@@ -187,6 +275,42 @@ pub enum ControllerCommand {
     },
     /// Online garbage collection of expired join tokens and expired issued certificates.
     GcExpiredState { now_ms: u64 },
+    /// Append a CloudEvent to the persisted transactional outbox (`OUTBOX_EVENTS`).
+    RecordOutboxEvent {
+        event: CloudEvent,
+        created_at_ms: u64,
+    },
+    /// Persist or update a webhook configuration (`HOOK_CONFIGS`) with audit trail.
+    UpsertHook {
+        hook: StoredHookConfig,
+        audit: AuditInput,
+    },
+    /// Delete a webhook configuration (`HOOK_CONFIGS`) with audit trail.
+    DeleteHook { hook_id: String, audit: AuditInput },
+    /// Persist a dead-letter queue entry (`HOOK_DLQ`) after failed hook delivery.
+    UpsertHookDlq { entry: HookDlqEntry },
+    /// Remove a dead-letter queue entry (`HOOK_DLQ`) after successful replay.
+    RemoveHookDlq { entry_id: String },
+    /// Persist or update a tenant quota (`TENANT_QUOTAS`).
+    UpsertTenantQuota {
+        quota: TenantQuota,
+        audit: AuditInput,
+    },
+    /// Persist or update an ILM lifecycle policy (`ILM_POLICIES`).
+    UpsertIlmPolicy {
+        policy: IlmPolicy,
+        audit: AuditInput,
+    },
+    /// Persist or update a snapshot backup schedule (`SNAPSHOT_SCHEDULES`).
+    UpsertSnapshotSchedule {
+        schedule: SnapshotSchedule,
+        audit: AuditInput,
+    },
+    /// Update cluster-wide mixed-version protocol feature gate (`OPS_STATE`) and emit outbox event.
+    UpdateFeatureGate {
+        gate: ClusterFeatureGate,
+        audit: AuditInput,
+    },
 }
 
 /// Result produced by deterministically applying one `ControllerCommand`.

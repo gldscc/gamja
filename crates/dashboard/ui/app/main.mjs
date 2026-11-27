@@ -96,6 +96,12 @@ const PAGE_SCOPES = {
   ScimGroups: 'scimGroupPage',
   ScimTokens: 'scimTokenPage',
   RbacRules: 'rbacRulePage',
+  OutboxEvents: 'outboxPage',
+  Hooks: 'hooksPage',
+  HookDlq: 'hookDlqPage',
+  AutopilotIncidents: 'autopilotIncidentPage',
+  AutopilotCards: 'autopilotCardPage',
+  AutopilotAudit: 'autopilotAuditPage',
 };
 
 function canonicalPage(name) {
@@ -173,6 +179,23 @@ const state = {
   reconnectTimer: null,
   lastMarkup: '',
   timer: null,
+  erasureStatus: null,
+  opsTelemetry: null,
+  telemetryWindow: '1m',
+  outboxEvents: [],
+  outboxPage: 1,
+  hooksList: [],
+  hooksPage: 1,
+  hookDlq: [],
+  hookDlqPage: 1,
+  autopilotStatus: null,
+  autopilotAnswer: null,
+  autopilotBusy: false,
+  autopilotIncidentPage: 1,
+  autopilotCardPage: 1,
+  autopilotAuditPage: 1,
+  eventsStreaming: false,
+  eventSource: null,
 };
 
 const portal = createPortal({
@@ -252,6 +275,15 @@ function updateSession(session) {
     state.selectedUsage = null;
     state.operationQuery = '';
     state.operationState = '';
+    stopEventStream();
+    state.erasureStatus = null;
+    state.opsTelemetry = null;
+    state.outboxEvents = [];
+    state.hooksList = [];
+    state.hookDlq = [];
+    state.autopilotStatus = null;
+    state.autopilotAnswer = null;
+    state.autopilotBusy = false;
     closeQuickOpen();
     state.lastMarkup = '';
     $('view').replaceChildren();
@@ -517,6 +549,13 @@ async function refresh() {
       state.authStatus = null;
     }
     const curPage = canonicalPage(page());
+    if (curPage === 'overview' || curPage === 'cluster') {
+      try {
+        state.erasureStatus = await api.getErasureStatus({ signal: controller.signal });
+      } catch {
+        state.erasureStatus = null;
+      }
+    }
     if (curPage === 'cluster') {
       try {
         state.clusterSnapshot = await api.getClusterSnapshot({ signal: controller.signal });
@@ -535,6 +574,7 @@ async function refresh() {
       } catch {
         state.auditLog = null;
       }
+      await refreshOpsAndAutopilot(controller.signal);
     }
     if (curPage === 'access') {
       try {
@@ -700,7 +740,108 @@ $('export').addEventListener('click', () => {
   toast('Snapshot exported.');
 });
 
+function stopEventStream() {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+  state.eventsStreaming = false;
+}
+
+function toggleEventStream() {
+  if (state.eventsStreaming) {
+    stopEventStream();
+    render();
+    return;
+  }
+  if (typeof EventSource === 'undefined') {
+    toast('Live stream unavailable in this environment.');
+    return;
+  }
+  const latestSeq = state.outboxEvents.reduce((m, r) => Math.max(m, Number(r.seq) || 0), 0);
+  const src = new EventSource(`/console/api/events/stream?since_seq=${latestSeq}`);
+  state.eventSource = src;
+  state.eventsStreaming = true;
+  src.addEventListener('cloudevent', (ev) => {
+    try {
+      const rec = JSON.parse(ev.data);
+      if (rec && !state.outboxEvents.some((x) => x.seq === rec.seq)) {
+        state.outboxEvents = [...state.outboxEvents, rec].slice(-200);
+        render();
+      }
+    } catch {}
+  });
+  src.onerror = () => {
+    stopEventStream();
+    render();
+  };
+  render();
+}
+
+async function refreshOpsAndAutopilot(signal) {
+  const opts = signal ? { signal } : {};
+  const [telRes, outRes, hooksRes, dlqRes, apRes] = await Promise.allSettled([
+    api.getOpsTelemetry(state.telemetryWindow, opts),
+    api.getOutboxEvents({ since_seq: 0, limit: 50 }, opts),
+    api.getHooks(opts),
+    api.getHookDlq(opts),
+    api.getAutopilotStatus(opts),
+  ]);
+  if (telRes.status === 'fulfilled') state.opsTelemetry = telRes.value;
+  if (outRes.status === 'fulfilled') state.outboxEvents = outRes.value?.events || [];
+  if (hooksRes.status === 'fulfilled') state.hooksList = hooksRes.value?.hooks || [];
+  if (dlqRes.status === 'fulfilled') state.hookDlq = dlqRes.value?.entries || [];
+  if (apRes.status === 'fulfilled') state.autopilotStatus = apRes.value;
+}
+
 $('view').addEventListener('submit', async (event) => {
+  if (event.target.id === 'hook-upsert-form') {
+    event.preventDefault();
+    if (!state.session) return;
+    const hook = {
+      id: $('hook-id')?.value?.trim() || '',
+      name: $('hook-name')?.value?.trim() || '',
+      preset: $('hook-preset')?.value || 'webhook',
+      url: $('hook-url')?.value?.trim() || '',
+      enabled: true,
+      dedup_window_secs: 60,
+      filter: {
+        event_types: [],
+        min_severity: $('hook-severity')?.value || 'info',
+        subjects: [],
+      },
+    };
+    const secretVal = $('hook-secret')?.value || '';
+    if (secretVal) hook.secret = secretVal;
+    try {
+      await api.upsertHook(hook, state.session.csrf_token);
+      if ($('hook-secret')) $('hook-secret').value = '';
+      await refreshOpsAndAutopilot();
+      render();
+      toast('Hook saved.');
+    } catch {
+      toast('Could not save hook.');
+    }
+    return;
+  }
+  if (event.target.id === 'autopilot-ask-form') {
+    event.preventDefault();
+    if (!state.session || state.autopilotBusy) return;
+    const question = $('autopilot-question')?.value?.trim();
+    if (!question) return;
+    state.autopilotBusy = true;
+    render();
+    try {
+      state.autopilotAnswer = await api.askAutopilot(question, state.session.csrf_token);
+      await refreshOpsAndAutopilot();
+    } catch {
+      toast('Autopilot Q&A failed.');
+    } finally {
+      state.autopilotBusy = false;
+      render();
+    }
+    return;
+  }
   if (event.target.id === 'scim-token-form') {
     event.preventDefault();
     if (!state.session) return;
@@ -1195,6 +1336,86 @@ $('view').addEventListener('click', (event) => {
       selectMasterRow(listAttr, detailAttr, stateKey, row.getAttribute(listAttr), cast);
       return;
     }
+  }
+  const telWin = event.target.closest('[data-telemetry-window]');
+  if (telWin && state.session) {
+    state.telemetryWindow = telWin.dataset.telemetryWindow || '1m';
+    api
+      .getOpsTelemetry(state.telemetryWindow)
+      .then((res) => {
+        state.opsTelemetry = res;
+        render();
+      })
+      .catch(() => toast('Could not load telemetry window.'));
+    return;
+  }
+  if (event.target.closest('[data-events-stream-toggle]')) {
+    toggleEventStream();
+    return;
+  }
+  const hookTestBtn = event.target.closest('[data-hook-test]');
+  if (hookTestBtn && state.session) {
+    api
+      .testHook({ hook_id: hookTestBtn.dataset.hookTest }, state.session.csrf_token)
+      .then(async (res) => {
+        await refreshOpsAndAutopilot();
+        render();
+        toast(res.ok ? 'Test hook delivered.' : 'Test hook failed (queued in DLQ if applicable).');
+      })
+      .catch(() => toast('Test hook failed.'));
+    return;
+  }
+  const hookDeleteBtn = event.target.closest('[data-hook-delete]');
+  if (hookDeleteBtn && state.session) {
+    api
+      .deleteHook(hookDeleteBtn.dataset.hookDelete, state.session.csrf_token)
+      .then(async () => {
+        await refreshOpsAndAutopilot();
+        render();
+        toast('Hook deleted.');
+      })
+      .catch(() => toast('Could not delete hook.'));
+    return;
+  }
+  const dlqReplayBtn = event.target.closest('[data-hook-dlq-replay]');
+  if (dlqReplayBtn && state.session) {
+    api
+      .replayHookDlq(dlqReplayBtn.dataset.hookDlqReplay, state.session.csrf_token)
+      .then(async () => {
+        await refreshOpsAndAutopilot();
+        render();
+        toast('DLQ entry replayed.');
+      })
+      .catch(() => toast('DLQ replay failed.'));
+    return;
+  }
+  const approveBtn = event.target.closest('[data-autopilot-approve]');
+  if (approveBtn && state.session) {
+    api
+      .approveAutopilotCard(approveBtn.dataset.autopilotApprove, state.session.csrf_token)
+      .then(async () => {
+        await refreshOpsAndAutopilot();
+        render();
+        toast('Tier-2 action approved and executed.');
+      })
+      .catch(() => toast('Approval failed.'));
+    return;
+  }
+  const rejectBtn = event.target.closest('[data-autopilot-reject]');
+  if (rejectBtn && state.session) {
+    api
+      .rejectAutopilotCard(
+        rejectBtn.dataset.autopilotReject,
+        'Rejected by console operator',
+        state.session.csrf_token,
+      )
+      .then(async () => {
+        await refreshOpsAndAutopilot();
+        render();
+        toast('Tier-2 action rejected.');
+      })
+      .catch(() => toast('Rejection failed.'));
+    return;
   }
   const copyTextBtn = event.target.closest('[data-copy-text]');
   if (copyTextBtn) {

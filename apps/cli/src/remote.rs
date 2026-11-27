@@ -6,7 +6,12 @@
 //! - Direct `gamja-agent:7000` via `GAMJA_AGENT` (or `--agent <host:port>`) + optional
 //!   `GAMJA_TLS_DIR` (`--tls-dir`) / `GAMJA_AGENT_TOKEN` (`--token`).
 
-use crate::{decode_hex, encode_hex, number, text};
+use crate::{
+    context::ContextsFile,
+    decode_hex, encode_hex, number,
+    output::{OutputFormat, print_output},
+    text,
+};
 use contracts::{
     agent::{
         AgentAdmin, NodeState, NodeStateRequest, OnlineGcRequest, PromoteTermRequest,
@@ -19,7 +24,6 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
 use model::{Error, Result};
-use serde::Serialize;
 use std::{
     env,
     ffi::OsString,
@@ -35,10 +39,19 @@ pub struct ConnectionFlags {
     pub agent_addr: Option<SocketAddr>,
     pub tls_dir: Option<PathBuf>,
     pub token: Option<String>,
+    pub console_url: Option<String>,
+    pub operator: Option<String>,
 }
 
 impl ConnectionFlags {
-    fn parse(args: &[OsString]) -> Result<(Self, Vec<OsString>)> {
+    pub fn parse(args: &[OsString]) -> Result<(Self, Vec<OsString>)> {
+        Self::parse_with_context(args, None)
+    }
+
+    pub fn parse_with_context(
+        args: &[OsString],
+        context_name: Option<&str>,
+    ) -> Result<(Self, Vec<OsString>)> {
         let mut flags = Self::default();
         let mut positional = Vec::with_capacity(args.len());
         let mut i = 0;
@@ -89,6 +102,13 @@ impl ConnectionFlags {
                     flags.token = Some(text(val)?.to_owned());
                     i += 2;
                 }
+                "--console" => {
+                    let val = args
+                        .get(i + 1)
+                        .ok_or(Error::InvalidArgument("--console requires an HTTP URL"))?;
+                    flags.console_url = Some(text(val)?.to_owned());
+                    i += 2;
+                }
                 _ => {
                     positional.push(args[i].clone());
                     i += 1;
@@ -132,6 +152,43 @@ impl ConnectionFlags {
             && !raw.trim().is_empty()
         {
             flags.token = Some(raw.trim().to_owned());
+        }
+        if flags.console_url.is_none()
+            && let Ok(raw) = env::var("GAMJA_CONSOLE")
+            && !raw.trim().is_empty()
+        {
+            flags.console_url = Some(raw.trim().to_owned());
+        }
+
+        if let Some((_, prof)) = ContextsFile::load_default()?.resolve(context_name)? {
+            if flags.controller_seeds.is_empty() && flags.agent_addr.is_none() {
+                flags.controller_seeds = prof.controller;
+            }
+            if flags.pki_dir.is_none() {
+                flags.pki_dir = prof.pki_dir;
+            }
+            if flags.agent_addr.is_none()
+                && flags.controller_seeds.is_empty()
+                && let Some(addr_str) = prof.agent
+            {
+                flags.agent_addr = Some(
+                    addr_str
+                        .parse()
+                        .map_err(|_| Error::InvalidArgument("invalid context agent address"))?,
+                );
+            }
+            if flags.tls_dir.is_none() {
+                flags.tls_dir = prof.tls_dir;
+            }
+            if flags.token.is_none() {
+                flags.token = prof.token;
+            }
+            if flags.console_url.is_none() {
+                flags.console_url = prof.console;
+            }
+            if flags.operator.is_none() {
+                flags.operator = prof.operator;
+            }
         }
         Ok((flags, positional))
     }
@@ -182,38 +239,51 @@ impl ConnectionFlags {
 }
 
 pub fn run(command: &str, args: &[OsString]) -> Result<()> {
-    let (conn, rest) = ConnectionFlags::parse(args)?;
+    run_with_options(command, args, None, OutputFormat::Json)
+}
+
+pub fn run_with_options(
+    command: &str,
+    args: &[OsString],
+    context_name: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
+    let (conn, rest) = ConnectionFlags::parse_with_context(args, context_name)?;
     match command {
-        "status" => cmd_status(&conn),
-        "nodes" => cmd_nodes(&conn),
-        "join-token" => cmd_join_token(&conn, &rest),
-        "audit" => cmd_audit(&conn, &rest),
-        "node" => cmd_node(&conn, &rest),
-        "repl" => cmd_repl(&conn, &rest),
-        "gc" => cmd_gc(&conn, &rest),
-        "topology" => cmd_topology(&rest),
-        "table" => crate::table_cmd::run(&conn, &rest),
+        "status" => cmd_status(&conn, format),
+        "nodes" => cmd_nodes(&conn, format),
+        "join-token" => cmd_join_token(&conn, &rest, format),
+        "audit" => cmd_audit(&conn, &rest, format),
+        "node" => cmd_node(&conn, &rest, format),
+        "repl" => cmd_repl(&conn, &rest, format),
+        "gc" => cmd_gc(&conn, &rest, format),
+        "topology" => cmd_topology(&conn, &rest, format),
+        "table" => crate::table_cmd::run_with_format(&conn, &rest, format),
+        "preflight" => crate::diag::run_preflight(&conn, &rest, format),
+        "doctor" => crate::diag::run_doctor(&conn, &rest, format),
+        "diag" => crate::diag::run_diag(&conn, &rest, format),
+        "top" => crate::ops_cmd::run_top(&conn, &rest, format),
+        "events" => crate::ops_cmd::run_events(&conn, &rest, format),
+        "hook" => crate::ops_cmd::run_hook(&conn, &rest, format),
+        "placement" => crate::ops_cmd::run_placement(&conn, &rest, format),
+        "backup" => crate::lifecycle_cmd::run_backup(&conn, &rest, format),
+        "quota" => crate::lifecycle_cmd::run_quota(&conn, &rest, format),
+        "ilm" => crate::lifecycle_cmd::run_ilm(&conn, &rest, format),
+        "upgrade" => crate::lifecycle_cmd::run_upgrade(&conn, &rest, format),
+        "ask" => crate::ops_cmd::run_ask(&conn, &rest, format),
         _ => Err(Error::InvalidArgument("unknown remote command")),
     }
 }
 
-pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).map_err(|e| Error::Backend(Box::new(e)))?
-    );
-    Ok(())
-}
-
-fn cmd_status(conn: &ConnectionFlags) -> Result<()> {
+fn cmd_status(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
     if conn.has_controller() {
         let ctrl = conn.connect_controller()?;
         let snap = ctrl.cluster_snapshot()?;
-        print_json(&snap)
+        print_output(format, &snap)
     } else if conn.has_agent() {
         let agent = conn.connect_agent()?;
         let status = agent.status()?;
-        print_json(&status)
+        print_output(format, &status)
     } else {
         Err(Error::InvalidArgument(
             "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
@@ -221,22 +291,28 @@ fn cmd_status(conn: &ConnectionFlags) -> Result<()> {
     }
 }
 
-fn cmd_nodes(conn: &ConnectionFlags) -> Result<()> {
+fn cmd_nodes(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
     if conn.has_controller() {
         let ctrl = conn.connect_controller()?;
         let snap = ctrl.cluster_snapshot()?;
-        print_json(&serde_json::json!({
-            "cluster_id": snap.cluster_id,
-            "controllers": snap.controllers,
-            "agents": snap.agents,
-        }))
+        print_output(
+            format,
+            &serde_json::json!({
+                "cluster_id": snap.cluster_id,
+                "controllers": snap.controllers,
+                "agents": snap.agents,
+            }),
+        )
     } else if conn.has_agent() {
         let agent = conn.connect_agent()?;
         let status = agent.status()?;
-        print_json(&serde_json::json!({
-            "mode": "direct",
-            "agents": [status],
-        }))
+        print_output(
+            format,
+            &serde_json::json!({
+                "mode": "direct",
+                "agents": [status],
+            }),
+        )
     } else {
         Err(Error::InvalidArgument(
             "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
@@ -260,7 +336,7 @@ fn parse_role(raw: &str) -> Result<PeerRole> {
     }
 }
 
-fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
+fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     match args {
         [sub, role_arg, rest @ ..] if sub == "issue" => {
@@ -304,19 +380,22 @@ fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
                 max_uses,
             };
             let issued = ctrl.issue_join_token(&spec)?;
-            print_json(&issued)
+            print_output(format, &issued)
         }
         [sub] if sub == "list" => {
             let tokens = ctrl.list_join_tokens()?;
-            print_json(&tokens)
+            print_output(format, &tokens)
         }
         [sub, token_id_hex] if sub == "revoke" => {
             let token_id = decode_hex::<16>(text(token_id_hex)?, "invalid 32-hex join token ID")?;
             ctrl.revoke_join_token(token_id)?;
-            print_json(&serde_json::json!({
-                "revoked": true,
-                "token_id": text(token_id_hex)?,
-            }))
+            print_output(
+                format,
+                &serde_json::json!({
+                    "revoked": true,
+                    "token_id": text(token_id_hex)?,
+                }),
+            )
         }
         _ => Err(Error::InvalidArgument(
             "usage: gamja join-token <issue <role> [--node-id id] [--ttl s] [--max-uses n] | list | revoke <token-32hex>>",
@@ -324,7 +403,7 @@ fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
     }
 }
 
-fn cmd_audit(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
+fn cmd_audit(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     let mut after_seq: u64 = 0;
     let mut limit: usize = 64;
@@ -349,20 +428,24 @@ fn cmd_audit(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
         }
     }
     let reply = ctrl.list_audit(&AuditListRequest { after_seq, limit })?;
-    print_json(&reply)
+    print_output(format, &reply)
 }
 
-fn admin_op_request(op: AdminOpKind) -> Result<AdminOpRequest> {
+fn admin_op_request(conn: &ConnectionFlags, op: AdminOpKind) -> Result<AdminOpRequest> {
     let canonical = serde_json::to_vec(&op).map_err(|e| Error::Backend(Box::new(e)))?;
     let confirmation_digest = encode_hex(&model::ChunkId::from_bytes(&canonical).0);
+    let actor = conn
+        .operator
+        .clone()
+        .unwrap_or_else(|| "gamja-cli".to_owned());
     Ok(AdminOpRequest {
-        actor: "gamja-cli".into(),
+        actor,
         confirmation_digest,
         op,
     })
 }
 
-fn cmd_node(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
+fn cmd_node(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let [action_os, node_os, rest @ ..] = args else {
         return Err(Error::InvalidArgument(
             "usage: gamja node <cordon|uncordon|drain|maintenance> <node-id> [reason]",
@@ -390,18 +473,24 @@ fn cmd_node(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
     let request = NodeStateRequest { state, reason };
     if conn.has_controller() {
         let ctrl = conn.connect_controller()?;
-        let reply = ctrl.admin_execute(&admin_op_request(AdminOpKind::SetNodeState {
-            target_node_id,
-            request,
-        })?)?;
-        print_json(&reply)
+        let reply = ctrl.admin_execute(&admin_op_request(
+            conn,
+            AdminOpKind::SetNodeState {
+                target_node_id,
+                request,
+            },
+        )?)?;
+        print_output(format, &reply)
     } else if conn.has_agent() {
         let agent = conn.connect_agent()?;
         let next = agent.set_node_state(request)?;
-        print_json(&serde_json::json!({
-            "node_id": target_node_id,
-            "node_state": next,
-        }))
+        print_output(
+            format,
+            &serde_json::json!({
+                "node_id": target_node_id,
+                "node_state": next,
+            }),
+        )
     } else {
         Err(Error::InvalidArgument(
             "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
@@ -409,7 +498,7 @@ fn cmd_node(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
     }
 }
 
-fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
+fn cmd_repl(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     match args {
         [sub, rest @ ..] if sub == "status" && rest.len() <= 1 => {
             if conn.has_controller() {
@@ -422,25 +511,31 @@ fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
                         .into_iter()
                         .find(|a| a.node_id == target)
                         .ok_or(Error::NotFound)?;
-                    print_json(&serde_json::json!({
-                        "node_id": agent.node_id,
-                        "role": agent.role,
-                        "replication": agent.last_status.and_then(|s| s.replication),
-                    }))
+                    print_output(
+                        format,
+                        &serde_json::json!({
+                            "node_id": agent.node_id,
+                            "role": agent.role,
+                            "replication": agent.last_status.and_then(|s| s.replication),
+                        }),
+                    )
                 } else {
-                    print_json(&serde_json::json!({
-                        "replica_groups": snap.replica_groups,
-                        "agents": snap.agents.into_iter().map(|a| serde_json::json!({
-                            "node_id": a.node_id,
-                            "role": a.role,
-                            "replication": a.last_status.and_then(|s| s.replication),
-                        })).collect::<Vec<_>>(),
-                    }))
+                    print_output(
+                        format,
+                        &serde_json::json!({
+                            "replica_groups": snap.replica_groups,
+                            "agents": snap.agents.into_iter().map(|a| serde_json::json!({
+                                "node_id": a.node_id,
+                                "role": a.role,
+                                "replication": a.last_status.and_then(|s| s.replication),
+                            })).collect::<Vec<_>>(),
+                        }),
+                    )
                 }
             } else if conn.has_agent() {
                 let agent = conn.connect_agent()?;
                 let status = agent.replication_status()?;
-                print_json(&status)
+                print_output(format, &status)
             } else {
                 Err(Error::InvalidArgument(
                     "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
@@ -452,15 +547,15 @@ fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
             validate_node_id(&target_node_id)?;
             if conn.has_controller() {
                 let ctrl = conn.connect_controller()?;
-                let reply =
-                    ctrl.admin_execute(&admin_op_request(AdminOpKind::TriggerReconcile {
-                        target_node_id,
-                    })?)?;
-                print_json(&reply)
+                let reply = ctrl.admin_execute(&admin_op_request(
+                    conn,
+                    AdminOpKind::TriggerReconcile { target_node_id },
+                )?)?;
+                print_output(format, &reply)
             } else {
                 let agent = conn.connect_agent()?;
                 let report = agent.trigger_reconcile()?;
-                print_json(&report)
+                print_output(format, &report)
             }
         }
         [sub, node_os, group_os, term_os, rest @ ..] if sub == "step-down" => {
@@ -489,16 +584,18 @@ fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
             };
             if conn.has_controller() {
                 let ctrl = conn.connect_controller()?;
-                let reply =
-                    ctrl.admin_execute(&admin_op_request(AdminOpKind::PlannedStepDown {
+                let reply = ctrl.admin_execute(&admin_op_request(
+                    conn,
+                    AdminOpKind::PlannedStepDown {
                         target_node_id,
                         request,
-                    })?)?;
-                print_json(&reply)
+                    },
+                )?)?;
+                print_output(format, &reply)
             } else {
                 let agent = conn.connect_agent()?;
                 let reply = agent.planned_step_down(request)?;
-                print_json(&reply)
+                print_output(format, &reply)
             }
         }
         [sub, node_os, group_os, term_os, min_order_os] if sub == "promote" => {
@@ -517,15 +614,18 @@ fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
             };
             if conn.has_controller() {
                 let ctrl = conn.connect_controller()?;
-                let reply = ctrl.admin_execute(&admin_op_request(AdminOpKind::PromoteTerm {
-                    target_node_id,
-                    request,
-                })?)?;
-                print_json(&reply)
+                let reply = ctrl.admin_execute(&admin_op_request(
+                    conn,
+                    AdminOpKind::PromoteTerm {
+                        target_node_id,
+                        request,
+                    },
+                )?)?;
+                print_output(format, &reply)
             } else {
                 let agent = conn.connect_agent()?;
                 let reply = agent.promote_term(request)?;
-                print_json(&reply)
+                print_output(format, &reply)
             }
         }
         [sub, rest @ ..] if sub == "force-recover" => {
@@ -586,15 +686,19 @@ fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
                 ));
             }
             let ctrl = conn.connect_controller()?;
+            let actor = conn
+                .operator
+                .clone()
+                .unwrap_or_else(|| "gamja-cli".to_owned());
             let req = ForceRecoverRequest {
                 group_id,
                 target_replica,
                 confirm_subquorum_recovery,
-                actor: "gamja-cli".into(),
+                actor,
                 reason,
             };
             let reply = ctrl.force_recover(&req)?;
-            print_json(&reply)
+            print_output(format, &reply)
         }
         _ => Err(Error::InvalidArgument(
             "usage: gamja repl <status [node-id] | reconcile <node-id> | step-down <node-id> <group-32hex> <expected-term> | promote <node-id> <group-32hex> <new-term> <min-order> | force-recover --group <id> --target <replica-id> --confirm-subquorum-recovery>",
@@ -602,7 +706,7 @@ fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
     }
 }
 
-fn cmd_gc(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
+fn cmd_gc(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let [node_os, rest @ ..] = args else {
         return Err(Error::InvalidArgument(
             "usage: gamja gc <node-id> [--dry-run] [--timeout-ms <ms>]",
@@ -630,40 +734,48 @@ fn cmd_gc(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
     }
     if conn.has_controller() {
         let ctrl = conn.connect_controller()?;
-        let reply = ctrl.admin_execute(&admin_op_request(AdminOpKind::TriggerOnlineGc {
-            target_node_id,
-            request,
-        })?)?;
-        print_json(&reply)
+        let reply = ctrl.admin_execute(&admin_op_request(
+            conn,
+            AdminOpKind::TriggerOnlineGc {
+                target_node_id,
+                request,
+            },
+        )?)?;
+        print_output(format, &reply)
     } else {
         let agent = conn.connect_agent()?;
         let report = agent.trigger_online_gc(request)?;
-        print_json(&report)
+        print_output(format, &report)
     }
 }
 
-fn cmd_topology(args: &[OsString]) -> Result<()> {
+fn cmd_topology(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     match args {
+        [sub] if (sub == "plan" || sub == "cluster") && conn.has_controller() => {
+            let ctrl = conn.connect_controller()?;
+            let plan = ctrl.topology_plan()?;
+            print_output(format, &plan)
+        }
         [sub, inventory] if sub == "plan" || sub == "plan-placement" => {
-            println!("{}", placement::plan_json(Path::new(inventory))?);
-            Ok(())
+            let raw = placement::plan_json(Path::new(inventory))?;
+            let val: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
+            print_output(format, &val)
         }
         [sub, inventory] if sub == "plan-quorum" => {
-            println!(
-                "{}",
-                placement::replication::plan_quorum_json(Path::new(inventory))?
-            );
-            Ok(())
+            let raw = placement::replication::plan_quorum_json(Path::new(inventory))?;
+            let val: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
+            print_output(format, &val)
         }
         [sub, inventory] if sub == "plan-stripe" => {
-            println!(
-                "{}",
-                placement::replication::plan_stripe_json(Path::new(inventory))?
-            );
-            Ok(())
+            let raw = placement::replication::plan_stripe_json(Path::new(inventory))?;
+            let val: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
+            print_output(format, &val)
         }
         _ => Err(Error::InvalidArgument(
-            "usage: gamja topology <plan|plan-quorum|plan-stripe> <inventory.json>",
+            "usage: gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]",
         )),
     }
 }

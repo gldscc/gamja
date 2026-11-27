@@ -1,10 +1,11 @@
 use super::{
-    admin::AgentAdminService, capture, maintenance::ActiveMaintenanceTracker, tree::TreeSyncState,
+    admin::AgentAdminService, capture, maintenance::ActiveMaintenanceTracker,
+    telemetry_engine::AgentTelemetryEngine, tree::TreeSyncState,
 };
 use crate::{
     block::BlockHandle,
     catalog::Catalog,
-    config::encode_hex,
+    config::{ZeroKnobRuntimeTuning, encode_hex},
     lifecycle::{ApprovalWorkers, OrphanGcTickReport, ReplicationCluster},
     table_runtime::TableRuntime,
 };
@@ -38,6 +39,8 @@ pub struct AgentNode {
     pub(super) scrubber: Arc<BitRotScrubber>,
     pub(super) maintenance: Arc<ActiveMaintenanceTracker>,
     pub(super) tree_state: Arc<TreeSyncState>,
+    pub(super) zero_knob: ZeroKnobRuntimeTuning,
+    pub(super) telemetry_engine: Option<Arc<AgentTelemetryEngine>>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_handle: Option<BlockHandle>,
@@ -168,6 +171,26 @@ impl AgentNode {
         self.tree_state.position()
     }
 
+    pub fn zero_knob_tuning(&self) -> &ZeroKnobRuntimeTuning {
+        &self.zero_knob
+    }
+
+    pub fn telemetry_ring(&self) -> Option<&Arc<pool::TelemetryRingBuffer>> {
+        self.telemetry_engine.as_ref().map(|t| t.ring())
+    }
+
+    pub fn telemetry_rollups(&self) -> Option<&Arc<pool::TelemetryRollupStore>> {
+        self.telemetry_engine.as_ref().map(|t| t.rollups())
+    }
+
+    pub fn sample_telemetry_once(&self) -> Result<pool::DownsampleReport> {
+        let engine = self
+            .telemetry_engine
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("telemetry engine is stopped".into()))?;
+        engine.sample_once()
+    }
+
     pub fn microstore_router(&self) -> Option<Arc<MicroStoreRouter>> {
         self.microstore
             .read()
@@ -286,6 +309,7 @@ impl AgentNode {
             capture(&mut failure, metrics.shutdown());
         }
 
+        drop(self.telemetry_engine.take());
         drop(self.table_runtime.take());
         drop(self.block_handle.take());
         drop(self.root_files.take());

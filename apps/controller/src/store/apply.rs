@@ -6,6 +6,11 @@ use super::{
         apply_advance_cluster_epoch, apply_gc_expired_state, apply_record_promotion_audit,
         apply_set_agents_state, apply_upsert_placement_policy,
     },
+    apply_ops::{
+        append_outbox_event_in_tx, apply_delete_hook, apply_record_outbox_event,
+        apply_remove_hook_dlq, apply_update_feature_gate, apply_upsert_hook, apply_upsert_hook_dlq,
+        apply_upsert_ilm_policy, apply_upsert_snapshot_schedule, apply_upsert_tenant_quota,
+    },
     apply_tables::{apply_create_table, apply_delete_table, apply_flip_partition_directory},
     catchup::batch_entry_term,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
@@ -17,7 +22,11 @@ use crate::{
     ca::{CaRootRecord, JoinTokenRecord},
 };
 use arc_swap::ArcSwap;
-use contracts::controller::AgentRecord;
+use contracts::{
+    agent::NodeState,
+    controller::AgentRecord,
+    events::{CloudEvent, EventSeverity, OutboxEventRecord},
+};
 use kv::Database;
 use model::{Error, Result};
 use std::sync::Arc;
@@ -25,6 +34,7 @@ use std::sync::Arc;
 pub(super) fn apply_locked(
     db: &Database,
     snapshot: &ArcSwap<ControllerReadSnapshot>,
+    outbox_tx: &tokio::sync::broadcast::Sender<OutboxEventRecord>,
     guard: &mut StoreInner,
     target_commit: u64,
 ) -> Result<Vec<(u64, ApplyOutcome)>> {
@@ -57,11 +67,15 @@ pub(super) fn apply_locked(
         next_meta.applied_term = batch_entry_term(&batch).0;
 
         let (outcome, delta) = apply_command_in_tx(&tx, &mut next_meta, cmd)?;
+        let outbox_events = delta.outbox_events.clone();
         save_raft_meta(&tx, &next_meta)?;
         tx.commit()?;
         guard.meta = next_meta;
         let next_snap = snapshot.load().apply_delta(&guard.meta, &guard.log, delta);
         snapshot.store(Arc::new(next_snap));
+        for evt in outbox_events {
+            let _ = outbox_tx.send(evt);
+        }
         results.push((next_order, outcome));
     }
     Ok(results)
@@ -416,7 +430,36 @@ fn apply_command_in_tx(
                     }
                     let bytes = encode(&rec)?;
                     tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
-                    delta.agents.push(rec);
+                    delta.agents.push(rec.clone());
+                    let sev = match new_state {
+                        NodeState::Fenced | NodeState::Degraded => EventSeverity::Warning,
+                        _ => EventSeverity::Info,
+                    };
+                    let evt_type = if matches!(
+                        new_state,
+                        NodeState::Maintenance | NodeState::Draining | NodeState::Cordoned
+                    ) {
+                        "io.gamja.node.maintenance_changed"
+                    } else if matches!(new_state, NodeState::Fenced | NodeState::Degraded) {
+                        "io.gamja.node.quarantined"
+                    } else {
+                        "io.gamja.node.state_changed"
+                    };
+                    let evt = CloudEvent::new(
+                        format!("admin-state-{}-{}", rec.node_id, audit.timestamp_ms),
+                        format!("gamja-controller/{}", audit.actor),
+                        evt_type,
+                        audit.timestamp_ms,
+                        rec.node_id,
+                        sev,
+                        serde_json::json!({
+                            "replica_id": replica_id.to_hex(),
+                            "state": new_state.as_str(),
+                            "action": audit.action,
+                        }),
+                    );
+                    let _ =
+                        append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
                 }
             }
             if let Some(group) = group_update {
@@ -500,6 +543,28 @@ fn apply_command_in_tx(
             apply_set_agents_state(tx, meta, updates, audit)
         }
         ControllerCommand::GcExpiredState { now_ms } => apply_gc_expired_state(tx, meta, now_ms),
+        ControllerCommand::RecordOutboxEvent {
+            event,
+            created_at_ms,
+        } => apply_record_outbox_event(tx, meta, event, created_at_ms),
+        ControllerCommand::UpsertHook { hook, audit } => apply_upsert_hook(tx, meta, hook, audit),
+        ControllerCommand::DeleteHook { hook_id, audit } => {
+            apply_delete_hook(tx, meta, hook_id, audit)
+        }
+        ControllerCommand::UpsertHookDlq { entry } => apply_upsert_hook_dlq(tx, meta, entry),
+        ControllerCommand::RemoveHookDlq { entry_id } => apply_remove_hook_dlq(tx, meta, entry_id),
+        ControllerCommand::UpsertTenantQuota { quota, audit } => {
+            apply_upsert_tenant_quota(tx, meta, quota, audit)
+        }
+        ControllerCommand::UpsertIlmPolicy { policy, audit } => {
+            apply_upsert_ilm_policy(tx, meta, policy, audit)
+        }
+        ControllerCommand::UpsertSnapshotSchedule { schedule, audit } => {
+            apply_upsert_snapshot_schedule(tx, meta, schedule, audit)
+        }
+        ControllerCommand::UpdateFeatureGate { gate, audit } => {
+            apply_update_feature_gate(tx, meta, gate, audit)
+        }
     }
 }
 

@@ -142,6 +142,376 @@ impl CloudEvent {
     }
 }
 
+/// Maximum number of patterns permitted in a single [`HookEventFilter`].
+pub const MAX_HOOK_FILTER_PATTERNS: usize = 64;
+
+/// Maximum dedup window for hook alert suppression (24 hours).
+pub const MAX_HOOK_DEDUP_WINDOW_SECS: u64 = 86_400;
+
+/// Maximum outbox replay batch limit.
+pub const MAX_OUTBOX_REPLAY_LIMIT: usize = 4096;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_outbox_replay_limit() -> usize {
+    128
+}
+
+fn validate_hook_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(Error::InvalidArgument("invalid hook identifier"));
+    }
+    Ok(())
+}
+
+fn validate_hook_url(url: &str) -> Result<()> {
+    if url.is_empty()
+        || url.len() > 2048
+        || (!url.starts_with("https://") && !url.starts_with("http://"))
+    {
+        return Err(Error::InvalidArgument(
+            "hook url must use http:// or https:// within 2048 bytes",
+        ));
+    }
+    Ok(())
+}
+
+/// Mask a secret string for safe display and API responses without leaking key material.
+pub fn mask_secret(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let char_count = raw.chars().count();
+    if char_count <= 4 {
+        return "****".to_owned();
+    }
+    let suffix: String = raw
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("****{suffix}")
+}
+
+/// Supported webhook delivery target formatting presets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookTargetPreset {
+    #[default]
+    Webhook,
+    Slack,
+    Discord,
+    Teams,
+    #[serde(alias = "pagerduty")]
+    PagerDuty,
+    Opsgenie,
+}
+
+impl HookTargetPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Webhook => "webhook",
+            Self::Slack => "slack",
+            Self::Discord => "discord",
+            Self::Teams => "teams",
+            Self::PagerDuty => "pager_duty",
+            Self::Opsgenie => "opsgenie",
+        }
+    }
+}
+
+impl fmt::Display for HookTargetPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Event matching criteria attached to a configured webhook target.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookEventFilter {
+    #[serde(default)]
+    pub event_types: Vec<String>,
+    #[serde(default)]
+    pub min_severity: EventSeverity,
+    #[serde(default)]
+    pub subjects: Vec<String>,
+}
+
+impl HookEventFilter {
+    pub fn validate(&self) -> Result<()> {
+        if self.event_types.len() > MAX_HOOK_FILTER_PATTERNS
+            || self.subjects.len() > MAX_HOOK_FILTER_PATTERNS
+        {
+            return Err(Error::InvalidArgument(
+                "hook filter exceeds maximum pattern count",
+            ));
+        }
+        for pat in self.event_types.iter().chain(&self.subjects) {
+            if pat.is_empty() || pat.len() > MAX_EVENT_FIELD_BYTES {
+                return Err(Error::InvalidArgument("invalid hook filter pattern"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Publicly inspectable webhook configuration with secret masked (`secret_masked`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub preset: HookTargetPreset,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_masked: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dedup_window_secs: u64,
+    #[serde(default)]
+    pub filter: HookEventFilter,
+}
+
+impl HookConfig {
+    pub fn validate(&self) -> Result<()> {
+        validate_hook_id(&self.id)?;
+        if self.name.is_empty() || self.name.len() > 128 {
+            return Err(Error::InvalidArgument("invalid hook name"));
+        }
+        validate_hook_url(&self.url)?;
+        if self.dedup_window_secs > MAX_HOOK_DEDUP_WINDOW_SECS {
+            return Err(Error::InvalidArgument(
+                "hook dedup_window_secs exceeds 24h cap",
+            ));
+        }
+        if let Some(masked) = &self.secret_masked
+            && masked.len() > 128
+        {
+            return Err(Error::InvalidArgument("invalid secret_masked length"));
+        }
+        self.filter.validate()
+    }
+}
+
+impl fmt::Display for HookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "hook(id={}, name={}, preset={}, enabled={}, secret={})",
+            self.id,
+            self.name,
+            self.preset,
+            self.enabled,
+            self.secret_masked.as_deref().unwrap_or("<none>")
+        )
+    }
+}
+
+/// Create/update request for registering a webhook target; `Debug` redacts `secret`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookUpsertRequest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub preset: HookTargetPreset,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dedup_window_secs: u64,
+    #[serde(default)]
+    pub filter: HookEventFilter,
+}
+
+impl HookUpsertRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_hook_id(&self.id)?;
+        if self.name.is_empty() || self.name.len() > 128 {
+            return Err(Error::InvalidArgument("invalid hook name"));
+        }
+        validate_hook_url(&self.url)?;
+        if let Some(secret) = &self.secret
+            && (secret.is_empty() || secret.len() > 1024)
+        {
+            return Err(Error::InvalidArgument("invalid hook secret length"));
+        }
+        if self.dedup_window_secs > MAX_HOOK_DEDUP_WINDOW_SECS {
+            return Err(Error::InvalidArgument(
+                "hook dedup_window_secs exceeds 24h cap",
+            ));
+        }
+        self.filter.validate()
+    }
+
+    /// Convert to a public [`HookConfig`] with the secret masked.
+    pub fn to_masked_config(&self) -> HookConfig {
+        HookConfig {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            preset: self.preset,
+            url: self.url.clone(),
+            secret_masked: self.secret.as_deref().map(mask_secret),
+            enabled: self.enabled,
+            dedup_window_secs: self.dedup_window_secs,
+            filter: self.filter.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for HookUpsertRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookUpsertRequest")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("preset", &self.preset)
+            .field("url", &self.url)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("enabled", &self.enabled)
+            .field("dedup_window_secs", &self.dedup_window_secs)
+            .field("filter", &self.filter)
+            .finish()
+    }
+}
+
+/// Delivery lifecycle state for an individual webhook dispatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookDeliveryStatus {
+    #[default]
+    Pending,
+    Delivered,
+    Retrying,
+    DeadLetter,
+}
+
+impl HookDeliveryStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Retrying => "retrying",
+            Self::DeadLetter => "dead_letter",
+        }
+    }
+}
+
+impl fmt::Display for HookDeliveryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-delivery status record tracked by the hook dispatcher.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookDeliveryRecord {
+    pub delivery_id: String,
+    pub hook_id: String,
+    pub event_id: String,
+    pub event_type: String,
+    pub status: HookDeliveryStatus,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+/// Dead-letter queue entry captured after bounded hook delivery retries are exhausted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookDlqEntry {
+    pub entry_id: String,
+    pub hook_id: String,
+    pub event: CloudEvent,
+    pub attempts: u32,
+    pub last_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_http_status: Option<u16>,
+    pub failed_at_ms: u64,
+}
+
+/// Sequenced transactional outbox record pairing a monotonically increasing sequence with an event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboxEventRecord {
+    pub seq: u64,
+    pub event: CloudEvent,
+    pub created_at_ms: u64,
+}
+
+impl OutboxEventRecord {
+    pub fn validate(&self) -> Result<()> {
+        if self.seq == 0 {
+            return Err(Error::InvalidArgument("outbox seq must be >= 1"));
+        }
+        self.event.validate()
+    }
+}
+
+/// Bounded request to replay events from the transactional outbox.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboxReplayRequest {
+    #[serde(default)]
+    pub from_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_id: Option<String>,
+    #[serde(default = "default_outbox_replay_limit")]
+    pub limit: usize,
+}
+
+impl Default for OutboxReplayRequest {
+    fn default() -> Self {
+        Self {
+            from_seq: 0,
+            to_seq: None,
+            hook_id: None,
+            limit: default_outbox_replay_limit(),
+        }
+    }
+}
+
+impl OutboxReplayRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.limit == 0 || self.limit > MAX_OUTBOX_REPLAY_LIMIT {
+            return Err(Error::InvalidArgument(
+                "outbox replay limit must be within 1..=4096",
+            ));
+        }
+        if let Some(to_seq) = self.to_seq
+            && to_seq < self.from_seq
+        {
+            return Err(Error::InvalidArgument(
+                "outbox replay to_seq must be >= from_seq",
+            ));
+        }
+        if let Some(hook_id) = &self.hook_id {
+            validate_hook_id(hook_id)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +559,74 @@ mod tests {
         assert!(oversized_data.validate().is_err());
 
         assert!(CloudEvent::from_json(r#"{"id":"1","source":"s","type":"t","time_ms":1,"subject":"sub","severity":"info"}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hook_config_masks_secrets_and_validates() -> Result<()> {
+        assert_eq!(mask_secret(""), "");
+        assert_eq!(mask_secret("abc"), "****");
+        assert_eq!(mask_secret("super-secret-token-1234"), "****1234");
+
+        let req = HookUpsertRequest {
+            id: "slack-alerts".into(),
+            name: "Cluster Alerts".into(),
+            preset: HookTargetPreset::Slack,
+            url: "https://hooks.slack.com/services/T00/B00/XXX".into(),
+            secret: Some("whsec_very_secret_9876".into()),
+            enabled: true,
+            dedup_window_secs: 60,
+            filter: HookEventFilter {
+                event_types: vec!["io.gamja.node.*".into()],
+                min_severity: EventSeverity::Warning,
+                subjects: vec![],
+            },
+        };
+        req.validate()?;
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("whsec_very_secret_9876"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let cfg = req.to_masked_config();
+        cfg.validate()?;
+        assert_eq!(cfg.secret_masked.as_deref(), Some("****9876"));
+        assert!(!cfg.to_string().contains("whsec_very_secret_9876"));
+        Ok(())
+    }
+
+    #[test]
+    fn outbox_and_replay_validation() -> Result<()> {
+        let evt = CloudEvent::new(
+            "evt-1",
+            "ctrl-1",
+            "io.gamja.test",
+            1000,
+            "node-1",
+            EventSeverity::Info,
+            json!({}),
+        );
+        let rec = OutboxEventRecord {
+            seq: 1,
+            event: evt,
+            created_at_ms: 1000,
+        };
+        rec.validate()?;
+        let replay = OutboxReplayRequest {
+            from_seq: 1,
+            to_seq: Some(10),
+            hook_id: Some("hook-1".into()),
+            limit: 100,
+        };
+        replay.validate()?;
+        assert!(
+            OutboxReplayRequest {
+                from_seq: 10,
+                to_seq: Some(5),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
         Ok(())
     }
 }

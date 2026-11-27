@@ -1,5 +1,6 @@
 //! Embedded raw volume pool. One owner publishes all logical tables through one COW root.
 pub mod approval;
+pub mod backup;
 pub mod blob;
 pub mod block;
 pub mod evacuation;
@@ -9,13 +10,31 @@ pub mod microstore;
 mod objects;
 mod owner;
 mod protocol;
+pub mod quota_ilm;
 pub mod replication;
 pub mod roots;
 pub mod scrub;
+pub mod telemetry_ring;
+pub mod telemetry_rollup;
+pub use backup::{
+    BackupManifest, BackupObjectInput, BackupVerifyReport, IncrementalBackupEngine, PitrTarget,
+    RestoredObject, RestoredSnapshot, ScheduleEvaluation, SnapshotRecord,
+    SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
+};
 pub use microstore::{DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard};
 pub use objects::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES;
 pub use objects::journal::approval as object_approval;
 pub use owner::{Files, Objects, OfflinePool, Pool, SharedPool, files_approval};
 pub use protocol::SYSTEM_DATASET;
+pub use quota_ilm::{
+    AtomicTokenBucket, IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule,
+    IlmStorageClass, QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaRule, QuotaScope,
+    QuotaUsage, RateLimitDecision,
+};
 pub use scrub::{BitRotScrubber, ScrubConfig, ScrubReport};
 pub use storage::{Finalization, UploadOutcome};
+pub use telemetry_ring::{
+    DownsampleReport, FlushReport, OPS_KEY_PREFIX, RingRecord, RingRecoveryStats, RollupBucket,
+    RollupResolution, TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer, TelemetryRollupStore,
+    TelemetrySample,
+};

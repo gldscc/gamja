@@ -1,12 +1,18 @@
 use super::{
-    AGENTS, ISSUED_CERTS, JOIN_TOKENS, MAX_DELTA_RING, PARTITION_DIRECTORIES, PLACEMENT_POLICIES,
-    PLACEMENTS, REPLICA_GROUPS, TABLE_CATALOG, catchup::CatchupLog, commands::RaftMeta,
+    AGENTS, HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, ISSUED_CERTS, JOIN_TOKENS, MAX_DELTA_RING,
+    MAX_OUTBOX_EVENTS, OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS, PARTITION_DIRECTORIES,
+    PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS, SNAPSHOT_SCHEDULES, TABLE_CATALOG,
+    TENANT_QUOTAS,
+    catchup::CatchupLog,
+    commands::{RaftMeta, StoredHookConfig},
 };
 use crate::ca::{CaRootRecord, JoinTokenRecord};
 use contracts::{
     controller::{
         AgentRecord, JoinTokenSummary, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
     },
+    events::{HookDlqEntry, OutboxEventRecord},
+    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
@@ -14,6 +20,20 @@ use kv::Database;
 use model::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
 use transport::control::Placement;
+
+pub fn default_cluster_feature_gate() -> ClusterFeatureGate {
+    ClusterFeatureGate {
+        min_node_version: env!("CARGO_PKG_VERSION").to_owned(),
+        supported_features: vec![
+            "cluster_map_epoch_v1".into(),
+            "events_outbox_v1".into(),
+            "hooks_v1".into(),
+            "zero_knob_v1".into(),
+            "telemetry_ring_v1".into(),
+        ],
+        active_features: vec!["cluster_map_epoch_v1".into()],
+    }
+}
 
 /// Wait-free read projection of all quorum-committed table schemas.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,6 +68,13 @@ pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) placement_policies: BTreeMap<String, PlacementPolicyRecord>,
     pub(in crate::store) delta_ring: VecDeque<TopologyDelta>,
     pub(in crate::store) max_delta_ring: usize,
+    pub(in crate::store) outbox: VecDeque<OutboxEventRecord>,
+    pub(in crate::store) hooks: BTreeMap<String, StoredHookConfig>,
+    pub(in crate::store) hook_dlq: BTreeMap<String, HookDlqEntry>,
+    pub(in crate::store) quotas: BTreeMap<String, TenantQuota>,
+    pub(in crate::store) ilm_policies: BTreeMap<String, IlmPolicy>,
+    pub(in crate::store) snapshot_schedules: BTreeMap<String, SnapshotSchedule>,
+    pub(in crate::store) feature_gate: ClusterFeatureGate,
 }
 
 impl Default for ControllerReadSnapshot {
@@ -70,6 +97,13 @@ impl Default for ControllerReadSnapshot {
             placement_policies: BTreeMap::new(),
             delta_ring: VecDeque::new(),
             max_delta_ring: MAX_DELTA_RING,
+            outbox: VecDeque::new(),
+            hooks: BTreeMap::new(),
+            hook_dlq: BTreeMap::new(),
+            quotas: BTreeMap::new(),
+            ilm_policies: BTreeMap::new(),
+            snapshot_schedules: BTreeMap::new(),
+            feature_gate: default_cluster_feature_gate(),
         }
     }
 }
@@ -91,6 +125,13 @@ impl PartialEq for ControllerReadSnapshot {
             && self.table_catalog == other.table_catalog
             && self.partition_directory == other.partition_directory
             && self.placement_policies == other.placement_policies
+            && self.outbox == other.outbox
+            && self.hooks == other.hooks
+            && self.hook_dlq == other.hook_dlq
+            && self.quotas == other.quotas
+            && self.ilm_policies == other.ilm_policies
+            && self.snapshot_schedules == other.snapshot_schedules
+            && self.feature_gate == other.feature_gate
     }
 }
 
@@ -114,6 +155,15 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) upsert_directories: Vec<PartitionDirectorySnapshot>,
     pub(in crate::store) delete_directories: Vec<TableId>,
     pub(in crate::store) upsert_policies: Vec<PlacementPolicyRecord>,
+    pub(in crate::store) outbox_events: Vec<OutboxEventRecord>,
+    pub(in crate::store) upsert_hooks: Vec<StoredHookConfig>,
+    pub(in crate::store) delete_hooks: Vec<String>,
+    pub(in crate::store) upsert_hook_dlq: Vec<HookDlqEntry>,
+    pub(in crate::store) delete_hook_dlq: Vec<String>,
+    pub(in crate::store) upsert_quotas: Vec<TenantQuota>,
+    pub(in crate::store) upsert_ilm_policies: Vec<IlmPolicy>,
+    pub(in crate::store) upsert_snapshot_schedules: Vec<SnapshotSchedule>,
+    pub(in crate::store) feature_gate: Option<ClusterFeatureGate>,
 }
 
 impl SnapshotDelta {
@@ -137,6 +187,18 @@ impl SnapshotDelta {
         self.upsert_directories.extend(other.upsert_directories);
         self.delete_directories.extend(other.delete_directories);
         self.upsert_policies.extend(other.upsert_policies);
+        self.outbox_events.extend(other.outbox_events);
+        self.upsert_hooks.extend(other.upsert_hooks);
+        self.delete_hooks.extend(other.delete_hooks);
+        self.upsert_hook_dlq.extend(other.upsert_hook_dlq);
+        self.delete_hook_dlq.extend(other.delete_hook_dlq);
+        self.upsert_quotas.extend(other.upsert_quotas);
+        self.upsert_ilm_policies.extend(other.upsert_ilm_policies);
+        self.upsert_snapshot_schedules
+            .extend(other.upsert_snapshot_schedules);
+        if let Some(gate) = other.feature_gate {
+            self.feature_gate = Some(gate);
+        }
     }
 }
 
@@ -225,6 +287,37 @@ impl ControllerReadSnapshot {
         for policy in delta.upsert_policies {
             next.placement_policies
                 .insert(policy.policy_id.clone(), policy);
+        }
+        for evt in delta.outbox_events {
+            next.outbox.push_back(evt);
+            while next.outbox.len() > MAX_OUTBOX_EVENTS {
+                next.outbox.pop_front();
+            }
+        }
+        for id in delta.delete_hooks {
+            next.hooks.remove(&id);
+        }
+        for hook in delta.upsert_hooks {
+            next.hooks.insert(hook.id.clone(), hook);
+        }
+        for id in delta.delete_hook_dlq {
+            next.hook_dlq.remove(&id);
+        }
+        for entry in delta.upsert_hook_dlq {
+            next.hook_dlq.insert(entry.entry_id.clone(), entry);
+        }
+        for quota in delta.upsert_quotas {
+            next.quotas.insert(quota.tenant_id.clone(), quota);
+        }
+        for policy in delta.upsert_ilm_policies {
+            next.ilm_policies.insert(policy.policy_id.clone(), policy);
+        }
+        for sched in delta.upsert_snapshot_schedules {
+            next.snapshot_schedules
+                .insert(sched.schedule_id.clone(), sched);
+        }
+        if let Some(gate) = delta.feature_gate {
+            next.feature_gate = gate;
         }
 
         if meta.revision > prev_revision {
@@ -363,6 +456,73 @@ pub(in crate::store) fn build_snapshot_from_db(
         placement_policies.insert(pol.policy_id.clone(), pol);
     }
 
+    let outbox_tbl = tx.open_table(OUTBOX_EVENTS)?;
+    let mut outbox = VecDeque::new();
+    for row in outbox_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: OutboxEventRecord = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt outbox_events record".into()))?;
+        outbox.push_back(rec);
+        while outbox.len() > MAX_OUTBOX_EVENTS {
+            outbox.pop_front();
+        }
+    }
+
+    let hooks_tbl = tx.open_table(HOOK_CONFIGS)?;
+    let mut hooks = BTreeMap::new();
+    for row in hooks_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: StoredHookConfig = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt hook_configs record".into()))?;
+        hooks.insert(rec.id.clone(), rec);
+    }
+
+    let dlq_tbl = tx.open_table(HOOK_DLQ)?;
+    let mut hook_dlq = BTreeMap::new();
+    for row in dlq_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: HookDlqEntry = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt hook_dlq record".into()))?;
+        hook_dlq.insert(rec.entry_id.clone(), rec);
+    }
+
+    let quotas_tbl = tx.open_table(TENANT_QUOTAS)?;
+    let mut quotas = BTreeMap::new();
+    for row in quotas_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: TenantQuota = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt tenant_quotas record".into()))?;
+        quotas.insert(rec.tenant_id.clone(), rec);
+    }
+
+    let ilm_tbl = tx.open_table(ILM_POLICIES)?;
+    let mut ilm_policies = BTreeMap::new();
+    for row in ilm_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: IlmPolicy = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt ilm_policies record".into()))?;
+        ilm_policies.insert(rec.policy_id.clone(), rec);
+    }
+
+    let sched_tbl = tx.open_table(SNAPSHOT_SCHEDULES)?;
+    let mut snapshot_schedules = BTreeMap::new();
+    for row in sched_tbl.iter()? {
+        let (_, val) = row?;
+        let rec: SnapshotSchedule = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt snapshot_schedules record".into()))?;
+        snapshot_schedules.insert(rec.schedule_id.clone(), rec);
+    }
+
+    let ops_tbl = tx.open_table(OPS_STATE)?;
+    let feature_gate = ops_tbl
+        .get(OPS_FEATURE_GATE_KEY)?
+        .map(|val| {
+            serde_json::from_slice::<ClusterFeatureGate>(val.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state feature_gate record".into()))
+        })
+        .transpose()?
+        .unwrap_or_else(default_cluster_feature_gate);
+
     let mut snapshot = ControllerReadSnapshot {
         meta: meta.clone(),
         last_cursor: log.last_cursor(meta.applied_order, meta.applied_term),
@@ -381,6 +541,13 @@ pub(in crate::store) fn build_snapshot_from_db(
         placement_policies,
         delta_ring: VecDeque::new(),
         max_delta_ring: MAX_DELTA_RING,
+        outbox,
+        hooks,
+        hook_dlq,
+        quotas,
+        ilm_policies,
+        snapshot_schedules,
+        feature_gate,
     };
     snapshot.rebuild_join_token_summaries();
     snapshot.rebuild_agent_projections();

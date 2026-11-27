@@ -202,6 +202,18 @@ pub struct StorageSettings {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memtable_budget_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_group_commit_max: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_iops_cap: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub_iops_cap: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_worker_threads: Option<usize>,
 }
 
 impl Default for StorageSettings {
@@ -219,6 +231,12 @@ impl Default for StorageSettings {
             tier_role: None,
             labels: BTreeMap::new(),
             primary_affinity: None,
+            max_connections: None,
+            memtable_budget_bytes: None,
+            wal_group_commit_max: None,
+            rebuild_iops_cap: None,
+            scrub_iops_cap: None,
+            background_worker_threads: None,
         }
     }
 }
@@ -245,6 +263,19 @@ impl StorageSettings {
             && (zone.is_empty() || zone.len() > 128)
         {
             return Err(Error::InvalidArgument("invalid node zone metadata"));
+        }
+        if self.max_connections.is_some_and(|v| v == 0 || v > 1024)
+            || self.memtable_budget_bytes.is_some_and(|v| v == 0)
+            || self.wal_group_commit_max.is_some_and(|v| v == 0)
+            || self.rebuild_iops_cap.is_some_and(|v| v == 0)
+            || self.scrub_iops_cap.is_some_and(|v| v == 0)
+            || self
+                .background_worker_threads
+                .is_some_and(|v| v == 0 || v > 128)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid explicit zero-knob storage tuning override",
+            ));
         }
         Ok(())
     }

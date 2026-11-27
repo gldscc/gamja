@@ -18,6 +18,8 @@ mod native_blob_faults;
 mod native_blob_finalize;
 #[path = "integration/native_blob_support.rs"]
 mod native_blob_support;
+#[path = "integration/ops_engines.rs"]
+mod ops_engines;
 #[path = "integration/owner.rs"]
 mod owner;
 #[path = "integration/pinned_reads.rs"]

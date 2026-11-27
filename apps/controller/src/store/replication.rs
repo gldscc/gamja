@@ -192,7 +192,13 @@ impl ControllerStore {
             .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
         let target_commit = batch.leader_commit.min(new_last_order);
         if target_commit > guard.meta.applied_order {
-            apply_locked(&self.db, &self.snapshot, &mut guard, target_commit)?;
+            apply_locked(
+                &self.db,
+                &self.snapshot,
+                &self.outbox_tx,
+                &mut guard,
+                target_commit,
+            )?;
         } else if log_mutated {
             self.publish_cursor_snapshot(&guard);
         }
@@ -210,7 +216,13 @@ impl ControllerStore {
             .log
             .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
         let capped = target_commit.min(last_order);
-        apply_locked(&self.db, &self.snapshot, &mut guard, capped)
+        apply_locked(
+            &self.db,
+            &self.snapshot,
+            &self.outbox_tx,
+            &mut guard,
+            capped,
+        )
     }
 
     /// Serve `QuorumReplica::fetch_log` from the bounded local 4 MiB catch-up log.

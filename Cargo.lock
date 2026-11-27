@@ -117,6 +117,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "autopilot"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "contracts",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -854,6 +869,7 @@ dependencies = [
  "base64 0.22.1",
  "contracts",
  "ed25519-dalek",
+ "hex",
  "hmac 0.12.1",
  "jsonwebtoken",
  "model",
@@ -871,6 +887,7 @@ dependencies = [
  "transport",
  "volume",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
@@ -906,12 +923,18 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "auth",
+ "autopilot",
  "base64 0.22.1",
+ "bytes",
  "contracts",
  "dashboard",
  "getrandom 0.4.3",
  "hmac 0.12.1",
+ "hooks",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "model",
  "placement",
@@ -939,6 +962,7 @@ dependencies = [
  "constant_time_eq",
  "contracts",
  "getrandom 0.4.3",
+ "hooks",
  "kv",
  "model",
  "placement",
@@ -1247,6 +1271,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
+]
+
+[[package]]
+name = "hooks"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "hex",
+ "hmac 0.12.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

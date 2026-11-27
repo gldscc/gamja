@@ -1,5 +1,6 @@
 use super::{
     AGENTS, AUDIT_LOG, ISSUED_CERTS, JOIN_TOKENS, PLACEMENT_POLICIES, REPLICA_GROUPS,
+    apply_ops::append_outbox_event_in_tx,
     commands::{ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
     snapshot::SnapshotDelta,
@@ -11,6 +12,7 @@ use crate::{
 use contracts::{
     agent::NodeState,
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
+    events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole, quorum_size},
 };
 use model::Result;
@@ -25,7 +27,6 @@ pub(super) fn apply_advance_cluster_epoch(
     now_ms: u64,
     audit: AuditInput,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    let _ = (reason, now_ms);
     let mut delta = SnapshotDelta::default();
     meta.cluster_epoch = meta.cluster_epoch.saturating_add(1);
     let min_term = AuthorityTerm(meta.cluster_epoch.max(1));
@@ -115,6 +116,22 @@ pub(super) fn apply_advance_cluster_epoch(
             }
         }
     }
+
+    let epoch_evt = CloudEvent::new(
+        format!("epoch-{}-{now_ms}", meta.cluster_epoch),
+        format!("gamja-controller/{}", audit.actor),
+        "io.gamja.cluster.epoch_advanced",
+        now_ms,
+        format!("epoch-{}", meta.cluster_epoch),
+        EventSeverity::Warning,
+        serde_json::json!({
+            "epoch": meta.cluster_epoch,
+            "min_term": meta.cluster_epoch.max(1),
+            "failed_agents": failed_agents.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
+            "reason": reason,
+        }),
+    );
+    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, epoch_evt, now_ms)?;
 
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
@@ -227,6 +244,20 @@ pub(super) fn apply_record_promotion_audit(
         }
     }
 
+    let promo_evt = CloudEvent::new(
+        format!("promo-{epoch}-{reported_at_ms}"),
+        format!("gamja-controller/{}", audit.actor),
+        "io.gamja.failover.promotion_recorded",
+        reported_at_ms,
+        format!("epoch-{epoch}"),
+        EventSeverity::Info,
+        serde_json::json!({
+            "epoch": epoch,
+            "promoted_groups": delta.replica_groups.len(),
+        }),
+    );
+    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, promo_evt, reported_at_ms)?;
+
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
         &mut audit_tbl,
@@ -312,6 +343,41 @@ pub(super) fn apply_set_agents_state(
         }
     }
     drop(agents_tbl);
+
+    let ts = audit.as_ref().map_or(0, |a| a.timestamp_ms);
+    let actor = audit
+        .as_ref()
+        .map_or_else(|| "controller".to_owned(), |a| a.actor.clone());
+    let changed_agents = delta.agents.clone();
+    for rec in &changed_agents {
+        let sev = match rec.node_state {
+            NodeState::Fenced | NodeState::Degraded => EventSeverity::Warning,
+            _ => EventSeverity::Info,
+        };
+        let evt_type = if matches!(
+            rec.node_state,
+            NodeState::Maintenance | NodeState::Draining | NodeState::Cordoned
+        ) {
+            "io.gamja.node.maintenance_changed"
+        } else if matches!(rec.node_state, NodeState::Fenced | NodeState::Degraded) {
+            "io.gamja.node.quarantined"
+        } else {
+            "io.gamja.node.state_changed"
+        };
+        let evt = CloudEvent::new(
+            format!("state-{}-{ts}-{}", rec.node_id, rec.node_state.as_str()),
+            format!("gamja-controller/{actor}"),
+            evt_type,
+            ts,
+            rec.node_id.clone(),
+            sev,
+            serde_json::json!({
+                "replica_id": rec.replica_id.to_hex(),
+                "state": rec.node_state.as_str(),
+            }),
+        );
+        let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, ts)?;
+    }
 
     let entry = if let Some(audit_input) = audit {
         let mut audit_tbl = tx.open_table(AUDIT_LOG)?;

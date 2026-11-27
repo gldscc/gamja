@@ -11,8 +11,8 @@ pub(crate) use types::ControllerTlsMaterial;
 pub use types::{ConsensusRole, ProposeError};
 
 use crate::{
-    autopilot_ctrl::EventRing, config::ControllerConfig, liveness::LivenessLeaseTable,
-    store::ControllerStore,
+    autopilot_ctrl::EventRing, config::ControllerConfig, hooks_ctrl::ControllerHooks,
+    liveness::LivenessLeaseTable, store::ControllerStore,
 };
 use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
@@ -39,6 +39,7 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
     pub(in crate::consensus) liveness: Arc<LivenessLeaseTable>,
     pub(in crate::consensus) events: Arc<EventRing>,
+    pub(in crate::consensus) hooks: Arc<ControllerHooks>,
     pub(in crate::consensus) revision_tx: watch::Sender<u64>,
     pub(in crate::consensus) shutdown_signal: ShutdownSignal,
     pub(in crate::consensus) worker: Mutex<Option<SupervisedWorker>>,
@@ -90,6 +91,8 @@ impl ConsensusEngine {
             liveness.on_become_leader(unix_now_ms());
         }
         let events = Arc::new(EventRing::new());
+        let hooks = Arc::new(ControllerHooks::new()?);
+        hooks.sync_from_store(&store)?;
 
         let engine = Arc::new(Self {
             config,
@@ -114,6 +117,7 @@ impl ConsensusEngine {
             propose_queue: Mutex::new(ProposeQueue::default()),
             liveness,
             events,
+            hooks,
             revision_tx,
             shutdown_signal: ShutdownSignal::new(),
             worker: Mutex::new(None),
@@ -170,6 +174,10 @@ impl ConsensusEngine {
 
     pub fn events(&self) -> &Arc<EventRing> {
         &self.events
+    }
+
+    pub fn hooks(&self) -> &Arc<ControllerHooks> {
+        &self.hooks
     }
 
     pub(crate) fn tls(&self) -> &ControllerTlsMaterial {

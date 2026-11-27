@@ -509,6 +509,14 @@ async fn handle_request(
         path if path.starts_with("/v1/ctrl/tables/") => {
             crate::table_api::handle_request(&state.consensus, req).await
         }
+        path if path == "/v1/events/stream"
+            || path.starts_with("/v1/events/stream?")
+            || path.starts_with("/v1/ctrl/events/")
+            || path.starts_with("/v1/ctrl/hooks/")
+            || path.starts_with("/v1/ctrl/ops/") =>
+        {
+            crate::ops_api::handle_request(&state.consensus, req).await
+        }
         _ => error_json(404, "unknown controller API path"),
     }
 }
@@ -702,6 +710,14 @@ fn handle_agent_heartbeat(
         );
         if decision.allowed.is_empty() {
             effective_state = NodeState::Active;
+            for evt in decision.events {
+                let _ = state
+                    .consensus
+                    .propose(ControllerCommand::RecordOutboxEvent {
+                        created_at_ms: evt.time_ms,
+                        event: evt,
+                    });
+            }
         }
     }
 

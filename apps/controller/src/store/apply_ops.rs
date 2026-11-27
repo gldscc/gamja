@@ -1,0 +1,402 @@
+use super::{
+    HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, MAX_OUTBOX_EVENTS, OPS_FEATURE_GATE_KEY, OPS_STATE,
+    OUTBOX_EVENTS, SNAPSHOT_SCHEDULES, TENANT_QUOTAS,
+    commands::{ApplyOutcome, RaftMeta, RejectedKind, StoredHookConfig},
+    encode,
+    snapshot::SnapshotDelta,
+};
+use crate::audit::{AuditInput, append_audit_entry};
+use crate::store::AUDIT_LOG;
+use contracts::{
+    events::{CloudEvent, EventSeverity, HookDlqEntry, OutboxEventRecord},
+    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+};
+use model::Result;
+
+pub(super) fn append_outbox_event_in_tx(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    delta: &mut SnapshotDelta,
+    event: CloudEvent,
+    created_at_ms: u64,
+) -> Result<Option<OutboxEventRecord>> {
+    if event.validate().is_err() {
+        return Ok(None);
+    }
+    meta.outbox_head_seq = meta.outbox_head_seq.saturating_add(1).max(1);
+    let record = OutboxEventRecord {
+        seq: meta.outbox_head_seq,
+        event,
+        created_at_ms,
+    };
+    let mut tbl = tx.open_table(OUTBOX_EVENTS)?;
+    let bytes = encode(&record)?;
+    tbl.insert(record.seq.to_be_bytes().as_slice(), bytes.as_slice())?;
+    let prune_before = meta
+        .outbox_head_seq
+        .saturating_sub(MAX_OUTBOX_EVENTS as u64);
+    if prune_before > 0 {
+        let mut stale_keys = Vec::new();
+        for row in tbl.iter()? {
+            let (k, _) = row?;
+            if k.value().len() == 8 {
+                let seq = u64::from_be_bytes(k.value().try_into().unwrap());
+                if seq <= prune_before {
+                    stale_keys.push(k.value().to_vec());
+                } else {
+                    break;
+                }
+            }
+        }
+        for key in stale_keys {
+            let _ = tbl.remove(key.as_slice())?;
+        }
+    }
+    delta.outbox_events.push(record.clone());
+    Ok(Some(record))
+}
+
+pub(super) fn apply_record_outbox_event(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    event: CloudEvent,
+    created_at_ms: u64,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    if let Err(err) = event.validate() {
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: err.to_string(),
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+    let mut delta = SnapshotDelta::default();
+    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, event, created_at_ms)?;
+    meta.revision = meta.revision.saturating_add(1);
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_upsert_hook(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    hook: StoredHookConfig,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    if let Err(err) = hook.to_upsert_request().validate() {
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: err.to_string(),
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+    let mut tbl = tx.open_table(HOOK_CONFIGS)?;
+    let bytes = encode(&hook)?;
+    tbl.insert(hook.id.as_bytes(), bytes.as_slice())?;
+    drop(tbl);
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    let delta = SnapshotDelta {
+        upsert_hooks: vec![hook],
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_delete_hook(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    hook_id: String,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut tbl = tx.open_table(HOOK_CONFIGS)?;
+    if tbl.remove(hook_id.as_bytes())?.is_none() {
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::NotFound,
+                message: "hook not found".into(),
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+    drop(tbl);
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    let delta = SnapshotDelta {
+        delete_hooks: vec![hook_id],
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_upsert_hook_dlq(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    entry: HookDlqEntry,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut tbl = tx.open_table(HOOK_DLQ)?;
+    let bytes = encode(&entry)?;
+    tbl.insert(entry.entry_id.as_bytes(), bytes.as_slice())?;
+    meta.revision = meta.revision.saturating_add(1);
+    let delta = SnapshotDelta {
+        upsert_hook_dlq: vec![entry],
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_remove_hook_dlq(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    entry_id: String,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut tbl = tx.open_table(HOOK_DLQ)?;
+    let _ = tbl.remove(entry_id.as_bytes())?;
+    meta.revision = meta.revision.saturating_add(1);
+    let delta = SnapshotDelta {
+        delete_hook_dlq: vec![entry_id],
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_upsert_tenant_quota(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    quota: TenantQuota,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    if let Err(err) = quota.validate() {
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: err.to_string(),
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+    let mut tbl = tx.open_table(TENANT_QUOTAS)?;
+    let bytes = encode(&quota)?;
+    tbl.insert(quota.tenant_id.as_bytes(), bytes.as_slice())?;
+    drop(tbl);
+
+    let mut delta = SnapshotDelta {
+        upsert_quotas: vec![quota.clone()],
+        ..SnapshotDelta::default()
+    };
+    let sev = if quota.hard_bytes > 0 && quota.warn_at_pct >= 95 {
+        EventSeverity::Warning
+    } else {
+        EventSeverity::Info
+    };
+    let evt = CloudEvent::new(
+        format!("quota-{}-{}", quota.tenant_id, audit.timestamp_ms),
+        format!("gamja-controller/{}", audit.actor),
+        "io.gamja.quota.updated",
+        audit.timestamp_ms,
+        quota.tenant_id.clone(),
+        sev,
+        serde_json::json!({
+            "tenant_id": quota.tenant_id,
+            "soft_bytes": quota.soft_bytes,
+            "hard_bytes": quota.hard_bytes,
+            "max_iops": quota.max_iops,
+            "max_bandwidth_bps": quota.max_bandwidth_bps,
+            "warn_at_pct": quota.warn_at_pct,
+        }),
+    );
+    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_upsert_ilm_policy(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    policy: IlmPolicy,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    if let Err(err) = policy.validate() {
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: err.to_string(),
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+    let mut tbl = tx.open_table(ILM_POLICIES)?;
+    let bytes = encode(&policy)?;
+    tbl.insert(policy.policy_id.as_bytes(), bytes.as_slice())?;
+    drop(tbl);
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    let delta = SnapshotDelta {
+        upsert_ilm_policies: vec![policy],
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_upsert_snapshot_schedule(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    schedule: SnapshotSchedule,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    if let Err(err) = schedule.validate() {
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: err.to_string(),
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+    let mut tbl = tx.open_table(SNAPSHOT_SCHEDULES)?;
+    let bytes = encode(&schedule)?;
+    tbl.insert(schedule.schedule_id.as_bytes(), bytes.as_slice())?;
+    drop(tbl);
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    let delta = SnapshotDelta {
+        upsert_snapshot_schedules: vec![schedule],
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_update_feature_gate(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    gate: ClusterFeatureGate,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut tbl = tx.open_table(OPS_STATE)?;
+    let bytes = encode(&gate)?;
+    tbl.insert(OPS_FEATURE_GATE_KEY, bytes.as_slice())?;
+    drop(tbl);
+
+    let mut delta = SnapshotDelta {
+        feature_gate: Some(gate.clone()),
+        ..SnapshotDelta::default()
+    };
+    let evt = CloudEvent::new(
+        format!(
+            "upgrade-gate-{}-{}",
+            gate.min_node_version, audit.timestamp_ms
+        ),
+        format!("gamja-controller/{}", audit.actor),
+        "io.gamja.upgrade.feature_gate_activated",
+        audit.timestamp_ms,
+        gate.min_node_version.clone(),
+        EventSeverity::Info,
+        serde_json::json!({
+            "min_node_version": gate.min_node_version,
+            "active_features": gate.active_features,
+        }),
+    );
+    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}

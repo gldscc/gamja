@@ -1,0 +1,431 @@
+{
+  "schema_version": 1,
+  "suite": "gamja-chaos-nemesis",
+  "pr": 29,
+  "description": "Deterministic fault-injection scenarios for Gamja control-plane failover, quorum fencing, gray-failure isolation, bit-rot healing, quota backpressure, and staged rolling upgrades.",
+  "modes": {
+    "quick": {
+      "description": "Fast deterministic simulation and bounded local multi-process nemesis run",
+      "fast_sync": true,
+      "nextest_profile": "fast",
+      "execution_environment": "local-process-or-sim"
+    },
+    "lab": {
+      "description": "Full OS-sync durability and isolated container/VM nemesis run",
+      "fast_sync": false,
+      "nextest_profile": "durability",
+      "execution_environment": "isolated-linux-lab"
+    }
+  },
+  "global_resource_bounds": {
+    "quick": {
+      "max_cpus": 2,
+      "max_memory_mib": 512,
+      "max_disk_mib": 512,
+      "max_blocking_workers": 4,
+      "max_active_requests": 4,
+      "timeout_seconds": 60
+    },
+    "lab": {
+      "max_cpus": 4,
+      "max_memory_mib": 6144,
+      "container_memory_limit_mib": 256,
+      "max_disk_mib": 8192,
+      "max_blocking_workers": 4,
+      "max_active_requests": 4,
+      "timeout_seconds": 300
+    }
+  },
+  "scenarios": [
+    {
+      "id": "leader_kill",
+      "title": "Controller leader termination & 1-commit Epoch E->E+1 failover",
+      "category": "control-plane-failover",
+      "components": [
+        "gamja-controller",
+        "gamja-agent",
+        "gamja-gw-s3"
+      ],
+      "nextest": {
+        "package": "gamja",
+        "binary": "integration",
+        "test_filter": "test(/^chaos_nemesis::chaos_leader_kill/)",
+        "quick_profile": "fast",
+        "lab_profile": "durability"
+      },
+      "resource_bounds": {
+        "quick": {
+          "max_cpus": 2,
+          "max_memory_mib": 512,
+          "max_disk_mib": 256,
+          "controller_nodes": 3,
+          "agent_nodes": 2,
+          "gateway_nodes": 1,
+          "client_workers": 2,
+          "timeout_seconds": 30
+        },
+        "lab": {
+          "max_cpus": 4,
+          "max_memory_mib": 2048,
+          "container_memory_limit_mib": 256,
+          "max_disk_mib": 2048,
+          "controller_nodes": 3,
+          "agent_nodes": 3,
+          "gateway_nodes": 1,
+          "client_workers": 4,
+          "timeout_seconds": 120
+        }
+      },
+      "fault_parameters": {
+        "deterministic_seed": 29001,
+        "fault_type": "process_sigkill",
+        "signal": "SIGKILL",
+        "target_role": "controller_leader",
+        "injection_phase": "mid_inflight_write_and_lease_renew",
+        "kill_count": 1,
+        "restart_delay_ms": 250,
+        "epoch_transition": "E -> E+1",
+        "commit_rule": "single_commit_fence",
+        "inflight_object_bytes": 1048576
+      },
+      "recovery_slo": {
+        "max_leader_election_ms": 1500,
+        "max_epoch_fencing_ms": 500,
+        "max_write_stall_ms": 2000,
+        "max_full_recovery_ms": 5000
+      },
+      "verification_checks": {
+        "rpo_bytes": 0,
+        "rpo_invariant": "Every client-acknowledged write before and after leader SIGKILL is readable with exact SHA-256 checksum after Epoch E+1 failover and node restart.",
+        "assertions": [
+          "epoch_monotonic_single_commit_e_to_e_plus_1",
+          "stale_leader_fenced_fail_closed",
+          "no_split_brain_dual_writer",
+          "acknowledged_writes_rpo_zero",
+          "audit_chain_contiguous_across_failover"
+        ]
+      }
+    },
+    {
+      "id": "network_partition_minority",
+      "title": "Minority node/zone isolation & fail-closed quorum preservation",
+      "category": "network-partition",
+      "components": [
+        "gamja-controller",
+        "gamja-agent",
+        "gamja-gw-s3",
+        "gamja-csi"
+      ],
+      "nextest": {
+        "package": "gamja",
+        "binary": "integration",
+        "test_filter": "test(/^chaos_nemesis::chaos_network_partition_minority/)",
+        "quick_profile": "fast",
+        "lab_profile": "durability"
+      },
+      "resource_bounds": {
+        "quick": {
+          "max_cpus": 2,
+          "max_memory_mib": 512,
+          "max_disk_mib": 256,
+          "controller_nodes": 3,
+          "agent_nodes": 3,
+          "zones": 3,
+          "client_workers": 2,
+          "timeout_seconds": 35
+        },
+        "lab": {
+          "max_cpus": 4,
+          "max_memory_mib": 2560,
+          "container_memory_limit_mib": 256,
+          "max_disk_mib": 2048,
+          "controller_nodes": 5,
+          "agent_nodes": 3,
+          "zones": 3,
+          "client_workers": 4,
+          "timeout_seconds": 150
+        }
+      },
+      "fault_parameters": {
+        "deterministic_seed": 29002,
+        "fault_type": "asymmetric_or_symmetric_partition",
+        "partition_topology": "minority_1_of_3_or_2_of_5",
+        "isolated_zone": "zone-b",
+        "packet_drop_pct": 100,
+        "direction": "bidirectional",
+        "partition_duration_ms": 4000,
+        "heal_step_ms": 200
+      },
+      "recovery_slo": {
+        "max_minority_fence_ms": 1000,
+        "max_majority_quorum_continuity_ms": 500,
+        "max_rejoin_sync_ms": 3000
+      },
+      "verification_checks": {
+        "rpo_bytes": 0,
+        "rpo_invariant": "Minority partition rejects mutations fail-closed; majority quorum continues committing acknowledged writes; rejoined minority catches up monotonically without divergence.",
+        "assertions": [
+          "minority_fail_closed_no_stale_acks",
+          "majority_quorum_preserved",
+          "no_dual_primary_writer",
+          "rejoined_node_epoch_reconciled",
+          "acknowledged_writes_rpo_zero"
+        ]
+      }
+    },
+    {
+      "id": "gray_failure_nvme_slow",
+      "title": "Gray-failure NVMe latency spike triggering cascading isolation brake",
+      "category": "storage-gray-failure",
+      "components": [
+        "volume",
+        "pool",
+        "gamja-agent",
+        "gamja-controller"
+      ],
+      "nextest": {
+        "package": "gamja",
+        "binary": "integration",
+        "test_filter": "test(/^chaos_nemesis::chaos_gray_failure_nvme_slow/)",
+        "quick_profile": "fast",
+        "lab_profile": "durability"
+      },
+      "resource_bounds": {
+        "quick": {
+          "max_cpus": 2,
+          "max_memory_mib": 512,
+          "max_disk_mib": 320,
+          "simulated_nvme_devices": 10,
+          "client_workers": 4,
+          "timeout_seconds": 40
+        },
+        "lab": {
+          "max_cpus": 4,
+          "max_memory_mib": 2048,
+          "container_memory_limit_mib": 256,
+          "max_disk_mib": 4096,
+          "simulated_nvme_devices": 10,
+          "client_workers": 4,
+          "timeout_seconds": 180
+        }
+      },
+      "fault_parameters": {
+        "deterministic_seed": 29003,
+        "fault_type": "nvme_io_latency_spike",
+        "injected_latency_ms": 450,
+        "latency_jitter_ms": 100,
+        "affected_devices_injected": 3,
+        "healthy_devices_initial": 10,
+        "cascading_isolation_brake_formula": "max(1, healthy/10)",
+        "max_concurrent_isolated_devices": 1,
+        "spike_duration_ms": 5000
+      },
+      "recovery_slo": {
+        "max_slow_device_detection_ms": 2000,
+        "max_brake_activation_ms": 500,
+        "max_tail_p99_stabilization_ms": 4000
+      },
+      "verification_checks": {
+        "rpo_bytes": 0,
+        "rpo_invariant": "Write approval and FLUSH ordering remain durable under NVMe tail stalls; cascading isolation brake strictly caps concurrent isolations at max(1, healthy/10).",
+        "assertions": [
+          "cascading_isolation_brake_enforced_max_1_of_10",
+          "healthy_devices_never_mass_evicted",
+          "flush_barrier_preserved_under_slow_io",
+          "write_approval_order_preserved",
+          "acknowledged_writes_rpo_zero"
+        ]
+      }
+    },
+    {
+      "id": "bit_rot_corrupt_shard",
+      "title": "Silent shard corruption caught by P2 BitRotScrubber & healed via erasure parity",
+      "category": "data-integrity",
+      "components": [
+        "pool",
+        "volume",
+        "gamja-agent"
+      ],
+      "nextest": {
+        "package": "gamja",
+        "binary": "integration",
+        "test_filter": "test(/^chaos_nemesis::chaos_bit_rot_corrupt_shard/)",
+        "quick_profile": "fast",
+        "lab_profile": "durability"
+      },
+      "resource_bounds": {
+        "quick": {
+          "max_cpus": 2,
+          "max_memory_mib": 512,
+          "max_disk_mib": 256,
+          "erasure_shards_total": 6,
+          "client_workers": 2,
+          "timeout_seconds": 35
+        },
+        "lab": {
+          "max_cpus": 4,
+          "max_memory_mib": 1536,
+          "container_memory_limit_mib": 256,
+          "max_disk_mib": 2048,
+          "erasure_shards_total": 6,
+          "client_workers": 4,
+          "timeout_seconds": 150
+        }
+      },
+      "fault_parameters": {
+        "deterministic_seed": 29004,
+        "fault_type": "silent_bit_flip",
+        "target": "single_data_shard_on_disk",
+        "corrupt_offset_bytes": 4096,
+        "corrupt_byte_count": 64,
+        "erasure_scheme": "k=4,m=2",
+        "scrubber_name": "BitRotScrubber",
+        "scrubber_priority": "P2",
+        "concurrent_client_reads": 64
+      },
+      "recovery_slo": {
+        "max_scrub_detect_ms": 3000,
+        "max_parity_heal_ms": 5000,
+        "max_client_corrupted_reads": 0
+      },
+      "verification_checks": {
+        "rpo_bytes": 0,
+        "rpo_invariant": "Zero corrupted bytes ever reach clients; P2 BitRotScrubber detects checksum mismatch and heals the corrupt shard bit-for-bit from erasure parity.",
+        "assertions": [
+          "client_reads_zero_silent_corruption",
+          "p2_bit_rot_scrubber_detects_mismatch",
+          "erasure_parity_reconstructs_exact_shard",
+          "post_heal_scrub_clean",
+          "acknowledged_writes_rpo_zero"
+        ]
+      }
+    },
+    {
+      "id": "disk_full_quota_pressure",
+      "title": "Soft/Hard quota enforcement + ILM/backpressure isolation",
+      "category": "capacity-quota-backpressure",
+      "components": [
+        "pool",
+        "gamja-agent",
+        "gamja-gw-s3",
+        "gamja-controller"
+      ],
+      "nextest": {
+        "package": "gamja",
+        "binary": "integration",
+        "test_filter": "test(/^chaos_nemesis::chaos_disk_full_quota_pressure/)",
+        "quick_profile": "fast",
+        "lab_profile": "durability"
+      },
+      "resource_bounds": {
+        "quick": {
+          "max_cpus": 2,
+          "max_memory_mib": 512,
+          "max_disk_mib": 128,
+          "pool_capacity_mib": 64,
+          "client_workers": 4,
+          "timeout_seconds": 35
+        },
+        "lab": {
+          "max_cpus": 4,
+          "max_memory_mib": 1536,
+          "container_memory_limit_mib": 256,
+          "max_disk_mib": 1024,
+          "pool_capacity_mib": 512,
+          "client_workers": 4,
+          "timeout_seconds": 150
+        }
+      },
+      "fault_parameters": {
+        "deterministic_seed": 29005,
+        "fault_type": "capacity_and_quota_exhaustion",
+        "soft_quota_pct": 80,
+        "hard_quota_pct": 95,
+        "physical_disk_fill_pct": 98,
+        "ilm_reclaim_enabled": true,
+        "tenant_count": 2,
+        "noisy_tenant": "tenant-pressure",
+        "healthy_tenant": "tenant-control"
+      },
+      "recovery_slo": {
+        "max_backpressure_engage_ms": 500,
+        "max_hard_quota_reject_ms": 200,
+        "max_ilm_headroom_reclaim_ms": 5000
+      },
+      "verification_checks": {
+        "rpo_bytes": 0,
+        "rpo_invariant": "Hard-quota and physical ENOSPC rejections never corrupt committed metadata or previously acknowledged objects; healthy tenant I/O remains isolated from noisy-tenant backpressure.",
+        "assertions": [
+          "soft_quota_emits_warning_and_triggers_ilm",
+          "hard_quota_rejects_new_writes_fail_closed",
+          "backpressure_isolates_noisy_tenant_from_healthy_tenant",
+          "no_metadata_corruption_on_enospc",
+          "acknowledged_writes_rpo_zero"
+        ]
+      }
+    },
+    {
+      "id": "rolling_upgrade_under_load",
+      "title": "Feature-gate staged rolling restart under continuous workload + maintenance conflict guard",
+      "category": "upgrade-and-lifecycle",
+      "components": [
+        "gamja-controller",
+        "gamja-agent",
+        "gamja-gw-s3",
+        "gamja-csi",
+        "gamja"
+      ],
+      "nextest": {
+        "package": "gamja",
+        "binary": "integration",
+        "test_filter": "test(/^chaos_nemesis::chaos_rolling_upgrade/)",
+        "quick_profile": "fast",
+        "lab_profile": "durability"
+      },
+      "resource_bounds": {
+        "quick": {
+          "max_cpus": 2,
+          "max_memory_mib": 512,
+          "max_disk_mib": 320,
+          "cluster_nodes": 3,
+          "client_workers": 4,
+          "timeout_seconds": 50
+        },
+        "lab": {
+          "max_cpus": 4,
+          "max_memory_mib": 3072,
+          "container_memory_limit_mib": 256,
+          "max_disk_mib": 4096,
+          "cluster_nodes": 3,
+          "client_workers": 4,
+          "timeout_seconds": 240
+        }
+      },
+      "fault_parameters": {
+        "deterministic_seed": 29006,
+        "fault_type": "staged_rolling_restart_with_feature_gate",
+        "rollout_batch_size": 1,
+        "feature_gate_stage": "dual_read_before_write_promote",
+        "inject_concurrent_maintenance_conflict": true,
+        "drain_timeout_ms": 5000,
+        "workload_concurrency": 4
+      },
+      "recovery_slo": {
+        "max_node_drain_and_restart_ms": 8000,
+        "max_rollout_total_ms": 25000,
+        "max_unretried_corruption_count": 0
+      },
+      "verification_checks": {
+        "rpo_bytes": 0,
+        "rpo_invariant": "Continuous workload experiences zero data loss and zero silent corruption across staged restarts; conflicting maintenance operations are rejected by the conflict guard.",
+        "assertions": [
+          "feature_gate_staged_order_enforced",
+          "maintenance_conflict_guard_rejects_overlap",
+          "graceful_drain_preserves_inflight_writes",
+          "mixed_version_wire_compatibility_preserved",
+          "acknowledged_writes_rpo_zero"
+        ]
+      }
+    }
+  ]
+}

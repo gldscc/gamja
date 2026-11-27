@@ -3,7 +3,8 @@
 
 use crate::{
     decode_hex, number,
-    remote::{ConnectionFlags, print_json},
+    output::{OutputFormat, print_output},
+    remote::ConnectionFlags,
     text,
 };
 use contracts::{
@@ -28,20 +29,28 @@ const TABLE_USAGE: &str = "usage:
   gamja table compact-vectors <table> <index> [--partition-id <id>]";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
+    run_with_format(conn, args, OutputFormat::Json)
+}
+
+pub fn run_with_format(
+    conn: &ConnectionFlags,
+    args: &[OsString],
+    format: OutputFormat,
+) -> Result<()> {
     match args {
-        [sub, rest @ ..] if sub == "list" => cmd_list(conn, rest),
-        [sub, table_os] if sub == "describe" => cmd_describe(conn, text(table_os)?),
+        [sub, rest @ ..] if sub == "list" => cmd_list(conn, rest, format),
+        [sub, table_os] if sub == "describe" => cmd_describe(conn, text(table_os)?, format),
         [sub, table_os, pid_os, rest @ ..] if sub == "split-partition" => {
-            cmd_split_partition(conn, text(table_os)?, number(pid_os)?, rest)
+            cmd_split_partition(conn, text(table_os)?, number(pid_os)?, rest, format)
         }
         [sub, table_os, index_os, rest @ ..] if sub == "compact-vectors" => {
-            cmd_compact_vectors(conn, text(table_os)?, text(index_os)?, rest)
+            cmd_compact_vectors(conn, text(table_os)?, text(index_os)?, rest, format)
         }
         _ => Err(Error::InvalidArgument(TABLE_USAGE)),
     }
 }
 
-fn cmd_list(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
+fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     let mut limit: usize = 100;
     let mut exclusive_start_table_name: Option<String> = None;
@@ -76,19 +85,22 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
         limit,
     };
     let reply = ctrl.list_tables(&req)?;
-    print_json(&reply)
+    print_output(format, &reply)
 }
 
-fn cmd_describe(conn: &ConnectionFlags, table: &str) -> Result<()> {
+fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Result<()> {
     if conn.has_controller() {
         let ctrl = conn.connect_controller()?;
         let desc = resolve_controller_table(&ctrl, table)?;
         let metrics = collect_controller_table_metrics(conn, &ctrl, &desc);
-        return print_json(&serde_json::json!({
-            "schema": desc.schema,
-            "directory": desc.directory,
-            "metrics": metrics,
-        }));
+        return print_output(
+            format,
+            &serde_json::json!({
+                "schema": desc.schema,
+                "directory": desc.directory,
+                "metrics": metrics,
+            }),
+        );
     }
     if conn.has_agent() {
         let pool = build_direct_pool(conn)?;
@@ -96,11 +108,14 @@ fn cmd_describe(conn: &ConnectionFlags, table: &str) -> Result<()> {
         let schema = resolve_agent_schema(&client, table)?;
         let directory = client.get_directory(schema.id)?;
         let metrics = client.table_metrics(schema.id).ok();
-        return print_json(&serde_json::json!({
-            "schema": schema,
-            "directory": directory,
-            "metrics": metrics,
-        }));
+        return print_output(
+            format,
+            &serde_json::json!({
+                "schema": schema,
+                "directory": directory,
+                "metrics": metrics,
+            }),
+        );
     }
     Err(Error::InvalidArgument(
         "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
@@ -112,6 +127,7 @@ fn cmd_split_partition(
     table: &str,
     partition_id: u64,
     args: &[OsString],
+    format: OutputFormat,
 ) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     let desc = resolve_controller_table(&ctrl, table)?;
@@ -133,7 +149,7 @@ fn cmd_split_partition(
         expected_epoch,
     };
     let reply = ctrl.split_partition(&req)?;
-    print_json(&reply)
+    print_output(format, &reply)
 }
 
 fn cmd_compact_vectors(
@@ -141,6 +157,7 @@ fn cmd_compact_vectors(
     table: &str,
     index_name: &str,
     args: &[OsString],
+    format: OutputFormat,
 ) -> Result<()> {
     let partition_id = parse_compact_flags(args)?;
     if conn.has_controller() {
@@ -152,7 +169,7 @@ fn cmd_compact_vectors(
             partition_id,
         };
         let reply = ctrl.compact_table_vectors(&req)?;
-        return print_json(&reply);
+        return print_output(format, &reply);
     }
     if conn.has_agent() {
         let pool = build_direct_pool(conn)?;
@@ -164,7 +181,7 @@ fn cmd_compact_vectors(
             partition_id,
         };
         let reply = client.compact_vectors(&req)?;
-        return print_json(&reply);
+        return print_output(format, &reply);
     }
     Err(Error::InvalidArgument(
         "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
