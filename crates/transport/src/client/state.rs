@@ -10,8 +10,8 @@ use contracts::{
     StateMutation, StatePage, StateStore, StateValue,
     state::{MAX_ATOMIC_STATE_BYTES, MAX_STATE_BATCH, MAX_STATE_BYTES, RecordVisit},
 };
+use hyper::header::HeaderValue;
 use model::{Error, Result};
-use ureq::http::HeaderValue;
 
 #[derive(Clone)]
 pub struct StateClient {
@@ -37,7 +37,7 @@ impl StateClient {
     pub(crate) fn with_tls_config(
         config: ClientConfig,
         namespace: impl AsRef<str>,
-        tls: Option<ureq::tls::TlsConfig>,
+        tls: Option<crate::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         let namespace = namespace.as_ref();
         rbac::validate_state_namespace(namespace)?;
@@ -54,8 +54,8 @@ impl StateClient {
         let len = body.len();
         let response = self
             .connection
-            .post_body(state_wire::PATH, body, Some(len))?;
-        if !response.status().is_success() {
+            .post_bytes(state_wire::PATH, &body, Some(len))?;
+        if !response.is_success() {
             return self.connection.decode(response, |_| {
                 Err(Error::Corruption(
                     "unexpected successful state error reply".into(),
@@ -64,7 +64,7 @@ impl StateClient {
         }
         let mut raw = Vec::new();
         wire::stream::decode_bounded(
-            &mut response.into_body().into_reader(),
+            &mut response.into_reader(),
             state_wire::MAX_READ_INLINE_STREAM_BYTES,
             |chunk| {
                 raw.extend_from_slice(chunk);
@@ -119,8 +119,8 @@ impl StateStore for StateClient {
         let len = body.len();
         let response = self
             .connection
-            .post_body(state_wire::PATH, body, Some(len))?;
-        if !response.status().is_success() {
+            .post_bytes(state_wire::PATH, &body, Some(len))?;
+        if !response.is_success() {
             return self.connection.decode(response, |_| {
                 Err(Error::Corruption(
                     "unexpected successful state load error reply".into(),
@@ -135,58 +135,52 @@ impl StateStore for StateClient {
         let mut declared_len: Option<usize> = None;
         let mut value = Vec::new();
 
-        wire::stream::decode_bounded(
-            &mut response.into_body().into_reader(),
-            max_bytes,
-            |mut chunk| {
-                if tag.is_none() {
-                    if chunk.is_empty() {
-                        return Ok(());
-                    }
-                    tag = Some(chunk[0]);
-                    chunk = &chunk[1..];
-                    if !matches!(tag, Some(0 | 1)) {
-                        return Err(Error::Corruption("invalid state load tag".into()));
-                    }
-                }
-                if tag == Some(0) {
-                    if !chunk.is_empty() {
-                        return Err(Error::Corruption(
-                            "trailing bytes after absent state".into(),
-                        ));
-                    }
+        wire::stream::decode_bounded(&mut response.into_reader(), max_bytes, |mut chunk| {
+            if tag.is_none() {
+                if chunk.is_empty() {
                     return Ok(());
                 }
-                if declared_len.is_none() && !chunk.is_empty() {
-                    let take = (8 - len_pos).min(chunk.len());
-                    len_buf[len_pos..len_pos + take].copy_from_slice(&chunk[..take]);
-                    len_pos += take;
-                    chunk = &chunk[take..];
-                    if len_pos == 8 {
-                        let vlen = u64::from_le_bytes(len_buf);
-                        if vlen > MAX_STATE_BYTES as u64
-                            || vlen > self.connection.max_stream_bytes()
-                        {
-                            return Err(Error::ResourceExhausted(
-                                "remote state value exceeds client bound".into(),
-                            ));
-                        }
-                        declared_len = Some(vlen as usize);
-                        value.reserve_exact(vlen as usize);
-                    }
+                tag = Some(chunk[0]);
+                chunk = &chunk[1..];
+                if !matches!(tag, Some(0 | 1)) {
+                    return Err(Error::Corruption("invalid state load tag".into()));
                 }
+            }
+            if tag == Some(0) {
                 if !chunk.is_empty() {
-                    let expected = declared_len.expect("declared length set before payload");
-                    if value.len() + chunk.len() > expected {
-                        return Err(Error::Corruption(
-                            "remote state value exceeded declared length".into(),
+                    return Err(Error::Corruption(
+                        "trailing bytes after absent state".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            if declared_len.is_none() && !chunk.is_empty() {
+                let take = (8 - len_pos).min(chunk.len());
+                len_buf[len_pos..len_pos + take].copy_from_slice(&chunk[..take]);
+                len_pos += take;
+                chunk = &chunk[take..];
+                if len_pos == 8 {
+                    let vlen = u64::from_le_bytes(len_buf);
+                    if vlen > MAX_STATE_BYTES as u64 || vlen > self.connection.max_stream_bytes() {
+                        return Err(Error::ResourceExhausted(
+                            "remote state value exceeds client bound".into(),
                         ));
                     }
-                    value.extend_from_slice(chunk);
+                    declared_len = Some(vlen as usize);
+                    value.reserve_exact(vlen as usize);
                 }
-                Ok(())
-            },
-        )?;
+            }
+            if !chunk.is_empty() {
+                let expected = declared_len.expect("declared length set before payload");
+                if value.len() + chunk.len() > expected {
+                    return Err(Error::Corruption(
+                        "remote state value exceeded declared length".into(),
+                    ));
+                }
+                value.extend_from_slice(chunk);
+            }
+            Ok(())
+        })?;
 
         match tag {
             Some(0) => Ok(None),
@@ -224,7 +218,7 @@ impl StateStore for StateClient {
         let len = body.len();
         let response = self
             .connection
-            .post_body(state_wire::PATH, body, Some(len))?;
+            .post_bytes(state_wire::PATH, &body, Some(len))?;
         self.connection.decode(response, |_| Ok(()))
     }
 
@@ -233,7 +227,7 @@ impl StateStore for StateClient {
         let len = body.len();
         let response = self
             .connection
-            .post_body(state_wire::PATH, body, Some(len))?;
+            .post_bytes(state_wire::PATH, &body, Some(len))?;
         self.connection
             .decode(response, state_wire::decode_list_response)
     }
@@ -243,7 +237,7 @@ impl StateStore for StateClient {
         let len = body.len();
         let response = self
             .connection
-            .post_body(state_wire::PATH, body, Some(len))?;
+            .post_bytes(state_wire::PATH, &body, Some(len))?;
         self.connection.decode(response, |_| Ok(()))
     }
 }

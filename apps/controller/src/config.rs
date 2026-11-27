@@ -23,6 +23,8 @@ pub const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 1_200;
 pub const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 2_400;
 pub const DEFAULT_FAILOVER_GRACE_MS: u64 = 15_000;
 pub const DEFAULT_FAILOVER_CHECK_INTERVAL_MS: u64 = 1_000;
+pub const DEFAULT_STATE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
+pub const MIN_STATE_CAPACITY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Peer controller endpoint descriptor in a 3-node (or 5/7-node) quorum ensemble.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +81,9 @@ pub struct ControllerConfig {
     /// Background Tier 1 failover reconciler check interval in milliseconds (default `1_000` ms).
     #[serde(default = "default_failover_check_interval_ms")]
     pub failover_check_interval_ms: u64,
+    /// Configurable sparse `ControllerStore` capacity in bytes (default 64 MiB).
+    #[serde(default = "default_state_capacity_bytes")]
+    pub state_capacity_bytes: u64,
 }
 
 const fn default_heartbeat_ms() -> u64 {
@@ -99,6 +104,10 @@ const fn default_failover_grace_ms() -> u64 {
 
 const fn default_failover_check_interval_ms() -> u64 {
     DEFAULT_FAILOVER_CHECK_INTERVAL_MS
+}
+
+const fn default_state_capacity_bytes() -> u64 {
+    DEFAULT_STATE_CAPACITY_BYTES
 }
 
 impl ControllerConfig {
@@ -168,10 +177,15 @@ impl ControllerConfig {
                 "invalid controller failover grace or check interval bounds",
             ));
         }
+        if self.state_capacity_bytes < MIN_STATE_CAPACITY_BYTES {
+            return Err(Error::InvalidArgument(
+                "controller state_capacity_bytes must be >= 4 MiB",
+            ));
+        }
         Ok(())
     }
 
-    /// Apply process environment overrides (`GAMJA_CTRL_FAILOVER_GRACE_MS`, `GAMJA_CTRL_FAILOVER_CHECK_MS`).
+    /// Apply process environment overrides (`GAMJA_CTRL_FAILOVER_GRACE_MS`, `GAMJA_CTRL_FAILOVER_CHECK_MS`, `GAMJA_CTRL_STATE_CAPACITY_BYTES`).
     pub fn apply_env(&mut self) -> Result<()> {
         self.apply_env_with(|key| std::env::var(key).ok())
     }
@@ -193,6 +207,14 @@ impl ControllerConfig {
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_CTRL_FAILOVER_CHECK_MS"))?;
+        }
+        if let Some(raw) = get("GAMJA_CTRL_STATE_CAPACITY_BYTES")
+            && !raw.trim().is_empty()
+        {
+            self.state_capacity_bytes = raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CTRL_STATE_CAPACITY_BYTES"))?;
         }
         self.validate()
     }

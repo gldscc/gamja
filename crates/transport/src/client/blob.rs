@@ -66,14 +66,14 @@ impl BlobPort for BlobClient {
         e.u64(offset);
         e.u64(length);
         let response = self.connection.post("/v1/blob/read", e.finish()?)?;
-        if !response.status().is_success() {
+        if !response.is_success() {
             return self.connection.decode(response, |_| {
                 Err(Error::Corruption(
                     "unexpected successful error response".into(),
                 ))
             });
         }
-        wire::stream::decode(&mut response.into_body().into_reader(), length, output)
+        wire::stream::decode(&mut response.into_reader(), length, output)
     }
     fn apply_decision(&self, decision: &OperationDecision) -> Result<()> {
         let mut e = Encoder::request(wire::APPLY);

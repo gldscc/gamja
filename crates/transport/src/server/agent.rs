@@ -1,22 +1,22 @@
 //! Server handlers for `/v1/agent/status`, `/v1/agent/telemetry`, and `/v1/agent/admin`
 //! (`contracts::agent::AgentAdmin`, commands `90..=100`).
 
-use super::{ResponseBody, ServerState, work};
+use super::{ResponseBody, ServerState, dispatch::RpcRequest, work};
 use crate::wire::{Decoder, agent as agent_wire};
 use contracts::agent::{
     AgentAdmin, DeviceOpRequest, NodeStateRequest, OnlineGcRequest, PromoteTermRequest,
     SealSegmentRequest, StepDownRequest,
 };
-use hyper::{Request, Response, body::Incoming};
+use hyper::Response;
 use model::{Error, io::Class};
 use std::sync::Arc;
 
 pub(super) async fn read_only(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn AgentAdmin>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let path = request.uri().path().to_owned();
+    let path = request.path().to_owned();
     work::message_class(request.into_body(), &state, Class::Control, move |bytes| {
         let (cmd, d) = Decoder::request(bytes)?;
         d.finish()?;
@@ -40,7 +40,7 @@ pub(super) async fn read_only(
 }
 
 pub(super) async fn admin(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn AgentAdmin>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {

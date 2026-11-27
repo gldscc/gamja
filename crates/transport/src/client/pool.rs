@@ -61,7 +61,7 @@ pub struct AgentPoolConfig {
     pub token: String,
     pub timeout: Duration,
     pub max_stream_bytes: u64,
-    pub tls: Option<ureq::tls::TlsConfig>,
+    pub(crate) tls: Option<crate::tls::ClientTlsConfig>,
 }
 
 impl AgentPoolConfig {

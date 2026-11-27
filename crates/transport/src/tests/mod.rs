@@ -2,6 +2,7 @@ mod capabilities;
 mod concurrency;
 mod errors;
 mod roundtrip;
+mod rpc_mux;
 mod security;
 mod streaming;
 
@@ -82,68 +83,126 @@ fn committed(receipt: &PreparedReceipt) -> OperationDecision {
         receipt: receipt.clone(),
     })
 }
-fn raw(address: SocketAddr, path: &str, body: &[u8], token: Option<&str>) -> Result<Vec<u8>> {
+fn raw(
+    address: SocketAddr,
+    path: &str,
+    body: &[u8],
+    token: Option<&str>,
+) -> Result<(u16, Vec<u8>)> {
+    raw_with_headers(address, path, body, token, &[], None, true)
+}
+
+fn raw_with_headers(
+    address: SocketAddr,
+    path: &str,
+    body: &[u8],
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    declared_len: Option<u64>,
+    send_body: bool,
+) -> Result<(u16, Vec<u8>)> {
+    use crate::rpc::{
+        frame::{FLAG_FIN, FrameHeader, HEADER_BYTES, RequestHead, ResponseHead},
+        qos::{opcode_for_route, tier_for_route},
+    };
     let mut stream = TcpStream::connect(address)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let auth = token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
-    write!(
-        stream,
-        "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/x-gamja-rpc\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
-        body.len()
+    let mut headers = Vec::new();
+    headers.push((
+        "content-type".to_owned(),
+        b"application/x-gamja-rpc".to_vec(),
+    ));
+    if let Some(t) = token {
+        headers.push((
+            "authorization".to_owned(),
+            format!("Bearer {t}").into_bytes(),
+        ));
+    }
+    for (k, v) in extra_headers {
+        headers.push(((*k).to_owned(), v.as_bytes().to_vec()));
+    }
+    let head = RequestHead {
+        path: path.to_owned(),
+        declared_len: declared_len.or(Some(body.len() as u64)),
+        headers,
+    }
+    .encode()?;
+    let mut payload = head;
+    if send_body {
+        payload.extend_from_slice(body);
+    }
+    let flags = if send_body { FLAG_FIN } else { 0 };
+    let hdr = FrameHeader::new(
+        tier_for_route(path),
+        flags,
+        opcode_for_route(path),
+        1,
+        payload.len() as u32,
+        1024,
     )?;
-    stream.write_all(body)?;
-    fixed_response(&mut stream)
-}
-// Header-only authorization rejects can reset a socket with an unread request body.
-// Read the declared response, rather than waiting for an unrelated orderly TCP EOF.
-fn fixed_response(reader: &mut impl Read) -> Result<Vec<u8>> {
-    let invalid = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid test HTTP response",
-        )
-    };
-    let mut response = Vec::new();
-    while !response.ends_with(b"\r\n\r\n") {
-        if response.len() == 8192 {
-            return Err(invalid().into());
+    stream.write_all(&hdr.encode())?;
+    stream.write_all(&payload)?;
+
+    let mut out_body = Vec::new();
+    let mut status = None;
+    loop {
+        let mut raw_hdr = [0u8; HEADER_BYTES];
+        stream.read_exact(&mut raw_hdr)?;
+        let resp_hdr = FrameHeader::decode(&raw_hdr)?;
+        let mut frame_payload = vec![0u8; resp_hdr.payload_len as usize];
+        if !frame_payload.is_empty() {
+            stream.read_exact(&mut frame_payload)?;
         }
-        let mut byte = [0];
-        reader.read_exact(&mut byte)?;
-        response.push(byte[0]);
+        if resp_hdr.is_credit() {
+            continue;
+        }
+        if status.is_none() {
+            let (resp_head, consumed) = ResponseHead::decode(&frame_payload)?;
+            status = Some(resp_head.status);
+            out_body.extend_from_slice(&frame_payload[consumed..]);
+        } else {
+            out_body.extend_from_slice(&frame_payload);
+        }
+        if resp_hdr.is_fin() {
+            break;
+        }
     }
-    let headers = std::str::from_utf8(&response).map_err(|_| invalid())?;
-    let lengths: Vec<_> = headers
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .collect();
-    if lengths.len() != 1 {
-        return Err(invalid().into());
-    }
-    let length = lengths[0]
-        .1
-        .trim()
-        .parse::<usize>()
-        .map_err(|_| invalid())?;
-    if length > wire::MAX_MESSAGE {
-        return Err(invalid().into());
-    }
-    let start = response.len();
-    response.resize(start + length, 0);
-    reader.read_exact(&mut response[start..])?;
-    Ok(response)
+    Ok((status.unwrap_or(500), out_body))
 }
+
 fn lost_reply(address: SocketAddr, path: &str, body: &[u8]) -> Result<()> {
+    use crate::rpc::{
+        frame::{FLAG_FIN, FrameHeader, RequestHead},
+        qos::{opcode_for_route, tier_for_route},
+    };
     let mut stream = TcpStream::connect(address)?;
-    write!(
-        stream,
-        "POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+    let head = RequestHead {
+        path: path.to_owned(),
+        declared_len: Some(body.len() as u64),
+        headers: vec![
+            (
+                "content-type".to_owned(),
+                b"application/x-gamja-rpc".to_vec(),
+            ),
+            (
+                "authorization".to_owned(),
+                format!("Bearer {TOKEN}").into_bytes(),
+            ),
+        ],
+    }
+    .encode()?;
+    let mut payload = head;
+    payload.extend_from_slice(body);
+    let hdr = FrameHeader::new(
+        tier_for_route(path),
+        FLAG_FIN,
+        opcode_for_route(path),
+        1,
+        payload.len() as u32,
+        1024,
     )?;
-    stream.write_all(body)?;
+    stream.write_all(&hdr.encode())?;
+    stream.write_all(&payload)?;
     stream.shutdown(Shutdown::Both)?;
     Ok(())
 }

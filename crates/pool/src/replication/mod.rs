@@ -43,7 +43,7 @@ pub use orphan_gc::{
 };
 pub use quorum::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 pub use reader::{ErasureReader, ReadReport};
-pub use sealer::{SealRequest, SegmentSealer};
+pub use sealer::{AutoSealDecision, SealRequest, SegmentSealer};
 pub use shard_store::{LocalShardEntry, LocalShardStore};
 pub use state::{
     MANIFEST_MUTATION_MAGIC, META_KEY, ManifestStore, ManifestView, OrphanReason,

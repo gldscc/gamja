@@ -1,7 +1,7 @@
 //! Live stateless `gamja-gw-table` runtime: `:8000` DynamoDB JSON 1.0 + Vector HTTP + `:9090` probes.
 
 #[path = "gateway_backend.rs"]
-mod gateway_backend;
+pub(crate) mod gateway_backend;
 
 pub use gateway_backend::LiveTableBackend;
 
@@ -383,7 +383,11 @@ impl TableGatewayNode {
             None
         };
 
-        let backend = Arc::new(LiveTableBackend::new(pool.clone(), controller));
+        let backend = Arc::new(LiveTableBackend::with_cache_capacity(
+            pool.clone(),
+            controller,
+            config.directory_cache_capacity,
+        ));
         let admission = Arc::new(TableAdmissionController::new(
             config.max_active_requests,
             config

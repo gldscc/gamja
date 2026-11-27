@@ -2,6 +2,10 @@ use super::{
     AGENTS, AUDIT_LOG, CA_ROOT_KEY, CA_STATE, CLAIMS, COMMAND_MUTATION_TAG, ISSUED_CERTS,
     JOIN_TOKENS, MAX_RECORDS, OWNERS, PLACEMENTS, REPLICA_GROUPS, StoreInner,
     apply_agents::{apply_commit_failover_update, apply_upsert_agent},
+    apply_autopilot::{
+        apply_advance_cluster_epoch, apply_gc_expired_state, apply_record_promotion_audit,
+        apply_set_agents_state, apply_upsert_placement_policy,
+    },
     apply_tables::{apply_create_table, apply_delete_table, apply_flip_partition_directory},
     catchup::batch_entry_term,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
@@ -116,7 +120,7 @@ fn apply_command_in_tx(
             )?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                join_token: Some(record),
+                join_tokens: vec![record],
                 ..SnapshotDelta::default()
             };
             Ok((
@@ -155,7 +159,7 @@ fn apply_command_in_tx(
             )?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                join_token: Some(rec),
+                join_tokens: vec![rec],
                 ..SnapshotDelta::default()
             };
             Ok((
@@ -242,7 +246,7 @@ fn apply_command_in_tx(
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
                 ca_root: Some(ca),
-                join_token: Some(tok),
+                join_tokens: vec![tok],
                 issued_certs_count: Some(issued_certs_count),
                 ..SnapshotDelta::default()
             };
@@ -383,7 +387,7 @@ fn apply_command_in_tx(
             )?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                placement: Some((key, placement)),
+                placements: vec![(key, placement)],
                 ..SnapshotDelta::default()
             };
             Ok((
@@ -466,6 +470,36 @@ fn apply_command_in_tx(
             replica_groups,
             audit,
         ),
+        ControllerCommand::Batch { commands: cmds } => {
+            let mut outcomes = Vec::with_capacity(cmds.len());
+            let mut combined_delta = SnapshotDelta::default();
+            for sub in cmds {
+                let (outcome, sub_delta) = apply_command_in_tx(tx, meta, sub)?;
+                outcomes.push(outcome);
+                combined_delta.merge(sub_delta);
+            }
+            Ok((ApplyOutcome::Batch(outcomes), combined_delta))
+        }
+        ControllerCommand::AdvanceClusterEpoch {
+            failed_agents,
+            reason,
+            now_ms,
+            audit,
+        } => apply_advance_cluster_epoch(tx, meta, failed_agents, reason, now_ms, audit),
+        ControllerCommand::RecordPromotionAudit {
+            epoch,
+            reporter_node_id: _,
+            promotions,
+            reported_at_ms,
+            audit,
+        } => apply_record_promotion_audit(tx, meta, epoch, promotions, reported_at_ms, audit),
+        ControllerCommand::UpsertPlacementPolicy { policy, audit } => {
+            apply_upsert_placement_policy(tx, meta, policy, audit)
+        }
+        ControllerCommand::SetAgentsState { updates, audit } => {
+            apply_set_agents_state(tx, meta, updates, audit)
+        }
+        ControllerCommand::GcExpiredState { now_ms } => apply_gc_expired_state(tx, meta, now_ms),
     }
 }
 

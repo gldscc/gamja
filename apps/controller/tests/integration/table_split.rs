@@ -1,10 +1,10 @@
 use super::common::{
     build_single_node_cluster, build_three_node_cluster, free_port, group_id, replica_id,
-    sample_agent_status, wait_for_leader,
+    sample_agent_status, sample_heartbeat, wait_for_leader,
 };
 use contracts::{
     agent::NodeState,
-    controller::{DiscoverRequest, HeartbeatRequest, JoinTokenSpec, PeerRole},
+    controller::{DiscoverRequest, JoinTokenSpec, PeerRole},
     replication::{ReplicaId, ReplicaRole},
     table::{
         AbortTransactReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
@@ -296,7 +296,7 @@ fn enroll_and_register_agent(
     )?;
     let mut status = sample_agent_status(rep, node_id, addr, role, NodeState::Active);
     status.group_id = None;
-    agent_ctrl.heartbeat(&HeartbeatRequest { status })?;
+    agent_ctrl.heartbeat(&sample_heartbeat(status))?;
     Ok((enroll.ca_cert_pem, enroll.cert_pem, kp.key_pem.to_string()))
 }
 

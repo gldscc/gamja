@@ -13,7 +13,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use transport::{ControllerClient, ShutdownSignal};
+use transport::{ControllerClient, ShutdownSignal, pki::unix_now_ms};
 
 impl ConsensusEngine {
     // -----------------------------------------------------------------------
@@ -176,6 +176,8 @@ impl ConsensusEngine {
             st.last_quorum_ack = now;
             st.last_leader_contact = now;
         }
+        // Start leader_grace_window (2 * heartbeat_interval) before running any failover checks.
+        self.liveness.on_become_leader(unix_now_ms());
         // Immediately announce leadership and commit a Noop barrier + CA seed if needed.
         self.send_leader_heartbeats(AuthorityTerm(term));
         let _ = self.propose(ControllerCommand::Noop);

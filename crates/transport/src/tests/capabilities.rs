@@ -189,22 +189,23 @@ fn optional_metadata_capabilities_outbox_publication_and_absent_fallback() -> Re
         if tag == 0 {
             e.request_value(&aborted_request)?;
         }
-        assert!(
-            raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?
-                .starts_with(b"HTTP/1.1 400")
+        assert_eq!(
+            raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?.0,
+            400
         );
     }
     let mut e = Encoder::request(wire::ACKNOWLEDGE);
     e.decision(&aborted)?;
     e.u8(9);
-    assert!(
-        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?
-            .starts_with(b"HTTP/1.1 400")
+    assert_eq!(
+        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?.0,
+        400
     );
     let mut e = Encoder::request(wire::ACKNOWLEDGE);
     e.decision(&aborted)?;
-    assert!(
-        raw(server.address(), "/v1/metadata", &e.finish()?, None)?.starts_with(b"HTTP/1.1 401")
+    assert_eq!(
+        raw(server.address(), "/v1/metadata", &e.finish()?, None)?.0,
+        401
     );
 
     let storage = storage::Storage::new(metadata.clone(), blob.clone());
@@ -311,14 +312,15 @@ fn optional_metadata_capabilities_outbox_publication_and_absent_fallback() -> Re
     let mut e = Encoder::request(wire::SCAN_OUTBOX);
     e.u8(0);
     e.u32(1);
-    assert!(
+    assert_eq!(
         raw(
             basic_server.address(),
             "/v1/metadata",
             &e.finish()?,
             Some(TOKEN)
         )?
-        .starts_with(b"HTTP/1.1 400")
+        .0,
+        400
     );
     let basic_storage = storage::Storage::new(basic_metadata, blob);
     assert!(basic_storage.publication().is_none());

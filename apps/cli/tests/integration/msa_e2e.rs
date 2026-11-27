@@ -2406,7 +2406,7 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         };
         assert!(new_leader_idx == 1 || new_leader_idx == 2);
 
-        // Verify `auto_failover_promote` recorded in valid BLAKE3 audit chain.
+        // Verify `cluster_epoch_advance` and `promotion_audit` recorded in valid BLAKE3 audit chain.
         let audit_after_promote = ctrl_client
             .list_audit(&AuditListRequest {
                 after_seq: 0,
@@ -2418,8 +2418,16 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
             audit_after_promote
                 .entries
                 .iter()
-                .any(|e| e.action == "auto_failover_promote" && e.outcome == "ok"),
-            "missing auto_failover_promote in audit log: {:?}",
+                .any(|e| e.action == "cluster_epoch_advance" && e.outcome == "ok"),
+            "missing cluster_epoch_advance in audit log: {:?}",
+            audit_after_promote.entries
+        );
+        assert!(
+            audit_after_promote
+                .entries
+                .iter()
+                .any(|e| e.action == "promotion_audit" && e.outcome == "ok"),
+            "missing promotion_audit in audit log: {:?}",
             audit_after_promote.entries
         );
 
@@ -2549,23 +2557,44 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         };
 
         let subq_deadline = Instant::now() + Duration::from_secs(12);
-        loop {
+        let term_at_subquorum = loop {
             let snap = ctrl_client.cluster_snapshot().unwrap();
             if snap.replica_groups[0].sub_quorum_fail_closed {
-                break;
+                break snap.replica_groups[0].term;
             }
             assert!(
                 Instant::now() < subq_deadline,
                 "controller did not mark sub_quorum_fail_closed when 2-of-3 agents died: {snap:?}"
             );
             thread::sleep(Duration::from_millis(100));
-        }
+        };
 
-        // Wait > 2 check intervals to prove controller NEVER auto-promotes under sub-quorum.
+        let audit_before_wait = ctrl_client
+            .list_audit(&AuditListRequest {
+                after_seq: 0,
+                limit: 128,
+            })
+            .unwrap();
+        let epoch_advances_before_wait = audit_before_wait
+            .entries
+            .iter()
+            .filter(|e| e.action == "cluster_epoch_advance")
+            .count();
+        assert!(
+            epoch_advances_before_wait >= 2,
+            "expected cluster_epoch_advance entries for failover and sub-quorum outage: {:?}",
+            audit_before_wait.entries
+        );
+
+        // Wait > 2 check intervals to prove controller NEVER auto-promotes or emits duplicate epoch advances under sub-quorum.
         thread::sleep(Duration::from_millis(700));
         let subq_snap = ctrl_client.cluster_snapshot().unwrap();
         assert!(subq_snap.replica_groups[0].sub_quorum_fail_closed);
-        assert_eq!(subq_snap.replica_groups[0].term, promoted_term);
+        assert_eq!(subq_snap.replica_groups[0].term, term_at_subquorum);
+        assert_eq!(
+            subq_snap.replica_groups[0].leader_replica,
+            rep_ids[new_leader_idx]
+        );
         let survivor_status = agent_client(agent_addrs[survivor_idx]).status().unwrap();
         assert_eq!(
             survivor_status.role,
@@ -2584,10 +2613,10 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
             audit_subq
                 .entries
                 .iter()
-                .filter(|e| e.action == "auto_failover_blocked_subquorum")
+                .filter(|e| e.action == "cluster_epoch_advance")
                 .count(),
-            1,
-            "auto_failover_blocked_subquorum must be recorded once and deduplicated"
+            epoch_advances_before_wait,
+            "cluster_epoch_advance must be deduplicated while sub-quorum fails closed"
         );
 
         // S3 write MUST fail closed when 2-of-3 agents are down!

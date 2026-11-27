@@ -1,5 +1,5 @@
-//! Authenticated, bounded HTTP/1 adapters. Owner ports can authenticate peers with direct TLS
-//! and single-port `:7000` SPIFFE mTLS multiplexing, plus `:9090` zero-dep Prometheus metrics.
+//! Authenticated, bounded `GJRPC01` QUIC TLS 1.3 + TCP Mux adapters (`:7000`),
+//! `:7443` HTTPS mTLS controller API, and `:9090` zero-dep Prometheus metrics.
 
 pub mod bootstrap;
 pub mod client;
@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod metrics;
 pub mod pki;
 pub mod replication;
+pub(crate) mod rpc;
 pub mod server;
 pub mod supervisor;
 mod tls;

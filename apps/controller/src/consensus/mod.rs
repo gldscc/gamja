@@ -10,7 +10,10 @@ mod types;
 pub(crate) use types::ControllerTlsMaterial;
 pub use types::{ConsensusRole, ProposeError};
 
-use crate::{config::ControllerConfig, store::ControllerStore};
+use crate::{
+    autopilot_ctrl::EventRing, config::ControllerConfig, liveness::LivenessLeaseTable,
+    store::ControllerStore,
+};
 use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
     replication::{AuthorityTerm, ReplicaId},
@@ -22,8 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
-use transport::{ShutdownSignal, SupervisedWorker};
-use types::{ConsensusState, PeerProgress, random_election_timeout};
+use transport::{ShutdownSignal, SupervisedWorker, pki::unix_now_ms};
+use types::{ConsensusState, PeerProgress, ProposeQueue, random_election_timeout};
 use zeroize::Zeroizing;
 
 /// Thread-safe Raft-lite consensus & quorum replication coordinator for `gamja-controller`.
@@ -33,6 +36,9 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) tls: ControllerTlsMaterial,
     pub(in crate::consensus) state: Mutex<ConsensusState>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
+    pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
+    pub(in crate::consensus) liveness: Arc<LivenessLeaseTable>,
+    pub(in crate::consensus) events: Arc<EventRing>,
     pub(in crate::consensus) revision_tx: watch::Sender<u64>,
     pub(in crate::consensus) shutdown_signal: ShutdownSignal,
     pub(in crate::consensus) worker: Mutex<Option<SupervisedWorker>>,
@@ -78,6 +84,12 @@ impl ConsensusEngine {
         let ca_initialized = store.get_ca_root()?.is_some();
         let (revision_tx, _) = watch::channel(meta.revision);
         let election_deadline = now + random_election_timeout(&config);
+        let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
+        let liveness = Arc::new(LivenessLeaseTable::new(leader_grace_ms));
+        if is_single {
+            liveness.on_become_leader(unix_now_ms());
+        }
+        let events = Arc::new(EventRing::new());
 
         let engine = Arc::new(Self {
             config,
@@ -99,6 +111,9 @@ impl ConsensusEngine {
                 ca_initialized,
             }),
             propose_lock: Mutex::new(()),
+            propose_queue: Mutex::new(ProposeQueue::default()),
+            liveness,
+            events,
             revision_tx,
             shutdown_signal: ShutdownSignal::new(),
             worker: Mutex::new(None),
@@ -147,6 +162,14 @@ impl ConsensusEngine {
 
     pub fn store(&self) -> &Arc<ControllerStore> {
         &self.store
+    }
+
+    pub fn liveness(&self) -> &Arc<LivenessLeaseTable> {
+        &self.liveness
+    }
+
+    pub fn events(&self) -> &Arc<EventRing> {
+        &self.events
     }
 
     pub(crate) fn tls(&self) -> &ControllerTlsMaterial {
@@ -234,6 +257,8 @@ impl ConsensusEngine {
         st.leader_id = leader_id;
         st.leader_addr = leader_addr;
         st.election_deadline = Instant::now() + random_election_timeout(&self.config);
+        drop(st);
+        self.liveness.on_step_down();
     }
 
     pub(super) fn step_down_quorum_lost(&self) {
@@ -242,6 +267,8 @@ impl ConsensusEngine {
         st.leader_id = None;
         st.leader_addr = None;
         st.election_deadline = Instant::now() + random_election_timeout(&self.config);
+        drop(st);
+        self.liveness.on_step_down();
     }
 }
 

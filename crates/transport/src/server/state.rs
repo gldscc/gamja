@@ -1,19 +1,20 @@
 //! Server handlers for `/v1/state` (`contracts::StateStore`, commands `50..=55`).
 
-use super::{ResponseBody, ServerState, limits, reply_error, work};
+use super::{
+    ResponseBody, ServerState, dispatch::RpcRequest, limits, limits::InboundBody, reply_error, work,
+};
 use crate::wire::{self, Encoder, state as state_wire};
 use bytes::Bytes;
 use contracts::{
     StateStore,
     state::{MAX_STATE_BYTES, MAX_STATE_KEY_BYTES},
 };
-use http_body_util::BodyExt;
-use hyper::{Request, Response, body::Incoming};
+use hyper::Response;
 use model::{Error, Result, io::Class};
 use std::sync::Arc;
 
 pub(super) async fn handle(
-    request: Request<Incoming>,
+    request: RpcRequest,
     store: Arc<dyn StateStore>,
     read_only: bool,
     state: Arc<ServerState>,
@@ -24,29 +25,24 @@ pub(super) async fn handle(
     let deadline = tokio::time::Instant::now() + state.config.request_timeout;
     let mut prefix = Vec::with_capacity(64);
     while prefix.len() < state_wire::REQUEST_HEADER_BYTES {
-        match tokio::time::timeout_at(deadline, body.frame()).await {
+        match tokio::time::timeout_at(deadline, body.next_chunk()).await {
             Err(_) => {
                 return reply_error(Error::OutcomeUnknown("RPC request body timed out".into()));
             }
             Ok(None) => {
                 return reply_error(Error::InvalidArgument("truncated state RPC header"));
             }
-            Ok(Some(Err(_))) => {
-                return reply_error(Error::InvalidArgument("incomplete state RPC body"));
+            Ok(Some(Err(err))) => {
+                return reply_error(err);
             }
-            Ok(Some(Ok(frame))) => match frame.into_data() {
-                Ok(data) => {
-                    if prefix.len() + data.len() > state_wire::MAX_APPLY_BODY_BYTES {
-                        return reply_error(Error::ResourceExhausted(
-                            "state RPC request exceeds limit".into(),
-                        ));
-                    }
-                    prefix.extend_from_slice(&data);
+            Ok(Some(Ok(data))) => {
+                if prefix.len() + data.len() > state_wire::MAX_APPLY_BODY_BYTES {
+                    return reply_error(Error::ResourceExhausted(
+                        "state RPC request exceeds limit".into(),
+                    ));
                 }
-                Err(_) => {
-                    return reply_error(Error::InvalidArgument("RPC trailers are unsupported"));
-                }
-            },
+                prefix.extend_from_slice(&data);
+            }
         }
     }
 
@@ -80,7 +76,7 @@ pub(super) async fn handle(
 
 async fn finish_body(
     mut prefix: Vec<u8>,
-    body: Incoming,
+    body: InboundBody,
     limit: usize,
     state: &ServerState,
 ) -> Result<Vec<u8>> {
@@ -96,7 +92,7 @@ async fn finish_body(
 
 async fn handle_load(
     prefix: Vec<u8>,
-    body: Incoming,
+    body: InboundBody,
     store: Arc<dyn StateStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -140,7 +136,7 @@ async fn handle_load(
 
 async fn handle_save(
     prefix: Bytes,
-    body: Incoming,
+    body: InboundBody,
     store: Arc<dyn StateStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -205,7 +201,7 @@ async fn handle_save(
 
 async fn handle_remove(
     prefix: Vec<u8>,
-    body: Incoming,
+    body: InboundBody,
     store: Arc<dyn StateStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -229,7 +225,7 @@ async fn handle_remove(
 
 async fn handle_list(
     prefix: Vec<u8>,
-    body: Incoming,
+    body: InboundBody,
     store: Arc<dyn StateStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -252,7 +248,7 @@ async fn handle_list(
 
 async fn handle_apply(
     prefix: Vec<u8>,
-    body: Incoming,
+    body: InboundBody,
     store: Arc<dyn StateStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -277,7 +273,7 @@ async fn handle_apply(
 
 async fn handle_read_inline(
     prefix: Vec<u8>,
-    body: Incoming,
+    body: InboundBody,
     store: Arc<dyn StateStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {

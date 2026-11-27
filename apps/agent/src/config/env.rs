@@ -137,6 +137,49 @@ impl AgentConfig {
                 Error::InvalidArgument("invalid GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS")
             })?;
         }
+        if let Some(v) = non_empty(&get, "GAMJA_SCRUB_INTERVAL_SECS") {
+            self.gc.scrub_interval_secs = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_SCRUB_INTERVAL_SECS"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_MEDIA_CLASS") {
+            self.storage.media_class = match v.to_ascii_lowercase().as_str() {
+                "nvme" => placement::MediaClass::Nvme,
+                "ssd" => placement::MediaClass::Ssd,
+                "hdd" => placement::MediaClass::Hdd,
+                _ => return Err(Error::InvalidArgument("invalid GAMJA_MEDIA_CLASS")),
+            };
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_NVME_SHARDS_PER_DISK") {
+            self.storage.nvme_shards_per_disk = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_NVME_SHARDS_PER_DISK"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_SSD_SHARDS_PER_DISK") {
+            self.storage.ssd_shards_per_disk = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_SSD_SHARDS_PER_DISK"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_MICROSTORE_ENABLED") {
+            self.storage.microstore_shards_enabled = parse_bool(&v)?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_ZONE") {
+            self.storage.zone = Some(v);
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_TIER_ROLE") {
+            self.storage.tier_role = Some(match v.to_ascii_lowercase().as_str() {
+                "hot" => placement::TierRole::Hot,
+                "cold" => placement::TierRole::Cold,
+                "hybrid" => placement::TierRole::Hybrid,
+                _ => return Err(Error::InvalidArgument("invalid GAMJA_TIER_ROLE")),
+            });
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_PRIMARY_AFFINITY") {
+            self.storage.primary_affinity = Some(
+                v.parse()
+                    .map_err(|_| Error::InvalidArgument("invalid GAMJA_PRIMARY_AFFINITY"))?,
+            );
+        }
         if let Some(v) = non_empty(&get, "GAMJA_EC_AUTO_SEAL_ENABLED") {
             self.ec.auto_seal_enabled = parse_bool(&v)?;
         }

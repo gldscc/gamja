@@ -60,9 +60,9 @@ impl QuorumReplica for ReplicationClient {
             ));
         }
         let (mut reader, content_length) = repl_wire::BatchRequestReader::new(batch)?;
-        let response = self.connection.post_body(
+        let response = self.connection.post_reader(
             repl_wire::PATH_QUORUM_REPLICATE,
-            ureq::SendBody::from_reader(&mut reader),
+            &mut reader,
             Some(content_length),
         )?;
         self.connection
@@ -83,7 +83,7 @@ impl QuorumReplica for ReplicationClient {
         let response = self
             .connection
             .post(repl_wire::PATH_QUORUM_FETCH, encoder.finish()?)?;
-        if !response.status().is_success() {
+        if !response.is_success() {
             return self.connection.decode(response, |_| {
                 Err(Error::Corruption(
                     "unexpected successful FetchLog error response".into(),
@@ -91,7 +91,7 @@ impl QuorumReplica for ReplicationClient {
             });
         }
         repl_wire::read_fetch_log_reply_stream(
-            response.into_body().into_reader(),
+            response.into_reader(),
             repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
         )
     }
@@ -129,7 +129,7 @@ impl ShardStore for ReplicationClient {
         let response = self
             .connection
             .post(repl_wire::PATH_SHARD_GET, encoder.finish()?)?;
-        if !response.status().is_success() {
+        if !response.is_success() {
             return self.connection.decode(response, |_| {
                 Err(Error::Corruption(
                     "unexpected successful GetShard error response".into(),
@@ -144,51 +144,45 @@ impl ShardStore for ReplicationClient {
         let mut received_payload = 0u64;
         let mut hasher = blake3::Hasher::new();
 
-        wire::stream::decode_bounded(
-            &mut response.into_body().into_reader(),
-            max_bytes,
-            |mut chunk| {
-                if meta_pos < repl_wire::SHARD_META_BYTES {
-                    let take = (repl_wire::SHARD_META_BYTES - meta_pos).min(chunk.len());
-                    meta_buf[meta_pos..meta_pos + take].copy_from_slice(&chunk[..take]);
-                    meta_pos += take;
-                    chunk = &chunk[take..];
-                    if meta_pos == repl_wire::SHARD_META_BYTES {
-                        let parsed = repl_wire::decode_shard_meta_bytes(&meta_buf)?;
-                        if parsed.key != key {
-                            return Err(Error::Corruption(
-                                "remote GetShard returned metadata for another key".into(),
-                            ));
-                        }
-                        if parsed.len > self.connection.max_stream_bytes() {
-                            return Err(Error::ResourceExhausted(
-                                "remote shard exceeds RPC client stream limit".into(),
-                            ));
-                        }
-                        meta = Some(parsed);
-                    }
-                }
-                if !chunk.is_empty() {
-                    let parsed = meta
-                        .as_ref()
-                        .expect("ShardMeta decoded before payload bytes");
-                    let next = received_payload
-                        .checked_add(chunk.len() as u64)
-                        .ok_or_else(|| {
-                            Error::Corruption("GetShard payload length overflow".into())
-                        })?;
-                    if next > parsed.len {
+        wire::stream::decode_bounded(&mut response.into_reader(), max_bytes, |mut chunk| {
+            if meta_pos < repl_wire::SHARD_META_BYTES {
+                let take = (repl_wire::SHARD_META_BYTES - meta_pos).min(chunk.len());
+                meta_buf[meta_pos..meta_pos + take].copy_from_slice(&chunk[..take]);
+                meta_pos += take;
+                chunk = &chunk[take..];
+                if meta_pos == repl_wire::SHARD_META_BYTES {
+                    let parsed = repl_wire::decode_shard_meta_bytes(&meta_buf)?;
+                    if parsed.key != key {
                         return Err(Error::Corruption(
-                            "remote GetShard payload exceeded ShardMeta length".into(),
+                            "remote GetShard returned metadata for another key".into(),
                         ));
                     }
-                    hasher.update(chunk);
-                    output.write_all(chunk)?;
-                    received_payload = next;
+                    if parsed.len > self.connection.max_stream_bytes() {
+                        return Err(Error::ResourceExhausted(
+                            "remote shard exceeds RPC client stream limit".into(),
+                        ));
+                    }
+                    meta = Some(parsed);
                 }
-                Ok(())
-            },
-        )?;
+            }
+            if !chunk.is_empty() {
+                let parsed = meta
+                    .as_ref()
+                    .expect("ShardMeta decoded before payload bytes");
+                let next = received_payload
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| Error::Corruption("GetShard payload length overflow".into()))?;
+                if next > parsed.len {
+                    return Err(Error::Corruption(
+                        "remote GetShard payload exceeded ShardMeta length".into(),
+                    ));
+                }
+                hasher.update(chunk);
+                output.write_all(chunk)?;
+                received_payload = next;
+            }
+            Ok(())
+        })?;
 
         let meta =
             meta.ok_or_else(|| Error::Corruption("remote GetShard ended before ShardMeta".into()))?;
@@ -231,7 +225,7 @@ impl ShardStore for ReplicationClient {
         let response = self
             .connection
             .post(repl_wire::PATH_SHARD_GET_RANGE, encoder.finish()?)?;
-        if !response.status().is_success() {
+        if !response.is_success() {
             return self.connection.decode(response, |_| {
                 Err(Error::Corruption(
                     "unexpected successful GetShardRange error response".into(),
@@ -244,46 +238,42 @@ impl ShardStore for ReplicationClient {
         let mut meta: Option<ShardMeta> = None;
         let mut received_payload = 0u64;
 
-        wire::stream::decode_bounded(
-            &mut response.into_body().into_reader(),
-            expected_total,
-            |mut chunk| {
-                if meta_pos < repl_wire::SHARD_META_BYTES {
-                    let take = (repl_wire::SHARD_META_BYTES - meta_pos).min(chunk.len());
-                    meta_buf[meta_pos..meta_pos + take].copy_from_slice(&chunk[..take]);
-                    meta_pos += take;
-                    chunk = &chunk[take..];
-                    if meta_pos == repl_wire::SHARD_META_BYTES {
-                        let parsed = repl_wire::decode_shard_meta_bytes(&meta_buf)?;
-                        if parsed.key != key
-                            || offset
-                                .checked_add(length)
-                                .is_none_or(|end| end > parsed.len)
-                        {
-                            return Err(Error::Corruption(
-                                "remote GetShardRange returned inconsistent ShardMeta".into(),
-                            ));
-                        }
-                        meta = Some(parsed);
-                    }
-                }
-                if !chunk.is_empty() {
-                    let next = received_payload
-                        .checked_add(chunk.len() as u64)
-                        .ok_or_else(|| {
-                            Error::Corruption("GetShardRange payload length overflow".into())
-                        })?;
-                    if next > length {
+        wire::stream::decode_bounded(&mut response.into_reader(), expected_total, |mut chunk| {
+            if meta_pos < repl_wire::SHARD_META_BYTES {
+                let take = (repl_wire::SHARD_META_BYTES - meta_pos).min(chunk.len());
+                meta_buf[meta_pos..meta_pos + take].copy_from_slice(&chunk[..take]);
+                meta_pos += take;
+                chunk = &chunk[take..];
+                if meta_pos == repl_wire::SHARD_META_BYTES {
+                    let parsed = repl_wire::decode_shard_meta_bytes(&meta_buf)?;
+                    if parsed.key != key
+                        || offset
+                            .checked_add(length)
+                            .is_none_or(|end| end > parsed.len)
+                    {
                         return Err(Error::Corruption(
-                            "remote GetShardRange exceeded requested length".into(),
+                            "remote GetShardRange returned inconsistent ShardMeta".into(),
                         ));
                     }
-                    output.write_all(chunk)?;
-                    received_payload = next;
+                    meta = Some(parsed);
                 }
-                Ok(())
-            },
-        )?;
+            }
+            if !chunk.is_empty() {
+                let next = received_payload
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| {
+                        Error::Corruption("GetShardRange payload length overflow".into())
+                    })?;
+                if next > length {
+                    return Err(Error::Corruption(
+                        "remote GetShardRange exceeded requested length".into(),
+                    ));
+                }
+                output.write_all(chunk)?;
+                received_payload = next;
+            }
+            Ok(())
+        })?;
 
         let meta = meta.ok_or_else(|| {
             Error::Corruption("remote GetShardRange ended before ShardMeta".into())

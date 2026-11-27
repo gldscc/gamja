@@ -7,11 +7,16 @@ use crate::{
     ca::{CaRootRecord, JoinTokenRecord},
 };
 use contracts::{
-    controller::{AgentRecord, AuditEntry, JoinTokenSummary, ReplicaGroupRecord},
+    agent::NodeState,
+    controller::{
+        AgentRecord, AuditEntry, ClusterMapEpoch, JoinTokenSummary, PlacementPolicyRecord,
+        ReplicaGroupRecord, TopologyDelta,
+    },
     replication::{ReplicaGroupId, ReplicaId},
     table::{PartitionDirectorySnapshot, PartitionId, TableId, TableSchema},
 };
 use model::{Error, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use transport::control::Placement;
 
 impl ControllerStore {
@@ -223,5 +228,134 @@ impl ControllerStore {
         Err(Error::OutcomeUnknown(
             "failed to allocate unique replica group ID".into(),
         ))
+    }
+
+    pub fn get_placement_policy(&self, policy_id: &str) -> Result<Option<PlacementPolicyRecord>> {
+        Ok(self
+            .snapshot
+            .load()
+            .placement_policies
+            .get(policy_id)
+            .cloned())
+    }
+
+    pub fn list_placement_policies(&self) -> Result<Vec<PlacementPolicyRecord>> {
+        Ok(self
+            .snapshot
+            .load()
+            .placement_policies
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    /// Wait-free incremental `TopologyDelta` lookup (or `requires_full_resync` + `ClusterMapEpoch`
+    /// fallback when `since_revision == 0` or `since_revision` fell out of the bounded ring).
+    pub fn watch_topology_delta(
+        &self,
+        since_revision: u64,
+        max_delta_entries: Option<usize>,
+        merged_agents: &[AgentRecord],
+    ) -> (u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>) {
+        let snap = self.snapshot.load();
+        let current_rev = snap.meta.revision;
+        let epoch = snap.meta.cluster_epoch.max(1);
+
+        if since_revision >= current_rev {
+            let empty_delta = TopologyDelta {
+                from_revision: current_rev,
+                to_revision: current_rev,
+                epoch,
+                ..TopologyDelta::default()
+            };
+            return (current_rev, epoch, Some(empty_delta), None);
+        }
+
+        let oldest_from = snap.delta_ring.front().map(|d| d.from_revision);
+        let ring_covers = since_revision > 0 && oldest_from.is_some_and(|f| since_revision >= f);
+
+        if ring_covers {
+            let cap = max_delta_entries.unwrap_or(usize::MAX).max(1);
+            let mut upserted_agents: BTreeMap<ReplicaId, AgentRecord> = BTreeMap::new();
+            let mut removed_agents: BTreeSet<ReplicaId> = BTreeSet::new();
+            let mut upserted_groups: BTreeMap<ReplicaGroupId, ReplicaGroupRecord> = BTreeMap::new();
+            let mut removed_groups: BTreeSet<ReplicaGroupId> = BTreeSet::new();
+            let mut unavailable_replicas: BTreeSet<ReplicaId> = BTreeSet::new();
+            let mut to_revision = since_revision;
+            let mut last_epoch = epoch;
+            let mut taken = 0usize;
+
+            let merged_map: BTreeMap<ReplicaId, &AgentRecord> =
+                merged_agents.iter().map(|a| (a.replica_id, a)).collect();
+
+            for d in &snap.delta_ring {
+                if d.to_revision <= since_revision {
+                    continue;
+                }
+                if taken >= cap {
+                    break;
+                }
+                taken += 1;
+                to_revision = d.to_revision;
+                last_epoch = d.epoch;
+                for rid in &d.removed_agents {
+                    upserted_agents.remove(rid);
+                    removed_agents.insert(*rid);
+                }
+                for a in &d.upserted_agents {
+                    removed_agents.remove(&a.replica_id);
+                    let rec = merged_map
+                        .get(&a.replica_id)
+                        .map_or_else(|| a.clone(), |m| (*m).clone());
+                    upserted_agents.insert(a.replica_id, rec);
+                }
+                for gid in &d.removed_groups {
+                    upserted_groups.remove(gid);
+                    removed_groups.insert(*gid);
+                }
+                for g in &d.upserted_groups {
+                    removed_groups.remove(&g.group_id);
+                    upserted_groups.insert(g.group_id, g.clone());
+                }
+                for rid in &d.unavailable_replicas {
+                    unavailable_replicas.insert(*rid);
+                }
+            }
+
+            let delta = TopologyDelta {
+                from_revision: since_revision,
+                to_revision,
+                epoch: last_epoch,
+                upserted_agents: upserted_agents.into_values().collect(),
+                removed_agents: removed_agents.into_iter().collect(),
+                upserted_groups: upserted_groups.into_values().collect(),
+                removed_groups: removed_groups.into_iter().collect(),
+                unavailable_replicas: unavailable_replicas.into_iter().collect(),
+                requires_full_resync: false,
+            };
+            return (to_revision, last_epoch, Some(delta), None);
+        }
+
+        // Ring overflow or initial since_revision == 0 -> full ClusterMapEpoch resync!
+        let unavailable_replicas: Vec<ReplicaId> = merged_agents
+            .iter()
+            .filter(|a| matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
+            .map(|a| a.replica_id)
+            .collect();
+        let full = ClusterMapEpoch {
+            epoch,
+            revision: current_rev,
+            min_term: epoch,
+            agents: merged_agents.to_vec(),
+            unavailable_replicas,
+        };
+        let overflow_delta = TopologyDelta {
+            from_revision: since_revision,
+            to_revision: current_rev,
+            epoch,
+            requires_full_resync: true,
+            ..TopologyDelta::default()
+        };
+        (current_rev, epoch, Some(overflow_delta), Some(full))
     }
 }

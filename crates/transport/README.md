@@ -26,7 +26,7 @@ Each bound service uses a configured bearer token of 32–256 printable, non-spa
 
 There is **no TLS in the plaintext loopback adapter** (`ServerConfig::loopback`). Bearer credentials and payload are plaintext on the connection and are restricted strictly to loopback addresses for local dev/tests; all cluster and non-loopback listeners require SPIFFE mTLS via `ServerConfig::mtls` (`AuthMode::MtlsPrincipal` is the default). This is service-to-service authentication, not per-user IAM or dataset authorization. A trusted service credential can invoke the entire bound port and must not be given directly to an untrusted S3/NFS client.
 
-Clients connect only to the configured numeric socket address. Environment proxies and redirects are disabled, avoiding forwarding credentials to a different host. Header parsing uses Hyper; clients use ureq with optional TLS/compression features disabled for this local/private-network protocol.
+Clients connect only to the configured numeric socket address. Environment proxies and redirects are disabled, avoiding forwarding credentials to a different host. `:7000` uses the `GJRPC01` 16-byte binary multiplexed mTLS protocol over QUIC TLS 1.3 with TCP mux fallback; `:7443` controller control-plane uses `hyper` + `tokio-rustls` HTTPS mTLS.
 
 ## Bounds and scheduling
 

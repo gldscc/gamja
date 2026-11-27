@@ -87,7 +87,13 @@ fn sample_agent(id: u8, role: ReplicaRole, group_id: Option<ReplicaGroupId>) -> 
             activity: StoreActivity::default(),
             rpc_addr: format!("127.0.0.1:700{id}"),
             metrics_addr: None,
+            in_flight_maintenance: Vec::new(),
         }),
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: Default::default(),
+        primary_affinity: None,
     }
 }
 
@@ -808,4 +814,89 @@ fn store_table_catalog_and_partition_directory_parity_and_epoch_fencing() {
         build_snapshot_from_db(&store.db, &guard.meta, &guard.log).expect("rebuild")
     };
     assert_eq!(*live_after, rebuilt_after);
+}
+
+#[test]
+fn batch_command_delta_ring_overflow_configurable_capacity_and_online_gc() {
+    let dir = tempdir().expect("tempdir");
+    let custom_cap = 16 * 1024 * 1024_u64;
+    let store = ControllerStore::open_with_capacity(
+        dir.path(),
+        ReplicaGroupId([1; 16]),
+        ReplicaId([1; 16]),
+        custom_cap,
+    )
+    .expect("open");
+    assert_eq!(store.state_capacity_bytes(), custom_cap);
+    store.set_max_delta_ring(3).expect("set ring");
+
+    // Apply a Batch command containing 4 agent registrations -> 1 catchup WAL sync + 1 KV tx.
+    let syncs_before = store.wal_sync_count();
+    let batch_cmd = ControllerCommand::Batch {
+        commands: (1..=4_u8)
+            .map(|i| ControllerCommand::UpsertAgent {
+                record: Box::new(sample_agent(i, ReplicaRole::Primary, None)),
+            })
+            .collect(),
+    };
+    let batch = store
+        .stage_leader_batch(AuthorityTerm(1), &batch_cmd)
+        .expect("stage");
+    let outcomes = store
+        .apply_committed_up_to(batch.last_order())
+        .expect("apply");
+    assert_eq!(outcomes.len(), 1);
+    match &outcomes[0].1 {
+        super::ApplyOutcome::Batch(items) => assert_eq!(items.len(), 4),
+        other => panic!("expected Batch outcome, got {other:?}"),
+    }
+    assert_eq!(store.wal_sync_count(), syncs_before + 1);
+
+    // Apply 3 more individual revisions so the bounded ring (max=3) drops oldest deltas.
+    for i in 5..=7_u8 {
+        apply_cmd(
+            &store,
+            ControllerCommand::UpsertAgent {
+                record: Box::new(sample_agent(i, ReplicaRole::Follower, None)),
+            },
+        );
+    }
+
+    let all_agents = store.list_agents().expect("agents");
+
+    // Requesting a recent revision in the ring returns incremental deltas.
+    let (_, _, delta_inc, full_inc) = store.watch_topology_delta(5, Some(100), &all_agents);
+    let delta_inc = delta_inc.expect("incremental delta");
+    assert!(!delta_inc.requires_full_resync);
+    assert!(full_inc.is_none());
+
+    // Requesting an old revision evicted from the 3-entry ring forces full ClusterMapEpoch resync.
+    let (_, _, delta_full, full) = store.watch_topology_delta(1, Some(100), &all_agents);
+    assert!(delta_full.expect("overflow delta").requires_full_resync);
+    assert_eq!(full.expect("full map").agents.len(), 7);
+
+    // Online GC deletes expired join tokens cleanly.
+    let expired_token = JoinTokenRecord {
+        token_id: [9; 16],
+        secret_hash: [8; 32],
+        role: PeerRole::Agent,
+        node_hint: Some("node-expired".into()),
+        created_by: "admin".into(),
+        created_at_ms: 500,
+        expires_at_ms: 1_000,
+        max_uses: 1,
+        used_count: 0,
+        revoked: false,
+    };
+    apply_cmd(
+        &store,
+        ControllerCommand::IssueJoinToken {
+            record: expired_token,
+            audit: sample_audit(500, "issue_token"),
+        },
+    );
+    assert!(store.get_join_token(&[9; 16]).expect("token").is_some());
+
+    apply_cmd(&store, ControllerCommand::GcExpiredState { now_ms: 2_000 });
+    assert!(store.get_join_token(&[9; 16]).expect("token").is_none());
 }

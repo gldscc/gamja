@@ -8,6 +8,7 @@ use crate::{
         encode_key,
     },
     error::{DynamoError, DynamoErrorMapper},
+    gateway::gateway_backend::is_partition_retryable_error,
 };
 use contracts::table::{
     AttributeType, AttributeValue, CompactVectorsReq, CompactVectorsResp, FilterExpr, KeyScalar,
@@ -16,7 +17,6 @@ use contracts::table::{
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
-use transport::is_partition_moved_error;
 
 /// Port exposing vector search + optional controller-backed compaction.
 pub trait VectorGatewayBackend: Send + Sync {
@@ -132,7 +132,7 @@ fn execute_vector_query(
         let port = vector_backend.vector_port_for_partition(schema.id, range.id)?;
         return match port.vector_query(req) {
             Ok(resp) => Ok(resp),
-            Err(err) if is_partition_moved_error(&err) => {
+            Err(err) if is_partition_retryable_error(&err) => {
                 let _ = executor.refresh_directory(schema.id)?;
                 let fresh = executor.route_key(schema.id, &pk_bytes)?;
                 let fresh_port = vector_backend.vector_port_for_partition(schema.id, fresh.id)?;

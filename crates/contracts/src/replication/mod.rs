@@ -16,8 +16,8 @@ mod quorum;
 mod reconcile;
 
 pub use erasure::{
-    ErasureScheme, ShardDigest, ShardKey, ShardMeta, ShardPlacement, ShardStore, StripeManifest,
-    StripeState,
+    AutoSchemeResolution, ErasurePolicy, ErasureScheme, ShardDigest, ShardKey, ShardMeta,
+    ShardPlacement, ShardStore, StripeManifest, StripeState, resolve_auto_erasure_scheme,
 };
 pub use quorum::{
     FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
@@ -470,6 +470,149 @@ mod tests {
         assert!(!policy.exceeds_unhealthy_ratio(5, 16));
         assert!(policy.exceeds_unhealthy_ratio(6, 16));
         assert!(!policy.exceeds_unhealthy_ratio(0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn auto_erasure_policy_covers_all_bands_disk_ec_downgrade_guard_and_manual() -> Result<()> {
+        // D = 1 without single-node disk EC -> tier1=1, tier2=None
+        let r1 = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 1, 4, false, None);
+        assert_eq!(r1.tier1_replicas, 1);
+        assert_eq!(r1.tier2_scheme, None);
+        assert!(!r1.single_node_disk_ec);
+        assert!(r1.upgrade_blocked_reason.is_none());
+        assert!(r1.next_upgrade_hint.contains("2 more"));
+
+        // D = 1 with single-node disk EC: 3 disks -> skip EC; 4 disks -> RS(2,1); 6 disks -> RS(4,2)
+        let r1_3disks = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 1, 3, true, None);
+        assert_eq!(r1_3disks.tier2_scheme, None);
+        assert!(!r1_3disks.single_node_disk_ec);
+
+        let r1_4disks = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 1, 4, true, None);
+        assert_eq!(r1_4disks.tier1_replicas, 1);
+        assert_eq!(r1_4disks.tier2_scheme, Some(ErasureScheme::RS_2_1));
+        assert!(r1_4disks.single_node_disk_ec);
+
+        let r1_6disks = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 1, 6, true, None);
+        assert_eq!(r1_6disks.tier1_replicas, 1);
+        assert_eq!(r1_6disks.tier2_scheme, Some(ErasureScheme::RS_4_2));
+        assert!(r1_6disks.single_node_disk_ec);
+
+        // D = 2 -> tier1=2, tier2=None
+        let r2 = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 2, 8, true, None);
+        assert_eq!(r2.tier1_replicas, 2);
+        assert_eq!(r2.tier2_scheme, None);
+        assert!(!r2.single_node_disk_ec);
+        assert!(r2.next_upgrade_hint.contains("1 more"));
+
+        // D = 3..=5 -> tier1=3, RS(2,1)
+        for nodes in [3, 5] {
+            let res = resolve_auto_erasure_scheme(ErasurePolicy::Auto, nodes, 1, false, None);
+            assert_eq!(res.tier1_replicas, 3);
+            assert_eq!(res.tier2_scheme, Some(ErasureScheme::RS_2_1));
+            assert!(!res.single_node_disk_ec);
+            assert!(res.upgrade_blocked_reason.is_none());
+            assert!(res.next_upgrade_hint.contains("RS(4,2)"));
+        }
+
+        // D = 6..=9 -> tier1=3, RS(4,2)
+        for nodes in [6, 9] {
+            let res = resolve_auto_erasure_scheme(
+                ErasurePolicy::Auto,
+                nodes,
+                1,
+                false,
+                Some(ErasureScheme::RS_2_1),
+            );
+            assert_eq!(res.tier1_replicas, 3);
+            assert_eq!(res.tier2_scheme, Some(ErasureScheme::RS_4_2));
+            assert!(res.upgrade_blocked_reason.is_none());
+            assert!(res.next_upgrade_hint.contains("RS(8,2)"));
+        }
+
+        // D = 10..=15 -> tier1=3, RS(8,2)
+        for nodes in [10, 15] {
+            let res = resolve_auto_erasure_scheme(
+                ErasurePolicy::Auto,
+                nodes,
+                1,
+                false,
+                Some(ErasureScheme::RS_4_2),
+            );
+            assert_eq!(res.tier1_replicas, 3);
+            assert_eq!(res.tier2_scheme, Some(ErasureScheme::RS_8_2));
+            assert!(res.upgrade_blocked_reason.is_none());
+            assert!(res.next_upgrade_hint.contains("LRC(12,2,2)"));
+        }
+
+        // D >= 16 -> tier1=3, LRC(12,2,2)
+        for nodes in [16, 64] {
+            let res = resolve_auto_erasure_scheme(
+                ErasurePolicy::Auto,
+                nodes,
+                1,
+                false,
+                Some(ErasureScheme::RS_8_2),
+            );
+            assert_eq!(res.tier1_replicas, 3);
+            assert_eq!(res.tier2_scheme, Some(ErasureScheme::LRC_12_2_2));
+            assert!(res.upgrade_blocked_reason.is_none());
+        }
+
+        // Fail-closed downgrade guard: never silently downgrade durability!
+        let blocked_rs42_to_21 = resolve_auto_erasure_scheme(
+            ErasurePolicy::Auto,
+            4,
+            1,
+            false,
+            Some(ErasureScheme::RS_4_2),
+        );
+        assert_eq!(blocked_rs42_to_21.tier2_scheme, None);
+        assert!(blocked_rs42_to_21.upgrade_blocked_reason.is_some());
+
+        let blocked_lrc_to_rs82 = resolve_auto_erasure_scheme(
+            ErasurePolicy::Auto,
+            12,
+            1,
+            false,
+            Some(ErasureScheme::LRC_12_2_2),
+        );
+        assert_eq!(blocked_lrc_to_rs82.tier2_scheme, None);
+        assert!(blocked_lrc_to_rs82.upgrade_blocked_reason.is_some());
+
+        let blocked_rs21_to_none = resolve_auto_erasure_scheme(
+            ErasurePolicy::Auto,
+            2,
+            1,
+            false,
+            Some(ErasureScheme::RS_2_1),
+        );
+        assert_eq!(blocked_rs21_to_none.tier2_scheme, None);
+        assert!(blocked_rs21_to_none.upgrade_blocked_reason.is_some());
+
+        // Manual override + serde roundtrip
+        let manual = resolve_auto_erasure_scheme(
+            ErasurePolicy::Manual(ErasureScheme::RS_4_2),
+            3,
+            1,
+            false,
+            None,
+        );
+        assert_eq!(manual.tier1_replicas, 3);
+        assert_eq!(manual.tier2_scheme, Some(ErasureScheme::RS_4_2));
+        assert!(manual.upgrade_blocked_reason.is_none());
+
+        let auto_json = serde_json::to_string(&ErasurePolicy::default()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ErasurePolicy>(&auto_json).unwrap(),
+            ErasurePolicy::Auto
+        );
+        let manual_json =
+            serde_json::to_string(&ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ErasurePolicy>(&manual_json).unwrap(),
+            ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2)
+        );
         Ok(())
     }
 }

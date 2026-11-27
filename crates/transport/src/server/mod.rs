@@ -4,7 +4,7 @@ mod blob;
 mod block;
 mod catalog;
 mod config;
-mod dispatch;
+pub(crate) mod dispatch;
 mod files;
 pub(crate) mod limits;
 mod listener;

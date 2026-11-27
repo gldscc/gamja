@@ -1,6 +1,9 @@
 //! Multi-partition Two-Phase Commit (2PC) coordinator for `TransactWriteItems`.
 
-use crate::error::{CancellationReason, DynamoError, DynamoErrorMapper};
+use crate::{
+    error::{CancellationReason, DynamoError, DynamoErrorMapper},
+    gateway::gateway_backend::is_partition_retryable_error,
+};
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PartitionDirectorySnapshot, PartitionId, PartitionRange,
     PrepareTransactReq, TableId, TableKey, TablePort, TableSchema, TransactId, TransactWriteAction,
@@ -16,7 +19,6 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use transport::is_partition_moved_error;
 
 const MAX_TOKEN_CACHE: usize = 4096;
 
@@ -174,7 +176,7 @@ impl TransactCoordinator {
             let first = &resolved[0];
             match first.port.transact_write(req) {
                 Ok(resp) => return Ok(resp),
-                Err(err) if is_partition_moved_error(&err) => {
+                Err(err) if is_partition_retryable_error(&err) => {
                     return Err(ExecOutcome::PartitionMoved(vec![first.table_id]));
                 }
                 Err(err) => {
@@ -213,7 +215,7 @@ impl TransactCoordinator {
                         "Transaction item prepare returned false",
                     )));
                 }
-                Err(err) if is_partition_moved_error(&err) => {
+                Err(err) if is_partition_retryable_error(&err) => {
                     abort_prepared(&prepared);
                     let tables: Vec<TableId> = resolved
                         .iter()

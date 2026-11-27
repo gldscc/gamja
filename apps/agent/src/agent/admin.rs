@@ -1,16 +1,18 @@
+use super::maintenance::ActiveMaintenanceTracker;
 use crate::{config::encode_hex, lifecycle::ReplicationCluster};
 use contracts::{
     agent::{
         AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
         DeviceOpRequest, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, IoTelemetryCounters,
-        NodeState, NodeStateRequest, OnlineGcReport, OnlineGcRequest, PromoteTermReply,
-        PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply, StepDownRequest,
-        StoreActivity,
+        MaintenanceKind, NodeState, NodeStateRequest, OnlineGcReport, OnlineGcRequest,
+        PromoteTermReply, PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply,
+        StepDownRequest, StoreActivity,
     },
     replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
 };
 use model::{Error, Result};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -23,10 +25,16 @@ pub struct AgentAdminService {
     pub(super) rack: String,
     pub(super) replica_id: ReplicaId,
     pub(super) pool_id_hex: String,
+    pub(super) zone: Option<String>,
+    pub(super) media_class: Option<String>,
+    pub(super) tier_role: Option<String>,
+    pub(super) labels: BTreeMap<String, String>,
+    pub(super) primary_affinity: Option<u8>,
     pub(super) pool: Arc<pool::approval::Owner>,
     pub(super) store: Arc<volume::Store>,
     pub(super) online_gc: Arc<pool::gc::OnlineGcEngine>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
+    pub(super) maintenance: Arc<ActiveMaintenanceTracker>,
     pub(super) join_candidates: Vec<PathBuf>,
     pub(super) started: Instant,
     pub(super) node_state: RwLock<NodeState>,
@@ -44,7 +52,11 @@ impl AgentAdminService {
         *self.metrics_addr.write().unwrap_or_else(|e| e.into_inner()) = addr;
     }
 
-    fn wake_heartbeat(&self) {
+    pub(super) fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub(super) fn wake_heartbeat(&self) {
         self.heartbeat_wake.wake();
     }
 
@@ -59,6 +71,21 @@ impl AgentAdminService {
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
         self.online_gc.snapshot()
+    }
+
+    pub(super) fn build_heartbeat_request(
+        &self,
+        status: AgentStatus,
+    ) -> contracts::controller::HeartbeatRequest {
+        contracts::controller::HeartbeatRequest {
+            in_flight_maintenance: status.in_flight_maintenance.clone(),
+            status,
+            zone: self.zone.clone(),
+            media_class: self.media_class.clone(),
+            tier_role: self.tier_role.clone(),
+            labels: self.labels.clone(),
+            primary_affinity: self.primary_affinity,
+        }
     }
 
     fn build_telemetry(&self) -> Result<AgentTelemetry> {
@@ -200,6 +227,7 @@ impl AgentAdminService {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            in_flight_maintenance: self.maintenance.snapshot(),
         };
         let io = IoTelemetryCounters {
             reads: io_raw.reads,
@@ -235,6 +263,7 @@ impl AgentAdmin for AgentAdminService {
         if self.store.is_fenced() {
             return Err(Error::Conflict("storage store is fenced".into()));
         }
+        let _maint = (!request.dry_run).then(|| self.maintenance.enter(MaintenanceKind::OnlineGc));
         self.online_gc.run_once(request)
     }
 

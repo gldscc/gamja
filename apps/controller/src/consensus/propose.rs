@@ -1,7 +1,7 @@
 use super::{
     ConsensusEngine,
     peers::{PeerReplicateResult, replicate_to_single_peer},
-    types::{ConsensusRole, PeerProgress, ProposeError},
+    types::{ConsensusRole, PeerProgress, PendingProposal, ProposeError},
 };
 use crate::{
     ca::CaRootRecord,
@@ -9,13 +9,35 @@ use crate::{
 };
 use contracts::{
     controller::LeaderRedirect,
-    replication::{AuthorityTerm, ReplicatedBatch},
+    replication::{AuthorityTerm, ReplicaId, ReplicatedBatch},
 };
 use model::{Error, Result};
 use std::{
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
+
+const MAX_GROUP_COMMIT_COMMANDS: usize = 32;
+const GROUP_COMMIT_COALESCE_WINDOW: Duration = Duration::from_micros(250);
+
+struct FlusherGuard<'a> {
+    engine: &'a ConsensusEngine,
+    armed: bool,
+}
+
+impl Drop for FlusherGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut q = self
+                .engine
+                .propose_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.flushing = false;
+        }
+    }
+}
 
 impl ConsensusEngine {
     /// Ensure this node is currently Leader (and CA is bootstrapped); else return `ProposeError::NotLeader`.
@@ -56,14 +78,159 @@ impl ConsensusEngine {
         Ok(AuthorityTerm(term))
     }
 
-    /// Propose a deterministic `ControllerCommand` through quorum replication (`>= q` durable fsyncs)
-    /// before committing locally to `kv::Database` and returning its `ApplyOutcome`.
+    /// Ensure this controller (Leader or healthy Follower) has an active quorum lease
+    /// so read-only discovery, topology, partition directories, and `/v1/ctrl/watch-delta`
+    /// can be served directly from wait-free `ArcSwap<ControllerReadSnapshot>`.
+    pub fn require_readable_quorum(
+        &self,
+    ) -> std::result::Result<(AuthorityTerm, ReplicaId, String), ProposeError> {
+        if self.config.peers.is_empty() {
+            let term = AuthorityTerm(
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .current_term,
+            );
+            return Ok((
+                term,
+                self.config.replica_id,
+                self.config.advertise_addr.clone(),
+            ));
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.role {
+            ConsensusRole::Leader => {
+                if st.last_quorum_ack.elapsed()
+                    > Duration::from_millis(self.config.election_timeout_min_ms)
+                {
+                    drop(st);
+                    self.step_down_quorum_lost();
+                    return Err(ProposeError::NoQuorum(
+                        "controller leader lost quorum lease".into(),
+                    ));
+                }
+                Ok((
+                    AuthorityTerm(st.current_term),
+                    self.config.replica_id,
+                    self.config.advertise_addr.clone(),
+                ))
+            }
+            ConsensusRole::Follower => {
+                let lease_window = Duration::from_millis(self.config.election_timeout_max_ms);
+                if let (Some(lid), Some(laddr)) = (st.leader_id, st.leader_addr.clone())
+                    && st.last_leader_contact.elapsed() <= lease_window
+                {
+                    Ok((AuthorityTerm(st.current_term), lid, laddr))
+                } else {
+                    Err(ProposeError::NoQuorum(
+                        "controller follower lacks active leader quorum lease".into(),
+                    ))
+                }
+            }
+            ConsensusRole::Candidate => Err(ProposeError::NoQuorum(
+                "controller leader election in progress".into(),
+            )),
+        }
+    }
+
+    /// Propose a deterministic `ControllerCommand` through the Leader Group-Commit waiter queue,
+    /// coalescing concurrent callers into a single batched Raft replication + single `fsync`.
     pub fn propose(
         &self,
         command: ControllerCommand,
     ) -> std::result::Result<ApplyOutcome, ProposeError> {
-        let _guard = self.propose_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.propose_locked(command)
+        if !self.is_leader() {
+            return Err(ProposeError::NotLeader(
+                self.leader_redirect("not leader; follow leader_addr"),
+            ));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let become_flusher = {
+            let mut q = self.propose_queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.pending.push_back(PendingProposal { command, tx });
+            if !q.flushing {
+                q.flushing = true;
+                true
+            } else {
+                false
+            }
+        };
+        if become_flusher {
+            self.run_group_commit_flusher();
+        }
+        rx.recv().unwrap_or_else(|_| {
+            Err(ProposeError::NoQuorum(
+                "controller group-commit waiter channel dropped".into(),
+            ))
+        })
+    }
+
+    fn run_group_commit_flusher(&self) {
+        let mut guard = FlusherGuard {
+            engine: self,
+            armed: true,
+        };
+        loop {
+            let should_linger = {
+                let q = self.propose_queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.pending.len() == 1 && !self.shutdown_signal.is_stopped()
+            };
+            if should_linger {
+                thread::sleep(GROUP_COMMIT_COALESCE_WINDOW);
+            }
+
+            let batch_items: Vec<PendingProposal> = {
+                let mut q = self.propose_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.pending.is_empty() {
+                    q.flushing = false;
+                    guard.armed = false;
+                    return;
+                }
+                let take = q.pending.len().min(MAX_GROUP_COMMIT_COMMANDS);
+                q.pending.drain(..take).collect()
+            };
+
+            let mut cmds = Vec::with_capacity(batch_items.len());
+            let mut waiters = Vec::with_capacity(batch_items.len());
+            for item in batch_items {
+                cmds.push(item.command);
+                waiters.push(item.tx);
+            }
+            let single = cmds.len() == 1;
+            let proposal = if single {
+                cmds.into_iter().next().expect("non-empty batch")
+            } else {
+                ControllerCommand::Batch { commands: cmds }
+            };
+
+            let result = {
+                let _lock = self.propose_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.propose_locked(proposal)
+            };
+
+            match result {
+                Ok(ApplyOutcome::Batch(outcomes)) if !single => {
+                    let mut out_iter = outcomes.into_iter();
+                    for tx in waiters {
+                        let res = out_iter.next().unwrap_or(ApplyOutcome::Ok {
+                            revision: self.store.raft_meta().revision,
+                            audit: None,
+                        });
+                        let _ = tx.send(Ok(res));
+                    }
+                }
+                Ok(outcome) => {
+                    for tx in waiters {
+                        let _ = tx.send(Ok(outcome.clone()));
+                    }
+                }
+                Err(err) => {
+                    for tx in waiters {
+                        let _ = tx.send(Err(clone_propose_error(&err)));
+                    }
+                }
+            }
+        }
     }
 
     fn propose_locked(
@@ -104,9 +271,7 @@ impl ConsensusEngine {
         let outcomes = self.store.apply_committed_up_to(target_order)?;
         let meta = self.store.raft_meta();
         let _ = self.revision_tx.send(meta.revision);
-        if matches!(command, ControllerCommand::InitCa { .. })
-            && self.store.get_ca_root()?.is_some()
-        {
+        if self.store.get_ca_root()?.is_some() {
             self.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -227,5 +392,22 @@ impl ConsensusEngine {
                 "controller quorum unavailable ({acks}/{quorum} replicas acknowledged)"
             )))
         }
+    }
+}
+
+fn clone_propose_error(err: &ProposeError) -> ProposeError {
+    match err {
+        ProposeError::NotLeader(r) => ProposeError::NotLeader(r.clone()),
+        ProposeError::NoQuorum(m) => ProposeError::NoQuorum(m.clone()),
+        ProposeError::Other(e) => ProposeError::Other(match e {
+            Error::NotFound => Error::NotFound,
+            Error::Unauthorized => Error::Unauthorized,
+            Error::Conflict(m) => Error::Conflict(m.clone()),
+            Error::ResourceExhausted(m) => Error::ResourceExhausted(m.clone()),
+            Error::OutcomeUnknown(m) => Error::OutcomeUnknown(m.clone()),
+            Error::Corruption(m) => Error::Corruption(m.clone()),
+            Error::InvalidArgument(m) => Error::InvalidArgument(m),
+            other => Error::Backend(Box::new(std::io::Error::other(other.to_string()))),
+        }),
     }
 }

@@ -11,6 +11,7 @@ pub use cold_tier::{InMemoryManifestStore, PoolColdVectorTier};
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
 pub use workers::{GsiRecordSink, NoopGsiRecordSink};
 
+use crate::agent::ActiveMaintenanceTracker;
 use contracts::{
     replication::ReplicaGroupId,
     table::{
@@ -68,6 +69,7 @@ pub struct TableRuntime {
     pub(crate) metrics: Arc<TableRuntimeMetrics>,
     pub(crate) config: TableRuntimeConfig,
     pub(crate) gsi_sink: Arc<dyn GsiRecordSink>,
+    pub(crate) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
 }
 
 impl TableRuntime {
@@ -87,6 +89,16 @@ impl TableRuntime {
         config: TableRuntimeConfig,
         gsi_sink: Arc<dyn GsiRecordSink>,
     ) -> Result<Arc<Self>> {
+        Self::open_with_maintenance(store, runtime, config, gsi_sink, None)
+    }
+
+    pub fn open_with_maintenance(
+        store: Arc<Store>,
+        runtime: Arc<Runtime>,
+        config: TableRuntimeConfig,
+        gsi_sink: Arc<dyn GsiRecordSink>,
+        maintenance: Option<Arc<ActiveMaintenanceTracker>>,
+    ) -> Result<Arc<Self>> {
         config.partition_id.validate()?;
         config.group_id.validate()?;
         let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
@@ -101,6 +113,7 @@ impl TableRuntime {
             metrics,
             config,
             gsi_sink,
+            maintenance,
         }))
     }
 

@@ -1,15 +1,15 @@
-//! HA `gamja-controller`-driven Tier 1 RPO=0 Auto-Failover Reconciler,
-//! strict sub-quorum fail-closed guard, and manual emergency break-glass `force-recover`.
+//! 1-Commit `ClusterMapEpoch` Failover (`E -> E+1`, `min_term = E+1`),
+//! async promotion audit recording (`POST /v1/ctrl/promotion-audit`),
+//! and manual emergency break-glass `force-recover` (`POST /v1/ctrl/admin/force-recover`).
 //!
-//! Runs exclusively on the active controller leader. Monitors every `ReplicaGroupRecord`
-//! against recent `AgentRecord` heartbeats, probes surviving replicas live over mTLS `:7000`,
-//! enforces strict majority quorum (`members.len() / 2 + 1`), commits monotonic `AuthorityTerm`
-//! bumps with immutable BLAKE3 audit entries, promotes the strictly highest-log survivor via
-//! `AgentAdmin::promote_term` (`ReadFence` + `FetchLog`), and immediately updates discovery
-//! roles/revision so stateless gateways re-route to the new Primary.
+//! Runs exclusively on the active controller leader. Instead of probing every group one-by-one,
+//! `reconcile_once` respects `leader_grace_window` (`2 * heartbeat_interval`), detects agents
+//! unreachable beyond `failover_grace_ms`, and commits ONE `ControllerCommand::AdvanceClusterEpoch`
+//! to Raft so all affected surviving agents perform parallel RPO=0 quorum self-promotion.
 
 use crate::{
     admin_proxy::{build_agent_client_with_timeout, parse_agent_addr},
+    api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
     store::{AgentRoleUpdate, ControllerCommand},
@@ -19,12 +19,14 @@ use contracts::{
     controller::{
         AgentRecord, ForceRecoverReply, ForceRecoverRequest, PeerRole, ReplicaGroupRecord,
     },
+    events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole, quorum_size},
 };
 use model::{ChunkId, Error, Result};
-use std::{cmp::Reverse, collections::BTreeMap, sync::Arc, thread, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, thread, time::Duration};
 use transport::{
-    SupervisedWorker,
+    ControllerHttpResponse, SupervisedWorker,
+    control::{PromotionAuditReply, PromotionAuditRequest},
     pki::{PeerPrincipal, unix_now_ms},
 };
 
@@ -37,13 +39,13 @@ struct ProbedMember {
     status: AgentStatus,
 }
 
-/// Background Tier 1 auto-failover reconciler hosted by [`crate::ControllerNode`].
+/// Background 1-commit epoch failover detector hosted by [`crate::ControllerNode`].
 pub struct FailoverReconciler {
     worker: Option<SupervisedWorker>,
 }
 
 impl FailoverReconciler {
-    /// Start the leader-gated background Tier 1 failover reconciler thread.
+    /// Start the leader-gated background failover detector thread.
     /// When `failover_grace_ms == 0`, automatic failover is disabled (manual ops still work).
     pub fn start(consensus: Arc<ConsensusEngine>) -> Result<Self> {
         if consensus.config().failover_grace_ms == 0 {
@@ -55,7 +57,7 @@ impl FailoverReconciler {
             SupervisedWorker::spawn(format!("gamja-ctrl-failover-{node_id}"), move |signal| {
                 while signal.wait_interval(interval) {
                     if let Err(err) = reconcile_once(&consensus) {
-                        eprintln!("gamja-controller: Tier 1 failover check skipped: {err}");
+                        eprintln!("gamja-controller: epoch failover check skipped: {err}");
                     }
                 }
                 Ok(())
@@ -78,8 +80,8 @@ impl Drop for FailoverReconciler {
     }
 }
 
-/// Run one deterministic Tier 1 failover reconciliation pass across all tracked replica groups.
-/// No-op when this controller is not the active quorum leader.
+/// Run one 1-commit `ClusterMapEpoch` (`E -> E+1`) failover detection pass.
+/// No-op when not leader, inside `leader_grace_window`, or when `failover_grace_ms == 0`.
 pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
     if !consensus.is_leader() || !consensus.has_active_quorum() {
         return Ok(());
@@ -88,127 +90,105 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
     if grace_ms == 0 {
         return Ok(());
     }
-    let groups = consensus.store().list_replica_groups()?;
-    if groups.is_empty() {
+    // Enforce leader_grace_window (2 * heartbeat_interval) so newly elected leaders rebuild
+    // LivenessLeaseTable from re-heartbeats with 0 false failovers.
+    if consensus.liveness().in_leader_grace_window() {
         return Ok(());
     }
-    let agents_vec = consensus.store().list_agents()?;
-    let agents: BTreeMap<ReplicaId, AgentRecord> = agents_vec
-        .into_iter()
-        .map(|rec| (rec.replica_id, rec))
-        .collect();
-    let now_ms = unix_now_ms();
 
+    let store = consensus.store();
+    let groups = store.list_replica_groups()?;
+    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    if agents.is_empty() {
+        return Ok(());
+    }
+
+    let now_ms = unix_now_ms();
+    let mut failed_agents: Vec<ReplicaId> = agents
+        .iter()
+        .filter(|a| !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
+        .filter(|a| {
+            let eff_hb = consensus
+                .liveness()
+                .effective_heartbeat_ms(a.replica_id, a.last_heartbeat_ms);
+            now_ms.saturating_sub(eff_hb) > grace_ms
+        })
+        .map(|a| a.replica_id)
+        .collect();
+    failed_agents.sort();
+    failed_agents.dedup();
+
+    if !failed_agents.is_empty() {
+        let prev_epoch = store.raft_meta().cluster_epoch.max(1);
+        let audit = AuditInput {
+            timestamp_ms: now_ms,
+            actor: consensus.config().node_id.clone(),
+            actor_role: PeerRole::Controller,
+            action: "cluster_epoch_advance".into(),
+            target: format!("epoch:{}->{}", prev_epoch, prev_epoch + 1),
+            confirmation_digest: None,
+            outcome: "ok".into(),
+            detail: format!(
+                "1-commit epoch advance E={}->{} min_term={} failed_agents={} affected_groups={}",
+                prev_epoch,
+                prev_epoch + 1,
+                prev_epoch + 1,
+                failed_agents.len(),
+                groups.len()
+            ),
+        };
+        let commit = consensus.propose(ControllerCommand::AdvanceClusterEpoch {
+            failed_agents: failed_agents.clone(),
+            reason: format!("heartbeat timeout > {grace_ms}ms"),
+            now_ms,
+            audit,
+        });
+        match commit {
+            Ok(outcome) => {
+                let (revision, _) = outcome.into_result()?;
+                let new_epoch = store.raft_meta().cluster_epoch.max(1);
+                consensus.events().emit(CloudEvent::new(
+                    format!("epoch-{new_epoch}-{now_ms}"),
+                    format!("gamja-controller/{}", consensus.config().node_id),
+                    "cluster.epoch_advanced",
+                    now_ms,
+                    format!("epoch-{new_epoch}"),
+                    EventSeverity::Warning,
+                    serde_json::json!({
+                        "prev_epoch": prev_epoch,
+                        "new_epoch": new_epoch,
+                        "min_term": new_epoch,
+                        "revision": revision,
+                        "failed_agents": failed_agents.len(),
+                    }),
+                ));
+            }
+            Err(ProposeError::NotLeader(_) | ProposeError::NoQuorum(_)) => return Ok(()),
+            Err(ProposeError::Other(e)) => return Err(e),
+        }
+        return Ok(());
+    }
+
+    // Check if any previously sub-quorum fail-closed group now has >= quorum healthy members.
+    let healthy_map: BTreeMap<ReplicaId, &AgentRecord> = agents
+        .iter()
+        .filter(|a| !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
+        .map(|a| (a.replica_id, a))
+        .collect();
     for group in groups {
-        if group.members.len() <= 1 {
+        if !group.sub_quorum_fail_closed || group.members.len() <= 1 {
             continue;
         }
-        if let Err(err) = reconcile_group(consensus, &group, &agents, now_ms, grace_ms) {
-            eprintln!(
-                "gamja-controller: failover reconciliation for group {} failed: {err}",
-                group.group_id
-            );
-        }
-    }
-    Ok(())
-}
-
-fn reconcile_group(
-    consensus: &ConsensusEngine,
-    group: &ReplicaGroupRecord,
-    agents: &BTreeMap<ReplicaId, AgentRecord>,
-    now_ms: u64,
-    grace_ms: u64,
-) -> Result<()> {
-    if group.members.len() <= 1 {
-        return Ok(());
-    }
-    let quorum = quorum_size(group.members.len());
-    let leader_agent = agents.get(&group.leader_replica);
-    let leader_unhealthy = match leader_agent {
-        None => true,
-        Some(a) => {
-            matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance)
-                || a.role != ReplicaRole::Primary
-                || now_ms.saturating_sub(a.last_heartbeat_ms) > grace_ms
-        }
-    };
-    let fresh_healthy_count = group
-        .members
-        .iter()
-        .filter(|id| {
-            agents.get(id).is_some_and(|a| {
-                !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance)
-                    && now_ms.saturating_sub(a.last_heartbeat_ms) <= grace_ms
-            })
-        })
-        .count();
-
-    if !leader_unhealthy && fresh_healthy_count >= quorum && !group.sub_quorum_fail_closed {
-        return Ok(());
-    }
-
-    // Live-probe every group member over mTLS :7000 to verify real reachability & (term, order).
-    let (probed, unreachable_or_fenced) = probe_group_members(consensus, group, agents);
-    if probed
-        .iter()
-        .any(|p| p.status.role == ReplicaRole::Standalone)
-    {
-        return Ok(());
-    }
-
-    // STRICT SUB-QUORUM SAFETY: NEVER auto-promote when reachable < quorum!
-    if probed.len() < quorum {
-        if !group.sub_quorum_fail_closed {
-            let mut blocked_group = group.clone();
-            blocked_group.sub_quorum_fail_closed = true;
-            let agent_updates: Vec<AgentRoleUpdate> = unreachable_or_fenced
-                .iter()
-                .filter_map(|id| {
-                    let rec = agents.get(id)?;
-                    Some(AgentRoleUpdate {
-                        replica_id: *id,
-                        role: rec.role,
-                        node_state: Some(NodeState::Fenced),
-                        term: None,
-                        durable_order: None,
-                        heartbeat_ms: None,
-                    })
-                })
-                .collect();
-            let audit = AuditInput {
-                timestamp_ms: now_ms,
-                actor: consensus.config().node_id.clone(),
-                actor_role: PeerRole::Controller,
-                action: "auto_failover_blocked_subquorum".into(),
-                target: group.group_id.to_hex(),
-                confirmation_digest: None,
-                outcome: "blocked".into(),
-                detail: format!(
-                    "reachable={}/{} quorum={} leader={}; fail-closed awaiting quorum or manual force-recover",
-                    probed.len(),
-                    group.members.len(),
-                    quorum,
-                    group.leader_replica
-                ),
-            };
-            let _ = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-                group_update: Some(blocked_group),
-                agent_updates,
-                audit: Some(audit),
-            });
-        }
-        return Ok(());
-    }
-
-    // Quorum is reachable! If current Primary is live and healthy at >= group.term, do not demote.
-    let leader_live_healthy = probed.iter().any(|p| {
-        p.replica_id == group.leader_replica
-            && p.status.role == ReplicaRole::Primary
-            && p.status.last_term >= group.term
-    });
-    if leader_live_healthy {
-        if group.sub_quorum_fail_closed {
+        let quorum = quorum_size(group.members.len());
+        let healthy_count = group
+            .members
+            .iter()
+            .filter(|id| healthy_map.contains_key(id))
+            .count();
+        let leader_healthy = healthy_map
+            .get(&group.leader_replica)
+            .is_some_and(|a| a.role == ReplicaRole::Primary);
+        if healthy_count >= quorum && leader_healthy {
             let mut restored = group.clone();
             restored.sub_quorum_fail_closed = false;
             let audit = AuditInput {
@@ -220,10 +200,8 @@ fn reconcile_group(
                 confirmation_digest: None,
                 outcome: "ok".into(),
                 detail: format!(
-                    "quorum restored ({}/{} reachable, quorum={}) with active leader {}",
-                    probed.len(),
+                    "quorum restored ({healthy_count}/{}, quorum={quorum}) with active leader {}",
                     group.members.len(),
-                    quorum,
                     group.leader_replica
                 ),
             };
@@ -233,154 +211,61 @@ fn reconcile_group(
                 audit: Some(audit),
             });
         }
-        return Ok(());
     }
+    Ok(())
+}
 
-    // Primary is unreachable / Fenced / Maintenance / stepped down AND >= quorum survivors are up.
-    // Pick candidate with strictly highest (last_term, last_order), deterministic ReplicaId tie-break.
-    let Some(candidate) = probed.iter().max_by_key(|p| {
-        (
-            p.status.last_term,
-            p.status.last_order,
-            Reverse(p.replica_id),
-        )
-    }) else {
-        return Ok(());
-    };
-
-    let max_seen_term = probed
-        .iter()
-        .map(|p| p.status.last_term)
-        .max()
-        .unwrap_or(group.term)
-        .max(group.term);
-    let new_term = max_seen_term.next()?;
-    let min_required_order = candidate.status.last_order;
-
-    // Include ALL other group members in `peers` so quorum size remains `quorum_size(members.len())`
-    // and the newly promoted Primary fences/backfills returning stale replicas.
-    let mut peers = Vec::with_capacity(group.members.len().saturating_sub(1));
-    for &member_id in &group.members {
-        if member_id == candidate.replica_id {
-            continue;
-        }
-        if let Some(rec) = agents.get(&member_id) {
-            peers.push(PromotePeer {
-                replica: member_id,
-                node: rec.node_id.clone(),
-                rpc_addr: rec.rpc_addr.clone(),
-            });
-        }
+/// Serve `POST /v1/ctrl/promotion-audit` recording async batch quorum self-promotion results.
+pub(crate) fn handle_promotion_audit(
+    consensus: &ConsensusEngine,
+    req: PromotionAuditRequest,
+) -> ControllerHttpResponse {
+    if let Err(err) = consensus.require_leader() {
+        return propose_error_response(err);
     }
-
-    // Phase 1: Quorum-commit the strictly higher term + leader assignment + BLAKE3 audit entry
-    // BEFORE invoking `AgentAdmin::promote_term` so no split-brain controller can reuse `new_term`.
-    let promoted_group = ReplicaGroupRecord {
-        group_id: group.group_id,
-        leader_replica: candidate.replica_id,
-        term: new_term,
-        members: group.members.clone(),
-        erasure: group.erasure,
-        last_promotion_ms: now_ms,
-        sub_quorum_fail_closed: false,
-    };
-    let promote_audit = AuditInput {
+    if let Err(err) = req.validate() {
+        return error_response(err);
+    }
+    let now_ms = unix_now_ms();
+    let count = req.promotions.len();
+    let audit = AuditInput {
         timestamp_ms: now_ms,
-        actor: consensus.config().node_id.clone(),
-        actor_role: PeerRole::Controller,
-        action: "auto_failover_promote".into(),
-        target: format!("{}:{}", group.group_id, candidate.agent.node_id),
+        actor: req.reporter_node_id.clone(),
+        actor_role: PeerRole::Agent,
+        action: "promotion_audit".into(),
+        target: format!("epoch:{}", req.epoch),
         confirmation_digest: None,
         outcome: "ok".into(),
         detail: format!(
-            "promoted replica={} node={} term={} min_order={} reachable={}/{}",
-            candidate.replica_id,
-            candidate.agent.node_id,
-            new_term,
-            min_required_order,
-            probed.len(),
-            group.members.len()
+            "recorded {count} parallel quorum promotion(s) at epoch {}",
+            req.epoch
         ),
     };
-    let commit = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-        group_update: Some(promoted_group),
-        agent_updates: Vec::new(),
-        audit: Some(promote_audit),
-    });
-    match commit {
-        Ok(outcome) => {
-            let _ = outcome.into_result()?;
-        }
-        Err(ProposeError::NotLeader(_) | ProposeError::NoQuorum(_)) => return Ok(()),
-        Err(ProposeError::Other(e)) => return Err(e),
-    }
-
-    // Phase 2: Invoke `AgentAdmin::promote_term` on the winning candidate (persists term,
-    // runs FetchLog catch-up + quorum ReadFence, attaches Runtime quorum, flips role to Primary).
-    let candidate_addr = parse_agent_addr(&candidate.agent.rpc_addr)?;
-    let candidate_client =
-        build_agent_client_with_timeout(consensus, candidate_addr, PROMOTE_RPC_TIMEOUT)?;
-    let promote_req = PromoteTermRequest {
-        group: group.group_id,
-        new_term,
-        min_required_order,
-        peers,
-        force_subquorum: false,
+    let committed = match consensus.propose(ControllerCommand::RecordPromotionAudit {
+        epoch: req.epoch,
+        reporter_node_id: req.reporter_node_id,
+        promotions: req.promotions,
+        reported_at_ms: if req.reported_at_ms > 0 {
+            req.reported_at_ms
+        } else {
+            now_ms
+        },
+        audit,
+    }) {
+        Ok(o) => o,
+        Err(err) => return propose_error_response(err),
     };
-    match candidate_client.promote_term(promote_req) {
-        Ok(reply) => {
-            // Phase 3: Atomically flip discovered agent roles (`Primary`/`Follower`) and bump
-            // discovery revision so `/v1/ctrl/discover` immediately re-routes stateless gateways.
-            let promoted_at_ms = unix_now_ms();
-            let mut agent_updates = Vec::with_capacity(group.members.len());
-            agent_updates.push(AgentRoleUpdate {
-                replica_id: candidate.replica_id,
-                role: ReplicaRole::Primary,
-                node_state: Some(NodeState::Active),
-                term: Some(reply.term),
-                durable_order: Some(reply.durable_order),
-                heartbeat_ms: Some(promoted_at_ms),
-            });
-            for &member_id in &group.members {
-                if member_id == candidate.replica_id {
-                    continue;
-                }
-                let is_unreachable = unreachable_or_fenced.contains(&member_id);
-                agent_updates.push(AgentRoleUpdate {
-                    replica_id: member_id,
-                    role: ReplicaRole::Follower,
-                    node_state: is_unreachable.then_some(NodeState::Fenced),
-                    term: None,
-                    durable_order: None,
-                    heartbeat_ms: None,
-                });
-            }
-            let _ = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-                group_update: None,
-                agent_updates,
-                audit: None,
-            });
-            Ok(())
-        }
-        Err(err) => {
-            let fail_audit = AuditInput {
-                timestamp_ms: unix_now_ms(),
-                actor: consensus.config().node_id.clone(),
-                actor_role: PeerRole::Controller,
-                action: "auto_failover_promote_failed".into(),
-                target: format!("{}:{}", group.group_id, candidate.agent.node_id),
-                confirmation_digest: None,
-                outcome: "failed".into(),
-                detail: format!("promote_term(term={new_term}) failed: {err}"),
-            };
-            let _ = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-                group_update: None,
-                agent_updates: Vec::new(),
-                audit: Some(fail_audit),
-            });
-            Err(err)
-        }
-    }
+    let (revision, entry) = match committed.into_result() {
+        Ok(v) => v,
+        Err(err) => return error_response(err),
+    };
+    let meta = consensus.store().raft_meta();
+    ok_json(&PromotionAuditReply {
+        revision,
+        epoch: meta.cluster_epoch.max(1),
+        recorded_promotions: count,
+        audit_seq: entry.map_or(meta.audit_head_seq, |e| e.seq),
+    })
 }
 
 /// Execute explicit operator break-glass sub-quorum manual recovery (`POST /v1/ctrl/admin/force-recover`).
@@ -421,7 +306,7 @@ pub fn execute_force_recover(
     let target_status = target_client.status()?;
 
     // Probe any other group members so surviving reachable peers join the recovered group.
-    let (probed, unreachable_or_fenced) = probe_group_members(consensus, &group, &agents);
+    let (probed, unreachable_or_fenced) = probe_manual_recover_peers(consensus, &group, &agents);
     let mut surviving_members = vec![req.target_replica];
     let mut promote_peers = Vec::new();
     for p in &probed {
@@ -453,13 +338,32 @@ pub fn execute_force_recover(
     let req_bytes = serde_json::to_vec(&req).map_err(|e| Error::Backend(Box::new(e)))?;
     let confirmation_digest = hex_encode(&ChunkId::from_bytes(&req_bytes).0);
 
-    let reply = target_client.promote_term(PromoteTermRequest {
+    let reply = match target_client.promote_term(PromoteTermRequest {
         group: req.group_id,
         new_term,
         min_required_order: target_status.last_order,
-        peers: promote_peers,
+        peers: promote_peers.clone(),
         force_subquorum: true,
-    })?;
+    }) {
+        Ok(reply) => reply,
+        Err(Error::Conflict(msg)) if msg.contains("current durable term is") => {
+            let refreshed = target_client.status()?;
+            let cluster_epoch_term =
+                AuthorityTerm(consensus.store().raft_meta().cluster_epoch.max(1));
+            let retry_term = max_term
+                .max(refreshed.last_term)
+                .max(cluster_epoch_term)
+                .next()?;
+            target_client.promote_term(PromoteTermRequest {
+                group: req.group_id,
+                new_term: retry_term,
+                min_required_order: refreshed.last_order,
+                peers: promote_peers,
+                force_subquorum: true,
+            })?
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     let recovered_group = ReplicaGroupRecord {
         group_id: group.group_id,
@@ -540,7 +444,7 @@ pub fn execute_force_recover(
     })
 }
 
-fn probe_group_members(
+fn probe_manual_recover_peers(
     consensus: &ConsensusEngine,
     group: &ReplicaGroupRecord,
     agents: &BTreeMap<ReplicaId, AgentRecord>,

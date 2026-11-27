@@ -1,5 +1,8 @@
 use super::{ClientConfig, Connection};
-use crate::wire::{self, Encoder, block};
+use crate::{
+    rpc::RpcResponse,
+    wire::{self, Encoder, block},
+};
 use contracts::block::{
     Access, BlockImport, BlockOwner, MAX_RELOCATION_SECTORS, RelocationChange, RelocationImport,
     RelocationRow, RelocationTicket, SECTOR_BYTES,
@@ -7,14 +10,11 @@ use contracts::block::{
 use model::io::trace;
 use model::{Error, Result};
 use std::io::{self, Chain, Cursor, Read};
-use ureq::http::Uri;
 
 /// Blocking direct client for one block owner. The transfer cap is cached at connection setup.
 #[derive(Clone)]
 pub struct BlockClient {
     connection: Connection,
-    command_uri: Uri,
-    read_uri: Uri,
     maximum: usize,
 }
 
@@ -34,10 +34,8 @@ impl BlockClient {
     }
 
     fn connect(connection: Connection) -> Result<Self> {
-        let command_uri = connection.endpoint("/v1/block")?;
-        let read_uri = connection.endpoint("/v1/block/read")?;
         let request = Encoder::request(block::LIMIT).finish()?;
-        let response = connection.post_at(command_uri.clone(), request, None)?;
+        let response = connection.post("/v1/block", request)?;
         let maximum = connection.decode(response, |d| Ok(d.u32()? as usize))?;
         let limit = connection.max_stream_bytes.min(block::WIRE_LIMIT as u64) as usize;
         let maximum = maximum.min(limit) / SECTOR_BYTES * SECTOR_BYTES;
@@ -48,8 +46,6 @@ impl BlockClient {
         }
         Ok(Self {
             connection,
-            command_uri,
-            read_uri,
             maximum,
         })
     }
@@ -75,34 +71,39 @@ impl BlockClient {
             .finish()?;
         let length = header.len() + input.len();
         let mut request = Cursor::new(header).chain(input);
-        let response = self.post_traced(
-            &self.command_uri,
-            access,
-            ureq::SendBody::from_reader(&mut request),
-            Some(length),
-        )?;
+        let response = self.post_reader_traced("/v1/block", access, &mut request, Some(length))?;
         self.connection.decode(response, |_| Ok(()))
     }
 
-    fn post_traced(
-        &self,
-        endpoint: &Uri,
-        access: Access,
-        body: impl ureq::AsSendBody,
-        length: Option<usize>,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
-        let response = self.connection.post_at(endpoint.clone(), body, length)?;
-        if trace::enabled()
-            && let Some(request) = trace::current()
-            && let Some(id) = response
-                .headers()
-                .get(trace::RESPONSE_ID_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok())
-        {
-            request.record_owner_reply(access.shard.0, id);
-        }
+    fn post_bytes_traced(&self, path: &str, access: Access, body: &[u8]) -> Result<RpcResponse> {
+        let response = self.connection.post(path, body)?;
+        record_trace(&response, access);
         Ok(response)
+    }
+
+    fn post_reader_traced(
+        &self,
+        path: &str,
+        access: Access,
+        body: &mut dyn Read,
+        length: Option<usize>,
+    ) -> Result<RpcResponse> {
+        let response = self.connection.post_reader(path, body, length)?;
+        record_trace(&response, access);
+        Ok(response)
+    }
+}
+
+fn record_trace(response: &RpcResponse, access: Access) {
+    if trace::enabled()
+        && let Some(request) = trace::current()
+        && let Some(id) = response
+            .headers()
+            .get(trace::RESPONSE_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+    {
+        request.record_owner_reply(access.shard.0, id);
     }
 }
 
@@ -113,14 +114,14 @@ impl BlockOwner for BlockClient {
 
     fn read(&self, access: Access, offset: u64, output: &mut [u8]) -> Result<()> {
         let e = self.io_request(block::READ, access, offset, output.len())?;
-        let response = self.post_traced(&self.read_uri, access, e.finish()?, None)?;
-        if !response.status().is_success() {
+        let response = self.post_bytes_traced("/v1/block/read", access, &e.finish()?)?;
+        if !response.is_success() {
             return self.connection.decode(response, |_| {
                 Err(Error::Corruption("invalid block error reply".into()))
             });
         }
         wire::stream::decode(
-            &mut response.into_body().into_reader(),
+            &mut response.into_reader(),
             output.len() as u64,
             &mut Cursor::new(output),
         )
@@ -136,14 +137,14 @@ impl BlockOwner for BlockClient {
 
     fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
         let e = self.io_request(block::DISCARD, access, offset, bytes)?;
-        let response = self.post_traced(&self.command_uri, access, e.finish()?, None)?;
+        let response = self.post_bytes_traced("/v1/block", access, &e.finish()?)?;
         self.connection.decode(response, |_| Ok(()))
     }
 
     fn flush(&self, access: Access) -> Result<()> {
         let mut e = Encoder::request(block::FLUSH);
         block::encode(&mut e, access);
-        let response = self.post_traced(&self.command_uri, access, e.finish()?, None)?;
+        let response = self.post_bytes_traced("/v1/block", access, &e.finish()?)?;
         self.connection.decode(response, |_| Ok(()))
     }
 }
@@ -403,11 +404,9 @@ impl BlockImport for BlockAdminClient {
             remaining: changes.iter(),
             current: None,
         });
-        let result = self.connection.post_at(
-            self.connection.endpoint("/v1/block/admin")?,
-            ureq::SendBody::from_reader(&mut body),
-            Some(length),
-        )?;
+        let result = self
+            .connection
+            .post_reader("/v1/block/admin", &mut body, Some(length))?;
         self.connection.decode(result, |_| Ok(()))
     }
 

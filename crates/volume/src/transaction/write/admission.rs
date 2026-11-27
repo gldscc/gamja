@@ -22,6 +22,23 @@ fn trace_wait(stage: RequestStage) -> Option<trace::Span> {
 }
 impl Store {
     pub fn begin_write(&self) -> Result<Transaction<'_>> {
+        self.flush_delta_overlay_if_pending(true)?;
+        self.begin_write_direct()
+    }
+
+    pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
+        self.flush_delta_overlay_if_pending(false)?;
+        self.begin_write_wait_direct(timeout)
+    }
+
+    pub(in crate::transaction) fn begin_write_for_overlay_flush(
+        &self,
+        timeout: Duration,
+    ) -> Result<Transaction<'_>> {
+        self.begin_write_wait_direct(timeout)
+    }
+
+    fn begin_write_direct(&self) -> Result<Transaction<'_>> {
         let trace = trace_wait(RequestStage::CommitQueue);
         let permit = self
             .inner
@@ -32,7 +49,7 @@ impl Store {
         self.write_with_permit(permit)
     }
 
-    pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
+    fn begin_write_wait_direct(&self, timeout: Duration) -> Result<Transaction<'_>> {
         let trace = trace_wait(RequestStage::CommitQueue);
         let queued = super::super::queue::probe::now();
         let mut permit = self

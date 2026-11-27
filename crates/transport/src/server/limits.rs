@@ -3,15 +3,70 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 pub(crate) const HEADER_BYTES: usize = 16 * 1024;
 pub(crate) const HEADER_COUNT: usize = 16;
-pub(crate) async fn body(mut body: Incoming, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
+
+pub(crate) enum InboundBody {
+    Hyper(Incoming),
+    Mux {
+        declared_len: Option<u64>,
+        rx: mpsc::Receiver<Result<Bytes>>,
+        eof: bool,
+    },
+}
+
+impl InboundBody {
+    pub(crate) fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Hyper(body) => body.is_end_stream(),
+            Self::Mux {
+                declared_len, eof, ..
+            } => *eof && declared_len.is_none_or(|n| n == 0),
+        }
+    }
+
+    pub(crate) fn size_hint_upper(&self) -> Option<u64> {
+        match self {
+            Self::Hyper(body) => body.size_hint().upper(),
+            Self::Mux { declared_len, .. } => *declared_len,
+        }
+    }
+
+    pub(crate) async fn next_chunk(&mut self) -> Option<Result<Bytes>> {
+        match self {
+            Self::Hyper(body) => match body.frame().await {
+                None => None,
+                Some(Err(_)) => Some(Err(Error::InvalidArgument("incomplete RPC request body"))),
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) => Some(Ok(data)),
+                    Err(_) => Some(Err(Error::InvalidArgument("RPC trailers are unsupported"))),
+                },
+            },
+            Self::Mux { rx, eof, .. } => {
+                if *eof {
+                    return None;
+                }
+                match rx.recv().await {
+                    Some(item) => Some(item),
+                    None => {
+                        *eof = true;
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn body(
+    mut body: InboundBody,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let declared = body
-        .size_hint()
-        .upper()
-        .and_then(|n| usize::try_from(n).ok());
+    let declared = body.size_hint_upper().and_then(|n| usize::try_from(n).ok());
     if declared.is_some_and(|bytes| bytes > limit) {
         return Err(Error::ResourceExhausted(
             "RPC request body exceeds limit".into(),
@@ -19,28 +74,24 @@ pub(crate) async fn body(mut body: Incoming, limit: usize, timeout: Duration) ->
     }
     let limit = declared.unwrap_or(limit);
     let mut bytes = Vec::with_capacity(declared.unwrap_or(limit.min(4096)));
-    while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
+    while let Some(chunk) = tokio::time::timeout_at(deadline, body.next_chunk())
         .await
         .map_err(|_| Error::OutcomeUnknown("RPC request body timed out".into()))?
     {
-        let frame = frame.map_err(|_| Error::InvalidArgument("incomplete RPC request body"))?;
-        if let Ok(data) = frame.into_data() {
-            if data.len() > limit.saturating_sub(bytes.len()) {
-                return Err(Error::ResourceExhausted(
-                    "RPC request body exceeds limit".into(),
-                ));
-            }
-            let total = bytes.len() + data.len();
-            if total > bytes.capacity() {
-                let capacity = bytes.capacity().saturating_mul(2).clamp(total, limit);
-                bytes
-                    .try_reserve_exact(capacity - bytes.len())
-                    .map_err(|_| Error::ResourceExhausted("RPC body allocation failed".into()))?;
-            }
-            bytes.extend_from_slice(&data);
-        } else {
-            return Err(Error::InvalidArgument("RPC trailers are unsupported"));
+        let data = chunk?;
+        if data.len() > limit.saturating_sub(bytes.len()) {
+            return Err(Error::ResourceExhausted(
+                "RPC request body exceeds limit".into(),
+            ));
         }
+        let total = bytes.len() + data.len();
+        if total > bytes.capacity() {
+            let capacity = bytes.capacity().saturating_mul(2).clamp(total, limit);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .map_err(|_| Error::ResourceExhausted("RPC body allocation failed".into()))?;
+        }
+        bytes.extend_from_slice(&data);
     }
     Ok(bytes)
 }
@@ -50,14 +101,16 @@ pub(crate) enum Input {
     End,
     Failed(std::io::ErrorKind),
 }
+
 pub(crate) struct InputReader {
-    receiver: tokio::sync::mpsc::Receiver<Input>,
+    receiver: mpsc::Receiver<Input>,
     current: Bytes,
     position: usize,
     ended: bool,
 }
+
 impl InputReader {
-    pub fn new(receiver: tokio::sync::mpsc::Receiver<Input>) -> Self {
+    pub fn new(receiver: mpsc::Receiver<Input>) -> Self {
         Self {
             receiver,
             current: Bytes::new(),
@@ -66,6 +119,7 @@ impl InputReader {
         }
     }
 }
+
 impl std::io::Read for InputReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         if buffer.is_empty() {
@@ -95,17 +149,18 @@ impl std::io::Read for InputReader {
         Ok(count)
     }
 }
+
 pub(crate) async fn pump(
-    mut body: Incoming,
-    sender: tokio::sync::mpsc::Sender<Input>,
+    mut body: InboundBody,
+    sender: mpsc::Sender<Input>,
     limit: u64,
     timeout: Duration,
 ) {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut received = 0u64;
     loop {
-        let frame = tokio::time::timeout_at(deadline, body.frame()).await;
-        match frame {
+        let chunk = tokio::time::timeout_at(deadline, body.next_chunk()).await;
+        match chunk {
             Err(_) => {
                 let _ = sender
                     .send(Input::Failed(std::io::ErrorKind::TimedOut))
@@ -116,40 +171,44 @@ pub(crate) async fn pump(
                 let _ = sender.send(Input::End).await;
                 return;
             }
+            Ok(Some(Err(Error::ResourceExhausted(_)))) => {
+                let _ = sender
+                    .send(Input::Failed(std::io::ErrorKind::FileTooLarge))
+                    .await;
+                return;
+            }
+            Ok(Some(Err(Error::OutcomeUnknown(_)))) => {
+                let _ = sender
+                    .send(Input::Failed(std::io::ErrorKind::TimedOut))
+                    .await;
+                return;
+            }
             Ok(Some(Err(_))) => {
                 let _ = sender
                     .send(Input::Failed(std::io::ErrorKind::UnexpectedEof))
                     .await;
                 return;
             }
-            Ok(Some(Ok(frame))) => match frame.into_data() {
-                Ok(bytes) => {
-                    received = match received.checked_add(bytes.len() as u64) {
-                        Some(n) if n <= limit => n,
-                        _ => {
-                            let _ = sender
-                                .send(Input::Failed(std::io::ErrorKind::FileTooLarge))
-                                .await;
-                            return;
-                        }
-                    };
-                    for chunk in bytes.chunks(crate::wire::FRAME_BYTES) {
-                        if sender
-                            .send(Input::Data(Bytes::copy_from_slice(chunk)))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+            Ok(Some(Ok(bytes))) => {
+                received = match received.checked_add(bytes.len() as u64) {
+                    Some(n) if n <= limit => n,
+                    _ => {
+                        let _ = sender
+                            .send(Input::Failed(std::io::ErrorKind::FileTooLarge))
+                            .await;
+                        return;
+                    }
+                };
+                for chunk in bytes.chunks(crate::wire::FRAME_BYTES) {
+                    if sender
+                        .send(Input::Data(Bytes::copy_from_slice(chunk)))
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
-                Err(_) => {
-                    let _ = sender
-                        .send(Input::Failed(std::io::ErrorKind::InvalidData))
-                        .await;
-                    return;
-                }
-            },
+            }
         }
     }
 }

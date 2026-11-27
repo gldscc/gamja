@@ -1,8 +1,13 @@
 use super::{
     BlockServices, MultiplexServices, ObjectServices, PeerConnection, ServerConfig, ServerState,
-    auth, block, dispatch::serve_connection,
+    auth, block, dispatch::serve_http_connection,
 };
-use crate::{metrics::RpcMetrics, pki::extract_peer_principal, wire};
+use crate::{
+    metrics::RpcMetrics,
+    pki::extract_peer_principal,
+    rpc::{quic, tcp_mux},
+    wire,
+};
 use contracts::{
     BlobPort, NamespacePort, ObjectService,
     block::{BlockOwner, ReadySectorPairing},
@@ -11,7 +16,7 @@ use contracts::{
 use model::{Error, Result};
 use std::{
     io,
-    net::{SocketAddr, TcpListener},
+    net::{SocketAddr, TcpListener, UdpSocket},
     sync::{Arc, RwLock},
     thread,
     time::Duration,
@@ -19,10 +24,13 @@ use std::{
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 type SharedTlsAcceptor = Arc<RwLock<tokio_rustls::TlsAcceptor>>;
+type SharedQuicEndpoint = Arc<RwLock<Option<quinn::Endpoint>>>;
 
 pub struct ServerHandle {
     address: SocketAddr,
     tls: Option<SharedTlsAcceptor>,
+    quic: SharedQuicEndpoint,
+    request_timeout: Duration,
     allow_unauthenticated_client: bool,
     rpc_metrics: Arc<RpcMetrics>,
     stop: Option<oneshot::Sender<()>>,
@@ -57,6 +65,21 @@ impl ServerHandle {
             client_ca_pem,
             self.allow_unauthenticated_client,
         )?;
+        if let Some(ep) = self
+            .quic
+            .read()
+            .map_err(|_| Error::ResourceExhausted("QUIC endpoint lock is poisoned".into()))?
+            .as_ref()
+        {
+            let rpc_cfg = crate::tls::server_rpc_config(
+                certificate_pem,
+                key_pem,
+                client_ca_pem,
+                self.allow_unauthenticated_client,
+            )?;
+            let quinn_cfg = quic::build_server_config(rpc_cfg, self.request_timeout)?;
+            ep.set_server_config(Some(quinn_cfg));
+        }
         let mut guard = slot
             .write()
             .map_err(|_| Error::ResourceExhausted("TLS acceptor lock is poisoned".into()))?;
@@ -113,7 +136,8 @@ pub fn start_multiplex_tls(
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
     let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
-    start_multiplex_internal_opts(config, services, Some(tls), false)
+    let quic_tls = crate::tls::server_rpc_config(certificate_pem, key_pem, client_ca_pem, false)?;
+    start_multiplex_internal_opts(config, services, Some(tls), Some(quic_tls), false)
 }
 
 /// Start a `:7443` `gamja-controller` mTLS listener supporting optional client certs strictly for
@@ -126,7 +150,7 @@ pub fn start_controller_tls(
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
     let tls = crate::tls::server_with_client_auth(certificate_pem, key_pem, client_ca_pem, true)?;
-    start_multiplex_internal_opts(config, services, Some(tls), true)
+    start_multiplex_internal_opts(config, services, Some(tls), None, true)
 }
 
 pub(crate) fn start_control(
@@ -242,7 +266,7 @@ pub(crate) fn start_replication_server(
     config: ServerConfig,
     quorum: Option<Arc<dyn QuorumReplica>>,
     shards: Option<Arc<dyn ShardStore>>,
-    tls: Option<tokio_rustls::TlsAcceptor>,
+    tls: Option<(tokio_rustls::TlsAcceptor, Arc<rustls::ServerConfig>)>,
 ) -> Result<ServerHandle> {
     if quorum.is_none() && shards.is_none() {
         return Err(Error::InvalidArgument(
@@ -261,7 +285,11 @@ pub(crate) fn start_replication_server(
     if let Some(shards) = shards {
         services = services.with_shards(shards);
     }
-    start_multiplex_internal(config, services, tls)
+    let (acceptor, quic_cfg) = match tls {
+        Some((a, q)) => (Some(a), Some(q)),
+        None => (None, None),
+    };
+    start_multiplex_internal_opts(config, services, acceptor, quic_cfg, false)
 }
 
 fn start_multiplex_internal(
@@ -269,13 +297,41 @@ fn start_multiplex_internal(
     services: MultiplexServices,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> Result<ServerHandle> {
-    start_multiplex_internal_opts(config, services, tls, false)
+    start_multiplex_internal_opts(config, services, tls, None, false)
+}
+
+fn bind_tcp_and_optional_udp(
+    bind: SocketAddr,
+    bind_udp: bool,
+) -> Result<(TcpListener, SocketAddr, Option<UdpSocket>)> {
+    if !bind_udp {
+        let tcp = TcpListener::bind(bind)?;
+        tcp.set_nonblocking(true)?;
+        let addr = tcp.local_addr()?;
+        return Ok((tcp, addr, None));
+    }
+    let attempts = if bind.port() == 0 { 4 } else { 1 };
+    for idx in 0..attempts {
+        let tcp = TcpListener::bind(bind)?;
+        tcp.set_nonblocking(true)?;
+        let addr = tcp.local_addr()?;
+        match UdpSocket::bind(addr) {
+            Ok(udp) => return Ok((tcp, addr, Some(udp))),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse && idx + 1 < attempts => {
+                drop(tcp);
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!()
 }
 
 fn start_multiplex_internal_opts(
     config: ServerConfig,
     services: MultiplexServices,
     tls: Option<tokio_rustls::TlsAcceptor>,
+    quic_tls: Option<Arc<rustls::ServerConfig>>,
     allow_unauthenticated_client: bool,
 ) -> Result<ServerHandle> {
     if services.is_empty() {
@@ -284,6 +340,7 @@ fn start_multiplex_internal_opts(
         ));
     }
     config.validate(&services, tls.is_some())?;
+    let is_http_controller = services.controller_api.is_some();
     let pairing = services
         .block
         .as_ref()
@@ -295,9 +352,8 @@ fn start_multiplex_internal_opts(
     } else {
         None
     };
-    let listener = TcpListener::bind(config.bind)?;
-    listener.set_nonblocking(true)?;
-    let address = listener.local_addr()?;
+    let (listener, address, udp_socket) =
+        bind_tcp_and_optional_udp(config.bind, quic_tls.is_some() && !is_http_controller)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .max_blocking_threads(config.max_workers)
@@ -328,6 +384,8 @@ fn start_multiplex_internal_opts(
     let rpc_metrics = RpcMetrics::new();
     let shared_tls: Option<SharedTlsAcceptor> = tls.map(|t| Arc::new(RwLock::new(t)));
     let handle_tls = shared_tls.clone();
+    let shared_quic: SharedQuicEndpoint = Arc::new(RwLock::new(None));
+    let handle_quic = shared_quic.clone();
     let handle_metrics = rpc_metrics.clone();
     let workers = Arc::new(Semaphore::new(config.max_workers));
     let state = Arc::new(ServerState {
@@ -343,10 +401,30 @@ fn start_multiplex_internal_opts(
         block_ready,
     });
     let (stop, mut stopped) = oneshot::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let thread = thread::Builder::new()
         .name("gamja-rpc-owner".into())
         .spawn(move || {
             let result = runtime.block_on(async move {
+                let quic_endpoint = match (udp_socket, quic_tls) {
+                    (Some(udp), Some(q_tls)) => {
+                        match quic::bind_server_endpoint(udp, q_tls, state.config.request_timeout) {
+                            Ok(ep) => {
+                                if let Ok(mut slot) = shared_quic.write() {
+                                    *slot = Some(ep.clone());
+                                }
+                                Some(ep)
+                            }
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(err));
+                                return Ok(());
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let _ = ready_tx.send(Ok(()));
+
                 let listener = tokio::net::TcpListener::from_std(listener)?;
                 let connections = Arc::new(Semaphore::new(state.config.max_connections));
                 let mut tasks = tokio::task::JoinSet::new();
@@ -393,6 +471,21 @@ fn start_multiplex_internal_opts(
                                 break Err(error);
                             }
                         }
+                        incoming_quic = async { quic_endpoint.as_ref().unwrap().accept().await },
+                            if quic_endpoint.is_some() => {
+                                while tasks.try_join_next().is_some() {}
+                                let Some(incoming) = incoming_quic else { continue; };
+                                let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
+                                let state = state.clone();
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    quic::accept_connection(
+                                        incoming,
+                                        state,
+                                        allow_unauthenticated_client,
+                                    ).await;
+                                });
+                            }
                         accepted = listener.accept() => {
                             while tasks.try_join_next().is_some() {}
                             let (stream, _) = match accepted {
@@ -431,15 +524,22 @@ fn start_multiplex_internal_opts(
                                         },
                                         None => None,
                                     };
-                                    serve_connection(stream, state, peer).await;
+                                    if is_http_controller {
+                                        serve_http_connection(stream, state, peer).await;
+                                    } else {
+                                        tcp_mux::serve_connection(stream, state, peer).await;
+                                    }
                                 } else {
-                                    serve_connection(stream, state, None).await;
+                                    tcp_mux::serve_connection(stream, state, None).await;
                                 }
                             });
                         },
                         Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                     }
                 };
+                if let Some(ep) = quic_endpoint {
+                    ep.close(0u32.into(), b"shutdown");
+                }
                 tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
                 if let Some(job) = background {
@@ -452,9 +552,15 @@ fn start_multiplex_internal_opts(
             runtime.shutdown_timeout(shutdown_timeout);
             result
         })?;
+    if let Ok(Err(err)) = ready_rx.recv() {
+        let _ = thread.join();
+        return Err(err);
+    }
     Ok(ServerHandle {
         address,
         tls: handle_tls,
+        quic: handle_quic,
+        request_timeout: shutdown_timeout,
         allow_unauthenticated_client,
         rpc_metrics: handle_metrics,
         stop: Some(stop),

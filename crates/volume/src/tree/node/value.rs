@@ -19,6 +19,9 @@ pub(crate) type Value = ValueData<InlineBytes<54>>;
 pub(crate) type ValueRef<'a> = ValueData<&'a [u8]>;
 const _: () = assert!(std::mem::size_of::<Value>() <= 64);
 impl Value {
+    /// Store values `<= WISK_KEY_INLINE_MAX_BYTES` (`INLINE = 256`) inline inside leaf pages,
+    /// while spilling larger payloads (including 4 KiB packed pages and 8 KiB+ overflow chains)
+    /// to physical `Address` descriptors so large values never bloat B+Tree leaf pages.
     pub fn create<W: PageWrite + ?Sized>(writer: &mut W, bytes: &[u8]) -> Result<Self> {
         if bytes.len() <= INLINE {
             Ok(Self::Inline(InlineBytes::from_slice(bytes)))

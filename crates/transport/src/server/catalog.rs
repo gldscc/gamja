@@ -2,13 +2,13 @@
 //! commands `80..=86`), with TTL-bounded server-side slot leases so crashed gateways
 //! never pin container retirement indefinitely.
 
-use super::{ResponseBody, ServerState, rbac, work};
+use super::{ResponseBody, ServerState, dispatch::RpcRequest, rbac, work};
 use crate::{
     pki::PeerRole,
     wire::{Decoder, Encoder, catalog as cat_wire},
 };
 use contracts::containers::{Directory, UploadActivity};
-use hyper::{Request, Response, body::Incoming};
+use hyper::Response;
 use model::{Error, Result, io::Class};
 use std::{
     collections::BTreeMap,
@@ -76,7 +76,7 @@ impl LeaseTable {
 }
 
 pub(super) async fn handle(
-    request: Request<Incoming>,
+    request: RpcRequest,
     directory: Arc<dyn Directory>,
     upload_activity: Option<Arc<dyn UploadActivity>>,
     leases: Arc<LeaseTable>,

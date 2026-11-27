@@ -1,9 +1,10 @@
 use super::common::{
     MockAgentAdmin, build_single_node_cluster, free_port, replica_id, sample_agent_status,
+    sample_heartbeat,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState},
-    controller::{HeartbeatRequest, JoinTokenSpec, PeerRole},
+    controller::{JoinTokenSpec, PeerRole},
     replication::ReplicaRole,
 };
 use gamja_controller::ControllerNode;
@@ -118,15 +119,13 @@ fn cluster_bootstrap_auto_enroll_discovery_hot_updates_agent_pool_and_direct_byp
         agent_kp.key_pem.as_bytes(),
     )?;
     let discovered_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 17055));
-    agent_ctrl.heartbeat(&HeartbeatRequest {
-        status: sample_agent_status(
-            replica_id(31),
-            "agent-disc-1",
-            discovered_addr,
-            ReplicaRole::Primary,
-            NodeState::Active,
-        ),
-    })?;
+    agent_ctrl.heartbeat(&sample_heartbeat(sample_agent_status(
+        replica_id(31),
+        "agent-disc-1",
+        discovered_addr,
+        ReplicaRole::Primary,
+        NodeState::Active,
+    )))?;
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {

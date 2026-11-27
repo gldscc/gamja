@@ -596,6 +596,7 @@ impl ClusterProvider {
             NodeState::Draining => "draining",
             NodeState::Maintenance => "maintenance",
             NodeState::Cordoned => "cordoned",
+            NodeState::Degraded => "degraded",
             NodeState::Active => "ready",
         };
         let devices = map_devices(telemetry.devices);

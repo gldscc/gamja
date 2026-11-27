@@ -1,4 +1,6 @@
-use super::{admin::AgentAdminService, capture};
+use super::{
+    admin::AgentAdminService, capture, maintenance::ActiveMaintenanceTracker, tree::TreeSyncState,
+};
 use crate::{
     block::BlockHandle,
     catalog::Catalog,
@@ -7,13 +9,17 @@ use crate::{
     table_runtime::TableRuntime,
 };
 use contracts::{
-    agent::NodeState,
+    agent::{MaintenanceKind, NodeState},
+    controller::TreePosition,
     replication::{ErasureScheme, ReplicaId, SegmentId, StripeManifest},
 };
 use model::{Error, Result};
+use pool::{
+    BitRotScrubber, DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, ScrubReport,
+};
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use transport::{BootstrapHandle, MetricsServerHandle, ServerHandle, TaskSupervisor};
@@ -27,6 +33,11 @@ pub struct AgentNode {
     pub(super) metrics_addr: Option<SocketAddr>,
     pub(super) drain_timeout: Duration,
     pub(super) pool: Option<Arc<pool::approval::Owner>>,
+    pub(super) microstore_config: MicroStoreConfig,
+    pub(super) microstore: RwLock<Option<Arc<MicroStoreRouter>>>,
+    pub(super) scrubber: Arc<BitRotScrubber>,
+    pub(super) maintenance: Arc<ActiveMaintenanceTracker>,
+    pub(super) tree_state: Arc<TreeSyncState>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_handle: Option<BlockHandle>,
@@ -141,6 +152,70 @@ impl AgentNode {
         self.table_runtime.clone()
     }
 
+    pub fn replication_cluster(&self) -> Option<&Arc<ReplicationCluster>> {
+        self.replication.as_ref()
+    }
+
+    pub fn maintenance_tracker(&self) -> &Arc<ActiveMaintenanceTracker> {
+        &self.maintenance
+    }
+
+    pub fn tree_state(&self) -> &Arc<TreeSyncState> {
+        &self.tree_state
+    }
+
+    pub fn tree_position(&self) -> Option<TreePosition> {
+        self.tree_state.position()
+    }
+
+    pub fn microstore_router(&self) -> Option<Arc<MicroStoreRouter>> {
+        self.microstore
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn microstore_shard_for_key(&self, key: &[u8]) -> Option<Arc<MicroStoreShard>> {
+        self.microstore_router().map(|r| r.shard_for_key(key))
+    }
+
+    pub fn microstore_shard_for_dataset(
+        &self,
+        id: model::DatasetId,
+    ) -> Option<Arc<MicroStoreShard>> {
+        self.microstore_router().map(|r| r.shard_for_dataset(id))
+    }
+
+    /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.
+    pub fn add_microstore_disk(&self, disk: DiskSpec) -> Result<Vec<u32>> {
+        if let Some(router) = self.microstore_router() {
+            return router.add_disk(disk);
+        }
+        let mut guard = self.microstore.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(router) = guard.as_ref() {
+            return router.add_disk(disk);
+        }
+        let router = Arc::new(MicroStoreRouter::open(
+            self.microstore_config.clone(),
+            vec![disk],
+        )?);
+        let ids = router.shards().iter().map(|s| s.shard_id).collect();
+        *guard = Some(router);
+        Ok(ids)
+    }
+
+    /// Execute one bounded `P2` idle bit-rot scrub pass across local extents and Tier 2 stripes.
+    pub fn trigger_scrub(&self) -> Result<ScrubReport> {
+        let _guard = self.maintenance.enter(MaintenanceKind::Scrub);
+        if let Some(repl) = &self.replication {
+            let stores = repl.shard_store_map();
+            self.scrubber
+                .scrub_once(Some(repl.runtime().as_ref()), Some(&stores))
+        } else {
+            self.scrubber.scrub_once(None, None)
+        }
+    }
+
     pub fn fatal_error(&self) -> Option<Error> {
         if self
             .approval_workers
@@ -215,6 +290,18 @@ impl AgentNode {
         drop(self.block_handle.take());
         drop(self.root_files.take());
         drop(self.catalog.take());
+
+        if let Some(router) = self
+            .microstore
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            for shard in router.shards().iter() {
+                let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));
+            }
+        }
 
         if let Some(mut workers) = self.approval_workers.take() {
             capture(&mut failure, workers.shutdown());

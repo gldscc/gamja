@@ -1,0 +1,450 @@
+//! `GJRPC01` 16-byte binary multiplexed mTLS over QUIC TLS 1.3 + TCP Mux fallback,
+//! plus `hyper` + `tokio-rustls` HTTP/1.1 client for `:7443` `gamja-controller`.
+
+pub mod frame;
+pub mod http_ctrl;
+pub mod qos;
+pub mod quic;
+pub mod tcp_mux;
+
+use self::{
+    frame::{RequestHead, STREAM_CHUNK_BYTES},
+    qos::{opcode_for_route, tier_for_request},
+    quic::QuicConnectFailure,
+    tcp_mux::TcpMuxClient,
+};
+use crate::tls::ClientTlsConfig;
+use bytes::Bytes;
+use hyper::HeaderMap;
+use model::{Error, Result};
+use std::{
+    future::Future,
+    io::{self, Read},
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+static RPC_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+pub(crate) fn rpc_runtime() -> &'static tokio::runtime::Runtime {
+    RPC_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("gamja-rpc-client")
+            .enable_all()
+            .build()
+            .expect("failed to initialize GJRPC01 client Tokio runtime")
+    })
+}
+
+/// Execute an async RPC future safely from either a sync thread or inside an existing Tokio runtime.
+pub(crate) fn block_on_rpc<F, T>(fut: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rpc_runtime().spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx.recv().expect("GJRPC01 runtime task dropped")
+    } else {
+        rpc_runtime().block_on(fut)
+    }
+}
+
+pub(crate) enum RpcRequestBody<'a> {
+    Bytes(&'a [u8]),
+    Reader(&'a mut dyn Read),
+}
+
+pub(crate) struct RpcResponse {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub body: RpcResponseBody,
+}
+
+impl RpcResponse {
+    pub(crate) fn buffered(status: u16, headers: HeaderMap, bytes: Bytes) -> Self {
+        Self {
+            status,
+            headers,
+            body: RpcResponseBody::Buffered { bytes, pos: 0 },
+        }
+    }
+
+    pub(crate) fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    pub(crate) fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub(crate) fn into_reader(self) -> RpcResponseBody {
+        self.body
+    }
+}
+
+pub(crate) enum RpcResponseBody {
+    Buffered {
+        bytes: Bytes,
+        pos: usize,
+    },
+    Stream {
+        rx: std::sync::mpsc::Receiver<Result<Bytes>>,
+        current: Bytes,
+        pos: usize,
+        ended: bool,
+    },
+}
+
+impl RpcResponseBody {
+    pub(crate) fn stream(rx: std::sync::mpsc::Receiver<Result<Bytes>>) -> Self {
+        Self::Stream {
+            rx,
+            current: Bytes::new(),
+            pos: 0,
+            ended: false,
+        }
+    }
+}
+
+impl Read for RpcResponseBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            Self::Buffered { bytes, pos } => {
+                if *pos >= bytes.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(bytes.len() - *pos);
+                buf[..n].copy_from_slice(&bytes[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+            Self::Stream {
+                rx,
+                current,
+                pos,
+                ended,
+            } => {
+                while *pos >= current.len() && !*ended {
+                    match rx.recv() {
+                        Ok(Ok(next)) => {
+                            *current = next;
+                            *pos = 0;
+                        }
+                        Ok(Err(err)) => {
+                            *ended = true;
+                            return Err(io::Error::other(err.to_string()));
+                        }
+                        Err(_) => {
+                            *ended = true;
+                            return Ok(0);
+                        }
+                    }
+                }
+                if *pos >= current.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(current.len() - *pos);
+                buf[..n].copy_from_slice(&current[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ActiveSession {
+    Quic {
+        endpoint: quinn::Endpoint,
+        conn: quinn::Connection,
+        next_stream_id: Arc<AtomicU32>,
+    },
+    TcpMux(Arc<TcpMuxClient>),
+}
+
+impl ActiveSession {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Quic { conn, .. } => conn.close_reason().is_some(),
+            Self::TcpMux(client) => client.is_closed(),
+        }
+    }
+
+    fn alloc_quic_stream_id(next_stream_id: &AtomicU32) -> u32 {
+        loop {
+            let id = next_stream_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+}
+
+struct RpcClientInner {
+    target: SocketAddr,
+    server_name: String,
+    tls: Option<ClientTlsConfig>,
+    timeout: Duration,
+    prefer_quic: bool,
+    session: Mutex<Option<ActiveSession>>,
+}
+
+/// Persistent `:7000` `GJRPC01` client transport: QUIC TLS 1.3 mTLS primary with automatic
+/// multiplexed TCP mTLS fallback (and loopback plaintext TCP mux when `tls = None`).
+#[derive(Clone)]
+pub(crate) struct RpcClient {
+    inner: Arc<RpcClientInner>,
+}
+
+impl RpcClient {
+    pub(crate) fn new(
+        target: SocketAddr,
+        server_name: String,
+        tls: Option<ClientTlsConfig>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            inner: Arc::new(RpcClientInner {
+                target,
+                server_name,
+                tls,
+                timeout,
+                prefer_quic: true,
+                session: Mutex::new(None),
+            }),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_quic_active(&self) -> bool {
+        matches!(
+            self.inner
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref(),
+            Some(ActiveSession::Quic { .. })
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_tcp_mux_active(&self) -> bool {
+        matches!(
+            self.inner
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref(),
+            Some(ActiveSession::TcpMux(_))
+        )
+    }
+
+    fn get_or_connect(&self) -> Result<ActiveSession> {
+        {
+            let mut guard = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = guard.as_ref() {
+                if !session.is_closed() {
+                    return Ok(session.clone());
+                }
+                *guard = None;
+            }
+        }
+
+        let target = self.inner.target;
+        let server_name = self.inner.server_name.clone();
+        let tls = self.inner.tls.clone();
+        let timeout = self.inner.timeout;
+        let prefer_quic = self.inner.prefer_quic;
+
+        let connected = block_on_rpc(async move {
+            if let Some(tls_cfg) = tls {
+                if prefer_quic {
+                    match quic::connect_client(
+                        target,
+                        &server_name,
+                        tls_cfg.rpc_config.clone(),
+                        timeout,
+                    )
+                    .await
+                    {
+                        Ok((endpoint, conn)) => {
+                            return Ok(ActiveSession::Quic {
+                                endpoint,
+                                conn,
+                                next_stream_id: Arc::new(AtomicU32::new(1)),
+                            });
+                        }
+                        Err(QuicConnectFailure::Unauthorized) => {
+                            return Err(Error::Unauthorized);
+                        }
+                        Err(QuicConnectFailure::Unreachable) => {
+                            // Automatic TCP mTLS fallback when QUIC UDP is blocked/unreachable.
+                        }
+                    }
+                }
+                let mux =
+                    TcpMuxClient::connect(target, &server_name, Some(tls_cfg.rpc_config), timeout)
+                        .await?;
+                Ok(ActiveSession::TcpMux(mux))
+            } else {
+                let mux = TcpMuxClient::connect(target, &server_name, None, timeout).await?;
+                Ok(ActiveSession::TcpMux(mux))
+            }
+        })?;
+
+        let mut guard = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref()
+            && !existing.is_closed()
+        {
+            if let ActiveSession::Quic { endpoint, .. } = connected {
+                endpoint.close(0u32.into(), b"duplicate");
+            }
+            return Ok(existing.clone());
+        }
+        *guard = Some(connected.clone());
+        Ok(connected)
+    }
+
+    pub(crate) fn send(
+        &self,
+        path: &str,
+        headers: &HeaderMap,
+        body: RpcRequestBody<'_>,
+        declared_len: Option<u64>,
+    ) -> Result<RpcResponse> {
+        let session = self.get_or_connect()?;
+        let head = RequestHead::from_parts(path, declared_len, headers)?;
+        let head_bytes = head.encode()?;
+        let opcode = opcode_for_route(path);
+        let timeout = self.inner.timeout;
+
+        match body {
+            RpcRequestBody::Bytes(slice) => {
+                let qos = tier_for_request(path, slice);
+                let inline = Bytes::copy_from_slice(slice);
+                let res = block_on_rpc(async move {
+                    match session {
+                        ActiveSession::Quic {
+                            conn,
+                            next_stream_id,
+                            ..
+                        } => {
+                            let sid = ActiveSession::alloc_quic_stream_id(&next_stream_id);
+                            quic::execute_unary_or_stream(
+                                conn,
+                                quic::QuicCallSpec {
+                                    stream_id: sid,
+                                    opcode,
+                                    qos,
+                                    head_bytes,
+                                    timeout,
+                                },
+                                None,
+                                Some(inline),
+                            )
+                            .await
+                        }
+                        ActiveSession::TcpMux(mux) => {
+                            mux.execute(opcode, qos, head_bytes, None, Some(inline), timeout)
+                                .await
+                        }
+                    }
+                });
+                if let Err(Error::OutcomeUnknown(_)) = &res {
+                    self.clear_if_closed();
+                }
+                res
+            }
+            RpcRequestBody::Reader(reader) => {
+                let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
+                let (tokio_tx, tokio_rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
+                let qos = qos::tier_for_route(path);
+
+                // Bridge synchronous `&mut dyn Read` from caller thread into `rpc_runtime`.
+                rpc_runtime().spawn_blocking(move || {
+                    while let Ok(item) = std_rx.recv() {
+                        if tokio_tx.blocking_send(item).is_err() {
+                            return;
+                        }
+                    }
+                });
+
+                let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<RpcResponse>>(1);
+                rpc_runtime().spawn(async move {
+                    let res = match session {
+                        ActiveSession::Quic {
+                            conn,
+                            next_stream_id,
+                            ..
+                        } => {
+                            let sid = ActiveSession::alloc_quic_stream_id(&next_stream_id);
+                            quic::execute_unary_or_stream(
+                                conn,
+                                quic::QuicCallSpec {
+                                    stream_id: sid,
+                                    opcode,
+                                    qos,
+                                    head_bytes,
+                                    timeout,
+                                },
+                                Some(tokio_rx),
+                                None,
+                            )
+                            .await
+                        }
+                        ActiveSession::TcpMux(mux) => {
+                            mux.execute(opcode, qos, head_bytes, Some(tokio_rx), None, timeout)
+                                .await
+                        }
+                    };
+                    let _ = done_tx.send(res);
+                });
+
+                // Feed 64 KiB chunks synchronously without buffering the whole upload in memory.
+                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if std_tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = std_tx.send(Err(Error::Io(err)));
+                            break;
+                        }
+                    }
+                }
+                drop(std_tx);
+
+                let res = done_rx.recv().map_err(|_| {
+                    Error::OutcomeUnknown("GJRPC01 upload task terminated unexpectedly".into())
+                })?;
+                if let Err(Error::OutcomeUnknown(_)) = &res {
+                    self.clear_if_closed();
+                }
+                res
+            }
+        }
+    }
+
+    fn clear_if_closed(&self) {
+        let mut guard = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(ActiveSession::is_closed) {
+            *guard = None;
+        }
+    }
+}

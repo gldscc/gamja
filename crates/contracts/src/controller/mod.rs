@@ -8,6 +8,7 @@ mod admin;
 mod consensus;
 mod pki;
 mod topology;
+mod tree;
 
 #[cfg(test)]
 mod tests;
@@ -24,9 +25,12 @@ pub use pki::{
     RenewRequest, RevokeJoinTokenRequest,
 };
 pub use topology::{
-    AgentRecord, ClusterSnapshot, ControllerPeerStatus, DiscoverReply, DiscoverRequest,
-    HeartbeatReply, HeartbeatRequest, ReplicaGroupRecord,
+    AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, ClusterSnapshot, ControllerPeerStatus,
+    DiscoverReply, DiscoverRequest, DrainNodeReply, DrainNodeRequest, HeartbeatReply,
+    HeartbeatRequest, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
+    WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
 };
+pub use tree::{TREE_FANOUT, TreePosition, compute_tree_position};
 
 use crate::replication::{decode_hex, encode_hex, valid_domain_id};
 use model::{Error, Result};

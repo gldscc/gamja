@@ -13,7 +13,8 @@ use gamja_controller::{
     ControllerNode,
     config::{
         ClusterInitOutput, ControllerConfig, ControllerPeerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-        DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, init_cluster,
+        DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
+        DEFAULT_STATE_CAPACITY_BYTES, init_cluster,
     },
 };
 use model::Result;
@@ -69,6 +70,7 @@ pub fn build_single_node_cluster(
         election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
         failover_grace_ms: gamja_controller::config::DEFAULT_FAILOVER_GRACE_MS,
         failover_check_interval_ms: gamja_controller::config::DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+        state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
     };
     let init = init_cluster(std::slice::from_ref(&cfg))?;
     Ok((cfg, init))
@@ -118,6 +120,7 @@ pub fn build_three_node_cluster(
             failover_grace_ms: gamja_controller::config::DEFAULT_FAILOVER_GRACE_MS,
             failover_check_interval_ms:
                 gamja_controller::config::DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
         });
     }
     let init = init_cluster(&configs)?;
@@ -168,6 +171,19 @@ pub fn sample_agent_status(
         activity: StoreActivity::default(),
         rpc_addr: rpc_addr.to_string(),
         metrics_addr: None,
+        in_flight_maintenance: Vec::new(),
+    }
+}
+
+pub fn sample_heartbeat(status: AgentStatus) -> contracts::controller::HeartbeatRequest {
+    contracts::controller::HeartbeatRequest {
+        status,
+        in_flight_maintenance: Vec::new(),
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: Default::default(),
+        primary_affinity: None,
     }
 }
 

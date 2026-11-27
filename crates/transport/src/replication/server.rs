@@ -2,11 +2,11 @@
 
 use super::wire as repl_wire;
 use crate::{
-    server::{ResponseBody, ServerState, limits, reply_error, work},
+    server::{ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work},
     wire::{self, Decoder, Encoder},
 };
 use contracts::replication::{QuorumReplica, ShardStore};
-use hyper::{Request, Response, body::Incoming};
+use hyper::Response;
 use model::{ChunkId, Error, Result, io::Class};
 use std::{
     io::{self, Read},
@@ -14,12 +14,12 @@ use std::{
 };
 
 pub(crate) async fn handle(
-    request: Request<Incoming>,
+    request: RpcRequest,
     quorum: Option<Arc<dyn QuorumReplica>>,
     shards: Option<Arc<dyn ShardStore>>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    match request.uri().path() {
+    match request.path() {
         repl_wire::PATH_QUORUM_REPLICATE => {
             let Some(quorum) = quorum else {
                 return reply_error(Error::InvalidArgument(
@@ -89,7 +89,7 @@ pub(crate) async fn handle(
 }
 
 async fn replicate_batch(
-    request: Request<Incoming>,
+    request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -125,7 +125,7 @@ async fn replicate_batch(
 }
 
 async fn read_fence(
-    request: Request<Incoming>,
+    request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -143,7 +143,7 @@ async fn read_fence(
 }
 
 async fn fetch_log(
-    request: Request<Incoming>,
+    request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -269,7 +269,7 @@ impl Read for VerifyingShardReader<'_> {
 }
 
 async fn put_shard(
-    request: Request<Incoming>,
+    request: RpcRequest,
     shards: Arc<dyn ShardStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -298,7 +298,7 @@ async fn put_shard(
 }
 
 async fn get_shard(
-    request: Request<Incoming>,
+    request: RpcRequest,
     shards: Arc<dyn ShardStore>,
     state: Arc<ServerState>,
     is_range: bool,
@@ -393,7 +393,7 @@ async fn get_shard(
 }
 
 async fn head_shard(
-    request: Request<Incoming>,
+    request: RpcRequest,
     shards: Arc<dyn ShardStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -423,7 +423,7 @@ async fn head_shard(
 }
 
 async fn delete_shard(
-    request: Request<Incoming>,
+    request: RpcRequest,
     shards: Arc<dyn ShardStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {

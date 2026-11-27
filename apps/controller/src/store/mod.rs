@@ -6,6 +6,7 @@
 
 mod apply;
 mod apply_agents;
+mod apply_autopilot;
 mod apply_tables;
 mod catchup;
 mod commands;
@@ -19,6 +20,7 @@ mod tests;
 pub use commands::{AgentRoleUpdate, ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind};
 pub use snapshot::{PartitionDirectory, TableCatalog};
 
+use crate::config::{DEFAULT_STATE_CAPACITY_BYTES, MIN_STATE_CAPACITY_BYTES};
 use arc_swap::ArcSwap;
 use catchup::CatchupLog;
 use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
@@ -29,16 +31,25 @@ use snapshot::{ControllerReadSnapshot, build_snapshot_from_db};
 use std::{
     fs, io,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use transport::control::Placement;
 use volume::{Limits, Store, device::Group};
 
-/// KV database namespace for `gamja-controller` v2 state.
+/// KV database namespace for `gamja-controller` state.
 pub const NAMESPACE: &[u8] = b"gamja-controller/v2";
 
-/// Sparse `volume::Store` backing capacity (64 MiB).
-pub const STATE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
+/// Default sparse `volume::Store` backing capacity (64 MiB).
+pub const STATE_CAPACITY_BYTES: u64 = DEFAULT_STATE_CAPACITY_BYTES;
+
+/// Bounded `TopologyDelta` history ring buffer capacity.
+pub const MAX_DELTA_RING: usize = 4096;
+
+/// Bounded immutable audit ring buffer capacity.
+pub const MAX_AUDIT_RING_ENTRIES: usize = contracts::controller::MAX_AUDIT_LOG_RING;
 
 /// Bounded local catch-up log ceiling (4 MiB).
 pub const MAX_CATCHUP_LOG_BYTES: usize = 4 * 1024 * 1024;
@@ -61,6 +72,8 @@ pub(super) const TABLE_CATALOG: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("table_catalog");
 pub(super) const PARTITION_DIRECTORIES: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("partition_directories");
+pub(super) const PLACEMENT_POLICIES: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("placement_policies");
 
 pub(super) const META_KEY: &[u8] = b"meta";
 pub(super) const CA_ROOT_KEY: &[u8] = b"root";
@@ -69,6 +82,8 @@ pub(super) const CA_ROOT_KEY: &[u8] = b"root";
 pub struct ControllerStore {
     pub(in crate::store) group_id: ReplicaGroupId,
     pub(in crate::store) replica_id: ReplicaId,
+    pub(in crate::store) state_capacity_bytes: u64,
+    pub(in crate::store) wal_syncs: Arc<AtomicU64>,
     pub(in crate::store) db: Database,
     pub(in crate::store) inner: Mutex<StoreInner>,
     pub(in crate::store) snapshot: ArcSwap<ControllerReadSnapshot>,
@@ -80,18 +95,36 @@ pub(in crate::store) struct StoreInner {
 }
 
 impl ControllerStore {
-    /// Open or initialize the controller's 64 MiB sparse `volume::Store` + KV tables + catch-up log.
+    /// Open or initialize the controller's default 64 MiB sparse `volume::Store` + KV tables + catch-up log.
     pub fn open(state_dir: &Path, group_id: ReplicaGroupId, replica_id: ReplicaId) -> Result<Self> {
+        Self::open_with_capacity(state_dir, group_id, replica_id, STATE_CAPACITY_BYTES)
+    }
+
+    /// Open or initialize the controller's sparse `volume::Store` with configurable `state_capacity_bytes`.
+    pub fn open_with_capacity(
+        state_dir: &Path,
+        group_id: ReplicaGroupId,
+        replica_id: ReplicaId,
+        state_capacity_bytes: u64,
+    ) -> Result<Self> {
         if !state_dir.is_absolute() {
             return Err(Error::InvalidArgument(
                 "controller state_dir must be absolute",
+            ));
+        }
+        if state_capacity_bytes < MIN_STATE_CAPACITY_BYTES {
+            return Err(Error::InvalidArgument(
+                "controller state_capacity_bytes must be >= 4 MiB",
             ));
         }
         fs::create_dir_all(state_dir)?;
         let store_path = state_dir.join("controller.img");
         let log_path = state_dir.join("catchup.log");
 
-        let db = Database::raw(open_or_create_store(&store_path)?, NAMESPACE)?;
+        let db = Database::raw(
+            open_or_create_store(&store_path, state_capacity_bytes)?,
+            NAMESPACE,
+        )?;
         let tx = db.begin_write()?;
         tx.open_table(RAFT_META)?;
         tx.open_table(OWNERS)?;
@@ -105,15 +138,19 @@ impl ControllerStore {
         tx.open_table(AUDIT_LOG)?;
         tx.open_table(TABLE_CATALOG)?;
         tx.open_table(PARTITION_DIRECTORIES)?;
+        tx.open_table(PLACEMENT_POLICIES)?;
         tx.commit()?;
 
         let meta = read_raft_meta(&db)?;
-        let log = CatchupLog::open(log_path)?;
+        let wal_syncs = Arc::new(AtomicU64::new(0));
+        let log = CatchupLog::open_with_counter(log_path, wal_syncs.clone())?;
         let initial_snapshot = build_snapshot_from_db(&db, &meta, &log)?;
 
         let store = Self {
             group_id,
             replica_id,
+            state_capacity_bytes,
+            wal_syncs,
             db,
             inner: Mutex::new(StoreInner { meta, log }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
@@ -125,6 +162,28 @@ impl ControllerStore {
             let _ = store.apply_committed_up_to(committed)?;
         }
         Ok(store)
+    }
+
+    pub fn state_capacity_bytes(&self) -> u64 {
+        self.state_capacity_bytes
+    }
+
+    pub fn wal_sync_count(&self) -> u64 {
+        self.wal_syncs.load(Ordering::Relaxed)
+    }
+
+    /// Adjust the in-memory delta ring capacity (bounded to `[1, MAX_DELTA_RING]`).
+    pub fn set_max_delta_ring(&self, cap: usize) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        let capped = cap.clamp(1, MAX_DELTA_RING);
+        let mut next = (*self.snapshot.load_full()).clone();
+        next.max_delta_ring = capped;
+        while next.delta_ring.len() > capped {
+            next.delta_ring.pop_front();
+        }
+        let _ = &mut guard;
+        self.snapshot.store(Arc::new(next));
+        Ok(())
     }
 
     pub fn group_id(&self) -> ReplicaGroupId {
@@ -178,7 +237,7 @@ impl ControllerStore {
     }
 }
 
-fn open_or_create_store(path: &Path) -> Result<Arc<Store>> {
+fn open_or_create_store(path: &Path, capacity_bytes: u64) -> Result<Arc<Store>> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -189,7 +248,7 @@ fn open_or_create_store(path: &Path) -> Result<Arc<Store>> {
     let group = match Group::open(&[path.to_path_buf()]) {
         Ok(group) => group,
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-            match Group::create_image(path, STATE_CAPACITY_BYTES) {
+            match Group::create_image(path, capacity_bytes) {
                 Ok(group) => group,
                 Err(Error::Io(create_error))
                     if create_error.kind() == io::ErrorKind::AlreadyExists =>

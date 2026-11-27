@@ -1,0 +1,333 @@
+//! Bidirectional `k = 32` deterministic tree topology sync, 1-tick parent failure bypass,
+//! child liveness aggregation, and downward `ClusterMapEpoch` routing for `gamja-agent`.
+
+use contracts::{
+    agent::NodeState,
+    controller::{
+        AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, TREE_FANOUT, TreePosition,
+        compute_tree_position,
+    },
+    replication::ReplicaId,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::RwLock,
+};
+
+/// Selected upstream heartbeat target for one `gamja-agent` node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeartbeatTarget {
+    /// `N <= 32` or L1 root (`depth == 1`): 1-hop direct to `gamja-controller` (0ms overhead).
+    DirectController,
+    /// `N > 32`: forward upward through deterministic tree parent.
+    TreeParent { node_id: String, rpc_addr: String },
+    /// `N > 32` after primary parent failure: immediate 1-tick bypass to deterministic fallback.
+    FallbackParent { node_id: String, rpc_addr: String },
+}
+
+#[derive(Clone, Debug)]
+struct ChildLiveness {
+    state: NodeState,
+    last_seen_ms: u64,
+}
+
+struct TreeInner {
+    sorted_live_nodes: Vec<String>,
+    node_addrs: BTreeMap<String, String>,
+    position: Option<TreePosition>,
+    failed_parents: BTreeSet<String>,
+    child_liveness: BTreeMap<String, ChildLiveness>,
+    last_epoch: u64,
+}
+
+/// Thread-safe `k = 32` deterministic tree state maintained by `AgentNode`.
+pub struct TreeSyncState {
+    self_node_id: String,
+    inner: RwLock<TreeInner>,
+}
+
+impl TreeSyncState {
+    pub fn new(self_node_id: impl Into<String>) -> Self {
+        Self {
+            self_node_id: self_node_id.into(),
+            inner: RwLock::new(TreeInner {
+                sorted_live_nodes: Vec::new(),
+                node_addrs: BTreeMap::new(),
+                position: None,
+                failed_parents: BTreeSet::new(),
+                child_liveness: BTreeMap::new(),
+                last_epoch: 0,
+            }),
+        }
+    }
+
+    pub fn self_node_id(&self) -> &str {
+        &self.self_node_id
+    }
+
+    /// Recompute `TreePosition` from discovered [`AgentRecord`]s, excluding `NodeState::Fenced`.
+    pub fn sync_from_agents(&self, agents: &[AgentRecord]) -> Option<TreePosition> {
+        self.recompute(agents, &[], None)
+    }
+
+    /// Recompute `TreePosition` from an authoritative [`ClusterMapEpoch`].
+    pub fn sync_from_epoch(&self, epoch: &ClusterMapEpoch) -> Option<TreePosition> {
+        self.recompute(
+            &epoch.agents,
+            &epoch.unavailable_replicas,
+            Some(epoch.epoch),
+        )
+    }
+
+    fn recompute(
+        &self,
+        agents: &[AgentRecord],
+        unavailable: &[ReplicaId],
+        epoch_num: Option<u64>,
+    ) -> Option<TreePosition> {
+        let mut live_ids = Vec::with_capacity(agents.len());
+        let mut addrs = BTreeMap::new();
+        for agent in agents {
+            if agent.node_state == NodeState::Fenced || unavailable.contains(&agent.replica_id) {
+                continue;
+            }
+            addrs.insert(agent.node_id.clone(), agent.rpc_addr.clone());
+            live_ids.push(agent.node_id.clone());
+        }
+        if !addrs.contains_key(&self.self_node_id) {
+            live_ids.push(self.self_node_id.clone());
+        }
+        live_ids.sort();
+        live_ids.dedup();
+
+        let pos = compute_tree_position(&live_ids, &self.self_node_id);
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ep) = epoch_num {
+            if ep < guard.last_epoch {
+                return guard.position.clone();
+            }
+            guard.last_epoch = ep;
+        }
+        let child_set: BTreeSet<String> = pos
+            .as_ref()
+            .map(|p| p.children_node_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        guard
+            .child_liveness
+            .retain(|node_id, _| child_set.contains(node_id));
+        guard
+            .failed_parents
+            .retain(|node_id| addrs.contains_key(node_id));
+        guard.sorted_live_nodes = live_ids;
+        guard.node_addrs = addrs;
+        guard.position = pos.clone();
+        pos
+    }
+
+    pub fn position(&self) -> Option<TreePosition> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .position
+            .clone()
+    }
+
+    pub fn live_node_count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sorted_live_nodes
+            .len()
+    }
+
+    /// Select upstream heartbeat destination:
+    /// - `N <= 32` or depth-1 root -> `DirectController` (0ms overhead).
+    /// - `N > 32` -> `TreeParent`, or `FallbackParent` in 1 tick when primary parent failed.
+    pub fn select_heartbeat_target(&self) -> HeartbeatTarget {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if guard.sorted_live_nodes.len() <= TREE_FANOUT {
+            return HeartbeatTarget::DirectController;
+        }
+        let Some(pos) = &guard.position else {
+            return HeartbeatTarget::DirectController;
+        };
+        let Some(parent_id) = &pos.parent_node_id else {
+            return HeartbeatTarget::DirectController;
+        };
+        if !guard.failed_parents.contains(parent_id)
+            && let Some(addr) = guard.node_addrs.get(parent_id)
+        {
+            return HeartbeatTarget::TreeParent {
+                node_id: parent_id.clone(),
+                rpc_addr: addr.clone(),
+            };
+        }
+        if let Some(fallback_id) = &pos.fallback_parent_node_id
+            && !guard.failed_parents.contains(fallback_id)
+            && let Some(addr) = guard.node_addrs.get(fallback_id)
+        {
+            return HeartbeatTarget::FallbackParent {
+                node_id: fallback_id.clone(),
+                rpc_addr: addr.clone(),
+            };
+        }
+        HeartbeatTarget::DirectController
+    }
+
+    /// Mark an upstream parent unreachable so the very next tick bypasses to `fallback_parent_node_id`.
+    pub fn mark_parent_failed(&self, parent_node_id: &str) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.failed_parents.insert(parent_node_id.to_owned());
+    }
+
+    pub fn clear_parent_failure(&self, parent_node_id: &str) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.failed_parents.remove(parent_node_id);
+    }
+
+    /// Record a direct child node's heartbeat for upward [`AggregatedLivenessReport`] relay.
+    pub fn record_child_heartbeat(
+        &self,
+        child_node_id: &str,
+        state: NodeState,
+        observed_at_ms: u64,
+    ) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.child_liveness.insert(
+            child_node_id.to_owned(),
+            ChildLiveness {
+                state,
+                last_seen_ms: observed_at_ms,
+            },
+        );
+    }
+
+    /// Build an [`AggregatedLivenessReport`] summarizing this relay's assigned tree children.
+    pub fn build_aggregated_liveness(
+        &self,
+        now_ms: u64,
+        grace_ms: u64,
+    ) -> AggregatedLivenessReport {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut report = AggregatedLivenessReport {
+            reporter_node_id: self.self_node_id.clone(),
+            reported_at_ms: now_ms,
+            dead_nodes: Vec::new(),
+            alive_nodes: Vec::new(),
+            degraded_nodes: Vec::new(),
+        };
+        let Some(pos) = &guard.position else {
+            return report;
+        };
+        for child_id in &pos.children_node_ids {
+            match guard.child_liveness.get(child_id) {
+                Some(entry) if now_ms.saturating_sub(entry.last_seen_ms) <= grace_ms => {
+                    match entry.state {
+                        NodeState::Degraded => report.degraded_nodes.push(child_id.clone()),
+                        NodeState::Fenced => report.dead_nodes.push(child_id.clone()),
+                        _ => report.alive_nodes.push(child_id.clone()),
+                    }
+                }
+                _ => report.dead_nodes.push(child_id.clone()),
+            }
+        }
+        report
+    }
+
+    /// Downstream child `(node_id, rpc_addr)` targets for downward `ClusterMapEpoch` propagation.
+    pub fn downward_children_targets(&self) -> Vec<(String, String)> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = &guard.position else {
+            return Vec::new();
+        };
+        pos.children_node_ids
+            .iter()
+            .filter_map(|id| {
+                guard
+                    .node_addrs
+                    .get(id)
+                    .map(|addr| (id.clone(), addr.clone()))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::replication::ReplicaRole;
+
+    fn mk_agents(count: usize) -> Vec<AgentRecord> {
+        (0..count)
+            .map(|i| {
+                let mut raw = [0u8; 16];
+                raw[12..16].copy_from_slice(&(i as u32 + 1).to_be_bytes());
+                AgentRecord {
+                    replica_id: ReplicaId(raw),
+                    pool_id: "01".repeat(16),
+                    node_id: format!("node-{i:04}"),
+                    rack: "rack-a".into(),
+                    rpc_addr: format!("10.0.{}.{}:7000", i / 250, (i % 250) + 1),
+                    metrics_addr: None,
+                    role: ReplicaRole::Standalone,
+                    node_state: NodeState::Active,
+                    last_heartbeat_ms: 1_000,
+                    last_status: None,
+                    zone: None,
+                    media_class: None,
+                    tier_role: None,
+                    labels: BTreeMap::new(),
+                    primary_affinity: None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn small_cluster_uses_direct_controller_and_large_cluster_bypasses_failed_parent_in_one_tick() {
+        let agents_32 = mk_agents(32);
+        let tree_small = TreeSyncState::new("node-0031");
+        let pos_small = tree_small.sync_from_agents(&agents_32).unwrap();
+        assert_eq!(pos_small.depth, 1);
+        assert!(pos_small.parent_node_id.is_none());
+        assert_eq!(
+            tree_small.select_heartbeat_target(),
+            HeartbeatTarget::DirectController
+        );
+
+        let agents_1200 = mk_agents(1200);
+        let tree_leaf = TreeSyncState::new("node-1100");
+        let pos_leaf = tree_leaf.sync_from_agents(&agents_1200).unwrap();
+        assert_eq!(pos_leaf.depth, 3);
+        let parent_id = pos_leaf.parent_node_id.clone().unwrap();
+        let fallback_id = pos_leaf.fallback_parent_node_id.clone().unwrap();
+        assert_ne!(parent_id, fallback_id);
+
+        assert!(matches!(
+            tree_leaf.select_heartbeat_target(),
+            HeartbeatTarget::TreeParent { ref node_id, .. } if node_id == &parent_id
+        ));
+
+        // Simulate primary parent failure -> 1-tick bypass to deterministic fallback parent.
+        tree_leaf.mark_parent_failed(&parent_id);
+        assert!(matches!(
+            tree_leaf.select_heartbeat_target(),
+            HeartbeatTarget::FallbackParent { ref node_id, .. } if node_id == &fallback_id
+        ));
+
+        // Relay L1 node aggregates assigned children into AggregatedLivenessReport.
+        let relay = TreeSyncState::new("node-0000");
+        let relay_pos = relay.sync_from_agents(&agents_1200).unwrap();
+        assert_eq!(relay_pos.depth, 1);
+        assert_eq!(relay_pos.children_node_ids.len(), TREE_FANOUT - 1);
+        let c0 = relay_pos.children_node_ids[0].clone();
+        let c1 = relay_pos.children_node_ids[1].clone();
+        relay.record_child_heartbeat(&c0, NodeState::Active, 10_000);
+        relay.record_child_heartbeat(&c1, NodeState::Degraded, 10_000);
+        let agg = relay.build_aggregated_liveness(11_000, 5_000);
+        assert!(agg.alive_nodes.contains(&c0));
+        assert!(agg.degraded_nodes.contains(&c1));
+        assert_eq!(agg.dead_nodes.len(), TREE_FANOUT - 3);
+        assert_eq!(relay.downward_children_targets().len(), TREE_FANOUT - 1);
+    }
+}

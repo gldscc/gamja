@@ -1,10 +1,10 @@
 //! Server handlers for `/v1/files`, `/v1/files/read`, and `/v1/files/write`
 //! (`contracts::files::FilesPort`, commands `60..=79`).
 
-use super::{ResponseBody, ServerState, limits, reply_error, work};
+use super::{ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work};
 use crate::wire::{self, Decoder, files as files_wire};
 use contracts::files::{FilesError, FilesPort, MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS, WriteOp};
-use hyper::{Request, Response, body::Incoming};
+use hyper::Response;
 use model::{Error, Result, io::Class};
 use std::{
     io::{self, Read, Write},
@@ -12,7 +12,7 @@ use std::{
 };
 
 pub(super) async fn call(
-    request: Request<Incoming>,
+    request: RpcRequest,
     port: Arc<dyn FilesPort>,
     lease: Option<Box<dyn Send + Sync>>,
     state: Arc<ServerState>,
@@ -228,7 +228,7 @@ impl Write for FilesReadStreamWriter<'_> {
 }
 
 pub(super) async fn read(
-    request: Request<Incoming>,
+    request: RpcRequest,
     port: Arc<dyn FilesPort>,
     lease: Option<Box<dyn Send + Sync>>,
     state: Arc<ServerState>,
@@ -282,7 +282,7 @@ pub(super) async fn read(
 }
 
 pub(super) async fn write(
-    request: Request<Incoming>,
+    request: RpcRequest,
     port: Arc<dyn FilesPort>,
     lease: Option<Box<dyn Send + Sync>>,
     state: Arc<ServerState>,

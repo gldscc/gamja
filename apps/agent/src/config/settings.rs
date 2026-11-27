@@ -1,8 +1,9 @@
 use super::helpers::default_true;
 use crate::block::ColdSettings;
 use model::{Error, Result};
+use placement::{MediaClass, TierRole};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use transport::pki::DEFAULT_RENEW_BEFORE_SECS;
 use zeroize::Zeroizing;
 
@@ -20,6 +21,12 @@ const fn default_gc_snapshot_pin_ttl_secs() -> u64 {
 }
 const fn default_gc_high_pressure_pin_ttl_secs() -> u64 {
     volume::DEFAULT_HIGH_PRESSURE_PIN_TTL.as_secs()
+}
+const fn default_scrub_interval_secs() -> u64 {
+    300
+}
+const fn default_one_shard() -> usize {
+    1
 }
 const fn default_ec_auto_seal_interval_secs() -> u64 {
     60
@@ -110,6 +117,9 @@ pub struct GcSettings {
     /// Tightened snapshot pin TTL in seconds under high disk usage (`>= 90%`).
     #[serde(default = "default_gc_high_pressure_pin_ttl_secs")]
     pub high_pressure_pin_ttl_secs: u64,
+    /// Periodic background `P2` bit-rot scrubber interval in seconds (`0` disables timer).
+    #[serde(default = "default_scrub_interval_secs")]
+    pub scrub_interval_secs: u64,
 }
 
 impl Default for GcSettings {
@@ -119,6 +129,7 @@ impl Default for GcSettings {
             bandwidth_mib_s: default_gc_bandwidth_mib_s(),
             snapshot_pin_ttl_secs: default_gc_snapshot_pin_ttl_secs(),
             high_pressure_pin_ttl_secs: default_gc_high_pressure_pin_ttl_secs(),
+            scrub_interval_secs: default_scrub_interval_secs(),
         }
     }
 }
@@ -130,9 +141,10 @@ impl GcSettings {
             || !(1..=86_400).contains(&self.snapshot_pin_ttl_secs)
             || self.high_pressure_pin_ttl_secs == 0
             || self.high_pressure_pin_ttl_secs > self.snapshot_pin_ttl_secs
+            || self.scrub_interval_secs > 86_400
         {
             return Err(Error::InvalidArgument(
-                "invalid gamja-agent online GC settings",
+                "invalid gamja-agent online GC or scrub settings",
             ));
         }
         Ok(())
@@ -148,6 +160,20 @@ impl GcSettings {
     }
 }
 
+/// Per-disk specification for Micro-Store linear scaling (`[storage.microstore_disks]`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MicroStoreDiskSettings {
+    pub disk_id: String,
+    pub control_path: PathBuf,
+    #[serde(default)]
+    pub devices: Vec<PathBuf>,
+    #[serde(default)]
+    pub media_class: MediaClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards_override: Option<usize>,
+}
+
 /// Storage engine tuning parameters for `gamja-agent`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +184,24 @@ pub struct StorageSettings {
     pub coordinated_io: bool,
     #[serde(default)]
     pub journal_wait_ms: u64,
+    #[serde(default)]
+    pub media_class: MediaClass,
+    #[serde(default = "default_one_shard")]
+    pub nvme_shards_per_disk: usize,
+    #[serde(default = "default_one_shard")]
+    pub ssd_shards_per_disk: usize,
+    #[serde(default)]
+    pub microstore_shards_enabled: bool,
+    #[serde(default)]
+    pub microstore_disks: Vec<MicroStoreDiskSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_role: Option<TierRole>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_affinity: Option<u8>,
 }
 
 impl Default for StorageSettings {
@@ -166,7 +210,118 @@ impl Default for StorageSettings {
             small_object_threshold_bytes: default_small_threshold(),
             coordinated_io: false,
             journal_wait_ms: 0,
+            media_class: MediaClass::default(),
+            nvme_shards_per_disk: 1,
+            ssd_shards_per_disk: 1,
+            microstore_shards_enabled: false,
+            microstore_disks: Vec::new(),
+            zone: None,
+            tier_role: None,
+            labels: BTreeMap::new(),
+            primary_affinity: None,
         }
+    }
+}
+
+impl StorageSettings {
+    pub fn validate(&self) -> Result<()> {
+        if self.nvme_shards_per_disk == 0
+            || self.nvme_shards_per_disk > 64
+            || self.ssd_shards_per_disk == 0
+            || self.ssd_shards_per_disk > 64
+        {
+            return Err(Error::InvalidArgument(
+                "micro-store shards per disk must be within 1..=64",
+            ));
+        }
+        if let Some(affinity) = self.primary_affinity
+            && affinity > 100
+        {
+            return Err(Error::InvalidArgument(
+                "primary_affinity must be within 0..=100",
+            ));
+        }
+        if let Some(zone) = &self.zone
+            && (zone.is_empty() || zone.len() > 128)
+        {
+            return Err(Error::InvalidArgument("invalid node zone metadata"));
+        }
+        Ok(())
+    }
+
+    /// True when Micro-Store linear scaling beyond single-device `N=1` parity is enabled.
+    pub fn uses_microstore_router(&self) -> bool {
+        self.microstore_shards_enabled
+            || !self.microstore_disks.is_empty()
+            || self.nvme_shards_per_disk > 1
+            || self.ssd_shards_per_disk > 1
+    }
+
+    pub fn build_microstore_config(
+        &self,
+        approval_root: Option<PathBuf>,
+        limits: volume::Limits,
+    ) -> pool::MicroStoreConfig {
+        pool::MicroStoreConfig {
+            approval_root,
+            limits,
+            nvme_shards_per_disk: self.nvme_shards_per_disk,
+            ssd_shards_per_disk: self.ssd_shards_per_disk,
+        }
+    }
+
+    pub fn resolve_microstore_disks(&self, devices: &[PathBuf]) -> Vec<pool::DiskSpec> {
+        if !self.microstore_disks.is_empty() {
+            return self
+                .microstore_disks
+                .iter()
+                .map(|d| pool::DiskSpec {
+                    disk_id: d.disk_id.clone(),
+                    control_path: d.control_path.clone(),
+                    devices: d.devices.clone(),
+                    media_class: d.media_class,
+                    shards_override: d.shards_override,
+                })
+                .collect();
+        }
+        devices
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let mut shards_path = path.as_os_str().to_os_string();
+                shards_path.push(".shards");
+                let control_path = if self.media_class == MediaClass::Hdd
+                    || (self.nvme_shards_per_disk == 1 && self.ssd_shards_per_disk == 1)
+                {
+                    PathBuf::from(shards_path).join("hdd-000.img")
+                } else {
+                    path.clone()
+                };
+                pool::DiskSpec {
+                    disk_id: format!("disk-{idx:02}"),
+                    control_path,
+                    devices: Vec::new(),
+                    media_class: self.media_class,
+                    shards_override: None,
+                }
+            })
+            .collect()
+    }
+
+    pub fn media_class_str(&self) -> &'static str {
+        match self.media_class {
+            MediaClass::Nvme => "nvme",
+            MediaClass::Ssd => "ssd",
+            MediaClass::Hdd => "hdd",
+        }
+    }
+
+    pub fn tier_role_str(&self) -> Option<&'static str> {
+        self.tier_role.map(|r| match r {
+            TierRole::Hot => "hot",
+            TierRole::Cold => "cold",
+            TierRole::Hybrid => "hybrid",
+        })
     }
 }
 

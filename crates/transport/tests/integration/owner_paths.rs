@@ -186,10 +186,64 @@ fn combined_block_rpc_reports_uncertainty_if_flush_fails_after_write() {
 #[test]
 fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> model::Result<()> {
     use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpStream,
+        io::{Read, Write},
+        net::{SocketAddr, TcpStream},
         time::Duration,
     };
+
+    fn send_gjrpc_status(
+        addr: SocketAddr,
+        route: &str,
+        extra_headers: &[(&str, &str)],
+        declared_len: u64,
+        fin: bool,
+    ) -> model::Result<u16> {
+        let mut hdrs: Vec<(&str, String)> = vec![
+            ("content-type", "application/x-gamja-rpc".to_owned()),
+            ("authorization", format!("Bearer {TOKEN}")),
+        ];
+        for (k, v) in extra_headers {
+            hdrs.push((*k, (*v).to_owned()));
+        }
+        let mut head_body = Vec::new();
+        head_body.extend_from_slice(&(route.len() as u16).to_be_bytes());
+        head_body.extend_from_slice(route.as_bytes());
+        head_body.push(1);
+        head_body.extend_from_slice(&declared_len.to_be_bytes());
+        head_body.push(hdrs.len() as u8);
+        for (k, v) in &hdrs {
+            head_body.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            head_body.extend_from_slice(k.as_bytes());
+            head_body.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            head_body.extend_from_slice(v.as_bytes());
+        }
+        let mut payload = Vec::with_capacity(4 + head_body.len());
+        payload.extend_from_slice(&(head_body.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&head_body);
+
+        let mut frame_hdr = [0u8; 16];
+        frame_hdr[0..4].copy_from_slice(b"GJR1");
+        frame_hdr[4] = 1 | if fin { 0x10 } else { 0 }; // P1 + optional FIN
+        frame_hdr[5] = 0x23;
+        frame_hdr[6..10].copy_from_slice(&1u32.to_be_bytes());
+        frame_hdr[10..14].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame_hdr[14..16].copy_from_slice(&1024u16.to_be_bytes());
+
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.write_all(&frame_hdr)?;
+        stream.write_all(&payload)?;
+
+        let mut resp_hdr = [0u8; 16];
+        stream.read_exact(&mut resp_hdr)?;
+        assert_eq!(&resp_hdr[0..4], b"GJR1");
+        let resp_len = u32::from_be_bytes(resp_hdr[10..14].try_into().unwrap()) as usize;
+        let mut resp_payload = vec![0u8; resp_len];
+        stream.read_exact(&mut resp_payload)?;
+        let resp_head_len = u16::from_be_bytes([resp_payload[0], resp_payload[1]]) as usize;
+        assert!(resp_head_len >= 3);
+        Ok(u16::from_be_bytes([resp_payload[2], resp_payload[3]]))
+    }
 
     let work = tempfile::tempdir()?;
     let path = work.path().join("owner");
@@ -221,23 +275,16 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> model::Re
         "/v1/objects/activation",
     ] {
         for (headers, status) in [
-            ("", 400),
-            ("x-gamja-owner-epoch: 0\r\n", 400),
-            ("x-gamja-owner-epoch: 7\r\nx-gamja-owner-epoch: 7\r\n", 400),
-            ("x-gamja-owner-epoch: 6\r\n", 409),
+            (&[][..], 400u16),
+            (&[("x-gamja-owner-epoch", "0")][..], 400),
+            (
+                &[("x-gamja-owner-epoch", "7"), ("x-gamja-owner-epoch", "7")][..],
+                400,
+            ),
+            (&[("x-gamja-owner-epoch", "6")][..], 409),
         ] {
-            let mut stream = TcpStream::connect(listener.address())?;
-            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-            write!(
-                stream,
-                "POST {route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\n{headers}Content-Length: 65536\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
-            )?;
-            let mut response = String::new();
-            BufReader::new(stream).read_line(&mut response)?;
-            assert!(
-                response.starts_with(&format!("HTTP/1.1 {status} ")),
-                "{route}: {response}"
-            );
+            let actual = send_gjrpc_status(listener.address(), route, headers, 65536, false)?;
+            assert_eq!(actual, status, "{route}: {actual}");
         }
     }
 
@@ -254,15 +301,14 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> model::Re
         unauthorized.activation_digest(),
         Err(Error::Unauthorized)
     ));
-    let mut stream = TcpStream::connect(listener.address())?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    write!(
-        stream,
-        "POST /v1/objects/activation HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\nx-gamja-owner-epoch: 7\r\nContent-Length: 65536\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+    let status = send_gjrpc_status(
+        listener.address(),
+        "/v1/objects/activation",
+        &[("x-gamja-owner-epoch", "7")],
+        65536,
+        false,
     )?;
-    let mut response = String::new();
-    BufReader::new(stream).read_line(&mut response)?;
-    assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+    assert_eq!(status, 400);
 
     // Payload budget rejects oversize writes and accepts exact limit; stale epoch is fenced.
     assert!(matches!(

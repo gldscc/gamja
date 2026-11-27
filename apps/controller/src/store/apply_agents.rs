@@ -51,8 +51,10 @@ pub(super) fn apply_upsert_agent(
                     grp_changed = true;
                 }
                 if reported_term < grp.term {
-                    // Returning stale-term replica MUST NOT reclaim Primary in discovery.
-                    if record.replica_id != grp.leader_replica {
+                    // Returning stale-term Primary MUST NOT reclaim leadership in discovery;
+                    // healthy surviving Followers at the previous term simply have not yet
+                    // processed the incoming ClusterMapEpoch promotion.
+                    if record.role == ReplicaRole::Primary {
                         record.role = ReplicaRole::Follower;
                         if let Some(st) = record.last_status.as_mut() {
                             st.role = ReplicaRole::Follower;

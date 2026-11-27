@@ -106,6 +106,25 @@ impl Transaction<'_> {
         self.commit_batch(Some(mutations))
     }
 
+    pub(in crate::transaction) fn commit_overlay_batch(
+        mut self,
+        mutations: &[Mutation<'_>],
+    ) -> Result<u64> {
+        let bytes = mutations
+            .iter()
+            .try_fold(self.logical_bytes, |sum, mutation| {
+                sum.checked_add(mutation.key.len())
+                    .and_then(|n| n.checked_add(mutation.value.map_or(0, <[u8]>::len)))
+                    .ok_or_else(crate::budget::exhausted)
+            })?;
+        self.operations = self
+            .operations
+            .checked_add(mutations.len())
+            .ok_or_else(crate::budget::exhausted)?;
+        self.logical_bytes = bytes;
+        self.commit_batch(Some(mutations))
+    }
+
     fn commit_batch(self, borrowed: Option<&[Mutation<'_>]>) -> Result<u64> {
         let started = std::time::Instant::now();
         let inner = self.inner;

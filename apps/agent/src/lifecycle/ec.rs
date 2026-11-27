@@ -1,7 +1,7 @@
 use super::cluster::ReplicationCluster;
 use super::workers::OrphanGcTickReport;
 use contracts::{
-    agent::{SealSegmentReport, SealSegmentRequest},
+    agent::{MaintenanceKind, SealSegmentReport, SealSegmentRequest},
     replication::{
         ErasureScheme, MAX_SEGMENT_BYTES, ReconcileReport, ReplicaId, SegmentId, ShardKey,
         ShardStore, StripeManifest,
@@ -20,6 +20,7 @@ const PROBE_KEY: ShardKey = ShardKey {
 impl ReplicationCluster {
     pub fn trigger_reconcile(&self) -> Result<ReconcileReport> {
         self.require_active_primary()?;
+        let _maint = self.enter_maintenance(MaintenanceKind::Rebalance);
         let _guard = self
             .reconcile_lock
             .lock()
@@ -31,6 +32,7 @@ impl ReplicationCluster {
     pub fn seal_segment(&self, req: SealSegmentRequest) -> Result<SealSegmentReport> {
         req.validate()?;
         self.require_active_primary()?;
+        let _maint = (!req.dry_run).then(|| self.enter_maintenance(MaintenanceKind::AutoSealer));
         let _guard = self
             .auto_seal_lock
             .lock()
@@ -74,6 +76,7 @@ impl ReplicationCluster {
 
     pub fn trigger_auto_seal(&self) -> Result<AutoSealReport> {
         self.require_active_primary()?;
+        let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
         let _guard = self
             .auto_seal_lock
             .lock()
@@ -93,6 +96,7 @@ impl ReplicationCluster {
         let Ok(_guard) = self.auto_seal_lock.try_lock() else {
             return Ok(None);
         };
+        let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
         let snapshot = self.build_cluster_snapshot()?;
         self.auto_sealer
             .sweep_store(
@@ -152,7 +156,7 @@ impl ReplicationCluster {
         })
     }
 
-    fn shard_store_map(&self) -> BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
+    pub fn shard_store_map(&self) -> BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
         let peers = self
             .role_state
             .read()

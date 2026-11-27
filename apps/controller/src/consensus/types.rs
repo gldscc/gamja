@@ -1,11 +1,26 @@
-use crate::config::ControllerConfig;
+use crate::{
+    config::ControllerConfig,
+    store::{ApplyOutcome, ControllerCommand},
+};
 use contracts::{controller::LeaderRedirect, replication::ReplicaId};
 use model::Error;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    sync::mpsc::SyncSender,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+
+pub(super) struct PendingProposal {
+    pub(super) command: ControllerCommand,
+    pub(super) tx: SyncSender<std::result::Result<ApplyOutcome, ProposeError>>,
+}
+
+#[derive(Default)]
+pub(super) struct ProposeQueue {
+    pub(super) pending: VecDeque<PendingProposal>,
+    pub(super) flushing: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsensusRole {

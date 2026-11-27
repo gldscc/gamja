@@ -26,11 +26,7 @@ use placement::{
     MediaClass, TierRole, default_primary_affinity,
     replication::{ReplicaTarget, plan_quorum_group},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-    time::Duration,
-};
+use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
 use transport::{
     ClientConfig, SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort,
     pki::{PeerPrincipal, unix_now_ms},
@@ -423,22 +419,37 @@ fn build_replica_targets(agents: &[AgentRecord]) -> Vec<ReplicaTarget> {
             .map(|s| s.disk.committed_bytes)
             .unwrap_or(0)
             .min(capacity_bytes);
+        let media_class = match agent.media_class.as_deref() {
+            Some("nvme") => MediaClass::Nvme,
+            Some("hdd") => MediaClass::Hdd,
+            _ => MediaClass::default(),
+        };
+        let tier_role = match agent.tier_role.as_deref() {
+            Some("hot") => TierRole::Hot,
+            Some("cold") => TierRole::Cold,
+            _ => TierRole::default(),
+        };
         out.push(ReplicaTarget {
             replica: agent.replica_id,
             pool: candidate_pool,
             node: agent.node_id.clone(),
-            zone: None,
+            zone: agent.zone.clone(),
             rack: (!agent.rack.is_empty()).then(|| agent.rack.clone()),
             backing_devices: Vec::new(),
             capacity_bytes,
             unavailable_bytes,
             weight: 1,
-            media_class: MediaClass::default(),
-            tier_role: TierRole::default(),
-            labels: BTreeMap::new(),
-            primary_affinity: default_primary_affinity(),
+            media_class,
+            tier_role,
+            labels: agent.labels.clone(),
+            primary_affinity: agent
+                .primary_affinity
+                .unwrap_or_else(default_primary_affinity),
             draining: matches!(agent.node_state, NodeState::Draining | NodeState::Cordoned),
-            unhealthy: matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance),
+            unhealthy: matches!(
+                agent.node_state,
+                NodeState::Fenced | NodeState::Maintenance | NodeState::Degraded
+            ),
         });
     }
     out

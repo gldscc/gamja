@@ -1,11 +1,12 @@
 use super::common::{
     MockAgentAdmin, build_single_node_cluster, free_port, replica_id, sample_agent_status,
+    sample_heartbeat,
 };
 use contracts::{
     agent::{NodeState, NodeStateRequest, OnlineGcRequest},
     controller::{
-        AdminOpKind, AdminOpRequest, AuditEntry, AuditListRequest, HeartbeatRequest, JoinTokenSpec,
-        PeerRole, verify_audit_chain,
+        AdminOpKind, AdminOpRequest, AuditEntry, AuditListRequest, JoinTokenSpec, PeerRole,
+        verify_audit_chain,
     },
     replication::ReplicaRole,
 };
@@ -74,15 +75,13 @@ fn blake3_audit_chain_integrity_immutability_and_tamper_detection() -> Result<()
         agent_cert.cert_pem.as_bytes(),
         agent_kp.key_pem.as_bytes(),
     )?;
-    agent_ctrl.heartbeat(&HeartbeatRequest {
-        status: sample_agent_status(
-            replica_id(20),
-            "agent-audit-1",
-            agent_server.address(),
-            ReplicaRole::Primary,
-            NodeState::Active,
-        ),
-    })?;
+    agent_ctrl.heartbeat(&sample_heartbeat(sample_agent_status(
+        replica_id(20),
+        "agent-audit-1",
+        agent_server.address(),
+        ReplicaRole::Primary,
+        NodeState::Active,
+    )))?;
 
     // 2. Execute audited online GC + node cordon via `/v1/ctrl/admin/execute`.
     let gc_res = admin.admin_execute(&AdminOpRequest {

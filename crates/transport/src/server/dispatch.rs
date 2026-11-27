@@ -1,12 +1,15 @@
 use super::{
     ControllerHandler, ControllerHttpRequest, PeerConnection, ResponseBody, ServerState, agent,
-    blob, block, catalog, files, limits, metadata, objects, rbac, state as state_handler, table,
-    work,
+    blob, block, catalog, files,
+    limits::{self, InboundBody},
+    metadata, objects, rbac, state as state_handler, table, work,
 };
 use crate::{metrics::RpcRoute, wire};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{
+    HeaderMap, Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn,
+};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use model::{Error, io::Class};
 use std::{
@@ -18,7 +21,37 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// Maximum JSON request body accepted by `/v1/ctrl/*` controller API routes (256 KiB).
 const MAX_CONTROLLER_JSON_BODY: usize = 256 * 1024;
 
-pub(super) async fn serve_connection(
+pub(crate) struct RpcRequest {
+    pub(crate) path: String,
+    pub(crate) headers: HeaderMap,
+    pub(crate) peer: Option<PeerConnection>,
+    pub(crate) body: InboundBody,
+}
+
+impl RpcRequest {
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub(crate) fn peer(&self) -> Option<&PeerConnection> {
+        self.peer.as_ref()
+    }
+
+    pub(crate) fn body(&self) -> &InboundBody {
+        &self.body
+    }
+
+    pub(crate) fn into_body(self) -> InboundBody {
+        self.body
+    }
+}
+
+/// Serve `:7443` `gamja-controller` HTTP/1.1 JSON-over-mTLS connections.
+pub(super) async fn serve_http_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     state: Arc<ServerState>,
     peer: Option<PeerConnection>,
@@ -26,13 +59,26 @@ pub(super) async fn serve_connection(
     let timeout = state.config.request_timeout;
     let keep_alive = state.keep_alive;
     let deadline = Mutex::new(tokio::time::Instant::now() + timeout);
-    let service = service_fn(|mut request: Request<Incoming>| {
+    let service = service_fn(|request: Request<Incoming>| {
         *deadline.lock().unwrap() = tokio::time::Instant::now() + timeout;
-        if let Some(peer) = peer.clone() {
-            request.extensions_mut().insert(peer);
-        }
+        let peer = peer.clone();
         let state = state.clone();
-        async move { Ok::<_, Infallible>(handle(request, state).await) }
+        async move {
+            if request.method() != Method::POST {
+                return Ok::<_, Infallible>(response(
+                    405,
+                    wire::error_response(&Error::InvalidArgument("RPC requires POST")),
+                ));
+            }
+            let (parts, body) = request.into_parts();
+            let rpc_req = RpcRequest {
+                path: parts.uri.path().to_owned(),
+                headers: parts.headers,
+                peer,
+                body: InboundBody::Hyper(body),
+            };
+            Ok::<_, Infallible>(handle_rpc(rpc_req, state).await)
+        }
     });
     let mut builder = http1::Builder::new();
     builder
@@ -44,8 +90,6 @@ pub(super) async fn serve_connection(
     let connection = builder.serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
     loop {
-        // Hyper may stop polling the body when a peer stops reading. Bound the
-        // connection wait by the current request, with idle reads bounded as well.
         let expires = *deadline.lock().unwrap();
         if tokio::time::timeout_at(expires, &mut connection)
             .await
@@ -57,30 +101,24 @@ pub(super) async fn serve_connection(
     }
 }
 
-async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response<ResponseBody> {
-    let route = RpcRoute::from_path(request.uri().path());
+pub(crate) async fn handle_rpc(
+    request: RpcRequest,
+    state: Arc<ServerState>,
+) -> Response<ResponseBody> {
+    let route = RpcRoute::from_path(request.path());
     let guard = state.rpc_metrics.enter(route);
     let resp = dispatch_request(request, state).await;
     guard.finish_status(resp.status().as_u16());
     resp
 }
 
-async fn dispatch_request(
-    request: Request<Incoming>,
-    state: Arc<ServerState>,
-) -> Response<ResponseBody> {
+async fn dispatch_request(request: RpcRequest, state: Arc<ServerState>) -> Response<ResponseBody> {
     if let Some(auth) = &state.authorization
         && let Err(error) = auth.authorize(request.headers())
     {
         return reply_error(error);
     }
-    if request.method() != Method::POST {
-        return response(
-            405,
-            wire::error_response(&Error::InvalidArgument("RPC requires POST")),
-        );
-    }
-    if request.uri().path().len() > 64 || request.uri().query().is_some() {
+    if request.path().len() > 64 || request.path().contains('?') {
         return reply_error(Error::InvalidArgument("invalid RPC path"));
     }
     if request
@@ -92,25 +130,23 @@ async fn dispatch_request(
         ));
     }
 
-    let peer_conn = request.extensions().get::<PeerConnection>().cloned();
+    let peer_conn = request.peer().cloned();
     let principal = peer_conn.as_ref().map(|p| &p.principal);
 
     if let Some(controller_api) = state.services.controller_api.clone()
-        && is_controller_json_path(request.uri().path())
+        && is_controller_json_path(request.path())
     {
         return dispatch_controller_json(request, state, controller_api, peer_conn).await;
     }
 
-    if request
-        .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .is_none_or(|value| value.as_bytes() != b"application/x-gamja-rpc")
+    if let Some(ct) = request.headers().get(hyper::header::CONTENT_TYPE)
+        && ct.as_bytes() != b"application/x-gamja-rpc"
     {
         return reply_error(Error::InvalidArgument("invalid RPC content type"));
     }
 
     let authorized = match rbac::authorize_route(
-        request.uri().path(),
+        request.path(),
         request.headers(),
         state.config.enforces_role_rbac(),
         principal,
@@ -120,7 +156,8 @@ async fn dispatch_request(
         Err(error) => return reply_error(error),
     };
 
-    match request.uri().path() {
+    let path = request.path().to_owned();
+    match path.as_str() {
         crate::control::PATH => {
             let Some(handler) = state.services.control.clone() else {
                 return reply_error(Error::InvalidArgument("unknown RPC service path"));
@@ -173,14 +210,14 @@ async fn dispatch_request(
             let rbac::AuthorizedScope::Object { scope } = authorized else {
                 return reply_error(Error::Unauthorized);
             };
-            if request.uri().path() == wire::OBJECT_ACTIVATION_PATH {
+            if path == wire::OBJECT_ACTIVATION_PATH {
                 return objects::activation(request.body(), state.config.object_activation_digest);
             }
             let service = match objects_cfg.resolve(&scope) {
                 Ok(service) => service,
                 Err(error) => return reply_error(error),
             };
-            match request.uri().path() {
+            match path.as_str() {
                 "/v1/objects" => objects::call(request, service, state.clone()).await,
                 "/v1/objects/read" => objects::read(request, service, state.clone()).await,
                 "/v1/objects/write" => objects::write(request, service, state.clone()).await,
@@ -216,7 +253,7 @@ async fn dispatch_request(
                 Ok(resolved) => resolved,
                 Err(error) => return reply_error(error),
             };
-            match request.uri().path() {
+            match path.as_str() {
                 wire::files::PATH => files::call(request, port, lease, state.clone()).await,
                 wire::files::PATH_READ => files::read(request, port, lease, state.clone()).await,
                 wire::files::PATH_WRITE => files::write(request, port, lease, state.clone()).await,
@@ -273,7 +310,7 @@ async fn dispatch_request(
             };
             block::admin(request, role, &state).await
         }
-        path if path.starts_with("/v1/repl/") => {
+        p if p.starts_with("/v1/repl/") => {
             if state.services.quorum.is_none() && state.services.shards.is_none() {
                 return reply_error(Error::InvalidArgument("unknown RPC service path"));
             }
@@ -345,12 +382,12 @@ fn json_error_response(status: u16, message: &str) -> Response<ResponseBody> {
 }
 
 async fn dispatch_controller_json(
-    request: Request<Incoming>,
+    request: RpcRequest,
     state: Arc<ServerState>,
     handler: Arc<ControllerHandler>,
     peer_conn: Option<PeerConnection>,
 ) -> Response<ResponseBody> {
-    let path = request.uri().path().to_owned();
+    let path = request.path().to_owned();
     let content_type_ok = request
         .headers()
         .get(hyper::header::CONTENT_TYPE)
@@ -366,7 +403,6 @@ async fn dispatch_controller_json(
     let peer = peer_conn.as_ref().map(|p| p.principal.clone());
     let fingerprint = peer_conn.as_ref().map(|p| p.fingerprint);
 
-    // Enforce mTLS principal BEFORE reading any request body except first-boot `/v1/ctrl/enroll`.
     if state.config.enforces_role_rbac() && path != "/v1/ctrl/enroll" {
         let Some(ref principal) = peer else {
             return json_error_response(401, "mTLS SPIFFE peer certificate required");

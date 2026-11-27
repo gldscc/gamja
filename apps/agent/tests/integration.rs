@@ -4,6 +4,8 @@ mod asymmetric_replication;
 mod shared_approval;
 #[path = "integration/table_vector_runtime.rs"]
 mod table_vector_runtime;
+#[path = "integration/wave2c_features.rs"]
+mod wave2c_features;
 
 use contracts::{
     ObjectService, StateStore,

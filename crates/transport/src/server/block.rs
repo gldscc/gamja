@@ -1,10 +1,10 @@
-use super::{PeerConnection, ResponseBody, ServerState, limits, reply_error, work};
+use super::{ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work};
 use crate::{
     pki::PeerRole,
     wire::{Decoder, Encoder, block},
 };
 use contracts::block::{BlockOwner, SECTOR_BYTES};
-use hyper::{Request, Response, body::Incoming};
+use hyper::Response;
 use model::io::{
     Class,
     trace::{self, Operation, Stage},
@@ -60,25 +60,23 @@ fn authorize(d: &mut Decoder<'_>, writer: [u8; 16]) -> Result<contracts::block::
     Ok(access)
 }
 
-fn writer(request: &Request<Incoming>, local: Option<[u8; 16]>) -> Result<[u8; 16]> {
+fn writer(request: &RpcRequest, local: Option<[u8; 16]>) -> Result<[u8; 16]> {
     request
-        .extensions()
-        .get::<PeerConnection>()
+        .peer()
         .map(|p| p.fingerprint)
         .or(local)
         .ok_or(Error::Unauthorized)
 }
 
 pub(super) async fn admin(
-    request: Request<Incoming>,
+    request: RpcRequest,
     role: Option<PeerRole>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
     let Some(admin) = state.block_admin().filter(|admin| {
         if admin.identity != [0; 16] {
             request
-                .extensions()
-                .get::<PeerConnection>()
+                .peer()
                 .is_some_and(|peer| peer.fingerprint == admin.identity)
         } else {
             // Identity-less BlockAdminPeer is only permitted in role-based mTLS modes
@@ -237,7 +235,7 @@ fn dispatch_admin(
 }
 
 pub(super) async fn call(
-    request: Request<Incoming>,
+    request: RpcRequest,
     owner: Arc<dyn BlockOwner>,
     local: Option<[u8; 16]>,
     state: &ServerState,
@@ -342,7 +340,7 @@ pub(super) async fn call(
 }
 
 pub(super) async fn read(
-    request: Request<Incoming>,
+    request: RpcRequest,
     owner: Arc<dyn BlockOwner>,
     local: Option<[u8; 16]>,
     state: &ServerState,

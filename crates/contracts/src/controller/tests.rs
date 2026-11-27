@@ -146,3 +146,166 @@ fn controller_dto_validation_enforces_bounds() -> Result<()> {
     rec.validate()?;
     Ok(())
 }
+
+#[test]
+fn scale_control_plane_dtos_and_hierarchy_metadata_validate() -> Result<()> {
+    use crate::agent::{
+        AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
+    };
+    use crate::replication::{ErasurePolicy, ErasureScheme, ReplicaRole};
+    use std::collections::BTreeMap;
+
+    let mut labels = BTreeMap::new();
+    labels.insert("rack".into(), "rack-a1".into());
+
+    let replica_id = ReplicaId([1u8; 16]);
+    let status = AgentStatus {
+        replica_id,
+        pool_id: "pool-1".into(),
+        node_id: "node-1".into(),
+        rack: "rack-a1".into(),
+        node_state: NodeState::Degraded,
+        role: ReplicaRole::Primary,
+        group_id: Some(ReplicaGroupId([2u8; 16])),
+        last_term: AuthorityTerm(1),
+        last_order: 10,
+        committed_order: 10,
+        applied_order: 10,
+        generation: 1,
+        uptime_secs: 60,
+        version: "0.1.0".into(),
+        disk: DiskGcStats::default(),
+        memory: ElasticMemoryStats::default(),
+        replication: None,
+        activity: StoreActivity::default(),
+        rpc_addr: "10.0.0.1:7000".into(),
+        metrics_addr: None,
+        in_flight_maintenance: vec![MaintenanceKind::AutoSealer, MaintenanceKind::Scrub],
+    };
+
+    let hb = HeartbeatRequest {
+        status,
+        in_flight_maintenance: vec![MaintenanceKind::AutoSealer],
+        zone: Some("us-east-1a".into()),
+        media_class: Some("nvme".into()),
+        tier_role: Some("hot".into()),
+        labels: labels.clone(),
+        primary_affinity: Some(100),
+    };
+    hb.validate()?;
+
+    let agent = AgentRecord {
+        replica_id,
+        pool_id: "pool-1".into(),
+        node_id: "node-1".into(),
+        rack: "rack-a1".into(),
+        rpc_addr: "10.0.0.1:7000".into(),
+        metrics_addr: None,
+        role: ReplicaRole::Primary,
+        node_state: NodeState::Degraded,
+        last_heartbeat_ms: 1_700_000_000_000,
+        last_status: None,
+        zone: Some("us-east-1a".into()),
+        media_class: Some("nvme".into()),
+        tier_role: Some("hot".into()),
+        labels,
+        primary_affinity: Some(100),
+    };
+    agent.validate()?;
+
+    let epoch_map = ClusterMapEpoch {
+        epoch: 4,
+        revision: 99,
+        min_term: 2,
+        agents: vec![agent.clone()],
+        unavailable_replicas: vec![ReplicaId([3u8; 16])],
+    };
+    epoch_map.validate()?;
+
+    let delta = TopologyDelta {
+        from_revision: 98,
+        to_revision: 99,
+        epoch: 4,
+        upserted_agents: vec![agent],
+        removed_agents: vec![],
+        upserted_groups: vec![],
+        removed_groups: vec![],
+        unavailable_replicas: vec![],
+        requires_full_resync: false,
+    };
+    delta.validate()?;
+
+    WatchTopologyDeltaRequest {
+        since_revision: 98,
+        wait_timeout_ms: 5_000,
+        max_delta_entries: Some(128),
+    }
+    .validate()?;
+    assert!(
+        WatchTopologyDeltaRequest {
+            since_revision: 98,
+            wait_timeout_ms: MAX_DISCOVER_WAIT_MS + 1,
+            max_delta_entries: None,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let reply = WatchTopologyDeltaReply {
+        revision: 99,
+        epoch: 4,
+        leader_id: replica_id,
+        leader_addr: "10.0.0.1:7443".into(),
+        delta: Some(delta),
+        full_snapshot: None,
+    };
+    let reply_json = serde_json::to_string(&reply).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WatchTopologyDeltaReply>(&reply_json).unwrap(),
+        reply
+    );
+
+    AggregatedLivenessReport {
+        reporter_node_id: "node-1".into(),
+        reported_at_ms: 1_700_000_000_000,
+        dead_nodes: vec!["node-99".into()],
+        alive_nodes: vec!["node-2".into()],
+        degraded_nodes: vec!["node-3".into()],
+    }
+    .validate()?;
+
+    PlacementPolicyRecord {
+        policy_id: "default".into(),
+        erasure_policy: ErasurePolicy::Manual(ErasureScheme::RS_4_2),
+        tier1_replicas: Some(3),
+        failure_domain: Some("zone".into()),
+        required_zone: Some("us-east-1a".into()),
+        preferred_media_class: Some("nvme".into()),
+        single_node_disk_ec: false,
+        updated_at_ms: 1_700_000_000_000,
+    }
+    .validate()?;
+
+    DrainNodeRequest {
+        target_node_id: "node-1".into(),
+        timeout_ms: 30_000,
+        reason: "kernel upgrade".into(),
+        force: false,
+    }
+    .validate()?;
+
+    let drain_reply = DrainNodeReply {
+        target_node_id: "node-1".into(),
+        accepted: true,
+        node_state: NodeState::Draining,
+        evacuated_groups: 4,
+        remaining_groups: 0,
+        detail: "evacuation complete".into(),
+    };
+    let drain_json = serde_json::to_string(&drain_reply).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DrainNodeReply>(&drain_json).unwrap(),
+        drain_reply
+    );
+    Ok(())
+}

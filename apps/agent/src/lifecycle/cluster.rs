@@ -1,8 +1,14 @@
 use super::promote::probe_higher_peer_term;
-use crate::config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole, encode_hex};
-use contracts::replication::{
-    AuthorityTerm, AutoSealStats, OrphanShardGcStats, PeerStatus, QuorumReplica, ReplicationStatus,
-    ShardStore,
+use crate::{
+    agent::ActiveMaintenanceTracker,
+    config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole, encode_hex},
+};
+use contracts::{
+    agent::MaintenanceKind,
+    replication::{
+        AuthorityTerm, AutoSealStats, OrphanShardGcStats, PeerStatus, QuorumReplica,
+        ReplicationStatus, ShardStore,
+    },
 };
 use model::{Error, Result};
 use pool::{
@@ -60,6 +66,7 @@ pub struct ReplicationCluster {
     pub(super) tls: RwLock<Option<PeerTls>>,
     pub(super) bearer: Option<Zeroizing<String>>,
     pub(super) heartbeat_wake: ShutdownSignal,
+    pub(super) maintenance: RwLock<Option<Arc<ActiveMaintenanceTracker>>>,
     pub(super) promote_lock: Mutex<()>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) auto_seal_lock: Mutex<()>,
@@ -238,6 +245,7 @@ impl ReplicationCluster {
             tls: RwLock::new(peer_tls),
             bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
             heartbeat_wake,
+            maintenance: RwLock::new(None),
             promote_lock: Mutex::new(()),
             reconcile_lock: Mutex::new(()),
             auto_seal_lock: Mutex::new(()),
@@ -266,6 +274,26 @@ impl ReplicationCluster {
         }
     }
 
+    pub fn set_maintenance_tracker(&self, tracker: Arc<ActiveMaintenanceTracker>) {
+        if let Ok(mut guard) = self.maintenance.write() {
+            *guard = Some(tracker);
+        }
+    }
+
+    pub(super) fn enter_maintenance(
+        &self,
+        kind: MaintenanceKind,
+    ) -> Option<crate::agent::MaintenanceGuard> {
+        self.maintenance
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|m| m.enter(kind)))
+    }
+
+    pub fn runtime(&self) -> &Arc<Runtime> {
+        &self.runtime
+    }
+
     pub(super) fn wake_heartbeat(&self) {
         self.heartbeat_wake.wake();
     }
@@ -277,7 +305,7 @@ impl ReplicationCluster {
         }
     }
 
-    fn demote_to_follower_on_higher_term(&self, higher_term: AuthorityTerm) {
+    pub(super) fn demote_to_follower_on_higher_term(&self, higher_term: AuthorityTerm) {
         let detached = {
             let mut guard = self.role_state.write().unwrap_or_else(|e| e.into_inner());
             let should_demote = guard.role == ReplicationRole::Primary
