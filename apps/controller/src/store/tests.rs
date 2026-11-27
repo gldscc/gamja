@@ -903,3 +903,113 @@ fn batch_command_delta_ring_overflow_configurable_capacity_and_online_gc() {
     apply_cmd(&store, ControllerCommand::GcExpiredState { now_ms: 2_000 });
     assert!(store.get_join_token(&[9; 16]).expect("token").is_none());
 }
+
+#[test]
+fn external_auth_persist_mask_secret_preserve_scim_rotate_and_reopen_parity() {
+    let dir = tempdir().expect("tempdir");
+    let store = ControllerStore::open(dir.path(), ReplicaGroupId([2; 16]), ReplicaId([2; 16]))
+        .expect("open");
+
+    let initial = store.external_auth_config();
+    assert!(!initial.oidc.enabled);
+    assert!(!initial.saml.enabled);
+    assert!(!initial.scim.enabled);
+    assert_eq!(initial.updated_at_ms, 0);
+
+    let req1 = contracts::ops::ExternalAuthUpsertReq {
+        oidc: contracts::ops::OidcExternalAuthUpsertReq {
+            enabled: true,
+            preset: contracts::ops::OidcPreset::Okta,
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "console-app".into(),
+            client_secret: Some("super-secret-oidc-key-9999".into()),
+            admin_claim: "groups".into(),
+            admin_value: "cluster-admins".into(),
+        },
+        saml: contracts::ops::SamlExternalAuthUpsertReq {
+            enabled: true,
+            idp_metadata_url: None,
+            idp_metadata_xml: Some("<EntityDescriptor entityID=\"urn:idp\"/>".into()),
+            sp_entity_id: Some("urn:gamja:sp".into()),
+        },
+        scim: contracts::ops::ScimExternalAuthUpsertReq { enabled: true },
+    };
+    let stored1 = super::commands::StoredExternalAuthConfig::from_upsert(
+        &req1,
+        &store.external_auth_internal(),
+        1_700_000_001_000,
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::UpsertExternalAuth {
+            config: stored1,
+            audit: sample_audit(1_700_000_001_000, "external_auth_upsert"),
+        },
+    );
+
+    let view1 = store.external_auth_config();
+    assert!(view1.oidc.enabled);
+    assert_eq!(view1.oidc.preset, contracts::ops::OidcPreset::Okta);
+    assert_eq!(view1.oidc.client_secret_masked.as_deref(), Some("****9999"));
+    assert_eq!(view1.saml.sp_entity_id.as_deref(), Some("urn:gamja:sp"));
+    assert!(view1.scim.enabled);
+    let raw_dbg = format!("{:?}", store.external_auth_internal());
+    assert!(!raw_dbg.contains("super-secret-oidc-key-9999"));
+
+    let token_hash = "ab".repeat(32);
+    apply_cmd(
+        &store,
+        ControllerCommand::RotateScimToken {
+            token_hash: token_hash.clone(),
+            token_masked: "scim***cafe".into(),
+            updated_at_ms: 1_700_000_002_000,
+            audit: sample_audit(1_700_000_002_000, "scim_token_rotate"),
+        },
+    );
+    let view2 = store.external_auth_config();
+    assert_eq!(view2.scim.token_masked.as_deref(), Some("scim***cafe"));
+    assert_eq!(
+        store.external_auth_internal().scim.token_hash.as_deref(),
+        Some(token_hash.as_str())
+    );
+
+    // Upsert with client_secret: None must preserve existing OIDC secret & rotated SCIM token hash.
+    let req2 = contracts::ops::ExternalAuthUpsertReq {
+        oidc: contracts::ops::OidcExternalAuthUpsertReq {
+            enabled: true,
+            preset: contracts::ops::OidcPreset::Okta,
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "console-app".into(),
+            client_secret: None,
+            admin_claim: "groups".into(),
+            admin_value: "platform-admins".into(),
+        },
+        saml: req1.saml.clone(),
+        scim: req1.scim,
+    };
+    let stored2 = super::commands::StoredExternalAuthConfig::from_upsert(
+        &req2,
+        &store.external_auth_internal(),
+        1_700_000_003_000,
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::UpsertExternalAuth {
+            config: stored2,
+            audit: sample_audit(1_700_000_003_000, "external_auth_upsert"),
+        },
+    );
+    let view3 = store.external_auth_config();
+    assert_eq!(view3.oidc.client_secret_masked.as_deref(), Some("****9999"));
+    assert_eq!(view3.oidc.admin_value, "platform-admins");
+    assert_eq!(view3.scim.token_masked.as_deref(), Some("scim***cafe"));
+    drop(store);
+
+    let reopened = ControllerStore::open(dir.path(), ReplicaGroupId([2; 16]), ReplicaId([2; 16]))
+        .expect("reopen");
+    assert_eq!(reopened.external_auth_config(), view3);
+    assert_eq!(
+        reopened.external_auth_internal().scim.token_hash.as_deref(),
+        Some(token_hash.as_str())
+    );
+}

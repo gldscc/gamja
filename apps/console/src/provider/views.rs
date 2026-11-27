@@ -1,6 +1,9 @@
 //! Cluster observability view models and `ClusterProvider::cluster_view` builders.
 
-use super::{ClusterProvider, DEFAULT_SNAPSHOT_PIN_TTL_SECS, map_devices};
+use super::{
+    ClusterProvider, DEFAULT_SNAPSHOT_PIN_TTL_SECS, map_devices,
+    telemetry_bands::{TelemetryInputs, build_overview_telemetry_bands},
+};
 use crate::{
     encode_hex,
     table_view::{TableClusterTelemetry, TableOverviewView, collect_table_observability},
@@ -8,6 +11,7 @@ use crate::{
 use contracts::{
     agent::{AgentAdmin, AgentStatus, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, NodeState},
     controller::{AgentRecord, ControllerPeerStatus, JoinTokenSummary, ReplicaGroupRecord},
+    ops::OverviewTelemetryBands,
     replication::{ReplicaId, ReplicationStatus, quorum_size},
 };
 use dashboard::{model::Device, provider::now_ms};
@@ -68,6 +72,8 @@ pub struct ClusterView {
     pub tables: Vec<TableOverviewView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_telemetry: Option<TableClusterTelemetry>,
+    #[serde(flatten, default)]
+    pub telemetry_bands: OverviewTelemetryBands,
 }
 
 /// Per-agent observability card combining Disk/GC, S3-FIFO/Elastic memory, and Replication/EC metrics.
@@ -110,6 +116,7 @@ impl ClusterProvider {
         let snap = controller.cluster_snapshot()?;
         let join_tokens = controller.list_join_tokens().unwrap_or_default();
         let mut agents = Vec::with_capacity(snap.agents.len());
+        let mut live_io = Vec::new();
         let mut by_replica: BTreeMap<ReplicaId, (AgentCardView, bool)> = BTreeMap::new();
 
         for rec in snap.agents {
@@ -118,6 +125,9 @@ impl ClusterProvider {
                 .agent_client_for(&rec.node_id)
                 .ok()
                 .and_then(|c| c.telemetry().ok());
+            if let Some(tel) = &live {
+                live_io.push(tel.clone());
+            }
             let reachable = live.is_some();
             let replica_id = rec.replica_id;
             let card = build_agent_card_from_record(rec, live);
@@ -149,6 +159,19 @@ impl ClusterProvider {
             &metrics_addrs,
             &group_leaders,
         );
+        let analysis_guard = self.analysis.lock().ok().and_then(|g| g.clone());
+        let usage_report = self.cached_usage();
+        let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
+            agents: &agents,
+            live_io: &live_io,
+            analysis: analysis_guard.as_ref(),
+            table_telemetry: table_telemetry.as_ref(),
+            usage: usage_report.as_ref().map(|u| &u.summary),
+            history_15m: &[],
+            history_1h: &[],
+            history_6h: &[],
+            now_ms: snap.captured_at_ms,
+        });
 
         Ok(ClusterView {
             mode: "cluster".to_owned(),
@@ -171,11 +194,13 @@ impl ClusterProvider {
             agents,
             tables,
             table_telemetry,
+            telemetry_bands,
         })
     }
 
     fn cluster_view_direct(&self, now: u64) -> Result<ClusterView> {
         let telemetry = self.pool.agent_client()?.telemetry()?;
+        let live_io = [telemetry.clone()];
         let s = telemetry.status;
         let replica_groups = s
             .replication
@@ -227,14 +252,38 @@ impl ClusterProvider {
         let direct_metrics: Vec<String> = s.metrics_addr.clone().into_iter().collect();
         let (tables, table_telemetry) =
             collect_table_observability(&self.pool, None, &direct_metrics, &BTreeMap::new());
+        let leader_addr = s.rpc_addr.clone();
+        let last_term = s.last_term.0;
+        let committed_order = s.committed_order;
+        let applied_order = s.applied_order;
+        let agents = vec![agent_card_from_status(
+            s.replica_id,
+            format!("{:?}", s.role).to_ascii_lowercase(),
+            now,
+            s,
+            telemetry.devices,
+        )];
+        let analysis_guard = self.analysis.lock().ok().and_then(|g| g.clone());
+        let usage_report = self.cached_usage();
+        let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
+            agents: &agents,
+            live_io: &live_io,
+            analysis: analysis_guard.as_ref(),
+            table_telemetry: table_telemetry.as_ref(),
+            usage: usage_report.as_ref().map(|u| &u.summary),
+            history_15m: &[],
+            history_1h: &[],
+            history_6h: &[],
+            now_ms: now,
+        });
         Ok(ClusterView {
             mode: "direct".to_owned(),
             cluster_id: "direct-agent".to_owned(),
             revision: 0,
-            term: s.last_term.0,
-            committed_order: s.committed_order,
-            applied_order: s.applied_order,
-            leader_addr: s.rpc_addr.clone(),
+            term: last_term,
+            committed_order,
+            applied_order,
+            leader_addr,
             quorum_size: 1,
             ca_sha256_pin: String::new(),
             active_join_tokens: 0,
@@ -245,15 +294,10 @@ impl ClusterProvider {
             controllers: Vec::new(),
             replica_groups,
             join_tokens: Vec::new(),
-            agents: vec![agent_card_from_status(
-                s.replica_id,
-                format!("{:?}", s.role).to_ascii_lowercase(),
-                now,
-                s,
-                telemetry.devices,
-            )],
+            agents,
             tables,
             table_telemetry,
+            telemetry_bands,
         })
     }
 }

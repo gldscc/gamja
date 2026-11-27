@@ -9,7 +9,11 @@ use contracts::{
         CloudEvent, HookConfig, HookDlqEntry, HookEventFilter, HookTargetPreset, HookUpsertRequest,
         mask_secret,
     },
-    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+    ops::{
+        ClusterFeatureGate, ExternalAuthConfig, ExternalAuthUpsertReq, IlmPolicy,
+        OidcExternalAuthConfig, OidcPreset, SamlExternalAuthConfig, ScimExternalAuthConfig,
+        SnapshotSchedule, TenantQuota,
+    },
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
@@ -98,6 +102,151 @@ impl fmt::Debug for StoredHookConfig {
             .field("dedup_window_secs", &self.dedup_window_secs)
             .field("filter", &self.filter)
             .finish()
+    }
+}
+
+/// Persisted OIDC configuration with unmasked secret redacted in `Debug`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredOidcAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub preset: OidcPreset,
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub admin_claim: String,
+    #[serde(default)]
+    pub admin_value: String,
+}
+
+impl fmt::Debug for StoredOidcAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredOidcAuthConfig")
+            .field("enabled", &self.enabled)
+            .field("preset", &self.preset)
+            .field("issuer_url", &self.issuer_url)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("admin_claim", &self.admin_claim)
+            .field("admin_value", &self.admin_value)
+            .finish()
+    }
+}
+
+/// Persisted SCIM 2.0 auth configuration holding only a BLAKE3 token hash + masked preview.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredScimAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_masked: Option<String>,
+}
+
+impl fmt::Debug for StoredScimAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredScimAuthConfig")
+            .field("enabled", &self.enabled)
+            .field("token_hash", &self.token_hash.as_ref().map(|_| "[HASH]"))
+            .field("token_masked", &self.token_masked)
+            .finish()
+    }
+}
+
+/// Durable External Auth configuration (`OPS_STATE` table); secrets never appear in `Debug` or API getters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredExternalAuthConfig {
+    #[serde(default)]
+    pub oidc: StoredOidcAuthConfig,
+    #[serde(default)]
+    pub saml: SamlExternalAuthConfig,
+    #[serde(default)]
+    pub scim: StoredScimAuthConfig,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+impl StoredExternalAuthConfig {
+    pub fn from_upsert(req: &ExternalAuthUpsertReq, prev: &Self, now_ms: u64) -> Self {
+        let secret = match &req.oidc.client_secret {
+            Some(s) if !s.is_empty() => Some(s.clone()),
+            _ => prev.oidc.client_secret.clone(),
+        };
+        Self {
+            oidc: StoredOidcAuthConfig {
+                enabled: req.oidc.enabled,
+                preset: req.oidc.preset,
+                issuer_url: req.oidc.issuer_url.trim().to_owned(),
+                client_id: req.oidc.client_id.trim().to_owned(),
+                client_secret: secret,
+                admin_claim: req.oidc.admin_claim.trim().to_owned(),
+                admin_value: req.oidc.admin_value.trim().to_owned(),
+            },
+            saml: SamlExternalAuthConfig {
+                enabled: req.saml.enabled,
+                idp_metadata_url: req
+                    .saml
+                    .idp_metadata_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                idp_metadata_xml: req
+                    .saml
+                    .idp_metadata_xml
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                sp_entity_id: req
+                    .saml
+                    .sp_entity_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                acs_url: None,
+            },
+            scim: StoredScimAuthConfig {
+                enabled: req.scim.enabled,
+                token_hash: prev.scim.token_hash.clone(),
+                token_masked: prev.scim.token_masked.clone(),
+            },
+            updated_at_ms: now_ms,
+        }
+    }
+
+    pub fn to_masked_config(&self) -> ExternalAuthConfig {
+        ExternalAuthConfig {
+            oidc: OidcExternalAuthConfig {
+                enabled: self.oidc.enabled,
+                preset: self.oidc.preset,
+                issuer_url: self.oidc.issuer_url.clone(),
+                client_id: self.oidc.client_id.clone(),
+                client_secret_masked: self.oidc.client_secret.as_deref().map(mask_secret),
+                admin_claim: self.oidc.admin_claim.clone(),
+                admin_value: self.oidc.admin_value.clone(),
+            },
+            saml: self.saml.clone(),
+            scim: ScimExternalAuthConfig {
+                enabled: self.scim.enabled,
+                token_masked: self.scim.token_masked.clone(),
+                scim_endpoint: None,
+            },
+            updated_at_ms: self.updated_at_ms,
+        }
     }
 }
 
@@ -309,6 +458,18 @@ pub enum ControllerCommand {
     /// Update cluster-wide mixed-version protocol feature gate (`OPS_STATE`) and emit outbox event.
     UpdateFeatureGate {
         gate: ClusterFeatureGate,
+        audit: AuditInput,
+    },
+    /// Persist or update live External Auth (`OIDC / SAML 2.0 / SCIM 2.0`) settings (`OPS_STATE`).
+    UpsertExternalAuth {
+        config: StoredExternalAuthConfig,
+        audit: AuditInput,
+    },
+    /// Persist rotated hashed SCIM 2.0 bearer token (`OPS_STATE`) with masked preview and audit trail.
+    RotateScimToken {
+        token_hash: String,
+        token_masked: String,
+        updated_at_ms: u64,
         audit: AuditInput,
     },
 }

@@ -82,7 +82,7 @@ impl Authority {
     pub(crate) async fn save_mapping_inner(&self, mapping: Mapping, initial: bool) -> Result<()> {
         mapping.validate()?;
         if self
-            .config
+            .active_external_auth()
             .oidc
             .as_ref()
             .is_none_or(|oidc| oidc.issuer != mapping.issuer)
@@ -220,7 +220,8 @@ impl Authority {
     }
     pub async fn oidc_start(&self) -> Result<LoginStart> {
         let _permit = self.enter()?;
-        let config = self.config.oidc.as_ref().ok_or(Error::Unauthorized)?;
+        let ext = self.active_external_auth();
+        let config = ext.oidc.as_ref().ok_or(Error::Unauthorized)?;
         let metadata = self
             .oidc_client
             .metadata(config, self.config.allow_insecure_loopback)
@@ -292,7 +293,8 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         self.delete_counted(Kind::Flow, &key, &raw).await?;
-        let config = self.config.oidc.as_ref().ok_or(Error::Unauthorized)?;
+        let ext = self.active_external_auth();
+        let config = ext.oidc.as_ref().ok_or(Error::Unauthorized)?;
         let redirect = self.redirect()?;
         let token = self
             .oidc_client
@@ -310,6 +312,14 @@ impl Authority {
                 .create_session(Principal::External {
                     identity,
                     role_arn: "oidc:rbac".into(),
+                })
+                .await;
+        }
+        if crate::external_auth::matches_admin_claim(&identity, ext.admin_claim.as_ref()) {
+            return self
+                .create_session(Principal::External {
+                    identity,
+                    role_arn: "oidc:admin_claim".into(),
                 })
                 .await;
         }

@@ -4,148 +4,26 @@
 
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::fmt;
+
+pub use crate::ops_auth::{
+    ExternalAuthConfig, ExternalAuthUpsertReq, OidcDiscoveryTestReq, OidcDiscoveryTestResp,
+    OidcExternalAuthConfig, OidcExternalAuthUpsertReq, OidcPreset, SamlExternalAuthConfig,
+    SamlExternalAuthUpsertReq, ScimExternalAuthConfig, ScimExternalAuthUpsertReq,
+    ScimRotateTokenResp,
+};
+pub use crate::ops_telemetry::{
+    CapacityWaterfall, ClusterTelemetrySummary, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS,
+    MAX_MICRO_STORE_CELLS, MetricSample, MicroStoreCell, NodeTelemetrySnapshot,
+    OverviewTelemetryBands, QosPipeStats, ReadWritePoint, ReadWriteSeries, RollupWindow,
+    WorkloadMix, compute_latency_percentiles_ms, default_latency_histogram,
+};
 
 /// Reserved internal operations namespace prefix in data `volume::Store` (never Raft `controller.img`).
 pub const OPS_KEY_PREFIX: &[u8] = b"\x82ops/";
 
 const fn default_true() -> bool {
     true
-}
-
-/// Telemetry rollup aggregation window and retention tier.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum RollupWindow {
-    #[default]
-    #[serde(alias = "1m")]
-    OneMin,
-    #[serde(alias = "5m")]
-    FiveMin,
-    #[serde(alias = "1h")]
-    OneHour,
-}
-
-impl RollupWindow {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OneMin => "1m",
-            Self::FiveMin => "5m",
-            Self::OneHour => "1h",
-        }
-    }
-
-    pub const fn bucket_secs(self) -> u64 {
-        match self {
-            Self::OneMin => 60,
-            Self::FiveMin => 300,
-            Self::OneHour => 3600,
-        }
-    }
-
-    pub const fn ttl_secs(self) -> u64 {
-        match self {
-            Self::OneMin => 86_400,
-            Self::FiveMin => 604_800,
-            Self::OneHour => 2_592_000,
-        }
-    }
-}
-
-impl fmt::Display for RollupWindow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Bounded metric sample emitted by node telemetry collectors or rollups.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MetricSample {
-    pub name: String,
-    pub timestamp_ms: u64,
-    pub value: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub p50: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub p95: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub p99: Option<f64>,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-}
-
-impl MetricSample {
-    pub fn validate(&self) -> Result<()> {
-        if self.name.is_empty() || self.name.len() > 128 {
-            return Err(Error::InvalidArgument("invalid metric sample name"));
-        }
-        let floats = [Some(self.value), self.p50, self.p95, self.p99];
-        if floats.into_iter().flatten().any(|v| !v.is_finite()) {
-            return Err(Error::InvalidArgument(
-                "metric sample values must be finite",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Per-node telemetry snapshot for a rollup window.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NodeTelemetrySnapshot {
-    pub node_id: String,
-    pub captured_at_ms: u64,
-    #[serde(default)]
-    pub window: RollupWindow,
-    pub cpu_usage_pct: f64,
-    pub memory_used_bytes: u64,
-    pub memory_total_bytes: u64,
-    pub disk_used_bytes: u64,
-    pub disk_total_bytes: u64,
-    pub iops_read: u64,
-    pub iops_write: u64,
-    pub throughput_read_bps: u64,
-    pub throughput_write_bps: u64,
-    pub p99_latency_us: u64,
-    #[serde(default)]
-    pub samples: Vec<MetricSample>,
-}
-
-impl NodeTelemetrySnapshot {
-    pub fn validate(&self) -> Result<()> {
-        if self.node_id.is_empty() || self.node_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid node_id in telemetry"));
-        }
-        if !self.cpu_usage_pct.is_finite() || self.cpu_usage_pct < 0.0 {
-            return Err(Error::InvalidArgument("invalid cpu_usage_pct"));
-        }
-        for sample in &self.samples {
-            sample.validate()?;
-        }
-        Ok(())
-    }
-}
-
-/// Cluster-wide telemetry rollup summary across active nodes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClusterTelemetrySummary {
-    pub captured_at_ms: u64,
-    #[serde(default)]
-    pub window: RollupWindow,
-    pub total_nodes: usize,
-    pub healthy_nodes: usize,
-    pub degraded_nodes: usize,
-    pub total_capacity_bytes: u64,
-    pub used_capacity_bytes: u64,
-    pub total_iops: u64,
-    pub total_bandwidth_bps: u64,
-    pub p99_latency_us: u64,
-    #[serde(default)]
-    pub nodes: Vec<NodeTelemetrySnapshot>,
 }
 
 /// Hardware-derived zero-knob runtime resource limits.

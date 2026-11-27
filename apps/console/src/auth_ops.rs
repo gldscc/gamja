@@ -1,0 +1,371 @@
+#![forbid(unsafe_code)]
+//! Live External Auth (`OIDC / SAML 2.0 / SCIM 2.0`) Console admin service.
+//!
+//! Coordinates Controller Raft persistence (`/v1/ctrl/ops/auth/*`), safe OIDC discovery
+//! probing, bounded SAML metadata parsing, SCIM token rotation, and live `Authority` reload.
+
+use auth::{Authority, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_metadata_xml};
+use contracts::{
+    events::mask_secret,
+    ops::{
+        ExternalAuthConfig, ExternalAuthUpsertReq, OidcDiscoveryTestReq, OidcDiscoveryTestResp,
+        OidcExternalAuthConfig, OidcPreset, SamlExternalAuthConfig, ScimExternalAuthConfig,
+        ScimRotateTokenResp,
+    },
+};
+use model::{Error, Result};
+use std::{
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use transport::ControllerClient;
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct AuthRuntimeCache {
+    fallback: ExternalAuthConfig,
+    oidc_secret: Option<Zeroizing<String>>,
+    scim_token: Option<Zeroizing<String>>,
+}
+
+/// Admin-only Console service managing live OIDC / SAML 2.0 / SCIM 2.0 settings.
+pub struct ConsoleAuthService {
+    authority: Arc<Authority>,
+    controller: Option<ControllerClient>,
+    public_origin: String,
+    allow_insecure_loopback: bool,
+    cache: Mutex<AuthRuntimeCache>,
+}
+
+impl ConsoleAuthService {
+    pub fn new(
+        authority: Arc<Authority>,
+        controller: Option<ControllerClient>,
+        public_origin: String,
+        allow_insecure_loopback: bool,
+    ) -> Self {
+        let active = authority.active_external_auth();
+        let oidc_secret = active.oidc.as_ref().and_then(|o| o.client_secret.clone());
+        let scim_token = active.scim.static_bearer_token.clone();
+        let fallback = build_config_from_authority(&active, &public_origin);
+        Self {
+            authority,
+            controller,
+            public_origin,
+            allow_insecure_loopback,
+            cache: Mutex::new(AuthRuntimeCache {
+                fallback,
+                oidc_secret,
+                scim_token,
+            }),
+        }
+    }
+
+    pub async fn get_config(&self) -> Result<ExternalAuthConfig> {
+        let mut cfg = if let Some(ctrl) = self.controller.clone() {
+            tokio::task::spawn_blocking(move || ctrl.get_external_auth())
+                .await
+                .map_err(|_| Error::ResourceExhausted("auth config worker failed".into()))??
+        } else {
+            self.cache
+                .lock()
+                .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?
+                .fallback
+                .clone()
+        };
+
+        if cfg.updated_at_ms == 0 && !cfg.oidc.enabled && !cfg.saml.enabled && !cfg.scim.enabled {
+            let active = self.authority.active_external_auth();
+            if active.oidc.is_some() || active.saml.is_some() || active.scim.enabled {
+                cfg = build_config_from_authority(&active, &self.public_origin);
+            }
+        }
+        self.apply_endpoints(&mut cfg);
+        Ok(cfg)
+    }
+
+    pub async fn upsert_config(
+        &self,
+        mut req: ExternalAuthUpsertReq,
+    ) -> Result<ExternalAuthConfig> {
+        req.validate()?;
+        let incoming_secret = req
+            .oidc
+            .client_secret
+            .take()
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new);
+
+        let (effective_secret, current_scim_token) = {
+            let guard = self
+                .cache
+                .lock()
+                .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?;
+            (
+                incoming_secret
+                    .clone()
+                    .or_else(|| guard.oidc_secret.clone()),
+                guard.scim_token.clone(),
+            )
+        };
+
+        let oidc_cfg = if req.oidc.enabled {
+            let mut o = OidcConfig::new(req.oidc.issuer_url.trim(), req.oidc.client_id.trim());
+            o.client_secret = effective_secret.clone();
+            o.scopes = vec!["openid".into(), "profile".into(), "email".into()];
+            Some(o)
+        } else {
+            None
+        };
+
+        let saml_cfg = if req.saml.enabled {
+            let sp_id = req
+                .saml
+                .sp_entity_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(xml) = req
+                .saml
+                .idp_metadata_xml
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(parse_saml_idp_metadata_xml(
+                    xml,
+                    sp_id,
+                    self.allow_insecure_loopback,
+                )?)
+            } else if let Some(url) = req
+                .saml
+                .idp_metadata_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_metadata_url(url, self.allow_insecure_loopback)?;
+                self.authority.fetch_saml_metadata(url, sp_id).await.ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut scim_cfg = ScimConfig::new();
+        scim_cfg.enabled = req.scim.enabled;
+        scim_cfg.static_bearer_token = current_scim_token;
+
+        let admin_claim = {
+            let claim = req.oidc.admin_claim.trim();
+            let val = req.oidc.admin_value.trim();
+            if !claim.is_empty() && !val.is_empty() {
+                Some((claim.to_owned(), val.to_owned()))
+            } else {
+                None
+            }
+        };
+
+        let next_state = ExternalAuthState {
+            oidc: oidc_cfg,
+            saml: saml_cfg,
+            scim: scim_cfg,
+            admin_claim,
+        };
+        next_state.validate(self.allow_insecure_loopback)?;
+
+        // Restore incoming secret into request when forwarding to controller.
+        let ctrl_req = ExternalAuthUpsertReq {
+            oidc: contracts::ops::OidcExternalAuthUpsertReq {
+                enabled: req.oidc.enabled,
+                preset: req.oidc.preset,
+                issuer_url: req.oidc.issuer_url.clone(),
+                client_id: req.oidc.client_id.clone(),
+                client_secret: incoming_secret.as_ref().map(|s| s.as_str().to_owned()),
+                admin_claim: req.oidc.admin_claim.clone(),
+                admin_value: req.oidc.admin_value.clone(),
+            },
+            saml: req.saml.clone(),
+            scim: req.scim,
+        };
+
+        let mut saved = if let Some(ctrl) = self.controller.clone() {
+            tokio::task::spawn_blocking(move || ctrl.upsert_external_auth(&ctrl_req))
+                .await
+                .map_err(|_| Error::ResourceExhausted("auth upsert worker failed".into()))??
+        } else {
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?;
+            let masked_secret = effective_secret.as_deref().map(|s| mask_secret(s));
+            let cfg = ExternalAuthConfig {
+                oidc: OidcExternalAuthConfig {
+                    enabled: req.oidc.enabled,
+                    preset: req.oidc.preset,
+                    issuer_url: req.oidc.issuer_url.trim().to_owned(),
+                    client_id: req.oidc.client_id.trim().to_owned(),
+                    client_secret_masked: masked_secret,
+                    admin_claim: req.oidc.admin_claim.trim().to_owned(),
+                    admin_value: req.oidc.admin_value.trim().to_owned(),
+                },
+                saml: SamlExternalAuthConfig {
+                    enabled: req.saml.enabled,
+                    idp_metadata_url: trim_opt(req.saml.idp_metadata_url.as_deref()),
+                    idp_metadata_xml: trim_opt(req.saml.idp_metadata_xml.as_deref()),
+                    sp_entity_id: trim_opt(req.saml.sp_entity_id.as_deref()),
+                    acs_url: None,
+                },
+                scim: ScimExternalAuthConfig {
+                    enabled: req.scim.enabled,
+                    token_masked: guard.fallback.scim.token_masked.clone(),
+                    scim_endpoint: None,
+                },
+                updated_at_ms: now_ms(),
+            };
+            guard.fallback = cfg.clone();
+            cfg
+        };
+
+        self.authority.reload_external_auth(next_state).await?;
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?;
+            guard.oidc_secret = effective_secret;
+        }
+        self.apply_endpoints(&mut saved);
+        Ok(saved)
+    }
+
+    pub async fn test_oidc_discovery(
+        &self,
+        req: OidcDiscoveryTestReq,
+    ) -> Result<OidcDiscoveryTestResp> {
+        req.validate()?;
+        Ok(self.authority.test_oidc_discovery(&req.issuer_url).await)
+    }
+
+    pub async fn rotate_scim_token(&self) -> Result<ScimRotateTokenResp> {
+        let resp = if let Some(ctrl) = self.controller.clone() {
+            tokio::task::spawn_blocking(move || ctrl.rotate_scim_token())
+                .await
+                .map_err(|_| Error::ResourceExhausted("scim rotate worker failed".into()))??
+        } else {
+            let mut raw = Zeroizing::new([0u8; 32]);
+            getrandom::fill(raw.as_mut()).map_err(|e| Error::Backend(Box::new(e)))?;
+            let mut tok = Zeroizing::new(String::with_capacity(69));
+            tok.push_str("scim_");
+            for b in raw.iter() {
+                let _ = write!(&mut *tok, "{b:02x}");
+            }
+            let masked = mask_secret(&tok);
+            ScimRotateTokenResp {
+                token: tok.as_str().to_owned(),
+                token_masked: masked,
+            }
+        };
+
+        let new_token = Zeroizing::new(resp.token.clone());
+        let mut next = (*self.authority.active_external_auth()).clone();
+        next.scim.static_bearer_token = Some(new_token.clone());
+        self.authority.reload_external_auth(next).await?;
+
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?;
+        guard.scim_token = Some(new_token);
+        guard.fallback.scim.token_masked = Some(resp.token_masked.clone());
+        guard.fallback.updated_at_ms = now_ms();
+        Ok(resp)
+    }
+
+    fn apply_endpoints(&self, cfg: &mut ExternalAuthConfig) {
+        let base = self.public_origin.trim_end_matches('/');
+        cfg.saml.acs_url = Some(format!("{base}/auth/saml/acs"));
+        cfg.scim.scim_endpoint = Some(format!("{base}/scim/v2"));
+    }
+}
+
+fn build_config_from_authority(
+    active: &ExternalAuthState,
+    public_origin: &str,
+) -> ExternalAuthConfig {
+    let base = public_origin.trim_end_matches('/');
+    let (admin_claim, admin_value) = active.admin_claim.as_ref().map_or_else(
+        || (String::new(), String::new()),
+        |(c, v)| (c.clone(), v.clone()),
+    );
+    ExternalAuthConfig {
+        oidc: match &active.oidc {
+            Some(o) => OidcExternalAuthConfig {
+                enabled: true,
+                preset: OidcPreset::Custom,
+                issuer_url: o.issuer.clone(),
+                client_id: o.client_id.clone(),
+                client_secret_masked: o.client_secret.as_deref().map(|s| mask_secret(s)),
+                admin_claim,
+                admin_value,
+            },
+            None => OidcExternalAuthConfig::default(),
+        },
+        saml: match &active.saml {
+            Some(s) => SamlExternalAuthConfig {
+                enabled: true,
+                idp_metadata_url: None,
+                idp_metadata_xml: None,
+                sp_entity_id: s.sp_entity_id.clone(),
+                acs_url: Some(format!("{base}/auth/saml/acs")),
+            },
+            None => SamlExternalAuthConfig {
+                acs_url: Some(format!("{base}/auth/saml/acs")),
+                ..Default::default()
+            },
+        },
+        scim: ScimExternalAuthConfig {
+            enabled: active.scim.enabled,
+            token_masked: active
+                .scim
+                .static_bearer_token
+                .as_deref()
+                .map(|s| mask_secret(s)),
+            scim_endpoint: Some(format!("{base}/scim/v2")),
+        },
+        updated_at_ms: 0,
+    }
+}
+
+fn validate_metadata_url(raw: &str, allow_http: bool) -> Result<()> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| Error::InvalidArgument("invalid SAML idp_metadata_url"))?;
+    let is_https = parsed.scheme() == "https";
+    let is_loopback_http = allow_http
+        && parsed.scheme() == "http"
+        && parsed
+            .host_str()
+            .is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "::1");
+    if !is_https && !is_loopback_http {
+        return Err(Error::InvalidArgument(
+            "SAML idp_metadata_url requires https:// (or loopback http:// in dev)",
+        ));
+    }
+    Ok(())
+}
+
+fn trim_opt(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

@@ -1,6 +1,12 @@
 //! Thread-safe Autopilot runtime service and lock-free OpenMetrics counters.
 
-use crate::backend::AutopilotControllerBackend;
+use crate::{
+    ask_confirm::{
+        AskResponse, CONVERSATIONAL_CONFIRM_WINDOW_MS, build_suggested_prompts,
+        execute_conversational_directive, parse_conversational_directive,
+    },
+    backend::AutopilotControllerBackend,
+};
 use autopilot::{
     AlertEvent, ApprovalCardStatus, AuditEntry, AutopilotConfig, AutopilotEngine, AutopilotError,
     AutopilotExecutionMode, CoalescedIncident, HumanApprovalCard, LlmProvider, TicketOutcome,
@@ -10,11 +16,13 @@ use contracts::events::{CloudEvent, EventSeverity};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Instant,
 };
 use tokio::sync::Mutex;
 
@@ -272,6 +280,7 @@ pub struct AutopilotStatusReply {
 pub struct AutopilotService {
     backend: Arc<AutopilotControllerBackend>,
     engine: Mutex<AutopilotEngine>,
+    card_windows: std::sync::Mutex<HashMap<String, Instant>>,
     metrics: Arc<AutopilotMetrics>,
 }
 
@@ -283,12 +292,49 @@ impl AutopilotService {
         Ok(Self {
             backend,
             engine: Mutex::new(engine),
+            card_windows: std::sync::Mutex::new(HashMap::new()),
             metrics: AutopilotMetrics::new(llm_enabled),
         })
     }
 
     pub fn metrics(&self) -> &Arc<AutopilotMetrics> {
         &self.metrics
+    }
+
+    pub(crate) async fn engine_lock(&self) -> tokio::sync::MutexGuard<'_, AutopilotEngine> {
+        self.engine.lock().await
+    }
+
+    pub(crate) fn record_ask_metric(&self) {
+        self.metrics.ask_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_card_windows(&self, engine: &AutopilotEngine) {
+        if let Ok(mut windows) = self.card_windows.lock() {
+            let now = Instant::now();
+            for card in engine.pending_cards() {
+                windows.entry(card.card_id.clone()).or_insert(now);
+            }
+        }
+    }
+
+    pub(crate) fn is_card_window_valid(&self, card: &HumanApprovalCard, now_ms: u64) -> bool {
+        if let Ok(windows) = self.card_windows.lock()
+            && let Some(issued_at) = windows.get(&card.card_id)
+        {
+            return issued_at.elapsed().as_millis() <= u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
+        }
+        now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS
+    }
+
+    /// Shifts a pending card's conversational confirmation window into the past for tests.
+    #[doc(hidden)]
+    pub fn backdate_card_window_for_test(&self, card_id: &str, age: std::time::Duration) {
+        if let Ok(mut windows) = self.card_windows.lock()
+            && let Some(ts) = Instant::now().checked_sub(age)
+        {
+            windows.insert(card_id.to_owned(), ts);
+        }
     }
 
     pub async fn ingest_ticket(&self, payload: TicketIngestPayload) -> Result<serde_json::Value> {
@@ -336,6 +382,7 @@ impl AutopilotService {
         }
         let chain_valid = engine.audit_log().verify_chain().is_ok();
         let pending_count = engine.pending_cards().len();
+        self.record_card_windows(&engine);
         self.metrics
             .approvals_pending
             .store(pending_count as u64, Ordering::Relaxed);
@@ -352,11 +399,23 @@ impl AutopilotService {
     }
 
     pub async fn ask(&self, req: AskRequest) -> Result<serde_json::Value> {
+        self.ask_with_actor(req, None).await
+    }
+
+    pub async fn ask_with_actor(
+        &self,
+        req: AskRequest,
+        actor: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let question = req.question.trim();
         if question.is_empty() || question.len() > 8192 {
             return Err(Error::InvalidArgument(
                 "autopilot question must be 1..=8192 bytes",
             ));
+        }
+
+        if let Some(directive) = parse_conversational_directive(question) {
+            return execute_conversational_directive(self, directive, actor).await;
         }
 
         let context = match req.context {
@@ -380,41 +439,67 @@ impl AutopilotService {
 
         if !engine.is_llm_enabled() {
             let q_scrub = scrub_outbound(question).report;
-            return Ok(serde_json::json!({
-                "configured": false,
-                "mode": "disabled",
-                "answer": "Autopilot is unconfigured (zero background overhead). Set GAMJA_AI_API_KEY to enable AI Ops Q&A.",
-                "model_used": null,
-                "escalated_to_deep": false,
-                "steps_taken": 0,
-                "step_cap_reached": false,
-                "blocked_cards": [],
-                "rejected_forbidden_tools": [],
-                "scrub_report": q_scrub,
-            }));
+            let pending = engine.pending_cards();
+            let resp = AskResponse {
+                configured: false,
+                mode: "disabled",
+                answer: "Autopilot is unconfigured (zero background overhead). Set GAMJA_AI_API_KEY to enable AI Ops Q&A.".to_owned(),
+                model_used: None,
+                escalated_to_deep: false,
+                steps_taken: 0,
+                step_cap_reached: false,
+                blocked_cards: Vec::new(),
+                rejected_forbidden_tools: Vec::new(),
+                scrub_report: q_scrub,
+                suggested_prompts: build_suggested_prompts(&pending, false),
+                audit_seq: None,
+                decision_status: None,
+                card: None,
+                execution_result: None,
+            };
+            return serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)));
         }
 
         let ans = engine
             .ask_operator(question, &context, unix_now_ms())
             .await
             .map_err(map_autopilot_err)?;
+        self.record_card_windows(&engine);
         let chain_valid = engine.audit_log().verify_chain().is_ok();
         self.metrics
             .audit_chain_valid
             .store(chain_valid, Ordering::Release);
+        let pending = engine.pending_cards();
+        let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
+        let resp = AskResponse {
+            configured: true,
+            mode: "enabled",
+            answer: ans.answer,
+            model_used: Some(ans.model_used),
+            escalated_to_deep: ans.escalated_to_deep,
+            steps_taken: ans.steps_taken,
+            step_cap_reached: ans.step_cap_reached,
+            blocked_cards: ans.blocked_cards,
+            rejected_forbidden_tools: ans.rejected_forbidden_tools,
+            scrub_report: ans.scrub_report,
+            suggested_prompts: build_suggested_prompts(&pending, true),
+            audit_seq,
+            decision_status: None,
+            card: None,
+            execution_result: None,
+        };
+        serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)))
+    }
 
-        Ok(serde_json::json!({
-            "configured": true,
-            "mode": "enabled",
-            "model_used": ans.model_used,
-            "escalated_to_deep": ans.escalated_to_deep,
-            "steps_taken": ans.steps_taken,
-            "step_cap_reached": ans.step_cap_reached,
-            "answer": ans.answer,
-            "rejected_forbidden_tools": ans.rejected_forbidden_tools,
-            "blocked_cards": ans.blocked_cards,
-            "scrub_report": ans.scrub_report,
-        }))
+    pub(crate) fn sync_after_card_decision(&self, engine: &AutopilotEngine) {
+        let pending_count = engine.pending_cards().len();
+        let chain_valid = engine.audit_log().verify_chain().is_ok();
+        self.metrics
+            .approvals_pending
+            .store(pending_count as u64, Ordering::Relaxed);
+        self.metrics
+            .audit_chain_valid
+            .store(chain_valid, Ordering::Release);
     }
 
     pub async fn status(&self) -> Result<AutopilotStatusReply> {
@@ -497,7 +582,7 @@ impl AutopilotService {
     }
 }
 
-fn map_autopilot_err(err: AutopilotError) -> Error {
+pub(crate) fn map_autopilot_err(err: AutopilotError) -> Error {
     match err {
         AutopilotError::InvalidConfig(_) => Error::InvalidArgument("invalid autopilot config"),
         AutopilotError::LlmDisabled => {

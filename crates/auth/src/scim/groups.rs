@@ -80,7 +80,7 @@ impl Authority {
             Kind::ScimGroup,
             format!("{SCIM_GROUPS}{id}"),
             &record,
-            self.config.scim.max_groups,
+            self.active_external_auth().scim.max_groups,
         )
         .await?;
         scim_json(201, &group_to_scim(&record))

@@ -1,10 +1,10 @@
 # Dashboard
 
-Embedded English UI. HTML, CSS, ES modules and SVG are compiled into the Rust binary. No frontend runtime or package installation is required in production.
+Embedded EN/KO UI built with React, TypeScript, Vite, Tailwind CSS, and Radix UI primitives. Prebuilt bundle HTML/JS/CSS (`ui/dist/`) and SVGs are compiled directly into the Rust binary via `include_bytes!`. No Node.js runtime is required in production.
 
 ```text
 src/
-  assets/       Exact asset-path and MIME allowlist
+  assets/       Exact asset-path and MIME allowlist (`ui/dist/`, `ui/brand/`, `ui/not-found.html`)
   model/        Bounded telemetry DTOs
   provider/     Native Store counters, geometry and listener probes
   history/      Fixed rings for 15m, 1h and 6h
@@ -12,10 +12,14 @@ src/
   sampler/      Cached snapshots and actual-worker drain
 ui/
   brand/        Potato SVG mark and outlined wordmarks
-  styles/       Tokens, layout, components, views and system states
-  app/views/    Overview, Volumes, Activity, Access and operations
-  app/user/     Buckets, File shares, Registry and Account; permission-gated admin navigation
-  app/controls/ Shared keyboard-accessible styled selectors
+  dist/         Deterministic Vite production bundle (`index.html`, `assets/console.js`, `assets/console.css`)
+  not-found.html Branded 404 document referencing `/console/assets/console.css`
+web/
+  src/
+    components/ Layout shell (`ConsoleShell`, `QuickOpenDialog`), `PilotWidget`, `DetailSheet`, `PaginationBar`, `TelemetryCharts`, Radix UI primitives
+    views/      Admin (`Overview`, `Topology`, `Data`, `Automation`, `Security`) and User (`Buckets`, `Tables & Vector`, `Files`, `Registry`, `Block Volumes`, `Webhooks & CDC`, `Credentials`)
+    lib/        Typed console API client, i18n (`en`/`ko`), formatters, SHA-256 resumable upload chunker
+    __tests__/  Vitest unit & component tests + strict CSP/style/i18n gates
 examples/       Isolated temporary-image console
 ```
 
@@ -108,10 +112,10 @@ The example creates an isolated temporary image and uses real authentication/tel
 ## Checks
 
 ```sh
-node --test crates/dashboard/tests/ui.mjs
-cargo test -p dashboard -p auth -p filesystem -p nfs -p s3 -p registry
-cargo test -p volume -p pool
-cargo test -p gamja --test integration native_daemon_config -- --test-threads=1
+npm --prefix crates/dashboard/web run typecheck
+npm --prefix crates/dashboard/web run test
+npm --prefix crates/dashboard/web run build
+cargo nextest run --offline --locked -p dashboard -p gamja-console --profile fast
 ```
 
 These checks exercise counters, bounded history, immutable readers during expansion, membership restart, auth/Origin/CSRF, manual analysis and private-token handoff. Data regressions additionally cover native file/object copy/move/replace, symlink confinement, ownership/mode preservation, cancellation and memory leases, authentication responsiveness with stalled transfers, real Distribution metadata/deletion revisions and registry-only session isolation. Linux raw-block and production tail-latency/RSS validation require the deployment environment.

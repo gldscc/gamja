@@ -5,7 +5,7 @@ pub(in crate::store) use db_load::build_snapshot_from_db;
 use super::{
     MAX_DELTA_RING, MAX_OUTBOX_EVENTS,
     catchup::CatchupLog,
-    commands::{RaftMeta, StoredHookConfig},
+    commands::{RaftMeta, StoredExternalAuthConfig, StoredHookConfig},
 };
 use crate::ca::{CaRootRecord, JoinTokenRecord};
 use contracts::{
@@ -79,6 +79,7 @@ pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) ilm_policies: Arc<BTreeMap<Arc<str>, Arc<IlmPolicy>>>,
     pub(in crate::store) snapshot_schedules: Arc<BTreeMap<Arc<str>, Arc<SnapshotSchedule>>>,
     pub(in crate::store) feature_gate: Arc<ClusterFeatureGate>,
+    pub(in crate::store) external_auth: Arc<StoredExternalAuthConfig>,
 }
 
 impl Default for ControllerReadSnapshot {
@@ -108,6 +109,7 @@ impl Default for ControllerReadSnapshot {
             ilm_policies: Arc::new(BTreeMap::new()),
             snapshot_schedules: Arc::new(BTreeMap::new()),
             feature_gate: Arc::new(default_cluster_feature_gate()),
+            external_auth: Arc::new(StoredExternalAuthConfig::default()),
         }
     }
 }
@@ -136,6 +138,7 @@ impl PartialEq for ControllerReadSnapshot {
             && self.ilm_policies == other.ilm_policies
             && self.snapshot_schedules == other.snapshot_schedules
             && self.feature_gate == other.feature_gate
+            && self.external_auth == other.external_auth
     }
 }
 
@@ -168,6 +171,7 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) upsert_ilm_policies: Vec<IlmPolicy>,
     pub(in crate::store) upsert_snapshot_schedules: Vec<SnapshotSchedule>,
     pub(in crate::store) feature_gate: Option<ClusterFeatureGate>,
+    pub(in crate::store) external_auth: Option<StoredExternalAuthConfig>,
 }
 
 impl SnapshotDelta {
@@ -203,6 +207,9 @@ impl SnapshotDelta {
         if let Some(gate) = other.feature_gate {
             self.feature_gate = Some(gate);
         }
+        if let Some(auth) = other.external_auth {
+            self.external_auth = Some(auth);
+        }
     }
 }
 
@@ -233,6 +240,7 @@ impl ControllerReadSnapshot {
             ilm_policies: Arc::clone(&self.ilm_policies),
             snapshot_schedules: Arc::clone(&self.snapshot_schedules),
             feature_gate: Arc::clone(&self.feature_gate),
+            external_auth: Arc::clone(&self.external_auth),
         }
     }
 
@@ -328,6 +336,9 @@ impl ControllerReadSnapshot {
         );
         if let Some(gate) = delta.feature_gate {
             next.feature_gate = Arc::new(gate);
+        }
+        if let Some(auth) = delta.external_auth {
+            next.external_auth = Arc::new(auth);
         }
 
         if record_ring {

@@ -148,8 +148,12 @@ docker run \
       GAMJA_TEST_FAST_SYNC=1 TMPDIR=/tmp/gamja-fast cargo nextest run --locked --workspace --profile fast
       rm -rf /tmp/gamja-fast
 
-      step "4/6 ui.mjs — Dashboard UI tests (node --test crates/dashboard/tests/ui.mjs)"
-      node --test crates/dashboard/tests/ui.mjs
+      step "4/6 console-web — Dashboard web install, typecheck, Vitest & deterministic dist check"
+      NPM_CONFIG_CACHE=/cargo-cache/.npm npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
+      npm --prefix crates/dashboard/web run typecheck
+      npm --prefix crates/dashboard/web run test
+      npm --prefix crates/dashboard/web run build
+      git diff --exit-code -- crates/dashboard/ui/dist
 
       step "5/6 test:durability — Crash, SIGKILL, 2-Tier replication & MSA E2E real-sync tests (GAMJA_TEST_FAST_SYNC=0, ext4 /tmp)"
       rm -rf /tmp/gamja-durability && mkdir -p /tmp/gamja-durability

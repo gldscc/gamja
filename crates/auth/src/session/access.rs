@@ -32,6 +32,16 @@ impl Authority {
                 }
             }
             Principal::External { identity, role_arn } => {
+                let ext = self.active_external_auth();
+                if ext.admin_claim.as_ref().is_some_and(|_| {
+                    matches!(role_arn.as_str(), "oidc:admin_claim" | "saml:admin_claim")
+                        && crate::external_auth::matches_admin_claim(
+                            &identity,
+                            ext.admin_claim.as_ref(),
+                        )
+                }) {
+                    return Ok(());
+                }
                 if self
                     .mapping(&role_arn)
                     .await?
@@ -82,14 +92,13 @@ impl Authority {
             }
             Principal::External { identity, role_arn } => {
                 identity.validate()?;
+                let ext = self.active_external_auth();
                 let issuer_ok = match identity.provider {
-                    IdentityProvider::Oidc => self
-                        .config
+                    IdentityProvider::Oidc => ext
                         .oidc
                         .as_ref()
                         .is_some_and(|o| o.issuer == identity.issuer),
-                    IdentityProvider::Saml => self
-                        .config
+                    IdentityProvider::Saml => ext
                         .saml
                         .as_ref()
                         .is_some_and(|s| s.entity_id == identity.issuer),
@@ -126,17 +135,34 @@ impl Authority {
                             .insert("scim_groups".into(), effective.groups.clone());
                     }
                 }
+                let admin_claim_match =
+                    crate::external_auth::matches_admin_claim(&effective, ext.admin_claim.as_ref());
                 if let Some(policy) = &active_rbac {
                     let bound = policy.bind(&effective);
                     let roles = bound.roles().collect::<Vec<_>>().join(", ");
                     let access = crate::user::Access {
-                        is_admin: bound.allows("admin", "access", "*"),
+                        is_admin: bound.allows("admin", "access", "*") || admin_claim_match,
                         principal: effective.subject.clone(),
                         upload_owner: effective.principal("web-upload"),
                         role: Some(roles),
                         policy: None,
                         revision: Some(policy.revision().to_owned()),
                         rbac: Some(bound),
+                    };
+                    let range = self.compute_viewer_range(&access, Some(&effective), scim.as_ref());
+                    return Ok((access, Some(effective), range));
+                }
+                if admin_claim_match
+                    && matches!(role_arn.as_str(), "oidc:admin_claim" | "saml:admin_claim")
+                {
+                    let access = crate::user::Access {
+                        is_admin: true,
+                        principal: effective.subject.clone(),
+                        upload_owner: effective.principal("web-upload"),
+                        role: Some("external:admin".into()),
+                        policy: None,
+                        rbac: None,
+                        revision: None,
                     };
                     let range = self.compute_viewer_range(&access, Some(&effective), scim.as_ref());
                     return Ok((access, Some(effective), range));

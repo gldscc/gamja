@@ -100,7 +100,8 @@ impl Authority {
     }
 
     pub fn saml_metadata(&self) -> Result<String> {
-        let config = self.config.saml.as_ref().ok_or(Error::NotFound)?;
+        let ext = self.active_external_auth();
+        let config = ext.saml.as_ref().ok_or(Error::NotFound)?;
         let sp_id = config.resolved_sp_entity_id(&self.config.public_origin);
         let acs = self.saml_acs_url()?;
         Ok(format!(
@@ -118,7 +119,8 @@ impl Authority {
 
     pub async fn saml_start(&self) -> Result<LoginStart> {
         let _permit = self.enter()?;
-        let config = self.config.saml.as_ref().ok_or(Error::Unauthorized)?;
+        let ext = self.active_external_auth();
+        let config = ext.saml.as_ref().ok_or(Error::Unauthorized)?;
         let state = crate::random(32)?;
         let request_id = format!("_{state}");
         let browser = crate::random(32)?;
@@ -171,7 +173,8 @@ AssertionConsumerServiceURL=\"{}\">\
         pending_cookie: &str,
     ) -> Result<crate::ConsoleSession> {
         let _permit = self.enter()?;
-        let config = self.config.saml.as_ref().ok_or(Error::Unauthorized)?;
+        let ext = self.active_external_auth();
+        let config = ext.saml.as_ref().ok_or(Error::Unauthorized)?;
         if pending_cookie.len() != 43
             || saml_response_b64.is_empty()
             || saml_response_b64.len() > 64 * 1024
@@ -372,6 +375,14 @@ AssertionConsumerServiceURL=\"{}\">\
             }
         }
 
+        if let Some((claim, _)) = &ext.admin_claim
+            && !matches!(claim.as_str(), "groups" | "roles" | "sub")
+            && !claims.contains_key(claim)
+            && let Some(values) = attrs.get(claim)
+        {
+            claims.insert(claim.clone(), values.clone());
+        }
+
         let identity = Identity {
             provider: IdentityProvider::Saml,
             issuer,
@@ -383,14 +394,18 @@ AssertionConsumerServiceURL=\"{}\">\
             claims,
         };
         identity.validate()?;
-        if self.active_rbac().is_none() {
+        let admin_match =
+            crate::external_auth::matches_admin_claim(&identity, ext.admin_claim.as_ref());
+        if self.active_rbac().is_none() && !admin_match {
             return Err(Error::Unauthorized);
         }
-        self.create_session(Principal::External {
-            identity,
-            role_arn: "saml:rbac".into(),
-        })
-        .await
+        let role_arn = if self.active_rbac().is_some() {
+            "saml:rbac".into()
+        } else {
+            "saml:admin_claim".into()
+        };
+        self.create_session(Principal::External { identity, role_arn })
+            .await
     }
 }
 

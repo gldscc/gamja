@@ -16,6 +16,8 @@ pub mod frames;
 mod local;
 pub mod object_meta;
 pub mod ops;
+pub mod ops_auth;
+pub mod ops_telemetry;
 pub mod puts;
 pub mod registry;
 pub mod replication;

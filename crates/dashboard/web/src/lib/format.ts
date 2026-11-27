@@ -1,0 +1,190 @@
+export const MISSING_VALUE = '-';
+
+export function number(value: number | null | undefined, digits = 0): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return MISSING_VALUE;
+  return new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: digits,
+    minimumFractionDigits: digits,
+  }).format(value);
+}
+
+export function bytes(
+  value: number | null | undefined,
+  decimal = false,
+): { value: string; unit: string } {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return { value: MISSING_VALUE, unit: '' };
+  }
+  const base = decimal ? 1000 : 1024;
+  const units = decimal
+    ? ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+    : ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let n = value;
+  let i = 0;
+  while (n >= base && i < units.length - 1) {
+    n /= base;
+    i++;
+  }
+  const digits = i && n < 10 && !Number.isInteger(n) ? 2 : i && n < 100 ? 1 : 0;
+  return {
+    value: number(n, digits),
+    unit: units[i],
+  };
+}
+
+export function byteText(value: number | null | undefined, decimal = false): string {
+  const b = bytes(value, decimal);
+  return `${b.value}${b.unit ? ` ${b.unit}` : ''}`;
+}
+
+export function percent(part: number | null | undefined, total: number | null | undefined): number {
+  if (
+    typeof part !== 'number' ||
+    typeof total !== 'number' ||
+    !Number.isFinite(part) ||
+    !Number.isFinite(total) ||
+    total <= 0
+  ) {
+    return 0;
+  }
+  return Math.min(100, Math.max(0, (part / total) * 100));
+}
+
+export function latency(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return MISSING_VALUE;
+  return number(value, value < 10 ? 2 : 1);
+}
+
+export function timeLabel(value: number): string {
+  return new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(value));
+}
+
+export function utcTimestamp(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return MISSING_VALUE;
+  return `${new Date(ms).toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+}
+
+export function age(value: number): string {
+  const seconds = Math.max(0, Math.floor((Date.now() - value) / 1000));
+  if (seconds < 5) return 'Updated now';
+  if (seconds < 60) return `Updated ${seconds}s ago`;
+  return `Updated ${Math.floor(seconds / 60)}m ago`;
+}
+
+export function duration(value: number): string {
+  if (value < 60) return `${Math.floor(value)}s`;
+  if (value < 3600) return `${Math.floor(value / 60)}m`;
+  if (value < 86400) return `${Math.floor(value / 3600)}h ${Math.floor((value % 3600) / 60)}m`;
+  return `${Math.floor(value / 86400)}d ${Math.floor((value % 86400) / 3600)}h`;
+}
+
+export function compact(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return MISSING_VALUE;
+  if (value >= 1_000_000) return `${number(value / 1_000_000, 1)}m`;
+  if (value >= 1_000) return `${number(value / 1_000, value < 10_000 ? 1 : 0)}k`;
+  return number(value);
+}
+
+export function formatUsageBytes(value: number | null | undefined, truncated = false): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return MISSING_VALUE;
+  return `${truncated ? '>= ' : ''}${byteText(value)}`;
+}
+
+export function formatUsageCount(value: number | null | undefined, truncated = false): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return MISSING_VALUE;
+  return `${truncated ? '>= ' : ''}${number(value)}`;
+}
+
+export type BadgeTone = 'solid' | 'neutral' | 'outline' | 'danger' | 'warn';
+
+const STATUS_LABELS: Record<string, string> = {
+  ready: 'Ready',
+  listening: 'Listening',
+  unreachable: 'Unreachable',
+  shrunk: 'Shrunk',
+  submitted: 'Submitted',
+  failed: 'Failed',
+  unknown: 'Unknown',
+  current: 'Current',
+  historical: 'Historical',
+  online: 'Ready',
+  active: 'Active',
+  cordoned: 'Cordoned',
+  maintenance: 'Maintenance',
+  degraded: 'Degraded',
+  running: 'Running',
+  draining: 'Draining',
+  fenced: 'Fenced',
+  growth_detected: 'Growth detected',
+  pending: 'Pending',
+  unavailable: 'Unavailable',
+  disabled: 'Disabled',
+  not_supported: 'Unsupported',
+  complete: 'Complete',
+  configured: 'Configured',
+  sub_quorum_fail_closed: 'Sub-quorum fail-closed',
+  pin_warning: 'Pin TTL approaching',
+  pin_expired: 'Pin TTL exceeded',
+  brake_active: 'Brake active',
+  brakes_clear: 'Brakes clear',
+  blocked: 'Blocked',
+  approved: 'Approved',
+  rejected: 'Rejected',
+  verified: 'Verified',
+  tampered: 'Tampered',
+  enabled: 'Enabled',
+  auto: 'Auto',
+  manual: 'Manual',
+  info: 'Info',
+  warning: 'Warning',
+  critical: 'Critical',
+  ok: 'OK',
+  error: 'Error',
+};
+
+const DANGER_STATES = new Set([
+  'fenced',
+  'failed',
+  'shrunk',
+  'unreachable',
+  'sub_quorum_fail_closed',
+  'pin_expired',
+  'brake_active',
+  'blocked',
+  'critical',
+  'tampered',
+  'rejected',
+  'error',
+]);
+
+const WARN_STATES = new Set([
+  'draining',
+  'cordoned',
+  'maintenance',
+  'degraded',
+  'pin_warning',
+  'warning',
+  'pending',
+]);
+
+const OUTLINE_STATES = new Set(['unavailable', 'disabled', 'not_supported', 'manual', 'unknown']);
+
+export function statusLabel(state: string | null | undefined): string {
+  if (!state) return 'Unknown';
+  return STATUS_LABELS[state] ?? state;
+}
+
+export function statusTone(state: string | null | undefined): BadgeTone {
+  if (!state) return 'outline';
+  if (DANGER_STATES.has(state)) return 'danger';
+  if (WARN_STATES.has(state)) return 'warn';
+  if (OUTLINE_STATES.has(state)) return 'outline';
+  if (state === 'ready' || state === 'active' || state === 'online' || state === 'verified' || state === 'ok') {
+    return 'solid';
+  }
+  return 'neutral';
+}

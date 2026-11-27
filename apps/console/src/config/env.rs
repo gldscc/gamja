@@ -52,6 +52,12 @@ impl ConsoleConfig {
         if let Some(v) = non_empty(&get, "GAMJA_S3_ENDPOINT") {
             self.s3_endpoint = Some(v);
         }
+        if let Some(v) = non_empty(&get, "GAMJA_TABLE_ENDPOINT") {
+            self.table_endpoint = Some(v);
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_WEBDAV_ENDPOINT") {
+            self.webdav_endpoint = Some(v);
+        }
         if let Some(v) = non_empty(&get, "GAMJA_NFS_HOST") {
             self.nfs_public_host = v;
         }

@@ -1,11 +1,14 @@
 //! Standalone AI Ops Autopilot MSA service (`gamja-autopilot`, `:8082` API + `:9090` probes/metrics).
 #![forbid(unsafe_code)]
 
+pub mod ask_confirm;
 pub mod backend;
 pub mod config;
 pub mod server;
 pub mod service;
 pub mod subscriber;
+
+pub use ask_confirm::AskResponse;
 
 pub use backend::AutopilotControllerBackend;
 pub use config::AutopilotAppConfig;

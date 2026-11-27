@@ -46,6 +46,10 @@ pub struct ConsoleConfig {
     pub trusted_proxy_cidrs: Vec<String>,
     #[serde(default)]
     pub s3_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_endpoint: Option<String>,
     #[serde(default = "default_nfs_host")]
     pub nfs_public_host: String,
     #[serde(default = "default_nfs_port")]
@@ -97,6 +101,8 @@ impl Default for ConsoleConfig {
             trusted_proxy_ips: Vec::new(),
             trusted_proxy_cidrs: Vec::new(),
             s3_endpoint: None,
+            table_endpoint: None,
+            webdav_endpoint: None,
             nfs_public_host: default_nfs_host(),
             nfs_public_port: default_nfs_port(),
             registry_endpoint: None,

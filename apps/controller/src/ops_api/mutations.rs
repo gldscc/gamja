@@ -1,15 +1,16 @@
 use crate::{
-    api::{GuardedMutation, run_guarded_op},
+    api::{GuardedMutation, error_response, run_guarded_op},
     consensus::ConsensusEngine,
-    store::{ControllerCommand, StoredHookConfig},
+    store::{ControllerCommand, StoredExternalAuthConfig, StoredHookConfig},
 };
 use contracts::{
-    events::{HookUpsertRequest, OutboxEventRecord},
-    ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
+    events::{HookUpsertRequest, OutboxEventRecord, mask_secret},
+    ops::{ExternalAuthUpsertReq, IlmPolicy, ScimRotateTokenResp, SnapshotSchedule, TenantQuota},
 };
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 use transport::{ControllerHttpResponse, control::HookIdRequest, pki::PeerPrincipal};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Default, Deserialize)]
 struct SseStreamRequest {
@@ -169,6 +170,86 @@ pub(super) fn handle_upsert_quota(
                     audit,
                 },
                 q,
+            ))
+        },
+        |_, _| {},
+    )
+}
+
+pub(super) fn handle_upsert_external_auth(
+    consensus: &ConsensusEngine,
+    peer: PeerPrincipal,
+    req: ExternalAuthUpsertReq,
+) -> ControllerHttpResponse {
+    run_guarded_op(
+        consensus,
+        &peer,
+        req,
+        |r| r.validate(),
+        |ctx, r| {
+            let prev = ctx.consensus.store().external_auth_internal();
+            let stored = StoredExternalAuthConfig::from_upsert(&r, &prev, ctx.now_ms);
+            let masked = stored.to_masked_config();
+            let audit = ctx.audit(
+                "external_auth_upsert",
+                "external_auth",
+                format!(
+                    "oidc={} saml={} scim={}",
+                    stored.oidc.enabled, stored.saml.enabled, stored.scim.enabled
+                ),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::UpsertExternalAuth {
+                    config: stored,
+                    audit,
+                },
+                masked,
+            ))
+        },
+        |_, _| {},
+    )
+}
+
+pub(super) fn handle_rotate_scim_token(
+    consensus: &ConsensusEngine,
+    peer: PeerPrincipal,
+) -> ControllerHttpResponse {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    if let Err(err) = getrandom::fill(raw.as_mut()) {
+        return error_response(model::Error::Backend(Box::new(err)));
+    }
+    let mut hex_buf = Zeroizing::new(String::with_capacity(69));
+    hex_buf.push_str("scim_");
+    for byte in raw.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut *hex_buf, "{byte:02x}");
+    }
+    let token_hash = blake3::hash(hex_buf.as_bytes()).to_hex().to_string();
+    let token_masked = mask_secret(&hex_buf);
+
+    run_guarded_op(
+        consensus,
+        &peer,
+        (),
+        |_| Ok(()),
+        |ctx, ()| {
+            let resp = ScimRotateTokenResp {
+                token: hex_buf.as_str().to_owned(),
+                token_masked: token_masked.clone(),
+            };
+            let audit = ctx.audit(
+                "scim_token_rotate",
+                "scim",
+                format!("rotated SCIM bearer token ({token_masked})"),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::RotateScimToken {
+                    token_hash,
+                    token_masked,
+                    updated_at_ms: ctx.now_ms,
+                    audit,
+                },
+                resp,
             ))
         },
         |_, _| {},

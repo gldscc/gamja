@@ -4,11 +4,11 @@ use super::{
 use crate::ca::{CaRootRecord, JoinTokenRecord};
 use crate::store::{
     AGENTS, CA_ROOT_KEY, CA_STATE, HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, ISSUED_CERTS, JOIN_TOKENS,
-    MAX_DELTA_RING, MAX_OUTBOX_EVENTS, OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS,
-    PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS, SNAPSHOT_SCHEDULES,
-    TABLE_CATALOG, TENANT_QUOTAS,
+    MAX_DELTA_RING, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE,
+    OUTBOX_EVENTS, PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS,
+    SNAPSHOT_SCHEDULES, TABLE_CATALOG, TENANT_QUOTAS,
     catchup::CatchupLog,
-    commands::{RaftMeta, StoredHookConfig},
+    commands::{RaftMeta, StoredExternalAuthConfig, StoredHookConfig},
 };
 use contracts::{
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
@@ -183,6 +183,14 @@ pub(in crate::store) fn build_snapshot_from_db(
         })
         .transpose()?
         .unwrap_or_else(default_cluster_feature_gate);
+    let external_auth = ops_tbl
+        .get(OPS_EXTERNAL_AUTH_KEY)?
+        .map(|val| {
+            serde_json::from_slice::<StoredExternalAuthConfig>(val.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state external_auth record".into()))
+        })
+        .transpose()?
+        .unwrap_or_default();
 
     let mut snapshot = ControllerReadSnapshot {
         meta: meta.clone(),
@@ -209,6 +217,7 @@ pub(in crate::store) fn build_snapshot_from_db(
         ilm_policies: Arc::new(ilm_policies),
         snapshot_schedules: Arc::new(snapshot_schedules),
         feature_gate: Arc::new(feature_gate),
+        external_auth: Arc::new(external_auth),
     };
     snapshot.rebuild_join_token_summaries();
     snapshot.rebuild_agent_projections();

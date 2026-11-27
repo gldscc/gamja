@@ -222,12 +222,19 @@ impl OpsProxyService {
     }
 
     pub fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
+        let view = self.provider.cluster_view().ok();
         if let Some(ctrl) = &self.controller
-            && let Ok(summary) = ctrl.cluster_telemetry(window)
+            && let Ok(mut summary) = ctrl.cluster_telemetry(window)
         {
+            if let Some(v) = view {
+                summary.apply_overview_bands(v.telemetry_bands);
+            }
             return Ok(summary);
         }
-        let view = self.provider.cluster_view()?;
+        let view = match view {
+            Some(v) => v,
+            None => self.provider.cluster_view()?,
+        };
         let now = now_ms();
         let mut total_cap = 0u64;
         let mut used_cap = 0u64;
@@ -259,7 +266,7 @@ impl OpsProxyService {
                 samples: Vec::new(),
             });
         }
-        Ok(ClusterTelemetrySummary {
+        let mut summary = ClusterTelemetrySummary {
             captured_at_ms: now,
             window,
             total_nodes: view.agents.len(),
@@ -269,9 +276,12 @@ impl OpsProxyService {
             used_capacity_bytes: used_cap,
             total_iops: 0,
             total_bandwidth_bps: 0,
-            p99_latency_us: 0,
+            p99_latency_us: (view.telemetry_bands.p99_ms * 1000.0) as u64,
             nodes,
-        })
+            ..ClusterTelemetrySummary::default()
+        };
+        summary.apply_overview_bands(view.telemetry_bands);
+        Ok(summary)
     }
 
     pub fn doctor(&self) -> Result<DoctorReport> {

@@ -20,7 +20,8 @@ mod snapshot;
 mod tests;
 
 pub use commands::{
-    AgentRoleUpdate, ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind, StoredHookConfig,
+    AgentRoleUpdate, ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind,
+    StoredExternalAuthConfig, StoredHookConfig,
 };
 pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
 
@@ -93,6 +94,7 @@ pub(super) const MAX_OUTBOX_EVENTS: usize = 4096;
 pub(super) const META_KEY: &[u8] = b"meta";
 pub(super) const CA_ROOT_KEY: &[u8] = b"root";
 pub(super) const OPS_FEATURE_GATE_KEY: &[u8] = b"feature_gate";
+pub(super) const OPS_EXTERNAL_AUTH_KEY: &[u8] = b"external_auth";
 
 /// Durable controller storage engine (KV database + bounded 4 MiB catch-up log).
 pub struct ControllerStore {

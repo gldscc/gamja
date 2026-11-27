@@ -45,7 +45,8 @@ pub async fn authorize_admin_http(
     headers: &HeaderMap,
     public_origin: &str,
 ) -> Result<AdminHttpAuth> {
-    if method == Method::POST {
+    let is_mutation = !matches!(*method, Method::GET | Method::HEAD);
+    if is_mutation {
         let origin = headers
             .get("origin")
             .and_then(|v| v.to_str().ok())
@@ -61,7 +62,7 @@ pub async fn authorize_admin_http(
         return Err(Error::Unauthorized);
     }
 
-    if method == Method::POST {
+    if is_mutation {
         let csrf = headers
             .get("x-csrf-token")
             .and_then(|v| v.to_str().ok())
@@ -556,7 +557,7 @@ fn agent_op_outcome<T: Serialize>(
     }
 }
 
-fn request_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn request_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get("cookie")?.to_str().ok()?;
     if raw.len() > 2048 {
         return None;
@@ -575,7 +576,7 @@ fn request_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     found
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

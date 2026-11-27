@@ -9,3 +9,6 @@ __pycache__/
 
 # Keep raw measurement archives locally; version reports and checksum manifests.
 /dev/verification/*.tar.gz
+
+crates/dashboard/web/node_modules/
+crates/dashboard/web/.vite/

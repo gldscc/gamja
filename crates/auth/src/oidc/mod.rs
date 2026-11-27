@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
+#[derive(Clone)]
 pub struct OidcConfig {
     pub issuer: String,
     pub client_id: String,
@@ -106,10 +107,10 @@ impl OidcConfig {
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct Discovery {
-    issuer: String,
+    pub(crate) issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
-    jwks_uri: String,
+    pub(crate) jwks_uri: String,
     #[serde(default)]
     code_challenge_methods_supported: Option<Vec<String>>,
 }
@@ -157,6 +158,92 @@ impl Client {
             }),
         })
     }
+    pub(crate) async fn clear_caches(&self) {
+        *self.discovery.lock().await = None;
+        let mut keys = self.keys.lock().await;
+        keys.entries.clear();
+        keys.expires = Instant::now();
+        keys.last_refresh = None;
+        keys.failed_at = None;
+        keys.bytes = 0;
+    }
+
+    pub(crate) async fn fetch_bounded_text(
+        &self,
+        raw_url: &str,
+        allow_http: bool,
+        max_bytes: usize,
+    ) -> Result<String> {
+        let parsed = url::Url::parse(raw_url.trim())
+            .map_err(|_| Error::InvalidArgument("invalid metadata URL"))?;
+        if raw_url.len() > 2048
+            || !crate::secure_url(&parsed, allow_http)
+            || parsed.username() != ""
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(Error::InvalidArgument("disallowed metadata URL"));
+        }
+        let bytes = bounded_document(
+            self.http
+                .get(parsed)
+                .send()
+                .await
+                .map_err(|_| upstream("metadata transport unavailable"))?,
+            max_bytes,
+        )
+        .await?;
+        String::from_utf8(bytes).map_err(|_| Error::InvalidArgument("metadata must be UTF-8"))
+    }
+
+    pub(crate) async fn probe_discovery(
+        &self,
+        issuer_url: &str,
+        allow_http: bool,
+    ) -> std::result::Result<Discovery, String> {
+        let trimmed = issuer_url.trim().trim_end_matches('/');
+        let parsed = url::Url::parse(trimmed).map_err(|_| "invalid issuer URL".to_owned())?;
+        if trimmed.len() > 2048
+            || !crate::secure_url(&parsed, allow_http)
+            || parsed.username() != ""
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err("issuer URL must use https:// (or loopback http:// in dev)".to_owned());
+        }
+        let discovery_url = format!("{trimmed}/.well-known/openid-configuration");
+        let resp = self
+            .http
+            .get(&discovery_url)
+            .send()
+            .await
+            .map_err(|e| format!("OIDC discovery request failed: {e}"))?;
+        let bytes = bounded_document(resp, 32 * 1024)
+            .await
+            .map_err(|e| format!("OIDC discovery fetch error: {e}"))?;
+        let doc: Discovery = serde_json::from_slice(&bytes)
+            .map_err(|_| "invalid OIDC discovery JSON document".to_owned())?;
+        if doc.issuer.trim_end_matches('/') != trimmed {
+            return Err(format!(
+                "discovery issuer '{}' does not match '{}'",
+                doc.issuer, trimmed
+            ));
+        }
+        for ep in [
+            &doc.authorization_endpoint,
+            &doc.token_endpoint,
+            &doc.jwks_uri,
+        ] {
+            let ep_url = url::Url::parse(ep)
+                .map_err(|_| "invalid endpoint URL in OIDC discovery".to_owned())?;
+            if !crate::secure_url(&ep_url, allow_http) {
+                return Err("OIDC discovery returned insecure endpoint URL".to_owned());
+            }
+        }
+        Ok(doc)
+    }
+
     pub(crate) async fn metadata(
         &self,
         config: &OidcConfig,
@@ -414,7 +501,8 @@ impl Authority {
         token: &str,
         nonce: Option<&str>,
     ) -> Result<(Identity, u64)> {
-        let config = self.config.oidc.as_ref().ok_or(Error::Unauthorized)?;
+        let ext = self.active_external_auth();
+        let config = ext.oidc.as_ref().ok_or(Error::Unauthorized)?;
         if token.is_empty() || token.len() > 16 * 1024 {
             return Err(Error::Unauthorized);
         }
@@ -478,12 +566,30 @@ impl Authority {
         {
             return Err(Error::Unauthorized);
         }
-        let captured = self
+        let mut captured = self
             .active_rbac()
             .as_ref()
             .map(|p| p.capture(&claims.extra))
             .transpose()?
             .unwrap_or_default();
+        if let Some((claim, _)) = &ext.admin_claim
+            && !matches!(claim.as_str(), "groups" | "roles" | "sub" | "email")
+            && !captured.contains_key(claim)
+            && let Some(val) = claims.extra.get(claim)
+        {
+            let vals = match val {
+                serde_json::Value::String(s) => vec![s.clone()],
+                serde_json::Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .take(64)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !vals.is_empty() {
+                captured.insert(claim.clone(), vals);
+            }
+        }
         let email = (claims.extra.get("email_verified") == Some(&serde_json::Value::Bool(true)))
             .then(|| {
                 claims

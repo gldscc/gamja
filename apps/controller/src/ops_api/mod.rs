@@ -11,16 +11,16 @@ use crate::{
         propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
-    ops_ctrl,
+    ops_ctrl, ops_telemetry,
 };
 use contracts::{
     controller::PeerRole,
     events::{CloudEvent, HookUpsertRequest, OutboxReplayRequest},
-    ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
+    ops::{ExternalAuthUpsertReq, IlmPolicy, SnapshotSchedule, TenantQuota},
 };
 use mutations::{
-    handle_delete_hook, handle_events_sse, handle_upsert_hook, handle_upsert_ilm,
-    handle_upsert_quota, handle_upsert_schedule,
+    handle_delete_hook, handle_events_sse, handle_rotate_scim_token, handle_upsert_external_auth,
+    handle_upsert_hook, handle_upsert_ilm, handle_upsert_quota, handle_upsert_schedule,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -227,7 +227,7 @@ pub(crate) async fn handle_request(
             if let Err(err) = consensus.require_readable_quorum() {
                 return propose_error_response(err);
             }
-            match ops_ctrl::build_cluster_telemetry(consensus, body.window) {
+            match ops_telemetry::build_cluster_telemetry(consensus, body.window) {
                 Ok(summary) => ok_json(&summary),
                 Err(err) => error_response(err),
             }
@@ -382,6 +382,37 @@ pub(crate) async fn handle_request(
                         Err(err) => propose_error_response(err),
                     }
                 },
+            )
+            .await
+        }
+        "/v1/ctrl/ops/auth/get" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            ok_json(&consensus.store().external_auth_config())
+        }
+        "/v1/ctrl/ops/auth/upsert" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "external auth upsert worker failed",
+                move |peer, body: ExternalAuthUpsertReq| {
+                    handle_upsert_external_auth(&consensus, peer, body)
+                },
+            )
+            .await
+        }
+        "/v1/ctrl/ops/auth/scim/rotate" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "scim token rotate worker failed",
+                move |peer, _: serde_json::Value| handle_rotate_scim_token(&consensus, peer),
             )
             .await
         }

@@ -549,7 +549,7 @@ async fn stateless_console_serves_cluster_ui_remote_storage_and_4layer_guarded_a
         ..Default::default()
     };
 
-    let node = ConsoleNode::start(cfg).await?;
+    let node = ConsoleNode::start(cfg).await.expect("ConsoleNode::start");
     let metrics_addr = node.metrics_addr().expect("metrics listener");
     assert_eq!(http_get_raw(metrics_addr, "/livez")?.0, 200);
     assert_eq!(http_get_raw(metrics_addr, "/readyz")?.0, 200);
@@ -559,13 +559,19 @@ async fn stateless_console_serves_cluster_ui_remote_storage_and_4layer_guarded_a
         .build()
         .unwrap();
 
-    // Cluster JS view asset is embedded and served cleanly.
-    let cluster_js = client
-        .get(format!("{origin}/console/assets/app/views/cluster.mjs"))
+    // Compiled console JS & CSS bundle assets are embedded and served cleanly.
+    let console_js = client
+        .get(format!("{origin}/console/assets/console.js"))
         .send()
         .await
         .unwrap();
-    assert_eq!(cluster_js.status(), 200);
+    assert_eq!(console_js.status(), 200);
+    let console_css = client
+        .get(format!("{origin}/console/assets/console.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(console_css.status(), 200);
 
     // Layer 1: unauthenticated access to cluster snapshot & admin ops fails closed (401).
     assert_eq!(
@@ -991,7 +997,7 @@ async fn stateless_console_exposes_phase6_gc_ec_quorum_telemetry_and_guarded_ops
         }),
         ..Default::default()
     };
-    let node = ConsoleNode::start(cfg).await?;
+    let node = ConsoleNode::start(cfg).await.expect("ConsoleNode::start");
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1539,7 +1545,7 @@ async fn console_exposes_table_vector_observability_and_guarded_compaction() -> 
         }),
         ..Default::default()
     };
-    let node = ConsoleNode::start(cfg).await?;
+    let node = ConsoleNode::start(cfg).await.expect("ConsoleNode::start");
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -2001,7 +2007,7 @@ async fn console_autopilot_unconfigured_zero_overhead_and_proxies() -> Result<()
         ..Default::default()
     };
 
-    let node = ConsoleNode::start(cfg).await?;
+    let node = ConsoleNode::start(cfg).await.expect("ConsoleNode::start");
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -2320,7 +2326,7 @@ async fn console_autopilot_proxy_forwards_to_standalone_service() -> Result<()> 
         ..Default::default()
     };
 
-    let node = ConsoleNode::start(cfg).await?;
+    let node = ConsoleNode::start(cfg).await.expect("ConsoleNode::start");
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -2487,5 +2493,2672 @@ async fn console_autopilot_proxy_forwards_to_standalone_service() -> Result<()> 
 
     node.shutdown().await?;
     rpc_server.shutdown()?;
+    Ok(())
+}
+
+mod rs256_test_helper {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    use std::cmp::Ordering;
+
+    pub const N_B64: &str = "0gfAvmldUuMyvPgbEDPy3LWyy25cXUdBvkJubekItQDjXO0uEjPvxlyyNmF_NadprBCFMWYpJBiTW2zzgX6VzRNG6JfJNJC2vzGlIqU1YUSCuulAku7T9LeXFmRsBVQRwl309hE14PzfOwZgbDun0FD8g0UUTRFQWYxhwD7gVniMr0uwpSY3XtFp1IUvWGErlwf7Mgj0sxcWYsotQxVH05k3AGkJMLdRsrujsBjPXd61TX8GSX4IYIOoQA-5G3AiyLo5msJ_iBH1qa3MstpVQ9PM3-9Hf1sP2cXMUf5fsDwitH2QVMlEr_MQOrRLXUMUp5595gW7MrCsEKVYH8nWWQ";
+    pub const E_B64: &str = "AQAB";
+    const N_HEX: &str = "d207c0be695d52e332bcf81b1033f2dcb5b2cb6e5c5d4741be426e6de908b500e35ced2e1233efc65cb236617f35a769ac10853166292418935b6cf3817e95cd1346e897c93490b6bf31a522a535614482bae94092eed3f4b79716646c055411c25df4f61135e0fcdf3b06606c3ba7d050fc8345144d1150598c61c03ee056788caf4bb0a526375ed169d4852f58612b9707fb3208f4b3171662ca2d431547d3993700690930b751b2bba3b018cf5ddeb54d7f06497e086083a8400fb91b7022c8ba399ac27f8811f5a9adccb2da5543d3ccdfef477f5b0fd9c5cc51fe5fb03c22b47d9054c944aff3103ab44b5d4314a79e7de605bb32b0ac10a5581fc9d659";
+    const D_HEX: &str = "3fe165c94448c336212f8292d0a9cc3b3ef463956c785e7ceb7e4f1214e7b60dd0196a7631c9242b83f41c40292dcb7e837bfed6d888b8d6d4b2e0ff6b2a722b8eaa6982090b78dc6c68901e6a7b42db509bc2e80608a7e4ed960194879a53489782764805520add3e94384b498017796fb86dc0abfd08c0148c730ac2d4fed75c099d8dcbb549abe4e2b9f0c1262c0de3b00dcbad70ad0a9a21e615eb4db84932582b52b63e186bd41141635e4e11197433d9c9b9753c29e1ff9f41563c833241de8b099ca1bdf473e2e999db4ba0b427b62b6000234e344abd394d59e83b4106fc8fa5f9d4983fe1029c254fc3290fdbf06ec295b121bb0d3d4a115c92acd5";
+    pub const SAML_CERT_B64: &str = "MIIC5jCCAc6gAwIBAgIUCntG2JQrVu62BmHaufSz13RgYtIwDQYJKoZIhvcNAQELBQAwEzERMA8GA1UEAwwIbW9jay1pZHAwHhcNMjYxMTI3MTcxOTAzWhcNMjcxMTI3MTcxOTAzWjATMREwDwYDVQQDDAhtb2NrLWlkcDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANIHwL5pXVLjMrz4GxAz8ty1sstuXF1HQb5Cbm3pCLUA41ztLhIz78ZcsjZhfzWnaawQhTFmKSQYk1ts84F+lc0TRuiXyTSQtr8xpSKlNWFEgrrpQJLu0/S3lxZkbAVUEcJd9PYRNeD83zsGYGw7p9BQ/INFFE0RUFmMYcA+4FZ4jK9LsKUmN17RadSFL1hhK5cH+zII9LMXFmLKLUMVR9OZNwBpCTC3UbK7o7AYz13etU1/Bkl+CGCDqEAPuRtwIsi6OZrCf4gR9amtzLLaVUPTzN/vR39bD9nFzFH+X7A8IrR9kFTJRK/zEDq0S11DFKeefeYFuzKwrBClWB/J1lkCAwEAAaMyMDAwHQYDVR0OBBYEFDEfON5PLk+a9Md8J/Ayey9/lqMSMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAIF7cc5R+x9kqnH8XrDK9exg7ZVE/MHIHPX/jPJYOQPQipMwC1vHakqk2pjMBTJRwBOt4rpBuSB4vETDjNL1p55HYBXQfCcF88hj+EwfLIn7V6HlB2jBYw3OuxsLfOpKC2oErG4z8YaNp5rbm/+PAfEV/b7HNn+3EFN9SfLDOByqUJ67lHHby6VuLzug7JxIEbzSUloKdOlUvaPTl67KfvycvcdJHKrY25KMfJPIxmWC/PlZUM+wMqQ+uxukrEquNQmfFuQtuvp6TqNWPgbw0qbr8PX3G29w3zCZ6o7WnQ+eQQPCoOeg9P1rJfKn/eylfAJ0kuaMrVeLXLdu1nafS5M=";
+
+    fn from_hex_2048(hex: &str) -> [u64; 32] {
+        let mut bytes = [0u8; 256];
+        for i in 0..256 {
+            bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        from_be_2048(&bytes)
+    }
+
+    fn from_be_2048(bytes: &[u8; 256]) -> [u64; 32] {
+        let mut limbs = [0u64; 32];
+        for (i, limb) in limbs.iter_mut().enumerate() {
+            let start = 256 - (i + 1) * 8;
+            let chunk: [u8; 8] = bytes[start..start + 8].try_into().unwrap();
+            *limb = u64::from_be_bytes(chunk);
+        }
+        limbs
+    }
+
+    fn to_be_2048(limbs: &[u64; 32]) -> [u8; 256] {
+        let mut bytes = [0u8; 256];
+        for (i, limb) in limbs.iter().enumerate() {
+            let start = 256 - (i + 1) * 8;
+            bytes[start..start + 8].copy_from_slice(&limb.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn cmp_mod(rem: &[u64; 33], m: &[u64; 32]) -> Ordering {
+        if rem[32] != 0 {
+            return Ordering::Greater;
+        }
+        for i in (0..32).rev() {
+            match rem[i].cmp(&m[i]) {
+                Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        Ordering::Equal
+    }
+
+    fn sub_mod_in_place(rem: &mut [u64; 33], m: &[u64; 32]) {
+        let mut borrow = 0u128;
+        for i in 0..32 {
+            let diff = u128::from(rem[i]).wrapping_sub(u128::from(m[i]) + borrow);
+            rem[i] = diff as u64;
+            borrow = (diff >> 127) & 1;
+        }
+        rem[32] = rem[32].wrapping_sub(borrow as u64);
+    }
+
+    fn mul_mod(a: &[u64; 32], b: &[u64; 32], m: &[u64; 32]) -> [u64; 32] {
+        let mut prod = [0u64; 64];
+        for i in 0..32 {
+            let mut carry = 0u128;
+            for j in 0..32 {
+                let cur = u128::from(a[i]) * u128::from(b[j]) + u128::from(prod[i + j]) + carry;
+                prod[i + j] = cur as u64;
+                carry = cur >> 64;
+            }
+            prod[i + 32] = carry as u64;
+        }
+        let mut rem = [0u64; 33];
+        for bit in (0..4096).rev() {
+            let mut carry = (prod[bit / 64] >> (bit % 64)) & 1;
+            for r in &mut rem {
+                let next = (*r >> 63) & 1;
+                *r = (*r << 1) | carry;
+                carry = next;
+            }
+            if cmp_mod(&rem, m) != Ordering::Less {
+                sub_mod_in_place(&mut rem, m);
+            }
+        }
+        rem[..32].try_into().unwrap()
+    }
+
+    fn pow_mod(base: &[u64; 32], exp: &[u64; 32], m: &[u64; 32]) -> [u64; 32] {
+        let mut acc = [0u64; 32];
+        acc[0] = 1;
+        let mut cur = *base;
+        for limb in exp {
+            for bit in 0..64 {
+                if (limb >> bit) & 1 == 1 {
+                    acc = mul_mod(&acc, &cur, m);
+                }
+                cur = mul_mod(&cur, &cur, m);
+            }
+        }
+        acc
+    }
+
+    pub fn sign_rs256_jwt(claims: &serde_json::Value, kid: &str) -> String {
+        let header = serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": kid });
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string().as_bytes()),
+            URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes()),
+        );
+        let digest = Sha256::digest(signing_input.as_bytes());
+        const DIGEST_INFO_PREFIX: [u8; 19] = [
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ];
+        let mut em = [0xffu8; 256];
+        em[0] = 0x00;
+        em[1] = 0x01;
+        let t_start = 256 - (DIGEST_INFO_PREFIX.len() + digest.len());
+        em[t_start - 1] = 0x00;
+        em[t_start..t_start + DIGEST_INFO_PREFIX.len()].copy_from_slice(&DIGEST_INFO_PREFIX);
+        em[t_start + DIGEST_INFO_PREFIX.len()..].copy_from_slice(&digest);
+
+        let n = from_hex_2048(N_HEX);
+        let d = from_hex_2048(D_HEX);
+        let sig_limbs = pow_mod(&from_be_2048(&em), &d, &n);
+        let sig = to_be_2048(&sig_limbs);
+        format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig))
+    }
+}
+
+struct MockOidcMode {
+    sub: String,
+    gamja_role: String,
+    nonce: Option<String>,
+}
+
+async fn start_mock_oidc_idp(
+    mode: Arc<Mutex<MockOidcMode>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Response, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let server_issuer = issuer.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let issuer = server_issuer.clone();
+            let mode = mode.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let issuer = issuer.clone();
+                    let mode = mode.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let query = req.uri().query().unwrap_or("").to_owned();
+                        if path == "/.well-known/openid-configuration" {
+                            let body = serde_json::json!({
+                                "issuer": issuer,
+                                "authorization_endpoint": format!("{issuer}/authorize"),
+                                "token_endpoint": format!("{issuer}/token"),
+                                "jwks_uri": format!("{issuer}/jwks"),
+                                "code_challenge_methods_supported": ["S256"]
+                            });
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .unwrap(),
+                            );
+                        }
+                        if path == "/jwks" {
+                            let body = serde_json::json!({
+                                "keys": [{
+                                    "kty": "RSA",
+                                    "kid": "rsa-test-1",
+                                    "alg": "RS256",
+                                    "use": "sig",
+                                    "n": rs256_test_helper::N_B64,
+                                    "e": rs256_test_helper::E_B64
+                                }]
+                            });
+                            return Ok(Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap());
+                        }
+                        if path == "/authorize" {
+                            let params: BTreeMap<String, String> =
+                                url::form_urlencoded::parse(query.as_bytes())
+                                    .into_owned()
+                                    .collect();
+                            let redirect = params.get("redirect_uri").cloned().unwrap_or_default();
+                            let state = params.get("state").cloned().unwrap_or_default();
+                            mode.lock().unwrap().nonce = params.get("nonce").cloned();
+                            let location = format!(
+                                "{redirect}?code=mock-auth-code&state={}",
+                                url::form_urlencoded::byte_serialize(state.as_bytes())
+                                    .collect::<String>()
+                            );
+                            return Ok(Response::builder()
+                                .status(302)
+                                .header("location", location)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        if path == "/token" {
+                            let _ = req.into_body().collect().await;
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs();
+                            let snap = mode.lock().unwrap();
+                            let claims = serde_json::json!({
+                                "iss": issuer,
+                                "sub": snap.sub,
+                                "aud": "console-client",
+                                "iat": now.saturating_sub(1),
+                                "exp": now + 600,
+                                "nonce": snap.nonce.clone().unwrap_or_default(),
+                                "gamja_role": snap.gamja_role,
+                                "email": format!("{}@example.com", snap.sub)
+                            });
+                            drop(snap);
+                            let id_token = rs256_test_helper::sign_rs256_jwt(&claims, "rsa-test-1");
+                            let body = serde_json::json!({ "id_token": id_token });
+                            return Ok(Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(404)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    (issuer, handle)
+}
+
+async fn login_via_oidc_flow(origin: &str) -> (reqwest::Client, String, serde_json::Value) {
+    let oidc_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let start_resp = oidc_client
+        .get(format!("{origin}/auth/oidc/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), 302);
+    let pending_cookie = start_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let auth_loc = start_resp.headers()["location"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let idp_resp = oidc_client.get(auth_loc).send().await.unwrap();
+    assert_eq!(idp_resp.status(), 302);
+    let cb_loc = idp_resp.headers()["location"].to_str().unwrap().to_owned();
+
+    let cb_resp = oidc_client
+        .get(cb_loc)
+        .header("Cookie", &pending_cookie)
+        .send()
+        .await
+        .unwrap();
+    let cb_status = cb_resp.status();
+    if cb_status != 200 {
+        let cb_body = cb_resp.text().await.unwrap_or_default();
+        panic!("oidc callback failed: {cb_status} {cb_body}");
+    }
+    let session_cookie = cb_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("gamja_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let sess_json: serde_json::Value = oidc_client
+        .get(format!("{origin}/auth/session"))
+        .header("Cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (oidc_client, session_cookie, sess_json)
+}
+
+#[tokio::test]
+async fn console_live_external_auth_admin_rbac_autopilot_and_telemetry_bands() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Arc::new(MockPhase6Agent::new("127.0.0.1:7000".into()));
+    let mut srv_cfg = ServerConfig::loopback(0, AGENT_TOKEN);
+    srv_cfg.allow_console_admin = true;
+    let services = MultiplexServices::default()
+        .with_objects(ObjectServices::scoped().with_scope("user", Arc::new(MemObjects::default())))
+        .with_state(
+            StateServices::new()
+                .with_namespace("identity", Arc::new(MemState::default()))
+                .with_namespace("web-multipart", Arc::new(MemState::default())),
+        )
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
+        .with_agent_admin(agent.clone());
+    let rpc_server = start_multiplex(srv_cfg, services)?;
+    let bound_rpc = rpc_server.address();
+
+    let captured_ap = Arc::new(Mutex::new(Vec::new()));
+    let (ap_addr, ap_handle) = start_mock_autopilot_server("ap-token-live", captured_ap).await;
+
+    let idp_mode = Arc::new(Mutex::new(MockOidcMode {
+        sub: "viewer-user".into(),
+        gamja_role: "viewer".into(),
+        nonce: None,
+    }));
+    let (issuer, idp_handle) = start_mock_oidc_idp(idp_mode.clone()).await;
+
+    let bind: SocketAddr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let origin = format!("http://{bind}");
+    let cfg = ConsoleConfig {
+        bind,
+        metrics_bind: None,
+        public_origin: origin.clone(),
+        allow_insecure_loopback: true,
+        upload_work_directory: dir.path().join("uploads"),
+        interval_seconds: 1,
+        allow_direct_admin: true,
+        autopilot_url: Some(format!("http://{ap_addr}")),
+        autopilot_api_token: Some("ap-token-live".into()),
+        auth: AuthSettings {
+            bootstrap_admin_password: Some("console-wave1-pass-123".into()),
+            ..Default::default()
+        },
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: Vec::new(),
+            join_token: None,
+            pki_dir: None,
+            node_id: Some("console-wave1".into()),
+            agent_addr: Some(bound_rpc.to_string()),
+            tls_dir: None,
+            agent_token: Some(AGENT_TOKEN.into()),
+            agent_token_file: None,
+        }),
+        ..Default::default()
+    };
+    let node = ConsoleNode::start(cfg).await.expect("ConsoleNode::start");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Admin login
+    let login = client
+        .post(format!("{origin}/auth/local/login"))
+        .header("Origin", &origin)
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "console-wave1-pass-123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let admin_cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_sess: serde_json::Value = login.json().await.unwrap();
+    let admin_csrf = admin_sess["csrf_token"].as_str().unwrap().to_owned();
+
+    // 1. Live External Auth GET /config returns safe defaults + computed endpoints.
+    let get0 = client
+        .get(format!("{origin}/console/api/admin/auth/config"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get0.status(), 200);
+    let get0_json: serde_json::Value = get0.json().await.unwrap();
+    assert_eq!(get0_json["oidc"]["enabled"], false);
+    assert_eq!(
+        get0_json["saml"]["acs_url"],
+        format!("{origin}/auth/saml/acs")
+    );
+    assert_eq!(
+        get0_json["scim"]["scim_endpoint"],
+        format!("{origin}/scim/v2")
+    );
+
+    // 2. OIDC Discovery test handles both invalid input & reachable mock IdP cleanly.
+    let bad_disc = client
+        .post(format!("{origin}/console/api/admin/auth/oidc/test"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({ "issuer_url": "ftp://bad" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_disc.status(), 400);
+
+    let ok_disc = client
+        .post(format!("{origin}/console/api/admin/auth/oidc/test"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({ "issuer_url": issuer }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_disc.status(), 200);
+    let ok_disc_json: serde_json::Value = ok_disc.json().await.unwrap();
+    assert_eq!(ok_disc_json["ok"], true);
+    assert_eq!(ok_disc_json["issuer"], issuer);
+    assert_eq!(ok_disc_json["jwks_uri"], format!("{issuer}/jwks"));
+
+    // 3. PUT /config enforces Origin + CSRF and reloads live OIDC + SAML + SCIM config without restart.
+    let saml_xml = format!(
+        r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://idp.example.com/saml">
+  <IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>{}</X509Certificate></X509Data></KeyInfo></KeyDescriptor>
+    <SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://127.0.0.1:9443/sso"/>
+  </IDPSSODescriptor>
+</EntityDescriptor>"#,
+        rs256_test_helper::SAML_CERT_B64
+    );
+    let put_no_csrf = client
+        .put(format!("{origin}/console/api/admin/auth/config"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_no_csrf.status(), 401);
+
+    let put1 = client
+        .put(format!("{origin}/console/api/admin/auth/config"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "oidc": {
+                "enabled": true,
+                "preset": "okta",
+                "issuer_url": issuer,
+                "client_id": "console-client",
+                "client_secret": "oidc-live-secret-9876",
+                "admin_claim": "gamja_role",
+                "admin_value": "cluster-admin"
+            },
+            "saml": {
+                "enabled": true,
+                "idp_metadata_xml": saml_xml,
+                "sp_entity_id": "urn:gamja:console"
+            },
+            "scim": { "enabled": true }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put1.status(), 200);
+    let put1_json: serde_json::Value = put1.json().await.unwrap();
+    assert_eq!(put1_json["oidc"]["enabled"], true);
+    assert_eq!(put1_json["oidc"]["preset"], "okta");
+    assert_eq!(put1_json["oidc"]["client_secret_masked"], "****9876");
+    assert_eq!(put1_json["saml"]["enabled"], true);
+    assert_eq!(
+        put1_json["saml"]["acs_url"],
+        format!("{origin}/auth/saml/acs")
+    );
+    assert_eq!(put1_json["scim"]["enabled"], true);
+
+    // Updating without client_secret (None) leaves existing secret masked intact.
+    let put2 = client
+        .put(format!("{origin}/console/api/admin/auth/config"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "oidc": {
+                "enabled": true,
+                "preset": "okta",
+                "issuer_url": issuer,
+                "client_id": "console-client",
+                "client_secret": null,
+                "admin_claim": "gamja_role",
+                "admin_value": "cluster-admin"
+            },
+            "saml": {
+                "enabled": true,
+                "idp_metadata_xml": saml_xml,
+                "sp_entity_id": "urn:gamja:console-v2"
+            },
+            "scim": { "enabled": true }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put2.status(), 200);
+    let put2_json: serde_json::Value = put2.json().await.unwrap();
+    assert_eq!(put2_json["oidc"]["client_secret_masked"], "****9876");
+    assert_eq!(put2_json["saml"]["sp_entity_id"], "urn:gamja:console-v2");
+
+    // 4. POST /scim/rotate returns bearer token and activates live /scim/v2/Users auth on Authority.
+    let rot = client
+        .post(format!("{origin}/console/api/admin/auth/scim/rotate"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot.status(), 200);
+    let rot_json: serde_json::Value = rot.json().await.unwrap();
+    let scim_token = rot_json["token"].as_str().unwrap().to_owned();
+    assert!(scim_token.starts_with("scim_"));
+    assert!(rot_json["token_masked"].is_string());
+
+    let scim_bad = client
+        .get(format!("{origin}/scim/v2/Users"))
+        .header("Authorization", "Bearer wrong-scim-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scim_bad.status(), 401);
+
+    let scim_ok = client
+        .get(format!("{origin}/scim/v2/Users"))
+        .header("Authorization", format!("Bearer {scim_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scim_ok.status(), 200);
+
+    // 5. Register non-admin OIDC mapping for "viewer-user" (console_admin: false).
+    let map_resp = client
+        .post(format!("{origin}/auth/mapping"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "role_arn": "arn:aws:iam::123456789012:role/viewer",
+            "issuer": issuer,
+            "subjects_any": ["viewer-user"],
+            "groups_any": [],
+            "roles_any": [],
+            "allow_any_authenticated": false,
+            "console_admin": false,
+            "enabled": true,
+            "policy_json": "{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"arn:aws:s3:::*\"}]}"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(map_resp.status(), 204);
+
+    // Live OIDC non-admin user (gamja_role: "viewer") gets 200 on /auth/session (is_admin: false)
+    // and strict 401 on ALL 5 /console/api/autopilot/* & ALL /console/api/admin/auth/* routes!
+    let (viewer_client, viewer_cookie, viewer_sess) = login_via_oidc_flow(&origin).await;
+    assert_eq!(viewer_sess["is_admin"], false);
+    let viewer_csrf = viewer_sess["csrf_token"].as_str().unwrap().to_owned();
+
+    let denied_routes: Vec<(reqwest::Method, &str, Option<serde_json::Value>)> = vec![
+        (reqwest::Method::GET, "/console/api/autopilot/status", None),
+        (
+            reqwest::Method::POST,
+            "/console/api/autopilot/tickets",
+            Some(serde_json::json!({"subject":"n1","event_type":"t","summary":"s"})),
+        ),
+        (
+            reqwest::Method::POST,
+            "/console/api/autopilot/ask",
+            Some(serde_json::json!({"question":"status"})),
+        ),
+        (
+            reqwest::Method::POST,
+            "/console/api/autopilot/approvals/c1/approve",
+            Some(serde_json::json!({})),
+        ),
+        (
+            reqwest::Method::POST,
+            "/console/api/autopilot/approvals/c1/reject",
+            Some(serde_json::json!({"reason":"no"})),
+        ),
+        (reqwest::Method::GET, "/console/api/admin/auth/config", None),
+        (
+            reqwest::Method::PUT,
+            "/console/api/admin/auth/config",
+            Some(serde_json::json!({})),
+        ),
+        (
+            reqwest::Method::POST,
+            "/console/api/admin/auth/oidc/test",
+            Some(serde_json::json!({"issuer_url": issuer})),
+        ),
+        (
+            reqwest::Method::POST,
+            "/console/api/admin/auth/scim/rotate",
+            None,
+        ),
+    ];
+    for (method, path, body) in denied_routes {
+        let mut req = viewer_client
+            .request(method, format!("{origin}{path}"))
+            .header("Cookie", &viewer_cookie)
+            .header("Origin", &origin)
+            .header("X-CSRF-Token", &viewer_csrf);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.unwrap();
+        assert!(
+            matches!(resp.status().as_u16(), 401 | 403),
+            "non-admin must be denied on {path}, got {}",
+            resp.status()
+        );
+    }
+
+    // 6. Live OIDC user matching configured admin_claim/admin_value becomes admin without restart!
+    {
+        let mut m = idp_mode.lock().unwrap();
+        m.sub = "oidc-sre-admin".into();
+        m.gamja_role = "cluster-admin".into();
+    }
+    let (oidc_admin_client, oidc_admin_cookie, oidc_admin_sess) =
+        login_via_oidc_flow(&origin).await;
+    assert_eq!(oidc_admin_sess["is_admin"], true);
+    let ap_status_ok = oidc_admin_client
+        .get(format!("{origin}/console/api/autopilot/status"))
+        .header("Cookie", &oidc_admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ap_status_ok.status(), 200);
+
+    // 7. Overview 3-band telemetry fields on BOTH /console/api/cluster/snapshot and /console/api/ops/telemetry.
+    for path in [
+        "/console/api/cluster/snapshot",
+        "/console/api/ops/telemetry",
+    ] {
+        let resp = client
+            .get(format!("{origin}{path}"))
+            .header("Cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body["read_write_series"]["15m"].is_array(), "{path}");
+        assert!(body["read_write_series"]["1h"].is_array(), "{path}");
+        assert!(body["read_write_series"]["6h"].is_array(), "{path}");
+        assert_eq!(
+            body["latency_histogram"].as_array().unwrap().len(),
+            64,
+            "{path}"
+        );
+        assert!(body["p50_ms"].is_number(), "{path}");
+        assert!(body["p99_ms"].is_number(), "{path}");
+        assert!(body["qos_pipe"]["credit_stalls"].is_number(), "{path}");
+        assert!(body["qos_pipe"]["quic_pct"].is_number(), "{path}");
+        assert!(body["micro_stores"].is_array(), "{path}");
+        assert!(
+            body["micro_stores"].as_array().unwrap().len() <= 64,
+            "{path}"
+        );
+        assert!(body["capacity_waterfall"]["logical"].is_number(), "{path}");
+        assert!(body["capacity_waterfall"]["fastcdc"].is_number(), "{path}");
+        assert!(body["capacity_waterfall"]["zstd"].is_number(), "{path}");
+        assert!(body["capacity_waterfall"]["physical"].is_number(), "{path}");
+        assert!(body["elastic_memory"]["used"].is_number(), "{path}");
+        assert!(body["elastic_memory"]["budget"].is_number(), "{path}");
+        assert!(body["delta_overlay_pressure_pct"].is_number(), "{path}");
+        assert!(body["scrub_pct"].is_number(), "{path}");
+        assert!(body["workload_mix"]["s3"].is_number(), "{path}");
+        assert!(body["workload_mix"]["table"].is_number(), "{path}");
+        assert!(body["workload_mix"]["csi"].is_number(), "{path}");
+        assert!(body["workload_mix"]["oci_nfs"].is_number(), "{path}");
+    }
+
+    idp_handle.abort();
+    ap_handle.abort();
+    node.shutdown().await?;
+    rpc_server.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
+    use contracts::{
+        controller::{
+            AgentRecord, ClusterSnapshot, DiscoverReply, DiscoverRequest, PeerRole,
+            ReplicaGroupRecord,
+        },
+        events::{
+            CloudEvent, EventSeverity, HookConfig, HookDeliveryRecord, HookDeliveryStatus,
+            HookDlqEntry, HookTargetPreset, HookUpsertRequest,
+        },
+        files::{
+            DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FileTime,
+            FilesError, FilesExportInfo, FilesPort, FilesResult, PropertyChange, TreeEditRequest,
+            WriteGroupError, WriteOp,
+        },
+        ops::{IlmAction, IlmPolicy, IlmRule, TenantQuota},
+        replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
+        table::{
+            AbortTransactReq, AckCdcReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+            BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
+            DeleteItemReq, DeleteItemResp, ExecutionPath, GetItemReq, GetItemResp, HybridQueryReq,
+            HybridQueryResp, HybridScoredItem, Item, KeyScalar, MultiVectorQueryReq,
+            MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+            PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
+            PutItemReq, PutItemResp, QueryPlanInfo, QueryReq, QueryResp, ReturnValues, ScanReq,
+            ScanResp, ScoredTableItem, StreamConsumerPort, TableId, TableMetricsSnapshot,
+            TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+            UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchHit, VectorSearchPort,
+        },
+    };
+    use sha2::{Digest, Sha256};
+    use std::net::IpAddr;
+    use std::sync::atomic::AtomicBool;
+    use transport::{
+        ControllerHandler, ControllerHttpResponse, CreateTableReply, CreateTableRequest,
+        DeleteTableReply, DeleteTableRequest, DescribeTableReply, DescribeTableRequest,
+        FilesServices, ListTablesReply, ListTablesRequest, TableDirectoryRequest, TableServices,
+        pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, unix_now_secs},
+        start_controller_tls, start_multiplex_tls,
+    };
+
+    #[derive(Default)]
+    struct Wave25TableState {
+        next_table_id: u64,
+        tables_by_name: BTreeMap<String, TableSchema>,
+        tables_by_id: BTreeMap<u64, TableSchema>,
+        items: BTreeMap<u64, BTreeMap<String, Item>>,
+    }
+
+    fn item_row_key(schema: &TableSchema, item: &Item) -> String {
+        let pk = item
+            .get(&schema.key_schema.partition_key.name)
+            .map(|v| format!("{v:?}"))
+            .unwrap_or_default();
+        let sk = schema
+            .key_schema
+            .sort_key
+            .as_ref()
+            .and_then(|k| item.get(&k.name))
+            .map(|v| format!("{v:?}"))
+            .unwrap_or_default();
+        format!("{pk}|{sk}")
+    }
+
+    fn key_scalar_to_attr(s: &KeyScalar) -> AttributeValue {
+        match s {
+            KeyScalar::String(v) => AttributeValue::S(v.clone()),
+            KeyScalar::Number(v) => AttributeValue::N(v.clone()),
+            KeyScalar::Binary(v) => AttributeValue::B(v.clone()),
+        }
+    }
+
+    fn table_key_row_key(key: &contracts::table::TableKey) -> String {
+        let pk = format!("{:?}", key_scalar_to_attr(&key.pk));
+        let sk = key
+            .sk
+            .as_ref()
+            .map(|s| format!("{:?}", key_scalar_to_attr(s)))
+            .unwrap_or_default();
+        format!("{pk}|{sk}")
+    }
+
+    struct Wave25TableService {
+        state: Arc<Mutex<Wave25TableState>>,
+        group_id: ReplicaGroupId,
+    }
+
+    impl TablePort for Wave25TableService {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            let mut g = self.state.lock().unwrap();
+            let schema = g
+                .tables_by_id
+                .get(&req.table_id.0)
+                .cloned()
+                .ok_or(Error::NotFound)?;
+            let rk = item_row_key(&schema, &req.item);
+            let prev = g
+                .items
+                .entry(req.table_id.0)
+                .or_default()
+                .insert(rk, req.item.clone());
+            Ok(PutItemResp { attributes: prev })
+        }
+
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            let g = self.state.lock().unwrap();
+            let rk = table_key_row_key(&req.key);
+            let item = g
+                .items
+                .get(&req.table_id.0)
+                .and_then(|m| m.get(&rk))
+                .cloned();
+            Ok(GetItemResp { item })
+        }
+
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            let mut g = self.state.lock().unwrap();
+            let rk = table_key_row_key(&req.key);
+            let entry = g
+                .items
+                .get_mut(&req.table_id.0)
+                .and_then(|m| m.get_mut(&rk))
+                .ok_or(Error::NotFound)?;
+            for (idx, attr_name) in req.update.expr_attr_names.values().enumerate() {
+                let val = req
+                    .update
+                    .expr_attr_values
+                    .get(&format!(":u{idx}"))
+                    .or_else(|| req.update.expr_attr_values.get(&format!(":v{idx}")));
+                if let Some(val) = val {
+                    entry.insert(attr_name.clone(), val.clone());
+                }
+            }
+            let out = if matches!(req.return_values, ReturnValues::None) {
+                None
+            } else {
+                Some(entry.clone())
+            };
+            Ok(UpdateItemResp { attributes: out })
+        }
+
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            let mut g = self.state.lock().unwrap();
+            let rk = table_key_row_key(&req.key);
+            let removed = g.items.get_mut(&req.table_id.0).and_then(|m| m.remove(&rk));
+            Ok(DeleteItemResp {
+                attributes: removed,
+            })
+        }
+
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            let g = self.state.lock().unwrap();
+            let target_pk = req
+                .key_condition
+                .expr_attr_values
+                .values()
+                .next()
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_default();
+            let items: Vec<Item> = g
+                .items
+                .get(&req.table_id.0)
+                .map(|m| {
+                    m.iter()
+                        .filter(|(k, _)| k.starts_with(&format!("{target_pk}|")))
+                        .map(|(_, v)| v.clone())
+                        .take(req.limit)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = items.len();
+            Ok(QueryResp {
+                items,
+                last_evaluated_key: None,
+                scanned_count: count,
+            })
+        }
+
+        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+            let g = self.state.lock().unwrap();
+            let items: Vec<Item> = g
+                .items
+                .get(&req.table_id.0)
+                .map(|m| m.values().take(req.limit).cloned().collect())
+                .unwrap_or_default();
+            let count = items.len();
+            Ok(ScanResp {
+                items,
+                last_evaluated_key: None,
+                scanned_count: count,
+            })
+        }
+
+        fn batch_get(&self, _req: &BatchGetReq) -> Result<BatchGetResp> {
+            Ok(BatchGetResp { tables: Vec::new() })
+        }
+
+        fn batch_write(&self, _req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            Ok(BatchWriteResp {
+                unprocessed: Vec::new(),
+            })
+        }
+
+        fn transact_write(&self, _req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            Ok(TransactWriteResp {
+                committed_at_ms: 1_700_000_000_000,
+            })
+        }
+
+        fn prepare_transact_item(&self, _req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            Ok(PrepareTransactResp { prepared: true })
+        }
+
+        fn commit_transact(&self, _req: &CommitTransactReq) -> Result<()> {
+            Ok(())
+        }
+
+        fn abort_transact(&self, _req: &AbortTransactReq) -> Result<()> {
+            Ok(())
+        }
+
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            let g = self.state.lock().unwrap();
+            let item_count = g.items.get(&table_id.0).map_or(0, |m| m.len() as u64);
+            Ok(TableMetricsSnapshot {
+                table_id,
+                item_count,
+                total_bytes: item_count * 128,
+                read_ops_total: 10,
+                write_ops_total: 5,
+                vector_queries_total: 2,
+                cdc_events_pending: 0,
+                captured_at_ms: 1_700_000_000_000,
+            })
+        }
+    }
+
+    impl VectorSearchPort for Wave25TableService {
+        fn vector_query(&self, _req: &VectorQueryReq) -> Result<VectorQueryResp> {
+            Ok(VectorQueryResp {
+                hits: Vec::<VectorSearchHit>::new(),
+                probed_lists: 1,
+            })
+        }
+
+        fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+            Ok(CompactVectorsResp {
+                compacted_vectors: if req.index_name.is_empty() { 0 } else { 1 },
+                segment_bytes: 512,
+            })
+        }
+
+        fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
+            let g = self.state.lock().unwrap();
+            let first = g
+                .items
+                .get(&req.table_id.0)
+                .and_then(|m| m.values().next().cloned());
+            let items = first
+                .into_iter()
+                .map(|item| HybridScoredItem {
+                    key: contracts::table::TableKey {
+                        pk: KeyScalar::String("doc-1".into()),
+                        sk: Some(KeyScalar::String("v1".into())),
+                    },
+                    score: 0.99,
+                    dense_rank: Some(1),
+                    sparse_rank: Some(1),
+                    item: Some(item),
+                })
+                .collect();
+            Ok(HybridQueryResp {
+                items,
+                plan: Some(QueryPlanInfo {
+                    execution_path: ExecutionPath::HybridRrf,
+                    estimated_candidates: 1,
+                    selectivity_bps: 10_000,
+                }),
+            })
+        }
+
+        fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+            let g = self.state.lock().unwrap();
+            let first = g
+                .items
+                .get(&req.table_id.0)
+                .and_then(|m| m.values().next().cloned());
+            let items = first
+                .into_iter()
+                .map(|item| ScoredTableItem {
+                    key: contracts::table::TableKey {
+                        pk: KeyScalar::String("doc-1".into()),
+                        sk: Some(KeyScalar::String("v1".into())),
+                    },
+                    score: 1.5,
+                    item: Some(item),
+                })
+                .collect();
+            Ok(MultiVectorQueryResp {
+                items,
+                plan: Some(QueryPlanInfo {
+                    execution_path: ExecutionPath::MultiVectorMaxSim,
+                    estimated_candidates: 1,
+                    selectivity_bps: 10_000,
+                }),
+            })
+        }
+    }
+
+    impl PartitionDirectoryPort for Wave25TableService {
+        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+            self.state
+                .lock()
+                .unwrap()
+                .tables_by_id
+                .get(&table_id.0)
+                .cloned()
+                .ok_or(Error::NotFound)
+        }
+
+        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+            self.state
+                .lock()
+                .unwrap()
+                .tables_by_name
+                .get(name.as_str())
+                .cloned()
+                .ok_or(Error::NotFound)
+        }
+
+        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+            Ok(PartitionDirectorySnapshot {
+                table_id,
+                epoch: 1,
+                partitions: vec![PartitionRange {
+                    id: PartitionId(1),
+                    table_id,
+                    start_key: Vec::new(),
+                    end_key: None,
+                    group_id: self.group_id,
+                    epoch: 1,
+                }],
+            })
+        }
+
+        fn route_key(&self, table_id: TableId, _pk_bytes: &[u8]) -> Result<PartitionRange> {
+            Ok(PartitionRange {
+                id: PartitionId(1),
+                table_id,
+                start_key: Vec::new(),
+                end_key: None,
+                group_id: self.group_id,
+                epoch: 1,
+            })
+        }
+    }
+
+    impl StreamConsumerPort for Wave25TableService {
+        fn poll_cdc(&self, _req: &PollCdcReq) -> Result<PollCdcResp> {
+            Ok(PollCdcResp {
+                records: Vec::new(),
+                high_watermark: 0,
+            })
+        }
+
+        fn ack_cdc(&self, _req: &AckCdcReq) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn principal_hook_tag(principal: &str) -> String {
+        let digest = Sha256::digest(principal.as_bytes());
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ca_mat, ca) = CaAuthority::generate("wave25-ca", unix_now_secs())?;
+    let ca_pem = ca_mat.cert_pem.into_bytes();
+    let mut serial = 100u64;
+    let mut sign_leaf = |role: PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = generate_keypair_and_pop(|_| b"wave25-pop".to_vec())?;
+        serial += 1;
+        let dns = ["localhost".to_owned()];
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let signed = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: unix_now_secs(),
+            ttl_secs: 3600,
+        })?;
+        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    };
+
+    let (ctrl_cert, ctrl_key) = sign_leaf(PeerRole::Controller, "ctrl-1")?;
+    let (agent_cert, agent_key) = sign_leaf(PeerRole::Agent, "agent-1")?;
+    let (console_cert, console_key) = sign_leaf(PeerRole::Console, "console-wave25")?;
+    let pki_dir = dir.path().join("pki");
+    std::fs::create_dir_all(&pki_dir)?;
+    std::fs::write(pki_dir.join("ca.crt"), &ca_pem)?;
+    std::fs::write(pki_dir.join("tls.crt"), &console_cert)?;
+    std::fs::write(pki_dir.join("tls.key"), &console_key)?;
+
+    let objects = Arc::new(MemObjects::default());
+    let reg_objects = Arc::new(MemObjects::default());
+    let web_state = Arc::new(MemState::default());
+    let registry_state = Arc::new(MemState::default());
+    registry_state.save("control", br#"{"version":1,"uploads":0,"bytes":0}"#)?;
+    let catalog = Arc::new(MemCatalog {
+        buckets: Mutex::new(vec![
+            Container {
+                kind: ContainerKind::Bucket,
+                id: "bucket-a".into(),
+                name: "bucket-a".into(),
+                dataset: 11,
+                slot: 1,
+                revision: 1,
+                read_only: false,
+            },
+            Container {
+                kind: ContainerKind::Bucket,
+                id: "bucket-b".into(),
+                name: "bucket-b".into(),
+                dataset: 12,
+                slot: 2,
+                revision: 1,
+                read_only: false,
+            },
+            Container {
+                kind: ContainerKind::Share,
+                id: "share-a".into(),
+                name: "share-a".into(),
+                dataset: 21,
+                slot: 3,
+                revision: 1,
+                read_only: false,
+            },
+            Container {
+                kind: ContainerKind::Share,
+                id: "share-b".into(),
+                name: "share-b".into(),
+                dataset: 22,
+                slot: 4,
+                revision: 1,
+                read_only: false,
+            },
+        ]),
+    });
+    objects.put_object_bytes(
+        DatasetId(11),
+        "hello.txt",
+        b"wave25-s3-object",
+        ObjectCondition::Any,
+        b"",
+    )?;
+    objects.put_object_bytes(
+        DatasetId(21),
+        "notes/v1.txt",
+        b"wave25-file-body",
+        ObjectCondition::Any,
+        b"",
+    )?;
+
+    struct Wave25FilesService {
+        dataset: u64,
+        attrs: BTreeMap<u64, FileAttributes>,
+        dirs: Mutex<BTreeMap<(u64, String), u64>>,
+    }
+
+    impl Wave25FilesService {
+        fn new(dataset: u64) -> Self {
+            let mk = |inode: u64, kind: FileKind, size: u64| FileAttributes {
+                inode,
+                generation: 1,
+                kind,
+                size,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                change: 1,
+                atime: FileTime::default(),
+                mtime: FileTime {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                },
+                ctime: FileTime::default(),
+                exclusive_verifier: None,
+            };
+            let mut attrs = BTreeMap::new();
+            attrs.insert(1, mk(1, FileKind::Directory, 0));
+            attrs.insert(2, mk(2, FileKind::Directory, 0));
+            attrs.insert(3, mk(3, FileKind::File, 16));
+            let mut dirs = BTreeMap::new();
+            dirs.insert((1, "notes".into()), 2);
+            dirs.insert((2, "v1.txt".into()), 3);
+            Self {
+                dataset,
+                attrs,
+                dirs: Mutex::new(dirs),
+            }
+        }
+    }
+
+    impl FilesPort for Wave25FilesService {
+        fn export_info(&self) -> FilesResult<FilesExportInfo> {
+            Ok(FilesExportInfo {
+                export_id: [2; 16],
+                root: 1,
+                dataset: self.dataset,
+                write_batch_limit: None,
+            })
+        }
+        fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
+            self.attrs.get(&inode).cloned().ok_or(FilesError::NotFound)
+        }
+        fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64> {
+            self.dirs
+                .lock()
+                .unwrap()
+                .get(&(directory, name.to_owned()))
+                .copied()
+                .ok_or(FilesError::NotFound)
+        }
+        fn parent(&self, _inode: u64) -> FilesResult<u64> {
+            Err(FilesError::NotFound)
+        }
+        fn readdir(&self, _dir: u64, _after: u64, _limit: usize) -> FilesResult<DirPage> {
+            Ok(DirPage {
+                entries: Vec::new(),
+                eof: true,
+            })
+        }
+        fn readdir_names(
+            &self,
+            _dir: u64,
+            _after: Option<&str>,
+            _limit: usize,
+        ) -> FilesResult<DirPage> {
+            Ok(DirPage {
+                entries: Vec::new(),
+                eof: true,
+            })
+        }
+        fn create(
+            &self,
+            _: u64,
+            _: &str,
+            _: FileKind,
+            _: &FileSetAttributes,
+            _: Option<[u8; 8]>,
+        ) -> FilesResult<u64> {
+            Err(FilesError::ReadOnly)
+        }
+        fn remove(&self, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn remove_checked(&self, _: u64, _: &str, _: EntryCondition) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn rename(&self, _: u64, _: &str, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn rename_checked(
+            &self,
+            from_dir: u64,
+            from_name: &str,
+            to_dir: u64,
+            to_name: &str,
+            _from_cond: EntryCondition,
+            _to_cond: EntryCondition,
+        ) -> FilesResult<()> {
+            let mut g = self.dirs.lock().unwrap();
+            let inode = g
+                .remove(&(from_dir, from_name.to_owned()))
+                .ok_or(FilesError::NotFound)?;
+            g.insert((to_dir, to_name.to_owned()), inode);
+            Ok(())
+        }
+        fn setattr(&self, _: u64, _: &FileSetAttributes) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn readlink(&self, _: u64) -> FilesResult<String> {
+            Err(FilesError::NotFound)
+        }
+        fn link(&self, _: u64, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn open(&self, _: u64) -> FilesResult<()> {
+            Ok(())
+        }
+        fn close(&self, _: u64) -> FilesResult<()> {
+            Ok(())
+        }
+        fn read(&self, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
+            Err(FilesError::NotFound)
+        }
+        fn read_version(&self, _: u64, _: u64, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
+            Err(FilesError::NotFound)
+        }
+        fn write(&self, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
+            Err(FilesError::ReadOnly)
+        }
+        fn write_checked(&self, _: u64, _: u64, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
+            Err(FilesError::ReadOnly)
+        }
+        fn replace_file(
+            &self,
+            _: u64,
+            _: &str,
+            _: EntryCondition,
+            _: &[u8],
+            _: Option<&[contracts::FileProperty]>,
+            _: &mut dyn Read,
+        ) -> FilesResult<FileAttributes> {
+            Err(FilesError::ReadOnly)
+        }
+        fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
+            Err(WriteGroupError::Failed {
+                error: FilesError::ReadOnly,
+            })
+        }
+        fn properties_get(&self, _: u64) -> FilesResult<Vec<contracts::FileProperty>> {
+            Ok(Vec::new())
+        }
+        fn properties_patch(
+            &self,
+            _: u64,
+            _: &str,
+            _: EntryCondition,
+            _: &[PropertyChange],
+        ) -> FilesResult<FileAttributes> {
+            Err(FilesError::ReadOnly)
+        }
+        fn tree_epoch(&self) -> FilesResult<u64> {
+            Ok(1)
+        }
+        fn tree_edit(&self, _: &TreeEditRequest, _: &AtomicBool) -> FilesResult<FileAttributes> {
+            Err(FilesError::ReadOnly)
+        }
+        fn metadata_for_version(
+            &self,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+            Err(FilesError::NotFound)
+        }
+    }
+
+    let files_svc = Arc::new(Wave25FilesService::new(21));
+
+    let group1 = ReplicaGroupId([1; 16]);
+    let rep1 = ReplicaId([1; 16]);
+    let table_state = Arc::new(Mutex::new(Wave25TableState {
+        next_table_id: 1,
+        ..Default::default()
+    }));
+    let table_svc = Arc::new(Wave25TableService {
+        state: table_state.clone(),
+        group_id: group1,
+    });
+    let agent = Arc::new(MockPhase6Agent::new("127.0.0.1:7000".into()));
+
+    let mut agent_cfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
+    agent_cfg.allow_console_admin = true;
+    let agent_services = MultiplexServices::default()
+        .with_objects(
+            ObjectServices::scoped()
+                .with_scope("user", objects.clone())
+                .with_scope(
+                    "tenant:web-multipart-parts",
+                    Arc::new(MemObjects::default()),
+                )
+                .with_scope("protocol:registry", reg_objects.clone()),
+        )
+        .with_state(
+            StateServices::new()
+                .with_namespace("identity", Arc::new(MemState::default()))
+                .with_namespace("web-multipart", web_state.clone())
+                .with_namespace("registry", registry_state),
+        )
+        .with_catalog(CatalogServices::new(catalog))
+        .with_files(FilesServices::single(files_svc.clone()))
+        .with_agent_admin(agent)
+        .with_table(
+            TableServices::new(table_svc.clone())
+                .with_vector(table_svc.clone())
+                .with_directory(table_svc.clone())
+                .with_stream(table_svc),
+        );
+    let agent_srv =
+        start_multiplex_tls(agent_cfg, agent_services, &agent_cert, &agent_key, &ca_pem)?;
+    let agent_addr = agent_srv.address();
+
+    let webhook_hits = Arc::new(Mutex::new(Vec::new()));
+    let (webhook_addr, _webhook_handle) = start_mock_webhook_server(webhook_hits).await;
+    let hook_target_url = format!("http://{webhook_addr}/hook");
+
+    let hooks_store = Arc::new(Mutex::new(vec![HookConfig {
+        id: "admin-global-hook".into(),
+        name: "Admin Global Hook".into(),
+        preset: HookTargetPreset::Webhook,
+        url: hook_target_url.clone(),
+        secret_masked: None,
+        enabled: true,
+        dedup_window_secs: 0,
+        filter: Default::default(),
+    }]));
+    let dlq_store = Arc::new(Mutex::new(vec![HookDlqEntry {
+        entry_id: "dlq-admin".into(),
+        hook_id: "admin-global-hook".into(),
+        event: CloudEvent::new(
+            "evt-admin",
+            "gamja/ctrl",
+            "cluster.degraded",
+            1_700_000_000_000,
+            "cluster:main",
+            EventSeverity::Warning,
+            serde_json::json!({}),
+        ),
+        attempts: 3,
+        last_error: "500".into(),
+        last_http_status: Some(500),
+        failed_at_ms: 1_700_000_000_100,
+    }]));
+
+    let agents_list = vec![AgentRecord {
+        replica_id: rep1,
+        pool_id: "pool-a".into(),
+        node_id: "agent-1".into(),
+        rack: "rack-1".into(),
+        rpc_addr: agent_addr.to_string(),
+        metrics_addr: None,
+        role: ReplicaRole::Primary,
+        node_state: contracts::agent::NodeState::Active,
+        last_heartbeat_ms: 1,
+        last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: Default::default(),
+        primary_affinity: None,
+    }];
+    let groups_list = vec![ReplicaGroupRecord {
+        group_id: group1,
+        leader_replica: rep1,
+        term: AuthorityTerm(1),
+        members: vec![rep1],
+        erasure: None,
+        last_promotion_ms: 1,
+        sub_quorum_fail_closed: false,
+    }];
+
+    let auth_cfg_store = Arc::new(Mutex::new(contracts::ops::ExternalAuthConfig::default()));
+    let ts_ctrl = table_state.clone();
+    let hooks_c = hooks_store.clone();
+    let dlq_c = dlq_store.clone();
+    let auth_c = auth_cfg_store.clone();
+    let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        let agents = agents_list.clone();
+        let groups = groups_list.clone();
+        let ts = ts_ctrl.clone();
+        let hooks = hooks_c.clone();
+        let dlq = dlq_c.clone();
+        let auth_cfg = auth_c.clone();
+        Box::pin(async move {
+            match req.path.as_str() {
+                "/v1/ctrl/discover" => {
+                    let _parsed: DiscoverRequest = serde_json::from_slice(&req.body).unwrap();
+                    ControllerHttpResponse::json(
+                        200,
+                        serde_json::to_vec(&DiscoverReply {
+                            revision: 1,
+                            leader_id: rep1,
+                            leader_addr: "https://127.0.0.1:7443".into(),
+                            controller_seeds: vec![],
+                            agents,
+                            replica_groups: groups,
+                        })
+                        .unwrap(),
+                    )
+                }
+                "/v1/ctrl/cluster/snapshot" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&ClusterSnapshot {
+                        cluster_id: "wave25-cluster".into(),
+                        revision: 1,
+                        term: AuthorityTerm(1),
+                        committed_order: 1,
+                        applied_order: 1,
+                        leader_id: rep1,
+                        leader_addr: "https://127.0.0.1:7443".into(),
+                        quorum_size: 1,
+                        controllers: Vec::new(),
+                        agents,
+                        replica_groups: groups,
+                        ca_sha256_pin: [0u8; 32],
+                        active_join_tokens: 0,
+                        issued_certs_count: 3,
+                        audit_head_seq: 1,
+                        audit_head_hash: [0u8; 32],
+                        captured_at_ms: 1_700_000_000_000,
+                    })
+                    .unwrap(),
+                ),
+                "/v1/ctrl/tables/create" => {
+                    let mut parsed: CreateTableRequest = serde_json::from_slice(&req.body).unwrap();
+                    let mut g = ts.lock().unwrap();
+                    let tid = TableId(g.next_table_id);
+                    g.next_table_id += 1;
+                    parsed.schema.id = tid;
+                    g.tables_by_name
+                        .insert(parsed.schema.name.clone(), parsed.schema.clone());
+                    g.tables_by_id.insert(tid.0, parsed.schema.clone());
+                    let directory = PartitionDirectorySnapshot {
+                        table_id: tid,
+                        epoch: 1,
+                        partitions: vec![PartitionRange {
+                            id: PartitionId(1),
+                            table_id: tid,
+                            start_key: Vec::new(),
+                            end_key: None,
+                            group_id: group1,
+                            epoch: 1,
+                        }],
+                    };
+                    ControllerHttpResponse::json(
+                        200,
+                        serde_json::to_vec(&CreateTableReply {
+                            schema: parsed.schema,
+                            directory,
+                        })
+                        .unwrap(),
+                    )
+                }
+                "/v1/ctrl/tables/describe" => {
+                    let parsed: DescribeTableRequest = serde_json::from_slice(&req.body).unwrap();
+                    let g = ts.lock().unwrap();
+                    let found = parsed
+                        .table_id
+                        .and_then(|id| g.tables_by_id.get(&id.0).cloned())
+                        .or_else(|| {
+                            parsed
+                                .table_name
+                                .as_deref()
+                                .and_then(|n| g.tables_by_name.get(n).cloned())
+                        });
+                    match found {
+                        Some(schema) => ControllerHttpResponse::json(
+                            200,
+                            serde_json::to_vec(&DescribeTableReply {
+                                directory: PartitionDirectorySnapshot {
+                                    table_id: schema.id,
+                                    epoch: 1,
+                                    partitions: vec![PartitionRange {
+                                        id: PartitionId(1),
+                                        table_id: schema.id,
+                                        start_key: Vec::new(),
+                                        end_key: None,
+                                        group_id: group1,
+                                        epoch: 1,
+                                    }],
+                                },
+                                schema,
+                            })
+                            .unwrap(),
+                        ),
+                        None => {
+                            ControllerHttpResponse::json(404, b"{\"error\":\"not found\"}".to_vec())
+                        }
+                    }
+                }
+                "/v1/ctrl/tables/list" => {
+                    let _parsed: ListTablesRequest = serde_json::from_slice(&req.body).unwrap();
+                    let g = ts.lock().unwrap();
+                    ControllerHttpResponse::json(
+                        200,
+                        serde_json::to_vec(&ListTablesReply {
+                            tables: g.tables_by_name.values().cloned().collect(),
+                            last_evaluated_table_name: None,
+                        })
+                        .unwrap(),
+                    )
+                }
+                "/v1/ctrl/tables/delete" => {
+                    let parsed: DeleteTableRequest = serde_json::from_slice(&req.body).unwrap();
+                    let mut g = ts.lock().unwrap();
+                    let removed = parsed
+                        .table_name
+                        .as_deref()
+                        .and_then(|n| g.tables_by_name.remove(n))
+                        .or_else(|| parsed.table_id.and_then(|id| g.tables_by_id.remove(&id.0)));
+                    match removed {
+                        Some(schema) => {
+                            g.tables_by_id.remove(&schema.id.0);
+                            g.tables_by_name.remove(&schema.name);
+                            g.items.remove(&schema.id.0);
+                            ControllerHttpResponse::json(
+                                200,
+                                serde_json::to_vec(&DeleteTableReply {
+                                    deleted: true,
+                                    table_id: schema.id,
+                                    table_name: schema.name,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        None => {
+                            ControllerHttpResponse::json(404, b"{\"error\":\"not found\"}".to_vec())
+                        }
+                    }
+                }
+                "/v1/ctrl/tables/directory" => {
+                    let parsed: TableDirectoryRequest = serde_json::from_slice(&req.body).unwrap();
+                    let tid = parsed.table_id.unwrap_or(TableId(1));
+                    ControllerHttpResponse::json(
+                        200,
+                        serde_json::to_vec(&PartitionDirectorySnapshot {
+                            table_id: tid,
+                            epoch: 1,
+                            partitions: vec![PartitionRange {
+                                id: PartitionId(1),
+                                table_id: tid,
+                                start_key: Vec::new(),
+                                end_key: None,
+                                group_id: group1,
+                                epoch: 1,
+                            }],
+                        })
+                        .unwrap(),
+                    )
+                }
+                "/v1/ctrl/hooks/list" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&*hooks.lock().unwrap()).unwrap(),
+                ),
+                "/v1/ctrl/hooks/upsert" => {
+                    let up: HookUpsertRequest = serde_json::from_slice(&req.body).unwrap();
+                    let cfg = HookConfig {
+                        id: up.id.clone(),
+                        name: up.name,
+                        preset: up.preset,
+                        url: up.url,
+                        secret_masked: up.secret.as_ref().map(|_| "****".to_owned()),
+                        enabled: up.enabled,
+                        dedup_window_secs: up.dedup_window_secs,
+                        filter: up.filter,
+                    };
+                    let mut g = hooks.lock().unwrap();
+                    if let Some(pos) = g.iter().position(|h| h.id == cfg.id) {
+                        g[pos] = cfg.clone();
+                    } else {
+                        g.push(cfg.clone());
+                    }
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&cfg).unwrap())
+                }
+                "/v1/ctrl/hooks/delete" => {
+                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let hook_id = v["hook_id"].as_str().unwrap_or("");
+                    hooks.lock().unwrap().retain(|h| h.id != hook_id);
+                    ControllerHttpResponse::json(200, b"{\"deleted\":true}".to_vec())
+                }
+                "/v1/ctrl/hooks/dlq/list" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&*dlq.lock().unwrap()).unwrap(),
+                ),
+                "/v1/ctrl/hooks/dlq/replay" => {
+                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let entry_id = v["entry_id"].as_str().unwrap_or("");
+                    let mut g = dlq.lock().unwrap();
+                    let pos = g.iter().position(|e| e.entry_id == entry_id);
+                    match pos {
+                        Some(idx) => {
+                            let entry = g.remove(idx);
+                            let rec = HookDeliveryRecord {
+                                delivery_id: format!("deliv-{}", entry.entry_id),
+                                hook_id: entry.hook_id,
+                                event_id: entry.event.id,
+                                event_type: entry.event.event_type,
+                                status: HookDeliveryStatus::Delivered,
+                                attempt: entry.attempts + 1,
+                                http_status: Some(200),
+                                error: None,
+                                updated_at_ms: 1_700_000_005_000,
+                            };
+                            ControllerHttpResponse::json(200, serde_json::to_vec(&rec).unwrap())
+                        }
+                        None => {
+                            ControllerHttpResponse::json(404, b"{\"error\":\"not found\"}".to_vec())
+                        }
+                    }
+                }
+                "/v1/ctrl/ops/quotas/list" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&vec![TenantQuota {
+                        tenant_id: "bucket-a".into(),
+                        soft_bytes: 1_000_000,
+                        hard_bytes: 2_000_000,
+                        max_iops: 1000,
+                        max_bandwidth_bps: 10_000_000,
+                        warn_at_pct: 80,
+                    }])
+                    .unwrap(),
+                ),
+                "/v1/ctrl/ops/ilm/list" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&vec![IlmPolicy {
+                        policy_id: "ilm-a".into(),
+                        dataset: "bucket-a".into(),
+                        rules: vec![IlmRule {
+                            id: "expire-logs".into(),
+                            prefix: "logs/".into(),
+                            action: IlmAction::Expire { after_days: 30 },
+                            enabled: true,
+                        }],
+                        updated_at_ms: 1_700_000_000_000,
+                    }])
+                    .unwrap(),
+                ),
+                "/v1/ctrl/ops/auth/get" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&*auth_cfg.lock().unwrap()).unwrap(),
+                ),
+                "/v1/ctrl/ops/auth/upsert" => {
+                    let up: contracts::ops::ExternalAuthUpsertReq =
+                        serde_json::from_slice(&req.body).unwrap();
+                    let cfg = contracts::ops::ExternalAuthConfig {
+                        oidc: contracts::ops::OidcExternalAuthConfig {
+                            enabled: up.oidc.enabled,
+                            preset: up.oidc.preset,
+                            issuer_url: up.oidc.issuer_url.clone(),
+                            client_id: up.oidc.client_id.clone(),
+                            client_secret_masked: up
+                                .oidc
+                                .client_secret
+                                .as_ref()
+                                .map(|_| "****".to_owned()),
+                            admin_claim: up.oidc.admin_claim.clone(),
+                            admin_value: up.oidc.admin_value.clone(),
+                        },
+                        updated_at_ms: 1_700_000_000_000,
+                        ..Default::default()
+                    };
+                    *auth_cfg.lock().unwrap() = cfg.clone();
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&cfg).unwrap())
+                }
+                other => ControllerHttpResponse::json(
+                    404,
+                    format!("{{\"error\":\"{other}\"}}").into_bytes(),
+                ),
+            }
+        })
+    });
+
+    let ctrl_srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))),
+        MultiplexServices::default().with_controller_api(ctrl_handler),
+        &ctrl_cert,
+        &ctrl_key,
+        &ca_pem,
+    )?;
+
+    let idp_mode = Arc::new(Mutex::new(MockOidcMode {
+        sub: "tenant-a".into(),
+        gamja_role: "team-a".into(),
+        nonce: None,
+    }));
+    let (issuer, idp_handle) = start_mock_oidc_idp(idp_mode.clone()).await;
+
+    let bind: SocketAddr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let origin = format!("http://{bind}");
+    let policy_csv = "\
+g, gamja_role:team-a, role:team-a
+p, role:team-a, buckets, get, bucket-a, allow
+p, role:team-a, objects, *, bucket-a/*, allow
+p, role:team-a, shares, get, share-a, allow
+p, role:team-a, files, *, share-a/*, allow
+p, role:team-a, registry, push, team-a/*, allow
+p, role:team-a, tables, *, team_a_*, allow
+g, gamja_role:team-b, role:team-b
+p, role:team-b, buckets, get, bucket-b, allow
+p, role:team-b, objects, *, bucket-b/*, allow
+p, role:team-b, shares, get, share-b, allow
+p, role:team-b, files, *, share-b/*, allow
+p, role:team-b, registry, push, team-b/*, allow
+p, role:team-b, tables, *, team_b_*, allow
+"
+    .to_owned();
+
+    let cfg = ConsoleConfig {
+        bind,
+        metrics_bind: None,
+        public_origin: origin.clone(),
+        allow_insecure_loopback: true,
+        upload_work_directory: dir.path().join("uploads"),
+        interval_seconds: 1,
+        allow_direct_admin: true,
+        s3_endpoint: Some("https://s3.wave25.test".into()),
+        table_endpoint: Some("https://table.wave25.test".into()),
+        registry_endpoint: Some("https://registry.wave25.test".into()),
+        registry_roles: vec![gamja_console::config::RegistryRole {
+            name: "wave25-users".into(),
+            enabled: true,
+            allow_any_authenticated: true,
+            subjects_any: Vec::new(),
+            groups_any: Vec::new(),
+            roles_any: Vec::new(),
+            catalog: true,
+            repositories: vec![gamja_console::config::RepositoryGrant {
+                repository: "*".into(),
+                pull: true,
+                push: true,
+                delete: false,
+            }],
+        }],
+        webdav_endpoint: Some("https://webdav.wave25.test".into()),
+        nfs_public_port: 2049,
+        auth: AuthSettings {
+            bootstrap_admin_password: Some("wave25-admin-password-123".into()),
+            rbac: Some(auth::rbac::Settings {
+                scopes: vec!["gamja_role".into()],
+                default_role: None,
+                policy_csv,
+            }),
+            ..Default::default()
+        },
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: vec![format!("https://{}", ctrl_srv.address())],
+            join_token: None,
+            pki_dir: Some(pki_dir),
+            node_id: Some("console-wave25".into()),
+            agent_addr: None,
+            tls_dir: None,
+            agent_token: None,
+            agent_token_file: None,
+        }),
+        ..Default::default()
+    };
+
+    let node = ConsoleNode::start(cfg).await.expect("ConsoleNode::start");
+    let admin_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Admin enables live OIDC against mock IdP.
+    let admin_login = admin_client
+        .post(format!("{origin}/auth/local/login"))
+        .header("Origin", &origin)
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "wave25-admin-password-123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_login.status(), 200);
+    let admin_cookie = admin_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_sess: serde_json::Value = admin_login.json().await.unwrap();
+    let admin_csrf = admin_sess["csrf_token"].as_str().unwrap().to_owned();
+
+    let put_oidc = admin_client
+        .put(format!("{origin}/console/api/admin/auth/config"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "oidc": {
+                "enabled": true,
+                "preset": "custom",
+                "issuer_url": issuer,
+                "client_id": "console-client",
+                "client_secret": "oidc-wave25-secret",
+                "admin_claim": "gamja_role",
+                "admin_value": "cluster-admin"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_oidc.status(), 200);
+
+    // Log in Tenant A and Tenant B (both non-admin).
+    let (client_a, cookie_a, sess_a) = login_via_oidc_flow(&origin).await;
+    assert_eq!(sess_a["is_admin"], false);
+    let csrf_a = sess_a["csrf_token"].as_str().unwrap().to_owned();
+    let principal_a = sess_a["principal"].as_str().unwrap().to_owned();
+
+    {
+        let mut m = idp_mode.lock().unwrap();
+        m.sub = "tenant-b".into();
+        m.gamja_role = "team-b".into();
+    }
+    let (client_b, cookie_b, sess_b) = login_via_oidc_flow(&origin).await;
+    assert_eq!(sess_b["is_admin"], false);
+    let csrf_b = sess_b["csrf_token"].as_str().unwrap().to_owned();
+    let principal_b = sess_b["principal"].as_str().unwrap().to_owned();
+
+    // Seed tenant-scoped block volumes in MemState("web-multipart") and tenant DLQ entries.
+    web_state.save(
+        "cu/volumes/vol-a",
+        serde_json::to_vec(&serde_json::json!({
+            "id": "vol-a",
+            "namespace": principal_a,
+            "capacity_bytes": 10_737_418_240u64,
+            "used_bytes": 1_073_741_824u64,
+            "tier": "nvme",
+            "storage_class": "gamja-nvme",
+            "mount_state": "Attached",
+            "attached_node": "worker-1",
+            "owner": principal_a,
+            "generation": 1
+        }))
+        .unwrap()
+        .as_slice(),
+    )?;
+    web_state.save(
+        "cu/volumes/vol-b",
+        serde_json::to_vec(&serde_json::json!({
+            "id": "vol-b",
+            "namespace": principal_b,
+            "capacity_bytes": 21_474_836_480u64,
+            "used_bytes": 0u64,
+            "tier": "hdd",
+            "storage_class": "gamja-hdd",
+            "mount_state": "Detached",
+            "owner": principal_b,
+            "generation": 1
+        }))
+        .unwrap()
+        .as_slice(),
+    )?;
+    {
+        let mut dlq = dlq_store.lock().unwrap();
+        dlq.push(HookDlqEntry {
+            entry_id: "dlq-a".into(),
+            hook_id: format!("u.{}.hook-a", principal_hook_tag(&principal_a)),
+            event: CloudEvent::new(
+                "evt-a",
+                "gamja/s3",
+                "object.created",
+                1_700_000_001_000,
+                "bucket-a/hello.txt",
+                EventSeverity::Info,
+                serde_json::json!({}),
+            ),
+            attempts: 2,
+            last_error: "502".into(),
+            last_http_status: Some(502),
+            failed_at_ms: 1_700_000_001_500,
+        });
+        dlq.push(HookDlqEntry {
+            entry_id: "dlq-b".into(),
+            hook_id: format!("u.{}.hook-b", principal_hook_tag(&principal_b)),
+            event: CloudEvent::new(
+                "evt-b",
+                "gamja/s3",
+                "object.created",
+                1_700_000_002_000,
+                "bucket-b/secret.txt",
+                EventSeverity::Info,
+                serde_json::json!({}),
+            ),
+            attempts: 2,
+            last_error: "502".into(),
+            last_http_status: Some(502),
+            failed_at_ms: 1_700_000_002_500,
+        });
+    }
+
+    // 1. Unauthenticated requests must return 401.
+    for path in [
+        "/console/api/user/endpoints",
+        "/console/api/user/tables",
+        "/console/api/user/volumes",
+        "/console/api/user/webhooks",
+        "/console/api/user/webhooks/dlq",
+    ] {
+        let r = client_a
+            .get(format!("{origin}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "GET {path} without cookie must 401");
+    }
+    let unauth_post = client_a
+        .post(format!("{origin}/console/api/user/sts/credentials"))
+        .json(&serde_json::json!({ "duration_secs": 3600, "scope": "all" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_post.status(), 401);
+
+    // 2. Missing CSRF / Origin on POST must return 401 or 403.
+    let no_csrf = client_a
+        .post(format!("{origin}/console/api/user/sts/credentials"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .json(&serde_json::json!({ "duration_secs": 3600, "scope": "all" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(no_csrf.status().as_u16(), 401 | 403));
+
+    let bad_origin = client_a
+        .post(format!("{origin}/console/api/user/webhooks"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", "https://evil.example.com")
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(bad_origin.status().as_u16(), 401 | 403));
+
+    // 3. Tenant A vs Tenant B isolation on Webhooks + DLQ + Buckets + Volumes.
+    // 3a. Non-admin rejecting admin-only filter (`cluster.*`) and forged `u.` ID prefix.
+    let admin_filter_reject = client_a
+        .post(format!("{origin}/console/api/user/webhooks"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "id": "bad-hook",
+            "name": "Bad Hook",
+            "url": hook_target_url,
+            "enabled": true,
+            "filter": { "event_types": ["cluster.degraded"] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_filter_reject.status(), 403);
+
+    let forged_prefix = client_a
+        .post(format!("{origin}/console/api/user/webhooks"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "id": "u.deadbeef.forged",
+            "name": "Forged",
+            "url": hook_target_url,
+            "enabled": true,
+            "filter": { "event_types": ["object.created"] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged_prefix.status(), 403);
+
+    // Tenant A creates hook-a, Tenant B creates hook-b; each lists only its own.
+    let create_hook_a = client_a
+        .post(format!("{origin}/console/api/user/webhooks"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "id": "hook-a",
+            "name": "Tenant A Hook",
+            "url": hook_target_url,
+            "enabled": true,
+            "filter": { "event_types": ["object.*"] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_hook_a.status(), 200);
+    assert_eq!(
+        create_hook_a.json::<serde_json::Value>().await.unwrap()["id"],
+        "hook-a"
+    );
+
+    let create_hook_b = client_b
+        .post(format!("{origin}/console/api/user/webhooks"))
+        .header("Cookie", &cookie_b)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_b)
+        .json(&serde_json::json!({
+            "id": "hook-b",
+            "name": "Tenant B Hook",
+            "url": hook_target_url,
+            "enabled": true,
+            "filter": { "event_types": ["object.*"] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_hook_b.status(), 200);
+
+    let hooks_resp: serde_json::Value = client_a
+        .get(format!("{origin}/console/api/user/webhooks"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hooks_a = hooks_resp["hooks"].as_array().unwrap();
+    assert_eq!(hooks_a.len(), 1);
+    assert_eq!(hooks_a[0]["id"], "hook-a");
+
+    // Tenant A test own hook works, deleting Tenant B's hook fails 403/404.
+    let test_hook_a = client_a
+        .post(format!("{origin}/console/api/user/webhooks/test"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({ "hook_id": "hook-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(test_hook_a.status(), 200);
+
+    let cross_del = client_a
+        .post(format!("{origin}/console/api/user/webhooks/hook-b/delete"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(cross_del.status().as_u16(), 403 | 404));
+
+    // DLQ strict isolation: Tenant A sees only dlq-a, cannot replay dlq-b or dlq-admin.
+    let dlq_resp: serde_json::Value = client_a
+        .get(format!("{origin}/console/api/user/webhooks/dlq"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dlq_a = dlq_resp["entries"].as_array().unwrap();
+    assert_eq!(dlq_a.len(), 1);
+    assert_eq!(dlq_a[0]["entry_id"], "dlq-a");
+    assert_eq!(dlq_a[0]["hook_id"], "hook-a");
+
+    let cross_replay = client_a
+        .post(format!(
+            "{origin}/console/api/user/webhooks/dlq/dlq-b/replay"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_replay.status(), 403);
+
+    let own_replay = client_a
+        .post(format!(
+            "{origin}/console/api/user/webhooks/dlq/dlq-a/replay"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own_replay.status(), 200);
+    assert_eq!(
+        own_replay.json::<serde_json::Value>().await.unwrap()["hook_id"],
+        "hook-a"
+    );
+
+    let del_hook_a = client_a
+        .post(format!("{origin}/console/api/user/webhooks/hook-a/delete"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_hook_a.status(), 200);
+
+    // 4. STS credentials bounds & Endpoints discovery.
+    let sts_too_short = client_a
+        .post(format!("{origin}/console/api/user/sts/credentials"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({ "duration_secs": 60, "scope": "all" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sts_too_short.status(), 400);
+
+    let sts_ok = client_a
+        .post(format!("{origin}/console/api/user/sts/credentials"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "duration_secs": 3600,
+            "scope": "s3",
+            "role_session_name": "ci-runner"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sts_ok.status(), 200);
+    let sts_json: serde_json::Value = sts_ok.json().await.unwrap();
+    assert!(
+        sts_json["access_key_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("GJAS")
+    );
+    assert_eq!(sts_json["scope"], "s3");
+
+    let ep_resp: serde_json::Value = client_a
+        .get(format!("{origin}/console/api/user/endpoints"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ep_resp["s3"], "https://s3.wave25.test");
+    assert_eq!(ep_resp["table"], "https://table.wave25.test");
+    assert_eq!(ep_resp["webdav"], "https://webdav.wave25.test");
+
+    // 5a. Objects presign/summary/copy + cross-tenant bucket isolation.
+    let presign_bad_exp = client_a
+        .post(format!("{origin}/console/api/user/objects/presign"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "bucket": "bucket-a",
+            "key": "hello.txt",
+            "method": "GET",
+            "expires_secs": 10
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(presign_bad_exp.status(), 400);
+
+    let presign_ok = client_a
+        .post(format!("{origin}/console/api/user/objects/presign"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "bucket": "bucket-a",
+            "key": "hello.txt",
+            "method": "GET",
+            "expires_secs": 300
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(presign_ok.status(), 200);
+    let presign_json: serde_json::Value = presign_ok.json().await.unwrap();
+    assert!(
+        presign_json["url"]
+            .as_str()
+            .unwrap()
+            .contains("X-Amz-Signature=")
+    );
+
+    let summary_a = client_a
+        .get(format!(
+            "{origin}/console/api/user/objects/summary?bucket=bucket-a"
+        ))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(summary_a.status(), 200);
+    let summary_json: serde_json::Value = summary_a.json().await.unwrap();
+    assert_eq!(summary_json["soft_bytes"], 1_000_000);
+    assert_eq!(summary_json["hard_bytes"], 2_000_000);
+    assert_eq!(summary_json["ilm_rules"].as_array().unwrap().len(), 1);
+
+    let summary_b_by_a = client_a
+        .get(format!(
+            "{origin}/console/api/user/objects/summary?bucket=bucket-b"
+        ))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(summary_b_by_a.status(), 403);
+
+    let copy_ok = client_a
+        .post(format!("{origin}/console/api/user/objects/copy"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "source_bucket": "bucket-a",
+            "source_key": "hello.txt",
+            "dest_bucket": "bucket-a",
+            "dest_key": "hello-copy.txt"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copy_ok.status(), 200);
+    assert!(objects.head_object(DatasetId(11), "hello-copy.txt").is_ok());
+
+    // 5b. Files rename + traversal guard, and Registry repository creation + RBAC guard.
+    let bad_rename = client_a
+        .post(format!("{origin}/console/api/user/files/rename"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "share": "share-a",
+            "path": "notes/v1.txt",
+            "target": "../escape.txt"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_rename.status(), 400);
+
+    let rename_ok = client_a
+        .post(format!("{origin}/console/api/user/files/rename"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "share": "share-a",
+            "path": "notes/v1.txt",
+            "target": "notes/v2.txt"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_ok.status(), 200);
+    assert!(files_svc.lookup(2, "v2.txt").is_ok());
+
+    let repo_ok = client_a
+        .post(format!("{origin}/console/api/user/registry/repositories"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({ "repository": "team-a/app" }))
+        .send()
+        .await
+        .unwrap();
+    // In Cluster mTLS mode, PeerRole::Console has read-only access to the `registry` state
+    // namespace on agents, so after Console RBAC allows `team-a/app`, delegation reaches
+    // Authority/agent without bypassing transport RBAC (200 in DirectAgent mode, 503 in mTLS).
+    assert!(
+        matches!(repo_ok.status().as_u16(), 200 | 503),
+        "unexpected registry create status: {}",
+        repo_ok.status()
+    );
+
+    let repo_denied = client_a
+        .post(format!("{origin}/console/api/user/registry/repositories"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({ "repository": "team-b/app" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repo_denied.status(), 403);
+
+    // 5c. User Tables CRUD + items + hybrid/multivec search + cross-tenant isolation.
+    let create_tbl = client_a
+        .post(format!("{origin}/console/api/user/tables"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "name": "team_a_docs",
+            "partition_key": { "name": "pk", "kind": "S" },
+            "sort_key": { "name": "sk", "kind": "S" },
+            "vector_indexes": [{
+                "name": "emb_idx",
+                "vector_attr": "emb",
+                "dimension": 4,
+                "metric": "cosine",
+                "quantization": "f32"
+            }],
+            "multi_vector_indexes": [{
+                "name": "mv_idx",
+                "attribute": "mv",
+                "dimensions": 4,
+                "metric": "cosine"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_tbl.status(), 200);
+
+    let list_a: serde_json::Value = client_a
+        .get(format!("{origin}/console/api/user/tables"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_a["tables"].as_array().unwrap().len(), 1);
+    assert_eq!(list_a["tables"][0]["name"], "team_a_docs");
+
+    let list_b: serde_json::Value = client_b
+        .get(format!("{origin}/console/api/user/tables"))
+        .header("Cookie", &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_b["tables"].as_array().unwrap().len(), 0);
+
+    let put_item = client_a
+        .post(format!(
+            "{origin}/console/api/user/tables/team_a_docs/items/put"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "item": {
+                "pk": "doc-1",
+                "sk": "v1",
+                "title": "hello",
+                "emb": [0.1, 0.2, 0.3, 0.4]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_item.status(), 200);
+
+    let cross_query = client_b
+        .post(format!(
+            "{origin}/console/api/user/tables/team_a_docs/items/query"
+        ))
+        .header("Cookie", &cookie_b)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_b)
+        .json(&serde_json::json!({ "mode": "scan", "limit": 10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_query.status(), 403);
+
+    let query_ok: serde_json::Value = client_a
+        .post(format!(
+            "{origin}/console/api/user/tables/team_a_docs/items/query"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({ "mode": "get", "pk": "doc-1", "sk": "v1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(query_ok["count"], 1);
+    assert_eq!(query_ok["items"][0]["title"], "hello");
+
+    let update_ok = client_a
+        .post(format!(
+            "{origin}/console/api/user/tables/team_a_docs/items/update"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "key": { "pk": "doc-1", "sk": "v1" },
+            "updates": { "title": "updated-hello" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_ok.status(), 200);
+
+    let hybrid_ok = client_a
+        .post(format!(
+            "{origin}/console/api/user/tables/team_a_docs/hybrid-search"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "dense_index": "emb_idx",
+            "dense_vector": [0.1, 0.2, 0.3, 0.4],
+            "top_k": 5
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hybrid_ok.status(), 200);
+    assert_eq!(
+        hybrid_ok.json::<serde_json::Value>().await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let multivec_ok = client_a
+        .post(format!(
+            "{origin}/console/api/user/tables/team_a_docs/multivec-search"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "index_name": "mv_idx",
+            "query_vectors": [[0.1, 0.2, 0.3, 0.4]],
+            "top_k": 5
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multivec_ok.status(), 200);
+    assert_eq!(
+        multivec_ok.json::<serde_json::Value>().await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let del_item_ok = client_a
+        .post(format!(
+            "{origin}/console/api/user/tables/team_a_docs/items/delete"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({ "key": { "pk": "doc-1", "sk": "v1" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_item_ok.status(), 200);
+
+    let del_tbl_ok = client_a
+        .post(format!(
+            "{origin}/console/api/user/tables/team_a_docs/delete"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_tbl_ok.status(), 200);
+
+    // 5d. Block Volumes & COW Snapshots + cross-tenant volume isolation.
+    let vols_a: serde_json::Value = client_a
+        .get(format!("{origin}/console/api/user/volumes"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vols_a["volumes"].as_array().unwrap().len(), 1);
+    assert_eq!(vols_a["volumes"][0]["id"], "vol-a");
+
+    let cross_snap = client_a
+        .get(format!("{origin}/console/api/user/volumes/vol-b/snapshots"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_snap.status(), 403);
+
+    let snap_create: serde_json::Value = client_a
+        .post(format!("{origin}/console/api/user/volumes/vol-a/snapshots"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({ "name": "snap-1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap_id = snap_create["snap_id"].as_str().unwrap().to_owned();
+    assert_eq!(snap_create["name"], "snap-1");
+
+    let snap_list: serde_json::Value = client_a
+        .get(format!("{origin}/console/api/user/volumes/vol-a/snapshots"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_list["snapshots"].as_array().unwrap().len(), 1);
+
+    let snap_restore = client_a
+        .post(format!(
+            "{origin}/console/api/user/volumes/vol-a/snapshots/{snap_id}/restore"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snap_restore.status(), 200);
+    let restored_json: serde_json::Value = snap_restore.json().await.unwrap();
+    assert_eq!(restored_json["ok"], true);
+    assert_eq!(restored_json["snap_id"], snap_id);
+
+    idp_handle.abort();
+    node.shutdown().await?;
+    agent_srv.shutdown()?;
+    ctrl_srv.shutdown()?;
     Ok(())
 }

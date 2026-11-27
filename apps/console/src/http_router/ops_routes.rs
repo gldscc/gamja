@@ -10,13 +10,43 @@ use crate::table_view::{
     execute_multivec_search,
 };
 use bytes::Bytes;
-use contracts::ops::{IlmPolicy, RollupWindow, SnapshotSchedule, TenantQuota};
+use contracts::ops::{
+    ExternalAuthUpsertReq, IlmPolicy, OidcDiscoveryTestReq, RollupWindow, SnapshotSchedule,
+    TenantQuota,
+};
 use http::{HeaderValue, Response};
 use http_body_util::Full;
 use model::{Error, Result};
 use std::sync::Arc;
 
 impl RouterState {
+    pub(super) async fn handle_admin_auth(
+        &self,
+        is_get: bool,
+        is_post: bool,
+        is_put: bool,
+        path: &str,
+        body_bytes: &[u8],
+    ) -> Result<serde_json::Value> {
+        match (is_get, is_post, is_put, path) {
+            (true, false, false, "/console/api/admin/auth/config") => {
+                to_val(self.auth_ops.get_config().await?)
+            }
+            (false, false, true, "/console/api/admin/auth/config") => {
+                let req: ExternalAuthUpsertReq = parse_json(body_bytes)?;
+                to_val(self.auth_ops.upsert_config(req).await?)
+            }
+            (false, true, false, "/console/api/admin/auth/oidc/test") => {
+                let req: OidcDiscoveryTestReq = parse_json(body_bytes)?;
+                to_val(self.auth_ops.test_oidc_discovery(req).await?)
+            }
+            (false, true, false, "/console/api/admin/auth/scim/rotate") => {
+                to_val(self.auth_ops.rotate_scim_token().await?)
+            }
+            _ => Err(Error::NotFound),
+        }
+    }
+
     pub(super) async fn handle_autopilot(
         &self,
         is_get: bool,
