@@ -11,7 +11,7 @@ mod events_hooks;
 mod ops_routes;
 
 use crate::{
-    admin::authorize_admin_http, autopilot_service::AutopilotService, config::ConsoleConfig,
+    admin::authorize_admin_http, autopilot_proxy::AutopilotProxy, config::ConsoleConfig,
     ops_proxy::OpsProxyService,
 };
 use auth::Authority;
@@ -88,7 +88,7 @@ pub async fn start_router(
     bind: SocketAddr,
     authority_addr: SocketAddr,
     authority: Arc<Authority>,
-    autopilot: Arc<AutopilotService>,
+    autopilot: Arc<AutopilotProxy>,
     ops: Arc<OpsProxyService>,
     cfg: RouterConfig,
     drain_timeout: Duration,
@@ -163,7 +163,7 @@ pub async fn start_router(
 pub(super) struct RouterState {
     pub(super) authority_addr: SocketAddr,
     pub(super) authority: Arc<Authority>,
-    pub(super) autopilot: Arc<AutopilotService>,
+    pub(super) autopilot: Arc<AutopilotProxy>,
     pub(super) ops: Arc<OpsProxyService>,
     pub(super) cfg: RouterConfig,
 }
@@ -218,10 +218,13 @@ impl RouterState {
             Bytes::new()
         };
 
-        let val = if path.starts_with("/console/api/autopilot/") {
-            self.handle_autopilot(is_get, is_post, &path, &body_bytes, &session.principal)
-                .await?
-        } else if path.starts_with("/console/api/events/")
+        if path.starts_with("/console/api/autopilot/") {
+            return self
+                .handle_autopilot(is_get, is_post, &path, body_bytes, &session.principal)
+                .await;
+        }
+
+        let val = if path.starts_with("/console/api/events/")
             || path == "/console/api/hooks"
             || path.starts_with("/console/api/hooks/")
         {

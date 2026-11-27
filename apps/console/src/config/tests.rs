@@ -25,3 +25,37 @@ enabled = true
     );
     assert!(cfg.auth.scim.as_ref().unwrap().enabled);
 }
+
+#[test]
+fn parses_and_validates_standalone_autopilot_proxy_config() {
+    let default_cfg = ConsoleConfig::default();
+    assert_eq!(default_cfg.autopilot_url, None);
+    assert_eq!(default_cfg.autopilot_api_token, None);
+
+    let env_cfg = ConsoleConfig::from_env_with(|k| match k {
+        "GAMJA_AUTOPILOT_URL" => Some("http://127.0.0.1:8082/".to_owned()),
+        "GAMJA_AUTOPILOT_API_TOKEN" => Some("ap-token-123".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        env_cfg.autopilot_url.as_deref(),
+        Some("http://127.0.0.1:8082/")
+    );
+    assert_eq!(env_cfg.autopilot_api_token.as_deref(), Some("ap-token-123"));
+
+    for bad_url in [
+        "not-a-url",
+        "ftp://127.0.0.1:8082",
+        "https://127.0.0.1:8082",
+        "http://user:pass@127.0.0.1:8082",
+        "http://127.0.0.1:8082?foo=bar",
+        "http://127.0.0.1:8082#frag",
+    ] {
+        let bad = ConsoleConfig {
+            autopilot_url: Some(bad_url.to_owned()),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err(), "expected invalid URL: {bad_url}");
+    }
+}

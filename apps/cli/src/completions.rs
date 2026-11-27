@@ -39,6 +39,7 @@ const GLOBAL_FLAGS: &[&str] = &[
     "--tls-dir",
     "--token",
     "--console",
+    "--autopilot-url",
     "--help",
 ];
 
@@ -157,7 +158,7 @@ fn generate_zsh() -> String {
             "quota" => "List or set tenant capacity and rate quotas",
             "ilm" => "List or set information lifecycle policies",
             "upgrade" => "Plan or verify rolling cluster upgrades",
-            "ask" => "Ask Console Autopilot an operational question",
+            "ask" => "Ask Autopilot an operational question",
             _ => cmd,
         };
         top_entries.push_str(&format!("        '{cmd}:{desc}'\n"));
@@ -196,6 +197,7 @@ _gamja() {{
         '--tls-dir[Agent TLS directory]:dir:_files -/' \
         '--token[Bearer token]:token:' \
         '--console[Console HTTP URL]:url:' \
+        '--autopilot-url[Autopilot HTTP URL]:url:' \
         '1: :->cmds' \
         '*::arg:->args'
 
@@ -237,6 +239,7 @@ fn generate_fish() -> String {
     lines.push_str("complete -c gamja -l tls-dir -r\n");
     lines.push_str("complete -c gamja -l token -r\n");
     lines.push_str("complete -c gamja -l console -r\n");
+    lines.push_str("complete -c gamja -l autopilot-url -r\n");
     lines.trim_end().to_owned()
 }
 
@@ -253,6 +256,7 @@ mod tests {
             assert!(script.contains("diag"));
             assert!(script.contains("hook"));
             assert!(script.contains("ask"));
+            assert!(script.contains("autopilot-url"));
         }
         assert!(generate("powershell").is_err());
         Ok(())

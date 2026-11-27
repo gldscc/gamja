@@ -14,6 +14,7 @@
       "properties": {
         "agent": { "$ref": "#/definitions/image" },
         "console": { "$ref": "#/definitions/image" },
+        "autopilot": { "$ref": "#/definitions/image" },
         "gwS3": { "$ref": "#/definitions/image" },
         "gwNfs": { "$ref": "#/definitions/image" },
         "gwRegistry": { "$ref": "#/definitions/image" },
@@ -63,6 +64,7 @@
           "properties": {
             "agent": { "type": "string" },
             "console": { "type": "string" },
+            "autopilot": { "type": "string" },
             "gwS3": { "type": "string" },
             "gwNfs": { "type": "string" },
             "gwRegistry": { "type": "string" },
@@ -212,6 +214,30 @@
         "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
         "allowDirectAdmin": { "type": "boolean" },
         "uploadSpoolSizeLimit": { "type": "string", "minLength": 1 },
+        "resources": { "type": "object" }
+      }
+    },
+    "autopilot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "eventPollIntervalMs": { "type": "integer", "minimum": 1, "maximum": 3600000 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 600 },
+        "provider": { "enum": ["openrouter", "openai_compat"] },
+        "baseUrl": { "type": "string" },
+        "fastModel": { "type": "string", "minLength": 1 },
+        "deepModel": { "type": "string", "minLength": 1 },
+        "maxSteps": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "coalesceWindowSecs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "requestTimeoutSecs": { "type": "integer", "minimum": 1, "maximum": 600 },
+        "allowKeylessLocal": { "type": "boolean" },
+        "llmEgressCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
+        "aiApiKeySecret": { "$ref": "#/definitions/secretKeyRef" },
+        "apiTokenSecret": { "$ref": "#/definitions/secretKeyRef" },
         "resources": { "type": "object" }
       }
     },
@@ -457,6 +483,14 @@
         "repository": { "type": "string", "minLength": 1 },
         "tag": { "type": "string", "minLength": 1 },
         "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "secretKeyRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "key": { "type": "string" }
       }
     },
     "deviceList": {

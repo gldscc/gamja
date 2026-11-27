@@ -6,11 +6,11 @@ Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clip
 
 | Gate / Target | Command | Sync Mode | Scope & Observed Coverage |
 | --- | --- | --- | --- |
-| **Static & Deploy Checks** | `mise run check:all` | N/A | `cargo fmt --all --check` → `.config/checks/dag.sh` (all 10 MSA binary DAGs) + `cargo clippy --locked --workspace --all-targets -- -D warnings` → `deploy.py` (renders 3 Helm charts + 2-Zone Docker Compose profiles and runs real binary `check-config`) |
-| **Gate 1 — Fast Suite** | `mise run test:fast` | `GAMJA_TEST_FAST_SYNC=1` | Full workspace unit, integration, and 10-binary MSA E2E suite under `--profile fast` (`669` tests across workspace packages) |
+| **Static & Deploy Checks** | `mise run check:all` | N/A | `cargo fmt --all --check` → `.config/checks/dag.sh` (all 11 MSA binary DAGs) + `cargo clippy --locked --workspace --all-targets -- -D warnings` → `deploy.py` (renders 3 Helm charts + 2-Zone Docker Compose profiles + `compose.autopilot.yaml` and runs real binary `check-config`) |
+| **Gate 1 — Fast Suite** | `mise run test:fast` | `GAMJA_TEST_FAST_SYNC=1` | Full workspace unit, integration, and 11-binary MSA E2E suite under `--profile fast` (`669` tests across workspace packages on `main` `fbde16185`, plus `gamja-autopilot` integration tests) |
 | **Gate 2 — Durability** | `mise run test:durability` | `GAMJA_TEST_FAST_SYNC=0` | Real OS `fsync`/`fdatasync` crash, `SIGKILL`, flush-barrier, commit-metrics, device replacement, Online GC, failover, 2-tier replication, and MSA E2E suites (`136` tests under `--profile durability`) |
 | **Gate 3 — Heavy Soak** | `mise run test:heavy` | `GAMJA_TEST_FAST_SYNC=0` | Nightly `#[ignore = "heavy: ..."]` stress tests (parallel 8 MiB budget uploads, long random B+Tree mutations) under `--profile heavy --run-ignored only` |
-| **MSA E2E Smoke** | `mise run test:e2e` | `GAMJA_TEST_FAST_SYNC=1` | Real multi-process 10-binary `msa_e2e::` and `table_vector_e2e::` suites in `gamja` |
+| **MSA E2E Smoke** | `mise run test:e2e` | `GAMJA_TEST_FAST_SYNC=1` | Real multi-process 11-binary `msa_e2e::` and `table_vector_e2e::` suites in `gamja` |
 | **Console UI Contracts** | `node --test crates/dashboard/tests/ui.mjs` | N/A | `40` automated tests verifying dashboard rendering, i18n (EN/KO), SPFresh/RaBitQ4/BM25/MaxSim telemetry, and guarded admin UI flows |
 | **Chaos Harness** | `./dev/chaos/run_chaos.sh` | `--quick` (`1`) / `--lab` (`0`) | `6` deterministic fault-injection scenarios with explicit recovery SLOs and RPO=0 invariants ([`dev/chaos/README.md`](../dev/chaos/README.md)) |
 | **Cross-Arch Lint** | `cargo clippy --locked --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings` | N/A | Verifies `x86_64` AVX2/FMA/SSE2 SIMD intrinsics and Linux-only CSI/ioctl paths alongside ARM64 CI |
@@ -18,7 +18,7 @@ Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clip
 
 ### Component Inner-Loop Commands
 
-`.config/checks/run.sh` routes `build`, `test`, and `check` across `affected` (default), `changed`, any MSA alias (`controller`, `agent`, `console`, `gw-s3`, `gw-table`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`), or any workspace crate (`volume`, `pool`, `vector`, `table`, etc.). See [`.config/checks/README.md`](../.config/checks/README.md).
+`.config/checks/run.sh` routes `build`, `test`, and `check` across `affected` (default), `changed`, any MSA alias (`controller`, `agent`, `console`, `autopilot`, `gw-s3`, `gw-table`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`), or any workspace crate (`volume`, `pool`, `vector`, `table`, etc.). See [`.config/checks/README.md`](../.config/checks/README.md).
 
 ## 2. CI Execution (`m1pro-ci`)
 

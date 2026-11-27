@@ -152,6 +152,12 @@ impl ConsoleConfig {
                 .parse()
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT_WAIT_SECS"))?;
         }
+        if let Some(v) = non_empty(&get, "GAMJA_AUTOPILOT_URL") {
+            self.autopilot_url = Some(v);
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_AUTOPILOT_API_TOKEN") {
+            self.autopilot_api_token = Some(v);
+        }
         if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
         {
             let boot = BootstrapConfig::from_env_with(&get)?;

@@ -16,17 +16,17 @@ Usage:
   mise run check [affected|changed|fmt|lint|deploy [docker|helm]|<component|crate>|all] [args...]
 
 Defaults (bare verb):
-  mise run build     -> bins     (all 10 MSA binaries)
+  mise run build     -> bins     (all 11 MSA binaries)
   mise run test      -> affected (modified crates + transitive reverse dependents, fast-sync)
   mise run check     -> affected (cargo fmt --check + affected clippy -D warnings)
 
 Explicit Workspace Gates (colon tasks in .mise.toml):
-  mise run test:e2e          Real multi-process 10-binary MSA E2E (--profile e2e)
+  mise run test:e2e          Real multi-process 11-binary MSA E2E (--profile e2e)
   mise run test:fast         Gate 1: full workspace tests (GAMJA_TEST_FAST_SYNC=1)
   mise run test:durability   Gate 2: crash/SIGKILL/recovery/E2E (GAMJA_TEST_FAST_SYNC=0)
   mise run test:heavy        Gate 3: nightly soak stress tests (--run-ignored only)
   mise run check:fmt         Rust formatting check (cargo fmt --all --check)
-  mise run check:lint        10-binary Cargo DAG isolation + workspace clippy (-D warnings)
+  mise run check:lint        11-binary Cargo DAG isolation + workspace clippy (-D warnings)
   mise run check:deploy      MSA Helm & Compose render + real binary check-config
   mise run check:all         Sequential check:fmt -> check:lint -> check:deploy
 
@@ -34,6 +34,7 @@ MSA Short Aliases (<component> -> Cargo package; any workspace crate name also w
   controller   -> gamja-controller   (quorum HA / CA / audit)
   agent        -> gamja-agent        (storage owner / replication / GC)
   console      -> gamja-console      (stateless UI / guarded admin)
+  autopilot    -> gamja-autopilot    (optional standalone AI Ops service)
   gw-s3        -> gamja-gw-s3        (S3 protocol gateway)
   gw-nfs       -> gamja-gw-nfs       (NFSv4 protocol gateway)
   gw-registry  -> gamja-gw-registry  (OCI registry gateway)
@@ -43,14 +44,14 @@ MSA Short Aliases (<component> -> Cargo package; any workspace crate name also w
   cli          -> gamja              (slim operator CLI & MSA E2E)
 
 Examples:
-  mise run build                     # build all 10 MSA binaries
+  mise run build                     # build all 11 MSA binaries
   mise run build agent               # build gamja-agent only
-  mise run build docker              # build all 10 MSA Docker images
+  mise run build docker              # build all 11 MSA Docker images
   mise run test                      # test affected crates (default)
   mise run test changed              # test strictly directly modified crate(s)
   mise run test volume               # test any workspace crate directly
   mise run test agent                # test gamja-agent via short alias
-  mise run test e2e                  # run 10-binary multi-process MSA E2E
+  mise run test e2e                  # run 11-binary multi-process MSA E2E
   mise run check                     # fmt + clippy on affected crates (default)
   mise run check deploy              # validate Helm + Docker Compose with real binaries
   mise run check deploy helm         # validate Helm charts only
@@ -65,6 +66,7 @@ resolve_pkg() {
     controller)  echo "gamja-controller" ;;
     agent)       echo "gamja-agent" ;;
     console)     echo "gamja-console" ;;
+    autopilot)   echo "gamja-autopilot" ;;
     gw-s3)       echo "gamja-gw-s3" ;;
     gw-nfs)      echo "gamja-gw-nfs" ;;
     gw-registry) echo "gamja-gw-registry" ;;
@@ -97,6 +99,7 @@ build_msa_bins() {
     -p gamja-controller \
     -p gamja-agent \
     -p gamja-console \
+    -p gamja-autopilot \
     -p gamja-gw-s3 \
     -p gamja-gw-nfs \
     -p gamja-gw-registry \
@@ -112,6 +115,7 @@ docker_image_tag() {
     controller)  echo "${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}" ;;
     agent)       echo "${GAMJA_AGENT_IMAGE:-gamja-agent:local}" ;;
     console)     echo "${GAMJA_CONSOLE_IMAGE:-gamja-console:local}" ;;
+    autopilot)   echo "${GAMJA_AUTOPILOT_IMAGE:-gamja-autopilot:local}" ;;
     gw-s3)       echo "${GAMJA_GW_S3_IMAGE:-gamja-gw-s3:local}" ;;
     gw-nfs)      echo "${GAMJA_GW_NFS_IMAGE:-gamja-gw-nfs:local}" ;;
     gw-registry) echo "${GAMJA_GW_REGISTRY_IMAGE:-gamja-gw-registry:local}" ;;
@@ -124,7 +128,7 @@ docker_image_tag() {
 }
 
 build_docker() {
-  local components=(controller agent console gw-s3 gw-nfs gw-registry gw-webdav gw-table csi cli)
+  local components=(controller agent console autopilot gw-s3 gw-nfs gw-registry gw-webdav gw-table csi cli)
   if [[ $# -gt 0 && "$1" != -* ]]; then
     if docker_image_tag "$1" >/dev/null 2>&1; then
       components=("$1")

@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 auth = { path = "../../crates/auth" }
-autopilot = { path = "../../crates/autopilot" }
 bytes = "1"
 contracts = { path = "../../crates/contracts" }
 dashboard = { path = "../../crates/dashboard" }
