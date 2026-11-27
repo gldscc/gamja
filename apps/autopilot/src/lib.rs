@@ -4,6 +4,7 @@
 pub mod ask_confirm;
 pub mod backend;
 pub mod config;
+pub mod dto;
 pub mod server;
 pub mod service;
 pub mod subscriber;
@@ -15,7 +16,7 @@ pub use config::AutopilotAppConfig;
 pub use server::{AutopilotHttpServer, start_api_server, start_ops_server};
 pub use service::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, AutopilotStatusReply,
-    RejectRequest, TicketIngestPayload,
+    DecideRequest, PrescriptionsReply, RejectRequest, TicketIngestPayload,
 };
 pub use subscriber::EventSubscriberHandle;
 

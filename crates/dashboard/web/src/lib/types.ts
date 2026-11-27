@@ -1037,6 +1037,91 @@ export interface PlacementPreviewResponse {
   changes: PlacementChange[];
 }
 
+export type ActionTier =
+  | 'tier0_read_only'
+  | 'tier1_safe_autonomous'
+  | 'tier2_human_approval_required'
+  | string;
+
+export type PrescriptionStatus =
+  | 'executed'
+  | 'rolled_back'
+  | 'pending_approval'
+  | 'approved'
+  | 'rejected'
+  | 'suppressed_by_maintenance'
+  | 'denied_by_policy'
+  | 'advisory'
+  | 'failed'
+  | string;
+
+export type VerificationOutcome =
+  | { outcome: 'not_required' }
+  | { outcome: 'passed'; detail: string }
+  | { outcome: 'rolled_back'; reason: string }
+  | { outcome: 'rollback_failed'; reason: string; rollback_error: string };
+
+export interface ClusterFeatureVector {
+  degraded_nodes: number;
+  offline_nodes: number;
+  max_disk_pressure_pct: number;
+  max_mem_pressure_pct: number;
+  p99_latency_ms: number;
+  credit_stalls: number;
+  sub_quorum_groups: number;
+  scrub_lag_pct: number;
+  subject: string;
+  severity: string;
+  kind: string;
+  group_id?: string | null;
+  standby_replica_id?: string | null;
+}
+
+export interface DecisionPrescription {
+  prescription_id: string;
+  incident_id: string;
+  rule_id: string;
+  title: string;
+  root_cause: string;
+  confidence_pct: number;
+  tier: ActionTier;
+  recommended_action: string;
+  rollback_hint: string;
+  status: PrescriptionStatus;
+  approval_card_id?: string | null;
+  verification?: VerificationOutcome | null;
+  audit_seq: number;
+  created_at_ms: number;
+  features?: ClusterFeatureVector;
+}
+
+export interface AutopilotPrescriptionsResponse {
+  prescriptions: DecisionPrescription[];
+  total?: number;
+}
+
+export interface AutopilotDecideRequest {
+  alert?: AutopilotTicketPayload;
+  cluster?: string;
+  zone?: string;
+  subject?: string;
+  kind?: string;
+  event_type?: string;
+  severity?: HookSeverity | string;
+  summary?: string;
+  timestamp_ms?: number;
+  details?: Record<string, unknown>;
+}
+
+export interface AutopilotDecideResponse {
+  prescription?: DecisionPrescription;
+  executed_tier1?: string[];
+  blocked_cards?: AutopilotApprovalCard[];
+  evidence?: unknown;
+  suppressed_by_maintenance?: boolean;
+  maintenance_marker_id?: string | null;
+}
+
 export interface AutopilotIncident {
   incident_id: string;
   cluster: string;
@@ -1073,6 +1158,8 @@ export interface AutopilotAuditEntry {
 export interface AutopilotStatus {
   enabled?: boolean;
   configured?: boolean;
+  native_decision_enabled?: boolean;
+  llm_enabled?: boolean;
   mode?: string;
   provider?: string;
   standalone?: boolean;
@@ -1082,6 +1169,8 @@ export interface AutopilotStatus {
   coalesce_window_secs?: number;
   incidents: AutopilotIncident[];
   cards: AutopilotApprovalCard[];
+  prescriptions?: DecisionPrescription[];
+  prescriptions_count?: number;
   pending_count?: number;
   audit_entries: AutopilotAuditEntry[];
   chain_valid?: boolean;
@@ -1107,6 +1196,7 @@ export interface AutopilotAskResponse {
   rejected_forbidden_tools?: string[];
   scrub_report?: { total_redactions?: number };
   suggested_prompts?: string[];
+  prescriptions_referenced?: string[];
   audit_seq?: number | null;
   decision_status?: string | null;
   card?: AutopilotApprovalCard | null;

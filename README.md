@@ -16,7 +16,7 @@ Gamja separates the cluster into a quorum Control Plane (`:7443`), a per-disk Da
          |       |- gamja-gw-registry :5000   (OCI Distribution v1.1.1)
          |       |- gamja-gw-webdav   :8081   (/dav/*, persistent locks)
          |       |- gamja-gw-table    :8000   (DynamoDB JSON + /v1/vector/{hybrid,multivec})
-         |       `- gamja-console     :8080   (Stateless Web UI, OIDC/STS, optional proxy -> :8082)
+         |       `- gamja-console     :8080   (React 19 + shadcn/ui Web UI, OIDC/SAML/SCIM/STS, strict CSP, optional proxy -> :8082)
          |
          +--> [ gamja-gw-nfs :2049 ]          (NFSv4.0 TCP, peer-CIDR allowlisted)
          |
@@ -30,8 +30,8 @@ Gamja separates the cluster into a quorum Control Plane (`:7443`), a per-disk Da
          |         |- ClusterFeatureGate (staged rolling upgrades)
          |         `- Transactional Outbox (CloudEvents 1.0 + BLAKE3 audit hash chain)
          |
-         +--> Optional AI Ops Service (:8082 HTTP API, outbound LLM egress isolated here)
-         |       [ gamja-autopilot ]  (headless outbox subscriber + 3-tier Policy Gate, GAMJA_AI_API_KEY)
+         +--> Optional 2-Plane AI Ops Service (:8082 HTTP API, outbound LLM egress isolated here)
+         |       [ gamja-autopilot ]  (Plane 1: pure-Rust Native Decision AI; Plane 2: on-demand LLM Pilot, GAMJA_AI_API_KEY)
          |
          +--> Data Plane (:7000 GJRPC01: QUIC TLS 1.3 + TCP mTLS fallback)
                  [ gamja-agent ] (per-disk Micro-Store owners, P0/P1/P2 QoS + CreditGate)
@@ -53,8 +53,8 @@ If all controllers become unreachable (`control_outage`), cluster topology chang
 | `gamja-gw-registry` | OCI Distribution v1.1.1 gateway (pull, push, mount, referrers) | `:5000` HTTP, `:9090` |
 | `gamja-gw-webdav` | WebDAV (`/dav/*`) gateway with persistent locks and OIDC/session auth | `:8081` HTTP, `:9090` |
 | `gamja-gw-table` | DynamoDB-compatible Table and Hybrid Vector/RAG HTTP gateway | `:8000` HTTP, `:9090` |
-| `gamja-console` | Stateless internal web operations console, OIDC/STS broker, optional proxy (`GAMJA_AUTOPILOT_URL`) | `:8080` HTTP, `:9090` |
-| `gamja-autopilot` | Optional headless AI Ops service; sole component holding `GAMJA_AI_API_KEY` and external LLM egress | `:8082` HTTP, `:9090` |
+| `gamja-console` | Stateless React 19 + shadcn/ui web console (`crates/dashboard/web/`), strict CSP, 5-axis Admin + 7-menu RBAC User Space, OIDC/SAML/SCIM/STS, optional proxy (`GAMJA_AUTOPILOT_URL`) | `:8080` HTTP, `:9090` |
+| `gamja-autopilot` | Optional 2-plane AI Ops service (Plane 1 pure-Rust Native Decision AI + Plane 2 on-demand LLM Admin Pilot); sole component holding `GAMJA_AI_API_KEY` and external LLM egress | `:8082` HTTP, `:9090` |
 | `gamja-csi` | Kubernetes Block CSI Controller and Node (`drivers/block` kernel driver) | Unix socket, `:9090` |
 | `gamja` | Operator CLI (`status`, `node`, `table`, `hook`, `ask`, `storage`) | Client only |
 
@@ -66,7 +66,9 @@ If all controllers become unreachable (`control_outage`), cluster topology chang
 - **Hot quorum to cold `LRC(12,2,2)` auto erasure coding**: `ErasurePolicy::Auto` writes latency-sensitive active data to quorum replicas and seals cold 64 MiB segments into `LRC(12,2,2)` (or `RS` on smaller clusters) with `FastCDC` (`16/64/256 KiB`) chunking and Zstd compression (raw fallback on incompressible chunks).
 - **O(log N) hierarchical placement**: `crates/placement` compiles cluster topology into a `ClusterMap` / `HierarchicalTree` per epoch, routing shards across zones, racks, media classes, and nodes in `~95-142 ns` at `N = 10,000` nodes with zero hot-path heap allocations.
 - **Hybrid vector and table search in one atomic write**: `crates/table` and `crates/vector` index dense (`SPFresh` + `FWHT` + `RaBitQ4` `FastScan32`), sparse (`BM25` / `SPLADE` `Block-Max WAND`), ColBERT multi-vector (`MaxSim` ExactF32 / RaBitQ4), and payload bitmaps (`PayloadPreFilterExact` vs `PostFilterIvfBitmap`) under the same item commit. Trade-off: quantized ANN (`RaBitQ4`) trades a small recall margin on non-synthetic distributions for 4-bit memory compression and SIMD lookup tables, offset by oversampling and raw vector reranking.
-- **Built-in telemetry, hooks, and isolated AI Autopilot**: Agents sample metrics into a `32 MiB` bounded `telemetry.ring` and `_gamja_ops` (`b"\x82ops/"`) inside the data store. Controllers emit CloudEvents 1.0 via a Transactional Outbox to HMAC-SHA256 webhooks and native presets (Slack, Discord, Teams, PagerDuty, Opsgenie). `crates/autopilot` runs inside the optional standalone `gamja-autopilot` daemon (`:8082`, headless outbox subscriber or proxied by `gamja-console` via `GAMJA_AUTOPILOT_URL`), which is the sole binary holding `GAMJA_AI_API_KEY` and external LLM egress; it enforces a 3-tier Rust Policy Gate that forbids reading object/table payloads, scrubs secrets/PII before LLM calls, and requires human HMAC approval cards for Tier-2 mutations.
+- **Built-in telemetry, hooks, React Console, and 2-plane AI Autopilot**: Agents sample metrics into a `32 MiB` bounded `telemetry.ring` and `_gamja_ops` (`b"\x82ops/"`) inside the data store. Controllers emit CloudEvents 1.0 via a Transactional Outbox to HMAC-SHA256 webhooks and native presets (Slack, Discord, Teams, PagerDuty, Opsgenie). `gamja-console` (`:8080`) embeds a React 19 + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui console (`crates/dashboard/web/`) under strict CSP (`script-src 'self'; style-src 'self'`), split into a 5-axis Admin IA (`Overview`, `Topology`, `Data`, `Automation`, `Security`) and a 7-menu RBAC-scoped User Space (`Buckets`, `Tables & Vector`, `File shares`, `Registry`, `Block volumes`, `Webhooks & CDC`, `Credentials`). `crates/autopilot` runs inside the optional standalone `gamja-autopilot` daemon (`:8082`, proxied by `gamja-console` via `GAMJA_AUTOPILOT_URL`) with strict **2-Plane Separation**:
+  - **Plane 1 (Event-Driven Native Decision AI)**: Pure-Rust with zero steady-state overhead and zero external API keys or internet egress. Triggered only by `Warning`/`Critical` CloudEvents or `POST /v1/autopilot/decide`, running `IncidentCoalescer` + `MaintenanceConflictGuard` -> deterministic `ClusterFeatureVector` + hot-reloadable JSON `RuleSet` -> `DecisionPrescription`, with bounded Tier-1 auto-remediation + post-action verification & automatic rollback, and Tier-2 `HumanApprovalCard` gating + BLAKE3 audit hash chain.
+  - **Plane 2 (On-Demand Generative LLM Admin Pilot)**: Triggered strictly by Admin operator questions in the floating Admin-only `Pilot` drawer or `gamja ask`, explaining native `DecisionPrescription`s after deterministic secret/PII scrubbing and relaying conversational approvals (`confirm <target_id>`), gracefully falling back to native prescription summaries when `GAMJA_AI_API_KEY` is unset.
 
 ## 5-Minute Quickstart
 
@@ -139,13 +141,11 @@ For HTTP/JSON (`:8000`), Python (`LangChain` / `LlamaIndex`), and TypeScript RAG
 
 ## Observed Validation and Benchmarks
 
-Measurements below were observed on `main` (`fbde16185`):
+Measurements below were observed on `main` (`fbde16185`, with Console web gates updated on `c86d65cfb`):
 
-- **CI (`CI (Linux ARM64 on m1pro-ci)`, Run `46020319865`, 4m 25s)**:
-  - `cargo fmt --all --check`, 11-binary Cargo DAG check (`.config/checks/dag.sh`), `cargo clippy --workspace --all-targets -- -D warnings`, and `deploy.py` manifest validation all passed on `main` (`fbde16185`) prior to extracting `gamja-autopilot`.
-  - `nextest --profile fast` (`GAMJA_TEST_FAST_SYNC=1`): **669 passed** (7 slow, 10 skipped).
-  - `crates/dashboard/tests/ui.mjs`: **40 passed**, 0 failed.
-  - `nextest --profile durability` (`GAMJA_TEST_FAST_SYNC=0`, real OS sync on ext4): **136 passed** (1 slow, 196 skipped).
+- **CI (`CI (Linux ARM64 on m1pro-ci)`, Run `46063414668` on `main` `c86d65cfb`, 5m 20s; prior baseline Run `46020319865` on `fbde16185`, 4m 25s)**:
+  - `cargo fmt --all --check`, 11-binary Cargo DAG check (`.config/checks/dag.sh`), `cargo clippy --locked --workspace --all-targets -- -D warnings`, `nextest --profile fast` (`GAMJA_TEST_FAST_SYNC=1`), `nextest --profile durability` (`GAMJA_TEST_FAST_SYNC=0`, real OS sync on ext4), and `deploy.py` manifest validation all passed on `main` (`c86d65cfb`, Run `46063414668`; `fbde16185` Run `46020319865` recorded `669` fast tests and `136` durability tests).
+  - `crates/dashboard/web`: `tsc --noEmit`, Vitest (`5` test files, `26` tests passed), deterministic `vite build` (`crates/dashboard/ui/dist/`), and headless Chromium verification under Gamja's strict CSP (`0` CSP violations, `0` inline `<style>` tags) passed on `c86d65cfb`.
 - **macOS ARM64 local gates (`fbde16185`)**:
   - `nextest --profile fast`: **668 passed** (6 slow, 10 skipped).
   - `nextest --profile durability`: **136 passed** (4 slow, 196 skipped).

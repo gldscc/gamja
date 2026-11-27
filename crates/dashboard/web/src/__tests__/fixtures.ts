@@ -3,6 +3,7 @@ import type {
   AutopilotStatus,
   ClusterSnapshot,
   ClusterTelemetrySummary,
+  DecisionPrescription,
   Session,
   TableOverviewView,
 } from '@/lib/types';
@@ -351,8 +352,57 @@ export const FULL_CLUSTER_SNAPSHOT: ClusterSnapshot = {
   },
 };
 
+export const SAMPLE_PRESCRIPTIONS: DecisionPrescription[] = [
+  {
+    prescription_id: 'rx-001',
+    incident_id: 'inc-1',
+    rule_id: 'rule-degraded-node',
+    title: 'Drain degraded node-2',
+    root_cause: 'Device nvme0n1 reported SMART media errors above threshold',
+    confidence_pct: 92,
+    tier: 'tier2_human_approval_required',
+    recommended_action: 'decommission_node(node-2)',
+    rollback_hint: 'Uncordon node-2',
+    status: 'pending_approval',
+    approval_card_id: 'card-001',
+    verification: { outcome: 'not_required' },
+    audit_seq: 11,
+    created_at_ms: 1_700_000_100_000,
+    features: {
+      degraded_nodes: 1,
+      offline_nodes: 0,
+      max_disk_pressure_pct: 74,
+      max_mem_pressure_pct: 52,
+      p99_latency_ms: 14,
+      credit_stalls: 2,
+      sub_quorum_groups: 0,
+      scrub_lag_pct: 0,
+      subject: 'node-2',
+      severity: 'critical',
+      kind: 'node_degraded',
+    },
+  },
+  {
+    prescription_id: 'rx-002',
+    incident_id: 'inc-2',
+    rule_id: 'rule-scrub-lag',
+    title: 'Throttle scrub IOPS on node-1',
+    root_cause: 'Background scrub lag reached 18% during peak write window',
+    confidence_pct: 88,
+    tier: 'tier1_safe_autonomous',
+    recommended_action: 'AdjustScrubIops(node-1, 4000)',
+    rollback_hint: 'Restore scrub IOPS to 10000',
+    status: 'executed',
+    verification: { outcome: 'passed', detail: 'p99 latency stabilized below 5ms' },
+    audit_seq: 10,
+    created_at_ms: 1_700_000_050_000,
+  },
+];
+
 export const CONFIGURED_AUTOPILOT_STATUS: AutopilotStatus = {
   configured: true,
+  native_decision_enabled: true,
+  llm_enabled: true,
   mode: 'enabled',
   provider: 'openai',
   fast_model: 'gpt-4o-mini',
@@ -370,8 +420,19 @@ export const CONFIGURED_AUTOPILOT_STATUS: AutopilotStatus = {
       evidence_summary: 'Disk degraded',
     },
   ],
+  prescriptions: SAMPLE_PRESCRIPTIONS,
+  prescriptions_count: SAMPLE_PRESCRIPTIONS.length,
   pending_count: 1,
   audit_entries: [],
   audit_head_hash: '0000',
   chain_valid: true,
+};
+
+export const NATIVE_ONLY_AUTOPILOT_STATUS: AutopilotStatus = {
+  ...CONFIGURED_AUTOPILOT_STATUS,
+  configured: true,
+  native_decision_enabled: true,
+  llm_enabled: false,
+  mode: 'native_only',
+  provider: 'none',
 };

@@ -118,6 +118,12 @@ fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Metho
         (true, false, "/console/api/autopilot/status") => {
             Ok((Method::GET, "/v1/autopilot/status".to_owned()))
         }
+        (true, false, "/console/api/autopilot/prescriptions") => {
+            Ok((Method::GET, "/v1/autopilot/prescriptions".to_owned()))
+        }
+        (false, true, "/console/api/autopilot/decide") => {
+            Ok((Method::POST, "/v1/autopilot/decide".to_owned()))
+        }
         (false, true, "/console/api/autopilot/tickets") => {
             Ok((Method::POST, "/v1/autopilot/tickets".to_owned()))
         }
@@ -164,11 +170,16 @@ fn unconfigured_reply(method: &Method) -> AutopilotProxyReply {
             serde_json::json!({
                 "enabled": false,
                 "configured": false,
+                "native_decision_enabled": false,
+                "llm_enabled": false,
                 "standalone": true,
                 "mode": "disabled",
                 "reason": UNCONFIGURED_REASON,
                 "incidents": [],
                 "cards": [],
+                "prescriptions": [],
+                "prescriptions_count": 0,
+                "total": 0,
                 "pending_count": 0,
                 "audit_entries": [],
                 "audit_head_hash": "",
@@ -181,6 +192,8 @@ fn unconfigured_reply(method: &Method) -> AutopilotProxyReply {
             serde_json::json!({
                 "error": "service_unavailable",
                 "enabled": false,
+                "configured": false,
+                "native_decision_enabled": false,
                 "standalone": true,
                 "reason": UNCONFIGURED_REASON,
             }),

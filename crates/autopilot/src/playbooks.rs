@@ -2,6 +2,7 @@
 
 use crate::{
     coalescer::AlertEvent,
+    decision::{ClusterFeatureVector, VerificationCheck, verify_post_action_snapshot},
     policy::{Tier0Tool, Tier1Action, Tier2Action},
     scrubber::scrub_outbound,
 };
@@ -32,6 +33,47 @@ pub trait ClusterBackend: Send + Sync {
         &'a self,
         action: &'a Tier2Action,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>>;
+
+    /// Optional post-action verification check after a Tier-1 remediation executes.
+    fn verify_tier1<'a>(
+        &'a self,
+        action: &'a Tier1Action,
+        pre_features: &'a ClusterFeatureVector,
+    ) -> BoxFuture<'a, Result<VerificationCheck, String>> {
+        Box::pin(async move {
+            let health = self.execute_tier0(&Tier0Tool::GetClusterHealth).await?;
+            let node_id = match action {
+                Tier1Action::AdjustScrubIops { node_id, .. } => Some(node_id.clone()),
+                Tier1Action::SetRebalanceThrottle { target, .. } => Some(target.clone()),
+                Tier1Action::PromoteHealthyStandby { .. }
+                | Tier1Action::AcknowledgeResolvedAlert { .. } => None,
+            };
+            let metrics = self
+                .execute_tier0(&Tier0Tool::GetNodeMetrics { node_id })
+                .await?;
+            Ok(verify_post_action_snapshot(pre_features, &health, &metrics))
+        })
+    }
+
+    /// Optional compensatory rollback hook executed when post-action Tier-1 verification fails.
+    fn execute_rollback<'a>(
+        &'a self,
+        action: &'a Tier1Action,
+        rollback_action: Option<&'a Tier1Action>,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            match rollback_action {
+                Some(rb) => self.execute_tier1(rb).await,
+                None => Ok(serde_json::json!({
+                    "rolled_back": false,
+                    "action": action.name(),
+                    "reason": reason,
+                    "note": "no compensatory Tier-1 action required"
+                })),
+            }
+        })
+    }
 }
 
 /// Template step in a deterministic pre-flight [`EvidencePlaybook`].

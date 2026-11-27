@@ -1,7 +1,7 @@
 //! Hyper HTTP/1.1 API (`:8082`) and OpenMetrics/probes (`:9090`) servers.
 
 use crate::service::{
-    ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, RejectRequest,
+    ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest, RejectRequest,
     TicketIngestPayload,
 };
 use autopilot::SecretString;
@@ -218,9 +218,17 @@ impl ApiState {
                 let payload: TicketIngestPayload = parse_json(&body_bytes)?;
                 self.service.ingest_ticket(payload).await
             }
+            (false, true, "/v1/autopilot/decide") => {
+                let req: DecideRequest = parse_optional_json(&body_bytes)?;
+                self.service.decide(req).await
+            }
             (false, true, "/v1/autopilot/ask") => {
                 let ask: AskRequest = parse_json(&body_bytes)?;
                 self.service.ask_with_actor(ask, actor_hdr.as_deref()).await
+            }
+            (true, false, "/v1/autopilot/prescriptions") => {
+                let reply = self.service.prescriptions().await?;
+                serde_json::to_value(reply).map_err(|e| Error::Backend(Box::new(e)))
             }
             (true, false, "/v1/autopilot/status") => {
                 let st = self.service.status().await?;

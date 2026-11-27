@@ -1,7 +1,7 @@
-//! Background Event Bus outbox subscriber feeding Warning/Critical CloudEvents into AutopilotEngine.
+//! Background Event Bus outbox subscriber feeding anomaly CloudEvents into Plane 1 DecisionEngine.
 
 use crate::service::{AutopilotService, alert_from_cloud_event};
-use contracts::events::{EventSeverity, OutboxEventRecord};
+use contracts::events::{CloudEvent, EventSeverity, OutboxEventRecord};
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -10,6 +10,46 @@ use tokio::{sync::watch, task::JoinHandle};
 use transport::ControllerClient;
 
 const OUTBOX_BATCH_LIMIT: usize = 128;
+
+/// Returns `true` only for cluster anomaly events (`Warning`/`Critical` or explicit
+/// node/disk/quorum fault indicators). Routine `Info` heartbeats are ignored so the
+/// EventBus subscriber triggers zero steady-state LLM calls.
+pub fn is_anomaly_event(event: &CloudEvent) -> bool {
+    if matches!(
+        event.severity,
+        EventSeverity::Warning | EventSeverity::Critical
+    ) {
+        return true;
+    }
+    let subject_lower = event.subject.to_ascii_lowercase();
+    let type_lower = event.event_type.to_ascii_lowercase();
+    let is_anomaly_keyword = |s: &str| {
+        s.contains("degraded")
+            || s.contains("offline")
+            || s.contains("io_slow")
+            || s.contains("disk_slow")
+            || s.contains("quorum")
+            || s.contains("failover")
+            || s.contains("sub_quorum")
+            || s.contains("checksum")
+            || s.contains("bit_rot")
+            || s.contains("fault")
+            || s.contains("gray_failure")
+    };
+    let is_infra_subject = subject_lower.contains("node")
+        || subject_lower.contains("disk")
+        || subject_lower.contains("nvme")
+        || subject_lower.contains("quorum")
+        || subject_lower.contains("raft");
+    is_anomaly_keyword(&type_lower)
+        || (is_infra_subject && is_anomaly_keyword(&subject_lower))
+        || (is_infra_subject
+            && event
+                .data
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| is_anomaly_keyword(&s.to_ascii_lowercase())))
+}
 
 /// Handle to the background controller Event Bus subscriber loop.
 pub struct EventSubscriberHandle {
@@ -84,12 +124,50 @@ async fn process_outbox_batch(
             .subscriber_events_total
             .fetch_add(1, Ordering::Relaxed);
 
-        if matches!(
-            rec.event.severity,
-            EventSeverity::Warning | EventSeverity::Critical
-        ) {
+        if is_anomaly_event(&rec.event) {
             let alert = alert_from_cloud_event(&rec.event);
             let _ = service.ingest_alert(alert).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_routine_info_and_accepts_anomalies() {
+        let info_hb = CloudEvent::new(
+            "e1",
+            "ctrl",
+            "io.gamja.node.heartbeat",
+            1,
+            "node-01",
+            EventSeverity::Info,
+            serde_json::json!({ "summary": "routine heartbeat" }),
+        );
+        assert!(!is_anomaly_event(&info_hb));
+
+        let warn_disk = CloudEvent::new(
+            "e2",
+            "ctrl",
+            "io.gamja.disk.io_slow",
+            2,
+            "node-01",
+            EventSeverity::Warning,
+            serde_json::json!({ "summary": "nvme p99 spike" }),
+        );
+        assert!(is_anomaly_event(&warn_disk));
+
+        let info_quorum = CloudEvent::new(
+            "e3",
+            "ctrl",
+            "io.gamja.quorum.degraded",
+            3,
+            "rg-1",
+            EventSeverity::Info,
+            serde_json::json!({ "summary": "sub-quorum detected" }),
+        );
+        assert!(is_anomaly_event(&info_quorum));
     }
 }

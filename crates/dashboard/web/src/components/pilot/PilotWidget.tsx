@@ -1,11 +1,21 @@
 import * as React from 'react';
-import { Send, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, RefreshCw, Send, X } from 'lucide-react';
 import type { WorkspaceKind } from '@/components/layout/ConsoleShell';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { ApiError, askAutopilot } from '@/lib/api';
+import {
+  ApiError,
+  askAutopilot,
+  getAutopilotPrescriptions,
+  runAutopilotDecide,
+} from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { AutopilotContext, AutopilotStatus, Locale } from '@/lib/types';
+import type {
+  AutopilotContext,
+  AutopilotStatus,
+  DecisionPrescription,
+  Locale,
+} from '@/lib/types';
 import { cn } from '@/lib/utils';
 
 export interface PilotMessage {
@@ -33,6 +43,36 @@ export interface PilotWidgetProps {
   locale: Locale;
 }
 
+export function isAutopilotActive(status: AutopilotStatus | null): boolean {
+  if (!status || status.enabled === false) return false;
+  return Boolean(status.native_decision_enabled || status.configured || status.enabled);
+}
+
+function formatTierLabel(tier: string): string {
+  if (tier === 'tier0_read_only') return 'Tier 0';
+  if (tier === 'tier1_safe_autonomous') return 'Tier 1';
+  if (tier === 'tier2_human_approval_required') return 'Tier 2';
+  return tier;
+}
+
+function prescriptionStatusClass(status: string): string {
+  if (status === 'pending_approval') {
+    return 'border-[#fde68a] bg-[#fffbeb] text-[#92400e]';
+  }
+  if (
+    status === 'rolled_back' ||
+    status === 'failed' ||
+    status === 'denied_by_policy' ||
+    status === 'rejected'
+  ) {
+    return 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]';
+  }
+  if (status === 'executed' || status === 'approved') {
+    return 'border-[#d4d4d4] bg-[#f3f3f3] text-[#161616]';
+  }
+  return 'border-[#e7e7e7] bg-[#fafafa] text-[#595959]';
+}
+
 export function PilotWidget({
   workspace,
   isAdmin,
@@ -48,37 +88,90 @@ export function PilotWidget({
 }: PilotWidgetProps) {
   const [messages, setMessages] = React.useState<PilotMessage[]>([]);
   const [suggestedFromServer, setSuggestedFromServer] = React.useState<string[]>([]);
+  const [livePrescriptions, setLivePrescriptions] = React.useState<DecisionPrescription[] | null>(
+    null,
+  );
+  const [prescriptionsOpen, setPrescriptionsOpen] = React.useState(true);
   const [input, setInput] = React.useState('');
   const [busy, setBusy] = React.useState(false);
+  const [analyzing, setAnalyzing] = React.useState(false);
   const scrollEndRef = React.useRef<HTMLDivElement>(null);
+
+  const isConnectedAndConfigured = isAutopilotActive(autopilotStatus);
 
   React.useEffect(() => {
     scrollEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
   }, [messages, open]);
 
-  const isConnectedAndConfigured = Boolean(
-    autopilotStatus &&
-      (autopilotStatus.configured ?? autopilotStatus.enabled) &&
-      autopilotStatus.enabled !== false,
-  );
+  React.useEffect(() => {
+    if (!open || workspace !== 'admin' || !isAdmin || !isConnectedAndConfigured) return;
+    let canceled = false;
+    getAutopilotPrescriptions()
+      .then((res) => {
+        if (!canceled && Array.isArray(res?.prescriptions)) {
+          setLivePrescriptions(res.prescriptions);
+        }
+      })
+      .catch(() => {
+        // Keep status-provided prescriptions if endpoint is unavailable.
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [open, workspace, isAdmin, isConnectedAndConfigured]);
 
-  if (workspace !== 'admin' || !isAdmin || !isConnectedAndConfigured) {
+  if (workspace !== 'admin' || !isAdmin || !isConnectedAndConfigured || !autopilotStatus) {
     return null;
   }
 
-  const pendingCards = (autopilotStatus?.cards ?? []).filter((c) => c.status === 'pending');
-  const pendingCount = pendingCards.length;
+  const isLlmEnabled =
+    autopilotStatus.llm_enabled !== undefined
+      ? autopilotStatus.llm_enabled
+      : autopilotStatus.mode !== 'disabled' &&
+        autopilotStatus.mode !== 'native_only' &&
+        autopilotStatus.mode !== 'native' &&
+        Boolean(autopilotStatus.configured);
+
+  const modePillLabel = isLlmEnabled
+    ? t('autopilot.mode_hybrid', undefined, locale)
+    : t('autopilot.mode_native', undefined, locale);
+
+  const rawPrescriptions = livePrescriptions ?? autopilotStatus.prescriptions ?? [];
+  const activePrescriptions = [...rawPrescriptions].sort(
+    (a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0),
+  );
+  const visiblePrescriptions = activePrescriptions.slice(0, 6);
+
+  const pendingCards = (autopilotStatus.cards ?? []).filter((c) => c.status === 'pending');
+  const pendingCardIds = new Set(pendingCards.map((c) => c.card_id));
+  const extraPendingRx = activePrescriptions.filter(
+    (rx) =>
+      rx.status === 'pending_approval' &&
+      (!rx.approval_card_id || !pendingCardIds.has(rx.approval_card_id)),
+  ).length;
+  const pendingCount = pendingCards.length + extraPendingRx;
 
   const confirmVerb = locale === 'ko' ? '승인' : 'confirm';
+  const stripChipLabels = new Set<string>();
+  if (prescriptionsOpen) {
+    for (const rx of visiblePrescriptions) {
+      stripChipLabels.add(`Explain ${rx.prescription_id}`);
+      if (rx.approval_card_id && rx.status === 'pending_approval') {
+        stripChipLabels.add(`${confirmVerb} ${rx.approval_card_id}`);
+      }
+    }
+  }
+
   const suggestedChips = Array.from(
     new Set([
       ...(attachedTarget ? [`Inspect ${attachedTarget.id}`] : []),
       ...pendingCards.slice(0, 2).map((c) => `${confirmVerb} ${c.card_id}`),
+      ...visiblePrescriptions.slice(0, 1).map((rx) => `Explain ${rx.prescription_id}`),
       ...suggestedFromServer,
       'Diagnose high tail latency',
       'Check durability & scrub status',
     ]),
-  );
+  ).filter((chip) => !stripChipLabels.has(chip));
 
   async function sendPrompt(promptText: string) {
     const trimmed = promptText.trim();
@@ -96,7 +189,9 @@ export function PilotWidget({
     try {
       const reply = await askAutopilot(trimmed, csrfToken, attachedTarget);
       if (Array.isArray(reply.suggested_prompts)) {
-        setSuggestedFromServer(reply.suggested_prompts.filter((p) => typeof p === 'string' && p.trim().length > 0));
+        setSuggestedFromServer(
+          reply.suggested_prompts.filter((p) => typeof p === 'string' && p.trim().length > 0),
+        );
       }
       const assistantMsg: PilotMessage = {
         id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -109,6 +204,10 @@ export function PilotWidget({
         decisionStatus: reply.decision_status ?? null,
       };
       setMessages((prev) => [...prev, assistantMsg]);
+      const refreshed = await getAutopilotPrescriptions().catch(() => null);
+      if (Array.isArray(refreshed?.prescriptions)) {
+        setLivePrescriptions(refreshed.prescriptions);
+      }
       onAfterAction();
     } catch (err) {
       const errorText =
@@ -125,6 +224,67 @@ export function PilotWidget({
       ]);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleRunAnalyze() {
+    if (busy || analyzing) return;
+    setAnalyzing(true);
+    try {
+      const payload = attachedTarget
+        ? {
+            subject: attachedTarget.id,
+            kind: attachedTarget.kind,
+            severity: 'warning',
+            summary: attachedTarget.summary || `On-demand analysis for ${attachedTarget.id}`,
+          }
+        : {
+            severity: 'warning',
+            summary: `On-demand cluster decision analysis (${activeViewLabel})`,
+          };
+      const evalResult = await runAutopilotDecide(payload, csrfToken);
+      const refreshed = await getAutopilotPrescriptions().catch(() => null);
+      if (Array.isArray(refreshed?.prescriptions)) {
+        setLivePrescriptions(refreshed.prescriptions);
+      } else if (evalResult?.prescription) {
+        const created = evalResult.prescription;
+        setLivePrescriptions((prev) => {
+          const base = prev ?? autopilotStatus?.prescriptions ?? [];
+          const deduped = base.filter((item) => item.prescription_id !== created.prescription_id);
+          return [created, ...deduped];
+        });
+      }
+      if (evalResult?.prescription) {
+        const rx = evalResult.prescription;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            role: 'assistant',
+            text: `${rx.title} (${rx.prescription_id}) · ${rx.confidence_pct}% · ${rx.status}\n${rx.root_cause}\n${rx.recommended_action}`,
+            model: 'native-decision-engine',
+            auditSeq: rx.audit_seq,
+            decisionStatus: rx.status,
+          },
+        ]);
+      }
+      setPrescriptionsOpen(true);
+      onAfterAction();
+    } catch (err) {
+      const errorText =
+        err instanceof ApiError
+          ? `Native decision failed (${err.status}).`
+          : 'Native decision unavailable.';
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `de-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'assistant',
+          text: errorText,
+        },
+      ]);
+    } finally {
+      setAnalyzing(false);
     }
   }
 
@@ -163,19 +323,29 @@ export function PilotWidget({
       aria-label={t('autopilot.title', undefined, locale)}
       className="fixed right-3 bottom-3 z-40 flex h-[min(560px,calc(100vh-1.5rem))] w-[min(392px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-[#e7e7e7] bg-[#ffffff] text-[#161616] shadow-2xl"
     >
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[#2c2c2c] bg-[#151515] px-3.5 py-2.5 text-[#f5f5f5]">
-        <div className="flex min-w-0 items-center gap-2">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[#2c2c2c] bg-[#151515] px-3 py-2.5 text-[#f5f5f5]">
+        <div className="flex min-w-0 items-center gap-1.5">
           <img
             src="/console/assets/brand/mark-inverse.svg"
             alt=""
             className="h-4 w-4 shrink-0"
           />
-          <span className="text-xs font-semibold">Pilot</span>
-          <span className="truncate rounded-full border border-[#3a3a3a] bg-[#222222] px-2 py-0.5 text-[10px] font-medium text-[#d4d4d4]">
+          <span className="shrink-0 text-xs font-semibold">Pilot</span>
+          <span
+            className={cn(
+              'shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium',
+              isLlmEnabled
+                ? 'border-[#3a3a3a] bg-[#222222] text-[#f5f5f5]'
+                : 'border-[#4a4a4a] bg-[#2a2a2a] text-[#e5e5e5]',
+            )}
+          >
+            {modePillLabel}
+          </span>
+          <span className="max-w-[84px] truncate rounded-full border border-[#3a3a3a] bg-[#222222] px-2 py-0.5 text-[10px] font-medium text-[#d4d4d4]">
             {activeViewLabel}
           </span>
           {attachedTarget && (
-            <span className="inline-flex max-w-[140px] items-center gap-1 rounded-full border border-[#3a3a3a] bg-[#2c2c2c] px-2 py-0.5 font-mono-gamja text-[10px] text-[#f5f5f5]">
+            <span className="inline-flex max-w-[108px] items-center gap-1 rounded-full border border-[#3a3a3a] bg-[#2c2c2c] px-2 py-0.5 font-mono-gamja text-[10px] text-[#f5f5f5]">
               <span className="truncate">{attachedTarget.id}</span>
               <button
                 type="button"
@@ -189,15 +359,113 @@ export function PilotWidget({
           )}
         </div>
 
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            disabled={busy || analyzing}
+            onClick={() => void handleRunAnalyze()}
+            title={t('autopilot.run_native_decision', undefined, locale)}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-[#3a3a3a] bg-[#222222] px-2 text-[11px] font-medium text-[#f5f5f5] transition-gamja-fast hover:bg-[#2c2c2c] disabled:opacity-50"
+          >
+            <RefreshCw className={cn('h-3 w-3', analyzing && 'animate-spin')} />
+            <span>
+              {analyzing
+                ? t('autopilot.analyzing', undefined, locale)
+                : t('autopilot.analyze', undefined, locale)}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenChange(false)}
+            aria-label="Close Pilot"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[#b3b3b3] transition-gamja-fast hover:bg-[#222222] hover:text-[#f5f5f5]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </header>
+
+      <div className="shrink-0 border-b border-[#e7e7e7] bg-[#fafafa]">
         <button
           type="button"
-          onClick={() => onOpenChange(false)}
-          aria-label="Close Pilot"
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[#b3b3b3] transition-gamja-fast hover:bg-[#222222] hover:text-[#f5f5f5]"
+          onClick={() => setPrescriptionsOpen((prev) => !prev)}
+          aria-expanded={prescriptionsOpen}
+          className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[11px] font-semibold text-[#161616] transition-gamja-fast hover:bg-[#f3f3f3]"
         >
-          <X className="h-4 w-4" />
+          <span className="flex items-center gap-1.5">
+            <span>{t('autopilot.prescriptions', undefined, locale)}</span>
+            <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full border border-[#e7e7e7] bg-[#ffffff] px-1 font-mono-gamja text-[10px] font-medium text-[#595959] tabular-nums">
+              {activePrescriptions.length}
+            </span>
+          </span>
+          {prescriptionsOpen ? (
+            <ChevronUp className="h-3.5 w-3.5 text-[#595959]" />
+          ) : (
+            <ChevronDown className="h-3.5 w-3.5 text-[#595959]" />
+          )}
         </button>
-      </header>
+
+        {prescriptionsOpen && (
+          <div className="max-h-36 space-y-1.5 overflow-y-auto px-3 pb-2.5">
+            {visiblePrescriptions.length === 0 ? (
+              <p className="rounded-md border border-[#e7e7e7] bg-[#ffffff] px-2.5 py-1.5 text-[11px] text-[#595959]">
+                {t('autopilot.no_prescriptions', undefined, locale)}
+              </p>
+            ) : (
+              visiblePrescriptions.map((rx) => (
+                <div
+                  key={rx.prescription_id}
+                  className="rounded-lg border border-[#e7e7e7] bg-[#ffffff] px-2.5 py-2 text-[11px]"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="min-w-0 truncate font-medium text-[#161616]">
+                      {rx.title}
+                    </span>
+                    <span className="shrink-0 font-mono-gamja text-[10px] font-semibold text-[#161616] tabular-nums">
+                      {rx.confidence_pct}%
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-1 font-mono-gamja text-[10px] text-[#595959]">
+                    <span className="rounded border border-[#e7e7e7] bg-[#fafafa] px-1.5 py-0.5">
+                      {formatTierLabel(rx.tier)}
+                    </span>
+                    <span
+                      className={cn(
+                        'rounded border px-1.5 py-0.5',
+                        prescriptionStatusClass(rx.status),
+                      )}
+                    >
+                      {rx.status}
+                    </span>
+                    <span>{rx.prescription_id}</span>
+                    {rx.approval_card_id && <span>{rx.approval_card_id}</span>}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy || analyzing}
+                      onClick={() => void sendPrompt(`Explain ${rx.prescription_id}`)}
+                      className="rounded-full border border-[#e7e7e7] bg-[#fafafa] px-2 py-0.5 text-[10px] font-medium text-[#161616] transition-gamja-fast hover:border-[#d4d4d4] hover:bg-[#f3f3f3] disabled:opacity-50"
+                    >
+                      {`Explain ${rx.prescription_id}`}
+                    </button>
+                    {rx.approval_card_id && rx.status === 'pending_approval' && (
+                      <button
+                        type="button"
+                        disabled={busy || analyzing}
+                        onClick={() => void sendPrompt(`${confirmVerb} ${rx.approval_card_id}`)}
+                        className="rounded-full border border-[#161616] bg-[#161616] px-2 py-0.5 text-[10px] font-medium text-[#f5f5f5] transition-gamja-fast hover:bg-[#2c2c2c] disabled:opacity-50"
+                      >
+                        {`${confirmVerb} ${rx.approval_card_id}`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="flex-1 space-y-3 overflow-y-auto bg-[#fafafa] p-3.5">
         {messages.length === 0 ? (
@@ -240,7 +508,7 @@ export function PilotWidget({
             </div>
           ))
         )}
-        {busy && (
+        {(busy || analyzing) && (
           <div className="flex items-start">
             <div className="rounded-xl border border-[#e7e7e7] bg-[#ffffff] px-3 py-2 text-xs text-[#595959]">
               Analyzing cluster state...
@@ -256,7 +524,7 @@ export function PilotWidget({
             <button
               key={chip}
               type="button"
-              disabled={busy}
+              disabled={busy || analyzing}
               onClick={() => void sendPrompt(chip)}
               className="rounded-full border border-[#e7e7e7] bg-[#fafafa] px-2.5 py-1 text-[11px] font-medium text-[#161616] transition-gamja-fast hover:border-[#d4d4d4] hover:bg-[#f3f3f3] disabled:opacity-50"
             >
@@ -271,14 +539,14 @@ export function PilotWidget({
             onChange={(e) => setInput(e.target.value)}
             placeholder={t('autopilot.ask_placeholder', undefined, locale)}
             aria-label={t('autopilot.ask_submit', undefined, locale)}
-            disabled={busy}
+            disabled={busy || analyzing}
             className="min-w-0 flex-1 text-xs"
           />
           <Button
             type="submit"
             variant="primary"
             size="icon"
-            disabled={busy || !input.trim()}
+            disabled={busy || analyzing || !input.trim()}
             aria-label={t('autopilot.ask_submit', undefined, locale)}
           >
             <Send className="h-3.5 w-3.5" />

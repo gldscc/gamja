@@ -56,6 +56,52 @@ impl AutopilotControllerBackend {
         }))
     }
 
+    /// Capture a live `ClusterFeatureVector`-compatible metadata snapshot from `ControllerClient`.
+    pub fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
+        let Some(ctrl) = &self.controller else {
+            return ("default".to_owned(), serde_json::Value::Null);
+        };
+        let Ok(snap) = ctrl.cluster_snapshot() else {
+            return ("default".to_owned(), serde_json::Value::Null);
+        };
+        let agents: Vec<serde_json::Value> = snap
+            .agents
+            .iter()
+            .map(|a| {
+                let st = a.last_status.as_ref();
+                serde_json::json!({
+                    "node_id": a.node_id,
+                    "node_state": a.node_state,
+                    "committed_bytes": st.map(|s| s.disk.committed_bytes).unwrap_or(0),
+                    "capacity_bytes": st.map(|s| s.disk.capacity_bytes).unwrap_or(0),
+                    "mem_used_bytes": st.map(|s| s.memory.used_bytes).unwrap_or(0),
+                    "mem_budget_bytes": st.map(|s| s.memory.budget_bytes).unwrap_or(0),
+                })
+            })
+            .collect();
+        let groups: Vec<serde_json::Value> = snap
+            .replica_groups
+            .iter()
+            .map(|g| {
+                serde_json::json!({
+                    "group_id": g.group_id.to_string(),
+                    "sub_quorum_fail_closed": g.sub_quorum_fail_closed,
+                })
+            })
+            .collect();
+        let cluster = if snap.cluster_id.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            snap.cluster_id
+        };
+        let details = serde_json::json!({
+            "agents": agents,
+            "replica_groups": groups,
+            "quorum_size": snap.quorum_size,
+        });
+        (cluster, details)
+    }
+
     /// Synchronize live `in_flight_maintenance` flags from controller snapshot into
     /// `MaintenanceConflictGuard` so planned maintenance suppresses autonomous remediation.
     pub fn sync_maintenance_markers(

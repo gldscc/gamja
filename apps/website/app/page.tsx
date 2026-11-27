@@ -157,8 +157,9 @@ export default function Home() {
               <dd>
                 Control (<code>:7443</code> Raft, <code>k=32</code> tree, built-in CA) is isolated
                 from Data (<code>:7000</code> <code>GJRPC01</code> QUIC/TCP, <code>P0/P1/P2</code>{" "}
-                QoS). Gateways and <code>gamja-console</code> hold zero disk state or LLM keys and
-                restart without interrupting <code>gamja-agent</code>.
+                QoS). Gateways and the React 19 + shadcn/ui <code>gamja-console</code> (strict{" "}
+                <code>script-src &apos;self&apos;; style-src &apos;self&apos;</code> CSP) hold zero
+                disk state or LLM keys and restart without interrupting <code>gamja-agent</code>.
               </dd>
             </div>
             <div>
@@ -175,12 +176,13 @@ export default function Home() {
             <div>
               <dt>
                 <EngineArt concept="commit" />
-                OverlayWal RPO=0 + zero-knob ops
+                OverlayWal RPO=0 + 2-plane AI Ops
               </dt>
               <dd>
                 Writes flush body and approval proof before ACK, then checkpoint asynchronously.
-                Built-in <code>_gamja_ops</code>, CloudEvents webhooks, and optional{" "}
-                <code>gamja-autopilot</code> (<code>:8082</code>) isolate AI Ops and LLM egress.
+                Built-in <code>_gamja_ops</code>, CloudEvents hooks, and optional 2-plane{" "}
+                <code>gamja-autopilot</code> (<code>:8082</code>: pure-Rust Native Decision AI +
+                on-demand LLM Admin Pilot) isolate AI Ops and LLM egress.
               </dd>
             </div>
           </dl>

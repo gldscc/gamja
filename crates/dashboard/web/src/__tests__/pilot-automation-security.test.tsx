@@ -8,13 +8,20 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { AutomationView } from '@/views/admin/AutomationView';
 import { SecurityView } from '@/views/admin/SecurityView';
-import { CONFIGURED_AUTOPILOT_STATUS, FULL_CLUSTER_SNAPSHOT } from './fixtures';
+import {
+  CONFIGURED_AUTOPILOT_STATUS,
+  FULL_CLUSTER_SNAPSHOT,
+  NATIVE_ONLY_AUTOPILOT_STATUS,
+  SAMPLE_PRESCRIPTIONS,
+} from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
   return {
     ...actual,
     askAutopilot: vi.fn(),
+    getAutopilotPrescriptions: vi.fn(),
+    runAutopilotDecide: vi.fn(),
     getHooks: vi.fn(),
     upsertHook: vi.fn(),
     testHook: vi.fn(),
@@ -59,12 +66,22 @@ describe('Admin-only pure conversational PilotWidget', () => {
     );
     expect(r1.container.childNodes.length).toBe(0);
 
+    const r1b = render(
+      <PilotWidget
+        {...commonProps}
+        workspace="user"
+        isAdmin
+        autopilotStatus={NATIVE_ONLY_AUTOPILOT_STATUS}
+      />,
+    );
+    expect(r1b.container.childNodes.length).toBe(0);
+
     const r2 = render(
       <PilotWidget
         {...commonProps}
         workspace="admin"
         isAdmin={false}
-        autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
+        autopilotStatus={NATIVE_ONLY_AUTOPILOT_STATUS}
       />,
     );
     expect(r2.container.childNodes.length).toBe(0);
@@ -84,14 +101,23 @@ describe('Admin-only pure conversational PilotWidget', () => {
         {...commonProps}
         workspace="admin"
         isAdmin
-        autopilotStatus={{ ...CONFIGURED_AUTOPILOT_STATUS, configured: false, enabled: false }}
+        autopilotStatus={{
+          ...CONFIGURED_AUTOPILOT_STATUS,
+          configured: false,
+          native_decision_enabled: false,
+          enabled: false,
+        }}
       />,
     );
     expect(r4.container.childNodes.length).toBe(0);
   });
 
-  it('opens 392x560 panel, displays DetailSheet target badge, sends confirm/승인 with 0 buttons inside bubbles & shows BLAKE3 #seq', async () => {
+  it('opens 392x560 panel in Hybrid mode, renders Active Prescriptions, sends confirm/승인 with 0 buttons inside bubbles & shows BLAKE3 #seq', async () => {
     const user = userEvent.setup();
+    vi.mocked(api.getAutopilotPrescriptions).mockResolvedValue({
+      prescriptions: SAMPLE_PRESCRIPTIONS,
+      total: SAMPLE_PRESCRIPTIONS.length,
+    });
     vi.mocked(api.askAutopilot).mockResolvedValue({
       configured: true,
       mode: 'enabled',
@@ -130,8 +156,11 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(panel.className).toContain('w-[min(392px,calc(100vw-1.5rem))]');
     expect(panel.className).toContain('h-[min(560px,calc(100vh-1.5rem))]');
     expect(within(panel).getByText('device-00')).toBeInTheDocument();
+    expect(within(panel).getByText('하이브리드')).toBeInTheDocument();
+    expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
+    expect(within(panel).getByText('92%')).toBeInTheDocument();
 
-    // Suggested prompt chip for KO pending card: "승인 card-001"
+    // Suggested/prescription chip for KO pending card: "승인 card-001"
     const koChip = within(panel).getByRole('button', { name: '승인 card-001' });
     await user.click(koChip);
 
@@ -155,6 +184,114 @@ describe('Admin-only pure conversational PilotWidget', () => {
     const input = within(panel).getByPlaceholderText(/클러스터 상태/);
     await user.type(input, 'confirm card-001{enter}');
     await waitFor(() => expect(api.askAutopilot).toHaveBeenCalledTimes(2));
+  });
+
+  it('stays enabled in Native Prescription mode (llm_enabled: false), supports Explain/confirm chips & Analyze trigger', async () => {
+    const user = userEvent.setup();
+    const onAfterAction = vi.fn();
+    const newRx = {
+      prescription_id: 'rx-003',
+      incident_id: 'inc-3',
+      rule_id: 'rule-tail-latency',
+      title: 'Inspect high p99 tail latency',
+      root_cause: 'NVMe queue depth saturation on node-1',
+      confidence_pct: 95,
+      tier: 'tier0_read_only',
+      recommended_action: 'Inspect micro-store latency histogram',
+      rollback_hint: 'Read-only diagnostic',
+      status: 'advisory',
+      audit_seq: 19,
+      created_at_ms: 1_700_000_200_000,
+    };
+
+    vi.mocked(api.getAutopilotPrescriptions)
+      .mockResolvedValueOnce({
+        prescriptions: SAMPLE_PRESCRIPTIONS,
+        total: SAMPLE_PRESCRIPTIONS.length,
+      })
+      .mockResolvedValueOnce({
+        prescriptions: SAMPLE_PRESCRIPTIONS,
+        total: SAMPLE_PRESCRIPTIONS.length,
+      })
+      .mockResolvedValueOnce({
+        prescriptions: SAMPLE_PRESCRIPTIONS,
+        total: SAMPLE_PRESCRIPTIONS.length,
+      })
+      .mockResolvedValueOnce({
+        prescriptions: [newRx, ...SAMPLE_PRESCRIPTIONS],
+        total: 3,
+      });
+
+    vi.mocked(api.askAutopilot).mockResolvedValue({
+      configured: true,
+      mode: 'native_only',
+      answer: 'rx-001 recommends decommissioning node-2 due to SMART errors (confidence 92%).',
+      model_used: 'native-decision-fallback',
+      escalated_to_deep: false,
+      steps_taken: 0,
+      audit_seq: 12,
+      decision_status: 'pending_approval',
+    });
+
+    vi.mocked(api.runAutopilotDecide).mockResolvedValue({
+      prescription: newRx,
+      executed_tier1: [],
+      blocked_cards: [],
+      suppressed_by_maintenance: false,
+    });
+
+    render(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={NATIVE_ONLY_AUTOPILOT_STATUS}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    expect(within(panel).getByText('Native')).toBeInTheDocument();
+    expect(within(panel).getByText('Active Prescriptions')).toBeInTheDocument();
+    expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
+    expect(within(panel).getByText('Tier 2')).toBeInTheDocument();
+    expect(within(panel).getByText('pending_approval')).toBeInTheDocument();
+
+    // Explain <prescription_id> chip
+    await user.click(within(panel).getByRole('button', { name: 'Explain rx-001' }));
+    await waitFor(() =>
+      expect(api.askAutopilot).toHaveBeenCalledWith('Explain rx-001', 'csrf-admin', null),
+    );
+    const explainBubble = await within(panel).findByText(/rx-001 recommends decommissioning/);
+    expect(explainBubble.querySelectorAll('button')).toHaveLength(0);
+
+    // Confirm <card_id> chip
+    await user.click(within(panel).getByRole('button', { name: 'confirm card-001' }));
+    await waitFor(() =>
+      expect(api.askAutopilot).toHaveBeenCalledWith('confirm card-001', 'csrf-admin', null),
+    );
+
+    // Analyze button -> POST /console/api/autopilot/decide & refresh prescriptions
+    await user.click(within(panel).getByRole('button', { name: 'Analyze' }));
+    await waitFor(() =>
+      expect(api.runAutopilotDecide).toHaveBeenCalledWith(
+        expect.objectContaining({ severity: 'warning' }),
+        'csrf-admin',
+      ),
+    );
+    expect(await within(panel).findByText('Inspect high p99 tail latency')).toBeInTheDocument();
+    expect(within(panel).getByText('95%')).toBeInTheDocument();
+    expect(onAfterAction).toHaveBeenCalled();
+
+    // Zero <button> elements inside any chat bubble
+    const decideBubble = within(panel).getByText(/Inspect high p99 tail latency \(rx-003\)/);
+    expect(decideBubble.querySelectorAll('button')).toHaveLength(0);
   });
 });
 
