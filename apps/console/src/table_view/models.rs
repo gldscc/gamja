@@ -2,8 +2,9 @@
 
 use crate::encode_hex;
 use contracts::table::{
-    DistanceMetric, PartitionDirectorySnapshot, Projection, QuantizationKind, TableMetricsSnapshot,
-    TableSchema,
+    DistanceMetric, MultiVectorIndexSpec, PartitionDirectorySnapshot, PayloadFieldType,
+    PayloadIndexSpec, Projection, QuantizationKind, SparseIndexSpec, SparseMetric,
+    SparseTokenizerMode, TableMetricsSnapshot, TableSchema,
 };
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +66,34 @@ pub struct TableVectorIndexView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSparseIndexView {
+    pub name: String,
+    pub attribute: String,
+    pub metric: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k1_millis: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_millis: Option<u16>,
+    pub tokenizer: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TablePayloadIndexView {
+    pub name: String,
+    pub attribute: String,
+    pub field_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableMultiVectorIndexView {
+    pub name: String,
+    pub attribute: String,
+    pub dimensions: u16,
+    pub metric: String,
+    pub compression: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TablePartitionView {
     pub partition_id: u64,
     pub group_id: String,
@@ -98,6 +127,12 @@ pub struct TableOverviewView {
     pub secondary_indexes: Vec<TableSecondaryIndexView>,
     #[serde(default)]
     pub vector_indexes: Vec<TableVectorIndexView>,
+    #[serde(default)]
+    pub sparse_indexes: Vec<TableSparseIndexView>,
+    #[serde(default)]
+    pub payload_indexes: Vec<TablePayloadIndexView>,
+    #[serde(default)]
+    pub multi_vector_indexes: Vec<TableMultiVectorIndexView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_attr: Option<String>,
     pub ttl_enabled: bool,
@@ -158,6 +193,22 @@ pub(super) fn build_table_view(
         })
         .collect();
 
+    let sparse_indexes = schema
+        .sparse_indexes
+        .iter()
+        .map(build_sparse_index_view)
+        .collect();
+    let payload_indexes = schema
+        .payload_indexes
+        .iter()
+        .map(build_payload_index_view)
+        .collect();
+    let multi_vector_indexes = schema
+        .multi_vector_indexes
+        .iter()
+        .map(build_multi_vector_index_view)
+        .collect();
+
     let (directory_epoch, partition_count, partitions) = match dir {
         Some(d) => {
             let count = d.partitions.len();
@@ -206,6 +257,9 @@ pub(super) fn build_table_view(
         gsi_count: schema.gsis.len(),
         secondary_indexes,
         vector_indexes,
+        sparse_indexes,
+        payload_indexes,
+        multi_vector_indexes,
         ttl_attr: schema.ttl.as_ref().map(|t| t.attr_name.clone()),
         ttl_enabled: schema.ttl.as_ref().is_some_and(|t| t.enabled),
         read_capacity_units: schema.throughput.read_capacity_units,
@@ -240,5 +294,51 @@ fn format_quantization(q: QuantizationKind) -> &'static str {
         QuantizationKind::Float16 => "Float16",
         QuantizationKind::Int8Scalar => "Int8Scalar",
         QuantizationKind::RaBitQ4 => "RaBitQ4",
+    }
+}
+
+fn build_sparse_index_view(s: &SparseIndexSpec) -> TableSparseIndexView {
+    let (metric, k1_millis, b_millis) = match s.metric {
+        SparseMetric::Bm25 {
+            k1_millis,
+            b_millis,
+        } => ("BM25".to_owned(), Some(k1_millis), Some(b_millis)),
+        SparseMetric::DotProduct => ("DotProduct".to_owned(), None, None),
+    };
+    let tokenizer = match s.tokenizer {
+        SparseTokenizerMode::UnicodeWordCjk2Gram => "UnicodeWordCjk2Gram",
+        SparseTokenizerMode::PreTokenizedSparse => "PreTokenizedSparse",
+    };
+    TableSparseIndexView {
+        name: s.name.clone(),
+        attribute: s.attribute.clone(),
+        metric,
+        k1_millis,
+        b_millis,
+        tokenizer: tokenizer.to_owned(),
+    }
+}
+
+fn build_payload_index_view(p: &PayloadIndexSpec) -> TablePayloadIndexView {
+    let field_type = match p.field_type {
+        PayloadFieldType::Keyword => "Keyword",
+        PayloadFieldType::Numeric => "Numeric",
+        PayloadFieldType::Bool => "Bool",
+        PayloadFieldType::TagSet => "TagSet",
+    };
+    TablePayloadIndexView {
+        name: p.name.clone(),
+        attribute: p.attribute.clone(),
+        field_type: field_type.to_owned(),
+    }
+}
+
+fn build_multi_vector_index_view(m: &MultiVectorIndexSpec) -> TableMultiVectorIndexView {
+    TableMultiVectorIndexView {
+        name: m.name.clone(),
+        attribute: m.attribute.clone(),
+        dimensions: m.dimensions,
+        metric: format_metric(m.metric).to_owned(),
+        compression: format_quantization(m.compression).to_owned(),
     }
 }

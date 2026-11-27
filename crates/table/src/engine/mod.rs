@@ -2,9 +2,15 @@
 
 pub mod codec;
 pub mod codec_tx_cdc;
+pub mod hybrid_cache;
+pub mod hybrid_codec;
+pub mod hybrid_proj;
+pub mod hybrid_search;
 pub mod pipeline;
 pub mod projection;
 pub mod scanner;
+pub mod sparse_ops;
+pub mod sparse_tiering;
 pub mod split;
 pub mod store_io;
 pub mod tx_2pc;
@@ -15,8 +21,9 @@ pub mod write_tx;
 use crate::{
     engine::{
         codec::TableCounters,
+        hybrid_cache::{MultiVectorIndexCache, PayloadIndexCache, SparseIndexCache},
         vector_tiering::{
-            AtomicVectorPerfMetrics, ColdPostingCache, ColdVectorTierPort,
+            AtomicVectorPerfMetrics, ColdPostingCache, ColdSparseCache, ColdVectorTierPort,
             DEFAULT_COLD_CACHE_BYTES, VectorPerfMetricsSnapshot,
         },
     },
@@ -26,7 +33,8 @@ use crate::{
 use contracts::table::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    GetItemReq, GetItemResp, PartitionId, PollCdcReq, PollCdcResp, PrepareTransactReq,
+    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
+    MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp, PrepareTransactReq,
     PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
     StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
     TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
@@ -144,8 +152,12 @@ pub struct TableEngine {
     names: Arc<RwLock<BTreeMap<String, TableId>>>,
     ops: Arc<RwLock<BTreeMap<TableId, Arc<AtomicTableOps>>>>,
     pub(crate) spfresh_indexes: SpfreshIndexCache,
+    pub(crate) payload_indexes: PayloadIndexCache,
+    pub(crate) sparse_indexes: SparseIndexCache,
+    pub(crate) multivec_indexes: MultiVectorIndexCache,
     pub(crate) cold_tier: Option<Arc<dyn ColdVectorTierPort>>,
     pub(crate) cold_cache: Arc<ColdPostingCache>,
+    pub(crate) cold_sparse_cache: Arc<ColdSparseCache>,
     pub(crate) vector_perf: Arc<AtomicVectorPerfMetrics>,
 }
 
@@ -169,8 +181,12 @@ impl TableEngine {
             names: Arc::new(RwLock::new(BTreeMap::new())),
             ops: Arc::new(RwLock::new(BTreeMap::new())),
             spfresh_indexes: Arc::new(RwLock::new(BTreeMap::new())),
+            payload_indexes: Arc::new(RwLock::new(BTreeMap::new())),
+            sparse_indexes: Arc::new(RwLock::new(BTreeMap::new())),
+            multivec_indexes: Arc::new(RwLock::new(BTreeMap::new())),
             cold_tier: None,
             cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),
+            cold_sparse_cache: Arc::new(ColdSparseCache::new(DEFAULT_COLD_CACHE_BYTES)),
             vector_perf: Arc::new(AtomicVectorPerfMetrics::default()),
         }
     }
@@ -184,6 +200,7 @@ impl TableEngine {
     /// Configures the byte budget for the bounded S3-FIFO Cold Tier 2 posting cache.
     pub fn with_cold_cache_bytes(mut self, max_bytes: usize) -> Self {
         self.cold_cache = Arc::new(ColdPostingCache::new(max_bytes));
+        self.cold_sparse_cache = Arc::new(ColdSparseCache::new(max_bytes));
         self
     }
 
@@ -289,6 +306,8 @@ impl TableEngine {
             let prefix = keys::table_prefix(table_id)?;
             let vec_ext_prefix = keys::vec_list_extent_table_prefix(table_id)?;
             let raw_ext_prefix = keys::vec_raw_extent_table_prefix(table_id)?;
+            let sparse_ext_prefix = keys::sparse_extent_table_prefix(table_id)?;
+            let mv_ext_prefix = keys::mv_extent_table_prefix(table_id)?;
             let mut data_keys = Vec::new();
             let mut deleted_extent_bytes = 0u64;
             store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |k, _v| {
@@ -297,7 +316,12 @@ impl TableEngine {
                 }
                 Ok(true)
             })?;
-            for ext_pfx in [&vec_ext_prefix, &raw_ext_prefix] {
+            for ext_pfx in [
+                &vec_ext_prefix,
+                &raw_ext_prefix,
+                &sparse_ext_prefix,
+                &mv_ext_prefix,
+            ] {
                 store_io::scan_snapshot_prefix(&snap, ext_pfx, None, true, |k, v| {
                     if let Ok(ext) = volume::extent::ExtentRef::decode(v) {
                         deleted_extent_bytes =
@@ -348,7 +372,15 @@ impl TableEngine {
         self.spfresh_indexes
             .write()
             .retain(|&(tid, _), _| tid != table_id);
+        self.payload_indexes.write().remove(&table_id);
+        self.sparse_indexes
+            .write()
+            .retain(|&(tid, _), _| tid != table_id);
+        self.multivec_indexes
+            .write()
+            .retain(|&(tid, _), _| tid != table_id);
         self.cold_cache.invalidate_table(table_id);
+        self.cold_sparse_cache.invalidate_table(table_id);
         Ok(())
     }
 
@@ -520,6 +552,14 @@ impl VectorSearchPort for TableEngine {
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
         req.validate()?;
         SpfreshMaintainer::new(self).maintain_once(req.table_id, &req.index_name)
+    }
+
+    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
+        self.hybrid_query_impl(req)
+    }
+
+    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        self.multi_vector_query_impl(req)
     }
 }
 

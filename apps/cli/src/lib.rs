@@ -45,7 +45,7 @@ Cluster & Node Administration:
   gamja gc <node-id> [--dry-run] [--timeout-ms <ms>]
   gamja placement policy [policy-id]
   gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]
-  gamja table <list|describe|split-partition|compact-vectors> ...
+  gamja table <list|describe|split-partition|compact-vectors|vector> ...
   gamja probe <http://127.0.0.1:9090/readyz|livez>
 
 Operability, Observability & Lifecycle:

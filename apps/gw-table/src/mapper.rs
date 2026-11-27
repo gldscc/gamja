@@ -14,7 +14,8 @@ use crate::{
     error::{DynamoError, DynamoErrorMapper},
     gateway::gateway_backend::is_partition_retryable_error,
     vector_http::{
-        VectorGatewayBackend, handle_target_compact_vectors, handle_target_query_vectors,
+        VectorGatewayBackend, handle_target_compact_vectors, handle_target_hybrid_search,
+        handle_target_multivec_search, handle_target_query_vectors,
     },
 };
 use contracts::table::{
@@ -62,6 +63,12 @@ pub fn inspect_target_auth(target: &str, body: &Value) -> Result<TargetAuthMeta,
         "DynamoDB_20120810.TransactWriteItems" => ("dynamodb:TransactWriteItems", true),
         "GamjaVector_20260101.QueryVectors" => ("gamjavector:QueryVectors", false),
         "GamjaVector_20260101.CompactVectors" => ("gamjavector:CompactVectors", true),
+        "GamjaVector_20260101.HybridSearch" | "GamjaVector_20250101.HybridSearch" => {
+            ("gamjavector:HybridSearch", false)
+        }
+        "GamjaVector_20260101.MultiVectorSearch" | "GamjaVector_20250101.MultiVectorSearch" => {
+            ("gamjavector:MultiVectorSearch", false)
+        }
         other => {
             return Err(DynamoError::validation(format!(
                 "unsupported X-Amz-Target '{other}'"
@@ -141,6 +148,12 @@ pub fn dispatch_target(
         }
         "GamjaVector_20260101.CompactVectors" => {
             handle_target_compact_vectors(body, executor, vector_backend)
+        }
+        "GamjaVector_20260101.HybridSearch" | "GamjaVector_20250101.HybridSearch" => {
+            handle_target_hybrid_search(body, executor, vector_backend, admission)
+        }
+        "GamjaVector_20260101.MultiVectorSearch" | "GamjaVector_20250101.MultiVectorSearch" => {
+            handle_target_multivec_search(body, executor, vector_backend, admission)
         }
         other => Err(DynamoError::validation(format!(
             "unsupported X-Amz-Target '{other}'"

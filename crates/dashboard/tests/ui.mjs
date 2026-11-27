@@ -2162,6 +2162,31 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
             nlist: 16,
           },
         ],
+        sparse_indexes: [
+          {
+            name: 'bm25_body',
+            attribute: 'body_text',
+            metric: 'BM25',
+            k1_millis: 1200,
+            b_millis: 750,
+            tokenizer: 'UnicodeWordCjk2Gram',
+          },
+        ],
+        payload_indexes: [
+          { name: 'pl_tenant', attribute: 'tenant', field_type: 'Keyword' },
+          { name: 'pl_score', attribute: 'rank_num', field_type: 'Numeric' },
+          { name: 'pl_active', attribute: 'is_active', field_type: 'Bool' },
+          { name: 'pl_tags', attribute: 'tags', field_type: 'TagSet' },
+        ],
+        multi_vector_indexes: [
+          {
+            name: 'mv_colbert',
+            attribute: 'tok_embs',
+            dimensions: 128,
+            metric: 'Dot',
+            compression: 'RaBitQ4',
+          },
+        ],
         ttl_attr: 'expires_at',
         ttl_enabled: true,
         read_capacity_units: 100,
@@ -2204,6 +2229,9 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
         gsi_count: 0,
         secondary_indexes: [],
         vector_indexes: [],
+        sparse_indexes: [],
+        payload_indexes: [],
+        multi_vector_indexes: [],
         ttl_attr: null,
         ttl_enabled: false,
         read_capacity_units: 0,
@@ -2253,6 +2281,66 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
   assert(html.includes('data-cluster-op="table_split_partition"'));
   assert(html.includes('data-cluster-op="table_compact_vectors"'));
   assert(html.includes('data-pagination="Tables"'));
+  assert(html.includes('id="table-query-workbench"'));
+  assert(html.includes('Sparse BM25 / SPLADE indexes'));
+  assert(html.includes('BM25 (k1=1.20, b=0.75)'));
+  assert(html.includes('Payload inverted indexes'));
+  assert(html.includes('Keyword') && html.includes('Numeric') && html.includes('Bool') && html.includes('TagSet'));
+  assert(html.includes('Multi-vector (MaxSim) indexes'));
+  assert(html.includes('RaBitQ4'));
+  assert(html.includes('bm25') && html.includes('payload') && html.includes('maxsim'));
+
+  const sparseFiltered = tablesPanel(clusterSnapshot, { tableFilter: 'sparse' });
+  assert(sparseFiltered.includes('data-select-table="embeddings-&lt;script&gt;x&lt;/script&gt;"'));
+  assert(!sparseFiltered.includes('data-select-table="plain-kv"'));
+
+  const mvFiltered = tablesPanel(clusterSnapshot, { tableFilter: 'multivec' });
+  assert(mvFiltered.includes('data-select-table="embeddings-&lt;script&gt;x&lt;/script&gt;"'));
+  assert(!mvFiltered.includes('data-select-table="plain-kv"'));
+
+  const wbPreFilterHtml = tablesPanel(clusterSnapshot, {
+    workbenchMode: 'hybrid',
+    workbenchResult: {
+      table: 'embeddings',
+      table_id: 1,
+      plan: {
+        execution_path: 'PayloadPreFilterExact',
+        estimated_candidates: 42,
+        selectivity_bps: 75,
+      },
+      items: [
+        {
+          key: { pk: { String: 'doc-<script>1</script>' }, sk: { Number: '7' } },
+          score: 0.0328,
+          dense_rank: 1,
+          sparse_rank: 2,
+          item: { tenant: { S: 'acme' }, title: { S: 'nvme <img src=x>' } },
+        },
+      ],
+    },
+  });
+  assert(wbPreFilterHtml.includes('id="workbench-plan-info"'));
+  assert(wbPreFilterHtml.includes('PreFilterExact'));
+  assert(wbPreFilterHtml.includes('0.75% (75 bps)'));
+  assert(wbPreFilterHtml.includes('doc-&lt;script&gt;1&lt;/script&gt;'));
+  assert(!wbPreFilterHtml.includes('<script>1</script>'));
+  assert(wbPreFilterHtml.includes('#1') && wbPreFilterHtml.includes('#2'));
+
+  const wbPostFilterHtml = tablesPanel(clusterSnapshot, {
+    workbenchMode: 'multivec',
+    workbenchResult: {
+      table: 'embeddings',
+      table_id: 1,
+      plan: {
+        execution_path: 'PostFilterIvfBitmap',
+        estimated_candidates: 1200,
+        selectivity_bps: 4200,
+      },
+      items: [],
+    },
+  });
+  assert(wbPostFilterHtml.includes('PostFilterIvfBitmap'));
+  assert(wbPostFilterHtml.includes('42.00% (4,200 bps)'));
 
   const filteredHtml = tablesPanel(clusterSnapshot, { tableFilter: 'ttl' });
   assert(filteredHtml.includes('data-select-table="embeddings-&lt;script&gt;x&lt;/script&gt;"'));
@@ -2289,7 +2377,16 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
 
   setLocale('ko');
   try {
-    const koHtml = tablesPanel(clusterSnapshot);
+    const koHtml = tablesPanel(clusterSnapshot, {
+      workbenchResult: {
+        plan: {
+          execution_path: 'PayloadPreFilterExact',
+          estimated_candidates: 10,
+          selectivity_bps: 50,
+        },
+        items: [],
+      },
+    });
     assert(koHtml.includes('테이블 및 벡터 엔진'));
     assert(koHtml.includes('파티션 분할'));
     assert(koHtml.includes('벡터 컴팩션'));
@@ -2299,6 +2396,13 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
     assert(koHtml.includes('콜드 LRC 세그먼트 / 범위 읽기'));
     assert(koHtml.includes('콜드 캐시 적중 / 미스'));
     assert(koHtml.includes('RaBitQ4 FastScan 질의'));
+    assert(koHtml.includes('희소 BM25 / SPLADE 인덱스'));
+    assert(koHtml.includes('페이로드 역색인'));
+    assert(koHtml.includes('다중 벡터 (MaxSim) 인덱스'));
+    assert(koHtml.includes('벡터 및 하이브리드 질의 워크벤치'));
+    assert(koHtml.includes('실행 경로'));
+    assert(koHtml.includes('예상 후보 수'));
+    assert(koHtml.includes('PreFilterExact (페이로드 비트맵 &lt;1% 정밀 스캔)'));
   } finally {
     setLocale('en');
   }

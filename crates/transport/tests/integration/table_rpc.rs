@@ -6,15 +6,19 @@ use contracts::{
         AbortTransactReq, AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
         BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq, BatchWriteResp,
         BatchWriteTableOps, CdcEventKind, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
-        DeleteItemReq, DeleteItemResp, DistanceMetric, GetItemReq, GetItemResp, Item, KeyAttribute,
-        KeyCondition, KeyScalar, KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot,
-        PartitionId, PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq,
-        PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp, QuantizationKind,
-        QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, StreamConsumerPort, TableId,
-        TableKey, TableMetricsSnapshot, TableName, TablePort, TableSchema, TableStreamRecord,
-        TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateExpr,
-        UpdateItemReq, UpdateItemResp, VectorIndexSpec, VectorQueryReq, VectorQueryResp,
-        VectorSearchHit, VectorSearchPort,
+        DeleteItemReq, DeleteItemResp, DistanceMetric, ExecutionPath, FusionStrategy, GetItemReq,
+        GetItemResp, HybridQueryReq, HybridQueryResp, HybridScoredItem, Item, KeyAttribute,
+        KeyCondition, KeyScalar, KeySchema, MultiVectorIndexSpec, MultiVectorQueryReq,
+        MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, PayloadFieldType, PayloadIndexSpec, PayloadPredicate, PayloadValue,
+        PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput,
+        PutItemReq, PutItemResp, QuantizationKind, QueryPlanInfo, QueryReq, QueryResp,
+        ReturnValues, ScanReq, ScanResp, ScoredTableItem, SparseIndexSpec, SparseMetric,
+        SparseTokenizerMode, StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot,
+        TableName, TablePort, TableSchema, TableStreamRecord, TransactId, TransactWriteAction,
+        TransactWriteReq, TransactWriteResp, UpdateExpr, UpdateItemReq, UpdateItemResp,
+        VectorCompression, VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchHit,
+        VectorSearchPort,
     },
 };
 use model::{Error, Result, io::Class};
@@ -97,6 +101,27 @@ fn sample_schema(table_id: TableId, name: &str) -> TableSchema {
             metric: DistanceMetric::Cosine,
             quantization: QuantizationKind::Int8Scalar,
             nlist: 4,
+        }],
+        sparse_indexes: vec![SparseIndexSpec {
+            name: "bm25_idx".into(),
+            attribute: "body".into(),
+            metric: SparseMetric::Bm25 {
+                k1_millis: 1200,
+                b_millis: 750,
+            },
+            tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+        }],
+        payload_indexes: vec![PayloadIndexSpec {
+            name: "tag_idx".into(),
+            attribute: "tags".into(),
+            field_type: PayloadFieldType::TagSet,
+        }],
+        multi_vector_indexes: vec![MultiVectorIndexSpec {
+            name: "mv_idx".into(),
+            attribute: "tokens".into(),
+            dimensions: 4,
+            metric: DistanceMetric::Dot,
+            compression: VectorCompression::RaBitQ4,
         }],
         ttl: None,
         throughput: ProvisionedThroughput::default(),
@@ -352,6 +377,40 @@ impl VectorSearchPort for MockTableBackend {
         Ok(CompactVectorsResp {
             compacted_vectors: 42,
             segment_bytes: 8192,
+        })
+    }
+
+    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(HybridQueryResp {
+            items: vec![HybridScoredItem {
+                key: sample_key("pk-1", "sk-1"),
+                item: Some(sample_item("pk-1", "sk-1", "hybrid")),
+                score: 0.88,
+                dense_rank: Some(1),
+                sparse_rank: Some(2),
+            }],
+            plan: req.explain.then_some(QueryPlanInfo {
+                execution_path: ExecutionPath::HybridRrf,
+                estimated_candidates: 32,
+                selectivity_bps: 450,
+            }),
+        })
+    }
+
+    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(MultiVectorQueryResp {
+            items: vec![ScoredTableItem {
+                key: sample_key("pk-1", "sk-1"),
+                item: Some(sample_item("pk-1", "sk-1", "multivec")),
+                score: 1.75,
+            }],
+            plan: req.explain.then_some(QueryPlanInfo {
+                execution_path: ExecutionPath::MultiVectorMaxSim,
+                estimated_candidates: 16,
+                selectivity_bps: 10_000,
+            }),
         })
     }
 }
@@ -676,6 +735,47 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics_roundtrip() -> Result<()> {
     assert_eq!(vq.hits.len(), 1);
     assert_eq!(vq.probed_lists, 3);
 
+    let hq = gw.hybrid_query(&HybridQueryReq {
+        table_id: TableId(1),
+        dense_index: Some("emb_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("rust nvme".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: Some(PayloadPredicate::TagContainsAny {
+            attribute: "tags".into(),
+            tags: vec!["rust".into()],
+        }),
+        top_k: 5,
+        nprobe: Some(3),
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: true,
+    })?;
+    assert_eq!(hq.items.len(), 1);
+    assert_eq!(hq.plan.unwrap().execution_path, ExecutionPath::HybridRrf);
+
+    let mvq = gw.multi_vector_query(&MultiVectorQueryReq {
+        table_id: TableId(1),
+        index_name: "mv_idx".into(),
+        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        payload_filter: Some(PayloadPredicate::Eq {
+            attribute: "tags".into(),
+            value: PayloadValue::Keyword("rust".into()),
+        }),
+        top_k: 5,
+        consistent_read: false,
+        include_item: true,
+        explain: true,
+    })?;
+    assert_eq!(mvq.items.len(), 1);
+    assert_eq!(
+        mvq.plan.unwrap().execution_path,
+        ExecutionPath::MultiVectorMaxSim
+    );
+
     let cdc = gw.poll_cdc(&PollCdcReq {
         table_id: TableId(1),
         partition_id: PartitionId(1),
@@ -816,7 +916,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics_roundtrip() -> Result<()> {
     assert!(body.contains("gamja_table_op_latency_seconds_count"));
     assert!(body.contains("gamja_table_items 15"));
     assert!(body.contains("gamja_table_partition_splits_total 1"));
-    assert!(body.contains("gamja_vector_queries_total 1"));
+    assert!(body.contains("gamja_vector_queries_total 3"));
     assert!(body.contains("gamja_vector_recall_ratio 0.950000"));
     assert!(body.contains("gamja_vector_oversample_factor 4"));
     assert!(body.contains("gamja_vector_nprobe 3"));

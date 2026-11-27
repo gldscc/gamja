@@ -62,6 +62,9 @@ fn sample_schema(name: &str, id: u64, rcu: u64, wcu: u64) -> TableSchema {
         lsis: Vec::new(),
         gsis: Vec::new(),
         vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
         ttl: None,
         throughput: ProvisionedThroughput {
             read_capacity_units: rcu,

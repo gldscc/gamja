@@ -34,6 +34,7 @@ pub(crate) struct CachedSpfreshIndex {
     pub(super) cold_manifest: Option<Arc<ColdVectorManifest>>,
     lists: RwLock<HashMap<PostingListId, CachedPostingEntry>>,
     pub(super) pk_index: HashMap<Vec<u8>, PkPostingIndex>,
+    pub(super) record_to_doc: HashMap<VectorRecordId, u32>,
 }
 
 impl CachedSpfreshIndex {
@@ -42,7 +43,9 @@ impl CachedSpfreshIndex {
             return Ok(None);
         };
         let cold_manifest = load_cold_manifest_snap(snap, table_id, vidx_id)?.map(Arc::new);
+        let has_doc_map = snap.get(&keys::doc_seq_key(table_id)?)?.is_some();
         let mut grouped: HashMap<Vec<u8>, Vec<(VectorRecordId, PostingListId)>> = HashMap::new();
+        let mut record_to_doc = HashMap::new();
         let map_prefix = keys::spfresh_map_prefix(table_id, vidx_id)?;
         scan_snapshot_prefix(snap, &map_prefix, None, true, |k, v| {
             let key = keys::decode_spfresh_map_key(table_id, vidx_id, k)?;
@@ -52,6 +55,14 @@ impl CachedSpfreshIndex {
                 .entry(pk_ord)
                 .or_default()
                 .push((entry.record_id, entry.list_id));
+            if has_doc_map
+                && let Some(comp_key) = k.strip_prefix(map_prefix.as_slice())
+                && let Some(raw_doc) = snap.get(&keys::doc_map_key(table_id, comp_key)?)?
+                && raw_doc.len() == 4
+            {
+                let doc_id = u32::from_be_bytes([raw_doc[0], raw_doc[1], raw_doc[2], raw_doc[3]]);
+                record_to_doc.insert(entry.record_id, doc_id);
+            }
             Ok(true)
         })?;
 
@@ -79,6 +90,7 @@ impl CachedSpfreshIndex {
             cold_manifest,
             lists: RwLock::new(HashMap::new()),
             pk_index,
+            record_to_doc,
         }))
     }
 

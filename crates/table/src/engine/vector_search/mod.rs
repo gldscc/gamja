@@ -23,7 +23,7 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    KeyScalar, TableId, TableKey, VectorQueryReq, VectorQueryResp, VectorSearchHit,
+    KeyScalar, TableId, TableKey, VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchHit,
 };
 use model::{Error, Result};
 use std::{
@@ -32,7 +32,7 @@ use std::{
     sync::{Arc, atomic::Ordering as AtomicOrdering},
 };
 use vector::{
-    QuantizerKind, SearchHit, SearchParams, SearchScratch,
+    DocBitset, QuantizerKind, SearchHit, SearchParams, SearchScratch,
     spfresh::{PostingListId, VectorRecordId, search_spfresh_with_rerank},
 };
 use volume::{Address, Snapshot};
@@ -94,6 +94,8 @@ impl TableEngine {
 
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
         let mut candidates: Vec<(f32, TableKey)> = Vec::new();
+        let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };
+        let delta_cap = req.top_k.saturating_mul(filter_multiplier).max(1);
 
         scan_hot_vec_delta(
             &snap,
@@ -101,17 +103,25 @@ impl TableEngine {
             vidx_id,
             vidx.dimension as usize,
             metric,
-            req,
+            &req.vector,
+            delta_cap,
             target_pk.as_ref(),
+            None,
             &mut delta_shadowed,
             &mut candidates,
         )?;
 
         let probed_lists = self.scan_spfresh_index(
             &snap,
+            req.table_id,
             vidx_id,
-            req,
+            &req.vector,
+            req.top_k,
+            req.nprobe,
+            req.oversample.unwrap_or(4).max(1),
+            filter_multiplier,
             target_pk.as_ref(),
+            None,
             &delta_shadowed,
             &mut candidates,
         )?;
@@ -168,6 +178,54 @@ impl TableEngine {
         Ok(VectorQueryResp { hits, probed_lists })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_dense_for_hybrid(
+        &self,
+        snap: &Snapshot,
+        table_id: TableId,
+        vidx: &VectorIndexSpec,
+        query: &[f32],
+        top_k: usize,
+        nprobe: Option<usize>,
+        oversample: usize,
+        bitset: Option<&DocBitset>,
+    ) -> Result<Vec<(f32, TableKey)>> {
+        let vidx_id = keys::deterministic_index_id(&vidx.name);
+        let metric = to_vector_metric(vidx.metric);
+        let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
+        let mut candidates: Vec<(f32, TableKey)> = Vec::new();
+        scan_hot_vec_delta(
+            snap,
+            table_id,
+            vidx_id,
+            vidx.dimension as usize,
+            metric,
+            query,
+            top_k,
+            None,
+            bitset,
+            &mut delta_shadowed,
+            &mut candidates,
+        )?;
+        let _probed = self.scan_spfresh_index(
+            snap,
+            table_id,
+            vidx_id,
+            query,
+            top_k,
+            nprobe,
+            oversample.max(1),
+            1,
+            None,
+            bitset,
+            &delta_shadowed,
+            &mut candidates,
+        )?;
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| cmp_table_key(&a.1, &b.1)));
+        candidates.truncate(top_k);
+        Ok(candidates)
+    }
+
     fn get_or_open_spfresh_index(
         &self,
         snap: &Snapshot,
@@ -201,16 +259,23 @@ impl TableEngine {
         Ok(Some(opened))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_spfresh_index(
         &self,
         snap: &Snapshot,
+        table_id: TableId,
         vidx_id: u32,
-        req: &VectorQueryReq,
+        query: &[f32],
+        top_k: usize,
+        req_nprobe: Option<usize>,
+        oversample: usize,
+        filter_multiplier: usize,
         target_pk: Option<&KeyScalar>,
+        bitset: Option<&DocBitset>,
         shadowed: &HashSet<TableKey>,
         candidates: &mut Vec<(f32, TableKey)>,
     ) -> Result<usize> {
-        let Some(cached) = self.get_or_open_spfresh_index(snap, req.table_id, vidx_id)? else {
+        let Some(cached) = self.get_or_open_spfresh_index(snap, table_id, vidx_id)? else {
             return Ok(0);
         };
         let total_vecs: usize = cached
@@ -225,9 +290,15 @@ impl TableEngine {
         }
 
         let default_nprobe = nlist.clamp(1, 8);
-        let nprobe = req.nprobe.unwrap_or(default_nprobe).min(nlist).max(1);
-        let oversample = req.oversample.unwrap_or(4).max(1);
-        let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };
+        let nprobe = req_nprobe.unwrap_or(default_nprobe).min(nlist).max(1);
+        let allow_bitset = |id: VectorRecordId| {
+            bitset.is_none_or(|bs| {
+                cached
+                    .record_to_doc
+                    .get(&id)
+                    .is_some_and(|&doc_id| bs.contains(doc_id))
+            })
+        };
 
         if let Some(pk) = target_pk {
             let pk_ord = pk.encode_order_key()?;
@@ -235,30 +306,29 @@ impl TableEngine {
                 return Ok(0);
             };
             if shadowed.is_empty() {
-                let search_k = req
-                    .top_k
+                let search_k = top_k
                     .saturating_mul(filter_multiplier)
                     .min(pk_entry.vec_ids.len())
                     .max(1);
                 let (hits, probed) = self.run_spfresh_search(
                     snap,
                     &cached,
-                    req.table_id,
+                    table_id,
                     vidx_id,
-                    &req.vector,
+                    query,
                     SearchParams {
                         k: search_k,
                         nprobe,
                         oversample,
                     },
                     Some(&pk_entry.lists),
-                    |id| pk_entry.vec_ids.binary_search(&id).is_ok(),
+                    |id| pk_entry.vec_ids.binary_search(&id).is_ok() && allow_bitset(id),
                 )?;
-                collect_hits(snap, req.table_id, vidx_id, &hits, shadowed, candidates)?;
+                collect_hits(snap, table_id, vidx_id, &hits, shadowed, candidates)?;
                 return Ok(probed);
             }
 
-            let shadowed_ids = resolve_shadowed_ids(snap, req.table_id, vidx_id, shadowed)?;
+            let shadowed_ids = resolve_shadowed_ids(snap, table_id, vidx_id, shadowed)?;
             let mut active_count = 0usize;
             let mut active_lists = Vec::with_capacity(pk_entry.lists.len());
             for (&vid, &lid) in pk_entry.vec_ids.iter().zip(&pk_entry.vec_lists) {
@@ -272,79 +342,80 @@ impl TableEngine {
             }
             active_lists.sort_unstable();
             active_lists.dedup();
-            let search_k = req
-                .top_k
+            let search_k = top_k
                 .saturating_mul(filter_multiplier)
                 .min(active_count)
                 .max(1);
             let (hits, probed) = self.run_spfresh_search(
                 snap,
                 &cached,
-                req.table_id,
+                table_id,
                 vidx_id,
-                &req.vector,
+                query,
                 SearchParams {
                     k: search_k,
                     nprobe,
                     oversample,
                 },
                 Some(&active_lists),
-                |id| !shadowed_ids.contains(&id) && pk_entry.vec_ids.binary_search(&id).is_ok(),
+                |id| {
+                    !shadowed_ids.contains(&id)
+                        && pk_entry.vec_ids.binary_search(&id).is_ok()
+                        && allow_bitset(id)
+                },
             )?;
-            collect_hits(snap, req.table_id, vidx_id, &hits, shadowed, candidates)?;
+            collect_hits(snap, table_id, vidx_id, &hits, shadowed, candidates)?;
             return Ok(probed);
         }
 
         if !shadowed.is_empty() && shadowed.len() <= 1024 {
-            let shadowed_ids = resolve_shadowed_ids(snap, req.table_id, vidx_id, shadowed)?;
+            let shadowed_ids = resolve_shadowed_ids(snap, table_id, vidx_id, shadowed)?;
             let remaining = total_vecs.saturating_sub(shadowed_ids.len());
             if remaining == 0 {
                 return Ok(0);
             }
-            let search_k = req
-                .top_k
+            let search_k = top_k
                 .saturating_mul(filter_multiplier)
                 .min(remaining)
                 .max(1);
             let (hits, probed) = self.run_spfresh_search(
                 snap,
                 &cached,
-                req.table_id,
+                table_id,
                 vidx_id,
-                &req.vector,
+                query,
                 SearchParams {
                     k: search_k,
                     nprobe,
                     oversample,
                 },
                 None,
-                |id| !shadowed_ids.contains(&id),
+                |id| !shadowed_ids.contains(&id) && allow_bitset(id),
             )?;
-            collect_hits(snap, req.table_id, vidx_id, &hits, shadowed, candidates)?;
+            collect_hits(snap, table_id, vidx_id, &hits, shadowed, candidates)?;
             return Ok(probed);
         }
 
-        let search_k = req
-            .top_k
+        let search_k = top_k
             .saturating_mul(filter_multiplier)
             .saturating_add(shadowed.len())
             .min(total_vecs)
-            .max(req.top_k.min(total_vecs));
+            .max(top_k.min(total_vecs));
         let (hits, probed) = self.run_spfresh_search(
             snap,
             &cached,
-            req.table_id,
+            table_id,
             vidx_id,
-            &req.vector,
+            query,
             SearchParams {
                 k: search_k,
                 nprobe,
                 oversample,
             },
             None,
-            |_| true,
+            allow_bitset,
         )?;
-        collect_hits(snap, req.table_id, vidx_id, &hits, shadowed, candidates)?;
+        collect_hits(snap, table_id, vidx_id, &hits, shadowed, candidates)?;
         Ok(probed)
     }
 

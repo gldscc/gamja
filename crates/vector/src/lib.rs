@@ -10,23 +10,44 @@ pub mod f16;
 pub mod fastscan;
 pub mod fwht;
 pub mod kmeans;
+pub mod multivec;
+pub mod payload;
 pub mod quantizer;
 pub mod rabitq4;
 pub mod simd;
+pub mod sparse;
 pub mod spfresh;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_multivec;
+#[cfg(test)]
+mod tests_payload;
+#[cfg(test)]
+mod tests_sparse;
 
 pub use fastscan::{AlignedBlock32, FastScanBlock32, QueryLut4};
 pub use fwht::FwhtRotator;
 pub use kmeans::{KmeansConfig, KmeansModel, train_kmeans};
 pub use model::{Error, Result};
+pub use multivec::{
+    MultiVectorCompression, MultiVectorDoc, MultiVectorIndex, max_sim_exact, max_sim_metric_exact,
+};
+pub use payload::{
+    DocBitset, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType, PayloadIndex,
+    PayloadPredicate, PayloadQueryValue, PayloadValue, PlannedFilter, plan_filter,
+};
 pub use quantizer::{
     Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, PreparedQuery, Quantizer,
     make_quantizer,
 };
 pub use rabitq4::RaBitQ4Quantizer;
+pub use sparse::{
+    BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, HybridFuseHit, LinearNorm, SearchStats, rrf_fuse,
+    rrf_fuse_detailed, tokenize_for_bm25, tokenize_unicode_cjk, weighted_linear_fuse,
+    weighted_linear_fuse_with_norm,
+};
 pub use spfresh::search::{SearchHit, SearchParams, SearchScratch};
 
 /// Distance metric used by a vector index and search query.

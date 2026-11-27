@@ -17,7 +17,8 @@ use contracts::{
     table::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-        GetItemReq, GetItemResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+        GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
+        MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
         PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
         PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort,
         TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
@@ -282,6 +283,32 @@ impl VectorSearchPort for TableRuntime {
         if res.is_ok() {
             self.metrics.refresh_inventory(&self.engine);
         }
+        res
+    }
+
+    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
+        let started = Instant::now();
+        let res = self.engine.hybrid_query(req);
+        self.metrics.record_vector_query(
+            started.elapsed().as_nanos() as u64,
+            None,
+            req.nprobe,
+            res.is_ok(),
+        );
+        self.metrics.sync_vector_perf(&self.engine);
+        res
+    }
+
+    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        let started = Instant::now();
+        let res = self.engine.multi_vector_query(req);
+        self.metrics.record_vector_query(
+            started.elapsed().as_nanos() as u64,
+            None,
+            None,
+            res.is_ok(),
+        );
+        self.metrics.sync_vector_perf(&self.engine);
         res
     }
 }

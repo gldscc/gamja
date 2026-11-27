@@ -127,6 +127,14 @@ impl Writer<'_> {
                 self.u64(m.cdc_events_pending);
                 self.u64(m.captured_at_ms);
             }
+            TableRpcResponse::HybridQuery(r) => {
+                self.u8(18);
+                self.write_hybrid_query_resp(r)?;
+            }
+            TableRpcResponse::MultiVectorQuery(r) => {
+                self.u8(19);
+                self.write_multi_vector_query_resp(r)?;
+            }
         }
         Ok(())
     }
@@ -243,6 +251,8 @@ impl<'a> Reader<'a> {
                 cdc_events_pending: self.u64()?,
                 captured_at_ms: self.u64()?,
             }),
+            18 => TableRpcResponse::HybridQuery(self.read_hybrid_query_resp()?),
+            19 => TableRpcResponse::MultiVectorQuery(self.read_multi_vector_query_resp()?),
             _ => return Err(corrupt("unknown table RPC response tag")),
         };
         Ok(resp)

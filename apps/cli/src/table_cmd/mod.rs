@@ -1,5 +1,12 @@
-//! Operator `gamja table` subcommands (`list`, `describe`, `split-partition`, `compact-vectors`)
+//! Operator `gamja table` subcommands (`list`, `describe`, `split-partition`, `compact-vectors`, `vector`)
 //! over `ControllerClient` (`:7443` mTLS) and `AgentPool` (`:7000` mTLS).
+
+mod vector;
+mod vector_parse;
+mod vector_specs;
+
+#[cfg(test)]
+mod tests;
 
 use crate::{
     decode_hex, number,
@@ -26,7 +33,8 @@ const TABLE_USAGE: &str = "usage:
   gamja table list [--limit <n>] [--start-after <table-name>]
   gamja table describe <table>
   gamja table split-partition <table> <partition-id> [--split-key <value> | --split-key-hex <hex>] [--expected-epoch <n>]
-  gamja table compact-vectors <table> <index> [--partition-id <id>]";
+  gamja table compact-vectors <table> <index> [--partition-id <id>]
+  gamja table vector <create|describe|hybrid|multivec> ...";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
     run_with_format(conn, args, OutputFormat::Json)
@@ -46,6 +54,7 @@ pub fn run_with_format(
         [sub, table_os, index_os, rest @ ..] if sub == "compact-vectors" => {
             cmd_compact_vectors(conn, text(table_os)?, text(index_os)?, rest, format)
         }
+        [sub, rest @ ..] if sub == "vector" => vector::run(conn, rest, format),
         _ => Err(Error::InvalidArgument(TABLE_USAGE)),
     }
 }
@@ -188,7 +197,9 @@ fn cmd_compact_vectors(
     ))
 }
 
-fn parse_split_flags(args: &[OsString]) -> Result<(Option<String>, Option<String>, Option<u64>)> {
+pub(super) fn parse_split_flags(
+    args: &[OsString],
+) -> Result<(Option<String>, Option<String>, Option<u64>)> {
     let mut split_key: Option<String> = None;
     let mut split_key_hex: Option<String> = None;
     let mut expected_epoch: Option<u64> = None;
@@ -226,7 +237,7 @@ fn parse_split_flags(args: &[OsString]) -> Result<(Option<String>, Option<String
     Ok((split_key, split_key_hex, expected_epoch))
 }
 
-fn parse_compact_flags(args: &[OsString]) -> Result<Option<PartitionId>> {
+pub(super) fn parse_compact_flags(args: &[OsString]) -> Result<Option<PartitionId>> {
     match args {
         [] => Ok(None),
         [flag, pid] if flag == "--partition-id" => {
@@ -240,7 +251,10 @@ fn parse_compact_flags(args: &[OsString]) -> Result<Option<PartitionId>> {
     }
 }
 
-fn resolve_controller_table(ctrl: &ControllerClient, table: &str) -> Result<DescribeTableReply> {
+pub(super) fn resolve_controller_table(
+    ctrl: &ControllerClient,
+    table: &str,
+) -> Result<DescribeTableReply> {
     if TableName::validate_str(table).is_ok() {
         match ctrl.describe_table(&DescribeTableRequest::by_name(table)) {
             Ok(reply) => return Ok(reply),
@@ -257,7 +271,10 @@ fn resolve_controller_table(ctrl: &ControllerClient, table: &str) -> Result<Desc
     Err(Error::NotFound)
 }
 
-fn resolve_agent_schema(client: &impl PartitionDirectoryPort, table: &str) -> Result<TableSchema> {
+pub(super) fn resolve_agent_schema(
+    client: &impl PartitionDirectoryPort,
+    table: &str,
+) -> Result<TableSchema> {
     if let Ok(name) = TableName::parse(table) {
         match client.get_table_schema_by_name(&name) {
             Ok(schema) => return Ok(schema),
@@ -274,7 +291,7 @@ fn resolve_agent_schema(client: &impl PartitionDirectoryPort, table: &str) -> Re
     Err(Error::NotFound)
 }
 
-fn encode_split_key_for_schema(schema: &TableSchema, raw: &str) -> Result<Vec<u8>> {
+pub(super) fn encode_split_key_for_schema(schema: &TableSchema, raw: &str) -> Result<Vec<u8>> {
     if let Some(hex) = raw.strip_prefix("hex:") {
         return decode_variable_hex(hex);
     }
@@ -286,7 +303,7 @@ fn encode_split_key_for_schema(schema: &TableSchema, raw: &str) -> Result<Vec<u8
     scalar.encode_order_key()
 }
 
-fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
+pub(super) fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
     let trimmed = input.trim().strip_prefix("0x").unwrap_or(input.trim());
     if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) || !trimmed.is_ascii() {
         return Err(Error::InvalidArgument(
@@ -303,7 +320,7 @@ fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn build_controller_agent_pool(
+pub(super) fn build_controller_agent_pool(
     conn: &ConnectionFlags,
     ctrl: &ControllerClient,
 ) -> Result<AgentPool> {
@@ -341,7 +358,7 @@ fn endpoints_from_records(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
         .collect()
 }
 
-fn build_direct_pool(conn: &ConnectionFlags) -> Result<AgentPool> {
+pub(super) fn build_direct_pool(conn: &ConnectionFlags) -> Result<AgentPool> {
     let addr = conn.agent_addr.ok_or(Error::InvalidArgument(
         "direct agent mode requires GAMJA_AGENT or --agent <host:port>",
     ))?;
@@ -409,72 +426,4 @@ fn aggregate_group_metrics(
         });
     }
     agg
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::table::{KeyAttribute, KeySchema, ProvisionedThroughput};
-
-    fn sample_schema(kind: AttributeType) -> TableSchema {
-        TableSchema {
-            id: TableId(1),
-            name: "users".into(),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".into(),
-                    kind,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: Vec::new(),
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1,
-        }
-    }
-
-    #[test]
-    fn split_key_encoding_respects_schema_and_hex() -> Result<()> {
-        let str_schema = sample_schema(AttributeType::String);
-        let encoded_str = encode_split_key_for_schema(&str_schema, "pk-500")?;
-        assert_eq!(
-            encoded_str,
-            KeyScalar::String("pk-500".into()).encode_order_key()?
-        );
-
-        let num_schema = sample_schema(AttributeType::Number);
-        let encoded_num = encode_split_key_for_schema(&num_schema, "42")?;
-        assert_eq!(
-            encoded_num,
-            KeyScalar::Number("42".into()).encode_order_key()?
-        );
-
-        assert_eq!(decode_variable_hex("0x10ab")?, vec![0x10, 0xab]);
-        assert!(decode_variable_hex("abc").is_err());
-        assert!(decode_variable_hex("").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn split_and_compact_flags_parse_cleanly() -> Result<()> {
-        let (sk, sk_hex, epoch) = parse_split_flags(&[
-            OsString::from("--split-key"),
-            OsString::from("user-50"),
-            OsString::from("--expected-epoch"),
-            OsString::from("3"),
-        ])?;
-        assert_eq!(sk.as_deref(), Some("user-50"));
-        assert_eq!(sk_hex, None);
-        assert_eq!(epoch, Some(3));
-
-        assert_eq!(
-            parse_compact_flags(&[OsString::from("--partition-id"), OsString::from("7")])?,
-            Some(PartitionId(7))
-        );
-        assert!(parse_compact_flags(&[OsString::from("--unknown")]).is_err());
-        Ok(())
-    }
 }

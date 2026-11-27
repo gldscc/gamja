@@ -207,6 +207,251 @@ function vectorIndexesSection(tbl, tm) {
   </div>`;
 }
 
+function formatQuantizationOrMetricBadge(val) {
+  return badge(val);
+}
+
+function formatSparseMetricLabel(s) {
+  if (s.metric === 'BM25' && (s.k1_millis || s.b_millis)) {
+    const k1 = ((Number(s.k1_millis) || 1200) / 1000).toFixed(2);
+    const b = ((Number(s.b_millis) || 750) / 1000).toFixed(2);
+    return `BM25 (k1=${k1}, b=${b})`;
+  }
+  return s.metric || 'BM25';
+}
+
+function sparseIndexesSection(tbl) {
+  const list = Array.isArray(tbl.sparse_indexes) ? tbl.sparse_indexes : [];
+  if (!list.length) return '';
+  const rows = list
+    .map(
+      (s) => `<tr>
+        <td><strong>${e(s.name)}</strong></td>
+        <td class="mono">${e(s.attribute)}</td>
+        <td>${badge(formatSparseMetricLabel(s))}</td>
+        <td class="mono">${e(s.tokenizer)}</td>
+      </tr>`,
+    )
+    .join('');
+  return `<div class="agent-metrics-block">
+    <h4>${e(t('tables.sparse_indexes'))} (${list.length})</h4>
+    <div class="table-wrap"><table><thead><tr><th>${e(t('tables.th.index'))}</th><th>${e(t('tables.th.attribute'))}</th><th>${e(t('tables.th.metric'))}</th><th>${e(t('tables.th.tokenizer'))}</th></tr></thead><tbody>${rows}</tbody></table></div>
+  </div>`;
+}
+
+function payloadIndexesSection(tbl) {
+  const list = Array.isArray(tbl.payload_indexes) ? tbl.payload_indexes : [];
+  if (!list.length) return '';
+  const rows = list
+    .map(
+      (p) => `<tr>
+        <td><strong>${e(p.name)}</strong></td>
+        <td class="mono">${e(p.attribute)}</td>
+        <td>${formatQuantizationOrMetricBadge(p.field_type)}</td>
+      </tr>`,
+    )
+    .join('');
+  return `<div class="agent-metrics-block">
+    <h4>${e(t('tables.payload_indexes'))} (${list.length})</h4>
+    <div class="table-wrap"><table><thead><tr><th>${e(t('tables.th.index'))}</th><th>${e(t('tables.th.attribute'))}</th><th>${e(t('tables.th.field_type'))}</th></tr></thead><tbody>${rows}</tbody></table></div>
+  </div>`;
+}
+
+function multiVectorIndexesSection(tbl) {
+  const list = Array.isArray(tbl.multi_vector_indexes) ? tbl.multi_vector_indexes : [];
+  if (!list.length) return '';
+  const rows = list
+    .map(
+      (mv) => `<tr>
+        <td><strong>${e(mv.name)}</strong></td>
+        <td class="mono">${e(mv.attribute)}</td>
+        <td class="mono">${e(number(mv.dimensions))}</td>
+        <td>${badge(mv.metric)}</td>
+        <td>${badge(mv.compression)}</td>
+      </tr>`,
+    )
+    .join('');
+  return `<div class="agent-metrics-block">
+    <h4>${e(t('tables.multi_vector_indexes'))} (${list.length})</h4>
+    <div class="table-wrap"><table><thead><tr><th>${e(t('tables.th.index'))}</th><th>${e(t('tables.th.attribute'))}</th><th>${e(t('tables.th.dim'))}</th><th>${e(t('tables.th.metric'))}</th><th>${e(t('tables.th.compression'))}</th></tr></thead><tbody>${rows}</tbody></table></div>
+  </div>`;
+}
+
+function formatKeyScalar(scalar) {
+  if (!scalar || typeof scalar !== 'object') return scalar == null ? '' : String(scalar);
+  if ('String' in scalar) return String(scalar.String);
+  if ('Number' in scalar) return String(scalar.Number);
+  if ('Binary' in scalar) return `0x${Array.isArray(scalar.Binary) ? scalar.Binary.length : 0}B`;
+  return JSON.stringify(scalar);
+}
+
+function formatTableKey(key) {
+  if (!key || typeof key !== 'object') return '—';
+  const pk = formatKeyScalar(key.pk ?? key.partition_key);
+  const sk = key.sk ?? key.sort_key;
+  return sk != null ? `${pk} · ${formatKeyScalar(sk)}` : pk || '—';
+}
+
+function formatAttrSummary(val) {
+  if (val == null || typeof val !== 'object') return String(val ?? '—');
+  if ('S' in val) return val.S;
+  if ('N' in val) return val.N;
+  if ('Bool' in val) return String(val.Bool);
+  if ('Ss' in val && Array.isArray(val.Ss)) return `[${val.Ss.slice(0, 4).join(', ')}]`;
+  if ('V' in val && Array.isArray(val.V)) return `[vec(${val.V.length})]`;
+  if ('SV' in val && Array.isArray(val.SV)) return `[sparse(${val.SV.length})]`;
+  if ('MV' in val && Array.isArray(val.MV)) return `[mv(${val.MV.length})]`;
+  return JSON.stringify(val);
+}
+
+function formatItemPreview(item) {
+  if (!item || typeof item !== 'object') return '—';
+  const entries = Object.entries(item)
+    .filter(([, v]) => !(v && typeof v === 'object' && ('V' in v || 'MV' in v)))
+    .slice(0, 4)
+    .map(([k, v]) => `${k}=${formatAttrSummary(v)}`);
+  return entries.length ? entries.join(' · ') : '—';
+}
+
+function formatExecutionPlan(plan) {
+  if (!plan) return '';
+  const path = String(plan.execution_path || '');
+  let label = path;
+  let badgeKind = 'configured';
+  if (path === 'PayloadPreFilterExact') {
+    label = t('tables.wb.plan_pre_exact');
+    badgeKind = 'ready';
+  } else if (path === 'PostFilterIvfBitmap') {
+    label = t('tables.wb.plan_post_ivf');
+    badgeKind = 'warning';
+  }
+  const bps = Number(plan.selectivity_bps);
+  const selText = Number.isFinite(bps) ? `${(bps / 100).toFixed(2)}% (${number(bps)} bps)` : '—';
+  return `<div id="workbench-plan-info" class="workbench-plan-bar">
+    ${keyValueList([
+      [t('tables.wb.plan_path'), `${badge(badgeKind)} <span class="mono">${e(label)}</span>`],
+      [t('tables.wb.plan_candidates'), e(formatOptNumber(plan.estimated_candidates)), { mono: true }],
+      [t('tables.wb.plan_selectivity'), e(selText), { mono: true }],
+    ])}
+  </div>`;
+}
+
+function vectorWorkbenchPanel(tables, selectedName, state = {}) {
+  const mode = state.workbenchMode === 'multivec' ? 'multivec' : 'hybrid';
+  const targetName =
+    tables.some((tbl) => tbl.name === state.workbenchTable) ? state.workbenchTable : selectedName || tables[0]?.name || '';
+  const targetTable = tables.find((tbl) => tbl.name === targetName) || null;
+  const denseOpts = [
+    `<option value="">${e(t('tables.wb.none_option'))}</option>`,
+    ...((targetTable?.vector_indexes || []).map(
+      (v) =>
+        `<option value="${e(v.name)}"${state.workbenchDenseIndex === v.name ? ' selected' : ''}>${e(v.name)} (${e(v.vector_attr)} · ${e(number(v.dimension))}d)</option>`,
+    )),
+  ].join('');
+  const sparseOpts = [
+    `<option value="">${e(t('tables.wb.none_option'))}</option>`,
+    ...((targetTable?.sparse_indexes || []).map(
+      (s) =>
+        `<option value="${e(s.name)}"${state.workbenchSparseIndex === s.name ? ' selected' : ''}>${e(s.name)} (${e(s.attribute)} · ${e(s.metric)})</option>`,
+    )),
+  ].join('');
+  const mvOpts = (targetTable?.multi_vector_indexes || [])
+    .map(
+      (mv) =>
+        `<option value="${e(mv.name)}"${state.workbenchMultiVecIndex === mv.name ? ' selected' : ''}>${e(mv.name)} (${e(mv.attribute)} · ${e(number(mv.dimensions))}d)</option>`,
+    )
+    .join('');
+  const payloadOpts = [
+    `<option value="">${e(t('tables.wb.none_option'))}</option>`,
+    ...((targetTable?.payload_indexes || []).map(
+      (p) =>
+        `<option value="${e(p.attribute)}"${state.workbenchPayloadAttr === p.attribute ? ' selected' : ''}>${e(p.attribute)} (${e(p.field_type)})</option>`,
+    )),
+  ].join('');
+  const tableOpts = tables
+    .map(
+      (tbl) =>
+        `<option value="${e(tbl.name)}"${tbl.name === targetName ? ' selected' : ''}>${e(tbl.name)}</option>`,
+    )
+    .join('');
+
+  const modeFields =
+    mode === 'multivec'
+      ? `<div class="workbench-grid">
+          <label><span>${e(t('tables.wb.multivec_index'))}</span><select id="wb-multivec-index">${mvOpts || `<option value="">${e(t('tables.wb.none_option'))}</option>`}</select></label>
+          <label class="workbench-wide"><span>${e(t('tables.wb.multivec_vectors'))}</span><input id="wb-multivec-vectors" type="text" value="${e(state.workbenchMultiVec || '[[0.1, 0.2], [0.3, 0.4]]')}" autocomplete="off"></label>
+        </div>`
+      : `<div class="workbench-grid">
+          <label><span>${e(t('tables.wb.dense_index'))}</span><select id="wb-dense-index">${denseOpts}</select></label>
+          <label><span>${e(t('tables.wb.dense_vector'))}</span><input id="wb-dense-vector" type="text" value="${e(state.workbenchDenseVec || '')}" placeholder="0.1, 0.2, 0.3" autocomplete="off"></label>
+          <label><span>${e(t('tables.wb.sparse_index'))}</span><select id="wb-sparse-index">${sparseOpts}</select></label>
+          <label><span>${e(t('tables.wb.text_query'))}</span><input id="wb-text-query" type="text" value="${e(state.workbenchTextQuery || '')}" placeholder="nvme latency" autocomplete="off"></label>
+          <label><span>${e(t('tables.wb.fusion'))}</span><select id="wb-fusion"><option value="rrf"${state.workbenchFusion !== 'weighted_linear' ? ' selected' : ''}>${e(t('tables.wb.fusion_rrf'))}</option><option value="weighted_linear"${state.workbenchFusion === 'weighted_linear' ? ' selected' : ''}>${e(t('tables.wb.fusion_linear'))}</option></select></label>
+        </div>`;
+
+  const payloadOp = state.workbenchPayloadOp || '';
+  const payloadRow = `<div class="workbench-grid">
+    <label><span>${e(t('tables.wb.payload_attr'))}</span><select id="wb-payload-attr">${payloadOpts}</select></label>
+    <label><span>${e(t('tables.wb.payload_op'))}</span><select id="wb-payload-op">
+      <option value=""${payloadOp === '' ? ' selected' : ''}>${e(t('tables.wb.payload_none'))}</option>
+      <option value="eq"${payloadOp === 'eq' ? ' selected' : ''}>Eq</option>
+      <option value="range"${payloadOp === 'range' ? ' selected' : ''}>Range</option>
+      <option value="booleq"${payloadOp === 'booleq' ? ' selected' : ''}>BoolEq</option>
+      <option value="tag"${payloadOp === 'tag' ? ' selected' : ''}>TagContainsAny</option>
+    </select></label>
+    <label><span>${e(t('tables.wb.payload_val'))}</span><input id="wb-payload-val" type="text" value="${e(state.workbenchPayloadVal || '')}" placeholder="acme / 100 / true" autocomplete="off"></label>
+    <label><span>${e(t('tables.wb.payload_max'))}</span><input id="wb-payload-max" type="text" value="${e(state.workbenchPayloadMax || '')}" placeholder="500" autocomplete="off"></label>
+  </div>`;
+
+  let resultsHtml = `<p class="muted workbench-hint">${e(t('tables.wb.empty_hint'))}</p>`;
+  if (state.workbenchError) {
+    resultsHtml = `<p class="operation-warning">${e(state.workbenchError)}</p>`;
+  } else if (state.workbenchResult) {
+    const res = state.workbenchResult;
+    const items = Array.isArray(res.items) ? res.items : [];
+    const rowsHtml = items
+      .map(
+        (hit, idx) => `<tr>
+          <td class="mono">#${idx + 1}</td>
+          <td class="mono">${e(formatTableKey(hit.key))}</td>
+          <td class="mono">${e(typeof hit.score === 'number' && Number.isFinite(hit.score) ? hit.score.toFixed(4) : '—')}</td>
+          <td class="mono">${hit.dense_rank != null ? `#${e(number(hit.dense_rank))}` : '—'}</td>
+          <td class="mono">${hit.sparse_rank != null ? `#${e(number(hit.sparse_rank))}` : '—'}</td>
+          <td class="mono">${e(formatItemPreview(hit.item))}</td>
+        </tr>`,
+      )
+      .join('');
+    resultsHtml = `${formatExecutionPlan(res.plan)}
+      <div class="table-wrap"><table><thead><tr><th>#</th><th>${e(t('tables.th.key'))}</th><th>${e(t('tables.th.score'))}</th><th>${e(t('tables.th.rank_dense'))}</th><th>${e(t('tables.th.rank_sparse'))}</th><th>${e(t('tables.th.attributes'))}</th></tr></thead><tbody>${rowsHtml || `<tr><td colspan="6"><div class="empty-state">${e(t('tables.wb.no_results'))}</div></td></tr>`}</tbody></table></div>`;
+  }
+
+  return `<article id="table-query-workbench" class="panel workbench-panel">
+    <div class="panel-heading">
+      <div>
+        <h3>${e(t('tables.wb.title'))}</h3>
+        <p>${e(t('tables.wb.subtitle'))}</p>
+      </div>
+      <div class="segmented" role="group" aria-label="${e(t('tables.wb.title'))}">
+        <button type="button" data-wb-mode="hybrid" class="${mode === 'hybrid' ? 'active' : ''}" aria-pressed="${mode === 'hybrid'}">${e(t('tables.wb.mode_hybrid'))}</button>
+        <button type="button" data-wb-mode="multivec" class="${mode === 'multivec' ? 'active' : ''}" aria-pressed="${mode === 'multivec'}">${e(t('tables.wb.mode_multivec'))}</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <form id="workbench-query-form" class="workbench-form">
+        <div class="workbench-grid">
+          <label><span>${e(t('tables.wb.table'))}</span><select id="wb-table"${tables.length ? '' : ' disabled'}>${tableOpts || `<option value="">${e(t('tables.none'))}</option>`}</select></label>
+          <label><span>${e(t('tables.wb.top_k'))}</span><input id="wb-top-k" type="number" min="1" max="1024" value="${e(state.workbenchTopK || 10)}"></label>
+          <label class="workbench-check"><input id="wb-explain" type="checkbox"${state.workbenchExplain === false ? '' : ' checked'}><span>${e(t('tables.wb.explain'))}</span></label>
+          <div class="workbench-submit-wrap"><button type="submit" class="button primary"${!tables.length || state.workbenchBusy ? ' disabled' : ''}>${e(state.workbenchBusy ? t('tables.wb.running') : t('tables.wb.run'))}</button></div>
+        </div>
+        ${modeFields}
+        ${payloadRow}
+      </form>
+      <div id="workbench-results">${resultsHtml}</div>
+    </div>
+  </article>`;
+}
+
 export function tableDetailCard(tbl, tm = null) {
   const ttlText = tbl.ttl_attr
     ? `${tbl.ttl_attr} (${tbl.ttl_enabled ? t('tables.ttl_on') : t('tables.ttl_off')})`
@@ -231,16 +476,28 @@ export function tableDetailCard(tbl, tm = null) {
     [t('tables.kv.created'), e(formatTimestampUtc(tbl.created_at_ms)), { mono: true }],
   ]);
 
+  const badges = [
+    tbl.vector_indexes?.length ? badge('vector') : '',
+    tbl.sparse_indexes?.length ? badge('BM25') : '',
+    tbl.payload_indexes?.length ? badge('payload') : '',
+    tbl.multi_vector_indexes?.length ? badge('MaxSim') : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return `<article class="panel" data-table="${e(tbl.name)}">
     <div class="panel-heading">
       <div><h3>${e(tbl.name)}</h3><small class="mono">#${e(number(tbl.table_id))} · ${e(number(tbl.partition_count))} ${e(t('tables.summary.partitions'))} · epoch ${e(number(tbl.directory_epoch))}</small></div>
-      ${tbl.vector_indexes?.length ? badge('vector') : badge('table')}
+      <div class="workbench-badges">${badges || badge('table')}</div>
     </div>
     <div class="panel-body">
       ${metaList}
       ${partitionsSection(tbl)}
       ${secondaryIndexesSection(tbl)}
       ${vectorIndexesSection(tbl, tm)}
+      ${sparseIndexesSection(tbl)}
+      ${payloadIndexesSection(tbl)}
+      ${multiVectorIndexesSection(tbl)}
     </div>
   </article>`;
 }
@@ -254,10 +511,13 @@ export function tablesPanel(c, state = {}) {
   const feature = String(state.tableFilter || '');
   const filtered = tables.filter((tbl) => {
     if (feature === 'vector' && !(tbl.vector_indexes?.length > 0)) return false;
+    if (feature === 'sparse' && !(tbl.sparse_indexes?.length > 0)) return false;
+    if (feature === 'payload' && !(tbl.payload_indexes?.length > 0)) return false;
+    if (feature === 'multivec' && !(tbl.multi_vector_indexes?.length > 0)) return false;
     if (feature === 'gsi' && !(tbl.gsi_count > 0)) return false;
     if (feature === 'ttl' && !tbl.ttl_enabled) return false;
     if (!query) return true;
-    const hay = `${tbl.name} ${tbl.table_id} ${tbl.partition_key?.name || ''} ${tbl.sort_key?.name || ''} ${(tbl.vector_indexes || []).map((v) => v.name).join(' ')}`.toLowerCase();
+    const hay = `${tbl.name} ${tbl.table_id} ${tbl.partition_key?.name || ''} ${tbl.sort_key?.name || ''} ${(tbl.vector_indexes || []).map((v) => v.name).join(' ')} ${(tbl.sparse_indexes || []).map((s) => `${s.name} ${s.attribute}`).join(' ')} ${(tbl.payload_indexes || []).map((p) => `${p.name} ${p.attribute} ${p.field_type}`).join(' ')} ${(tbl.multi_vector_indexes || []).map((m) => `${m.name} ${m.attribute}`).join(' ')}`.toLowerCase();
     return hay.includes(query);
   });
 
@@ -269,16 +529,24 @@ export function tablesPanel(c, state = {}) {
 
   const rowsHtml = pagedTables.length
     ? pagedTables
-        .map((tbl) =>
-          masterRow({
+        .map((tbl) => {
+          const rowBadges = [
+            tbl.vector_indexes?.length ? badge('vec') : '',
+            tbl.sparse_indexes?.length ? badge('bm25') : '',
+            tbl.payload_indexes?.length ? badge('payload') : '',
+            tbl.multi_vector_indexes?.length ? badge('maxsim') : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return masterRow({
             attr: 'data-select-table',
             value: tbl.name,
             title: tbl.name,
             sub: `${formatKeySchema(tbl.partition_key, tbl.sort_key)} · ${number(tbl.partition_count)}p`,
-            metaHtml: `<span class="mono">${e(formatOptNumber(tbl.metrics?.item_count))}</span>${tbl.vector_indexes?.length ? ` ${badge('vec')}` : ''}`,
+            metaHtml: `<span class="mono">${e(formatOptNumber(tbl.metrics?.item_count))}</span>${rowBadges ? ` ${rowBadges}` : ''}`,
             selected: tbl.name === selectedName,
-          }),
-        )
+          });
+        })
         .join('')
     : `<div class="empty-state">${e(tables.length ? t('tables.no_matching') : t('tables.none'))}</div>`;
 
@@ -306,6 +574,9 @@ export function tablesPanel(c, state = {}) {
     filterOptions: [
       ['', t('filter.all')],
       ['vector', t('tables.filter.vector')],
+      ['sparse', t('tables.filter.sparse')],
+      ['payload', t('tables.filter.payload')],
+      ['multivec', t('tables.filter.multivec')],
       ['gsi', t('tables.filter.gsi')],
       ['ttl', t('tables.filter.ttl')],
     ],
@@ -320,5 +591,6 @@ export function tablesPanel(c, state = {}) {
       detailHtml,
       footerHtml: pagination('Tables', p),
     })}
+    ${vectorWorkbenchPanel(tables, selectedName, state)}
   </section>`;
 }

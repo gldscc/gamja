@@ -67,7 +67,7 @@ fn subcommands_for(cmd: &str) -> &'static str {
         "repl" => "status step-down promote reconcile force-recover",
         "topology" => "plan plan-quorum plan-stripe cluster",
         "placement" => "policy",
-        "table" => "list describe split-partition compact-vectors",
+        "table" => "list describe split-partition compact-vectors vector",
         "events" => "watch",
         "hook" => "list add delete test dlq replay",
         "backup" => "run verify restore schedule",

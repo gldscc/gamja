@@ -10,6 +10,8 @@ use contracts::table::{
 };
 use model::{Error, Result};
 
+pub use crate::keys_hybrid::*;
+
 /// Reserved `volume::Store` keyspace prefix for all table engine records.
 pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
 /// Reserved `volume::Store` 1-hop physical extent prefix (`b"\x82ext/"`).

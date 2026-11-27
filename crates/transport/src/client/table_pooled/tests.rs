@@ -5,8 +5,9 @@ use crate::{
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        AttributeType, AttributeValue, KeyAttribute, KeyScalar, KeySchema, ProvisionedThroughput,
-        ReturnValues, TableKey,
+        AttributeType, AttributeValue, HybridQueryReq, HybridQueryResp, KeyAttribute, KeyScalar,
+        KeySchema, MultiVectorQueryReq, MultiVectorQueryResp, ProvisionedThroughput, ReturnValues,
+        TableKey,
     },
 };
 use std::{
@@ -45,6 +46,9 @@ fn sample_schema(table_id: u64) -> TableSchema {
         lsis: Vec::new(),
         gsis: Vec::new(),
         vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
         ttl: None,
         throughput: ProvisionedThroughput {
             read_capacity_units: 10,
@@ -132,6 +136,12 @@ impl VectorSearchPort for MockPartitionPort {
         Err(Error::NotFound)
     }
     fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        Err(Error::NotFound)
+    }
+    fn hybrid_query(&self, _: &HybridQueryReq) -> Result<HybridQueryResp> {
+        Err(Error::NotFound)
+    }
+    fn multi_vector_query(&self, _: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
         Err(Error::NotFound)
     }
 }

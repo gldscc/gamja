@@ -60,3 +60,92 @@ gamja_vector_rabitq4_fastscan_queries_total 13
     assert_eq!(partial.vector_spfresh_splits_total, None);
     assert_eq!(partial.vector_rabitq4_fastscan_queries_total, None);
 }
+
+#[test]
+fn builds_extended_table_view_and_parses_hybrid_query_inputs() {
+    use contracts::table::{
+        AttributeType, DistanceMetric, FusionStrategy, KeyAttribute, KeySchema,
+        MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec, PayloadPredicate, PayloadValue,
+        ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric,
+        SparseTokenizerMode, TableId, TableSchema,
+    };
+
+    let schema = TableSchema {
+        id: TableId(11),
+        name: "rag-docs".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        sparse_indexes: vec![SparseIndexSpec {
+            name: "bm25_idx".into(),
+            attribute: "text".into(),
+            metric: SparseMetric::Bm25 {
+                k1_millis: 1200,
+                b_millis: 750,
+            },
+            tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+        }],
+        payload_indexes: vec![PayloadIndexSpec {
+            name: "tag_idx".into(),
+            attribute: "tags".into(),
+            field_type: PayloadFieldType::TagSet,
+        }],
+        multi_vector_indexes: vec![MultiVectorIndexSpec {
+            name: "mv_idx".into(),
+            attribute: "tokens".into(),
+            dimensions: 128,
+            metric: DistanceMetric::Dot,
+            compression: QuantizationKind::RaBitQ4,
+        }],
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 42,
+    };
+
+    let view = models::build_table_view(schema, None, None);
+    assert_eq!(view.sparse_indexes.len(), 1);
+    assert_eq!(view.sparse_indexes[0].metric, "BM25");
+    assert_eq!(view.sparse_indexes[0].k1_millis, Some(1200));
+    assert_eq!(view.payload_indexes.len(), 1);
+    assert_eq!(view.payload_indexes[0].field_type, "TagSet");
+    assert_eq!(view.multi_vector_indexes.len(), 1);
+    assert_eq!(view.multi_vector_indexes[0].compression, "RaBitQ4");
+
+    let fusion = query::parse_fusion_value(&serde_json::json!({
+        "type": "weighted_linear",
+        "dense_weight": 0.7,
+        "sparse_weight": 0.3
+    }))
+    .unwrap();
+    assert!(matches!(fusion, FusionStrategy::WeightedLinear { .. }));
+
+    let pred = query::parse_payload_predicate(
+        &serde_json::json!({
+            "And": [
+                { "Eq": { "attribute": "tenant", "value": "acme" } },
+                { "TagContainsAny": { "attribute": "tags", "tags": ["rag", "rust"] } }
+            ]
+        }),
+        0,
+    )
+    .unwrap();
+    assert!(matches!(pred, PayloadPredicate::And(v) if v.len() == 2));
+    assert_eq!(
+        query::parse_payload_predicate(
+            &serde_json::json!({ "Eq": { "attribute": "k", "value": "v" } }),
+            0
+        )
+        .unwrap(),
+        PayloadPredicate::Eq {
+            attribute: "k".into(),
+            value: PayloadValue::Keyword("v".into()),
+        }
+    );
+}

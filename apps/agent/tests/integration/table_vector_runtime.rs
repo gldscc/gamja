@@ -78,7 +78,7 @@ fn rid(byte: u8) -> ReplicaId {
     ReplicaId(b)
 }
 
-fn free_agent_config(image: &Path, metrics: bool) -> AgentConfig {
+pub(super) fn free_agent_config(image: &Path, metrics: bool) -> AgentConfig {
     AgentConfig {
         node_id: "table-agent-1".into(),
         rack: "rack-a".into(),
@@ -162,6 +162,9 @@ fn test_schema(id: TableId, name: &str, with_gsi: bool) -> TableSchema {
             quantization: QuantizationKind::Float32,
             nlist: 2,
         }],
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
         ttl: Some(TtlSpec {
             attr_name: "ttl".into(),
             enabled: true,
@@ -1212,14 +1215,14 @@ fn tier1_tkv1_replicates_schema_overflow_vectors_and_survives_crash_replay_and_f
     Ok(())
 }
 
-struct CountingShardStore {
+pub(super) struct CountingShardStore {
     inner: Arc<LocalShardStore>,
     get_shard_calls: AtomicUsize,
     get_shard_range_calls: AtomicUsize,
 }
 
 impl CountingShardStore {
-    fn new(inner: Arc<LocalShardStore>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<LocalShardStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             get_shard_calls: AtomicUsize::new(0),
@@ -1227,7 +1230,7 @@ impl CountingShardStore {
         })
     }
 
-    fn reset(&self) {
+    pub(super) fn reset(&self) {
         self.get_shard_calls.store(0, Ordering::Relaxed);
         self.get_shard_range_calls.store(0, Ordering::Relaxed);
     }
@@ -1367,6 +1370,9 @@ fn pool_cold_vector_tier_lrc_12_2_2_range_reads_and_local_xor_recovery() -> Resu
             quantization: QuantizationKind::RaBitQ4,
             nlist: 4,
         }],
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,

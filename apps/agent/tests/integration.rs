@@ -4,6 +4,8 @@ mod asymmetric_replication;
 mod ops_telemetry_zeroknob;
 #[path = "integration/shared_approval.rs"]
 mod shared_approval;
+#[path = "integration/table_hybrid_runtime.rs"]
+mod table_hybrid_runtime;
 #[path = "integration/table_vector_runtime.rs"]
 mod table_vector_runtime;
 #[path = "integration/wave2c_features.rs"]

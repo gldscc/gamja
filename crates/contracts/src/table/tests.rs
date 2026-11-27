@@ -47,6 +47,34 @@ fn sample_schema() -> TableSchema {
             quantization: QuantizationKind::RaBitQ4,
             nlist: 64,
         }],
+        sparse_indexes: vec![SparseIndexSpec {
+            name: "body-bm25".to_owned(),
+            attribute: "body_sparse".to_owned(),
+            metric: SparseMetric::Bm25 {
+                k1_millis: 1200,
+                b_millis: 750,
+            },
+            tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+        }],
+        payload_indexes: vec![
+            PayloadIndexSpec {
+                name: "cat-kw".to_owned(),
+                attribute: "category".to_owned(),
+                field_type: PayloadFieldType::Keyword,
+            },
+            PayloadIndexSpec {
+                name: "tag-set".to_owned(),
+                attribute: "labels".to_owned(),
+                field_type: PayloadFieldType::TagSet,
+            },
+        ],
+        multi_vector_indexes: vec![MultiVectorIndexSpec {
+            name: "colbert-mv".to_owned(),
+            attribute: "token_vecs".to_owned(),
+            dimensions: 4,
+            metric: DistanceMetric::Dot,
+            compression: VectorCompression::RaBitQ4,
+        }],
         ttl: Some(TtlSpec {
             attr_name: "expires_at".to_owned(),
             enabled: true,
@@ -124,6 +152,14 @@ fn sample_item() -> Item {
         (
             "embedding".to_owned(),
             AttributeValue::V(vec![0.1, -0.25, 0.5, 0.75]),
+        ),
+        (
+            "body_sparse".to_owned(),
+            AttributeValue::SparseVector(vec![(1, 0.75), (42, 1.5)]),
+        ),
+        (
+            "token_vecs".to_owned(),
+            AttributeValue::MultiVector(vec![vec![0.1, 0.2, 0.3, 0.4], vec![0.5, 0.6, 0.7, 0.8]]),
         ),
     ])
 }
@@ -474,6 +510,49 @@ fn rpc_request_and_response_codecs_roundtrip_all_variants() {
             up_to_sequence: 138,
         }),
         TableRpcRequest::GetMetrics(TableId(42)),
+        TableRpcRequest::HybridQuery(HybridQueryReq {
+            table_id: TableId(42),
+            dense_index: Some("embedding-cosine".to_owned()),
+            dense_vector: Some(vec![0.1, 0.2, 0.3, 0.4]),
+            sparse_index: Some("body-bm25".to_owned()),
+            sparse_vector: Some(vec![(3, 0.5), (10, 1.25)]),
+            text_query: None,
+            fusion: FusionStrategy::Rrf { k: 60 },
+            payload_filter: Some(PayloadPredicate::And(vec![
+                PayloadPredicate::Eq {
+                    attribute: "category".to_owned(),
+                    value: PayloadValue::Keyword("storage".to_owned()),
+                },
+                PayloadPredicate::Range {
+                    attribute: "price".to_owned(),
+                    min: Some(10.0),
+                    max: Some(99.5),
+                },
+                PayloadPredicate::TagContainsAny {
+                    attribute: "labels".to_owned(),
+                    tags: vec!["rust".to_owned(), "nvme".to_owned()],
+                },
+            ])),
+            top_k: 10,
+            nprobe: Some(8),
+            ef_search: Some(64),
+            consistent_read: false,
+            include_item: true,
+            explain: true,
+        }),
+        TableRpcRequest::MultiVectorQuery(MultiVectorQueryReq {
+            table_id: TableId(42),
+            index_name: "colbert-mv".to_owned(),
+            query_vectors: vec![vec![0.1, 0.2, 0.3, 0.4], vec![0.4, 0.3, 0.2, 0.1]],
+            payload_filter: Some(PayloadPredicate::BoolEq {
+                attribute: "active".to_owned(),
+                value: true,
+            }),
+            top_k: 5,
+            consistent_read: true,
+            include_item: true,
+            explain: true,
+        }),
     ];
 
     for req in requests {
@@ -554,6 +633,38 @@ fn rpc_request_and_response_codecs_roundtrip_all_variants() {
             cdc_events_pending: 3,
             captured_at_ms: 1_700_000_001_000,
         }),
+        TableRpcResponse::HybridQuery(HybridQueryResp {
+            items: vec![HybridScoredItem {
+                key: TableKey {
+                    pk: KeyScalar::String("acme".to_owned()),
+                    sk: Some(KeyScalar::Number("100.5".to_owned())),
+                },
+                item: Some(sample_item()),
+                score: 0.912,
+                dense_rank: Some(1),
+                sparse_rank: Some(3),
+            }],
+            plan: Some(QueryPlanInfo {
+                execution_path: ExecutionPath::HybridRrf,
+                estimated_candidates: 120,
+                selectivity_bps: 420,
+            }),
+        }),
+        TableRpcResponse::MultiVectorQuery(MultiVectorQueryResp {
+            items: vec![ScoredTableItem {
+                key: TableKey {
+                    pk: KeyScalar::String("acme".to_owned()),
+                    sk: Some(KeyScalar::Number("100.5".to_owned())),
+                },
+                item: Some(sample_item()),
+                score: 1.85,
+            }],
+            plan: Some(QueryPlanInfo {
+                execution_path: ExecutionPath::MultiVectorMaxSim,
+                estimated_candidates: 64,
+                selectivity_bps: 10_000,
+            }),
+        }),
     ];
 
     for resp in responses {
@@ -614,4 +725,118 @@ fn request_bounds_and_port_object_safety_hold() {
         _: &dyn StreamConsumerPort,
     ) {
     }
+}
+
+#[test]
+fn sparse_and_multi_vector_json_and_validation_bounds_hold() {
+    // SparseVector JSON wire tag "SV"
+    let sv = AttributeValue::SparseVector(vec![(2, 0.5), (9, 1.25)]);
+    let sv_json = serde_json::to_string(&sv).unwrap();
+    assert_eq!(sv_json, r#"{"SV":[[2,0.5],[9,1.25]]}"#);
+    assert_eq!(
+        serde_json::from_str::<AttributeValue>(&sv_json).unwrap(),
+        sv
+    );
+    sv.validate().unwrap();
+
+    // Unsorted / duplicate term IDs and non-positive or non-finite weights fail.
+    assert!(
+        AttributeValue::SparseVector(vec![(5, 1.0), (5, 2.0)])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        AttributeValue::SparseVector(vec![(5, 1.0), (3, 2.0)])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        AttributeValue::SparseVector(vec![(1, 0.0)])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        AttributeValue::SparseVector(vec![(1, -0.1)])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        AttributeValue::SparseVector(vec![(1, f32::NAN)])
+            .validate()
+            .is_err()
+    );
+
+    // MultiVector JSON wire tag "MV"
+    let mv = AttributeValue::MultiVector(vec![vec![0.25, -0.5], vec![1.0, 0.0]]);
+    let mv_json = serde_json::to_string(&mv).unwrap();
+    assert_eq!(mv_json, r#"{"MV":[[0.25,-0.5],[1.0,0.0]]}"#);
+    assert_eq!(
+        serde_json::from_str::<AttributeValue>(&mv_json).unwrap(),
+        mv
+    );
+    mv.validate().unwrap();
+
+    // Empty, mismatched dims, zero dim, or non-finite values fail.
+    assert!(AttributeValue::MultiVector(vec![]).validate().is_err());
+    assert!(
+        AttributeValue::MultiVector(vec![vec![]])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        AttributeValue::MultiVector(vec![vec![1.0, 2.0], vec![1.0]])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        AttributeValue::MultiVector(vec![vec![1.0, f32::INFINITY]])
+            .validate()
+            .is_err()
+    );
+
+    // Schema index validation: duplicate names & dimension bounds & primary key collision.
+    let mut bad_dup = sample_schema();
+    bad_dup.sparse_indexes[0].name = "embedding-cosine".to_owned();
+    assert!(bad_dup.validate().is_err());
+
+    let mut bad_mv_dim = sample_schema();
+    bad_mv_dim.multi_vector_indexes[0].dimensions = 4097;
+    assert!(bad_mv_dim.validate().is_err());
+
+    let mut bad_bm25 = sample_schema();
+    bad_bm25.sparse_indexes[0].metric = SparseMetric::Bm25 {
+        k1_millis: 1200,
+        b_millis: 1001,
+    };
+    assert!(bad_bm25.validate().is_err());
+
+    let mut bad_pk_collision = sample_schema();
+    bad_pk_collision.multi_vector_indexes[0].attribute = "tenant_id".to_owned();
+    assert!(bad_pk_collision.validate().is_err());
+
+    // Hybrid & MultiVector request validation.
+    let bad_hybrid = HybridQueryReq {
+        table_id: TableId(1),
+        dense_index: None,
+        dense_vector: None,
+        sparse_index: None,
+        sparse_vector: None,
+        text_query: None,
+        fusion: FusionStrategy::WeightedLinear {
+            dense_weight: 0.0,
+            sparse_weight: 0.0,
+        },
+        payload_filter: Some(PayloadPredicate::Range {
+            attribute: "score".to_owned(),
+            min: Some(10.0),
+            max: Some(5.0),
+        }),
+        top_k: 10,
+        nprobe: None,
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: false,
+    };
+    assert!(bad_hybrid.validate().is_err());
 }

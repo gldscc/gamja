@@ -7,6 +7,7 @@ use super::{
         PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteAction,
         TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp,
     },
+    dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
     expr::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
         QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
@@ -62,6 +63,8 @@ pub enum TableRpcRequest {
     PollCdc(PollCdcReq),
     AckCdc(AckCdcReq),
     GetMetrics(TableId),
+    HybridQuery(HybridQueryReq),
+    MultiVectorQuery(MultiVectorQueryReq),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,6 +87,8 @@ pub enum TableRpcResponse {
     PartitionRange(PartitionRange),
     PollCdc(PollCdcResp),
     Metrics(TableMetricsSnapshot),
+    HybridQuery(HybridQueryResp),
+    MultiVectorQuery(MultiVectorQueryResp),
 }
 
 pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
@@ -262,9 +267,21 @@ impl<'a> Writer<'a> {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    pub(crate) fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     pub(crate) fn f32(&mut self, v: f32) -> Result<()> {
         if !v.is_finite() {
             return Err(Error::InvalidArgument("non-finite f32 in wire frame"));
+        }
+        self.buf.extend_from_slice(&v.to_be_bytes());
+        Ok(())
+    }
+
+    pub(crate) fn f64(&mut self, v: f64) -> Result<()> {
+        if !v.is_finite() {
+            return Err(Error::InvalidArgument("non-finite f64 in wire frame"));
         }
         self.buf.extend_from_slice(&v.to_be_bytes());
         Ok(())
@@ -351,10 +368,22 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(self.take()?))
     }
 
+    pub(crate) fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_be_bytes(self.take()?))
+    }
+
     pub(crate) fn f32(&mut self) -> Result<f32> {
         let val = f32::from_be_bytes(self.take()?);
         if !val.is_finite() {
             return Err(corrupt("non-finite f32 in table wire frame"));
+        }
+        Ok(val)
+    }
+
+    pub(crate) fn f64(&mut self) -> Result<f64> {
+        let val = f64::from_be_bytes(self.take()?);
+        if !val.is_finite() {
+            return Err(corrupt("non-finite f64 in table wire frame"));
         }
         Ok(val)
     }

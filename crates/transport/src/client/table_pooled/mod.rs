@@ -19,12 +19,13 @@ use contracts::{
     table::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-        GetItemReq, GetItemResp, Item, PartitionDirectoryPort, PartitionDirectorySnapshot,
-        PartitionId, PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq,
-        PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
-        StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-        VectorQueryResp, VectorSearchPort,
+        GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, Item, MultiVectorQueryReq,
+        MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
+        PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort,
+        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
+        VectorSearchPort,
     },
 };
 use model::{Error, Result};
@@ -434,6 +435,16 @@ impl VectorSearchPort for PooledTableClient {
             return self.execute_for_partition(req.table_id, pid, |c| c.compact_vectors(req));
         }
         self.execute_primary_with_retry(req.table_id, |c| c.compact_vectors(req))
+    }
+
+    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
+        req.validate()?;
+        self.execute_primary_with_retry(req.table_id, |c| c.hybrid_query(req))
+    }
+
+    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        req.validate()?;
+        self.execute_primary_with_retry(req.table_id, |c| c.multi_vector_query(req))
     }
 }
 

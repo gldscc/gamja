@@ -357,6 +357,8 @@ impl<'a> Reader<'a> {
                 id.validate()?;
                 TableRpcRequest::GetMetrics(id)
             }
+            21 => TableRpcRequest::HybridQuery(self.read_hybrid_query_req()?),
+            22 => TableRpcRequest::MultiVectorQuery(self.read_multi_vector_query_req()?),
             _ => return Err(corrupt("unknown table RPC request tag")),
         };
         Ok(req)

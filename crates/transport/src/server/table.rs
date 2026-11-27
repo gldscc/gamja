@@ -274,6 +274,33 @@ fn dispatch_op(
             table_metrics.record_vector_query(res.is_ok(), elapsed_ns, nprobe, oversample);
             return encode_rpc_response(&res?);
         }
+        TableRpcRequest::HybridQuery(r) => {
+            let nprobe = r.nprobe;
+            let res = services
+                .vector
+                .as_ref()
+                .ok_or(Error::InvalidArgument(
+                    "vector search service is not mounted",
+                ))
+                .and_then(|v| v.hybrid_query(&r))
+                .map(TableRpcResponse::HybridQuery);
+            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            table_metrics.record_vector_query(res.is_ok(), elapsed_ns, nprobe, None);
+            return encode_rpc_response(&res?);
+        }
+        TableRpcRequest::MultiVectorQuery(r) => {
+            let res = services
+                .vector
+                .as_ref()
+                .ok_or(Error::InvalidArgument(
+                    "vector search service is not mounted",
+                ))
+                .and_then(|v| v.multi_vector_query(&r))
+                .map(TableRpcResponse::MultiVectorQuery);
+            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            table_metrics.record_vector_query(res.is_ok(), elapsed_ns, None, None);
+            return encode_rpc_response(&res?);
+        }
         TableRpcRequest::CompactVectors(r) => {
             if let Some(peer_role) = role
                 && !matches!(

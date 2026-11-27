@@ -87,6 +87,10 @@ impl OpsProxyService {
         })
     }
 
+    pub(crate) fn provider(&self) -> &std::sync::Arc<ClusterProvider> {
+        &self.provider
+    }
+
     pub fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>> {
         let bounded = limit.clamp(1, 512);
         if let Some(ctrl) = &self.controller {
