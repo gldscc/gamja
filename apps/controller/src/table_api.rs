@@ -12,7 +12,7 @@ use crate::{
     table_split::{assign_initial_partition_group, build_table_client, execute_split_partition},
 };
 use contracts::{
-    controller::{PeerRole, ReplicaGroupRecord},
+    controller::PeerRole,
     replication::ReplicaId,
     table::{
         CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionRange, TableId,
@@ -480,7 +480,7 @@ fn resolve_group_primary_client(
     consensus: &ConsensusEngine,
     group_id: contracts::replication::ReplicaGroupId,
 ) -> Result<(ReplicaId, transport::TableClient)> {
-    let group: ReplicaGroupRecord = consensus
+    let group = consensus
         .store()
         .find_replica_group(group_id)?
         .ok_or(Error::NotFound)?;

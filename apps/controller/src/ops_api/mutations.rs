@@ -56,20 +56,27 @@ pub(super) async fn handle_events_sse(
         if let Ok(Ok(evt)) = tokio::time::timeout(wait, rx.recv()).await
             && evt.seq > params.since_seq
         {
-            records.push(evt);
+            records.push(Arc::new(evt));
         }
     }
 
     ControllerHttpResponse {
         status: 200,
         content_type: "text/event-stream",
-        body: format_sse_stream(&records, true),
+        body: format_sse_stream_iter(records.iter().map(Arc::as_ref), true),
         leader_hint: None,
     }
 }
 
 /// Format [`OutboxEventRecord`]s as an RFC/WHATWG Server-Sent Events (`text/event-stream`) payload.
 pub fn format_sse_stream(records: &[OutboxEventRecord], include_keepalive: bool) -> Vec<u8> {
+    format_sse_stream_iter(records.iter(), include_keepalive)
+}
+
+fn format_sse_stream_iter<'a>(
+    records: impl IntoIterator<Item = &'a OutboxEventRecord>,
+    include_keepalive: bool,
+) -> Vec<u8> {
     let mut out = String::new();
     for rec in records {
         if let Ok(json) = rec.event.to_json() {

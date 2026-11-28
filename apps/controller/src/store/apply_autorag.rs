@@ -3,7 +3,7 @@ use super::{
     apply_ops::append_outbox_event_in_tx,
     commands::{ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
-    snapshot::SnapshotDelta,
+    snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use contracts::{
@@ -106,7 +106,10 @@ pub(super) fn apply_upsert_autorag_policy(
     tbl.insert(p_key.as_slice(), p_bytes.as_slice())?;
 
     let mut delta = SnapshotDelta {
-        upsert_autorag_policies: vec![policy.clone()],
+        ops: OpsSnapshotDelta {
+            upsert_autorag_policies: vec![policy.clone()],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
 
@@ -118,7 +121,7 @@ pub(super) fn apply_upsert_autorag_policy(
         };
         let s_bytes = encode(&init_stats)?;
         tbl.insert(s_key.as_slice(), s_bytes.as_slice())?;
-        delta.upsert_autorag_stats.push(init_stats);
+        delta.ops.upsert_autorag_stats.push(init_stats);
     }
     drop(tbl);
 
@@ -204,9 +207,12 @@ pub(super) fn apply_delete_autorag_policy(
 
     let next_rev = meta.revision.saturating_add(1);
     let mut delta = SnapshotDelta {
-        delete_autorag_policies: vec![policy_id.clone()],
-        delete_autorag_stats: vec![policy_id.clone()],
-        delete_autorag_dlq,
+        ops: OpsSnapshotDelta {
+            delete_autorag_policies: vec![policy_id.clone()],
+            delete_autorag_stats: vec![policy_id.clone()],
+            delete_autorag_dlq,
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -253,7 +259,7 @@ pub(super) fn apply_record_autorag_status(
         let s_key = autorag_stats_key(&s.policy_id);
         let bytes = encode(&s)?;
         tbl.insert(s_key.as_slice(), bytes.as_slice())?;
-        delta.upsert_autorag_stats.push(s);
+        delta.ops.upsert_autorag_stats.push(s);
     }
     for entry in upsert_dlq {
         if let Err(msg) = validate_policy_id_arg(&entry.policy_id) {
@@ -265,7 +271,7 @@ pub(super) fn apply_record_autorag_status(
         let d_key = autorag_dlq_key(&entry.policy_id, &entry.entry_id);
         let bytes = encode(&entry)?;
         tbl.insert(d_key.as_slice(), bytes.as_slice())?;
-        delta.upsert_autorag_dlq.push(entry);
+        delta.ops.upsert_autorag_dlq.push(entry);
     }
     drop(tbl);
 
@@ -349,6 +355,7 @@ pub(super) fn apply_replay_autorag_dlq(
     for (key_bytes, entry) in matched {
         let _ = tbl.remove(key_bytes.as_slice())?;
         delta
+            .ops
             .delete_autorag_dlq
             .push(autorag_dlq_storage_id(&entry.policy_id, &entry.entry_id));
         *per_policy_cleared.entry(entry.policy_id).or_insert(0) += 1;
@@ -371,7 +378,7 @@ pub(super) fn apply_replay_autorag_dlq(
         }
         let s_bytes = encode(&stats)?;
         tbl.insert(s_key.as_slice(), s_bytes.as_slice())?;
-        delta.upsert_autorag_stats.push(stats);
+        delta.ops.upsert_autorag_stats.push(stats);
     }
     drop(tbl);
 
@@ -384,7 +391,7 @@ pub(super) fn apply_replay_autorag_dlq(
         policy_id.unwrap_or_else(|| "all".to_owned()),
         EventSeverity::Info,
         serde_json::json!({
-            "replayed_count": delta.delete_autorag_dlq.len(),
+            "replayed_count": delta.ops.delete_autorag_dlq.len(),
         }),
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, now_ms)?;

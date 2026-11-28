@@ -10,6 +10,7 @@ use contracts::{
     unified_view::{CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionRef},
 };
 use model::{Error, Result};
+use std::sync::Arc;
 use transport::pki::unix_now_ms;
 
 /// Synchronous control-plane projection catalog service backed by controller Raft state.
@@ -91,12 +92,31 @@ impl<'a> ControllerProjectionService<'a> {
         self.consensus.store().get_projection(projection_id)
     }
 
+    /// Fetch a single projection catalog entry as a shared `Arc` without deep cloning.
+    pub(crate) fn get_projection_arc(
+        &self,
+        projection_id: &ProjectionId,
+    ) -> Result<Arc<ProjectionRef>> {
+        self.consensus
+            .require_readable_quorum()
+            .map_err(Self::map_propose_err)?;
+        self.consensus.store().get_projection_arc(projection_id)
+    }
+
     /// List all persisted projection catalog entries.
     pub fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
         self.consensus
             .require_readable_quorum()
             .map_err(Self::map_propose_err)?;
         self.consensus.store().list_projections()
+    }
+
+    /// List all persisted projection catalog entries as shared `Arc`s without deep cloning.
+    pub(crate) fn list_projections_arc(&self) -> Result<Vec<Arc<ProjectionRef>>> {
+        self.consensus
+            .require_readable_quorum()
+            .map_err(Self::map_propose_err)?;
+        self.consensus.store().list_projections_arc()
     }
 
     /// Delete a projection catalog entry across controller quorum.

@@ -2,7 +2,7 @@ use super::{
     AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES, REPLICA_GROUPS, TABLE_CATALOG,
     commands::{ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
-    snapshot::SnapshotDelta,
+    snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use contracts::{
@@ -111,9 +111,15 @@ pub(super) fn apply_create_table(
     meta.revision = meta.revision.saturating_add(1);
 
     let delta = SnapshotDelta {
-        replica_groups,
-        upsert_tables: vec![schema],
-        upsert_directories: vec![directory],
+        topology: TopologySnapshotDelta {
+            replica_groups,
+            ..TopologySnapshotDelta::default()
+        },
+        catalog: CatalogSnapshotDelta {
+            upsert_tables: vec![schema],
+            upsert_directories: vec![directory],
+            ..CatalogSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -167,8 +173,11 @@ pub(super) fn apply_delete_table(
 
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        delete_tables: vec![(schema.id, schema.name)],
-        delete_directories: vec![schema.id],
+        catalog: CatalogSnapshotDelta {
+            delete_tables: vec![(schema.id, schema.name)],
+            delete_directories: vec![schema.id],
+            ..CatalogSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -287,8 +296,14 @@ pub(super) fn apply_flip_partition_directory(
     meta.revision = meta.revision.saturating_add(1);
 
     let delta = SnapshotDelta {
-        replica_groups,
-        upsert_directories: vec![directory],
+        topology: TopologySnapshotDelta {
+            replica_groups,
+            ..TopologySnapshotDelta::default()
+        },
+        catalog: CatalogSnapshotDelta {
+            upsert_directories: vec![directory],
+            ..CatalogSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((

@@ -3,7 +3,7 @@ use super::{
     apply_ops::append_outbox_event_in_tx,
     commands::{ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
-    snapshot::SnapshotDelta,
+    snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use contracts::{
@@ -172,8 +172,11 @@ pub(super) fn apply_create_branch(
     drop(tbl);
 
     let mut delta = SnapshotDelta {
-        upsert_branches: vec![branch_ref.clone()],
-        upsert_branch_timestamps: vec![(now_ms, next_rev)],
+        ops: OpsSnapshotDelta {
+            upsert_branches: vec![branch_ref.clone()],
+            upsert_branch_timestamps: vec![(now_ms, next_rev)],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -265,8 +268,11 @@ pub(super) fn apply_merge_branch(
     drop(tbl);
 
     let mut delta = SnapshotDelta {
-        upsert_branches: vec![src_ref],
-        upsert_branch_timestamps: vec![(now_ms, next_rev)],
+        ops: OpsSnapshotDelta {
+            upsert_branches: vec![src_ref],
+            upsert_branch_timestamps: vec![(now_ms, next_rev)],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -351,7 +357,10 @@ pub(super) fn apply_delete_branch(
     drop(tbl);
 
     let mut delta = SnapshotDelta {
-        delete_branches: vec![req.branch_id.as_str().to_owned()],
+        ops: OpsSnapshotDelta {
+            delete_branches: vec![req.branch_id.as_str().to_owned()],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(

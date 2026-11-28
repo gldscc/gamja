@@ -1,12 +1,13 @@
 use super::{
-    ControllerReadSnapshot, PartitionDirectory, TableCatalog, default_cluster_feature_gate,
+    CatalogSnapshot, ControllerReadSnapshot, EphemeralDeltaRing, OpsSnapshot, PartitionDirectory,
+    SecuritySnapshot, TableCatalog, TopologySnapshot, default_cluster_feature_gate,
 };
 use crate::ca::{CaRootRecord, JoinTokenRecord};
 use crate::store::{
     AGENTS, CA_ROOT_KEY, CA_STATE, HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, ISSUED_CERTS, JOIN_TOKENS,
-    MAX_DELTA_RING, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE,
-    OUTBOX_EVENTS, PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS,
-    SNAPSHOT_SCHEDULES, TABLE_CATALOG, TENANT_QUOTAS,
+    MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS,
+    PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS, SNAPSHOT_SCHEDULES,
+    TABLE_CATALOG, TENANT_QUOTAS,
     apply_autorag::{
         OPS_AUTORAG_DLQ_PREFIX, OPS_AUTORAG_POLICY_PREFIX, OPS_AUTORAG_STATS_PREFIX,
         autorag_dlq_storage_id,
@@ -38,8 +39,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
-use transport::control::Placement;
-use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
+use transport::control::{Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 fn load_arc_map<T: DeserializeOwned>(
     tx: &ReadTransaction,
@@ -294,7 +294,7 @@ pub(in crate::store) fn build_snapshot_from_db(
         }
     }
 
-    let mut snapshot = ControllerReadSnapshot {
+    let mut topology = TopologySnapshot {
         meta: meta.clone(),
         last_cursor: log.last_cursor(meta.applied_order, meta.applied_term),
         earliest_order: log.earliest_order(),
@@ -306,34 +306,42 @@ pub(in crate::store) fn build_snapshot_from_db(
         agents_sorted: Arc::new(Vec::new()),
         replica_groups: Arc::new(replica_groups),
         placements: Arc::new(placements),
-        issued_certs_count,
-        table_catalog: Arc::new(table_catalog),
-        partition_directory: Arc::new(partition_directory),
         placement_policies: Arc::new(placement_policies),
-        delta_ring: Arc::new(VecDeque::new()),
-        max_delta_ring: MAX_DELTA_RING,
-        outbox: Arc::new(outbox),
-        hooks: Arc::new(hooks),
-        hook_dlq: Arc::new(hook_dlq),
-        quotas: Arc::new(quotas),
-        ilm_policies: Arc::new(ilm_policies),
-        snapshot_schedules: Arc::new(snapshot_schedules),
+        issued_certs_count,
         feature_gate: Arc::new(feature_gate),
-        external_auth: Arc::new(external_auth),
-        branches: Arc::new(branches),
-        branch_timestamps: Arc::new(branch_timestamps),
-        projections: Arc::new(projections),
-        autorag_policies: Arc::new(autorag_policies),
-        autorag_stats: Arc::new(autorag_stats),
-        autorag_dlq: Arc::new(autorag_dlq),
-        shield_policy: Arc::new(shield_policy),
-        worm_locks: Arc::new(worm_locks),
-        quarantined_principals: Arc::new(quarantined_principals),
-        shield_suspected_alerts_total,
-        scrub_iops_limits: Arc::new(scrub_iops_limits),
-        rebalance_throttles: Arc::new(rebalance_throttles),
+        delta_ring: EphemeralDeltaRing::default(),
     };
-    snapshot.rebuild_join_token_summaries();
-    snapshot.rebuild_agent_projections();
-    Ok(snapshot)
+    topology.rebuild_join_token_summaries();
+    topology.rebuild_agent_projections();
+
+    Ok(ControllerReadSnapshot {
+        topology,
+        catalog: CatalogSnapshot {
+            table_catalog: Arc::new(table_catalog),
+            partition_directory: Arc::new(partition_directory),
+        },
+        ops: OpsSnapshot {
+            outbox: Arc::new(outbox),
+            hooks: Arc::new(hooks),
+            hook_dlq: Arc::new(hook_dlq),
+            quotas: Arc::new(quotas),
+            ilm_policies: Arc::new(ilm_policies),
+            snapshot_schedules: Arc::new(snapshot_schedules),
+            branches: Arc::new(branches),
+            branch_timestamps: Arc::new(branch_timestamps),
+            projections: Arc::new(projections),
+            autorag_policies: Arc::new(autorag_policies),
+            autorag_stats: Arc::new(autorag_stats),
+            autorag_dlq: Arc::new(autorag_dlq),
+            scrub_iops_limits: Arc::new(scrub_iops_limits),
+            rebalance_throttles: Arc::new(rebalance_throttles),
+        },
+        security: SecuritySnapshot {
+            external_auth: Arc::new(external_auth),
+            shield_policy: Arc::new(shield_policy),
+            worm_locks: Arc::new(worm_locks),
+            quarantined_principals: Arc::new(quarantined_principals),
+            shield_suspected_alerts_total,
+        },
+    })
 }

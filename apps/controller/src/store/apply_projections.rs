@@ -4,7 +4,7 @@ use super::{
     apply_ops::append_outbox_event_in_tx,
     commands::{ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
-    snapshot::SnapshotDelta,
+    snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use contracts::{
@@ -115,7 +115,10 @@ pub(super) fn apply_create_projection(
 
     let next_rev = meta.revision.saturating_add(1);
     let mut delta = SnapshotDelta {
-        upsert_projections: vec![projection_ref],
+        ops: OpsSnapshotDelta {
+            upsert_projections: vec![projection_ref],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -172,7 +175,10 @@ pub(super) fn apply_delete_projection(
 
     let next_rev = meta.revision.saturating_add(1);
     let mut delta = SnapshotDelta {
-        delete_projections: vec![req.projection_id.as_str().to_owned()],
+        ops: OpsSnapshotDelta {
+            delete_projections: vec![req.projection_id.as_str().to_owned()],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(

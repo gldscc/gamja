@@ -11,9 +11,9 @@ pub mod projection;
 pub mod shield;
 
 pub use config::NfsGatewayConfig;
+pub use contracts::QuarantineSet;
 pub use gateway::NfsGatewayNode;
 pub use projection::ProjectionMountContext;
-pub use shield::NfsQuarantineSet;
 
 use model::Result;
 use std::{ffi::OsString, path::Path};

@@ -2,7 +2,7 @@
 
 mod files_port;
 
-use crate::shield::NfsQuarantineSet;
+use crate::shield::QuarantineSet;
 use contracts::{
     files::FilesPort,
     routing::ShardId,
@@ -79,15 +79,11 @@ struct ProjectionExportsState {
     ctx: ProjectionMountContext,
     slots: Mutex<SlotTable>,
     read_only: bool,
-    quarantine: Arc<NfsQuarantineSet>,
+    quarantine: Arc<QuarantineSet>,
 }
 
 impl ProjectionExportsState {
-    fn new(
-        ctx: ProjectionMountContext,
-        read_only: bool,
-        quarantine: Arc<NfsQuarantineSet>,
-    ) -> Self {
+    fn new(ctx: ProjectionMountContext, read_only: bool, quarantine: Arc<QuarantineSet>) -> Self {
         Self {
             ctx,
             slots: Mutex::new(SlotTable {
@@ -166,7 +162,7 @@ impl UnifiedExports {
             base,
             projections,
             read_only,
-            Arc::new(NfsQuarantineSet::default()),
+            Arc::new(QuarantineSet::default()),
         )
     }
 
@@ -174,7 +170,7 @@ impl UnifiedExports {
         base: RemoteExports,
         projections: Option<ProjectionMountContext>,
         read_only: bool,
-        quarantine: Arc<NfsQuarantineSet>,
+        quarantine: Arc<QuarantineSet>,
     ) -> ModelResult<Self> {
         let proj_dir_inode = InodeAddress::encode(ShardId(PROJ_ROOT_SHARD), EXPORT_ROOT)
             .map_err(|_| Error::InvalidArgument("invalid projection root inode"))?;

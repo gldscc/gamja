@@ -97,7 +97,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
     }
 
     let store = consensus.store();
-    let groups = store.list_replica_groups()?;
+    let groups = store.list_replica_groups_arc()?;
     let agents = consensus.liveness().merge_agents(store.list_agents()?);
     if agents.is_empty() {
         return Ok(());
@@ -189,7 +189,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
             .get(&group.leader_replica)
             .is_some_and(|a| a.role == ReplicaRole::Primary);
         if healthy_count >= quorum && leader_healthy {
-            let mut restored = group.clone();
+            let mut restored = (*group).clone();
             restored.sub_quorum_fail_closed = false;
             let audit = AuditInput {
                 timestamp_ms: now_ms,

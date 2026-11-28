@@ -7,6 +7,7 @@ mod gc_roots;
 pub mod keys;
 mod overlay;
 mod read;
+mod tree_builder;
 
 #[cfg(test)]
 mod tests;

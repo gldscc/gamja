@@ -3,7 +3,7 @@ use super::{
     apply_ops::append_outbox_event_in_tx,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     decode_guard, encode,
-    snapshot::SnapshotDelta,
+    snapshot::{SecuritySnapshotDelta, SnapshotDelta},
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use contracts::{
@@ -81,7 +81,10 @@ pub(super) fn increment_suspected_alerts_in_tx(
     let next = current.saturating_add(1);
     let encoded = encode(&next)?;
     tbl.insert(OPS_SHIELD_ALERTS_TOTAL_KEY, encoded.as_slice())?;
-    delta.shield_suspected_alerts_delta = delta.shield_suspected_alerts_delta.saturating_add(1);
+    delta.security.shield_suspected_alerts_delta = delta
+        .security
+        .shield_suspected_alerts_delta
+        .saturating_add(1);
     Ok(())
 }
 
@@ -150,7 +153,10 @@ fn apply_upsert_shield_policy(
 
     let next_rev = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        shield_policy: Some(policy.clone()),
+        security: SecuritySnapshotDelta {
+            shield_policy: Some(policy.clone()),
+            ..SecuritySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -201,7 +207,10 @@ fn apply_seal_worm_snapshot(
 
     let next_rev = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        upsert_worm_locks: vec![lock.clone()],
+        security: SecuritySnapshotDelta {
+            upsert_worm_locks: vec![lock.clone()],
+            ..SecuritySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -259,7 +268,10 @@ fn apply_delete_worm_snapshot(
 
     let next_rev = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        delete_worm_locks: vec![lock_id.clone()],
+        security: SecuritySnapshotDelta {
+            delete_worm_locks: vec![lock_id.clone()],
+            ..SecuritySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -345,7 +357,10 @@ fn apply_quarantine_principal(
 
     let next_rev = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        upsert_quarantined: vec![record.clone()],
+        security: SecuritySnapshotDelta {
+            upsert_quarantined: vec![record.clone()],
+            ..SecuritySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -396,7 +411,10 @@ fn apply_unquarantine_principal(
 
     let next_rev = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        delete_quarantined: vec![principal_id.clone()],
+        security: SecuritySnapshotDelta {
+            delete_quarantined: vec![principal_id.clone()],
+            ..SecuritySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(

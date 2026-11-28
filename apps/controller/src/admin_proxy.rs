@@ -423,8 +423,8 @@ pub fn execute_admin_op(
             })
         }
         AdminOpKind::DrainRack { rack_id, reason } => {
-            let agents = consensus.store().list_agents()?;
-            let matching: Vec<_> = agents.into_iter().filter(|a| a.rack == rack_id).collect();
+            let agents = consensus.store().list_agents_arc();
+            let matching: Vec<_> = agents.iter().filter(|a| a.rack == rack_id).collect();
             if matching.is_empty() {
                 return Err(ProposeError::Other(Error::NotFound));
             }
@@ -432,7 +432,8 @@ pub fn execute_admin_op(
                 .iter()
                 .map(|a| (a.replica_id, NodeState::Draining))
                 .collect();
-            let drained_nodes: Vec<String> = matching.into_iter().map(|a| a.node_id).collect();
+            let drained_nodes: Vec<String> =
+                matching.into_iter().map(|a| a.node_id.clone()).collect();
             let trimmed_reason = reason.trim();
             let detail = if trimmed_reason.is_empty() {
                 format!("drained {} node(s) in rack {rack_id}", drained_nodes.len())

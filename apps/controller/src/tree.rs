@@ -107,25 +107,22 @@ pub(crate) fn handle_liveness_delta(
 
     let store = consensus.store();
     let now_ms = unix_now_ms();
-    let agents = match store.list_agents() {
-        Ok(a) => a,
-        Err(err) => return error_response(err),
-    };
-    let by_node: BTreeMap<String, AgentRecord> = agents
-        .into_iter()
-        .map(|rec| (rec.node_id.clone(), rec))
+    let agents = store.list_agents_arc();
+    let by_node: BTreeMap<&str, &AgentRecord> = agents
+        .iter()
+        .map(|rec| (rec.node_id.as_str(), rec.as_ref()))
         .collect();
 
     // Refresh reporter & alive nodes purely in RAM (0 Raft commits, 0 revision bumps).
     let mut accepted_alive = 0usize;
-    if let Some(reporter) = by_node.get(&req.reporter_node_id) {
+    if let Some(reporter) = by_node.get(req.reporter_node_id.as_str()) {
         consensus
             .liveness()
             .record_alive(reporter.replica_id, &reporter.node_id, now_ms);
     }
     let mut recover_to_active = Vec::new();
     for node_id in &req.alive_nodes {
-        if let Some(agent) = by_node.get(node_id) {
+        if let Some(agent) = by_node.get(node_id.as_str()) {
             consensus
                 .liveness()
                 .record_alive(agent.replica_id, node_id, now_ms);
@@ -169,7 +166,7 @@ pub(crate) fn handle_liveness_delta(
     let degraded_candidates: Vec<ReplicaId> = req
         .degraded_nodes
         .iter()
-        .filter_map(|node_id| by_node.get(node_id))
+        .filter_map(|node_id| by_node.get(node_id.as_str()))
         .filter(|agent| agent.node_state == NodeState::Active)
         .map(|agent| agent.replica_id)
         .collect();
@@ -194,7 +191,7 @@ pub(crate) fn handle_liveness_delta(
         let mut dead_replicas: Vec<ReplicaId> = req
             .dead_nodes
             .iter()
-            .filter_map(|node_id| by_node.get(node_id))
+            .filter_map(|node_id| by_node.get(node_id.as_str()))
             .filter(|agent| !matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance))
             .map(|agent| agent.replica_id)
             .collect();

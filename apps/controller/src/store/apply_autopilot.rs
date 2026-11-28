@@ -3,7 +3,7 @@ use super::{
     apply_ops::append_outbox_event_in_tx,
     commands::{ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
-    snapshot::SnapshotDelta,
+    snapshot::{SnapshotDelta, TopologySnapshotDelta},
 };
 use crate::{
     audit::{AuditInput, append_audit_entry},
@@ -56,7 +56,7 @@ pub(super) fn apply_advance_cluster_epoch(
                     }
                     let bytes = encode(&rec)?;
                     agents_tbl.insert(rec.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
-                    delta.agents.push(rec.clone());
+                    delta.topology.agents.push(rec.clone());
                 }
                 unavailable_set.insert(rec.replica_id);
             } else if matches!(rec.node_state, NodeState::Fenced | NodeState::Maintenance) {
@@ -64,7 +64,7 @@ pub(super) fn apply_advance_cluster_epoch(
             }
         }
     }
-    delta.unavailable_replicas = unavailable_set.iter().copied().collect();
+    delta.topology.unavailable_replicas = unavailable_set.iter().copied().collect();
 
     // 2. Scan ALL ReplicaGroupRecords in this single transaction, updating affected groups at min_term = E+1
     //    or marking sub-quorum groups fail-closed (0 serial probes, 1 Raft commit for 50+ groups).
@@ -112,7 +112,7 @@ pub(super) fn apply_advance_cluster_epoch(
             if changed {
                 let bytes = encode(&grp)?;
                 grp_tbl.insert(grp.group_id.as_bytes().as_slice(), bytes.as_slice())?;
-                delta.replica_groups.push(grp);
+                delta.topology.replica_groups.push(grp);
             }
         }
     }
@@ -208,7 +208,7 @@ pub(super) fn apply_record_promotion_audit(
                     ));
                 }
             }
-            delta.replica_groups.push(grp);
+            delta.topology.replica_groups.push(grp);
         }
     }
 
@@ -239,7 +239,7 @@ pub(super) fn apply_record_promotion_audit(
                 }
                 let bytes = encode(&rec)?;
                 agents_tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
-                delta.agents.push(rec);
+                delta.topology.agents.push(rec);
             }
         }
     }
@@ -253,7 +253,7 @@ pub(super) fn apply_record_promotion_audit(
         EventSeverity::Info,
         serde_json::json!({
             "epoch": epoch,
-            "promoted_groups": delta.replica_groups.len(),
+            "promoted_groups": delta.topology.replica_groups.len(),
         }),
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, promo_evt, reported_at_ms)?;
@@ -304,7 +304,10 @@ pub(super) fn apply_upsert_placement_policy(
     )?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        upsert_policies: vec![policy],
+        topology: TopologySnapshotDelta {
+            upsert_policies: vec![policy],
+            ..TopologySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -337,9 +340,9 @@ pub(super) fn apply_set_agents_state(
             let bytes = encode(&rec)?;
             agents_tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
             if matches!(new_state, NodeState::Fenced | NodeState::Maintenance) {
-                delta.unavailable_replicas.push(replica_id);
+                delta.topology.unavailable_replicas.push(replica_id);
             }
-            delta.agents.push(rec);
+            delta.topology.agents.push(rec);
         }
     }
     drop(agents_tbl);
@@ -348,7 +351,7 @@ pub(super) fn apply_set_agents_state(
     let actor = audit
         .as_ref()
         .map_or_else(|| "controller".to_owned(), |a| a.actor.clone());
-    let changed_agents = delta.agents.clone();
+    let changed_agents = delta.topology.agents.clone();
     for rec in &changed_agents {
         let sev = match rec.node_state {
             NodeState::Fenced | NodeState::Degraded => EventSeverity::Warning,
@@ -391,7 +394,7 @@ pub(super) fn apply_set_agents_state(
         None
     };
 
-    if !delta.agents.is_empty() || entry.is_some() {
+    if !delta.topology.agents.is_empty() || entry.is_some() {
         meta.revision = meta.revision.saturating_add(1);
     }
     Ok((
@@ -424,7 +427,7 @@ pub(super) fn apply_gc_expired_state(
         }
         for tok_id in expired {
             let _ = tok_tbl.remove(tok_id.as_slice())?;
-            delta.evicted_tokens.push(tok_id);
+            delta.topology.evicted_tokens.push(tok_id);
         }
     }
 
@@ -444,7 +447,7 @@ pub(super) fn apply_gc_expired_state(
             for serial in expired_serials {
                 let _ = cert_tbl.remove(serial.to_be_bytes().as_slice())?;
             }
-            delta.issued_certs_count = Some(cert_tbl.len()? as usize);
+            delta.topology.issued_certs_count = Some(cert_tbl.len()? as usize);
         }
     }
 
@@ -477,7 +480,7 @@ pub(super) fn apply_admin_audit_and_state(
             }
             let bytes = encode(&rec)?;
             tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
-            delta.agents.push(rec.clone());
+            delta.topology.agents.push(rec.clone());
             let sev = match new_state {
                 NodeState::Fenced | NodeState::Degraded => EventSeverity::Warning,
                 _ => EventSeverity::Info,
@@ -512,7 +515,7 @@ pub(super) fn apply_admin_audit_and_state(
         let mut tbl = tx.open_table(REPLICA_GROUPS)?;
         let bytes = encode(&group)?;
         tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
-        delta.replica_groups.push(group);
+        delta.topology.replica_groups.push(group);
     }
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(

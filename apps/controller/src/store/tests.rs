@@ -366,7 +366,7 @@ fn read_queries_complete_wait_free_while_writer_holds_lock_across_slow_wal_sync(
     assert_eq!(by_rep.expect("rep-1").node_id, "node-1");
     assert_eq!(groups.len(), 1);
     assert_eq!(group.expect("group").leader_replica, primary_id);
-    assert_eq!(got_placement, Some(placement));
+    assert_eq!(got_placement.as_deref(), Some(&placement));
     assert_eq!(placements.len(), 1);
 
     // Release simulated slow WAL sync_all and verify writer finishes and commits cleanly.
@@ -1012,4 +1012,266 @@ fn external_auth_persist_mask_secret_preserve_scim_rotate_and_reopen_parity() {
         reopened.external_auth_internal().scim.token_hash.as_deref(),
         Some(token_hash.as_str())
     );
+}
+
+#[test]
+fn snapshot_substructs_derive_eq_and_ephemeral_delta_ring_isolation() {
+    use super::snapshot::ControllerReadSnapshot;
+    use contracts::controller::TopologyDelta;
+
+    let base = ControllerReadSnapshot::default();
+    let mut with_ring = base.clone();
+    with_ring.topology.delta_ring.max_entries = 1;
+    Arc::make_mut(&mut with_ring.topology.delta_ring.entries).push_back(Arc::new(TopologyDelta {
+        from_revision: 0,
+        to_revision: 1,
+        epoch: 1,
+        ..TopologyDelta::default()
+    }));
+    // Ephemeral delta_ring differences must not break persistent snapshot equality.
+    assert_eq!(base, with_ring);
+    assert_eq!(base.topology, with_ring.topology);
+
+    let mut diff_topo = base.clone();
+    diff_topo.topology.issued_certs_count = 42;
+    assert_ne!(base.topology, diff_topo.topology);
+    assert_ne!(base, diff_topo);
+
+    let mut diff_cat = base.clone();
+    Arc::make_mut(&mut diff_cat.catalog.table_catalog)
+        .table_ids
+        .insert(contracts::table::TableId(1), "t1".into());
+    assert_ne!(base.catalog, diff_cat.catalog);
+    assert_ne!(base, diff_cat);
+
+    let mut diff_ops = base.clone();
+    Arc::make_mut(&mut diff_ops.ops.branch_timestamps).insert(1_000, 7);
+    assert_ne!(base.ops, diff_ops.ops);
+    assert_ne!(base, diff_ops);
+
+    let mut diff_sec = base.clone();
+    diff_sec.security.shield_suspected_alerts_total = 3;
+    assert_ne!(base.security, diff_sec.security);
+    assert_ne!(base, diff_sec);
+}
+
+#[test]
+fn snapshot_delta_merge_equivalence_across_all_domains() {
+    use super::commands::RaftMeta;
+    use super::snapshot::{
+        CatalogSnapshotDelta, ControllerReadSnapshot, OpsSnapshotDelta, SecuritySnapshotDelta,
+        SnapshotDelta, TopologySnapshotDelta,
+    };
+    use contracts::{
+        security_shield::ShieldPolicy,
+        table::{
+            AttributeType, KeyAttribute, KeySchema, PartitionDirectorySnapshot, PartitionId,
+            PartitionRange, ProvisionedThroughput, TableId, TableSchema,
+        },
+    };
+    use transport::control::RebalanceThrottleRecord;
+
+    let dir = tempdir().expect("tempdir");
+    let log = CatchupLog::open(dir.path().join("catchup.log")).expect("log");
+
+    let tid = TableId(5);
+    let gid = ReplicaGroupId([5; 16]);
+    let schema = TableSchema {
+        id: tid,
+        name: "events".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 100,
+    };
+    let part_dir = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![PartitionRange {
+            id: PartitionId(1),
+            table_id: tid,
+            start_key: Vec::new(),
+            end_key: None,
+            group_id: gid,
+            epoch: 1,
+        }],
+    };
+
+    let d1 = SnapshotDelta {
+        topology: TopologySnapshotDelta {
+            agents: vec![sample_agent(1, ReplicaRole::Primary, Some(gid))],
+            issued_certs_count: Some(1),
+            ..TopologySnapshotDelta::default()
+        },
+        catalog: CatalogSnapshotDelta {
+            upsert_tables: vec![schema],
+            upsert_directories: vec![part_dir],
+            ..CatalogSnapshotDelta::default()
+        },
+        ops: OpsSnapshotDelta {
+            upsert_branch_timestamps: vec![(1_000, 1)],
+            ..OpsSnapshotDelta::default()
+        },
+        security: SecuritySnapshotDelta {
+            shield_suspected_alerts_delta: 2,
+            ..SecuritySnapshotDelta::default()
+        },
+    };
+    let d2 = SnapshotDelta {
+        topology: TopologySnapshotDelta {
+            replica_groups: vec![ReplicaGroupRecord {
+                group_id: gid,
+                leader_replica: ReplicaId([1; 16]),
+                term: AuthorityTerm(1),
+                members: vec![ReplicaId([1; 16])],
+                erasure: None,
+                last_promotion_ms: 0,
+                sub_quorum_fail_closed: false,
+            }],
+            issued_certs_count: Some(2),
+            ..TopologySnapshotDelta::default()
+        },
+        catalog: CatalogSnapshotDelta::default(),
+        ops: OpsSnapshotDelta {
+            upsert_rebalance_throttles: vec![RebalanceThrottleRecord {
+                target: "rack-1".into(),
+                mbps: 120,
+                updated_at_ms: 2_000,
+            }],
+            ..OpsSnapshotDelta::default()
+        },
+        security: SecuritySnapshotDelta {
+            shield_policy: Some(ShieldPolicy {
+                enabled: true,
+                ..ShieldPolicy::default()
+            }),
+            shield_suspected_alerts_delta: 5,
+            ..SecuritySnapshotDelta::default()
+        },
+    };
+
+    let meta1 = RaftMeta {
+        revision: 1,
+        applied_order: 1,
+        applied_term: 1,
+        ..RaftMeta::default()
+    };
+    let meta2 = RaftMeta {
+        revision: 2,
+        applied_order: 2,
+        applied_term: 1,
+        ..RaftMeta::default()
+    };
+
+    let base = ControllerReadSnapshot::default();
+    let seq = base
+        .apply_delta(&meta1, &log, d1.clone())
+        .apply_delta(&meta2, &log, d2.clone());
+
+    let mut merged = d1;
+    merged.merge(d2);
+    let combined = base.apply_delta(&meta2, &log, merged);
+
+    assert_eq!(seq, combined);
+    assert_eq!(combined.topology.issued_certs_count, 2);
+    assert_eq!(combined.security.shield_suspected_alerts_total, 7);
+    assert!(combined.security.shield_policy.enabled);
+    assert_eq!(combined.catalog.table_catalog.tables.len(), 1);
+    assert_eq!(combined.ops.rebalance_throttles.len(), 1);
+}
+
+#[test]
+fn arc_read_helpers_share_arc_instances_without_deep_cloning() {
+    let dir = tempdir().expect("tempdir");
+    let store = ControllerStore::open(dir.path(), ReplicaGroupId([3; 16]), ReplicaId([3; 16]))
+        .expect("open");
+
+    apply_cmd(
+        &store,
+        ControllerCommand::InitCa {
+            root: CaRootRecord {
+                cluster_id: "arc-cluster".into(),
+                root_cert_pem: "pem".into(),
+                root_key_pkcs8_der: vec![1, 2, 3],
+                ski: [4; 20],
+                ca_sha256_pin: [5; 32],
+                next_serial: 1,
+            },
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::SetScrubIops {
+            config: transport::control::ScrubIopsLimitRecord {
+                target_node_id: "node-1".into(),
+                iops_limit: 500,
+                updated_at_ms: 100,
+            },
+            audit: sample_audit(100, "scrub_iops"),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::UpsertShieldPolicy {
+            policy: Box::new(contracts::security_shield::ShieldPolicy {
+                enabled: true,
+                ..contracts::security_shield::ShieldPolicy::default()
+            }),
+            audit: sample_audit(101, "shield_policy"),
+        },
+    );
+
+    let ca_before = store.get_ca_root().expect("ca").expect("some ca");
+    let scrub_before = store.get_scrub_iops_limit("node-1").expect("some scrub");
+    let shield_before = store.shield_policy();
+    let gate_before = store.feature_gate();
+    let catalog_before = store.table_catalog();
+
+    // Repeated reads return the exact same Arc pointer without cloning inner records.
+    assert!(Arc::ptr_eq(
+        &ca_before,
+        &store.get_ca_root().expect("ca").expect("some ca")
+    ));
+    assert!(Arc::ptr_eq(
+        &scrub_before,
+        &store.get_scrub_iops_limit("node-1").expect("some scrub")
+    ));
+    assert!(Arc::ptr_eq(&shield_before, &store.shield_policy()));
+
+    // Mutate an unrelated ops field; topology/catalog/security Arcs remain structurally shared.
+    apply_cmd(
+        &store,
+        ControllerCommand::SetRebalanceThrottle {
+            config: transport::control::RebalanceThrottleRecord {
+                target: "rack-a".into(),
+                mbps: 100,
+                updated_at_ms: 200,
+            },
+            audit: sample_audit(200, "rebalance_throttle"),
+        },
+    );
+
+    assert!(Arc::ptr_eq(
+        &ca_before,
+        &store.get_ca_root().expect("ca").expect("some ca")
+    ));
+    assert!(Arc::ptr_eq(
+        &scrub_before,
+        &store.get_scrub_iops_limit("node-1").expect("some scrub")
+    ));
+    assert!(Arc::ptr_eq(&shield_before, &store.shield_policy()));
+    assert!(Arc::ptr_eq(&gate_before, &store.feature_gate()));
+    assert!(Arc::ptr_eq(&catalog_before, &store.table_catalog()));
 }
