@@ -7,9 +7,11 @@
 
 pub mod config;
 pub mod gateway;
+pub mod projection;
 
 pub use config::NfsGatewayConfig;
 pub use gateway::NfsGatewayNode;
+pub use projection::ProjectionMountContext;
 
 use model::Result;
 use std::{ffi::OsString, path::Path};

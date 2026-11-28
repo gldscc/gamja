@@ -35,6 +35,7 @@ pub(crate) struct State {
     pub closed: AtomicBool,
     pub uploads: [Mutex<()>; 64],
     pub repositories: [Mutex<()>; 64],
+    pub cdc_chunks: [Mutex<()>; 64],
     pub counter: Mutex<()>,
     pub _lock: File,
 }
@@ -114,6 +115,7 @@ impl Gateway {
                 closed: AtomicBool::new(false),
                 uploads: std::array::from_fn(|_| Mutex::new(())),
                 repositories: std::array::from_fn(|_| Mutex::new(())),
+                cdc_chunks: std::array::from_fn(|_| Mutex::new(())),
                 counter: Mutex::new(()),
                 _lock: lock,
             }),

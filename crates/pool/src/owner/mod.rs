@@ -399,6 +399,10 @@ impl Pool {
         Arc::clone(&self.blob)
     }
 
+    pub fn projection_store(&self) -> crate::projection::ProjectionStore {
+        crate::projection::ProjectionStore::new(Arc::clone(&self.store), Arc::clone(&self.blob))
+    }
+
     pub fn checkpoint(&self) -> Result<u64> {
         self.store.checkpoint()
     }

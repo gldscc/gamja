@@ -201,6 +201,9 @@ async fn mount_blob(
     let repo_out = repo.clone();
     gateway
         .work(move |state| {
+            if crate::cdc::mount_blob(&state, &from, &repo, &digest)? {
+                return Ok(());
+            }
             let object = state
                 .objects
                 .head_object(state.config.dataset, &wire::blob_key(&from, &digest))?;

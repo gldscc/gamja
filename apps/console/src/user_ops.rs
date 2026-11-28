@@ -10,6 +10,7 @@ use crate::{
     encode_hex,
     http_router::user_routes::UserHttpAuth,
     ops_proxy::OpsProxyService,
+    projection_ops::ProjectionCatalogService,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
     user_tables_ops::{
         CreateUserTableRequest, TableItemsQueryRequest, TableItemsResponse, TableOpError,
@@ -114,6 +115,7 @@ pub struct UserOpsService {
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
     pub(crate) state: Option<PooledStateClient>,
     pub(crate) branches: BranchCatalogService,
+    pub(crate) projections: ProjectionCatalogService,
     pub(crate) fallback: Mutex<UserFallbackState>,
     hmac_key: Zeroizing<[u8; 32]>,
     pub(crate) endpoints: UserEndpointsResponse,
@@ -139,6 +141,7 @@ impl UserOpsService {
             .pooled_state("web-multipart")
             .ok();
         let branch_state = ops.provider().agent_pool().pooled_state("branches").ok();
+        let proj_state = ops.provider().agent_pool().pooled_state("projections").ok();
         Ok(Self {
             authority,
             authority_addr,
@@ -147,6 +150,7 @@ impl UserOpsService {
             file_share_storage,
             state,
             branches: BranchCatalogService::new(branch_state),
+            projections: ProjectionCatalogService::new(proj_state),
             fallback: Mutex::new(UserFallbackState::default()),
             hmac_key: Zeroizing::new(key),
             endpoints,

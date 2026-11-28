@@ -75,6 +75,9 @@ const fn default_ttl_secs() -> u64 {
 const fn default_agent_wait_secs() -> u64 {
     30
 }
+const fn default_cdc_dedup_min_bytes() -> u64 {
+    256 * 1024
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +208,8 @@ pub struct RegistryGatewayConfig {
     pub upload_ttl_seconds: u64,
     #[serde(default = "default_agent_wait_secs")]
     pub agent_wait_seconds: u64,
+    #[serde(default = "default_cdc_dedup_min_bytes")]
+    pub cdc_dedup_min_bytes: u64,
 }
 
 impl Default for RegistryGatewayConfig {
@@ -236,6 +241,7 @@ impl Default for RegistryGatewayConfig {
             max_spool_bytes: default_spool_bytes(),
             upload_ttl_seconds: default_ttl_secs(),
             agent_wait_seconds: default_agent_wait_secs(),
+            cdc_dedup_min_bytes: default_cdc_dedup_min_bytes(),
         }
     }
 }
@@ -334,6 +340,11 @@ impl RegistryGatewayConfig {
                 .parse()
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT_WAIT_SECS"))?;
         }
+        if let Some(v) = non_empty(&get, "GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES") {
+            self.cdc_dedup_min_bytes = v.parse().map_err(|_| {
+                Error::InvalidArgument("invalid GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES")
+            })?;
+        }
         if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
         {
             let boot = BootstrapConfig::from_env_with(&get)?;
@@ -426,6 +437,7 @@ impl RegistryGatewayConfig {
         cfg.max_uploads = self.max_uploads as u64;
         cfg.max_spool_bytes = self.max_spool_bytes;
         cfg.upload_ttl = Duration::from_secs(self.upload_ttl_seconds);
+        cfg.cdc_dedup_min_bytes = self.cdc_dedup_min_bytes;
         cfg
     }
 

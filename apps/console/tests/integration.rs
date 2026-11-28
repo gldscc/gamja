@@ -5497,6 +5497,234 @@ p, role:team-b, tables, *, team_b_*, allow
         .unwrap();
     assert_eq!(user_del_br.status(), 200);
 
+    // 5f. Wave 2 Unified View Projection APIs: Admin RBAC, CSRF/Origin, and fail-closed source ACLs.
+    let unauth_admin_proj = admin_client
+        .get(format!("{origin}/console/api/admin/projections"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_admin_proj.status(), 401);
+
+    let tenant_to_admin_proj = client_a
+        .get(format!("{origin}/console/api/admin/projections"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tenant_to_admin_proj.status(), 401);
+
+    let bad_csrf_proj = client_a
+        .post(format!("{origin}/console/api/user/projections/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", "wrong-csrf")
+        .json(&serde_json::json!({
+            "projection_id": "proj-csrf-fail",
+            "export_path": "/s3/a",
+            "source": { "kind": "s3_bucket", "bucket": "bucket-a", "prefix": "" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf_proj.status(), 401);
+
+    let bad_origin_proj = client_a
+        .post(format!("{origin}/console/api/user/projections/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", "https://evil.example")
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "projection_id": "proj-origin-fail",
+            "export_path": "/s3/a",
+            "source": { "kind": "s3_bucket", "bucket": "bucket-a", "prefix": "" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin_proj.status(), 401);
+
+    // Tenant A cannot mount Tenant B's S3 bucket or OCI repository (fail-closed 403).
+    let cross_s3_proj = client_a
+        .post(format!("{origin}/console/api/user/projections/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "projection_id": "proj-cross-s3",
+            "export_path": "/s3/bucket-b",
+            "source": { "kind": "s3_bucket", "bucket": "bucket-b", "prefix": "" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_s3_proj.status(), 403);
+
+    let cross_oci_proj = client_a
+        .post(format!("{origin}/console/api/user/projections/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "projection_id": "proj-cross-oci",
+            "export_path": "/oci/team-b",
+            "source": { "kind": "oci_repository_tag", "repository": "team-b/app", "reference": "latest" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_oci_proj.status(), 403);
+
+    // Tenant A cannot spoof owner_principal to escalate.
+    let spoof_owner_proj = client_a
+        .post(format!("{origin}/console/api/user/projections/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "projection_id": "proj-spoof",
+            "export_path": "/s3/spoof",
+            "source": { "kind": "s3_bucket", "bucket": "bucket-a", "prefix": "" },
+            "rbac": {
+                "owner_principal": "user-b",
+                "allowed_principals": [],
+                "allow_read_roles": [],
+                "allow_write_roles": [],
+                "read_only_for_non_owners": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_owner_proj.status(), 403);
+
+    // Tenant A mounts its authorized S3 bucket (RO) and OCI repo (COW).
+    let user_s3_proj = client_a
+        .post(format!("{origin}/console/api/user/projections/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "projection_id": "proj-a-s3",
+            "export_path": "/s3/bucket-a",
+            "source": { "kind": "s3_bucket", "bucket": "bucket-a", "prefix": "ml/" },
+            "mode": { "kind": "read_only" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_s3_proj.status(), 200);
+    let user_s3_json: serde_json::Value = user_s3_proj.json().await.unwrap();
+    assert_eq!(user_s3_json["projection_id"], "proj-a-s3");
+    assert_eq!(user_s3_json["copied_bytes"], 0);
+
+    let user_oci_proj = client_a
+        .post(format!("{origin}/console/api/user/projections/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "projection_id": "proj-a-oci",
+            "export_path": "/oci/team-a-app",
+            "source": { "kind": "oci_repository_tag", "repository": "team-a/app", "reference": "latest" },
+            "mode": { "kind": "cow_branch_overlay", "branch_id": "exp/oci-a" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_oci_proj.status(), 200);
+
+    // Tenant A lists both; Tenant B lists 0 (cross-tenant isolation).
+    let list_a_proj: serde_json::Value = client_a
+        .get(format!("{origin}/console/api/user/projections"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_a_proj["projections"].as_array().unwrap().len(), 2);
+
+    let list_b_proj: serde_json::Value = client_b
+        .get(format!("{origin}/console/api/user/projections"))
+        .header("Cookie", &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_b_proj["projections"].as_array().unwrap().len(), 0);
+
+    // Tenant B cannot delete Tenant A's projection.
+    let cross_del_proj = client_b
+        .post(format!(
+            "{origin}/console/api/user/projections/proj-a-s3/delete"
+        ))
+        .header("Cookie", &cookie_b)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_b)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_del_proj.status(), 403);
+
+    // Admin lists, creates, and deletes via /console/api/admin/projections*.
+    let admin_list_proj: serde_json::Value = admin_client
+        .get(format!("{origin}/console/api/admin/projections"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_list_proj["projections"].as_array().unwrap().len(), 2);
+
+    let admin_create_proj = admin_client
+        .post(format!("{origin}/console/api/admin/projections/create"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "projection_id": "proj-admin-global",
+            "export_path": "/admin/shared",
+            "source": { "kind": "s3_bucket", "bucket": "bucket-b", "prefix": "" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_create_proj.status(), 200);
+
+    let admin_del_proj = admin_client
+        .post(format!(
+            "{origin}/console/api/admin/projections/proj-admin-global/delete"
+        ))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_del_proj.status(), 200);
+
+    for pid in ["proj-a-s3", "proj-a-oci"] {
+        let user_del_proj = client_a
+            .post(format!(
+                "{origin}/console/api/user/projections/{pid}/delete"
+            ))
+            .header("Cookie", &cookie_a)
+            .header("Origin", &origin)
+            .header("X-CSRF-Token", &csrf_a)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(user_del_proj.status(), 200);
+    }
+
     idp_handle.abort();
     node.shutdown().await?;
     agent_srv.shutdown()?;

@@ -7,6 +7,7 @@ mod lifecycle;
 pub mod model;
 mod object;
 mod port;
+mod projection_port;
 mod properties;
 mod store;
 mod trees;
@@ -18,6 +19,7 @@ pub use data::atomic::{
 };
 pub use format::BLOCK_BYTES;
 pub use object::{NativeListing, NativeListingNode, NativeObjectHead, PinnedFile, PinnedObject};
+pub use projection_port::ProjectedFilesAdapter;
 pub use store::{FileSystem, read_export_identity};
 
 #[cfg(test)]

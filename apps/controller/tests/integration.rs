@@ -13,6 +13,8 @@ mod ca_enroll;
 mod failover;
 #[path = "integration/ops_events_hooks.rs"]
 mod ops_events_hooks;
+#[path = "integration/projections.rs"]
+mod projections;
 #[path = "integration/quorum_ha.rs"]
 mod quorum_ha;
 #[path = "integration/scale_10k.rs"]

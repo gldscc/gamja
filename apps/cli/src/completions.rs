@@ -27,6 +27,7 @@ const TOP_COMMANDS: &[&str] = &[
     "quota",
     "ilm",
     "branch",
+    "mount",
     "upgrade",
     "ask",
 ];
@@ -76,6 +77,7 @@ fn subcommands_for(cmd: &str) -> &'static str {
         "quota" => "list set",
         "ilm" => "list set",
         "branch" => "create list diff merge delete",
+        "mount" => "create list delete",
         "upgrade" => "plan verify",
         "storage" => {
             "create-image format-device inspect-devices inspect-stripes info gc-offline gc-physical join-image join-device grow-image grow-device replace-device remove-device block"

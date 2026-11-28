@@ -20,6 +20,7 @@ pub mod context;
 pub mod diag;
 pub mod http_client;
 pub mod lifecycle_cmd;
+pub mod mount_cmd;
 pub mod ops_cmd;
 pub mod output;
 pub mod probe;
@@ -69,6 +70,7 @@ Operability, Observability & Lifecycle:
   gamja quota <list|set> ...
   gamja ilm <list|set> ...
   gamja branch <create|list|diff|merge|delete> ...
+  gamja mount <create|list|delete> ...
   gamja upgrade <plan|verify> --target-version <ver>
   gamja ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>]
   gamja storage <subcommand> [args...]
@@ -241,6 +243,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
                         | "quota"
                         | "ilm"
                         | "branch"
+                        | "mount"
                         | "upgrade"
                         | "ask"
                 )

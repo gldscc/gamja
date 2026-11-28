@@ -7,6 +7,7 @@ import {
   Folder,
   FolderPlus,
   HardDrive,
+  Layers,
   Link2,
   Plus,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { useToast } from '@/components/shared/ToastProvider';
 import {
   AlertDialog,
@@ -153,6 +155,9 @@ export function BucketsView({
   const [presignTtlSecs, setPresignTtlSecs] = React.useState('3600');
   const [presignResult, setPresignResult] = React.useState<PresignObjectResponse | null>(null);
   const [presignBusy, setPresignBusy] = React.useState(false);
+
+  const [mountOpen, setMountOpen] = React.useState(false);
+  const [mountTargetBucket, setMountTargetBucket] = React.useState<string | null>(null);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const resumeInputRef = React.useRef<HTMLInputElement>(null);
@@ -614,17 +619,31 @@ export function BucketsView({
                         {sp?.item_count != null ? number(sp.item_count) : '-'}
                       </TableCell>
                       <TableCell className="text-right">
-                        {rec?.can_delete && (
+                        <div className="inline-flex items-center gap-1">
                           <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
-                            onClick={() => setDeleteBucketTarget(rec)}
-                            aria-label={`Delete bucket ${name}`}
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setMountTargetBucket(name);
+                              setMountOpen(true);
+                            }}
+                            aria-label={`Mount bucket ${name}`}
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Layers className="h-3.5 w-3.5" />
+                            <span>{t('projections.mount_action', undefined, locale)}</span>
                           </Button>
-                        )}
+                          {rec?.can_delete && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                              onClick={() => setDeleteBucketTarget(rec)}
+                              aria-label={`Delete bucket ${name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                        </div>
                       </TableCell>
                     </TableRow>
                   );
@@ -642,6 +661,19 @@ export function BucketsView({
             ariaLabel="Buckets pagination"
           />
         </Card>
+
+        <ProjectionMountSection
+          csrfToken={csrfToken}
+          locale={locale}
+          sourceKind="s3_bucket"
+          defaultTarget={
+            mountTargetBucket
+              ? { kind: 's3_bucket', bucketOrRepo: mountTargetBucket, prefixOrRef: '' }
+              : null
+          }
+          mountOpen={mountOpen}
+          onMountOpenChange={setMountOpen}
+        />
 
         <Dialog open={createBucketOpen} onOpenChange={setCreateBucketOpen}>
           <DialogContent>
@@ -805,6 +837,17 @@ export function BucketsView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setMountTargetBucket(selectedBucket);
+              setMountOpen(true);
+            }}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span>{t('projections.mount_action', undefined, locale)}</span>
+          </Button>
           {catalogPage?.can_mkdir && (
             <Button variant="secondary" size="sm" onClick={() => setMkdirOpen(true)}>
               <FolderPlus className="h-3.5 w-3.5" />
@@ -1011,6 +1054,19 @@ export function BucketsView({
           ariaLabel="Objects pagination"
         />
       </Card>
+
+      <ProjectionMountSection
+        csrfToken={csrfToken}
+        locale={locale}
+        sourceKind="s3_bucket"
+        defaultTarget={{
+          kind: 's3_bucket',
+          bucketOrRepo: mountTargetBucket ?? selectedBucket,
+          prefixOrRef: prefix,
+        }}
+        mountOpen={mountOpen}
+        onMountOpenChange={setMountOpen}
+      />
 
       {pendingUploads.length > 0 && (
         <Card className="overflow-hidden">

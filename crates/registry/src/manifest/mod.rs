@@ -1,4 +1,4 @@
-mod json;
+pub(crate) mod json;
 use crate::{
     server::{Gateway, State, shard},
     storage::{self, change, encoded, load},
@@ -147,21 +147,30 @@ pub(crate) async fn handle(
                         } else {
                             wire::blob_key(&repo, &descriptor.digest)
                         };
-                        let object = state
-                            .objects
-                            .head_object(state.config.dataset, &key)
-                            .map_err(|error| {
-                                if matches!(error, model::Error::NotFound) {
-                                    Error::new(
-                                        400,
-                                        "MANIFEST_BLOB_UNKNOWN",
-                                        "referenced content absent from repository",
-                                    )
-                                } else {
-                                    error.into()
+                        let size = match state.objects.head_object(state.config.dataset, &key) {
+                            Ok(object) => object.size,
+                            Err(model::Error::NotFound) if !document.is_index() => {
+                                match crate::cdc::head_blob(&state, &repo, &descriptor.digest)? {
+                                    Some(size) => size,
+                                    None => {
+                                        return Err(Error::new(
+                                            400,
+                                            "MANIFEST_BLOB_UNKNOWN",
+                                            "referenced content absent from repository",
+                                        ));
+                                    }
                                 }
-                            })?;
-                        if object.size != descriptor.size {
+                            }
+                            Err(model::Error::NotFound) => {
+                                return Err(Error::new(
+                                    400,
+                                    "MANIFEST_BLOB_UNKNOWN",
+                                    "referenced content absent from repository",
+                                ));
+                            }
+                            Err(error) => return Err(error.into()),
+                        };
+                        if size != descriptor.size {
                             return Err(Error::new(
                                 400,
                                 "MANIFEST_BLOB_UNKNOWN",

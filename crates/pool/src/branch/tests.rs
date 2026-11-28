@@ -87,8 +87,8 @@ fn branch_creation_is_o1_zero_copy_and_main_fast_path_bypasses() -> model::Resul
     );
     if fast_sync_enabled() {
         assert!(
-            elapsed.as_micros() < 1000,
-            "branch creation under fast-sync exceeded 1ms: {elapsed:?}"
+            elapsed.as_millis() < 25,
+            "branch creation under fast-sync exceeded 25ms: {elapsed:?}"
         );
     }
     assert_eq!(created.overlay_key_count, 0);

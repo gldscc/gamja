@@ -6,6 +6,8 @@ mod cloning;
 mod commits;
 #[path = "integration/conformance.rs"]
 mod conformance;
+#[path = "integration/fastcdc_range_projection.rs"]
+mod fastcdc_range_projection;
 #[path = "integration/finish_reads.rs"]
 mod finish_reads;
 #[path = "integration/parallel.rs"]

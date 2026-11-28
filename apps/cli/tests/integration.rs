@@ -4,6 +4,8 @@
 mod branches;
 #[path = "integration/chaos_nemesis.rs"]
 mod chaos_nemesis;
+#[path = "integration/mount.rs"]
+mod mount;
 #[path = "integration/msa_e2e.rs"]
 mod msa_e2e;
 #[path = "integration/table_vector_e2e.rs"]
