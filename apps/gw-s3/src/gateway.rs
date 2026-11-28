@@ -146,6 +146,7 @@ impl S3GatewayNode {
             static_credentials: s3_cfg.credentials.clone(),
             quarantine: Arc::clone(&quarantine),
             writers: Arc::clone(&writers),
+            shield: Arc::clone(&shield),
         }));
         s3_cfg.max_connections = config.max_connections;
         s3_cfg.max_active_requests = config.max_active_requests;
@@ -189,6 +190,7 @@ impl S3GatewayNode {
             authority: authority.clone(),
             quarantine: Arc::clone(&quarantine),
             writers,
+            shield: Arc::clone(&shield),
             inner_s3_addr,
         });
         let mut sync_stopping = stop.subscribe();

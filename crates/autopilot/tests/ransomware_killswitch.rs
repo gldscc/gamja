@@ -162,7 +162,12 @@ async fn ransomware_suspected_triggers_tier1_worm_quarantine_and_tier2_restore_c
         pre_infection_generation: 42,
         sample_keys: vec!["ledger.csv.locked".to_owned()],
         detected_at_ms: 2_000_000,
+        overwrite_ops: 16,
+        delete_ops: 0,
+        extension_mutated_ops: 16,
+        ransom_note_detected: false,
     };
+    assert!(payload.has_definite_ransomware_signal());
     let cloud_event = payload
         .to_cloud_event("evt-ransom-1", "gamja-pool/node-01")
         .unwrap();
@@ -252,4 +257,217 @@ async fn ransomware_suspected_triggers_tier1_worm_quarantine_and_tier2_restore_c
         PrescriptionStatus::Approved
     );
     assert!(engine.audit_log().verify_chain().is_ok());
+}
+
+#[tokio::test]
+async fn high_entropy_alert_without_definite_signal_withholds_quarantine_and_worm_freeze() {
+    let backend = Arc::new(RansomwareTestBackend::default());
+    let mut engine = AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
+
+    // 1. Plain incompressible burst (e.g., encrypted backup uploads without overwrite/delete + ext mutation).
+    let plain_burst = RansomwareAlertPayload {
+        principal_id: "user:backup-agent".to_owned(),
+        bucket: "archives".to_owned(),
+        burst_ops: 64,
+        burst_bytes: 8 * 1024 * 1024,
+        observed_ratio_pct: 99,
+        window_secs: 30,
+        pre_infection_generation: 10,
+        sample_keys: vec!["restic/pack/001".to_owned()],
+        detected_at_ms: 2_000_000,
+        overwrite_ops: 0,
+        delete_ops: 0,
+        extension_mutated_ops: 0,
+        ransom_note_detected: false,
+    };
+    assert!(!plain_burst.has_definite_ransomware_signal());
+    let evt_plain = plain_burst
+        .to_cloud_event("evt-plain-burst", "gamja-gw-s3/node-01")
+        .unwrap();
+    let outcome_plain = engine
+        .handle_ticket(AlertEvent::from_cloud_event(&evt_plain, "prod", "az-a"))
+        .await
+        .unwrap();
+    let TicketOutcome::Completed {
+        executed_tier1,
+        blocked_cards,
+        prescription,
+        ..
+    } = outcome_plain
+    else {
+        panic!("expected Completed outcome");
+    };
+    assert!(executed_tier1.is_empty());
+    assert!(blocked_cards.is_empty());
+    let rx_plain = prescription.unwrap();
+    assert_eq!(rx_plain.status, PrescriptionStatus::Advisory);
+    assert_eq!(rx_plain.rule_id, "builtin-ransomware-unconfirmed-advisory");
+
+    // 2. Normal overwrites without extension mutation or ransom note -> still NO quarantine/WORM freeze.
+    let normal_overwrite = RansomwareAlertPayload {
+        principal_id: "user:ci-publisher".to_owned(),
+        bucket: "artifacts".to_owned(),
+        burst_ops: 48,
+        burst_bytes: 4 * 1024 * 1024,
+        observed_ratio_pct: 98,
+        window_secs: 30,
+        pre_infection_generation: 11,
+        sample_keys: vec!["build.tar.zst".to_owned()],
+        detected_at_ms: 2_100_000,
+        overwrite_ops: 48,
+        delete_ops: 0,
+        extension_mutated_ops: 0,
+        ransom_note_detected: false,
+    };
+    assert!(!normal_overwrite.has_definite_ransomware_signal());
+    let evt_overwrite = normal_overwrite
+        .to_cloud_event("evt-normal-overwrite", "gamja-gw-s3/node-02")
+        .unwrap();
+    let outcome_overwrite = engine
+        .handle_ticket(AlertEvent::from_cloud_event(&evt_overwrite, "prod", "az-a"))
+        .await
+        .unwrap();
+    let TicketOutcome::Completed {
+        executed_tier1,
+        blocked_cards,
+        prescription,
+        ..
+    } = outcome_overwrite
+    else {
+        panic!("expected Completed outcome");
+    };
+    assert!(executed_tier1.is_empty());
+    assert!(blocked_cards.is_empty());
+    assert_eq!(prescription.unwrap().status, PrescriptionStatus::Advisory);
+
+    // 3. Backwards-compatible legacy JSON payload missing the new fields defaults to false -> Advisory.
+    let legacy_json = json!({
+        "principal_id": "user:legacy-client",
+        "bucket": "legacy",
+        "burst_ops": 32,
+        "burst_bytes": 2 * 1024 * 1024,
+        "observed_ratio_pct": 99,
+        "window_secs": 30,
+        "pre_infection_generation": 12,
+        "sample_keys": ["blob.bin"],
+        "detected_at_ms": 2_200_000
+    });
+    let legacy_payload: RansomwareAlertPayload = serde_json::from_value(legacy_json).unwrap();
+    assert!(!legacy_payload.has_definite_ransomware_signal());
+    let evt_legacy = legacy_payload
+        .to_cloud_event("evt-legacy-payload", "gamja-gw-s3/node-03")
+        .unwrap();
+    let outcome_legacy = engine
+        .handle_ticket(AlertEvent::from_cloud_event(&evt_legacy, "prod", "az-a"))
+        .await
+        .unwrap();
+    let TicketOutcome::Completed {
+        executed_tier1,
+        blocked_cards,
+        prescription,
+        ..
+    } = outcome_legacy
+    else {
+        panic!("expected Completed outcome");
+    };
+    assert!(executed_tier1.is_empty());
+    assert!(blocked_cards.is_empty());
+    assert_eq!(prescription.unwrap().status, PrescriptionStatus::Advisory);
+
+    assert!(backend.sealed_locks.lock().unwrap().is_empty());
+    assert!(backend.quarantined.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ransom_note_or_delete_plus_extension_mutation_triggers_killswitch() {
+    let backend = Arc::new(RansomwareTestBackend::default());
+    let mut engine = AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
+
+    // Case A: ransom_note_detected alone triggers immediate WORM seal + 403 quarantine.
+    let ransom_note_payload = RansomwareAlertPayload {
+        principal_id: "user:ransom-note".to_owned(),
+        bucket: "hr".to_owned(),
+        burst_ops: 8,
+        burst_bytes: 512 * 1024,
+        observed_ratio_pct: 97,
+        window_secs: 30,
+        pre_infection_generation: 77,
+        sample_keys: vec!["README_DECRYPT.txt".to_owned()],
+        detected_at_ms: 3_000_000,
+        overwrite_ops: 0,
+        delete_ops: 0,
+        extension_mutated_ops: 0,
+        ransom_note_detected: true,
+    };
+    assert!(ransom_note_payload.has_definite_ransomware_signal());
+    let evt_note = ransom_note_payload
+        .to_cloud_event("evt-ransom-note", "gamja-gw-s3/node-01")
+        .unwrap();
+    let outcome_note = engine
+        .handle_ticket(AlertEvent::from_cloud_event(&evt_note, "prod", "az-a"))
+        .await
+        .unwrap();
+    let TicketOutcome::Completed {
+        executed_tier1,
+        blocked_cards,
+        prescription,
+        ..
+    } = outcome_note
+    else {
+        panic!("expected Completed outcome");
+    };
+    assert_eq!(
+        executed_tier1,
+        vec!["SealWormSnapshot", "QuarantinePrincipal"]
+    );
+    assert_eq!(blocked_cards.len(), 1);
+    assert_eq!(
+        prescription.unwrap().rule_id,
+        "builtin-ransomware-kill-switch"
+    );
+
+    // Case B: delete + extension mutation triggers immediate WORM seal + 403 quarantine.
+    let delete_ext_payload = RansomwareAlertPayload {
+        principal_id: "user:delete-crypt".to_owned(),
+        bucket: "legal".to_owned(),
+        burst_ops: 16,
+        burst_bytes: 1024 * 1024,
+        observed_ratio_pct: 99,
+        window_secs: 30,
+        pre_infection_generation: 88,
+        sample_keys: vec!["contract.pdf.locked".to_owned()],
+        detected_at_ms: 3_100_000,
+        overwrite_ops: 0,
+        delete_ops: 8,
+        extension_mutated_ops: 8,
+        ransom_note_detected: false,
+    };
+    assert!(delete_ext_payload.has_definite_ransomware_signal());
+    let evt_del = delete_ext_payload
+        .to_cloud_event("evt-delete-ext", "gamja-gw-s3/node-02")
+        .unwrap();
+    let outcome_del = engine
+        .handle_ticket(AlertEvent::from_cloud_event(&evt_del, "prod", "az-a"))
+        .await
+        .unwrap();
+    let TicketOutcome::Completed {
+        executed_tier1,
+        blocked_cards,
+        prescription,
+        ..
+    } = outcome_del
+    else {
+        panic!("expected Completed outcome");
+    };
+    assert_eq!(
+        executed_tier1,
+        vec!["SealWormSnapshot", "QuarantinePrincipal"]
+    );
+    assert_eq!(blocked_cards.len(), 1);
+    assert_eq!(
+        prescription.unwrap().rule_id,
+        "builtin-ransomware-kill-switch"
+    );
+    assert_eq!(backend.sealed_locks.lock().unwrap().len(), 2);
+    assert_eq!(backend.quarantined.lock().unwrap().len(), 2);
 }

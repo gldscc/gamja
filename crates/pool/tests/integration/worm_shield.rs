@@ -319,6 +319,8 @@ fn end_to_end_shield_detection_worm_seal_and_lossless_pool_restore() {
         auto_worm_freeze: true,
         auto_quarantine_principal: true,
         worm_retain_secs: 86_400,
+        exempt_principals: Vec::new(),
+        exempt_buckets: Vec::new(),
     })
     .unwrap();
     detector.set_pre_infection_generation(pre_infection_gen);
@@ -378,5 +380,193 @@ fn end_to_end_shield_detection_worm_seal_and_lossless_pool_restore() {
         let mut actual = Vec::new();
         objects.get_range(&info, 0, info.size, &mut actual).unwrap();
         assert_eq!(&actual, expected, "lossless restore mismatch for {key}");
+    }
+}
+
+#[test]
+fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("shield-boundaries.img");
+    let pool = Arc::new(Pool::create_image(&img, 128 << 20, volume::Limits::default()).unwrap());
+    let objects = pool.user_objects();
+    let worm = pool.worm_lock_store();
+
+    let clean_files: Vec<(String, Vec<u8>)> = (0..8)
+        .map(|i| {
+            let key = format!("finance/ledger-{i:02}.csv");
+            let body = format!("acct,amount\nA{i},{}\n", i * 500)
+                .repeat(128)
+                .into_bytes();
+            objects
+                .put_object(
+                    DatasetId(1),
+                    &key,
+                    &mut Cursor::new(&body),
+                    ObjectCondition::Missing,
+                    b"text/csv",
+                )
+                .unwrap();
+            (key, body)
+        })
+        .collect();
+    let pre_infection_gen = worm.capture_baseline_snapshot().unwrap();
+    let baseline_inputs: Vec<BackupObjectInput> = clean_files
+        .iter()
+        .map(|(k, v)| BackupObjectInput {
+            dataset_id: 1,
+            key: k.clone(),
+            generation: pre_infection_gen,
+            payload: v.clone(),
+        })
+        .collect();
+
+    let detector = ShieldDetector::new(ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.96,
+        min_burst_ops: 8,
+        min_burst_bytes: 256 * 1024,
+        window_secs: 30,
+        auto_worm_freeze: true,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 86_400,
+        exempt_principals: vec!["svc:restic-backup".into()],
+        exempt_buckets: vec!["cold-archives".into()],
+    })
+    .unwrap();
+    detector.set_pre_infection_generation(pre_infection_gen);
+
+    // 1. Bulk new encrypted archive Create -> 0 alerts.
+    for i in 0..16u64 {
+        let encrypted = pseudo_random_bytes(64 * 1024, 10 + i);
+        assert!(
+            detector
+                .record_write(
+                    "user:backup-agent",
+                    "finance",
+                    &format!("restic/data/{i:02x}/chunk-{i}.bin"),
+                    &encrypted[..4],
+                    encrypted.len() as u64,
+                    encrypted.len() as u64,
+                    false,
+                    1_000_000 + i,
+                )
+                .is_none()
+        );
+    }
+
+    // 2. Normal compressible document overwrites -> 0 alerts.
+    for (i, (key, body)) in clean_files.iter().enumerate() {
+        assert!(
+            detector
+                .record_write(
+                    "user:editor",
+                    "finance",
+                    key,
+                    &body[..4],
+                    64 * 1024,
+                    8 * 1024,
+                    true,
+                    1_010_000 + i as u64,
+                )
+                .is_none()
+        );
+    }
+
+    // 3. Exempt principal & exempt bucket -> 0 alerts even on destructive .locked burst.
+    for i in 0..10u64 {
+        assert!(
+            detector
+                .record_write(
+                    "svc:restic-backup",
+                    "finance",
+                    &format!("vault/item-{i}.locked"),
+                    b"\xab\xcd\xef\x01",
+                    64 * 1024,
+                    64 * 1024,
+                    true,
+                    1_020_000 + i,
+                )
+                .is_none()
+        );
+        assert!(
+            detector
+                .record_write(
+                    "user:anyone",
+                    "cold-archives",
+                    &format!("snap-{i}.locked"),
+                    b"\xab\xcd\xef\x01",
+                    64 * 1024,
+                    64 * 1024,
+                    true,
+                    1_020_100 + i,
+                )
+                .is_none()
+        );
+    }
+    assert_eq!(detector.suspected_alerts_total(), 0);
+
+    // 4. Definite ransomware: DELETE originals + upload .locked new keys -> alert + WORM seal + restore.
+    let mut alert = None;
+    for (idx, (key, _)) in clean_files.iter().enumerate() {
+        objects
+            .delete_object(DatasetId(1), key, ObjectCondition::Any)
+            .unwrap();
+        detector.record_delete("user:mallory", "finance", key, 2_000_000 + idx as u64);
+
+        let locked_key = format!("{key}.locked");
+        let encrypted = pseudo_random_bytes(64 * 1024, 500 + idx as u64);
+        objects
+            .put_object(
+                DatasetId(1),
+                &locked_key,
+                &mut Cursor::new(&encrypted),
+                ObjectCondition::Missing,
+                b"locked",
+            )
+            .unwrap();
+        if alert.is_none() {
+            alert = detector.record_write(
+                "user:mallory",
+                "finance",
+                &locked_key,
+                &encrypted[..4],
+                encrypted.len() as u64,
+                encrypted.len() as u64,
+                false,
+                2_000_100 + idx as u64,
+            );
+        }
+    }
+
+    let alert = alert.expect("delete + .locked chain must emit definite ransomware alert");
+    assert!(alert.has_definite_ransomware_signal());
+    assert_eq!(alert.delete_ops, 8);
+    assert_eq!(alert.extension_mutated_ops, 8);
+
+    worm.seal_worm_snapshot(&SealWormSnapshotReq {
+        lock_id: "worm-definite-1".into(),
+        scope: "bucket:finance".into(),
+        snapshot_id: "snap-definite-pre".into(),
+        branch_id: None,
+        base_generation: alert.pre_infection_generation,
+        sealed_at_ms: alert.detected_at_ms,
+        retain_secs: 86_400,
+        reason: "definite ransomware signal".into(),
+        principal_id: alert.principal_id,
+        sealed_by: "native-decision-engine".into(),
+        objects: baseline_inputs,
+        pinned_receipts: Vec::new(),
+    })
+    .unwrap();
+
+    let restored = worm
+        .restore_into_object_service("worm-definite-1", objects.as_ref())
+        .unwrap();
+    assert_eq!(restored.verified_objects, clean_files.len());
+    for (key, expected) in &clean_files {
+        let info = objects.head_object(DatasetId(1), key).unwrap();
+        let mut actual = Vec::new();
+        objects.get_range(&info, 0, info.size, &mut actual).unwrap();
+        assert_eq!(&actual, expected);
     }
 }

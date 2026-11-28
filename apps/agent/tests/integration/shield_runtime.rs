@@ -82,6 +82,8 @@ fn agent_precompressed_burst_zero_fp_and_high_entropy_burst_emits_cloudevent() -
         auto_worm_freeze: true,
         auto_quarantine_principal: true,
         worm_retain_secs: 86_400,
+        exempt_principals: Vec::new(),
+        exempt_buckets: Vec::new(),
     })?;
 
     let token = "gamja-agent-table-vector-runtime-32b";
@@ -223,6 +225,112 @@ fn agent_precompressed_burst_zero_fp_and_high_entropy_burst_emits_cloudevent() -
 
     drop(obj_client);
     drop(shield_state);
+    std::thread::sleep(Duration::from_millis(20));
+    node.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn agent_shield_boundaries_create_exclusion_exemptions_and_delete_locked_chain() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("agent-shield-boundaries.img");
+    let node = open_agent(&image, "finance", 10)?;
+    let sink = Arc::new(RecordingSink {
+        events: Mutex::new(Vec::new()),
+    });
+    node.attach_shield_event_sink(sink.clone());
+
+    node.shield_detector().update_policy(ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.96,
+        min_burst_ops: 6,
+        min_burst_bytes: 128 * 1024,
+        window_secs: 30,
+        auto_worm_freeze: true,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 86_400,
+        exempt_principals: vec!["svc:restic-agent".into()],
+        exempt_buckets: Vec::new(),
+    })?;
+
+    let token = "gamja-agent-table-vector-runtime-32b";
+    let obj_client = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), token), 1)?
+        .with_scope("user")?;
+
+    // 1. Bulk new encrypted archive Creates -> 0 alerts (0% FP).
+    for i in 0..10u64 {
+        let encrypted = pseudo_random_bytes(32 * 1024, 50 + i);
+        obj_client.put_object(
+            DatasetId(10),
+            &format!("restic/data/{i:02}/chunk-{i}.bin"),
+            &mut Cursor::new(&encrypted),
+            ObjectCondition::Missing,
+            b"application/octet-stream",
+        )?;
+    }
+    assert_eq!(node.shield_detector().suspected_alerts_total(), 0);
+
+    // 2. Exempt principal -> 0 alerts even on destructive overwrite + .locked.
+    with_shield_principal("svc:restic-agent", || {
+        for i in 0..8u64 {
+            assert!(
+                node.shield_detector()
+                    .record_write(
+                        "svc:restic-agent",
+                        "finance",
+                        &format!("docs/exempt-{i}.csv.locked"),
+                        b"\xaa\xbb\xcc\xdd",
+                        32 * 1024,
+                        32 * 1024,
+                        true,
+                        1_700_000_000 + i,
+                    )
+                    .is_none()
+            );
+        }
+    });
+    assert_eq!(node.shield_detector().suspected_alerts_total(), 0);
+
+    // 3. Definite ransomware: seed clean files -> DELETE -> Create .locked new keys.
+    for i in 0..6u64 {
+        let csv = format!("id,val\n{i},{}\n", i * 10).repeat(512).into_bytes();
+        obj_client.put_object(
+            DatasetId(10),
+            &format!("docs/victim-{i:02}.csv"),
+            &mut Cursor::new(&csv),
+            ObjectCondition::Missing,
+            b"text/csv",
+        )?;
+    }
+    for i in 0..6u64 {
+        obj_client.delete_object(
+            DatasetId(10),
+            &format!("docs/victim-{i:02}.csv"),
+            ObjectCondition::Any,
+        )?;
+    }
+    for i in 0..6u64 {
+        let encrypted = pseudo_random_bytes(32 * 1024, 900 + i);
+        obj_client.put_object(
+            DatasetId(10),
+            &format!("docs/victim-{i:02}.csv.locked"),
+            &mut Cursor::new(&encrypted),
+            ObjectCondition::Missing,
+            b"application/octet-stream",
+        )?;
+    }
+
+    let emitted = sink.events.lock().unwrap().clone();
+    assert!(
+        !emitted.is_empty(),
+        "delete + .locked create chain must emit definite alert"
+    );
+    let payload = RansomwareAlertPayload::from_cloud_event(&emitted[0])?;
+    assert_eq!(payload.delete_ops, 6);
+    assert_eq!(payload.extension_mutated_ops, 6);
+    assert!(payload.has_definite_ransomware_signal());
+
+    drop(obj_client);
     std::thread::sleep(Duration::from_millis(20));
     node.shutdown()?;
     Ok(())

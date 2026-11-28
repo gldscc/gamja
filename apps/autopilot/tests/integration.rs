@@ -1557,7 +1557,7 @@ async fn keyless_two_plane_decide_prescriptions_ask_fallback_and_subscriber_filt
     assert_eq!(st_json["mode"], "native_only");
     assert_eq!(st_json["prescriptions_count"], 4);
 
-    // 7. Outbox ransomware_suspected CloudEvent fires Tier-1 WORM seal + Quarantine & Tier-2 Restore card.
+    // 7. Outbox ransomware_suspected CloudEvent WITH definite signal fires Tier-1 WORM seal + Quarantine & Tier-2 Restore card.
     let rw_payload = contracts::security_shield::RansomwareAlertPayload {
         principal_id: "user:mallory".to_owned(),
         bucket: "finance".to_owned(),
@@ -1568,7 +1568,12 @@ async fn keyless_two_plane_decide_prescriptions_ask_fallback_and_subscriber_filt
         pre_infection_generation: 42,
         sample_keys: vec!["ledger.csv.locked".to_owned()],
         detected_at_ms: unix_now_ms(),
+        overwrite_ops: 32,
+        delete_ops: 0,
+        extension_mutated_ops: 32,
+        ransom_note_detected: false,
     };
+    assert!(rw_payload.has_definite_ransomware_signal());
     let rw_evt = rw_payload
         .to_cloud_event("evt-ransom-e2e", "gamja-gw-s3/node-01")
         .unwrap();
@@ -1613,6 +1618,62 @@ async fn keyless_two_plane_decide_prescriptions_ask_fallback_and_subscriber_filt
     assert_eq!(
         ctrl_state.restored_worms.lock().unwrap().as_slice(),
         &["worm-42".to_owned()]
+    );
+
+    // 8. High-entropy alert WITHOUT definite ransomware signal must stay Advisory (NO WORM seal / NO 403 quarantine).
+    let non_rw_payload = contracts::security_shield::RansomwareAlertPayload {
+        principal_id: "user:restic-backup".to_owned(),
+        bucket: "backups".to_owned(),
+        burst_ops: 64,
+        burst_bytes: 4 * 1024 * 1024,
+        observed_ratio_pct: 99,
+        window_secs: 30,
+        pre_infection_generation: 50,
+        sample_keys: vec!["repo/data/aa/bb".to_owned()],
+        detected_at_ms: unix_now_ms(),
+        overwrite_ops: 0,
+        delete_ops: 0,
+        extension_mutated_ops: 0,
+        ransom_note_detected: false,
+    };
+    assert!(!non_rw_payload.has_definite_ransomware_signal());
+    let non_rw_evt = non_rw_payload
+        .to_cloud_event("evt-non-ransom-e2e", "gamja-gw-s3/node-02")
+        .unwrap();
+    ctrl_state.outbox.lock().unwrap().push(OutboxEventRecord {
+        seq: 6,
+        created_at_ms: unix_now_ms(),
+        event: non_rw_evt,
+    });
+
+    let mut non_rw_rx = None;
+    for _ in 0..80 {
+        let (_, body) = http_call(
+            api_addr,
+            Method::GET,
+            "/v1/autopilot/prescriptions",
+            None,
+            None,
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if let Some(rx) = v["prescriptions"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|r| r["rule_id"] == "builtin-ransomware-unconfirmed-advisory")
+        }) {
+            non_rw_rx = Some(rx.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let non_rw_rx = non_rw_rx.expect("expected advisory prescription for non-definite burst");
+    assert_eq!(non_rw_rx["status"], "advisory");
+    assert!(non_rw_rx["approval_card_id"].is_null());
+    assert_eq!(ctrl_state.sealed_worms.lock().unwrap().len(), 1);
+    assert_eq!(ctrl_state.quarantined.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctrl_state.quarantined.lock().unwrap()[0].principal_id,
+        "user:mallory"
     );
 
     node.shutdown().await?;

@@ -66,6 +66,8 @@ fn controller_shield_persistence_worm_immutability_and_ops_api() -> Result<()> {
         auto_worm_freeze: true,
         auto_quarantine_principal: true,
         worm_retain_secs: 7200,
+        exempt_principals: vec!["svc:velero-backup".into()],
+        exempt_buckets: vec!["cold-backups".into()],
     };
     let policy_resp = rt.block_on(handler(ControllerHttpRequest {
         path: "/v1/ctrl/ops/shield/policy".into(),
@@ -86,6 +88,10 @@ fn controller_shield_persistence_worm_immutability_and_ops_api() -> Result<()> {
         pre_infection_generation: 42,
         sample_keys: vec!["ledger.csv.locked".into()],
         detected_at_ms: 1_700_000_000_000,
+        overwrite_ops: 20,
+        delete_ops: 0,
+        extension_mutated_ops: 20,
+        ransom_note_detected: false,
     };
     let evt: CloudEvent = payload.to_cloud_event("evt-rw-ctrl-1", "gamja-gw-s3/node-1")?;
     assert_eq!(evt.event_type, RANSOMWARE_SUSPECTED_EVENT_TYPE);

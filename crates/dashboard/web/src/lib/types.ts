@@ -1834,6 +1834,8 @@ export interface ShieldPolicy {
   auto_worm_freeze: boolean;
   auto_quarantine_principal: boolean;
   worm_retain_secs: number;
+  exempt_principals: string[];
+  exempt_buckets: string[];
 }
 
 export interface WormLockRecord {

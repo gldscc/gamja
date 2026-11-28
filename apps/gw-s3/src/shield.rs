@@ -45,14 +45,31 @@ const PRECOMPRESSED_EXTENSIONS: &[&str] = &[
     "wasm",
 ];
 
+const RANSOMWARE_EXTENSIONS: &[&str] =
+    &["locked", "encrypted", "crypt", "crypted", "enc", "ransom"];
+
+const RANSOM_NOTE_MARKERS: &[&str] = &[
+    "README_DECRYPT",
+    "HOW_TO_RESTORE",
+    "DECRYPT_INSTRUCTIONS",
+    "RECOVER_FILES",
+    "RESTORE_FILES",
+    "YOUR_FILES_ARE_ENCRYPTED",
+];
+
 #[repr(align(64))]
 struct AtomicSlot {
     tag: AtomicU64,
     window_start_ms: AtomicU64,
     last_alert_ms: AtomicU64,
+    last_alert_definite: AtomicBool,
     burst_ops: AtomicU64,
     raw_bytes: AtomicU64,
     compressed_bytes: AtomicU64,
+    overwrite_ops: AtomicU64,
+    delete_ops: AtomicU64,
+    extension_mutated_ops: AtomicU64,
+    ransom_note_detected: AtomicBool,
 }
 
 impl AtomicSlot {
@@ -61,9 +78,14 @@ impl AtomicSlot {
             tag: AtomicU64::new(0),
             window_start_ms: AtomicU64::new(0),
             last_alert_ms: AtomicU64::new(0),
+            last_alert_definite: AtomicBool::new(false),
             burst_ops: AtomicU64::new(0),
             raw_bytes: AtomicU64::new(0),
             compressed_bytes: AtomicU64::new(0),
+            overwrite_ops: AtomicU64::new(0),
+            delete_ops: AtomicU64::new(0),
+            extension_mutated_ops: AtomicU64::new(0),
+            ransom_note_detected: AtomicBool::new(false),
         }
     }
 }
@@ -73,6 +95,7 @@ pub struct GatewayShieldDetector {
     slots: Box<[AtomicSlot; SLOT_TABLE_LEN]>,
     policy: RwLock<ShieldPolicy>,
     enabled: AtomicBool,
+    has_exemptions: AtomicBool,
     ratio_floor_ppm: AtomicU64,
     min_burst_ops: AtomicU64,
     min_burst_bytes: AtomicU64,
@@ -120,9 +143,12 @@ impl GatewayShieldDetector {
     fn from_parts(slots: Box<[AtomicSlot; SLOT_TABLE_LEN]>, policy: ShieldPolicy) -> Self {
         let floor_ppm = ratio_to_ppm(policy.compression_ratio_floor);
         let window_ms = policy.window_secs.saturating_mul(1000).max(1);
+        let has_exemptions =
+            !policy.exempt_principals.is_empty() || !policy.exempt_buckets.is_empty();
         Self {
             slots,
             enabled: AtomicBool::new(policy.enabled),
+            has_exemptions: AtomicBool::new(has_exemptions),
             ratio_floor_ppm: AtomicU64::new(floor_ppm),
             min_burst_ops: AtomicU64::new(u64::from(policy.min_burst_ops)),
             min_burst_bytes: AtomicU64::new(policy.min_burst_bytes),
@@ -132,6 +158,10 @@ impl GatewayShieldDetector {
             pre_infection_generation: AtomicU64::new(0),
             suspected_alerts_total: AtomicU64::new(0),
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
     }
 
     pub fn policy(&self) -> ShieldPolicy {
@@ -145,6 +175,8 @@ impl GatewayShieldDetector {
         policy.validate()?;
         let floor_ppm = ratio_to_ppm(policy.compression_ratio_floor);
         let window_ms = policy.window_secs.saturating_mul(1000).max(1);
+        let has_exemptions =
+            !policy.exempt_principals.is_empty() || !policy.exempt_buckets.is_empty();
         self.enabled.store(policy.enabled, Ordering::Release);
         self.ratio_floor_ppm.store(floor_ppm, Ordering::Release);
         self.min_burst_ops
@@ -155,7 +187,18 @@ impl GatewayShieldDetector {
             .store(policy.window_secs, Ordering::Release);
         self.window_ms.store(window_ms, Ordering::Release);
         *self.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+        self.has_exemptions.store(has_exemptions, Ordering::Release);
         Ok(())
+    }
+
+    pub fn is_exempt(&self, principal: &str, bucket: &str) -> bool {
+        if !self.has_exemptions.load(Ordering::Acquire) {
+            return false;
+        }
+        self.policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_exempt(principal, bucket)
     }
 
     pub fn set_pre_infection_generation(&self, generation: u64) {
@@ -167,6 +210,19 @@ impl GatewayShieldDetector {
         self.suspected_alerts_total.load(Ordering::Relaxed)
     }
 
+    pub fn record_delete(&self, principal: &str, bucket: &str, _key: &str, now_ms: u64) {
+        if !self.enabled.load(Ordering::Relaxed) || self.is_exempt(principal, bucket) {
+            return;
+        }
+        let window_ms = self.window_ms.load(Ordering::Relaxed);
+        let tag = hash_principal_bucket(principal, bucket);
+        let Some(slot) = self.locate_or_claim_slot(tag, now_ms, window_ms) else {
+            return;
+        };
+        Self::roll_window_if_expired(slot, now_ms, window_ms);
+        slot.delete_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_write(
         &self,
@@ -176,38 +232,58 @@ impl GatewayShieldDetector {
         magic: &[u8],
         raw_bytes: u64,
         compressed_bytes_or_raw: u64,
-        _is_overwrite_or_delete: bool,
+        is_overwrite_or_delete: bool,
         now_ms: u64,
     ) -> Option<RansomwareAlertPayload> {
         if !self.enabled.load(Ordering::Relaxed)
             || raw_bytes == 0
-            || is_precompressed_format(key, magic)
+            || self.is_exempt(principal, bucket)
         {
+            return None;
+        }
+
+        let is_ransom_note = is_ransom_note_key(key);
+        let is_ext_mutated = is_ransomware_extension(key);
+        if !is_ransom_note && is_precompressed_format(key, magic) {
             return None;
         }
 
         let floor_ppm = u128::from(self.ratio_floor_ppm.load(Ordering::Relaxed));
         let clamped_compressed = compressed_bytes_or_raw.min(raw_bytes);
-        if u128::from(clamped_compressed).saturating_mul(PPM_SCALE)
-            < u128::from(raw_bytes).saturating_mul(floor_ppm)
-        {
+        let is_high_entropy = u128::from(clamped_compressed).saturating_mul(PPM_SCALE)
+            >= u128::from(raw_bytes).saturating_mul(floor_ppm);
+        if !is_ransom_note && !is_high_entropy {
+            return None;
+        }
+
+        if !is_overwrite_or_delete && !is_ransom_note && !is_ext_mutated {
             return None;
         }
 
         let window_ms = self.window_ms.load(Ordering::Relaxed);
         let tag = hash_principal_bucket(principal, bucket);
-        let slot = self.locate_or_claim_slot(tag, now_ms, window_ms)?;
+        let slot = if !is_overwrite_or_delete && !is_ransom_note {
+            let slot = self.find_active_slot(tag, now_ms, window_ms)?;
+            if slot.delete_ops.load(Ordering::Relaxed) == 0
+                && slot.overwrite_ops.load(Ordering::Relaxed) == 0
+            {
+                return None;
+            }
+            slot
+        } else {
+            let slot = self.locate_or_claim_slot(tag, now_ms, window_ms)?;
+            Self::roll_window_if_expired(slot, now_ms, window_ms);
+            slot
+        };
 
-        let start = slot.window_start_ms.load(Ordering::Relaxed);
-        if (start == 0 || now_ms.saturating_sub(start) >= window_ms)
-            && slot
-                .window_start_ms
-                .compare_exchange(start, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            slot.burst_ops.store(0, Ordering::Relaxed);
-            slot.raw_bytes.store(0, Ordering::Relaxed);
-            slot.compressed_bytes.store(0, Ordering::Relaxed);
+        if is_overwrite_or_delete {
+            slot.overwrite_ops.fetch_add(1, Ordering::Relaxed);
+        }
+        if is_ext_mutated {
+            slot.extension_mutated_ops.fetch_add(1, Ordering::Relaxed);
+        }
+        if is_ransom_note {
+            slot.ransom_note_detected.store(true, Ordering::Relaxed);
         }
 
         let ops = slot
@@ -235,15 +311,36 @@ impl GatewayShieldDetector {
             return None;
         }
 
+        let overwrite_ops =
+            u32::try_from(slot.overwrite_ops.load(Ordering::Relaxed)).unwrap_or(u32::MAX);
+        let delete_ops = u32::try_from(slot.delete_ops.load(Ordering::Relaxed)).unwrap_or(u32::MAX);
+        let extension_mutated_ops =
+            u32::try_from(slot.extension_mutated_ops.load(Ordering::Relaxed)).unwrap_or(u32::MAX);
+        let ransom_note_detected = slot.ransom_note_detected.load(Ordering::Relaxed);
+        let has_definite = ransom_note_detected
+            || (extension_mutated_ops > 0 && (overwrite_ops > 0 || delete_ops > 0));
+
         let prev_alert = slot.last_alert_ms.load(Ordering::Relaxed);
-        if prev_alert != 0 && now_ms.saturating_sub(prev_alert) < window_ms {
-            return None;
-        }
-        if slot
-            .last_alert_ms
-            .compare_exchange(prev_alert, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
+        if prev_alert == 0 || now_ms.saturating_sub(prev_alert) >= window_ms {
+            if slot
+                .last_alert_ms
+                .compare_exchange(prev_alert, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return None;
+            }
+            slot.last_alert_definite
+                .store(has_definite, Ordering::Release);
+        } else if has_definite && !slot.last_alert_definite.load(Ordering::Acquire) {
+            if slot
+                .last_alert_definite
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return None;
+            }
+            slot.last_alert_ms.store(now_ms, Ordering::Release);
+        } else {
             return None;
         }
 
@@ -267,7 +364,39 @@ impl GatewayShieldDetector {
             pre_infection_generation: self.pre_infection_generation.load(Ordering::Acquire),
             sample_keys,
             detected_at_ms: now_ms,
+            overwrite_ops,
+            delete_ops,
+            extension_mutated_ops,
+            ransom_note_detected,
         })
+    }
+
+    fn roll_window_if_expired(slot: &AtomicSlot, now_ms: u64, window_ms: u64) {
+        let start = slot.window_start_ms.load(Ordering::Relaxed);
+        if (start == 0 || now_ms.saturating_sub(start) >= window_ms)
+            && slot
+                .window_start_ms
+                .compare_exchange(start, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            reset_slot_counters(slot);
+        }
+    }
+
+    fn find_active_slot(&self, tag: u64, now_ms: u64, window_ms: u64) -> Option<&AtomicSlot> {
+        let base = (tag as usize) & (SLOT_TABLE_LEN - 1);
+        for offset in 0..PROBE_LEN {
+            let idx = (base + offset) & (SLOT_TABLE_LEN - 1);
+            let slot = &self.slots[idx];
+            if slot.tag.load(Ordering::Acquire) == tag {
+                let start = slot.window_start_ms.load(Ordering::Relaxed);
+                if start == 0 || now_ms.saturating_sub(start) >= window_ms {
+                    return None;
+                }
+                return Some(slot);
+            }
+        }
+        None
     }
 
     fn locate_or_claim_slot(&self, tag: u64, now_ms: u64, window_ms: u64) -> Option<&AtomicSlot> {
@@ -316,12 +445,21 @@ impl GatewayShieldDetector {
     }
 }
 
-fn reset_slot(slot: &AtomicSlot, now_ms: u64) {
-    slot.window_start_ms.store(now_ms, Ordering::Release);
-    slot.last_alert_ms.store(0, Ordering::Release);
+fn reset_slot_counters(slot: &AtomicSlot) {
+    slot.last_alert_definite.store(false, Ordering::Release);
     slot.burst_ops.store(0, Ordering::Release);
     slot.raw_bytes.store(0, Ordering::Release);
     slot.compressed_bytes.store(0, Ordering::Release);
+    slot.overwrite_ops.store(0, Ordering::Release);
+    slot.delete_ops.store(0, Ordering::Release);
+    slot.extension_mutated_ops.store(0, Ordering::Release);
+    slot.ransom_note_detected.store(false, Ordering::Release);
+}
+
+fn reset_slot(slot: &AtomicSlot, now_ms: u64) {
+    slot.window_start_ms.store(now_ms, Ordering::Release);
+    slot.last_alert_ms.store(0, Ordering::Release);
+    reset_slot_counters(slot);
 }
 
 /// Zero-heap-allocation stack probe capturing magic bytes and estimating compressibility.
@@ -529,7 +667,14 @@ impl ShieldOutboxHook {
     }
 
     pub fn on_delete(&self, emitter: &S3OutboxEmitter, dataset: DatasetId, key: &str) {
-        self.record(emitter, dataset, key, &[], 0, 0, true);
+        let bucket = emitter.bucket_name(dataset);
+        let principal = self.writers.take_or_fallback(&bucket, key);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.detector
+            .record_delete(&principal, &bucket, key, now_ms);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -565,6 +710,34 @@ impl ShieldOutboxHook {
             }
         }
     }
+}
+
+pub fn is_ransomware_extension(key: &str) -> bool {
+    let file_name = key.rsplit(['/', '\\']).next().unwrap_or(key);
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    !ext.is_empty()
+        && ext.len() <= 16
+        && RANSOMWARE_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+pub fn is_ransom_note_key(key: &str) -> bool {
+    let file_name = key.rsplit(['/', '\\']).next().unwrap_or(key);
+    RANSOM_NOTE_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(file_name, marker))
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Return `true` when `key`'s final extension or `magic` header identifies a known pre-compressed

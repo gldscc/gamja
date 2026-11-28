@@ -12,18 +12,27 @@ pub(super) fn builtin_rules() -> Vec<DecisionRule> {
             rule_id: "builtin-ransomware-kill-switch".to_owned(),
             title: "Ransomware burst detected: freeze WORM snapshot, quarantine principal, and prescribe rollback"
                 .to_owned(),
-            root_cause: "Sustained high-entropy incompressible write burst matched io.gamja.security.ransomware_suspected"
+            root_cause: "Sustained high-entropy write burst with definite ransomware signal (ransom note or overwrite/delete + extension mutation) matched io.gamja.security.ransomware_suspected"
                 .to_owned(),
             priority: 200,
             confidence_pct: 98,
-            condition: RuleCondition::Any {
+            condition: RuleCondition::All {
                 conditions: vec![
-                    RuleCondition::KindContains {
-                        value: contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE
-                            .to_owned(),
+                    RuleCondition::Any {
+                        conditions: vec![
+                            RuleCondition::KindContains {
+                                value: contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE
+                                    .to_owned(),
+                            },
+                            RuleCondition::KindContains {
+                                value: "ransomware_suspected".to_owned(),
+                            },
+                        ],
                     },
-                    RuleCondition::KindContains {
-                        value: "ransomware_suspected".to_owned(),
+                    RuleCondition::MetricThreshold {
+                        metric: FeatureMetric::DefiniteRansomwareSignal,
+                        cmp: CompareOp::Gte,
+                        value: 1,
                     },
                 ],
             },
@@ -52,6 +61,31 @@ pub(super) fn builtin_rules() -> Vec<DecisionRule> {
             },
             rollback_hint: "Approve Tier-2 RestoreWormSnapshot card to recover pre-infection data"
                 .to_owned(),
+        },
+        DecisionRule {
+            rule_id: "builtin-ransomware-unconfirmed-advisory".to_owned(),
+            title: "Unconfirmed high-entropy burst: advisory only (auto-quarantine and WORM freeze withheld)"
+                .to_owned(),
+            root_cause: "High-entropy burst alert lacked definite ransomware signal (no ransom note or overwrite/delete + extension mutation)"
+                .to_owned(),
+            priority: 190,
+            confidence_pct: 85,
+            condition: RuleCondition::Any {
+                conditions: vec![
+                    RuleCondition::KindContains {
+                        value: contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE
+                            .to_owned(),
+                    },
+                    RuleCondition::KindContains {
+                        value: "ransomware_suspected".to_owned(),
+                    },
+                ],
+            },
+            action: RuleActionSpec::Advisory {
+                recommendation: "Monitor high-entropy workload; definite ransomware signal (ransom note or overwrite/delete with extension mutation) was not present, so auto-403 quarantine and WORM freeze were not triggered."
+                    .to_owned(),
+            },
+            rollback_hint: "Read-only advisory; no quarantine or WORM freeze applied".to_owned(),
         },
         DecisionRule {
             rule_id: "builtin-sub-quorum-failover".to_owned(),

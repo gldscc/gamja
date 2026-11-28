@@ -504,6 +504,8 @@ async fn precompressed_parquet_and_png_burst_yields_zero_ransomware_events() -> 
         auto_worm_freeze: true,
         auto_quarantine_principal: true,
         worm_retain_secs: 86_400,
+        exempt_principals: Vec::new(),
+        exempt_buckets: Vec::new(),
     })?;
 
     let host = gw.s3_addr().to_string();
@@ -562,6 +564,399 @@ async fn precompressed_parquet_and_png_burst_yields_zero_ransomware_events() -> 
 }
 
 #[tokio::test]
+async fn bulk_new_encrypted_creates_and_compressible_overwrites_produce_zero_alerts() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let user_obj = Arc::new(MemObjects::default());
+    let parts_obj = Arc::new(MemObjects::default());
+    let s3_state = Arc::new(MemState::default());
+    let outbox_state = Arc::new(RecordingOutboxState::default());
+    let catalog = Arc::new(MemCatalog(Mutex::new(vec![Container {
+        kind: ContainerKind::Bucket,
+        name: "demo".into(),
+        id: "demo".into(),
+        dataset: 10,
+        revision: 1,
+        slot: 0,
+        read_only: false,
+    }])));
+
+    let services = MultiplexServices::default()
+        .with_objects(
+            ObjectServices::scoped()
+                .with_scope("user", user_obj)
+                .with_scope("tenant:s3-parts", parts_obj),
+        )
+        .with_state(
+            StateServices::new()
+                .with_namespace("s3-state", s3_state)
+                .with_namespace(AUTO_RAG_STATE_NS, outbox_state.clone()),
+        )
+        .with_catalog(CatalogServices::new(catalog));
+    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), services)?;
+
+    let gw = S3GatewayNode::start(gw_config(&dir.path().join("spool"), agent.address())).await?;
+    gw.shield().update_policy(ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.96,
+        min_burst_ops: 8,
+        min_burst_bytes: 128 * 1024,
+        window_secs: 30,
+        auto_worm_freeze: true,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 86_400,
+        exempt_principals: Vec::new(),
+        exempt_buckets: Vec::new(),
+    })?;
+
+    let host = gw.s3_addr().to_string();
+    let client = reqwest::Client::new();
+
+    // 1. Restic/AES-style bulk new encrypted file Create (including .bin and .enc) -> 0 alerts.
+    for i in 0..12u64 {
+        let body = pseudo_random_bytes(32 * 1024, 500 + i);
+        let path = if i % 2 == 0 {
+            format!("/demo/restic/data/{i:02x}/chunk-{i:02}.bin")
+        } else {
+            format!("/demo/velero/backups/snap-{i:02}.enc")
+        };
+        let (d, h, a) = sign_v4("PUT", &host, &path, &body);
+        let res = client
+            .put(format!("http://{host}{path}"))
+            .header("x-amz-date", &d)
+            .header("x-amz-content-sha256", &h)
+            .header("authorization", &a)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    // 2. Normal compressible JSON bulk overwrites -> 0 alerts.
+    for i in 0..10u64 {
+        let path = format!("/demo/docs/doc-{i:02}.json");
+        let v1 = format!("{{\"version\":1,\"id\":{i}}}\n")
+            .repeat(1024)
+            .into_bytes();
+        let (d, h, a) = sign_v4("PUT", &host, &path, &v1);
+        let res = client
+            .put(format!("http://{host}{path}"))
+            .header("x-amz-date", &d)
+            .header("x-amz-content-sha256", &h)
+            .header("authorization", &a)
+            .body(v1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        let v2 = format!("{{\"version\":2,\"id\":{i}}}\n")
+            .repeat(1024)
+            .into_bytes();
+        let (d, h, a) = sign_v4("PUT", &host, &path, &v2);
+        let res = client
+            .put(format!("http://{host}{path}"))
+            .header("x-amz-date", &d)
+            .header("x-amz-content-sha256", &h)
+            .header("authorization", &a)
+            .body(v2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while gw.outbox_stats().delivered_total < 32 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let events = outbox_state.snapshot();
+    assert!(
+        events
+            .iter()
+            .all(|e| e.event_type != RANSOMWARE_SUSPECTED_EVENT_TYPE),
+        "bulk new encrypted Creates and compressible overwrites must emit 0 alerts"
+    );
+    assert_eq!(gw.shield().suspected_alerts_total(), 0);
+    assert!(!gw.is_quarantined("AKTEST0001"));
+
+    gw.shutdown().await?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exempt_principals_and_buckets_bypass_detector_and_quarantine_gate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let user_obj = Arc::new(MemObjects::default());
+    let parts_obj = Arc::new(MemObjects::default());
+    let s3_state = Arc::new(MemState::default());
+    let outbox_state = Arc::new(RecordingOutboxState::default());
+    let catalog = Arc::new(MemCatalog(Mutex::new(vec![Container {
+        kind: ContainerKind::Bucket,
+        name: "demo".into(),
+        id: "demo".into(),
+        dataset: 10,
+        revision: 1,
+        slot: 0,
+        read_only: false,
+    }])));
+
+    let services = MultiplexServices::default()
+        .with_objects(
+            ObjectServices::scoped()
+                .with_scope("user", user_obj)
+                .with_scope("tenant:s3-parts", parts_obj),
+        )
+        .with_state(
+            StateServices::new()
+                .with_namespace("s3-state", s3_state)
+                .with_namespace(AUTO_RAG_STATE_NS, outbox_state.clone()),
+        )
+        .with_catalog(CatalogServices::new(catalog));
+    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), services)?;
+
+    let gw = S3GatewayNode::start(gw_config(&dir.path().join("spool"), agent.address())).await?;
+    gw.shield().update_policy(ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.96,
+        min_burst_ops: 4,
+        min_burst_bytes: 64 * 1024,
+        window_secs: 30,
+        auto_worm_freeze: true,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 86_400,
+        exempt_principals: vec!["AKTEST0001".into()],
+        exempt_buckets: Vec::new(),
+    })?;
+
+    // Even if principal was listed in quarantine, exempt principal bypasses auth gate and detector.
+    gw.quarantine_principal(QuarantinedPrincipal {
+        principal_id: "AKTEST0001".into(),
+        reason: "test".into(),
+        incident_id: "inc-exempt-1".into(),
+        worm_lock_id: None,
+        quarantined_at_ms: 1_700_000_000,
+        quarantined_by: "native-decision-engine".into(),
+    })?;
+
+    let host = gw.s3_addr().to_string();
+    let client = reqwest::Client::new();
+    for i in 0..6u64 {
+        let encrypted = pseudo_random_bytes(32 * 1024, 1200 + i);
+        let path = format!("/demo/docs/item-{i:02}.locked");
+        let (d, h, a) = sign_v4("PUT", &host, &path, &encrypted);
+        let res = client
+            .put(format!("http://{host}{path}"))
+            .header("x-amz-date", &d)
+            .header("x-amz-content-sha256", &h)
+            .header("authorization", &a)
+            .body(encrypted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    // Also test exempt_buckets bypass when principal is not exempt.
+    gw.shield().update_policy(ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.96,
+        min_burst_ops: 4,
+        min_burst_bytes: 64 * 1024,
+        window_secs: 30,
+        auto_worm_freeze: true,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 86_400,
+        exempt_principals: Vec::new(),
+        exempt_buckets: vec!["demo".into()],
+    })?;
+    for i in 0..6u64 {
+        let encrypted = pseudo_random_bytes(32 * 1024, 1300 + i);
+        let path = format!("/demo/docs/item-{i:02}.locked");
+        let (d, h, a) = sign_v4("PUT", &host, &path, &encrypted);
+        let res = client
+            .put(format!("http://{host}{path}"))
+            .header("x-amz-date", &d)
+            .header("x-amz-content-sha256", &h)
+            .header("authorization", &a)
+            .body(encrypted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while gw.outbox_stats().delivered_total < 12 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(gw.shield().suspected_alerts_total(), 0);
+    assert!(
+        outbox_state
+            .snapshot()
+            .iter()
+            .all(|e| e.event_type != RANSOMWARE_SUSPECTED_EVENT_TYPE)
+    );
+
+    gw.shutdown().await?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn definite_ransomware_delete_and_locked_chain_emits_definite_alert_and_403_quarantine()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let user_obj = Arc::new(MemObjects::default());
+    let parts_obj = Arc::new(MemObjects::default());
+    let s3_state = Arc::new(MemState::default());
+    let outbox_state = Arc::new(RecordingOutboxState::default());
+    let shield_state = Arc::new(MemState::default());
+    let catalog = Arc::new(MemCatalog(Mutex::new(vec![Container {
+        kind: ContainerKind::Bucket,
+        name: "demo".into(),
+        id: "demo".into(),
+        dataset: 10,
+        revision: 1,
+        slot: 0,
+        read_only: false,
+    }])));
+
+    let services = MultiplexServices::default()
+        .with_objects(
+            ObjectServices::scoped()
+                .with_scope("user", user_obj)
+                .with_scope("tenant:s3-parts", parts_obj),
+        )
+        .with_state(
+            StateServices::new()
+                .with_namespace("s3-state", s3_state)
+                .with_namespace(AUTO_RAG_STATE_NS, outbox_state.clone())
+                .with_namespace("__gamja_shield", shield_state.clone()),
+        )
+        .with_catalog(CatalogServices::new(catalog));
+    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), services)?;
+
+    let gw = S3GatewayNode::start(gw_config(&dir.path().join("spool"), agent.address())).await?;
+    gw.shield().update_policy(ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.96,
+        min_burst_ops: 6,
+        min_burst_bytes: 128 * 1024,
+        window_secs: 30,
+        auto_worm_freeze: true,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 86_400,
+        exempt_principals: Vec::new(),
+        exempt_buckets: Vec::new(),
+    })?;
+
+    let host = gw.s3_addr().to_string();
+    let client = reqwest::Client::new();
+
+    // 1. Seed existing clean files.
+    for i in 0..6u64 {
+        let csv = format!("id,department,amount\n{i},finance,{}\n", i * 100)
+            .repeat(512)
+            .into_bytes();
+        let path = format!("/demo/docs/victim-{i:02}.csv");
+        let (d, h, a) = sign_v4("PUT", &host, &path, &csv);
+        let res = client
+            .put(format!("http://{host}{path}"))
+            .header("x-amz-date", &d)
+            .header("x-amz-content-sha256", &h)
+            .header("authorization", &a)
+            .body(csv)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    // 2. Ransomware deletes original files then creates .locked encrypted replacements + ransom note.
+    for i in 0..6u64 {
+        let del_path = format!("/demo/docs/victim-{i:02}.csv");
+        let (d, h, a) = sign_v4("DELETE", &host, &del_path, &[]);
+        let res = client
+            .delete(format!("http://{host}{del_path}"))
+            .header("x-amz-date", &d)
+            .header("x-amz-content-sha256", &h)
+            .header("authorization", &a)
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+
+        let encrypted = pseudo_random_bytes(32 * 1024, 1500 + i);
+        let locked_path = format!("/demo/docs/victim-{i:02}.csv.locked");
+        let (d, h, a) = sign_v4("PUT", &host, &locked_path, &encrypted);
+        let res = client
+            .put(format!("http://{host}{locked_path}"))
+            .header("x-amz-date", &d)
+            .header("x-amz-content-sha256", &h)
+            .header("authorization", &a)
+            .body(encrypted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut found = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(evt) = outbox_state
+            .snapshot()
+            .into_iter()
+            .find(|e| e.event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE)
+        {
+            found = Some(evt);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let alert_evt = found.expect("delete + .locked create chain must emit definite alert");
+    let payload = RansomwareAlertPayload::from_cloud_event(&alert_evt)?;
+    assert_eq!(payload.delete_ops, 6);
+    assert_eq!(payload.extension_mutated_ops, 6);
+    assert!(payload.has_definite_ransomware_signal());
+
+    // 3. Quarantine sync blocks further S3 mutations with 403 Forbidden.
+    shield_state.save(
+        "quarantine_list",
+        &serde_json::to_vec(&vec![QuarantinedPrincipal {
+            principal_id: "AKTEST0001".into(),
+            reason: "definite ransomware signal".into(),
+            incident_id: "inc-def-1".into(),
+            worm_lock_id: Some("worm-def-1".into()),
+            quarantined_at_ms: 1_700_000_200,
+            quarantined_by: "native-decision-engine".into(),
+        }])
+        .unwrap(),
+    )?;
+    gw.sync_quarantine_now()?;
+    let blocked_body = b"blocked".to_vec();
+    let (d, h, a) = sign_v4("PUT", &host, "/demo/docs/after.txt", &blocked_body);
+    let res = client
+        .put(format!("http://{host}/demo/docs/after.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .body(blocked_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+
+    gw.shutdown().await?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn high_entropy_overwrite_burst_emits_alert_and_quarantine_rejects_403() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let user_obj = Arc::new(MemObjects::default());
@@ -604,6 +999,8 @@ async fn high_entropy_overwrite_burst_emits_alert_and_quarantine_rejects_403() -
         auto_worm_freeze: true,
         auto_quarantine_principal: true,
         worm_retain_secs: 86_400,
+        exempt_principals: Vec::new(),
+        exempt_buckets: Vec::new(),
     })?;
 
     let mut rx = gw.subscribe_outbox();

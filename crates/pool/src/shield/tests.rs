@@ -1,18 +1,24 @@
 use super::*;
 use std::time::Instant;
 
-#[test]
-fn whitelisted_precompressed_formats_produce_zero_false_positives() {
-    let policy = ShieldPolicy {
+fn test_policy(min_burst_ops: u32, min_burst_bytes: u64) -> ShieldPolicy {
+    ShieldPolicy {
         enabled: true,
         compression_ratio_floor: 0.96,
-        min_burst_ops: 8,
-        min_burst_bytes: 64 * 1024,
+        min_burst_ops,
+        min_burst_bytes,
         window_secs: 30,
         auto_worm_freeze: true,
         auto_quarantine_principal: true,
         worm_retain_secs: 86_400,
-    };
+        exempt_principals: Vec::new(),
+        exempt_buckets: Vec::new(),
+    }
+}
+
+#[test]
+fn whitelisted_precompressed_formats_produce_zero_false_positives() {
+    let policy = test_policy(8, 64 * 1024);
     let detector = ShieldDetector::new(policy).unwrap();
 
     let ext_keys = [
@@ -70,16 +76,7 @@ fn whitelisted_precompressed_formats_produce_zero_false_positives() {
 
 #[test]
 fn encrypted_rename_suffix_is_not_whitelisted_and_triggers_burst_with_cooldown() {
-    let policy = ShieldPolicy {
-        enabled: true,
-        compression_ratio_floor: 0.96,
-        min_burst_ops: 10,
-        min_burst_bytes: 512 * 1024,
-        window_secs: 30,
-        auto_worm_freeze: true,
-        auto_quarantine_principal: true,
-        worm_retain_secs: 86_400,
-    };
+    let policy = test_policy(10, 512 * 1024);
     let detector = ShieldDetector::new(policy).unwrap();
     detector.set_pre_infection_generation(42);
 
@@ -179,4 +176,201 @@ fn hot_path_100k_compressible_writes_zero_alerts_and_fast() {
         elapsed.as_millis() < 500,
         "100k hot-path checks took too long: {elapsed:?}"
     );
+}
+
+#[test]
+fn bulk_new_encrypted_creates_restic_aes_yield_zero_false_positives() {
+    let detector = ShieldDetector::new(test_policy(8, 256 * 1024)).unwrap();
+
+    let keys = [
+        "restic/data/0a/0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        "borg/chunks/chunk-0001.bin",
+        "velero/backups/daily-20261128.enc",
+        "vault/aes-archive-part.crypt",
+    ];
+    for i in 0..200u64 {
+        let key = keys[(i as usize) % keys.len()];
+        let alert = detector.record_write(
+            "svc:restic",
+            "backups",
+            key,
+            b"\x8f\x1a\xd3\x99",
+            128 * 1024,
+            128 * 1024,
+            false,
+            1_000_000 + i,
+        );
+        assert!(
+            alert.is_none(),
+            "pure new encrypted Create must never trigger alert for {key}"
+        );
+    }
+    assert_eq!(detector.suspected_alerts_total(), 0);
+}
+
+#[test]
+fn normal_compressible_document_and_json_overwrites_yield_zero_alerts() {
+    let detector = ShieldDetector::new(test_policy(8, 256 * 1024)).unwrap();
+
+    for i in 0..100u64 {
+        let alert = detector.record_write(
+            "user:editor",
+            "workspace",
+            &format!("docs/report-{i}.json"),
+            b"{\"doc\":1}",
+            128 * 1024,
+            24 * 1024,
+            true,
+            2_000_000 + i,
+        );
+        assert!(alert.is_none());
+    }
+    assert_eq!(detector.suspected_alerts_total(), 0);
+}
+
+#[test]
+fn exempt_principals_and_buckets_bypass_even_ransomware_like_bursts() {
+    let mut policy = test_policy(4, 128 * 1024);
+    policy.exempt_principals = vec!["svc:vault-sync".into()];
+    policy.exempt_buckets = vec!["quarantine-exempt-bucket".into()];
+    let detector = ShieldDetector::new(policy).unwrap();
+
+    for i in 0..20u64 {
+        assert!(
+            detector
+                .record_write(
+                    "svc:vault-sync",
+                    "finance",
+                    &format!("docs/item-{i}.csv.locked"),
+                    b"\x99\xaa\xbb\xcc",
+                    64 * 1024,
+                    64 * 1024,
+                    true,
+                    3_000_000 + i,
+                )
+                .is_none()
+        );
+        detector.record_delete(
+            "user:other",
+            "quarantine-exempt-bucket",
+            &format!("orig-{i}.pdf"),
+            3_000_100 + i,
+        );
+        assert!(
+            detector
+                .record_write(
+                    "user:other",
+                    "quarantine-exempt-bucket",
+                    &format!("orig-{i}.pdf.locked"),
+                    b"\x99\xaa\xbb\xcc",
+                    64 * 1024,
+                    64 * 1024,
+                    false,
+                    3_000_200 + i,
+                )
+                .is_none()
+        );
+    }
+    assert_eq!(detector.suspected_alerts_total(), 0);
+
+    // Removing exemptions re-enables detection immediately.
+    detector.update_policy(test_policy(4, 128 * 1024)).unwrap();
+    let mut alert = None;
+    for i in 0..4u64 {
+        alert = detector.record_write(
+            "svc:vault-sync",
+            "finance",
+            &format!("docs/after-{i}.csv.locked"),
+            b"\x99\xaa\xbb\xcc",
+            64 * 1024,
+            64 * 1024,
+            true,
+            3_010_000 + i,
+        );
+    }
+    let alert = alert.expect("non-exempt burst must emit alert");
+    assert!(alert.has_definite_ransomware_signal());
+}
+
+#[test]
+fn definite_ransomware_delete_chain_plus_locked_and_ransom_note_detection() {
+    assert!(is_ransomware_extension("a.pdf.LOCKED"));
+    assert!(is_ransomware_extension("dir\\doc.Encrypted"));
+    assert!(is_ransomware_extension("file.crypt"));
+    assert!(is_ransomware_extension("file.crypted"));
+    assert!(is_ransomware_extension("file.enc"));
+    assert!(is_ransomware_extension("file.ransom"));
+    assert!(!is_ransomware_extension("Cargo.lock"));
+    assert!(!is_ransomware_extension("report.json"));
+
+    assert!(is_ransom_note_key("finance/README_DECRYPT.txt"));
+    assert!(is_ransom_note_key("how_to_restore_files.html"));
+    assert!(is_ransom_note_key("DECRYPT_INSTRUCTIONS.md"));
+    assert!(is_ransom_note_key("RECOVER_FILES.txt"));
+    assert!(is_ransom_note_key("RESTORE_FILES.txt"));
+    assert!(is_ransom_note_key("YOUR_FILES_ARE_ENCRYPTED.txt"));
+    assert!(!is_ransom_note_key("README.md"));
+
+    // Case A: DELETE a.pdf -> Create a.pdf.locked chain in same (principal, bucket) slot.
+    let detector = ShieldDetector::new(test_policy(6, 256 * 1024)).unwrap();
+    for i in 0..6u64 {
+        detector.record_delete(
+            "user:mallory",
+            "finance",
+            &format!("a-{i}.pdf"),
+            4_000_000 + i,
+        );
+    }
+    let mut alert = None;
+    for i in 0..6u64 {
+        alert = detector.record_write(
+            "user:mallory",
+            "finance",
+            &format!("a-{i}.pdf.LOCKED"),
+            b"\x77\x88\x99\xaa",
+            64 * 1024,
+            64 * 1024,
+            false,
+            4_000_100 + i,
+        );
+    }
+    let alert = alert.expect("delete + .locked create chain must emit alert");
+    assert_eq!(alert.delete_ops, 6);
+    assert_eq!(alert.overwrite_ops, 0);
+    assert_eq!(alert.extension_mutated_ops, 6);
+    assert!(!alert.ransom_note_detected);
+    assert!(alert.has_definite_ransomware_signal());
+
+    // Case B: Overwrite burst followed by compressible ransom note escalates with ransom_note_detected.
+    let mut first = None;
+    for i in 0..6u64 {
+        first = detector.record_write(
+            "user:evil2",
+            "legal",
+            &format!("contract-{i}.docx"),
+            b"\x10\x20\x30\x40",
+            64 * 1024,
+            64 * 1024,
+            true,
+            4_100_000 + i,
+        );
+    }
+    let first = first.expect("overwrite burst emits initial alert");
+    assert_eq!(first.overwrite_ops, 6);
+    assert!(!first.has_definite_ransomware_signal());
+
+    let escalated = detector
+        .record_write(
+            "user:evil2",
+            "legal",
+            "legal/README_DECRYPT.txt",
+            b"send bitcoin",
+            512,
+            256,
+            false,
+            4_100_050,
+        )
+        .expect("ransom note must escalate to definite ransomware alert");
+    assert!(escalated.ransom_note_detected);
+    assert!(escalated.has_definite_ransomware_signal());
 }

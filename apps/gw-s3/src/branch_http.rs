@@ -443,14 +443,16 @@ pub(crate) async fn map_object_error(client: &mut TcpStream, err: Error) {
 }
 
 pub(crate) async fn authorize_and_verify(
-    authority: Option<&auth::Authority>,
-    quarantine: &auth::QuarantineSet,
-    writers: &crate::shield::RecentWriterTracker,
-    static_credentials: &[s3::Credential],
+    state: &crate::branch::BranchProxyState,
     req: &RawHttpRequest,
     bucket: &str,
     key: Option<&str>,
 ) -> std::result::Result<(), (u16, &'static str, &'static str, String)> {
+    let authority = state.authority.as_deref();
+    let quarantine = &state.quarantine;
+    let writers = &state.writers;
+    let shield = &state.shield;
+    let static_credentials = &state.static_credentials;
     let auth_hdr = req.header("authorization").ok_or((
         403,
         "Forbidden",
@@ -509,10 +511,12 @@ pub(crate) async fn authorize_and_verify(
                     "signature mismatch".to_owned(),
                 )
             })?;
-        if (quarantine.is_quarantined(&principal)
-            || quarantine.is_quarantined(&ak)
-            || auth.is_quarantined(&principal)
-            || auth.is_quarantined(&ak))
+        let exempt = shield.is_exempt(&principal, bucket) || shield.is_exempt(&ak, bucket);
+        if !exempt
+            && (quarantine.is_quarantined(&principal)
+                || quarantine.is_quarantined(&ak)
+                || auth.is_quarantined(&principal)
+                || auth.is_quarantined(&ak))
             && (is_write || quarantine.block_reads() || auth.quarantine_blocks_reads())
         {
             return Err((
@@ -559,7 +563,10 @@ pub(crate) async fn authorize_and_verify(
             "signature mismatch".to_owned(),
         )
     })?;
-    if quarantine.is_quarantined(&grant.access_key) && (is_write || quarantine.block_reads()) {
+    if !shield.is_exempt(&grant.access_key, bucket)
+        && quarantine.is_quarantined(&grant.access_key)
+        && (is_write || quarantine.block_reads())
+    {
         return Err((
             403,
             "Forbidden",

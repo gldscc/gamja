@@ -6210,6 +6210,8 @@ p, role:team-b, tables, *, team_b_*, allow
         auto_worm_freeze: true,
         auto_quarantine_principal: true,
         worm_retain_secs: 3600,
+        exempt_principals: vec!["svc:backup".to_owned(), "user:etl".to_owned()],
+        exempt_buckets: vec!["cold-archive".to_owned()],
     };
     let pol_save = admin_client
         .post(format!("{origin}/console/api/admin/shield/policy"))
@@ -6221,6 +6223,19 @@ p, role:team-b, tables, *, team_b_*, allow
         .await
         .unwrap();
     assert_eq!(pol_save.status(), 200);
+    let saved_policy: contracts::security_shield::ShieldPolicy = pol_save.json().await.unwrap();
+    assert_eq!(saved_policy, new_shield_policy);
+
+    let shield_status_2: contracts::security_shield::ShieldStatusReply = admin_client
+        .get(format!("{origin}/console/api/admin/shield/status"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shield_status_2.policy, new_shield_policy);
 
     let worm_seal_resp = admin_client
         .post(format!("{origin}/console/api/admin/shield/worm/seal"))

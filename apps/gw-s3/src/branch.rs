@@ -31,6 +31,7 @@ pub(crate) struct BranchProxyState {
     pub authority: Option<Arc<auth::Authority>>,
     pub quarantine: Arc<auth::QuarantineSet>,
     pub writers: Arc<crate::shield::RecentWriterTracker>,
+    pub shield: Arc<crate::shield::GatewayShieldDetector>,
     pub inner_s3_addr: SocketAddr,
 }
 
@@ -241,16 +242,8 @@ async fn handle_branched_request(
             return;
         }
     };
-    if let Err((status, reason, code, msg)) = authorize_and_verify(
-        state.authority.as_deref(),
-        &state.quarantine,
-        &state.writers,
-        &state.static_credentials,
-        req,
-        &bucket,
-        key_opt.as_deref(),
-    )
-    .await
+    if let Err((status, reason, code, msg)) =
+        authorize_and_verify(state, req, &bucket, key_opt.as_deref()).await
     {
         write_error_xml(client, status, reason, code, &msg).await;
         return;
