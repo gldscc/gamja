@@ -1,5 +1,5 @@
 use super::*;
-use auth::user::storage::{Directory, MoveOutcome, Node, Share, Storage};
+use auth::user::storage::{Binding, Directory, MoveOutcome, Node, Share, Storage};
 use contracts::{StateCondition, StateMutation, StatePage};
 use std::{
     collections::BTreeMap,
@@ -54,6 +54,7 @@ impl Storage for Unused {
 struct Records {
     rows: Mutex<BTreeMap<String, Vec<u8>>>,
     pause: AtomicBool,
+    fail_apply: AtomicBool,
     entered: tokio::sync::Notify,
     released: Mutex<bool>,
     changed: Condvar,
@@ -94,6 +95,9 @@ impl StateStore for Records {
         })
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+        if self.fail_apply.load(Ordering::Acquire) {
+            return Err(Error::Backend("injected apply failure".into()));
+        }
         if changes
             .iter()
             .any(|c| c.key.starts_with("l/") && c.value.is_some())
@@ -140,7 +144,7 @@ async fn cancelled_lock_keeps_actual_worker_serialization_until_the_record_commi
     let _cleanup = Release(records.clone());
     let gateway = Gateway::new(Arc::new(Unused), records.clone(), Config::default()).unwrap();
     let scope = request::test_scope(gateway.0.clone(), "owner");
-    let first = Locks(scope.clone());
+    let first = Locks::new(scope.clone());
     let task = tokio::spawn(async move {
         first
             .lock(
@@ -158,7 +162,7 @@ async fn cancelled_lock_keeps_actual_worker_serialization_until_the_record_commi
         .unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    let second = Locks(scope);
+    let second = Locks::new(scope);
     let next = tokio::spawn(async move {
         second
             .lock(
@@ -195,8 +199,8 @@ async fn cancelled_lock_keeps_actual_worker_serialization_until_the_record_commi
 async fn tokens_are_owner_bound_expiry_is_finite_and_failed_capacity_never_claims_a_lock() {
     let records = Arc::new(Records::default());
     let g = Gateway::new(Arc::new(Unused), records.clone(), Config::default()).unwrap();
-    let a = Locks(request::test_scope(g.0.clone(), "a"));
-    let b = Locks(request::test_scope(g.0.clone(), "b"));
+    let a = Locks::new(request::test_scope(g.0.clone(), "a"));
+    let b = Locks::new(request::test_scope(g.0.clone(), "b"));
     let p = DavPath::new("/folder").unwrap();
     let lock = a
         .lock(&p, Some("a"), None, None, false, true)
@@ -243,4 +247,281 @@ async fn tokens_are_owner_bound_expiry_is_finite_and_failed_capacity_never_claim
             .await
             .is_err()
     );
+}
+fn scope_with_binding(state: Arc<State>, owner: &str, binding_id: &str) -> Arc<Scope> {
+    let mut scope = request::test_scope(state, owner);
+    Arc::get_mut(&mut scope).unwrap().binding = Arc::new(Binding {
+        id: binding_id.into(),
+        lease: Arc::new(()),
+    });
+    scope
+}
+fn seed_record(records: &Records, locks: &Locks, index: usize, path: &str, expires: u64) -> String {
+    let token = format!("urn:uuid:00000000-0000-4000-8000-{index:012x}");
+    let key = locks.key(&token).unwrap();
+    let record = Record {
+        path: path.into(),
+        token: token.clone(),
+        principal: "owner".into(),
+        owner: None,
+        expires,
+        shared: false,
+        deep: false,
+    };
+    records.save(&key, &encode(&record).unwrap()).unwrap();
+    token
+}
+#[test]
+fn cached_prefix_matches_encoded_binding_ids_without_reallocation() {
+    let records = Arc::new(Records::default());
+    let gateway = Gateway::new(Arc::new(Unused), records, Config::default()).unwrap();
+    let cases = [
+        ("1", "l/1/"),
+        ("share-alpha_9", "l/share%2Dalpha%5F9/"),
+        ("a/b c&d=1?x", "l/a%2Fb%20c%26d%3D1%3Fx/"),
+        (
+            "한글:바인딩",
+            "l/%ED%95%9C%EA%B8%80%3A%EB%B0%94%EC%9D%B8%EB%94%A9/",
+        ),
+        ("", "l//"),
+    ];
+    for (binding_id, expected) in cases {
+        let locks = Locks::new(scope_with_binding(gateway.0.clone(), "owner", binding_id));
+        let first = locks.prefix();
+        let second = locks.prefix();
+        assert_eq!(first, expected);
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first.as_ptr(), second.as_ptr());
+
+        let cloned = locks.clone();
+        assert_eq!(cloned.prefix(), expected);
+        assert!(std::ptr::eq(first, cloned.prefix()));
+
+        let key = locks
+            .key("urn:uuid:00000000-0000-4000-8000-000000000001")
+            .unwrap();
+        assert_eq!(
+            key,
+            format!("{expected}00000000-0000-4000-8000-000000000001")
+        );
+    }
+}
+#[tokio::test]
+async fn scan_lazily_prunes_expired_locks_and_preserves_active_locks() {
+    let records = Arc::new(Records::default());
+    let gateway = Gateway::new(Arc::new(Unused), records.clone(), Config::default()).unwrap();
+    let locks = Locks::new(scope_with_binding(gateway.0.clone(), "owner", "share/1"));
+    let other = Locks::new(scope_with_binding(gateway.0.clone(), "owner", "share/2"));
+
+    let expired_a = locks
+        .lock(
+            &DavPath::new("/exp-a").unwrap(),
+            Some("owner"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let active_a = locks
+        .lock(
+            &DavPath::new("/act-a").unwrap(),
+            Some("owner"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let expired_b = locks
+        .lock(
+            &DavPath::new("/exp-b").unwrap(),
+            Some("owner"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let active_b = locks
+        .lock(
+            &DavPath::new("/act-b").unwrap(),
+            Some("owner"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let other_expired = other
+        .lock(
+            &DavPath::new("/other").unwrap(),
+            Some("owner"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let past = now().saturating_sub(10);
+    for token in [&expired_a.token, &expired_b.token] {
+        let key = locks.key(token).unwrap();
+        let mut rec = load::<Record>(records.as_ref(), &key).unwrap().unwrap();
+        rec.expires = past;
+        records.save(&key, &encode(&rec).unwrap()).unwrap();
+    }
+    let other_key = other.key(&other_expired.token).unwrap();
+    let mut other_rec = load::<Record>(records.as_ref(), &other_key)
+        .unwrap()
+        .unwrap();
+    other_rec.expires = past;
+    records
+        .save(&other_key, &encode(&other_rec).unwrap())
+        .unwrap();
+
+    let scanned = locks.scan().await.unwrap();
+    let mut paths = scanned.iter().map(|r| r.path.as_str()).collect::<Vec<_>>();
+    paths.sort_unstable();
+    assert_eq!(paths, vec!["act-a", "act-b"]);
+
+    assert!(
+        records
+            .load(&locks.key(&expired_a.token).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        records
+            .load(&locks.key(&expired_b.token).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        records
+            .load(&locks.key(&active_a.token).unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        records
+            .load(&locks.key(&active_b.token).unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert!(records.load(&other_key).unwrap().is_some());
+
+    let control = load::<Control>(records.as_ref(), "control")
+        .unwrap()
+        .unwrap();
+    assert_eq!(control.count, 3);
+    gateway.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+#[tokio::test]
+async fn scan_lazy_prune_respects_bound_cas_and_handles_cleanup_errors() {
+    let records = Arc::new(Records::default());
+    let gateway = Gateway::new(Arc::new(Unused), records.clone(), Config::default()).unwrap();
+    let locks = Locks::new(scope_with_binding(gateway.0.clone(), "owner", "bounded"));
+
+    let total_expired = MAX_PRUNE_PER_SCAN + 5;
+    let past = now().saturating_sub(10);
+    let future = now() + 600;
+    for i in 1..=total_expired {
+        seed_record(&records, &locks, i, &format!("exp/{i}"), past);
+    }
+    let active_token = seed_record(&records, &locks, total_expired + 1, "active", future);
+    records
+        .save(
+            "control",
+            &encode(&Control {
+                count: (total_expired + 1) as u64,
+                after: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    let first = locks.scan().await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].token, active_token);
+    assert_eq!(
+        records.list(locks.prefix(), None, 128).unwrap().keys.len(),
+        6
+    );
+    assert_eq!(
+        load::<Control>(records.as_ref(), "control")
+            .unwrap()
+            .unwrap()
+            .count,
+        6
+    );
+
+    let refreshed_token = format!(
+        "urn:uuid:00000000-0000-4000-8000-{:012x}",
+        total_expired + 2
+    );
+    let refreshed_key = locks.key(&refreshed_token).unwrap();
+    seed_record(&records, &locks, total_expired + 2, "refreshed", future);
+    records
+        .save(
+            "control",
+            &encode(&Control {
+                count: 7,
+                after: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    prune_expired(records.as_ref(), std::slice::from_ref(&refreshed_key)).unwrap();
+    assert!(records.load(&refreshed_key).unwrap().is_some());
+    assert_eq!(
+        load::<Control>(records.as_ref(), "control")
+            .unwrap()
+            .unwrap()
+            .count,
+        7
+    );
+
+    records.fail_apply.store(true, Ordering::Release);
+    let resilient = locks.scan().await.unwrap();
+    assert_eq!(resilient.len(), 2);
+    assert_eq!(
+        records.list(locks.prefix(), None, 128).unwrap().keys.len(),
+        7
+    );
+
+    records.fail_apply.store(false, Ordering::Release);
+    let second = locks.scan().await.unwrap();
+    assert_eq!(second.len(), 2);
+    assert_eq!(
+        records.list(locks.prefix(), None, 128).unwrap().keys.len(),
+        2
+    );
+    assert_eq!(
+        load::<Control>(records.as_ref(), "control")
+            .unwrap()
+            .unwrap()
+            .count,
+        2
+    );
+
+    seed_record(&records, &locks, total_expired + 3, "underflow", past);
+    records
+        .save(
+            "control",
+            &encode(&Control {
+                count: 0,
+                after: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let underflow_safe = locks.scan().await.unwrap();
+    assert_eq!(underflow_safe.len(), 2);
+    gateway.quiesce(Duration::from_secs(3)).await.unwrap();
 }

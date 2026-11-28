@@ -1,6 +1,6 @@
 use super::{
     RouterState,
-    codec::{parse_json, parse_query, to_val},
+    codec::{parse_json, parse_query, query_param, to_val},
     user_routes::UserHttpAuth,
 };
 use crate::{projection_ops::parse_create_projection_payload, user_ops::ApiResult};
@@ -42,10 +42,7 @@ impl RouterState {
         match (is_get, is_post, path) {
             (true, false, "/console/api/admin/projections") => {
                 let params = parse_query(query);
-                let source_kind = params
-                    .get("source_kind")
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty());
+                let source_kind = query_param(&params, "source_kind");
                 let list = projections.list_projections(source_kind)?;
                 Ok(serde_json::json!({ "projections": list }))
             }
@@ -87,10 +84,7 @@ impl RouterState {
         match (is_get, is_post, path) {
             (true, false, "/console/api/user/projections") => {
                 let params = parse_query(query);
-                let source_kind = params
-                    .get("source_kind")
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty());
+                let source_kind = query_param(&params, "source_kind");
                 let list = self
                     .user_ops
                     .user_list_projections(auth, source_kind)

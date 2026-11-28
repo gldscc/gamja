@@ -7,6 +7,7 @@
 use crate::{
     autorag_ops::{AutoRagCatalogService, AutoRagReplayReply, validate_policy_id},
     http_router::user_routes::UserHttpAuth,
+    shared::auth_gate::check_owner_or_admin,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
 use contracts::auto_rag::{AutoRagDlqEntry, AutoRagStatusReply, CreateAutoRagPolicyReq};
@@ -98,11 +99,12 @@ impl UserOpsService {
         policy_id: &str,
     ) -> ApiResult<AutoRagStatusReply> {
         let rec = self.autorag.get_record(policy_id)?;
-        if !auth.is_admin && rec.owner != auth.principal {
-            return Err(UserApiError::Forbidden(
-                "cross-tenant Auto-RAG policy access denied",
-            ));
-        }
+        check_owner_or_admin(
+            auth.is_admin,
+            &rec.owner,
+            &auth.principal,
+            "cross-tenant Auto-RAG policy access denied",
+        )?;
         self.authorize_autorag_resources(
             auth,
             &rec.policy.source_bucket,
@@ -151,11 +153,12 @@ impl UserOpsService {
     pub async fn user_delete_autorag(&self, auth: &UserHttpAuth, policy_id: &str) -> ApiResult<()> {
         validate_policy_id(policy_id)?;
         let rec = self.autorag.get_record(policy_id)?;
-        if !auth.is_admin && rec.owner != auth.principal {
-            return Err(UserApiError::Forbidden(
-                "cross-tenant Auto-RAG policy delete denied",
-            ));
-        }
+        check_owner_or_admin(
+            auth.is_admin,
+            &rec.owner,
+            &auth.principal,
+            "cross-tenant Auto-RAG policy delete denied",
+        )?;
         self.authorize_autorag_resources(
             auth,
             &rec.policy.source_bucket,
@@ -175,11 +178,12 @@ impl UserOpsService {
     ) -> ApiResult<AutoRagReplayReply> {
         validate_policy_id(policy_id)?;
         let rec = self.autorag.get_record(policy_id)?;
-        if !auth.is_admin && rec.owner != auth.principal {
-            return Err(UserApiError::Forbidden(
-                "cross-tenant Auto-RAG DLQ replay denied",
-            ));
-        }
+        check_owner_or_admin(
+            auth.is_admin,
+            &rec.owner,
+            &auth.principal,
+            "cross-tenant Auto-RAG DLQ replay denied",
+        )?;
         self.authorize_autorag_resources(
             auth,
             &rec.policy.source_bucket,

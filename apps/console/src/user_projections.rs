@@ -4,6 +4,7 @@
 use crate::{
     http_router::user_routes::UserHttpAuth,
     projection_ops::ProjectionCatalogService,
+    shared::auth_gate::check_owner_or_admin,
     user_ops::{ApiResult, UserApiError, UserOpsService},
     user_tables_ops::eval_effective_rules,
 };
@@ -183,11 +184,12 @@ impl UserOpsService {
         _explicit_rbac: bool,
     ) -> ApiResult<ProjectionRef> {
         req.validate()?;
-        if !auth.is_admin && req.spec.rbac.owner_principal != auth.principal {
-            return Err(UserApiError::Forbidden(
-                "cross-tenant projection owner denied",
-            ));
-        }
+        check_owner_or_admin(
+            auth.is_admin,
+            &req.spec.rbac.owner_principal,
+            &auth.principal,
+            "cross-tenant projection owner denied",
+        )?;
 
         let is_write = !req.spec.mode.is_read_only();
         self.authorize_projection_source(auth, &req.spec.source, is_write)
@@ -212,11 +214,12 @@ impl UserOpsService {
         projection_id: &ProjectionId,
     ) -> ApiResult<()> {
         let rec = self.projections.get_record(projection_id)?;
-        if !auth.is_admin && rec.owner != auth.principal {
-            return Err(UserApiError::Forbidden(
-                "cross-tenant projection unmount denied",
-            ));
-        }
+        check_owner_or_admin(
+            auth.is_admin,
+            &rec.owner,
+            &auth.principal,
+            "cross-tenant projection unmount denied",
+        )?;
         self.authorize_projection_source(auth, &rec.projection.source, false)
             .await?;
         Ok(self.projections.delete_projection(&DeleteProjectionReq {

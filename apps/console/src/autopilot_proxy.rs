@@ -6,13 +6,12 @@
 //! `GET /console/api/autopilot/status` returns a clean `200` standalone-disabled JSON payload
 //! (`tier2_approval_mode: "manual_only"`) and `POST` endpoints return `503 Service Unavailable`.
 
+use crate::shared::{proxy_transport::ProxyTransport, validate_segment_id};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper_util::rt::TokioIo;
+use http_body_util::Full;
 use model::{Error, Result};
 use std::time::Duration;
-use tokio::net::TcpStream;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -154,18 +153,6 @@ fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Metho
     }
 }
 
-fn validate_segment_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(Error::InvalidArgument("invalid resource identifier"));
-    }
-    Ok(())
-}
-
 fn unconfigured_reply(method: &Method) -> AutopilotProxyReply {
     if *method == Method::GET {
         json_reply(
@@ -244,26 +231,18 @@ async fn send_upstream(
         .body(Full::new(body_bytes))
         .map_err(|_| Error::InvalidArgument("invalid autopilot proxy request"))?;
 
-    let stream =
-        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target.authority)).await {
-            Ok(Ok(s)) => s,
-            _ => return Ok(unreachable_reply()),
-        };
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+    let (status, content_type, collected) = match ProxyTransport::send_buffered_tcp(
+        target.authority.as_str(),
+        Some(CONNECT_TIMEOUT),
+        REQUEST_TIMEOUT,
+        req,
+        MAX_PROXY_RESPONSE_BYTES,
+    )
+    .await
     {
-        Ok(pair) => pair,
+        Ok(reply) => reply,
         Err(_) => return Ok(unreachable_reply()),
     };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let resp = match tokio::time::timeout(REQUEST_TIMEOUT, sender.send_request(req)).await {
-        Ok(Ok(r)) => r,
-        _ => return Ok(unreachable_reply()),
-    };
-
-    let status = resp.status();
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return Ok(json_reply(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -275,20 +254,6 @@ async fn send_upstream(
             }),
         ));
     }
-    let content_type = resp
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .cloned()
-        .unwrap_or_else(|| HeaderValue::from_static("application/json; charset=utf-8"));
-    let collected = match tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        Limited::new(resp.into_body(), MAX_PROXY_RESPONSE_BYTES).collect(),
-    )
-    .await
-    {
-        Ok(Ok(body)) => body.to_bytes(),
-        _ => return Ok(unreachable_reply()),
-    };
     Ok(AutopilotProxyReply {
         status,
         content_type,

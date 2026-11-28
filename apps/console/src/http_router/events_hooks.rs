@@ -1,8 +1,8 @@
 use super::{
     RouterState,
     codec::{
-        BoxBody, apply_security_headers, parse_json, parse_query, run_ops, to_val,
-        validate_segment_id,
+        RouterBoxBody as BoxBody, apply_security_headers, parse_json, parse_query,
+        parse_seq_limit_query, run_ops, to_val, validate_segment_id,
     },
 };
 use crate::ops_proxy::HookTestRequest;
@@ -25,14 +25,7 @@ impl RouterState {
         match (is_get, is_post, path) {
             (true, false, "/console/api/events/outbox") => {
                 let params = parse_query(query);
-                let since_seq = params
-                    .get("since_seq")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let limit = params
-                    .get("limit")
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(50);
+                let (since_seq, limit) = parse_seq_limit_query(&params, 50);
                 let list = run_ops(&self.ops, move |ops| ops.list_outbox(since_seq, limit)).await?;
                 Ok(serde_json::json!({ "events": list }))
             }
@@ -77,10 +70,7 @@ impl RouterState {
 
     pub(super) async fn handle_sse(&self, query: &str) -> Result<Response<BoxBody>> {
         let params = parse_query(query);
-        let initial_seq = params
-            .get("since_seq")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+        let (initial_seq, _) = parse_seq_limit_query(&params, 32);
         let once = params.get("once").is_some_and(|v| v == "1" || v == "true");
         let ops = Arc::clone(&self.ops);
 

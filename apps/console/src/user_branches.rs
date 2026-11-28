@@ -4,6 +4,7 @@
 use crate::{
     branch_ops::BranchCatalogService,
     http_router::user_routes::UserHttpAuth,
+    shared::auth_gate::check_owner_or_admin,
     user_ops::{ApiResult, UserApiError, UserOpsService},
     user_tables_ops::{authorize_table_access, eval_effective_rules},
 };
@@ -30,9 +31,12 @@ impl UserOpsService {
             return Ok(());
         }
         let rec = self.branches.get_record(&parsed)?;
-        if !auth.is_admin && rec.owner != auth.principal {
-            return Err(UserApiError::Forbidden("cross-tenant branch access denied"));
-        }
+        check_owner_or_admin(
+            auth.is_admin,
+            &rec.owner,
+            &auth.principal,
+            "cross-tenant branch access denied",
+        )?;
         self.authorize_branch_scope(auth, &rec.branch.scope, false)
             .await
     }
@@ -195,7 +199,7 @@ impl UserOpsService {
     pub async fn user_diff_branches(
         &self,
         auth: &UserHttpAuth,
-        req: DiffBranchReq,
+        req: &DiffBranchReq,
     ) -> ApiResult<Vec<BranchDiffEntry>> {
         req.validate()?;
         for id in [&req.source_branch, &req.target_branch] {
@@ -208,7 +212,7 @@ impl UserOpsService {
                     .await?;
             }
         }
-        Ok(self.branches.diff_branches(&req)?)
+        Ok(self.branches.diff_branches(req)?)
     }
 
     pub async fn user_merge_branch(
@@ -239,7 +243,7 @@ impl UserOpsService {
     pub async fn user_delete_branch(
         &self,
         auth: &UserHttpAuth,
-        req: DeleteBranchReq,
+        req: &DeleteBranchReq,
     ) -> ApiResult<()> {
         req.validate()?;
         let rec = self.branches.get_record(&req.branch_id)?;
@@ -248,6 +252,6 @@ impl UserOpsService {
         }
         self.authorize_branch_scope(auth, &rec.branch.scope, true)
             .await?;
-        Ok(self.branches.delete_branch(&req)?)
+        Ok(self.branches.delete_branch(req)?)
     }
 }

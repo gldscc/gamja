@@ -6,7 +6,7 @@
 //! into local `Authority::replace_quarantine_list` (`ArcSwap`) so Console & gateways
 //! enforce `403` rejections instantaneously.
 
-use crate::user_ops::now_ms;
+use crate::shared::{now_ms, proxy_transport::ProxyTransport};
 use auth::Authority;
 use contracts::security_shield::{
     MAX_SHIELD_ID_BYTES, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord,
@@ -50,13 +50,7 @@ impl ConsoleShieldService {
         T: Send + 'static,
         F: FnOnce(ControllerClient) -> Result<T> + Send + 'static,
     {
-        let Some(ctrl) = self.controller.clone() else {
-            return Ok(None);
-        };
-        let res = tokio::task::spawn_blocking(move || task(ctrl))
-            .await
-            .map_err(|_| Error::ResourceExhausted(label.into()))??;
-        Ok(Some(res))
+        ProxyTransport::run_with_ctrl(self.controller.as_ref(), label, task).await
     }
 
     /// Fetch unified shield status and synchronize local `Authority::replace_quarantine_list`.

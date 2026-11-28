@@ -5,7 +5,10 @@
 //! to an agent/cluster, with an in-memory fallback for standalone/test runs.
 //! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
 
-use crate::{encode_hex, user_ops::now_ms};
+use crate::{
+    encode_hex,
+    shared::{now_ms, state_store::load_state_entries},
+};
 use contracts::{
     StateStore,
     auto_rag::{
@@ -125,29 +128,11 @@ impl AutoRagCatalogService {
             .policies
             .clone();
 
-        if let Some(state) = &self.state {
-            let mut after: Option<String> = None;
-            for _ in 0..32 {
-                let Ok(page) = state.list(
-                    STATE_META_PREFIX,
-                    after.as_deref(),
-                    contracts::state::MAX_STATE_BATCH,
-                ) else {
-                    break;
-                };
-                for key in page.keys {
-                    if let Ok(Some(raw)) = state.load(&key)
-                        && let Ok(rec) = serde_json::from_slice::<StoredConsoleAutoRag>(&raw)
-                    {
-                        out.insert(rec.policy.policy_id.clone(), rec);
-                    }
-                }
-                if page.next_cursor.is_none() {
-                    break;
-                }
-                after = page.next_cursor;
+        load_state_entries(self.state.as_ref(), STATE_META_PREFIX, 32, |_, raw| {
+            if let Ok(rec) = serde_json::from_slice::<StoredConsoleAutoRag>(raw) {
+                out.insert(rec.policy.policy_id.clone(), rec);
             }
-        }
+        });
         Ok(out)
     }
 

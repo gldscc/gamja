@@ -21,12 +21,12 @@ use crate::{
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
     ops_proxy::OpsProxyService,
+    shared::proxy_transport::ProxyTransport,
     user_ops::UserOpsService,
 };
 use auth::Authority;
 use bytes::Bytes;
 use http::{Method, Request, Response};
-use http_body_util::BodyExt;
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
@@ -38,13 +38,13 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{Semaphore, watch},
     task::JoinHandle,
 };
 
 use codec::{
-    BoxBody, boxed_text, json_response, map_error_response, read_json_body, unreachable_infallible,
+    RouterBoxBody as BoxBody, boxed_text, json_response, map_error_response, read_json_body,
 };
 
 pub struct RouterConfig {
@@ -361,22 +361,7 @@ impl RouterState {
     }
 
     async fn proxy_to_authority(&self, req: Request<Incoming>) -> Response<BoxBody> {
-        let stream = match TcpStream::connect(self.authority_addr).await {
-            Ok(s) => s,
-            Err(_) => return boxed_text(503, "authority unavailable"),
-        };
-        let (mut sender, conn) =
-            match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
-                Ok(pair) => pair,
-                Err(_) => return boxed_text(503, "authority handshake failed"),
-            };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        match sender.send_request(req).await {
-            Ok(resp) => resp.map(|b| BoxBody::new(b.map_err(|_| unreachable_infallible()))),
-            Err(_) => boxed_text(503, "authority proxy error"),
-        }
+        ProxyTransport::forward_incoming(self.authority_addr, req).await
     }
 }
 

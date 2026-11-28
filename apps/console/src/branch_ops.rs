@@ -4,7 +4,10 @@
 //! Persists branch metadata durably via `PooledStateClient` (`StateStore`) when connected
 //! to an agent/cluster, with an in-memory fallback for standalone/test runs.
 
-use crate::{encode_hex, user_ops::now_ms};
+use crate::{
+    encode_hex,
+    shared::{now_ms, state_store::load_state_entries},
+};
 use contracts::{
     StateStore,
     branch::{
@@ -91,53 +94,22 @@ impl BranchCatalogService {
             {
                 next_gen = next_gen.max(g);
             }
-            let mut after: Option<String> = None;
-            for _ in 0..32 {
-                let Ok(page) = state.list(
-                    STATE_META_PREFIX,
-                    after.as_deref(),
-                    contracts::state::MAX_STATE_BATCH,
-                ) else {
-                    break;
-                };
-                for key in page.keys {
-                    if let Ok(Some(raw)) = state.load(&key)
-                        && let Ok(rec) = serde_json::from_slice::<StoredConsoleBranch>(&raw)
-                    {
-                        branches.insert(rec.branch.branch_id.as_str().to_owned(), rec);
-                    }
+            load_state_entries(Some(state), STATE_META_PREFIX, 32, |_, raw| {
+                if let Ok(rec) = serde_json::from_slice::<StoredConsoleBranch>(raw) {
+                    branches.insert(rec.branch.branch_id.as_str().to_owned(), rec);
                 }
-                if page.next_cursor.is_none() {
-                    break;
+            });
+            load_state_entries(Some(state), STATE_TS_PREFIX, 32, |key, raw| {
+                if let Some(ts) = Self::parse_ts_key(key)
+                    && raw.len() == 8
+                    && let Ok(g) = model::binary::read_u64_be(raw)
+                {
+                    timestamps
+                        .entry(ts)
+                        .and_modify(|cur| *cur = (*cur).max(g))
+                        .or_insert(g);
                 }
-                after = page.next_cursor;
-            }
-            let mut ts_after: Option<String> = None;
-            for _ in 0..32 {
-                let Ok(page) = state.list(
-                    STATE_TS_PREFIX,
-                    ts_after.as_deref(),
-                    contracts::state::MAX_STATE_BATCH,
-                ) else {
-                    break;
-                };
-                for key in page.keys {
-                    if let Some(ts) = Self::parse_ts_key(&key)
-                        && let Ok(Some(raw)) = state.load(&key)
-                        && raw.len() == 8
-                        && let Ok(g) = model::binary::read_u64_be(&raw)
-                    {
-                        timestamps
-                            .entry(ts)
-                            .and_modify(|cur| *cur = (*cur).max(g))
-                            .or_insert(g);
-                    }
-                }
-                if page.next_cursor.is_none() {
-                    break;
-                }
-                ts_after = page.next_cursor;
-            }
+            });
         }
         Ok((next_gen, branches, timestamps))
     }

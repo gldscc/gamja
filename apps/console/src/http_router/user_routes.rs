@@ -4,13 +4,16 @@
 use super::{
     RouterState,
     codec::{
-        BoxBody, boxed_text, json_response, map_error_response, parse_json, parse_query,
+        RouterBoxBody as BoxBody, json_response, parse_json, parse_query, query_param,
         read_json_body, run_blocking, to_val, validate_segment_id,
     },
 };
 use crate::{
-    admin::pipeline::{ct_eq, request_cookie},
     ops_proxy::HookTestRequest,
+    shared::{
+        auth_gate::{request_cookie, verify_mutation_csrf, verify_mutation_origin},
+        error_mapper::ConsoleErrorMapper,
+    },
     table_view::{
         ConsoleHybridSearchRequest, ConsoleMultiVecSearchRequest, execute_hybrid_search,
         execute_multivec_search,
@@ -58,29 +61,12 @@ pub async fn authorize_user_http(
     headers: &HeaderMap,
     public_origin: &str,
 ) -> Result<UserHttpAuth> {
-    let is_mutation = !matches!(*method, Method::GET | Method::HEAD);
-    if is_mutation {
-        let origin = headers
-            .get("origin")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if origin != public_origin {
-            return Err(Error::Unauthorized);
-        }
-    }
+    verify_mutation_origin(method, headers, public_origin)?;
 
     let cookie = request_cookie(headers, "gamja_session").unwrap_or_default();
     let session = authority.user_session(&cookie).await?;
 
-    if is_mutation {
-        let csrf = headers
-            .get("x-csrf-token")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !ct_eq(csrf.as_bytes(), session.csrf_token.as_bytes()) {
-            return Err(Error::Unauthorized);
-        }
-    }
+    verify_mutation_csrf(method, headers, &session.csrf_token)?;
 
     Ok(UserHttpAuth {
         principal: session.principal,
@@ -116,10 +102,7 @@ pub(super) fn is_user_wave25_route(path: &str) -> bool {
 }
 
 pub(super) fn map_user_error_response(err: &UserApiError) -> Response<BoxBody> {
-    match err {
-        UserApiError::Forbidden(msg) => boxed_text(403, msg),
-        UserApiError::Core(core) => map_error_response(core),
-    }
+    ConsoleErrorMapper::user_to_response(err)
 }
 
 impl RouterState {
@@ -188,10 +171,7 @@ impl RouterState {
             }
             (true, false, "/console/api/user/objects/summary") => {
                 let params = parse_query(query);
-                let bucket = params
-                    .get("bucket")
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
+                let bucket = query_param(&params, "bucket")
                     .ok_or(Error::InvalidArgument("bucket query parameter required"))?;
                 Ok(to_val(self.user_ops.bucket_summary(auth, bucket).await?)?)
             }

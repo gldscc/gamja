@@ -359,7 +359,7 @@ pub(super) async fn handle(
         .methods(methods)
         .strip_prefix(mount)
         .filesystem(Box::new(filesystem::Files(scope.clone())))
-        .locksystem(Box::new(locking::Locks(scope.clone())))
+        .locksystem(Box::new(locking::Locks::new(scope.clone())))
         .principal(auth.owner.clone())
         .hide_symlinks(true)
         .allow_infinity_depth(false)
