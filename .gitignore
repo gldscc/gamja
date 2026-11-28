@@ -1,14 +1,94 @@
+# Rust / Cargo / Nextest / Profiling & Coverage
 /target/
-/data/
-/.runtime/
+**/*.rs.bk
+*.profraw
+*.profdata
+*.lcov
+lcov.info
+tarpaulin-report.*
+flamegraph*.svg
+perf.data
+perf.data.old
+junit.xml
 
-*.img
+# Node.js / TypeScript / Vite / Vitest / Next.js / Fumadocs
+# NOTE: crates/dashboard/ui/dist/ is intentionally tracked (embedded via include_bytes!
+# in crates/dashboard/src/assets/mod.rs and verified by .github/ci/run.sh).
+node_modules/
+.vite/
+.next/
+.source/
+*.tsbuildinfo
+coverage/
+.nyc_output/
+.vitest/
+.eslintcache
+.stylelintcache
+.turbo/
+.parcel-cache/
+playwright-report/
+test-results/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Python
 __pycache__/
-*.pyc
-.DS_Store
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+venv/
+*.egg-info/
+.eggs/
 
+# Gamja Runtime / Storage / Benchmarks / Verification Archives
+/data/
+.runtime/
+*.img
+*.redb
+*.wal
+*.sock
+*.pid
+*.log
+*.files-journal/
+latencies.jsonl
 # Keep raw measurement archives locally; version reports and checksum manifests.
 /dev/verification/*.tar.gz
 
-crates/dashboard/web/node_modules/
-crates/dashboard/web/.vite/
+# Packaging / Local Environment & Secrets
+*.tgz
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+local-ca.crt
+
+# Native / Debug Symbols
+*.dSYM/
+
+# OS / Editor / Temporary Files
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*.swn
+*~
+*.bak
+*.tmp
+*.orig
+.idea/
+.vscode/

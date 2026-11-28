@@ -1,0 +1,14 @@
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+*.a
+*.dwo
+*.order
+*.symvers
+Module.symvers
+modules.order
+.tmp_versions/
