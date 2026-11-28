@@ -6,6 +6,7 @@ use super::{
         apply_advance_cluster_epoch, apply_gc_expired_state, apply_record_promotion_audit,
         apply_set_agents_state, apply_upsert_placement_policy,
     },
+    apply_branches::{apply_create_branch, apply_delete_branch, apply_merge_branch},
     apply_ops::{
         append_outbox_event_in_tx, apply_delete_hook, apply_record_outbox_event,
         apply_remove_hook_dlq, apply_rotate_scim_token, apply_update_feature_gate,
@@ -575,6 +576,13 @@ fn apply_command_in_tx(
             updated_at_ms,
             audit,
         } => apply_rotate_scim_token(tx, meta, token_hash, token_masked, updated_at_ms, audit),
+        ControllerCommand::CreateBranch { req, now_ms, audit } => {
+            apply_create_branch(tx, meta, req, now_ms, audit)
+        }
+        ControllerCommand::MergeBranch { req, now_ms, audit } => {
+            apply_merge_branch(tx, meta, req, now_ms, audit)
+        }
+        ControllerCommand::DeleteBranch { req, audit } => apply_delete_branch(tx, meta, req, audit),
     }
 }
 

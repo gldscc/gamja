@@ -37,6 +37,7 @@ All day-2 administration runs through `gamja` (supports `--output table|json|yam
 | `gamja node <cordon\|uncordon\|drain\|maintenance> <id>` | Drain inflight work and isolate nodes safely before maintenance |
 | `gamja repl <status\|step-down\|promote\|reconcile\|force-recover>` | Inspect or manage shard replication epochs |
 | `gamja gc <node-id> [--dry-run]` | Trigger or preview online epoch garbage collection |
+| `gamja branch <create\|list\|diff\|merge\|delete>` | Manage `O(1)` zero-copy COW branches, `as_of` time-travel, diff, and atomic merges |
 | `gamja storage <subcommand>` | Offline `pool` & `volume` inspection, image creation, and device checks |
 
 ## CloudEvents 1.0 and Native Webhooks (`crates/hooks`)
@@ -59,8 +60,9 @@ Built-in formatters cover raw signed webhooks (`HMAC-SHA256` in `X-Gamja-Signatu
 - **`32 MiB` `telemetry.ring` spill buffer:** If the store writer is busy serving `P0`/`P1` client I/O, `P2` telemetry spills into `<state_dir>/telemetry.ring` (capped at `32 MiB`) and drains on the next idle cycle without stalling writes.
 - **Prometheus & Grafana:** All 10 server, agent, gateway, CSI, and autopilot daemons expose `/livez`, `/readyz`, and `/metrics` on `:9090`. Pre-built dashboards and alert rules live in `deploy/observability/grafana-cluster-overview.json` and `deploy/observability/prometheus-alerts.yaml`.
 
-## Backups, Quotas, and ILM
+## Backups, COW Branching, Quotas, and ILM
 
+- **Zero-Copy COW Branches & Time-Travel:** `gamja branch create|list|diff|merge|delete` (backed by `/v1/ctrl/ops/branches/*`, `/console/api/{admin,user}/branches*`, S3 `x-gamja-branch`/`x-gamja-as-of`, Table/Vector `BranchName`/`AsOfMs`, and Console `Data` / `Buckets` / `Tables & Vector` branch & time-travel UI) creates isolated `O(1)` branches (`< 1 ms`, `0` copied data) with `AsOfPoint::Generation`/`TimestampMs` time-travel, `O(|delta|)` diff, and 3-strategy atomic merge (`FastForward`, `SourceWins`, `FailOnConflict`).
 - **Snapshots & PITR:** `gamja backup run|verify|restore|schedule` manages point-in-time recovery and manifest verification.
 - **Tenant Quotas & Backpressure:** `gamja quota list|set` configures soft (`80%` warning + ILM trigger) and hard (`95%` fail-closed write rejection) limits that isolate noisy tenants from healthy ones.
 - **Lifecycle Management:** `gamja ilm list|set` defines retention and cold-tier transition rules.

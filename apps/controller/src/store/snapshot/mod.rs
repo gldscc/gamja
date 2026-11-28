@@ -9,6 +9,7 @@ use super::{
 };
 use crate::ca::{CaRootRecord, JoinTokenRecord};
 use contracts::{
+    branch::BranchRef,
     controller::{
         AgentRecord, JoinTokenSummary, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
     },
@@ -80,6 +81,8 @@ pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) snapshot_schedules: Arc<BTreeMap<Arc<str>, Arc<SnapshotSchedule>>>,
     pub(in crate::store) feature_gate: Arc<ClusterFeatureGate>,
     pub(in crate::store) external_auth: Arc<StoredExternalAuthConfig>,
+    pub(in crate::store) branches: Arc<BTreeMap<Arc<str>, Arc<BranchRef>>>,
+    pub(in crate::store) branch_timestamps: Arc<BTreeMap<u64, u64>>,
 }
 
 impl Default for ControllerReadSnapshot {
@@ -110,6 +113,8 @@ impl Default for ControllerReadSnapshot {
             snapshot_schedules: Arc::new(BTreeMap::new()),
             feature_gate: Arc::new(default_cluster_feature_gate()),
             external_auth: Arc::new(StoredExternalAuthConfig::default()),
+            branches: Arc::new(BTreeMap::new()),
+            branch_timestamps: Arc::new(BTreeMap::new()),
         }
     }
 }
@@ -139,6 +144,8 @@ impl PartialEq for ControllerReadSnapshot {
             && self.snapshot_schedules == other.snapshot_schedules
             && self.feature_gate == other.feature_gate
             && self.external_auth == other.external_auth
+            && self.branches == other.branches
+            && self.branch_timestamps == other.branch_timestamps
     }
 }
 
@@ -172,6 +179,9 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) upsert_snapshot_schedules: Vec<SnapshotSchedule>,
     pub(in crate::store) feature_gate: Option<ClusterFeatureGate>,
     pub(in crate::store) external_auth: Option<StoredExternalAuthConfig>,
+    pub(in crate::store) upsert_branches: Vec<BranchRef>,
+    pub(in crate::store) delete_branches: Vec<String>,
+    pub(in crate::store) upsert_branch_timestamps: Vec<(u64, u64)>,
 }
 
 impl SnapshotDelta {
@@ -210,6 +220,10 @@ impl SnapshotDelta {
         if let Some(auth) = other.external_auth {
             self.external_auth = Some(auth);
         }
+        self.upsert_branches.extend(other.upsert_branches);
+        self.delete_branches.extend(other.delete_branches);
+        self.upsert_branch_timestamps
+            .extend(other.upsert_branch_timestamps);
     }
 }
 
@@ -241,6 +255,8 @@ impl ControllerReadSnapshot {
             snapshot_schedules: Arc::clone(&self.snapshot_schedules),
             feature_gate: Arc::clone(&self.feature_gate),
             external_auth: Arc::clone(&self.external_auth),
+            branches: Arc::clone(&self.branches),
+            branch_timestamps: Arc::clone(&self.branch_timestamps),
         }
     }
 
@@ -339,6 +355,21 @@ impl ControllerReadSnapshot {
         }
         if let Some(auth) = delta.external_auth {
             next.external_auth = Arc::new(auth);
+        }
+        apply_arc_map_delta(
+            &mut next.branches,
+            delta.upsert_branches,
+            delta.delete_branches,
+            |b| b.branch_id.as_str(),
+        );
+        if !delta.upsert_branch_timestamps.is_empty() {
+            let ts_map = Arc::make_mut(&mut next.branch_timestamps);
+            for (ts, gen_num) in delta.upsert_branch_timestamps {
+                ts_map
+                    .entry(ts)
+                    .and_modify(|cur| *cur = (*cur).max(gen_num))
+                    .or_insert(gen_num);
+            }
         }
 
         if record_ring {

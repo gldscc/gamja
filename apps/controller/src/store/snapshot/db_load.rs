@@ -7,10 +7,12 @@ use crate::store::{
     MAX_DELTA_RING, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE,
     OUTBOX_EVENTS, PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS,
     SNAPSHOT_SCHEDULES, TABLE_CATALOG, TENANT_QUOTAS,
+    apply_branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
     catchup::CatchupLog,
     commands::{RaftMeta, StoredExternalAuthConfig, StoredHookConfig},
 };
 use contracts::{
+    branch::BranchRef,
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
@@ -191,6 +193,26 @@ pub(in crate::store) fn build_snapshot_from_db(
         })
         .transpose()?
         .unwrap_or_default();
+    let mut branches = BTreeMap::new();
+    let mut branch_timestamps = BTreeMap::new();
+    for row in ops_tbl.iter()? {
+        let (k, v) = row?;
+        let key_bytes = k.value();
+        if key_bytes.starts_with(OPS_BRANCH_PREFIX) {
+            let rec: BranchRef = serde_json::from_slice(v.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state branch record".into()))?;
+            let id: Arc<str> = Arc::from(rec.branch_id.as_str());
+            branches.insert(id, Arc::new(rec));
+        } else if let Some((ts, _)) = decode_branch_ts_ops_key(key_bytes)
+            && let Ok(gen_bytes) = <[u8; 8]>::try_from(v.value())
+        {
+            let gen_num = u64::from_be_bytes(gen_bytes);
+            branch_timestamps
+                .entry(ts)
+                .and_modify(|cur: &mut u64| *cur = (*cur).max(gen_num))
+                .or_insert(gen_num);
+        }
+    }
 
     let mut snapshot = ControllerReadSnapshot {
         meta: meta.clone(),
@@ -218,6 +240,8 @@ pub(in crate::store) fn build_snapshot_from_db(
         snapshot_schedules: Arc::new(snapshot_schedules),
         feature_gate: Arc::new(feature_gate),
         external_auth: Arc::new(external_auth),
+        branches: Arc::new(branches),
+        branch_timestamps: Arc::new(branch_timestamps),
     };
     snapshot.rebuild_join_token_summaries();
     snapshot.rebuild_agent_projections();

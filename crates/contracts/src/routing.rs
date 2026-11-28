@@ -1,12 +1,13 @@
 //! Small, immutable routing snapshots shared by the protocol adapters.
 use model::{Error, Result};
+use serde::{Deserialize, Serialize};
 
 const MAX_SHARD_SLOTS: usize = 65_536;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ShardId(pub u32);
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct OwnerEpoch(pub u64);
 
 /// A fully constructed active map. Callers publish replacements as whole snapshots.

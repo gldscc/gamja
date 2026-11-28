@@ -40,6 +40,9 @@ pub trait VectorGatewayBackend: Send + Sync {
         &self,
         req: &CompactVectorsReq,
     ) -> Result<CompactVectorsResp, DynamoError>;
+    fn branch_vector_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
+        None
+    }
 }
 
 /// Handle REST `POST /v1/tables/{table}/vectors/query`.
@@ -50,11 +53,16 @@ pub fn handle_rest_vector_query(
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let schema = executor.resolve_schema(table_name)?;
     let req = decode_vector_query_req(body, &schema)?;
     let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
     admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = execute_vector_query(&req, &schema, executor, vector_backend)?;
+    let resp = match &branch_ctx {
+        Some(ctx) => crate::branch::ensure_branch_port(vector_backend.branch_vector_port())?
+            .vector_query_branch(&req, ctx)?,
+        None => execute_vector_query(&req, &schema, executor, vector_backend)?,
+    };
 
     let hits: Vec<Value> = resp
         .hits
@@ -74,12 +82,17 @@ pub fn handle_target_query_vectors(
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let table_name = extract_table_name_field(body)?;
     let schema = executor.resolve_schema(table_name)?;
     let req = decode_vector_query_req(body, &schema)?;
     let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
     admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = execute_vector_query(&req, &schema, executor, vector_backend)?;
+    let resp = match &branch_ctx {
+        Some(ctx) => crate::branch::ensure_branch_port(vector_backend.branch_vector_port())?
+            .vector_query_branch(&req, ctx)?,
+        None => execute_vector_query(&req, &schema, executor, vector_backend)?,
+    };
 
     let hits: Vec<Value> = resp
         .hits

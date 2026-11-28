@@ -13,6 +13,8 @@
 //!   `top`, `events`, `hook`, `backup`, `quota`, `ilm`, `upgrade`, `ask`).
 //! - Offline local storage maintenance (`storage ...`) over `pool` & `volume`.
 
+pub mod branch_cmd;
+mod branch_http;
 pub mod completions;
 pub mod context;
 pub mod diag;
@@ -66,6 +68,7 @@ Operability, Observability & Lifecycle:
   gamja backup <run|verify|restore|schedule> ...
   gamja quota <list|set> ...
   gamja ilm <list|set> ...
+  gamja branch <create|list|diff|merge|delete> ...
   gamja upgrade <plan|verify> --target-version <ver>
   gamja ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>]
   gamja storage <subcommand> [args...]
@@ -237,6 +240,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
                         | "backup"
                         | "quota"
                         | "ilm"
+                        | "branch"
                         | "upgrade"
                         | "ask"
                 )

@@ -54,6 +54,10 @@ pub struct TableItemsQueryRequest {
     pub limit: Option<usize>,
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -67,6 +71,10 @@ pub struct TableItemsResponse {
 #[serde(deny_unknown_fields)]
 pub struct PutUserTableItemRequest {
     pub item: Value,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -74,12 +82,20 @@ pub struct PutUserTableItemRequest {
 pub struct UpdateUserTableItemRequest {
     pub key: Value,
     pub updates: Value,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteUserTableItemRequest {
     pub key: Value,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub as_of_ms: Option<u64>,
 }
 
 pub fn eval_effective_rules(

@@ -227,8 +227,11 @@ impl AgentNode {
             catalog: catalog.clone(),
             inner: user_router,
         });
+        let branched_user: Arc<dyn ObjectService> = Arc::new(
+            crate::catalog::BranchObjectRouter::new(admitted_user, owner.raw_store()),
+        );
         let user_objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
-            node::Owner::new(admitted_user),
+            node::Owner::new(branched_user),
         )));
         let s3_parts = owner.tenant_protocol_objects("s3-parts")?;
         let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
@@ -240,11 +243,32 @@ impl AgentNode {
             .with_scope("tenant:web-multipart-parts", web_parts)
             .with_scope("protocol:registry", registry_objects);
 
+        let table_cfg = TableRuntimeConfig {
+            group_id: config
+                .replication
+                .as_ref()
+                .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
+            ..TableRuntimeConfig::default()
+        };
+        let table_runtime = TableRuntime::open_with_maintenance(
+            owner.raw_store(),
+            owner.runtime().clone(),
+            table_cfg,
+            Arc::new(crate::table_runtime::NoopGsiRecordSink),
+            Some(maintenance.clone()),
+        )?;
+        let branch_table_state: Arc<dyn StateStore> = Arc::new(
+            crate::table_runtime::BranchTableStateHandler::new(table_runtime.clone()),
+        );
+
         // Cached state namespace resolver.
         let state_owner = owner.clone();
         let state_cache: Arc<Mutex<BTreeMap<String, Arc<dyn StateStore>>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         let state_services = StateServices::new().with_resolver(Arc::new(move |ns: &str| {
+            if ns == crate::table_runtime::BRANCH_TABLE_STATE_NS {
+                return Ok(branch_table_state.clone());
+            }
             let mut cache = state_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(ns) {
                 return Ok(existing.clone());
@@ -316,20 +340,6 @@ impl AgentNode {
             heartbeat_wake: heartbeat_wake.clone(),
         });
 
-        let table_cfg = TableRuntimeConfig {
-            group_id: config
-                .replication
-                .as_ref()
-                .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
-            ..TableRuntimeConfig::default()
-        };
-        let table_runtime = TableRuntime::open_with_maintenance(
-            owner.raw_store(),
-            owner.runtime().clone(),
-            table_cfg,
-            Arc::new(crate::table_runtime::NoopGsiRecordSink),
-            Some(maintenance.clone()),
-        )?;
         let table_services = TableServices::from_ports(
             table_runtime.clone(),
             table_runtime.clone(),

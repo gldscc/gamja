@@ -10,13 +10,19 @@ import type {
   AutopilotPrescriptionsResponse,
   AutopilotStatus,
   AutopilotTicketPayload,
+  AsOfPoint,
+  BranchDiffResponse,
+  BranchRef,
+  BranchScope,
   BucketQuotaIlmSummary,
   ClusterSnapshot,
   ClusterTelemetrySummary,
   ConsoleAdminOp,
   CopyObjectRequest,
+  CreateBranchRequest,
   CreateUserTableRequest,
   DavCredentialsResponse,
+  DiffBranchRequest,
   DoctorReport,
   ErasureStatus,
   ExternalAuthConfig,
@@ -29,6 +35,8 @@ import type {
   HybridSearchResponse,
   IssuedScimToken,
   ManagementCommand,
+  MergeBranchRequest,
+  MergeReport,
   MultiVecSearchRequest,
   MultiVecSearchResponse,
   OidcDiscoveryTestResp,
@@ -75,22 +83,39 @@ export interface RequestOptions extends Omit<RequestInit, 'headers'> {
   responseType?: 'json' | 'text';
   headers?: Record<string, string>;
   csrf?: string;
+  branchName?: string | null;
+  asOfMs?: number | null;
 }
 
 export async function request<T = unknown>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
-  const { timeoutMs = 12_000, responseType = 'json', csrf: _csrf, ...fetchOptions } = options;
+  const {
+    timeoutMs = 12_000,
+    responseType = 'json',
+    csrf: _csrf,
+    branchName,
+    asOfMs,
+    headers: rawHeaders,
+    ...fetchOptions
+  } = options;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const abort = () => controller.abort();
   options.signal?.addEventListener('abort', abort, { once: true });
   if (options.signal?.aborted) controller.abort();
 
+  const bHeaders = buildBranchHeaders(branchName, asOfMs);
+  const mergedHeaders =
+    rawHeaders || Object.keys(bHeaders).length > 0
+      ? { ...(rawHeaders || {}), ...bHeaders }
+      : undefined;
+
   try {
     const response = await fetch(path, {
       ...fetchOptions,
+      ...(mergedHeaders ? { headers: mergedHeaders } : {}),
       credentials: 'same-origin',
       cache: 'no-store',
       signal: controller.signal,
@@ -692,22 +717,42 @@ export const queryUserTableItems = (
   table: string,
   params: TableItemsQueryRequest,
   csrf: string,
+  options: RequestOptions = {},
 ) =>
   jsonPost<TableItemsResponse>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/query`,
-    params,
+    {
+      ...params,
+      ...(options.branchName && options.branchName !== 'main'
+        ? { branch_name: options.branchName }
+        : {}),
+      ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
+        ? { as_of_ms: Math.floor(options.asOfMs) }
+        : {}),
+    },
     csrf,
+    options,
   );
 
 export const putUserTableItem = (
   table: string,
   item: Record<string, unknown>,
   csrf: string,
+  options: RequestOptions = {},
 ) =>
   jsonPost<unknown>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/put`,
-    { item },
+    {
+      item,
+      ...(options.branchName && options.branchName !== 'main'
+        ? { branch_name: options.branchName }
+        : {}),
+      ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
+        ? { as_of_ms: Math.floor(options.asOfMs) }
+        : {}),
+    },
     csrf,
+    options,
   );
 
 export const updateUserTableItem = (
@@ -715,34 +760,57 @@ export const updateUserTableItem = (
   key: Record<string, unknown>,
   updates: Record<string, unknown>,
   csrf: string,
+  options: RequestOptions = {},
 ) =>
   jsonPost<unknown>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/update`,
-    { key, updates },
+    {
+      key,
+      updates,
+      ...(options.branchName && options.branchName !== 'main'
+        ? { branch_name: options.branchName }
+        : {}),
+      ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
+        ? { as_of_ms: Math.floor(options.asOfMs) }
+        : {}),
+    },
     csrf,
+    options,
   );
 
 export const deleteUserTableItem = (
   table: string,
   key: Record<string, unknown>,
   csrf: string,
+  options: RequestOptions = {},
 ) =>
   jsonPost<unknown>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/delete`,
-    { key },
+    {
+      key,
+      ...(options.branchName && options.branchName !== 'main'
+        ? { branch_name: options.branchName }
+        : {}),
+      ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
+        ? { as_of_ms: Math.floor(options.asOfMs) }
+        : {}),
+    },
     csrf,
+    options,
   );
 
 export async function userHybridSearchTable(
   tableName: string,
   payload: HybridSearchRequest,
   csrf: string,
+  options: RequestOptions = {},
 ): Promise<HybridSearchResponse> {
   try {
     return await jsonPost<HybridSearchResponse>(
       `/console/api/user/tables/${encodeURIComponent(tableName)}/hybrid-search`,
       payload,
       csrf,
+      options,
     );
   } catch (err) {
     if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
@@ -756,12 +824,14 @@ export async function userMultiVecSearchTable(
   tableName: string,
   payload: MultiVecSearchRequest,
   csrf: string,
+  options: RequestOptions = {},
 ): Promise<MultiVecSearchResponse> {
   try {
     return await jsonPost<MultiVecSearchResponse>(
       `/console/api/user/tables/${encodeURIComponent(tableName)}/multivec-search`,
       payload,
       csrf,
+      options,
     );
   } catch (err) {
     if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
@@ -820,3 +890,85 @@ export const issueUserStsCredentials = (req: StsCredentialsRequest, csrf: string
 
 export const getUserEndpoints = (options?: RequestOptions) =>
   request<UserEndpointsResponse>('/console/api/user/endpoints', options);
+
+export function buildBranchHeaders(
+  branchName?: string | null,
+  asOfMs?: number | null,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const trimmed = branchName?.trim();
+  if (trimmed && trimmed !== 'main') {
+    headers['x-gamja-branch'] = trimmed;
+  }
+  if (typeof asOfMs === 'number' && Number.isFinite(asOfMs) && asOfMs > 0) {
+    headers['x-gamja-as-of-ms'] = String(Math.floor(asOfMs));
+  }
+  return headers;
+}
+
+function branchQueryString(scope?: BranchScope): string {
+  if (!scope) return '';
+  const qs = new URLSearchParams({ kind: scope.kind, target: scope.target });
+  return `?${qs.toString()}`;
+}
+
+// COW Branches & Time-Travel (Admin + User Space)
+export const listAdminBranches = async (
+  scope?: BranchScope,
+  options?: RequestOptions,
+): Promise<BranchRef[]> => {
+  const res = await request<{ branches: BranchRef[] }>(
+    `/console/api/admin/branches${branchQueryString(scope)}`,
+    options,
+  );
+  return Array.isArray(res?.branches) ? res.branches : [];
+};
+
+export const createAdminBranch = (payload: CreateBranchRequest, csrf: string) =>
+  jsonPost<BranchRef>('/console/api/admin/branches', payload, csrf);
+
+export const diffAdminBranches = (payload: DiffBranchRequest, csrf: string) =>
+  jsonPost<BranchDiffResponse>('/console/api/admin/branches/diff', payload, csrf);
+
+export const mergeAdminBranch = (payload: MergeBranchRequest, csrf: string) =>
+  jsonPost<MergeReport>('/console/api/admin/branches/merge', payload, csrf);
+
+export const deleteAdminBranch = (branchId: string, csrf: string) =>
+  jsonPost<{ deleted: boolean; branch_id: string }>(
+    '/console/api/admin/branches/delete',
+    { branch_id: branchId },
+    csrf,
+  );
+
+export const resolveAdminAsOf = (asOf: AsOfPoint, csrf: string) =>
+  jsonPost<{ generation: number }>('/console/api/admin/branches/resolve-as-of', { as_of: asOf }, csrf);
+
+export const listUserBranches = async (
+  scope?: BranchScope,
+  options?: RequestOptions,
+): Promise<BranchRef[]> => {
+  const res = await request<{ branches: BranchRef[] }>(
+    `/console/api/user/branches${branchQueryString(scope)}`,
+    options,
+  );
+  return Array.isArray(res?.branches) ? res.branches : [];
+};
+
+export const createUserBranch = (payload: CreateBranchRequest, csrf: string) =>
+  jsonPost<BranchRef>('/console/api/user/branches', payload, csrf);
+
+export const diffUserBranches = (payload: DiffBranchRequest, csrf: string) =>
+  jsonPost<BranchDiffResponse>('/console/api/user/branches/diff', payload, csrf);
+
+export const mergeUserBranch = (payload: MergeBranchRequest, csrf: string) =>
+  jsonPost<MergeReport>('/console/api/user/branches/merge', payload, csrf);
+
+export const deleteUserBranch = (branchId: string, csrf: string) =>
+  jsonPost<{ deleted: boolean; branch_id: string }>(
+    '/console/api/user/branches/delete',
+    { branch_id: branchId },
+    csrf,
+  );
+
+export const resolveUserAsOf = (asOf: AsOfPoint, csrf: string) =>
+  jsonPost<{ generation: number }>('/console/api/user/branches/resolve-as-of', { as_of: asOf }, csrf);

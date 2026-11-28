@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod auth_sigv4;
+pub mod branch;
 pub mod config;
 pub mod coordinator_2pc;
 pub mod dynamo_json;
@@ -11,6 +12,8 @@ pub mod gateway;
 pub mod mapper;
 pub mod vector_http;
 
+#[cfg(test)]
+mod branch_tests;
 #[cfg(test)]
 mod hybrid_tests;
 #[cfg(test)]

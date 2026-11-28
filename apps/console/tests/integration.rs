@@ -5308,6 +5308,195 @@ p, role:team-b, tables, *, team_b_*, allow
     assert_eq!(restored_json["ok"], true);
     assert_eq!(restored_json["snap_id"], snap_id);
 
+    // 5e. Wave 2 Branch APIs: Admin RBAC, CSRF/Origin enforcement, and cross-tenant isolation.
+    // Unauthenticated & non-admin blocked from /console/api/admin/branches.
+    let unauth_admin_br = admin_client
+        .get(format!("{origin}/console/api/admin/branches"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_admin_br.status(), 401);
+
+    let tenant_to_admin_br = client_a
+        .get(format!("{origin}/console/api/admin/branches"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tenant_to_admin_br.status(), 401);
+
+    // Missing Origin or bad CSRF rejected on POST /console/api/user/branches.
+    let bad_csrf_br = client_a
+        .post(format!("{origin}/console/api/user/branches"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", "wrong-csrf")
+        .json(&serde_json::json!({
+            "branch_id": "exp/csrf-fail",
+            "scope": { "kind": "bucket", "target": "bucket-a" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf_br.status(), 401);
+
+    let bad_origin_br = client_a
+        .post(format!("{origin}/console/api/user/branches"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", "https://evil.example")
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "branch_id": "exp/origin-fail",
+            "scope": { "kind": "bucket", "target": "bucket-a" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin_br.status(), 401);
+
+    // Tenant A cannot create a branch on Tenant B's bucket or table.
+    let cross_scope_br = client_a
+        .post(format!("{origin}/console/api/user/branches"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "branch_id": "exp/cross-bucket",
+            "scope": { "kind": "bucket", "target": "bucket-b" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_scope_br.status(), 403);
+
+    // Tenant A creates a branch on bucket-a and a branch on table team_a_orders.
+    let user_create_br = client_a
+        .post(format!("{origin}/console/api/user/branches"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "branch_id": "exp/a-bucket",
+            "scope": { "kind": "bucket", "target": "bucket-a" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_create_br.status(), 200);
+    let user_br_json: serde_json::Value = user_create_br.json().await.unwrap();
+    assert_eq!(user_br_json["branch_id"], "exp/a-bucket");
+    assert_eq!(user_br_json["status"], "active");
+
+    // Tenant B lists branches -> must NOT see Tenant A's branch.
+    let list_b_br: serde_json::Value = client_b
+        .get(format!("{origin}/console/api/user/branches"))
+        .header("Cookie", &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_b_br["branches"].as_array().unwrap().len(), 0);
+
+    // Tenant B cannot diff, merge, delete, or use x-gamja-branch for Tenant A's branch.
+    let cross_diff = client_b
+        .post(format!("{origin}/console/api/user/branches/diff"))
+        .header("Cookie", &cookie_b)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_b)
+        .json(&serde_json::json!({
+            "source_branch": "exp/a-bucket",
+            "target_branch": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_diff.status(), 403);
+
+    let cross_del = client_b
+        .post(format!("{origin}/console/api/user/branches/delete"))
+        .header("Cookie", &cookie_b)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_b)
+        .json(&serde_json::json!({ "branch_id": "exp/a-bucket" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_del.status(), 403);
+
+    let cross_hdr = client_b
+        .get(format!("{origin}/console/api/user/tables"))
+        .header("Cookie", &cookie_b)
+        .header("x-gamja-branch", "exp/a-bucket")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_hdr.status(), 403);
+
+    // Admin lists, creates, diffs, merges, and deletes via /console/api/admin/branches*.
+    let admin_list_br: serde_json::Value = admin_client
+        .get(format!("{origin}/console/api/admin/branches"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_list_br["branches"].as_array().unwrap().len(), 1);
+
+    let admin_create_br = admin_client
+        .post(format!("{origin}/console/api/admin/branches"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "branch_id": "admin/release-1",
+            "scope": { "kind": "namespace", "target": "global" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_create_br.status(), 200);
+
+    let admin_merge_br = admin_client
+        .post(format!("{origin}/console/api/admin/branches/merge"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "source_branch": "admin/release-1",
+            "target_branch": "main",
+            "strategy": "fast_forward"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_merge_br.status(), 200);
+
+    let admin_del_br = admin_client
+        .post(format!("{origin}/console/api/admin/branches/delete"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({ "branch_id": "admin/release-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_del_br.status(), 200);
+
+    let user_del_br = client_a
+        .post(format!("{origin}/console/api/user/branches/delete"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({ "branch_id": "exp/a-bucket" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_del_br.status(), 200);
+
     idp_handle.abort();
     node.shutdown().await?;
     agent_srv.shutdown()?;

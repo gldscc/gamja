@@ -64,9 +64,15 @@ On restart after a crash, payload bytes without an approval proof are discarded 
 
 <StorageScene scene="journal" title="OverlayWal recovery: payload-only rolls back to A; approved proof recovers B" />
 
-## Checkpoints and Read Views
+## Checkpoints, Read Views, and Zero-Copy COW Branching
 
 Background checkpointing folds approved `OverlayWal` deltas into a new COW B+Tree root without copying already-persisted payload extents. Old roots pinned by active read views or recovery checkpoints remain protected until all readers release them, at which point Online Epoch GC marks obsolete segments reclaimable.
+
+Building directly on COW roots (`crates/contracts/src/branch.rs` and `crates/pool/src/branch/`), Gamja supports **Zero-Copy Data Branching and Time-Travel**:
+
+- **O(1) COW branch catalog (`\x82branch/`)**: Creating a branch records a `BranchRef` (`BranchScope`: `Bucket`, `Table`, `Volume`, or `Namespace`) in `< 1 ms` with `0` bytes of data copied, pinning its `base_generation` (`\x82branch_pin/`) so Online Epoch GC retains live receipts via `visit_branch_live_receipts`.
+- **Isolated overlays & `0 ns` `main` bypass**: Branch mutations write to `\x82br/<branch_id>\0` overlays and tombstones (`0x00`), while live `main` reads bypass straight to `&Snapshot` via `BranchView::MainFast`.
+- **`as_of` time-travel, `O(|delta|)` diff, and atomic merge**: Historical reads resolve `AsOfPoint::Generation` or `AsOfPoint::TimestampMs` against `\x82branch_hist/` pre-images, diff scans only modified overlay deltas, and `merge_branch` applies `FastForward`, `SourceWins`, or `FailOnConflict` atomically. Block volumes also support `O(1)` COW cloning (`crates/pool/src/block/branch.rs`), while S3 (`x-gamja-branch`, `x-gamja-as-of`) and Table/Vector (`BranchName`, `AsOfMs`) expose branching directly over wire APIs.
 
 <StorageScene scene="checkpoint" title="Publishing a new COW root while preserving active read views" />
 

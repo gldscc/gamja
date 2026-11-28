@@ -6,6 +6,7 @@
 //! admin session, and CSRF checks as `auth::Authority`, while forwarding all other routes
 //! cleanly to the internal `Authority` loopback listener.
 
+mod branch_routes;
 mod codec;
 mod events_hooks;
 mod ops_routes;
@@ -196,6 +197,32 @@ impl RouterState {
                 Err(err) => user_routes::map_user_error_response(&err),
             }
         } else {
+            if let Some(branch_hdr) = req
+                .headers()
+                .get("x-gamja-branch")
+                .and_then(|v| v.to_str().ok())
+                && req.uri().path().starts_with("/console/api/user/")
+            {
+                match user_routes::authorize_user_http(
+                    &self.authority,
+                    req.method(),
+                    req.headers(),
+                    &self.cfg.public_origin,
+                )
+                .await
+                {
+                    Ok(auth) => {
+                        if let Err(err) = self
+                            .user_ops
+                            .validate_user_branch_selector(&auth, Some(branch_hdr))
+                            .await
+                        {
+                            return user_routes::map_user_error_response(&err);
+                        }
+                    }
+                    Err(err) => return map_error_response(&err),
+                }
+            }
             self.proxy_to_authority(req).await
         }
     }
@@ -218,10 +245,12 @@ impl RouterState {
             return self.handle_sse(req.uri().query().unwrap_or("")).await;
         }
         let query = if is_get
-            && matches!(
+            && (matches!(
                 path.as_str(),
                 "/console/api/events/outbox" | "/console/api/ops/telemetry"
-            ) {
+            ) || path == "/console/api/admin/branches"
+                || path.starts_with("/console/api/admin/branches/"))
+        {
             Some(req.uri().query().unwrap_or("").to_owned())
         } else {
             None
@@ -238,7 +267,19 @@ impl RouterState {
                 .await;
         }
 
-        let val = if path.starts_with("/console/api/admin/auth/") {
+        let val = if path == "/console/api/admin/branches"
+            || path.starts_with("/console/api/admin/branches/")
+        {
+            self.handle_admin_branches(
+                is_get,
+                is_post,
+                &path,
+                query.as_deref().unwrap_or(""),
+                &body_bytes,
+                &session.principal,
+            )
+            .await?
+        } else if path.starts_with("/console/api/admin/auth/") {
             self.handle_admin_auth(is_get, is_post, is_put, &path, &body_bytes)
                 .await?
         } else if path.starts_with("/console/api/events/")
@@ -294,6 +335,8 @@ impl RouterState {
 fn is_wave2_route(path: &str) -> bool {
     path == "/console/api/autopilot"
         || path.starts_with("/console/api/autopilot/")
+        || path == "/console/api/admin/branches"
+        || path.starts_with("/console/api/admin/branches/")
         || path.starts_with("/console/api/admin/auth/")
         || path == "/console/api/events/stream"
         || path == "/console/api/events/outbox"

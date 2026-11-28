@@ -5,6 +5,8 @@ mod common;
 mod audit_chain;
 #[path = "integration/bootstrap.rs"]
 mod bootstrap;
+#[path = "integration/branches.rs"]
+mod branches;
 #[path = "integration/ca_enroll.rs"]
 mod ca_enroll;
 #[path = "integration/failover.rs"]

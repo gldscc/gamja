@@ -3,10 +3,12 @@
 //! Strictly independent of `s3` and `nfs` crates while maintaining 100% on-disk record parity
 //! with `containers`, `s3-state`, and `web-multipart` protocol namespaces.
 
+mod branch;
 mod directory;
 mod routing;
 mod state;
 
+pub use branch::{BranchObjectRouter, PoolObjectBranchStore, PoolObjectBranchView};
 pub use routing::{AdmittedObjects, UserObjectRouter};
 pub use state::{AdmissionLease, LOCAL_INODE_MAX, StateUploadActivity};
 

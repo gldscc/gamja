@@ -155,6 +155,51 @@ impl AgentNode {
         self.table_runtime.clone()
     }
 
+    pub fn branch_store(&self) -> Result<pool::branch::BranchStore> {
+        let store = self
+            .raw_store()
+            .ok_or_else(|| Error::Conflict("agent pool store is stopped".into()))?;
+        Ok(pool::branch::BranchStore::new(store))
+    }
+
+    pub fn block_owner(&self) -> Option<Arc<dyn contracts::block::BlockOwner>> {
+        self.block_handle.as_ref().map(BlockHandle::block_owner)
+    }
+
+    pub fn block_admin(&self) -> Option<Arc<dyn contracts::block::BlockAdmin>> {
+        self.block_handle.as_ref().map(BlockHandle::block_admin)
+    }
+
+    pub fn clone_volume_cow_branch(
+        &self,
+        volume: contracts::block::VolumeId,
+        branch_id: contracts::branch::BranchId,
+        as_of: Option<contracts::branch::AsOfPoint>,
+    ) -> Result<pool::block::BlockBranchVolume> {
+        let store = self
+            .raw_store()
+            .ok_or_else(|| Error::Conflict("agent pool store is stopped".into()))?;
+        let block = self.block_handle.as_ref().ok_or_else(|| {
+            Error::Conflict("block handle is not configured on this agent".into())
+        })?;
+        block.clone_volume_cow_branch(store, volume, branch_id, as_of)
+    }
+
+    pub fn open_volume_cow_branch(
+        &self,
+        volume: contracts::block::VolumeId,
+        branch_id: contracts::branch::BranchId,
+        as_of: Option<contracts::branch::AsOfPoint>,
+    ) -> Result<pool::block::BlockBranchVolume> {
+        let store = self
+            .raw_store()
+            .ok_or_else(|| Error::Conflict("agent pool store is stopped".into()))?;
+        let block = self.block_handle.as_ref().ok_or_else(|| {
+            Error::Conflict("block handle is not configured on this agent".into())
+        })?;
+        block.open_volume_cow_branch(store, volume, branch_id, as_of)
+    }
+
     pub fn replication_cluster(&self) -> Option<&Arc<ReplicationCluster>> {
         self.replication.as_ref()
     }

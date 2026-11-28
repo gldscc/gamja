@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Plus, Search } from 'lucide-react';
+import { AdminBranchPanel } from '@/components/admin/AdminBranchPanel';
 import { StatusPill } from '@/components/admin/StatusPill';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
 import {
@@ -187,6 +188,7 @@ export function DataView({
   }
 
   return (
+    <div className="space-y-4">
     <Tabs value={tab} onValueChange={(v) => setTab(v as 'tables' | 'storage')}>
       <TabsList>
         <TabsTrigger value="tables">Tables & Vector</TabsTrigger>
@@ -747,5 +749,11 @@ export function DataView({
         </Sheet>
       </TabsContent>
     </Tabs>
+    <AdminBranchPanel
+      csrfToken={csrfToken}
+      defaultScopeKind={tab === 'tables' ? 'table' : 'bucket'}
+      refreshSignal={snapshot.captured_at_ms}
+    />
+    </div>
   );
 }

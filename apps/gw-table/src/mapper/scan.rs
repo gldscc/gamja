@@ -15,6 +15,7 @@ pub(super) fn handle_scan(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "Scan")?;
     let schema = executor.resolve_schema(require_table_name(body)?)?;
     let consistent_read = obj
@@ -57,16 +58,20 @@ pub(super) fn handle_scan(
         exclusive_start_key,
     };
 
-    let dir = executor.directory(schema.id)?;
-    let resp = if dir.partitions.len() <= 1 {
-        let port = match dir.partitions.first() {
-            Some(p) => executor.port_for_partition(schema.id, p.id)?,
-            None => executor.primary_port()?,
-        };
-        port.scan(&req)
-            .map_err(DynamoErrorMapper::from_model_error)?
+    let resp = if let Some(ctx) = &branch_ctx {
+        crate::branch::ensure_branch_port(executor.branch_port())?.scan_branch(&req, ctx)?
     } else {
-        scan_multi_partition(req, &dir.partitions, executor)?
+        let dir = executor.directory(schema.id)?;
+        if dir.partitions.len() <= 1 {
+            let port = match dir.partitions.first() {
+                Some(p) => executor.port_for_partition(schema.id, p.id)?,
+                None => executor.primary_port()?,
+            };
+            port.scan(&req)
+                .map_err(DynamoErrorMapper::from_model_error)?
+        } else {
+            scan_multi_partition(req, &dir.partitions, executor)?
+        }
     };
 
     let items: Vec<Value> = resp

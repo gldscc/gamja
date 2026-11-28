@@ -358,15 +358,26 @@ async fn s3_gateway_serves_sigv4_put_get_delete_over_remote_agent_and_drains_cle
     let parts_obj = Arc::new(MemObjects::default());
     let s3_state = Arc::new(MemState::default());
     let id_state = Arc::new(MemState::default());
-    let catalog = Arc::new(MemCatalog(Mutex::new(vec![Container {
-        kind: ContainerKind::Bucket,
-        name: "demo".into(),
-        id: "demo".into(),
-        dataset: 10,
-        revision: 1,
-        slot: 0,
-        read_only: false,
-    }])));
+    let catalog = Arc::new(MemCatalog(Mutex::new(vec![
+        Container {
+            kind: ContainerKind::Bucket,
+            name: "demo".into(),
+            id: "demo".into(),
+            dataset: 10,
+            revision: 1,
+            slot: 0,
+            read_only: false,
+        },
+        Container {
+            kind: ContainerKind::Bucket,
+            name: "other".into(),
+            id: "other".into(),
+            dataset: 11,
+            revision: 1,
+            slot: 1,
+            read_only: false,
+        },
+    ])));
 
     let services = MultiplexServices::default()
         .with_objects(
@@ -456,6 +467,360 @@ async fn s3_gateway_serves_sigv4_put_get_delete_over_remote_agent_and_drains_cle
         .unwrap();
     assert_eq!(get_res.status(), 200);
     assert_eq!(get_res.bytes().await.unwrap().as_ref(), payload);
+
+    gw.shutdown().await?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct BranchMemObjects {
+    inner: MemObjects,
+    branch: Mutex<ObjectMap>,
+}
+
+impl BranchMemObjects {
+    fn resolve_target<'a>(&'a self, key: &'a str) -> (&'a Mutex<ObjectMap>, String) {
+        if let Some(rest) = key.strip_prefix("\x1ebr\x1e")
+            && let Some((branch, tail)) = rest.split_once('\x1e')
+            && let Some((as_of, inner_key)) = tail.split_once('\x1e')
+        {
+            if branch == "main" && as_of.is_empty() {
+                return (&self.inner.data, inner_key.to_owned());
+            }
+            return (&self.branch, format!("{branch}\x1e{as_of}\x1e{inner_key}"));
+        }
+        (&self.inner.data, key.to_owned())
+    }
+}
+
+impl ObjectService for BranchMemObjects {
+    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+        let (map, resolved) = self.resolve_target(key);
+        if let Some((i, _)) = map.lock().unwrap().get(&(dataset.0, resolved)) {
+            return Ok(i.clone());
+        }
+        if key.starts_with("\x1ebr\x1e") {
+            let inner_key = key.rsplit('\x1e').next().unwrap_or(key);
+            let mut info = self.inner.head_object(dataset, inner_key)?;
+            info.key = key.to_owned();
+            return Ok(info);
+        }
+        Err(Error::NotFound)
+    }
+
+    fn put_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &mut dyn Read,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let mut buf = Vec::new();
+        input.read_to_end(&mut buf)?;
+        self.put_object_bytes(dataset, key, &buf, condition, metadata)
+    }
+
+    fn put_object_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &[u8],
+        _condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let (map, resolved) = self.resolve_target(key);
+        let hash = model::ChunkId::from_bytes(input);
+        let mut guard = map.lock().unwrap();
+        let next_gen = guard.len() as u64 + 1;
+        let info = ObjectInfo::from_file(
+            dataset,
+            key.to_owned(),
+            model::FileReference {
+                export_id: [1; 16],
+                inode: next_gen,
+                generation: next_gen,
+                change: next_gen,
+            },
+            input.len() as u64,
+            Some(hash),
+            metadata.to_vec(),
+            Some(1_700_000_000),
+        )?;
+        guard.insert((dataset.0, resolved), (info.clone(), input.to_vec()));
+        Ok(info)
+    }
+
+    fn get_range(
+        &self,
+        object: &ObjectInfo,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        let (_map, resolved) = self.resolve_target(&object.key);
+        if let Some((_, bytes)) = self
+            .branch
+            .lock()
+            .unwrap()
+            .get(&(object.dataset_id.0, resolved))
+        {
+            let start = offset as usize;
+            let end = start + length as usize;
+            output.write_all(&bytes[start..end])?;
+            return Ok(());
+        }
+        self.inner.get_range(object, offset, length, output)
+    }
+
+    fn delete_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+    ) -> Result<()> {
+        let (map, resolved) = self.resolve_target(key);
+        map.lock().unwrap().remove(&(dataset.0, resolved));
+        let _ = condition;
+        Ok(())
+    }
+
+    fn list_objects(
+        &self,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        self.inner.list_objects(dataset, prefix, after, limit)
+    }
+
+    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
+        self.inner.rename_object(dataset, source, destination)
+    }
+}
+
+#[tokio::test]
+async fn s3_gateway_branch_headers_validation_isolation_and_rbac() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let user_obj = Arc::new(BranchMemObjects::default());
+    let parts_obj = Arc::new(MemObjects::default());
+    let s3_state = Arc::new(MemState::default());
+    let catalog = Arc::new(MemCatalog(Mutex::new(vec![
+        Container {
+            kind: ContainerKind::Bucket,
+            name: "demo".into(),
+            id: "demo".into(),
+            dataset: 10,
+            revision: 1,
+            slot: 0,
+            read_only: false,
+        },
+        Container {
+            kind: ContainerKind::Bucket,
+            name: "other".into(),
+            id: "other".into(),
+            dataset: 11,
+            revision: 1,
+            slot: 1,
+            read_only: false,
+        },
+    ])));
+
+    let services = MultiplexServices::default()
+        .with_objects(
+            ObjectServices::scoped()
+                .with_scope("user", user_obj)
+                .with_scope("tenant:s3-parts", parts_obj),
+        )
+        .with_state(StateServices::new().with_namespace("s3-state", s3_state))
+        .with_catalog(CatalogServices::new(catalog));
+    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), services)?;
+
+    let cfg = S3GatewayConfig {
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_bind: None,
+        work_directory: dir.path().join("spool"),
+        static_credentials: vec![
+            StaticCredential {
+                access_key: "AKWRITE01".into(),
+                secret_key: "SKWRITE01".into(),
+                buckets: vec!["demo".into()],
+                read: true,
+                write: true,
+            },
+            StaticCredential {
+                access_key: "AKREAD01".into(),
+                secret_key: "SKREAD01".into(),
+                buckets: vec!["demo".into()],
+                read: true,
+                write: false,
+            },
+            StaticCredential {
+                access_key: "AKOTHER01".into(),
+                secret_key: "SKOTHER01".into(),
+                buckets: vec!["other".into()],
+                read: true,
+                write: true,
+            },
+        ],
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: Vec::new(),
+            join_token: None,
+            pki_dir: None,
+            node_id: None,
+            agent_addr: Some(agent.address().to_string()),
+            tls_dir: None,
+            agent_token: Some(AGENT_TOKEN.into()),
+            agent_token_file: None,
+        }),
+        ..S3GatewayConfig::default()
+    };
+
+    let gw = S3GatewayNode::start(cfg).await?;
+    let host = gw.s3_addr().to_string();
+    let client = reqwest::Client::new();
+
+    // 1. Put initial object on main (no x-gamja-branch header).
+    let (d, h, a) = sign_v4(
+        "PUT",
+        &host,
+        "/demo/k.txt",
+        b"main-v1",
+        "AKWRITE01",
+        "SKWRITE01",
+    );
+    let res = client
+        .put(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .body(b"main-v1".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // 2. Invalid x-gamja-branch -> 400 Bad Request.
+    let (d, h, a) = sign_v4("GET", &host, "/demo/k.txt", b"", "AKWRITE01", "SKWRITE01");
+    let bad_br = client
+        .get(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .header("x-gamja-branch", "bad branch")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_br.status(), 400);
+
+    // 3. Invalid non-numeric x-gamja-as-of -> 400 Bad Request.
+    let bad_asof = client
+        .get(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .header("x-gamja-branch", "feat-a")
+        .header("x-gamja-as-of", "not-a-timestamp")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_asof.status(), 400);
+
+    // 4. Write to feature branch & reject historical write (`as_of` != latest).
+    let (d, h, a) = sign_v4(
+        "PUT",
+        &host,
+        "/demo/k.txt",
+        b"feat-v2",
+        "AKWRITE01",
+        "SKWRITE01",
+    );
+    let br_put = client
+        .put(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .header("x-gamja-branch", "feat-a")
+        .body(b"feat-v2".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(br_put.status(), 200);
+
+    let ro_hist_put = client
+        .put(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .header("x-gamja-branch", "feat-a")
+        .header("x-gamja-as-of", "1000")
+        .body(b"feat-v2".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_hist_put.status(), 400);
+
+    // 5. Verify strict isolation: `main` still serves `main-v1`, `feat-a` serves `feat-v2`.
+    let (d, h, a) = sign_v4("GET", &host, "/demo/k.txt", b"", "AKREAD01", "SKREAD01");
+    let main_get = client
+        .get(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .header("x-gamja-branch", "main")
+        .header("x-gamja-as-of", "latest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(main_get.status(), 200);
+    assert_eq!(main_get.bytes().await.unwrap().as_ref(), b"main-v1");
+
+    let feat_get = client
+        .get(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .header("x-gamja-branch", "feat-a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(feat_get.status(), 200);
+    assert_eq!(feat_get.bytes().await.unwrap().as_ref(), b"feat-v2");
+
+    // 6. RBAC checks on branch requests.
+    let (d, h, a) = sign_v4(
+        "PUT",
+        &host,
+        "/demo/k.txt",
+        b"denied",
+        "AKREAD01",
+        "SKREAD01",
+    );
+    let ro_put = client
+        .put(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .header("x-gamja-branch", "feat-a")
+        .body(b"denied".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_put.status(), 403);
+
+    let (d, h, a) = sign_v4("GET", &host, "/demo/k.txt", b"", "AKOTHER01", "SKOTHER01");
+    let cross_get = client
+        .get(format!("http://{host}/demo/k.txt"))
+        .header("x-amz-date", &d)
+        .header("x-amz-content-sha256", &h)
+        .header("authorization", &a)
+        .header("x-gamja-branch", "feat-a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_get.status(), 403);
 
     gw.shutdown().await?;
     agent.shutdown()?;

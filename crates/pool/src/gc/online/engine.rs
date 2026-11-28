@@ -246,6 +246,8 @@ impl OnlineGcEngine {
             .and_then(|c| c.checked_add(survey.shared_manifests))
             .and_then(|c| c.checked_add(survey.block_references))
             .and_then(|c| c.checked_add(survey.extent_refs.saturating_mul(2)))
+            .and_then(|c| c.checked_add(survey.branch_pins))
+            .and_then(|c| c.checked_add(survey.branch_extents.saturating_mul(2)))
             .and_then(|c| c.checked_add(128))
             .ok_or(Error::InvalidArgument("online GC mark bound overflow"))?;
         let pages = mark::Marks::pages_for(maximum)?;
@@ -285,6 +287,7 @@ impl OnlineGcEngine {
         )?;
 
         if request.dry_run {
+            let max_branch_pin = crate::branch::max_active_pin_generation(&snap_mark)?;
             let closed = snap_mark.allocated_closed_segments(g_mark)?;
             let mut retained = active_cursors.len() as u64;
             for seg in &closed {
@@ -294,7 +297,8 @@ impl OnlineGcEngine {
                     generation: seg.generation,
                     offset: PAGE_BYTES as u32,
                 };
-                if marks.get(&mark::tree_segment(addr))?.is_some()
+                if max_branch_pin.is_some_and(|pin| seg.generation <= pin)
+                    || marks.get(&mark::tree_segment(addr))?.is_some()
                     || marks.get(&mark::segment(addr))?.is_some()
                 {
                     retained = retained.saturating_add(1);
@@ -395,6 +399,13 @@ impl OnlineGcEngine {
             (Vec::new(), verify_cursors.len() as u64)
         } else {
             let mut live_flags = vec![false; closed.len()];
+            if let Some(max_branch_pin) = crate::branch::max_active_pin_generation(&snap_verify)? {
+                for (idx, seg) in closed.iter().enumerate() {
+                    if seg.generation <= max_branch_pin {
+                        live_flags[idx] = true;
+                    }
+                }
+            }
             Tree::new(snap_verify.root()).visit_pages(&snap_verify, &mut |addr| {
                 check()?;
                 if let Ok(idx) = closed.binary_search(&SegmentRef::from_address(addr)) {

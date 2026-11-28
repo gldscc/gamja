@@ -1,5 +1,8 @@
 //! Embedded `volume::Store` table + hybrid vector storage engine.
 
+pub mod branch;
+pub mod branch_search;
+pub(crate) mod branch_view;
 pub mod bridge;
 pub mod codec;
 pub mod codec_tx_cdc;

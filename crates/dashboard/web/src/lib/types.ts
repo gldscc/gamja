@@ -1540,3 +1540,85 @@ export interface UserEndpointsResponse {
   webdav?: string | null;
   nfs?: string | null;
 }
+
+export type BranchScopeKind = 'bucket' | 'table' | 'volume' | 'namespace';
+
+export interface BranchScope {
+  kind: BranchScopeKind;
+  target: string;
+}
+
+export type AsOfPoint =
+  | { kind: 'latest' }
+  | { kind: 'generation'; value: number }
+  | { kind: 'timestamp_ms'; value: number };
+
+export type BranchStatus = 'active' | 'merged' | 'deleted';
+
+export interface BranchRef {
+  branch_id: string;
+  parent_branch?: string | null;
+  scope: BranchScope;
+  base_generation: number;
+  base_timestamp_ms: number;
+  created_at_ms: number;
+  overlay_key_count: number;
+  status: BranchStatus;
+}
+
+export type BranchDiffKind = 'added' | 'modified' | 'deleted';
+
+export interface BranchDiffEntry {
+  key_hex: string;
+  kind: BranchDiffKind;
+  source_size?: number | null;
+  target_size?: number | null;
+}
+
+export type MergeStrategy = 'fast_forward' | 'source_wins' | 'fail_on_conflict';
+
+export interface MergeConflict {
+  key_hex: string;
+  source_kind: BranchDiffKind;
+  source_size?: number | null;
+  target_size?: number | null;
+  reason: string;
+}
+
+export interface MergeReport {
+  source_branch: string;
+  target_branch: string;
+  strategy: MergeStrategy;
+  merged_keys: number;
+  deleted_keys: number;
+  overwritten_keys: number;
+  conflicts: MergeConflict[];
+  committed_generation?: number | null;
+  merged_at_ms: number;
+}
+
+export interface CreateBranchRequest {
+  branch_id: string;
+  parent_branch?: string | null;
+  scope: BranchScope;
+  as_of?: AsOfPoint | null;
+}
+
+export interface DiffBranchRequest {
+  source_branch: string;
+  target_branch: string;
+  prefix_hex?: string | null;
+  limit?: number | null;
+}
+
+export interface MergeBranchRequest {
+  source_branch: string;
+  target_branch: string;
+  strategy: MergeStrategy;
+}
+
+export interface BranchDiffResponse {
+  source_branch: string;
+  target_branch: string;
+  entries: BranchDiffEntry[];
+}

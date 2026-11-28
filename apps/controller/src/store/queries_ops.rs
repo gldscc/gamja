@@ -3,10 +3,11 @@ use super::{
     commands::{StoredExternalAuthConfig, StoredHookConfig},
 };
 use contracts::{
+    branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus},
     events::{HookConfig, HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, ExternalAuthConfig, IlmPolicy, SnapshotSchedule, TenantQuota},
 };
-use model::Result;
+use model::{Error, Result};
 
 impl ControllerStore {
     pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<OutboxEventRecord> {
@@ -132,5 +133,60 @@ impl ControllerStore {
 
     pub fn external_auth_config(&self) -> ExternalAuthConfig {
         self.snapshot.load().external_auth.to_masked_config()
+    }
+
+    pub fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
+        let snap = self.snapshot.load();
+        if branch_id.is_main() {
+            return Ok(BranchRef {
+                branch_id: BranchId::main(),
+                parent_branch: None,
+                scope: BranchScope::Namespace("main".into()),
+                base_generation: snap.meta.revision,
+                base_timestamp_ms: 0,
+                created_at_ms: 0,
+                overlay_key_count: 0,
+                status: BranchStatus::Active,
+            });
+        }
+        snap.branches
+            .get(branch_id.as_str())
+            .map(|b| (**b).clone())
+            .ok_or(Error::NotFound)
+    }
+
+    pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
+        if let Some(s) = scope {
+            s.validate()?;
+        }
+        let snap = self.snapshot.load();
+        Ok(snap
+            .branches
+            .values()
+            .filter(|b| scope.is_none_or(|wanted| &b.scope == wanted))
+            .map(|b| (**b).clone())
+            .collect())
+    }
+
+    pub fn resolve_branch_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
+        as_of.validate()?;
+        let snap = self.snapshot.load();
+        let current_rev = snap.meta.revision;
+        match as_of {
+            AsOfPoint::Latest => Ok(current_rev),
+            AsOfPoint::Generation(g) => {
+                if g > current_rev {
+                    Err(Error::NotFound)
+                } else {
+                    Ok(g)
+                }
+            }
+            AsOfPoint::TimestampMs(ts) => snap
+                .branch_timestamps
+                .range(..=ts)
+                .next_back()
+                .map(|(_, gen_num)| *gen_num)
+                .ok_or(Error::NotFound),
+        }
     }
 }

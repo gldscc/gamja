@@ -135,7 +135,7 @@ impl S3GatewayNode {
                     .or_insert(DatasetId(entry.dataset));
             }
         }
-        s3_cfg.bucket_directory = Some(catalog);
+        s3_cfg.bucket_directory = Some(catalog.clone());
         s3_cfg.persistent_state = Some(s3::PersistentState {
             records: s3_state,
             parts: s3_parts,
@@ -166,21 +166,40 @@ impl S3GatewayNode {
         s3_cfg.request_timeout = Duration::from_secs(config.request_timeout_seconds);
         s3_cfg.multipart_ttl = Duration::from_secs(config.multipart_ttl_seconds);
 
+        let proxy_objects = Arc::clone(&objects);
+        let static_creds_clone = s3_cfg.credentials.clone();
+        let buckets_clone = s3_cfg.buckets.clone();
         let gateway = s3::Gateway::new(objects, s3_cfg)?;
+        let inner_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let inner_s3_addr = inner_listener.local_addr()?;
         let listener = TcpListener::bind(config.bind).await?;
         let s3_addr = listener.local_addr()?;
 
         let (stop, mut stopping) = watch::channel(false);
+        let proxy_stopping = stopping.clone();
         let (exited_tx, exited) = oneshot::channel();
         let gw_clone = gateway.clone();
-        let task = tokio::spawn(async move {
-            let res = gw_clone
-                .serve(listener, async move {
+        let inner_task = tokio::spawn(async move {
+            gw_clone
+                .serve(inner_listener, async move {
                     if !*stopping.borrow() {
                         let _ = stopping.changed().await;
                     }
                 })
-                .await;
+                .await
+        });
+        let proxy_state = Arc::new(crate::branch::BranchProxyState {
+            objects: proxy_objects,
+            catalog,
+            buckets: buckets_clone,
+            static_credentials: static_creds_clone,
+            authority: authority.clone(),
+            inner_s3_addr,
+        });
+        let task = tokio::spawn(async move {
+            let res =
+                crate::branch::serve_branch_proxy(listener, proxy_state, proxy_stopping).await;
+            let _ = inner_task.await;
             let _ = exited_tx.send(());
             res
         });

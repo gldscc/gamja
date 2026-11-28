@@ -291,6 +291,7 @@ pub(super) fn candidate(
         .get(CURSOR)?
         .map(|value| volume::Address::decode(&value))
         .transpose()?;
+    let max_branch_pin = crate::branch::max_active_pin_generation(source)?;
     let prefix = native::kind_prefix(native::LOCATOR);
     let mut rows = source.try_clone()?.export(Some(&prefix))?;
     let mut wrapped = None;
@@ -304,6 +305,9 @@ pub(super) fn candidate(
             continue;
         }
         let mut location = native::Locator::decode(dataset, handle, row.value())?;
+        if max_branch_pin.is_some_and(|pin| location.address.generation <= pin) {
+            continue;
+        }
         if has_block_references
             && volume::journal::is_segment_address(location.address)
             && marks

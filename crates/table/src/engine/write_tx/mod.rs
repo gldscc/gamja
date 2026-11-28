@@ -91,6 +91,10 @@ impl TableWriteTx {
         self.cold_tier.as_deref()
     }
 
+    pub(crate) fn snapshot_ref(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref()
+    }
+
     pub(crate) fn record_vec_delta_touch(&mut self, table_id: TableId, vidx_id: u32) {
         let pair = (table_id, vidx_id);
         if !self.touched_vec_deltas.contains(&pair) {
@@ -397,6 +401,9 @@ impl TableEngine {
         let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
         let mutations = wtx.staged_mutations();
         self.bridge.on_tx_staged(ctx, &mutations)?;
+        if let Some(snap) = wtx.snapshot_ref() {
+            self.record_main_preimages_if_branched(snap, &mutations)?;
+        }
         drop(mutations);
         let encoded = wtx.encode_tkv1()?;
         wtx.drop_snapshot();
