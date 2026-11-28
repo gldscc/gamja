@@ -12,8 +12,7 @@ perf.data.old
 junit.xml
 
 # Node.js / TypeScript / Vite / Vitest / Next.js / Fumadocs
-# NOTE: crates/dashboard/ui/dist/ is intentionally tracked (embedded via include_bytes!
-# in crates/dashboard/src/assets/mod.rs and verified by .github/ci/run.sh).
+crates/dashboard/ui/dist/
 node_modules/
 .vite/
 .next/

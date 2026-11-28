@@ -138,22 +138,21 @@ docker run \
       step "1/6 check:fmt — Format check (cargo fmt --all --check)"
       cargo fmt --all --check
 
-      step "2/6 check:lint — 11-binary MSA Cargo DAG isolation (dag.sh) + workspace clippy (-D warnings)"
-      bash .config/checks/dag.sh
-      cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      step "3/6 build + test:fast — 11 MSA binaries + full workspace & MSA E2E tests (GAMJA_TEST_FAST_SYNC=1, ext4 /tmp)"
-      bash .config/checks/run.sh build bins
-      rm -rf /tmp/gamja-fast && mkdir -p /tmp/gamja-fast
-      GAMJA_TEST_FAST_SYNC=1 TMPDIR=/tmp/gamja-fast cargo nextest run --locked --workspace --profile fast
-      rm -rf /tmp/gamja-fast
-
-      step "4/6 console-web — Dashboard web install, typecheck, Vitest & deterministic dist check"
+      step "2/6 console-web — Dashboard web install, typecheck, Vitest & Vite dist build"
       NPM_CONFIG_CACHE=/cargo-cache/.npm npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
       npm --prefix crates/dashboard/web run typecheck
       npm --prefix crates/dashboard/web run test
       npm --prefix crates/dashboard/web run build
-      git diff --exit-code -- crates/dashboard/ui/dist
+
+      step "3/6 check:lint — 11-binary MSA Cargo DAG isolation (dag.sh) + workspace clippy (-D warnings)"
+      bash .config/checks/dag.sh
+      cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      step "4/6 build + test:fast — 11 MSA binaries + full workspace & MSA E2E tests (GAMJA_TEST_FAST_SYNC=1, ext4 /tmp)"
+      bash .config/checks/run.sh build bins
+      rm -rf /tmp/gamja-fast && mkdir -p /tmp/gamja-fast
+      GAMJA_TEST_FAST_SYNC=1 TMPDIR=/tmp/gamja-fast cargo nextest run --locked --workspace --profile fast
+      rm -rf /tmp/gamja-fast
 
       step "5/6 test:durability — Crash, SIGKILL, 2-Tier replication & MSA E2E real-sync tests (GAMJA_TEST_FAST_SYNC=0, ext4 /tmp)"
       rm -rf /tmp/gamja-durability && mkdir -p /tmp/gamja-durability
@@ -169,6 +168,8 @@ docker run \
         python3 .config/checks/deploy.py
     elif [[ "${CI_MODE}" == "nightly" ]]; then
       step "1/2 test:heavy — Heavy soak & throughput stress tests (GAMJA_TEST_FAST_SYNC=0, real OS sync, ext4 /tmp)"
+      NPM_CONFIG_CACHE=/cargo-cache/.npm npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
+      npm --prefix crates/dashboard/web run build
       bash .config/checks/run.sh build bins
       rm -rf /tmp/gamja-heavy && mkdir -p /tmp/gamja-heavy
       GAMJA_TEST_FAST_SYNC=0 TMPDIR=/tmp/gamja-heavy cargo nextest run --locked --workspace --profile heavy --run-ignored only

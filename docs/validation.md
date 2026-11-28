@@ -25,7 +25,7 @@ Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clip
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on the self-hosted `m1pro-ci` runner (`macOS` host running a Colima Linux ARM64 Docker daemon) via [`.github/ci/run.sh`](../.github/ci/run.sh):
 
 1. Every run mounts a fresh Docker volume at `/tmp` so tests execute on real Linux `ext4` (enabling `O_DIRECT`, `statx(DIOALIGN)`, and `io_uring`, avoiding `overlayfs`/`virtiofs` quirks).
-2. On PRs and `main` pushes, the `ci` job executes `check:fmt` → `check:lint` → `build bins` + `test:fast` → `console-web` (`npm ci`, `typecheck`, `test`, `build`, `git diff --exit-code -- crates/dashboard/ui/dist`) → `test:durability` → `check:deploy`.
+2. On PRs and `main` pushes, the `ci` job executes `check:fmt` → `console-web` (`npm ci`, `typecheck`, `test`, `build`) → `check:lint` → `build bins` + `test:fast` → `test:durability` → `check:deploy`.
 3. On the nightly schedule (`0 18 * * *` UTC), `heavy-nightly` executes `test:heavy` followed by `test:durability` with `GAMJA_TEST_FAST_SYNC=0`.
 
 ## 3. Chaos Scenarios (`dev/chaos`)

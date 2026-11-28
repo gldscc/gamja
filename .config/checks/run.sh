@@ -95,7 +95,18 @@ validate_target() {
   esac
 }
 
+ensure_console_web_dist() {
+  if [[ -f crates/dashboard/ui/dist/index.html && -f crates/dashboard/ui/dist/assets/console.js && -f crates/dashboard/ui/dist/assets/console.css ]]; then
+    return 0
+  fi
+  if [[ ! -d crates/dashboard/web/node_modules ]]; then
+    npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
+  fi
+  npm --prefix crates/dashboard/web run build
+}
+
 build_msa_bins() {
+  ensure_console_web_dist
   cargo build --locked \
     -p gamja-controller \
     -p gamja-agent \
@@ -179,6 +190,7 @@ dispatch_build() {
       exec npm --prefix crates/dashboard/web run build ${1+"$@"}
       ;;
     all)
+      ensure_console_web_dist
       exec cargo build --locked --workspace ${1+"$@"}
       ;;
     docker)
@@ -284,6 +296,7 @@ dispatch_check() {
       exec cargo fmt --all --check ${1+"$@"}
       ;;
     lint)
+      ensure_console_web_dist
       bash .config/checks/dag.sh
       exec cargo clippy --locked --workspace --all-targets ${1+"$@"} -- -D warnings
       ;;
@@ -298,6 +311,7 @@ dispatch_check() {
       ;;
     all)
       cargo fmt --all --check
+      ensure_console_web_dist
       bash .config/checks/dag.sh
       cargo clippy --locked --workspace --all-targets -- -D warnings
       build_msa_bins
