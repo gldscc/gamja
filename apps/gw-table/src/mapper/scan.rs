@@ -90,6 +90,15 @@ pub(super) fn handle_scan(
     Ok(out)
 }
 
+fn find_start_partition(partitions: &[PartitionRange], pk: &[u8]) -> usize {
+    let idx = partitions.partition_point(|p| p.start_key.as_slice() <= pk);
+    if idx > 0 && partitions[idx - 1].contains(pk) {
+        idx - 1
+    } else {
+        0
+    }
+}
+
 fn scan_multi_partition(
     mut req: ScanReq,
     partitions: &[PartitionRange],
@@ -100,47 +109,32 @@ fn scan_multi_partition(
             let pk = k
                 .encode_partition_key()
                 .map_err(|e| DynamoError::validation(e.to_string()))?;
-            partitions.iter().position(|p| p.contains(&pk)).unwrap_or(0)
+            find_start_partition(partitions, &pk)
         }
         None => 0,
     };
+    let total_limit = req.limit;
     let mut items = Vec::new();
     let mut scanned_count = 0usize;
     let mut last_key = None;
-    let mut cursor = req.exclusive_start_key.take();
-    let mut pending_req = Some(req);
-    let last_offset = partitions.len().saturating_sub(1);
 
-    for (offset, part) in partitions.iter().enumerate().skip(start_idx) {
-        let remaining = pending_req
-            .as_ref()
-            .map_or(0, |r| r.limit.saturating_sub(items.len()));
+    for part in &partitions[start_idx..] {
+        let remaining = total_limit.saturating_sub(items.len());
         if remaining == 0 {
             break;
         }
-        let Some(mut sub_req) = pending_req.take() else {
-            break;
-        };
-        if offset < last_offset {
-            pending_req = Some(sub_req.clone());
-        }
-        sub_req.limit = remaining;
-        sub_req.exclusive_start_key = if offset == start_idx {
-            cursor.take()
-        } else {
-            None
-        };
-        let port = executor.port_for_partition(sub_req.table_id, part.id)?;
+        req.limit = remaining;
+        let port = executor.port_for_partition(req.table_id, part.id)?;
         let sub = port
-            .scan(&sub_req)
+            .scan(&req)
             .map_err(DynamoErrorMapper::from_model_error)?;
+        req.exclusive_start_key = None;
         scanned_count = scanned_count.saturating_add(sub.scanned_count);
         items.extend(sub.items);
         if sub.last_evaluated_key.is_some() {
             last_key = sub.last_evaluated_key;
             break;
         }
-        last_key = None;
     }
 
     Ok(ScanResp {
@@ -148,4 +142,535 @@ fn scan_multi_partition(
         last_evaluated_key: last_key,
         scanned_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        replication::ReplicaGroupId,
+        table::{
+            AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq,
+            GetItemResp, Item, KeyScalar, PartitionDirectorySnapshot, PartitionId,
+            PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
+            TableId, TableKey, TableMetricsSnapshot, TablePort, TableSchema, TransactWriteReq,
+            TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        },
+    };
+    use model::{Error, Result as ModelResult};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct RecordedScanCall {
+        partition_id: PartitionId,
+        limit: usize,
+        exclusive_start_key: Option<TableKey>,
+        filter: Option<FilterExpr>,
+        projection_expr: Option<String>,
+    }
+
+    struct MockScanPort {
+        partition_id: PartitionId,
+        rows: Vec<(Vec<u8>, TableKey, Item)>,
+        extra_scanned: usize,
+        calls: Arc<Mutex<Vec<RecordedScanCall>>>,
+    }
+
+    impl MockScanPort {
+        fn new(
+            partition_id: PartitionId,
+            pks: &[&str],
+            extra_scanned: usize,
+            calls: Arc<Mutex<Vec<RecordedScanCall>>>,
+        ) -> Self {
+            let rows = pks
+                .iter()
+                .map(|pk| {
+                    let key = TableKey {
+                        pk: KeyScalar::String((*pk).to_owned()),
+                        sk: None,
+                    };
+                    let encoded = key.encode_composite_key().unwrap();
+                    let mut item = Item::new();
+                    item.insert("pk".to_owned(), AttributeValue::S((*pk).to_owned()));
+                    (encoded, key, item)
+                })
+                .collect();
+            Self {
+                partition_id,
+                rows,
+                extra_scanned,
+                calls,
+            }
+        }
+    }
+
+    impl TablePort for MockScanPort {
+        fn put_item(&self, _req: &PutItemReq) -> ModelResult<PutItemResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn get_item(&self, _req: &GetItemReq) -> ModelResult<GetItemResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn update_item(&self, _req: &UpdateItemReq) -> ModelResult<UpdateItemResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn delete_item(&self, _req: &DeleteItemReq) -> ModelResult<DeleteItemResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn query(&self, _req: &QueryReq) -> ModelResult<QueryResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn scan(&self, req: &ScanReq) -> ModelResult<ScanResp> {
+            self.calls.lock().unwrap().push(RecordedScanCall {
+                partition_id: self.partition_id,
+                limit: req.limit,
+                exclusive_start_key: req.exclusive_start_key.clone(),
+                filter: req.filter.clone(),
+                projection_expr: req.projection_expr.clone(),
+            });
+
+            let start_bytes = req
+                .exclusive_start_key
+                .as_ref()
+                .map(TableKey::encode_composite_key)
+                .transpose()?;
+            let matching: Vec<&(Vec<u8>, TableKey, Item)> = self
+                .rows
+                .iter()
+                .filter(|(encoded, _, _)| {
+                    start_bytes
+                        .as_ref()
+                        .is_none_or(|start| encoded.as_slice() > start.as_slice())
+                })
+                .collect();
+
+            let take_count = matching.len().min(req.limit);
+            let items: Vec<Item> = matching[..take_count]
+                .iter()
+                .map(|(_, _, item)| item.clone())
+                .collect();
+            let last_evaluated_key = if take_count < matching.len() && take_count > 0 {
+                Some(matching[take_count - 1].1.clone())
+            } else {
+                None
+            };
+            let scanned_count = take_count.saturating_add(self.extra_scanned);
+            Ok(ScanResp {
+                items,
+                last_evaluated_key,
+                scanned_count,
+            })
+        }
+
+        fn batch_get(&self, _req: &BatchGetReq) -> ModelResult<BatchGetResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn batch_write(&self, _req: &BatchWriteReq) -> ModelResult<BatchWriteResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn transact_write(&self, _req: &TransactWriteReq) -> ModelResult<TransactWriteResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn prepare_transact_item(
+            &self,
+            _req: &PrepareTransactReq,
+        ) -> ModelResult<PrepareTransactResp> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn commit_transact(&self, _req: &CommitTransactReq) -> ModelResult<()> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn abort_transact(&self, _req: &AbortTransactReq) -> ModelResult<()> {
+            Err(Error::InvalidArgument("unused in scan tests"))
+        }
+
+        fn table_metrics(&self, table_id: TableId) -> ModelResult<TableMetricsSnapshot> {
+            Ok(TableMetricsSnapshot {
+                table_id,
+                ..Default::default()
+            })
+        }
+    }
+
+    struct MockScanExecutor {
+        ports: BTreeMap<PartitionId, Arc<MockScanPort>>,
+    }
+
+    impl PartitionExecutor for MockScanExecutor {
+        fn resolve_schema(&self, _table_name: &str) -> Result<Arc<TableSchema>, DynamoError> {
+            Err(DynamoError::not_found("unused in scan tests"))
+        }
+
+        fn resolve_schema_by_id(
+            &self,
+            _table_id: TableId,
+        ) -> Result<Arc<TableSchema>, DynamoError> {
+            Err(DynamoError::not_found("unused in scan tests"))
+        }
+
+        fn directory(&self, _table_id: TableId) -> Result<PartitionDirectorySnapshot, DynamoError> {
+            Err(DynamoError::not_found("unused in scan tests"))
+        }
+
+        fn refresh_directory(
+            &self,
+            _table_id: TableId,
+        ) -> Result<PartitionDirectorySnapshot, DynamoError> {
+            Err(DynamoError::not_found("unused in scan tests"))
+        }
+
+        fn route_key(
+            &self,
+            _table_id: TableId,
+            _pk_bytes: &[u8],
+        ) -> Result<PartitionRange, DynamoError> {
+            Err(DynamoError::not_found("unused in scan tests"))
+        }
+
+        fn port_for_partition(
+            &self,
+            _table_id: TableId,
+            partition_id: PartitionId,
+        ) -> Result<Arc<dyn TablePort>, DynamoError> {
+            self.ports
+                .get(&partition_id)
+                .map(|p| Arc::clone(p) as Arc<dyn TablePort>)
+                .ok_or_else(|| DynamoError::not_found("missing partition port"))
+        }
+
+        fn primary_port(&self) -> Result<Arc<dyn TablePort>, DynamoError> {
+            Err(DynamoError::not_found("unused in scan tests"))
+        }
+    }
+
+    fn encode_pk(pk: &str) -> Vec<u8> {
+        KeyScalar::String(pk.to_owned()).encode_order_key().unwrap()
+    }
+
+    fn make_range(id: u64, start_key: Vec<u8>, end_key: Option<Vec<u8>>) -> PartitionRange {
+        PartitionRange {
+            id: PartitionId(id),
+            table_id: TableId(1),
+            start_key,
+            end_key,
+            group_id: ReplicaGroupId([id as u8; 16]),
+            epoch: 1,
+        }
+    }
+
+    fn three_partitions() -> Vec<PartitionRange> {
+        let split_m = encode_pk("m");
+        let split_t = encode_pk("t");
+        vec![
+            make_range(1, Vec::new(), Some(split_m.clone())),
+            make_range(2, split_m, Some(split_t.clone())),
+            make_range(3, split_t, None),
+        ]
+    }
+
+    fn sample_filter() -> FilterExpr {
+        let mut names = BTreeMap::new();
+        names.insert("#st".to_owned(), "status".to_owned());
+        let mut values = BTreeMap::new();
+        values.insert(":ok".to_owned(), AttributeValue::S("active".to_owned()));
+        FilterExpr {
+            expression: "#st = :ok".to_owned(),
+            expr_attr_names: names,
+            expr_attr_values: values,
+        }
+    }
+
+    fn base_req(limit: usize, exclusive_start_key: Option<TableKey>) -> ScanReq {
+        ScanReq {
+            table_id: TableId(1),
+            index_name: Some("gsi_status".to_owned()),
+            filter: Some(sample_filter()),
+            projection_expr: Some("pk, #st".to_owned()),
+            consistent_read: true,
+            segment: 0,
+            total_segments: 1,
+            limit,
+            exclusive_start_key,
+        }
+    }
+
+    fn item_pks(resp: &ScanResp) -> Vec<&str> {
+        resp.items
+            .iter()
+            .map(|it| match it.get("pk") {
+                Some(AttributeValue::S(s)) => s.as_str(),
+                other => panic!("unexpected pk attribute: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn binary_search_selects_start_partition_across_boundaries() {
+        let split_d = encode_pk("d");
+        let split_m = encode_pk("m");
+        let split_t = encode_pk("t");
+        let partitions = vec![
+            make_range(1, Vec::new(), Some(split_d.clone())),
+            make_range(2, split_d, Some(split_m.clone())),
+            make_range(3, split_m, Some(split_t.clone())),
+            make_range(4, split_t, None),
+        ];
+
+        assert_eq!(find_start_partition(&partitions, &encode_pk("a")), 0);
+        assert_eq!(find_start_partition(&partitions, &encode_pk("c")), 0);
+        assert_eq!(find_start_partition(&partitions, &encode_pk("d")), 1);
+        assert_eq!(find_start_partition(&partitions, &encode_pk("h")), 1);
+        assert_eq!(find_start_partition(&partitions, &encode_pk("m")), 2);
+        assert_eq!(find_start_partition(&partitions, &encode_pk("p")), 2);
+        assert_eq!(find_start_partition(&partitions, &encode_pk("t")), 3);
+        assert_eq!(find_start_partition(&partitions, &encode_pk("z")), 3);
+
+        // Edge cases: empty slice and out-of-range / gapped slices fall back to 0.
+        assert_eq!(find_start_partition(&[], &encode_pk("a")), 0);
+        let gapped = vec![
+            make_range(1, encode_pk("b"), Some(encode_pk("d"))),
+            make_range(2, encode_pk("m"), None),
+        ];
+        assert_eq!(find_start_partition(&gapped, &encode_pk("a")), 0);
+        assert_eq!(find_start_partition(&gapped, &encode_pk("f")), 0);
+        assert_eq!(find_start_partition(&gapped, &encode_pk("m")), 1);
+    }
+
+    #[test]
+    fn scan_multi_partition_empty_middle_and_last_start_key_cursor_advancement() {
+        let partitions = three_partitions();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut ports = BTreeMap::new();
+        ports.insert(
+            PartitionId(1),
+            Arc::new(MockScanPort::new(
+                PartitionId(1),
+                &["a", "b"],
+                1,
+                Arc::clone(&calls),
+            )),
+        );
+        ports.insert(
+            PartitionId(2),
+            Arc::new(MockScanPort::new(
+                PartitionId(2),
+                &["m", "n", "o"],
+                2,
+                Arc::clone(&calls),
+            )),
+        );
+        ports.insert(
+            PartitionId(3),
+            Arc::new(MockScanPort::new(
+                PartitionId(3),
+                &["t", "u"],
+                0,
+                Arc::clone(&calls),
+            )),
+        );
+        let executor = MockScanExecutor { ports };
+
+        // 1) Empty ExclusiveStartKey stops on p2 with LastEvaluatedKey and preserves filter/projection.
+        let resp = scan_multi_partition(base_req(4, None), &partitions, &executor).unwrap();
+        assert_eq!(item_pks(&resp), vec!["a", "b", "m", "n"]);
+        assert_eq!(resp.scanned_count, 7);
+        assert_eq!(
+            resp.last_evaluated_key,
+            Some(TableKey {
+                pk: KeyScalar::String("n".to_owned()),
+                sk: None,
+            })
+        );
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].partition_id, PartitionId(1));
+            assert_eq!(recorded[0].limit, 4);
+            assert_eq!(recorded[0].exclusive_start_key, None);
+            assert_eq!(recorded[0].filter, Some(sample_filter()));
+            assert_eq!(recorded[0].projection_expr.as_deref(), Some("pk, #st"));
+
+            assert_eq!(recorded[1].partition_id, PartitionId(2));
+            assert_eq!(recorded[1].limit, 2);
+            assert_eq!(recorded[1].exclusive_start_key, None);
+            assert_eq!(recorded[1].filter, Some(sample_filter()));
+            assert_eq!(recorded[1].projection_expr.as_deref(), Some("pk, #st"));
+        }
+
+        // 2) Middle-partition ExclusiveStartKey skips p1, passes key only to p2, clears it for p3.
+        calls.lock().unwrap().clear();
+        let mid_key = TableKey {
+            pk: KeyScalar::String("n".to_owned()),
+            sk: None,
+        };
+        let resp =
+            scan_multi_partition(base_req(10, Some(mid_key.clone())), &partitions, &executor)
+                .unwrap();
+        assert_eq!(item_pks(&resp), vec!["o", "t", "u"]);
+        assert_eq!(resp.scanned_count, 5);
+        assert_eq!(resp.last_evaluated_key, None);
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].partition_id, PartitionId(2));
+            assert_eq!(recorded[0].limit, 10);
+            assert_eq!(recorded[0].exclusive_start_key, Some(mid_key));
+            assert_eq!(recorded[1].partition_id, PartitionId(3));
+            assert_eq!(recorded[1].limit, 9);
+            assert_eq!(recorded[1].exclusive_start_key, None);
+            assert_eq!(recorded[1].filter, Some(sample_filter()));
+        }
+
+        // 3) Last-partition ExclusiveStartKey starts directly at p3.
+        calls.lock().unwrap().clear();
+        let last_start = TableKey {
+            pk: KeyScalar::String("t".to_owned()),
+            sk: None,
+        };
+        let resp = scan_multi_partition(
+            base_req(5, Some(last_start.clone())),
+            &partitions,
+            &executor,
+        )
+        .unwrap();
+        assert_eq!(item_pks(&resp), vec!["u"]);
+        assert_eq!(resp.scanned_count, 1);
+        assert_eq!(resp.last_evaluated_key, None);
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].partition_id, PartitionId(3));
+            assert_eq!(recorded[0].limit, 5);
+            assert_eq!(recorded[0].exclusive_start_key, Some(last_start));
+        }
+    }
+
+    #[test]
+    fn scan_multi_partition_exact_limit_decrements_and_stops_across_partitions() {
+        let partitions = three_partitions();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut ports = BTreeMap::new();
+        ports.insert(
+            PartitionId(1),
+            Arc::new(MockScanPort::new(
+                PartitionId(1),
+                &["a", "b"],
+                0,
+                Arc::clone(&calls),
+            )),
+        );
+        ports.insert(
+            PartitionId(2),
+            Arc::new(MockScanPort::new(
+                PartitionId(2),
+                &["m", "n"],
+                0,
+                Arc::clone(&calls),
+            )),
+        );
+        ports.insert(
+            PartitionId(3),
+            Arc::new(MockScanPort::new(
+                PartitionId(3),
+                &["t", "u"],
+                0,
+                Arc::clone(&calls),
+            )),
+        );
+        let executor = MockScanExecutor { ports };
+
+        // Limit == 4 matches p1 (2) + p2 (2) with last_evaluated_key = None from p2;
+        // loop must stop before touching p3.
+        let resp = scan_multi_partition(base_req(4, None), &partitions, &executor).unwrap();
+        assert_eq!(item_pks(&resp), vec!["a", "b", "m", "n"]);
+        assert_eq!(resp.last_evaluated_key, None);
+        assert_eq!(resp.scanned_count, 4);
+        {
+            let recorded = calls.lock().unwrap();
+            let limits: Vec<(PartitionId, usize)> =
+                recorded.iter().map(|c| (c.partition_id, c.limit)).collect();
+            assert_eq!(limits, vec![(PartitionId(1), 4), (PartitionId(2), 2)]);
+        }
+
+        // Empty p1 (with filtered scanned_count) preserves full limit for p2, then stops on p3.
+        calls.lock().unwrap().clear();
+        let mut ports_empty_p1 = BTreeMap::new();
+        ports_empty_p1.insert(
+            PartitionId(1),
+            Arc::new(MockScanPort::new(
+                PartitionId(1),
+                &[],
+                3,
+                Arc::clone(&calls),
+            )),
+        );
+        ports_empty_p1.insert(
+            PartitionId(2),
+            Arc::new(MockScanPort::new(
+                PartitionId(2),
+                &["m", "n"],
+                0,
+                Arc::clone(&calls),
+            )),
+        );
+        ports_empty_p1.insert(
+            PartitionId(3),
+            Arc::new(MockScanPort::new(
+                PartitionId(3),
+                &["t", "u"],
+                0,
+                Arc::clone(&calls),
+            )),
+        );
+        let executor_empty_p1 = MockScanExecutor {
+            ports: ports_empty_p1,
+        };
+        let resp =
+            scan_multi_partition(base_req(3, None), &partitions, &executor_empty_p1).unwrap();
+        assert_eq!(item_pks(&resp), vec!["m", "n", "t"]);
+        assert_eq!(resp.scanned_count, 6);
+        assert_eq!(
+            resp.last_evaluated_key,
+            Some(TableKey {
+                pk: KeyScalar::String("t".to_owned()),
+                sk: None,
+            })
+        );
+        {
+            let recorded = calls.lock().unwrap();
+            let limits: Vec<(PartitionId, usize)> =
+                recorded.iter().map(|c| (c.partition_id, c.limit)).collect();
+            assert_eq!(
+                limits,
+                vec![
+                    (PartitionId(1), 3),
+                    (PartitionId(2), 3),
+                    (PartitionId(3), 1),
+                ]
+            );
+        }
+
+        // Zero limit makes zero partition calls.
+        calls.lock().unwrap().clear();
+        let resp = scan_multi_partition(base_req(0, None), &partitions, &executor).unwrap();
+        assert!(resp.items.is_empty());
+        assert_eq!(resp.scanned_count, 0);
+        assert_eq!(resp.last_evaluated_key, None);
+        assert!(calls.lock().unwrap().is_empty());
+    }
 }

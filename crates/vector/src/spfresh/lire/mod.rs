@@ -122,18 +122,25 @@ pub fn apply_mutations<S: PostingStorage>(
         dir.entries.iter().map(|e| e.list_id).collect();
     let mut state = LireState::new(dir.clone());
 
-    // 1. Delete explicit tombstones and stale copies for updated records.
+    // 1. Delete explicit tombstones and stale copies for updated records in per-list batches.
+    let mut removals_by_list: BTreeMap<PostingListId, Vec<VectorRecordId>> = BTreeMap::new();
     for del in deletes {
-        state.remove_from_list(storage, del.list_id, del.id)?;
+        removals_by_list
+            .entry(del.list_id)
+            .or_default()
+            .push(del.id);
     }
 
-    // Deduplicate upserts by record_id (last write wins), while removing any stale old_list_id.
+    // Deduplicate upserts by record_id (last write wins), while scheduling stale old_list_id removals.
     let mut dedup_upserts: BTreeMap<VectorRecordId, usize> = BTreeMap::new();
     for (idx, u) in upserts.iter().enumerate() {
         if let Some(old_id) = u.old_list_id {
-            state.remove_from_list(storage, old_id, u.id)?;
+            removals_by_list.entry(old_id).or_default().push(u.id);
         }
         dedup_upserts.insert(u.id, idx);
+    }
+    for (list_id, record_ids) in &removals_by_list {
+        state.remove_batch_from_list(storage, *list_id, record_ids)?;
     }
     let effective_upserts: Vec<&VectorUpsert<'_>> =
         dedup_upserts.values().map(|&idx| &upserts[idx]).collect();

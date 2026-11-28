@@ -10,7 +10,7 @@ use s3s::{
     access::{S3Access, S3AccessContext},
     auth::Credentials,
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 #[derive(Clone)]
 struct Identity {
@@ -144,19 +144,33 @@ fn is_write(operation: &str) -> bool {
             | "GetBucketLocation"
     )
 }
-fn action(operation: &str) -> String {
+fn action(operation: &str) -> Cow<'static, str> {
     match operation {
-        "ListObjects" | "ListObjectsV2" | "HeadBucket" => "s3:ListBucket".to_owned(),
-        "HeadObject" | "GetObject" => "s3:GetObject".to_owned(),
-        "CreateMultipartUpload"
+        "ListObjects" | "ListObjectsV2" | "HeadBucket" => Cow::Borrowed("s3:ListBucket"),
+        "HeadObject" | "GetObject" => Cow::Borrowed("s3:GetObject"),
+        "PutObject"
+        | "CreateMultipartUpload"
         | "UploadPart"
         | "CompleteMultipartUpload"
         | "CopyObject"
-        | "UploadPartCopy" => "s3:PutObject".to_owned(),
-        "ListParts" => "s3:ListMultipartUploadParts".to_owned(),
-        "ListMultipartUploads" => "s3:ListBucketMultipartUploads".to_owned(),
-        "ListBuckets" => "s3:ListAllMyBuckets".to_owned(),
-        operation => format!("s3:{operation}"),
+        | "UploadPartCopy" => Cow::Borrowed("s3:PutObject"),
+        "DeleteObject" => Cow::Borrowed("s3:DeleteObject"),
+        "DeleteObjects" => Cow::Borrowed("s3:DeleteObjects"),
+        "CreateBucket" => Cow::Borrowed("s3:CreateBucket"),
+        "DeleteBucket" => Cow::Borrowed("s3:DeleteBucket"),
+        "GetBucketLocation" => Cow::Borrowed("s3:GetBucketLocation"),
+        "AbortMultipartUpload" => Cow::Borrowed("s3:AbortMultipartUpload"),
+        "ListParts" => Cow::Borrowed("s3:ListMultipartUploadParts"),
+        "ListMultipartUploads" => Cow::Borrowed("s3:ListBucketMultipartUploads"),
+        "ListBuckets" => Cow::Borrowed("s3:ListAllMyBuckets"),
+        "GetBucketPolicy" => Cow::Borrowed("s3:GetBucketPolicy"),
+        "PutBucketPolicy" => Cow::Borrowed("s3:PutBucketPolicy"),
+        "DeleteBucketPolicy" => Cow::Borrowed("s3:DeleteBucketPolicy"),
+        "GetObjectTagging" => Cow::Borrowed("s3:GetObjectTagging"),
+        "PutObjectTagging" => Cow::Borrowed("s3:PutObjectTagging"),
+        "DeleteObjectTagging" => Cow::Borrowed("s3:DeleteObjectTagging"),
+        "GetObjectAttributes" => Cow::Borrowed("s3:GetObjectAttributes"),
+        operation => Cow::Owned(format!("s3:{operation}")),
     }
 }
 fn resource(bucket: Option<&str>, key: Option<&str>) -> String {
@@ -330,4 +344,54 @@ pub(crate) fn lease<T>(request: &S3Request<T>) -> Option<Arc<dyn Send + Sync>> {
                 .get::<crate::multipart::web::Identity>()
                 .and_then(|i| i.target.lease.clone())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_s3_actions_use_static_borrowed_strings_without_allocation() {
+        let cases = [
+            ("ListObjects", "s3:ListBucket"),
+            ("ListObjectsV2", "s3:ListBucket"),
+            ("HeadBucket", "s3:ListBucket"),
+            ("HeadObject", "s3:GetObject"),
+            ("GetObject", "s3:GetObject"),
+            ("PutObject", "s3:PutObject"),
+            ("CreateMultipartUpload", "s3:PutObject"),
+            ("UploadPart", "s3:PutObject"),
+            ("CompleteMultipartUpload", "s3:PutObject"),
+            ("CopyObject", "s3:PutObject"),
+            ("UploadPartCopy", "s3:PutObject"),
+            ("DeleteObject", "s3:DeleteObject"),
+            ("DeleteObjects", "s3:DeleteObjects"),
+            ("CreateBucket", "s3:CreateBucket"),
+            ("DeleteBucket", "s3:DeleteBucket"),
+            ("GetBucketLocation", "s3:GetBucketLocation"),
+            ("AbortMultipartUpload", "s3:AbortMultipartUpload"),
+            ("ListParts", "s3:ListMultipartUploadParts"),
+            ("ListMultipartUploads", "s3:ListBucketMultipartUploads"),
+            ("ListBuckets", "s3:ListAllMyBuckets"),
+            ("GetBucketPolicy", "s3:GetBucketPolicy"),
+            ("PutBucketPolicy", "s3:PutBucketPolicy"),
+            ("DeleteBucketPolicy", "s3:DeleteBucketPolicy"),
+            ("GetObjectTagging", "s3:GetObjectTagging"),
+            ("PutObjectTagging", "s3:PutObjectTagging"),
+            ("DeleteObjectTagging", "s3:DeleteObjectTagging"),
+            ("GetObjectAttributes", "s3:GetObjectAttributes"),
+        ];
+        for (op, expected) in cases {
+            let resolved = action(op);
+            assert!(
+                matches!(resolved, Cow::Borrowed(_)),
+                "expected static borrowed action for {op}"
+            );
+            assert_eq!(resolved.as_ref(), expected);
+        }
+
+        let custom = action("CustomOperation");
+        assert!(matches!(custom, Cow::Owned(_)));
+        assert_eq!(custom.as_ref(), "s3:CustomOperation");
+    }
 }

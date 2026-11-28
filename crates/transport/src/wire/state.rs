@@ -45,7 +45,9 @@ pub(crate) fn decode_state_key(bytes: &[u8], pos: &mut usize, allow_empty: bool)
         return Err(Error::InvalidArgument("invalid state record key"));
     }
     let slice = take_slice(bytes, pos, len)?;
-    String::from_utf8(slice.to_vec()).map_err(|_| Error::InvalidArgument("state key is not UTF-8"))
+    let key =
+        std::str::from_utf8(slice).map_err(|_| Error::InvalidArgument("state key is not UTF-8"))?;
+    Ok(key.to_owned())
 }
 
 pub(crate) fn encode_request_header(cmd: u8) -> [u8; REQUEST_HEADER_BYTES] {
@@ -329,5 +331,73 @@ pub(crate) fn ensure_eof(bytes: &[u8], pos: usize) -> Result<()> {
         Err(Error::InvalidArgument("trailing state RPC bytes"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_state_key(raw: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4 + raw.len());
+        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        buf.extend_from_slice(raw);
+        buf
+    }
+
+    #[test]
+    fn decode_state_key_accepts_valid_utf8_and_rejects_invalid_utf8() {
+        let mut encoded = Vec::new();
+        encode_state_key(&mut encoded, "상태/키-감", false).unwrap();
+        let mut pos = 0;
+        assert_eq!(
+            decode_state_key(&encoded, &mut pos, false).unwrap(),
+            "상태/키-감"
+        );
+        assert_eq!(pos, encoded.len());
+
+        let mut empty = Vec::new();
+        encode_state_key(&mut empty, "", true).unwrap();
+        let mut empty_pos = 0;
+        assert_eq!(decode_state_key(&empty, &mut empty_pos, true).unwrap(), "");
+        let mut empty_pos_err = 0;
+        assert!(matches!(
+            decode_state_key(&empty, &mut empty_pos_err, false),
+            Err(Error::InvalidArgument("invalid state record key"))
+        ));
+
+        for bad in [&[0xff, 0xfe][..], &[0xea, 0xb0][..], &[0x80][..]] {
+            let framed = frame_state_key(bad);
+            let mut bad_pos = 0;
+            let err = decode_state_key(&framed, &mut bad_pos, false).unwrap_err();
+            assert!(matches!(
+                err,
+                Error::InvalidArgument("state key is not UTF-8")
+            ));
+        }
+    }
+
+    #[test]
+    fn decode_read_inline_and_list_requests_reject_invalid_utf8_keys() {
+        let mut inline_req = Vec::new();
+        inline_req.extend_from_slice(&encode_request_header(CMD_READ_INLINE));
+        inline_req.extend_from_slice(&1u32.to_le_bytes());
+        inline_req.extend_from_slice(&frame_state_key(&[0xff, 0x80, 0xaf]));
+        let err = decode_read_inline_request(&inline_req).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidArgument("state key is not UTF-8")
+        ));
+
+        let mut list_req = Vec::new();
+        list_req.extend_from_slice(&encode_request_header(CMD_LIST));
+        list_req.extend_from_slice(&frame_state_key(&[0xf0, 0x28, 0x8c, 0xbc]));
+        list_req.push(0);
+        list_req.extend_from_slice(&10u32.to_le_bytes());
+        let err = decode_list_request(&list_req).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidArgument("state key is not UTF-8")
+        ));
     }
 }

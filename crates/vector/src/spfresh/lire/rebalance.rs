@@ -60,25 +60,27 @@ impl LireState {
         }
     }
 
-    pub(super) fn remove_from_list<S: PostingStorage>(
+    pub(super) fn remove_batch_from_list<S: PostingStorage>(
         &mut self,
         storage: &mut S,
         list_id: PostingListId,
-        record_id: VectorRecordId,
+        record_ids: &[VectorRecordId],
     ) -> Result<()> {
-        if self.dir.entry(list_id).is_none() {
+        if record_ids.is_empty() || self.dir.entry(list_id).is_none() {
             return Ok(());
         }
         let (removed, new_count, new_ver) = {
             let list = self.load_mut(storage, list_id)?;
-            let removed = list.remove_record(record_id).is_some();
+            let removed = list.remove_records_batch(record_ids);
             (removed, list.len() as u32, list.version)
         };
-        if removed {
+        if removed > 0 {
             self.sync_dir_entry(list_id, new_count, new_ver);
             self.touched.insert(list_id);
             self.dirty.insert(list_id);
-            self.moved.remove(&record_id);
+            for id in record_ids {
+                self.moved.remove(id);
+            }
         }
         Ok(())
     }

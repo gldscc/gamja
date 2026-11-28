@@ -398,10 +398,10 @@ fn strip_suffix<'a, const IGNORE_ASCII_CASE: bool>(text: &'a str, suffix: &str) 
 fn find_literal<const IGNORE_ASCII_CASE: bool>(text: &str, needle: &str) -> Option<usize> {
     if IGNORE_ASCII_CASE {
         let n = needle.as_bytes();
-        let h = text.as_bytes();
-        if h.len() < n.len() {
-            return None;
+        if n.is_empty() {
+            return Some(0);
         }
+        let h = text.as_bytes();
         h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
     } else {
         text.find(needle)
@@ -640,5 +640,74 @@ mod tests {
             assert!(!policy.allows("s3:GetObject", "arn:aws:s3:::bucket/public/secret/key"));
             assert!(policy.allows("s3:ListBucket", "arn:aws:s3:::bucket/a/b/1.txt"));
         }
+    }
+
+    #[test]
+    fn zero_alloc_case_insensitive_glob_mixed_case_and_unicode() {
+        let mixed_patterns = [
+            "S3:GetObject",
+            "S3:Get*Object",
+            "S3:?et*Obj??t",
+            "*GET*",
+            "S3:*",
+            "S3:???*",
+            "arn:aws:s3:::Bucket/감*다/?/É",
+        ];
+        let inputs = [
+            "s3:getobject",
+            "S3:GETOBJECT",
+            "s3:GetObject",
+            "s3:GetMultipartObject",
+            "s3:xet123objABt",
+            "arn:aws:s3:::bucket/감나다/힣/É",
+            "arn:aws:s3:::Bucket/감나다/힣/É",
+            "arn:aws:s3:::Bucket/감나다/힣/é",
+            "arn:aws:s3:::Bucket/감나다/ab/É",
+        ];
+
+        for pattern in mixed_patterns {
+            let matcher = GlobMatcher::compile(pattern);
+            let lower_pattern = pattern.to_ascii_lowercase();
+            for text in inputs {
+                assert_eq!(
+                    matcher.matches::<true>(text),
+                    reference_glob(&lower_pattern, &text.to_ascii_lowercase()),
+                    "case-insensitive mismatch for pattern={pattern:?} text={text:?}"
+                );
+                assert_eq!(
+                    matcher.matches::<false>(text),
+                    reference_glob(pattern, text),
+                    "case-sensitive mismatch for pattern={pattern:?} text={text:?}"
+                );
+            }
+        }
+
+        // Empty needle guard in find_literal must not panic.
+        assert_eq!(find_literal::<true>("abc", ""), Some(0));
+        assert_eq!(find_literal::<false>("abc", ""), Some(0));
+
+        // Non-ASCII characters are not case-folded (ASCII-only semantics) and `?` matches 1 char.
+        assert!(!GlobMatcher::compile("É").matches::<true>("é"));
+        assert!(GlobMatcher::compile("?").matches::<true>("감"));
+        assert!(!GlobMatcher::compile("?").matches::<true>("ab"));
+
+        // Policy actions are normalized once and matched case-insensitively; resources stay case-sensitive.
+        let policy = Policy::from_json(
+            r#"{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["S3:Get*", "S3:?utObject"],
+                        "Resource": "arn:aws:s3:::MyBucket/Prefix/*/?.txt"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(policy.allows("S3:GETOBJECT", "arn:aws:s3:::MyBucket/Prefix/sub/감.txt"));
+        assert!(policy.allows("s3:putobject", "arn:aws:s3:::MyBucket/Prefix/sub/a.txt"));
+        assert!(!policy.allows("s3:GetObject", "arn:aws:s3:::mybucket/Prefix/sub/감.txt"));
+        assert!(!policy.allows("s3:GetObject", "arn:aws:s3:::MyBucket/prefix/sub/감.txt"));
     }
 }
