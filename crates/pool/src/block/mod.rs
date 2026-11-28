@@ -2,12 +2,14 @@
 
 mod admin;
 pub mod approval;
+pub mod branch;
 mod cold;
 mod format;
 mod migration;
 mod pair;
 mod scope;
 
+pub use branch::{BlockBranchVolume, clone_volume_cow_branch, open_volume_cow_branch};
 pub use cold::{ColdConfig, ColdStats};
 pub use migration::{CowRelocation, RelocationAdmin};
 

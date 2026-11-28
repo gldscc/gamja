@@ -91,6 +91,7 @@ fn dispatch_hybrid_search(
     admission: &TableAdmissionController,
     pascal_case: bool,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let table_name = match table_override {
         Some(t) => t,
         None => extract_table_name_field(body)?,
@@ -99,8 +100,25 @@ fn dispatch_hybrid_search(
     let (req, pk_hint) = decode_hybrid_query_req(body, &schema)?;
     let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
     admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let (resp, pushdown) =
-        execute_hybrid_query_with_stats(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
+    let (resp, pushdown) = match &branch_ctx {
+        Some(ctx) => {
+            let r = crate::branch::ensure_branch_port(vector_backend.branch_vector_port())?
+                .hybrid_query_branch(&req, ctx)?;
+            let stats = PushdownStats {
+                pushdown_partitions: 1,
+                local_topk_merged: r.items.len(),
+                hydrated_items: r.items.iter().filter(|h| h.item.is_some()).count(),
+            };
+            (r, stats)
+        }
+        None => execute_hybrid_query_with_stats(
+            &req,
+            pk_hint.as_ref(),
+            &schema,
+            executor,
+            vector_backend,
+        )?,
+    };
     Ok(encode_hybrid_resp_with_pushdown(
         &resp,
         &schema,
@@ -117,6 +135,7 @@ fn dispatch_multivec_search(
     admission: &TableAdmissionController,
     pascal_case: bool,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let table_name = match table_override {
         Some(t) => t,
         None => extract_table_name_field(body)?,
@@ -125,13 +144,25 @@ fn dispatch_multivec_search(
     let (req, pk_hint) = decode_multivec_query_req(body, &schema)?;
     let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
     admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let (resp, pushdown) = execute_multivec_query_with_stats(
-        &req,
-        pk_hint.as_ref(),
-        &schema,
-        executor,
-        vector_backend,
-    )?;
+    let (resp, pushdown) = match &branch_ctx {
+        Some(ctx) => {
+            let r = crate::branch::ensure_branch_port(vector_backend.branch_vector_port())?
+                .multi_vector_query_branch(&req, ctx)?;
+            let stats = PushdownStats {
+                pushdown_partitions: 1,
+                local_topk_merged: r.items.len(),
+                hydrated_items: r.items.iter().filter(|h| h.item.is_some()).count(),
+            };
+            (r, stats)
+        }
+        None => execute_multivec_query_with_stats(
+            &req,
+            pk_hint.as_ref(),
+            &schema,
+            executor,
+            vector_backend,
+        )?,
+    };
     Ok(encode_multivec_resp_with_pushdown(
         &resp,
         &schema,

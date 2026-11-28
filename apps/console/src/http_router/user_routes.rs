@@ -104,7 +104,9 @@ pub(super) fn is_user_wave25_route(path: &str) -> bool {
             | "/console/api/user/webhooks"
             | "/console/api/user/sts/credentials"
             | "/console/api/user/endpoints"
-    ) || path.starts_with("/console/api/user/tables/")
+            | "/console/api/user/branches"
+    ) || path.starts_with("/console/api/user/branches/")
+        || path.starts_with("/console/api/user/tables/")
         || path.starts_with("/console/api/user/volumes/")
         || path.starts_with("/console/api/user/webhooks/")
 }
@@ -133,6 +135,16 @@ impl RouterState {
         let is_post = *req.method() == Method::POST;
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
+        let branch_hdr = req
+            .headers()
+            .get("x-gamja-branch")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if let Some(ref b) = branch_hdr {
+            self.user_ops
+                .validate_user_branch_selector(&auth, Some(b))
+                .await?;
+        }
         let body_bytes = if is_post {
             read_json_body(req).await?
         } else {
@@ -246,6 +258,13 @@ impl RouterState {
                 )?)
             }
             (true, false, "/console/api/user/endpoints") => Ok(to_val(self.user_ops.endpoints())?),
+            (_, _, p)
+                if p == "/console/api/user/branches"
+                    || p.starts_with("/console/api/user/branches/") =>
+            {
+                self.handle_user_branches(auth, is_get, is_post, p, query, body_bytes)
+                    .await
+            }
             _ => Err(Error::NotFound.into()),
         }
     }
@@ -262,6 +281,9 @@ impl RouterState {
         if let Some(name) = rest.strip_suffix("/items/query") {
             validate_segment_id(name)?;
             let req: TableItemsQueryRequest = parse_json(body_bytes)?;
+            self.user_ops
+                .validate_user_branch_selector(auth, req.branch_name.as_deref())
+                .await?;
             return Ok(to_val(
                 self.user_ops.query_table_items(auth, name, req).await?,
             )?);
@@ -269,11 +291,17 @@ impl RouterState {
         if let Some(name) = rest.strip_suffix("/items/put") {
             validate_segment_id(name)?;
             let req: PutUserTableItemRequest = parse_json(body_bytes)?;
+            self.user_ops
+                .validate_user_branch_selector(auth, req.branch_name.as_deref())
+                .await?;
             return self.user_ops.put_table_item(auth, name, req.item).await;
         }
         if let Some(name) = rest.strip_suffix("/items/update") {
             validate_segment_id(name)?;
             let req: UpdateUserTableItemRequest = parse_json(body_bytes)?;
+            self.user_ops
+                .validate_user_branch_selector(auth, req.branch_name.as_deref())
+                .await?;
             return self
                 .user_ops
                 .update_table_item(auth, name, req.key, req.updates)
@@ -282,6 +310,9 @@ impl RouterState {
         if let Some(name) = rest.strip_suffix("/items/delete") {
             validate_segment_id(name)?;
             let req: DeleteUserTableItemRequest = parse_json(body_bytes)?;
+            self.user_ops
+                .validate_user_branch_selector(auth, req.branch_name.as_deref())
+                .await?;
             return self.user_ops.delete_table_item(auth, name, req.key).await;
         }
         if let Some(name) = rest.strip_suffix("/delete") {

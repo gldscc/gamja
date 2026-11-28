@@ -13,4 +13,6 @@ pub mod workers;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_branch;
+#[cfg(test)]
 mod tests_hybrid;

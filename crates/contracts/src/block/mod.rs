@@ -201,6 +201,27 @@ pub fn shared_approval_error(error: &Error) -> Error {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockBranchCloneReq {
+    pub source_volume: VolumeId,
+    pub shard: ShardId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BlockBranchCloneResp {
+    pub branch_id: String,
+    pub base_generation: u64,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<u64>,
+}
+
 /// Validates alignment and bounds before allocating buffers or touching an owner.
 pub fn checked_end(capacity: u64, offset: u64, bytes: usize) -> Result<u64> {
     if bytes == 0

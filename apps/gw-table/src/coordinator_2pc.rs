@@ -51,6 +51,9 @@ pub trait PartitionExecutor: Send + Sync {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError>;
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError>;
+    fn branch_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
+        None
+    }
 }
 
 #[derive(Clone)]

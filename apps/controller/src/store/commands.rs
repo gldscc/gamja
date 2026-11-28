@@ -4,6 +4,7 @@ use crate::{
 };
 use contracts::{
     agent::NodeState,
+    branch::{CreateBranchReq, DeleteBranchReq, MergeBranchReq},
     controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{
         CloudEvent, HookConfig, HookDlqEntry, HookEventFilter, HookTargetPreset, HookUpsertRequest,
@@ -470,6 +471,23 @@ pub enum ControllerCommand {
         token_hash: String,
         token_masked: String,
         updated_at_ms: u64,
+        audit: AuditInput,
+    },
+    /// Atomically create a COW branch metadata entry in `OPS_STATE`.
+    CreateBranch {
+        req: CreateBranchReq,
+        now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Atomically mark a COW branch merged in `OPS_STATE`.
+    MergeBranch {
+        req: MergeBranchReq,
+        now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Atomically remove a COW branch entry from `OPS_STATE`.
+    DeleteBranch {
+        req: DeleteBranchReq,
         audit: AuditInput,
     },
 }

@@ -3,6 +3,7 @@ pub mod approval;
 pub mod backup;
 pub mod blob;
 pub mod block;
+pub mod branch;
 pub mod evacuation;
 mod filesystem;
 pub mod gc;

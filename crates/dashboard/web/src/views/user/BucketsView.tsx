@@ -14,6 +14,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { useToast } from '@/components/shared/ToastProvider';
 import {
@@ -129,6 +130,8 @@ export function BucketsView({
   const [catalogPage, setCatalogPage] = React.useState<UserCatalogResponse | null>(null);
   const [objectPage, setObjectPage] = React.useState(1);
   const [objectPageSize, setObjectPageSize] = React.useState(10);
+  const [selectedBranch, setSelectedBranch] = React.useState('main');
+  const [asOfInput, setAsOfInput] = React.useState('');
   const [loadingObjects, setLoadingObjects] = React.useState(false);
   const [pendingUploads, setPendingUploads] = React.useState<UploadSession[]>([]);
 
@@ -189,9 +192,10 @@ export function BucketsView({
   }, [csrfToken, onBucketsLoaded, toast]);
 
   const loadObjects = React.useCallback(
-    async (bucket: string, targetPrefix: string) => {
+    async (bucket: string, targetPrefix: string, branch = selectedBranch, asOfRaw = asOfInput) => {
       setLoadingObjects(true);
       try {
+        const asOfMs = parseAsOfMs(asOfRaw);
         const res = await getCatalog(
           {
             bucket,
@@ -200,7 +204,11 @@ export function BucketsView({
             limit: 200,
             folders: true,
           },
-          { csrf: csrfToken },
+          {
+            csrf: csrfToken,
+            ...(branch && branch !== 'main' ? { branchName: branch } : {}),
+            ...(asOfMs ? { asOfMs } : {}),
+          },
         );
         setCatalogPage(res);
         setObjectPage(1);
@@ -229,7 +237,7 @@ export function BucketsView({
         setLoadingObjects(false);
       }
     },
-    [csrfToken, toast],
+    [csrfToken, toast, selectedBranch, asOfInput],
   );
 
   React.useEffect(() => {
@@ -237,11 +245,16 @@ export function BucketsView({
   }, [loadBuckets]);
 
   React.useEffect(() => {
+    setSelectedBranch('main');
+    setAsOfInput('');
+  }, [selectedBucket]);
+
+  React.useEffect(() => {
     if (selectedBucket) {
       setPrefix('');
       setPrefixInput('');
       setBucketSummary(null);
-      void loadObjects(selectedBucket, '');
+      void loadObjects(selectedBucket, '', selectedBranch, asOfInput);
       void getBucketQuotaIlmSummary(selectedBucket)
         .then(setBucketSummary)
         .catch(() => setBucketSummary(null));
@@ -250,7 +263,7 @@ export function BucketsView({
       setPendingUploads([]);
       setBucketSummary(null);
     }
-  }, [selectedBucket, loadObjects]);
+  }, [selectedBucket, selectedBranch, asOfInput, loadObjects]);
 
   async function handleCreateBucket(event: React.FormEvent) {
     event.preventDefault();
@@ -750,6 +763,16 @@ export function BucketsView({
           </CardContent>
         </Card>
       </div>
+
+      <BranchTimeTravelBar
+        csrfToken={csrfToken}
+        locale={locale}
+        scope={{ kind: 'bucket', target: selectedBucket }}
+        selectedBranch={selectedBranch}
+        onSelectBranch={setSelectedBranch}
+        asOfInput={asOfInput}
+        onAsOfInputChange={setAsOfInput}
+      />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 text-xs">

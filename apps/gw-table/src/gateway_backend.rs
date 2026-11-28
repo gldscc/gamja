@@ -192,7 +192,7 @@ pub(crate) fn is_partition_retryable_error(error: &Error) -> bool {
 /// Live cluster backend wiring `ControllerClient` + `AgentPool` + `PooledTableClient`
 /// with bounded on-demand LRU directory and schema caching.
 pub struct LiveTableBackend {
-    pool: AgentPool,
+    pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
     schemas_by_name: Mutex<BoundedLru<Arc<str>, Arc<TableSchema>>>,
@@ -453,6 +453,10 @@ impl PartitionExecutor for LiveTableBackend {
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
         Ok(Arc::new(self.pooled.clone()))
     }
+
+    fn branch_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
+        Some(self)
+    }
 }
 
 impl VectorGatewayBackend for LiveTableBackend {
@@ -493,5 +497,9 @@ impl VectorGatewayBackend for LiveTableBackend {
         self.pooled
             .compact_vectors(req)
             .map_err(DynamoErrorMapper::from_model_error)
+    }
+
+    fn branch_vector_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
+        Some(self)
     }
 }

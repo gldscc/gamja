@@ -68,4 +68,26 @@ impl BlockHandle {
     pub fn cold_stats(&self) -> Option<pool::block::ColdStats> {
         self.0.cold_stats()
     }
+
+    /// Create a zero-copy COW branch clone over `source_volume` via `pool::block::clone_volume_cow_branch`.
+    pub fn clone_volume_cow_branch(
+        &self,
+        store: Arc<volume::Store>,
+        source_volume: contracts::block::VolumeId,
+        branch_id: contracts::branch::BranchId,
+        as_of: Option<contracts::branch::AsOfPoint>,
+    ) -> Result<pool::block::BlockBranchVolume> {
+        pool::block::clone_volume_cow_branch(store, self.shard(), source_volume, branch_id, as_of)
+    }
+
+    /// Open an existing zero-copy COW branch clone over `volume`.
+    pub fn open_volume_cow_branch(
+        &self,
+        store: Arc<volume::Store>,
+        volume: contracts::block::VolumeId,
+        branch_id: contracts::branch::BranchId,
+        as_of: Option<contracts::branch::AsOfPoint>,
+    ) -> Result<pool::block::BlockBranchVolume> {
+        pool::block::open_volume_cow_branch(store, self.shard(), volume, branch_id, as_of)
+    }
 }

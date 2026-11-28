@@ -19,6 +19,8 @@ pub(super) struct OnlineSurvey {
     pub(super) locators: u64,
     pub(super) block_references: u64,
     pub(super) extent_refs: u64,
+    pub(super) branch_pins: u64,
+    pub(super) branch_extents: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +59,20 @@ pub(super) fn survey_online(
         }
         if row.key().starts_with(volume::extent::EXTENT_REF_PREFIX) {
             add(&mut survey.extent_refs, 1)?;
+        }
+        if row
+            .key()
+            .starts_with(crate::branch::keys::BRANCH_PIN_PREFIX)
+        {
+            add(&mut survey.branch_pins, 1)?;
+        }
+        if row
+            .key()
+            .starts_with(crate::branch::keys::BRANCH_OVERLAY_PREFIX)
+            && let Ok((_, user_key)) = crate::branch::keys::decode_branch_overlay_key(row.key())
+            && user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
+        {
+            add(&mut survey.branch_extents, 1)?;
         }
         if let Some(kind) = row
             .key()
@@ -173,29 +189,53 @@ pub(super) fn mark_roots_online(
             break;
         }
         let ext = volume::extent::ExtentRef::decode(row.value())?;
-        let total_key = mark::segment_total(ext.address);
-        let live_key = mark::segment(ext.address);
-        if volume::journal::is_segment_address(ext.address) {
-            if marks.get(&total_key)?.is_none() {
-                let size = source.journal_segment_bytes(ext.address)?;
-                marks.add(&total_key, size)?;
-            }
-            if marks.get(&live_key)?.is_none() {
-                let size = source.journal_segment_bytes(ext.address)?;
-                marks.add(&live_key, size)?;
-            }
-        } else {
-            let total = marks.add(&total_key, u64::from(ext.byte_len))?;
-            if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
-                return Err(corrupt("extent payload bytes exceed segment capacity"));
-            }
-            let live = marks.add(&live_key, u64::from(ext.byte_len))?;
-            if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
-                return Err(corrupt("live extent bytes exceed segment capacity"));
-            }
-        }
+        mark_extent_online(source, marks, &ext)?;
     }
     drop(extents);
+
+    // 6. Trace live `\x82ext/` extents & checkpointed block pins inside active `\x82br/` branch overlays.
+    crate::branch::visit_branch_live_extents(source, &mut |ext| {
+        check()?;
+        mark_extent_online(source, marks, &ext)
+    })?;
+    crate::branch::visit_branch_block_references(source, &mut |address| {
+        check()?;
+        let key = mark::pinned_block_segment(address);
+        if marks.get(&key)?.is_none() {
+            let bytes = source.journal_segment_bytes(address)?;
+            marks.insert(&key, bytes)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn mark_extent_online(
+    source: &Snapshot,
+    marks: &mut OnlineMarks,
+    ext: &volume::extent::ExtentRef,
+) -> Result<()> {
+    let total_key = mark::segment_total(ext.address);
+    let live_key = mark::segment(ext.address);
+    if volume::journal::is_segment_address(ext.address) {
+        if marks.get(&total_key)?.is_none() {
+            let size = source.journal_segment_bytes(ext.address)?;
+            marks.add(&total_key, size)?;
+        }
+        if marks.get(&live_key)?.is_none() {
+            let size = source.journal_segment_bytes(ext.address)?;
+            marks.add(&live_key, size)?;
+        }
+    } else {
+        let total = marks.add(&total_key, u64::from(ext.byte_len))?;
+        if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
+            return Err(corrupt("extent payload bytes exceed segment capacity"));
+        }
+        let live = marks.add(&live_key, u64::from(ext.byte_len))?;
+        if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
+            return Err(corrupt("live extent bytes exceed segment capacity"));
+        }
+    }
     Ok(())
 }
 
@@ -321,6 +361,7 @@ pub(super) fn select_candidates(
     if threshold_pct == 0 || limit == 0 {
         return Ok(Vec::new());
     }
+    let max_branch_pin = crate::branch::max_active_pin_generation(source)?;
     let mut best: BTreeMap<SegmentRef, CandidateSegment> = BTreeMap::new();
     let prefix = native::kind_prefix(native::LOCATOR);
     let mut rows = source.try_clone()?.export(Some(&prefix))?;
@@ -339,8 +380,9 @@ pub(super) fn select_candidates(
             continue;
         }
         let seg = SegmentRef::from_address(loc.address);
-        // Conservatively retain segments allocated at/after G_mark and active write cursors.
+        // Conservatively retain segments pinned by active branches, >= G_mark, and active write cursors.
         if seg.generation >= g_mark
+            || max_branch_pin.is_some_and(|pin| seg.generation <= pin)
             || active_cursors
                 .iter()
                 .any(|c| c.device == seg.device && c.segment == seg.segment)

@@ -1,5 +1,7 @@
 #[path = "integration/asymmetric_replication.rs"]
 mod asymmetric_replication;
+#[path = "integration/branch_runtime.rs"]
+mod branch_runtime;
 #[path = "integration/ops_telemetry_zeroknob.rs"]
 mod ops_telemetry_zeroknob;
 #[path = "integration/shared_approval.rs"]

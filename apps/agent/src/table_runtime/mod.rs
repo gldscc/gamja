@@ -1,11 +1,13 @@
 //! Agent-hosted Table & Vector runtime atop `volume::Store`, Tier 1 `pool::approval::Runtime`,
 //! and Phase 7C `TaskSupervisor` background workers.
 
+mod branch;
 mod bridge;
 mod cold_tier;
 mod metrics;
 mod workers;
 
+pub use branch::{BRANCH_TABLE_STATE_NS, BranchTableStateHandler};
 pub use bridge::PoolDurabilityBridge;
 pub use cold_tier::{InMemoryManifestStore, PoolColdVectorTier};
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
@@ -64,6 +66,7 @@ impl Default for TableRuntimeConfig {
 
 /// Hosts `TableEngine` with Tier 1 `Runtime` durability bridging and Prometheus telemetry.
 pub struct TableRuntime {
+    pub(crate) store: Arc<Store>,
     pub(crate) engine: TableEngine,
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) bridge: Arc<PoolDurabilityBridge>,
@@ -103,11 +106,12 @@ impl TableRuntime {
         config.partition_id.validate()?;
         config.group_id.validate()?;
         let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
-        let engine = TableEngine::with_bridge(store, bridge.clone())
+        let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone())
             .with_partition_id(config.partition_id)?;
         let metrics = Arc::new(TableRuntimeMetrics::default());
         metrics.refresh_inventory(&engine);
         Ok(Arc::new(Self {
+            store,
             engine,
             runtime,
             bridge,

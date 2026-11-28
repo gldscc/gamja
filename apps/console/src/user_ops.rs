@@ -6,6 +6,7 @@ pub use crate::user_storage_ops::{
     PresignObjectRequest, PresignObjectResponse, RenameFileRequest,
 };
 use crate::{
+    branch_ops::BranchCatalogService,
     encode_hex,
     http_router::user_routes::UserHttpAuth,
     ops_proxy::OpsProxyService,
@@ -112,6 +113,7 @@ pub struct UserOpsService {
     pub(crate) bucket_storage: Arc<RemoteBucketStorage>,
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
     pub(crate) state: Option<PooledStateClient>,
+    pub(crate) branches: BranchCatalogService,
     pub(crate) fallback: Mutex<UserFallbackState>,
     hmac_key: Zeroizing<[u8; 32]>,
     pub(crate) endpoints: UserEndpointsResponse,
@@ -136,6 +138,7 @@ impl UserOpsService {
             .agent_pool()
             .pooled_state("web-multipart")
             .ok();
+        let branch_state = ops.provider().agent_pool().pooled_state("branches").ok();
         Ok(Self {
             authority,
             authority_addr,
@@ -143,6 +146,7 @@ impl UserOpsService {
             bucket_storage,
             file_share_storage,
             state,
+            branches: BranchCatalogService::new(branch_state),
             fallback: Mutex::new(UserFallbackState::default()),
             hmac_key: Zeroizing::new(key),
             endpoints,
@@ -470,7 +474,7 @@ impl UserOpsService {
         }
     }
 
-    fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
+    pub(crate) fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         let mut map = self
             .fallback
             .lock()

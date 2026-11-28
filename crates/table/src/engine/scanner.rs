@@ -19,7 +19,7 @@ use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeMap};
 use volume::Snapshot;
 
-const MAX_FILTER_SCAN_FACTOR: usize = 32;
+pub(crate) const MAX_FILTER_SCAN_FACTOR: usize = 32;
 
 impl TableEngine {
     pub(crate) fn query_impl(&self, req: &QueryReq) -> Result<QueryResp> {
@@ -351,7 +351,7 @@ fn execute_lsi_query(
     })
 }
 
-fn primary_sk_bounds(
+pub(crate) fn primary_sk_bounds(
     prefix: &[u8],
     sk_cond: Option<&SortKeyCondition>,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
@@ -392,7 +392,7 @@ fn primary_sk_bounds(
     }
 }
 
-fn lsi_sk_bounds(
+pub(crate) fn lsi_sk_bounds(
     prefix: &[u8],
     sk_cond: Option<&SortKeyCondition>,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
@@ -434,7 +434,7 @@ fn lsi_sk_bounds(
     }
 }
 
-fn pk_segment(pk_ord: &[u8], total_segments: u32) -> u32 {
+pub(crate) fn pk_segment(pk_ord: &[u8], total_segments: u32) -> u32 {
     let digest = blake3::hash(pk_ord);
     let bytes = digest.as_bytes();
     let val = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);

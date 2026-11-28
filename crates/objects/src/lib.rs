@@ -1,10 +1,20 @@
 //! Gateway object operations backed by the same persistent inode tree as NFS.
+pub mod branch;
+mod branch_codec;
 mod listing;
 mod path;
 mod read;
 mod write;
 
-use contracts::{BlobPort, NamespacePort, ObjectPublication, ObjectService};
+pub use branch::{
+    BRANCH_ENVELOPE_PREFIX, BranchedObjectService, MAX_INLINE_BRANCH_OBJECT_BYTES,
+    ObjectBranchStore, ObjectBranchView, ScopedBranchObjects, SyncBlobPort, SyncNamespacePort,
+    decode_branch_object_key, encode_branch_object_key, is_main_latest_selector,
+};
+
+use contracts::{
+    BlobPort, NamespacePort, ObjectPublication, ObjectService, branch::BranchSelector,
+};
 use filesystem::{
     FileSystem,
     model::{Attributes, Kind},
@@ -22,6 +32,7 @@ pub struct FileObjects<M, B> {
     pub(crate) filesystem: Arc<FileSystem<M, B>>,
     pub(crate) dataset: DatasetId,
     pub(crate) export_id: [u8; 16],
+    pub(crate) branch_store: Option<Arc<dyn ObjectBranchStore>>,
 }
 
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B> {
@@ -32,7 +43,18 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
             filesystem,
             dataset,
             export_id,
+            branch_store: None,
         })
+    }
+
+    /// Attach an [`ObjectBranchStore`] enabling zero-copy COW branch and `as_of` operations.
+    pub fn with_branch_store(mut self, branch_store: Arc<dyn ObjectBranchStore>) -> Self {
+        self.branch_store = Some(branch_store);
+        self
+    }
+
+    pub fn branch_store(&self) -> Option<&Arc<dyn ObjectBranchStore>> {
+        self.branch_store.as_ref()
     }
 
     pub fn dataset_id(&self) -> DatasetId {
@@ -174,6 +196,99 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         self.filesystem
             .rename(source_parent, source_name, target_parent, target_name)
             .map_err(map_error)
+    }
+}
+
+impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'static>
+    FileObjects<M, B>
+{
+    fn branch_service(self: &Arc<Self>) -> Result<BranchedObjectService> {
+        let store = self.branch_store.as_ref().ok_or_else(|| {
+            Error::InvalidArgument("FileObjects has no ObjectBranchStore attached")
+        })?;
+        Ok(BranchedObjectService::new(
+            Arc::clone(self) as Arc<dyn ObjectService>,
+            Arc::clone(store),
+        ))
+    }
+
+    pub fn head_object_branch(
+        self: &Arc<Self>,
+        dataset: DatasetId,
+        key: &str,
+        selector: Option<&BranchSelector>,
+    ) -> Result<ObjectInfo> {
+        if is_main_latest_selector(selector) {
+            return self.head_object(dataset, key);
+        }
+        self.branch_service()?
+            .head_object_branch(dataset, key, selector)
+    }
+
+    pub fn put_object_branch(
+        self: &Arc<Self>,
+        dataset: DatasetId,
+        key: &str,
+        input: &mut dyn Read,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+        selector: Option<&BranchSelector>,
+    ) -> Result<ObjectInfo> {
+        if is_main_latest_selector(selector) {
+            return self.put_object(dataset, key, input, condition, application_metadata);
+        }
+        self.branch_service()?.put_object_branch(
+            dataset,
+            key,
+            input,
+            condition,
+            application_metadata,
+            selector,
+        )
+    }
+
+    pub fn get_range_branch(
+        self: &Arc<Self>,
+        object: &ObjectInfo,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+        selector: Option<&BranchSelector>,
+    ) -> Result<()> {
+        if is_main_latest_selector(selector) {
+            return self.get_range(object, offset, length, output);
+        }
+        self.branch_service()?
+            .get_range_branch(object, offset, length, output, selector)
+    }
+
+    pub fn delete_object_branch(
+        self: &Arc<Self>,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+        selector: Option<&BranchSelector>,
+    ) -> Result<()> {
+        if is_main_latest_selector(selector) {
+            return self.delete_object(dataset, key, condition);
+        }
+        self.branch_service()?
+            .delete_object_branch(dataset, key, condition, selector)
+    }
+
+    pub fn list_objects_branch(
+        self: &Arc<Self>,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        selector: Option<&BranchSelector>,
+    ) -> Result<ObjectPage> {
+        if is_main_latest_selector(selector) {
+            return self.list_objects(dataset, prefix, after, limit);
+        }
+        self.branch_service()?
+            .list_objects_branch(dataset, prefix, after, limit, selector)
     }
 }
 

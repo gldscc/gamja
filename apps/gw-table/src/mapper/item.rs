@@ -24,6 +24,7 @@ pub(super) fn handle_put_item(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "PutItem")?;
     let schema = executor.resolve_schema(require_table_name(body)?)?;
     let item_val = obj
@@ -44,7 +45,12 @@ pub(super) fn handle_put_item(
         condition: parse_opt_condition(obj)?,
         return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
-    let resp = exec_for_key(executor, schema.id, &pk_bytes, |port| port.put_item(&req))?;
+    let resp = match &branch_ctx {
+        Some(ctx) => {
+            crate::branch::ensure_branch_port(executor.branch_port())?.put_item_branch(&req, ctx)?
+        }
+        None => exec_for_key(executor, schema.id, &pk_bytes, |port| port.put_item(&req))?,
+    };
     Ok(encode_attributes_resp(resp.attributes.as_ref()))
 }
 
@@ -53,6 +59,7 @@ pub(super) fn handle_get_item(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "GetItem")?;
     let schema = executor.resolve_schema(require_table_name(body)?)?;
     let key = decode_key(
@@ -80,7 +87,12 @@ pub(super) fn handle_get_item(
         projection_expr: opt_str(obj, "ProjectionExpression"),
         expr_attr_names: decode_attr_names(obj.get("ExpressionAttributeNames"))?,
     };
-    let resp = exec_for_key(executor, schema.id, &pk_bytes, |port| port.get_item(&req))?;
+    let resp = match &branch_ctx {
+        Some(ctx) => {
+            crate::branch::ensure_branch_port(executor.branch_port())?.get_item_branch(&req, ctx)?
+        }
+        None => exec_for_key(executor, schema.id, &pk_bytes, |port| port.get_item(&req))?,
+    };
     let mut out = Map::new();
     if let Some(item) = resp.item {
         out.insert("Item".into(), Value::Object(encode_item(&item)));
@@ -93,6 +105,7 @@ pub(super) fn handle_update_item(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "UpdateItem")?;
     let schema = executor.resolve_schema(require_table_name(body)?)?;
     let key = decode_key(
@@ -140,9 +153,13 @@ pub(super) fn handle_update_item(
         condition,
         return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
-    let resp = exec_for_key(executor, schema.id, &pk_bytes, |port| {
-        port.update_item(&req)
-    })?;
+    let resp = match &branch_ctx {
+        Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
+            .update_item_branch(&req, ctx)?,
+        None => exec_for_key(executor, schema.id, &pk_bytes, |port| {
+            port.update_item(&req)
+        })?,
+    };
     Ok(encode_attributes_resp(resp.attributes.as_ref()))
 }
 
@@ -151,6 +168,7 @@ pub(super) fn handle_delete_item(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "DeleteItem")?;
     let schema = executor.resolve_schema(require_table_name(body)?)?;
     let key = decode_key(
@@ -168,9 +186,13 @@ pub(super) fn handle_delete_item(
         condition: parse_opt_condition(obj)?,
         return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
-    let resp = exec_for_key(executor, schema.id, &pk_bytes, |port| {
-        port.delete_item(&req)
-    })?;
+    let resp = match &branch_ctx {
+        Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
+            .delete_item_branch(&req, ctx)?,
+        None => exec_for_key(executor, schema.id, &pk_bytes, |port| {
+            port.delete_item(&req)
+        })?,
+    };
     Ok(encode_attributes_resp(resp.attributes.as_ref()))
 }
 
@@ -179,6 +201,7 @@ pub(super) fn handle_query(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "Query")?;
     let schema = executor.resolve_schema(require_table_name(body)?)?;
     let index_name = opt_str(obj, "IndexName");
@@ -243,12 +266,19 @@ pub(super) fn handle_query(
         exclusive_start_key,
     };
 
-    let resp = match extract_query_pk_bytes(&req, &schema) {
-        Some(pk_bytes) => exec_for_key(executor, schema.id, &pk_bytes, |port| port.query(&req))?,
-        None => executor
-            .primary_port()?
-            .query(&req)
-            .map_err(DynamoErrorMapper::from_model_error)?,
+    let resp = match &branch_ctx {
+        Some(ctx) => {
+            crate::branch::ensure_branch_port(executor.branch_port())?.query_branch(&req, ctx)?
+        }
+        None => match extract_query_pk_bytes(&req, &schema) {
+            Some(pk_bytes) => {
+                exec_for_key(executor, schema.id, &pk_bytes, |port| port.query(&req))?
+            }
+            None => executor
+                .primary_port()?
+                .query(&req)
+                .map_err(DynamoErrorMapper::from_model_error)?,
+        },
     };
 
     let items: Vec<Value> = resp

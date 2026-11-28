@@ -1,0 +1,255 @@
+//! Console HTTP & local `BranchStore` backend helpers for `gamja branch`.
+
+use crate::{
+    ArgCursor,
+    http_client::{console_login, http_post_json, http_request, origin_of},
+};
+use model::{Error, Result};
+use pool::branch::BranchStore;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    env,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use volume::{Limits, Store, device::Group};
+
+const MAX_CONFIG_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct LocalDevicesConfig {
+    #[serde(default)]
+    devices: Vec<PathBuf>,
+}
+
+pub(crate) enum BranchBackend {
+    Local(BranchStore),
+    Console {
+        origin: String,
+        prefix: &'static str,
+        cookie: Option<String>,
+        csrf: Option<String>,
+    },
+}
+
+pub(crate) struct BackendFlags {
+    pub config_path: Option<PathBuf>,
+    pub image_path: Option<PathBuf>,
+    pub console_url: Option<String>,
+    pub user_space: bool,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub cookie: Option<String>,
+    pub csrf: Option<String>,
+    pub json_flag: bool,
+}
+
+impl BackendFlags {
+    pub(crate) fn from_console(console_url: Option<String>) -> Self {
+        Self {
+            config_path: None,
+            image_path: None,
+            console_url,
+            user_space: false,
+            username: env_non_empty("GAMJA_CONSOLE_USER"),
+            password: env_non_empty("GAMJA_CONSOLE_PASSWORD"),
+            cookie: env_non_empty("GAMJA_CONSOLE_COOKIE"),
+            csrf: env_non_empty("GAMJA_CONSOLE_CSRF"),
+            json_flag: false,
+        }
+    }
+
+    pub(crate) fn consume_common(
+        &mut self,
+        flag: &str,
+        cursor: &mut ArgCursor<'_>,
+    ) -> Result<bool> {
+        match flag {
+            "--config" => {
+                self.config_path = Some(cursor.next_path("--config requires a storage.toml path")?);
+                Ok(true)
+            }
+            "--image" => {
+                self.image_path = Some(cursor.next_path("--image requires a volume image path")?);
+                Ok(true)
+            }
+            "--console" | "--console-url" => {
+                self.console_url = Some(cursor.next_string("--console requires an http:// URL")?);
+                Ok(true)
+            }
+            "--user-space" => {
+                self.user_space = true;
+                Ok(true)
+            }
+            "--username" => {
+                self.username = Some(cursor.next_string("--username requires a user")?);
+                Ok(true)
+            }
+            "--password" => {
+                self.password = Some(cursor.next_string("--password requires a password")?);
+                Ok(true)
+            }
+            "--cookie" => {
+                self.cookie = Some(cursor.next_string("--cookie requires a cookie header")?);
+                Ok(true)
+            }
+            "--csrf" => {
+                self.csrf = Some(cursor.next_string("--csrf requires a CSRF token")?);
+                Ok(true)
+            }
+            "--json" => {
+                self.json_flag = true;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn open_backend(&self) -> Result<BranchBackend> {
+        if let Some(img) = &self.image_path {
+            let group = Group::open(std::slice::from_ref(img))?;
+            let store = Arc::new(Store::new(group, Limits::default())?);
+            return Ok(BranchBackend::Local(BranchStore::new(store)));
+        }
+        if let Some(cfg_path) = &self.config_path {
+            let devices = read_devices_from_toml(cfg_path)?;
+            let group = Group::open(&devices)?;
+            let store = Arc::new(Store::new(group, Limits::default())?);
+            return Ok(BranchBackend::Local(BranchStore::new(store)));
+        }
+        let Some(console) = &self.console_url else {
+            return Err(Error::InvalidArgument(
+                "branch command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
+            ));
+        };
+        let origin = origin_of(console)?;
+        let mut cookie = self.cookie.clone();
+        let mut csrf = self.csrf.clone();
+        if cookie.is_none()
+            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_deref())
+        {
+            let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
+            cookie = sess.cookie;
+            if csrf.is_none() {
+                csrf = sess.csrf_token;
+            }
+        }
+        let prefix = if self.user_space {
+            "/console/api/user/branches"
+        } else {
+            "/console/api/admin/branches"
+        };
+        Ok(BranchBackend::Console {
+            origin,
+            prefix,
+            cookie,
+            csrf,
+        })
+    }
+}
+
+pub(crate) fn console_get(
+    origin: &str,
+    path: &str,
+    cookie: Option<&str>,
+    csrf: Option<&str>,
+) -> Result<Value> {
+    let url = format!("{origin}{path}");
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(c) = cookie {
+        headers.push(("Cookie", c));
+    }
+    if let Some(t) = csrf {
+        headers.push(("X-CSRF-Token", t));
+    }
+    let resp = http_request("GET", &url, &headers, &[], Duration::from_secs(10))?;
+    parse_console_http_reply(resp.status, &resp.body)
+}
+
+pub(crate) fn console_post<T: Serialize>(
+    origin: &str,
+    path: &str,
+    cookie: Option<&str>,
+    csrf: Option<&str>,
+    payload: &T,
+) -> Result<Value> {
+    let url = format!("{origin}{path}");
+    let mut headers: Vec<(&str, &str)> = vec![("Origin", origin)];
+    if let Some(c) = cookie {
+        headers.push(("Cookie", c));
+    }
+    if let Some(t) = csrf {
+        headers.push(("X-CSRF-Token", t));
+    }
+    let resp = http_post_json(&url, &headers, payload, Duration::from_secs(10))?;
+    parse_console_http_reply(resp.status, &resp.body)
+}
+
+fn parse_console_http_reply(status: u16, body: &[u8]) -> Result<Value> {
+    match status {
+        200..=299 => serde_json::from_slice(body)
+            .map_err(|_| Error::Corruption("invalid console branch JSON reply".into())),
+        401 | 403 => Err(Error::Unauthorized),
+        404 => Err(Error::NotFound),
+        409 => Err(Error::Conflict(String::from_utf8_lossy(body).into_owned())),
+        400 => Err(Error::InvalidArgument(
+            "console rejected invalid branch request",
+        )),
+        _ => Err(Error::Backend(Box::new(std::io::Error::other(format!(
+            "console returned HTTP {status}: {}",
+            String::from_utf8_lossy(body)
+        ))))),
+    }
+}
+
+fn read_devices_from_toml(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut raw = Vec::new();
+    File::open(path)?
+        .take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_CONFIG_BYTES {
+        return Err(Error::InvalidArgument(
+            "storage configuration exceeds 256 KiB",
+        ));
+    }
+    let txt = std::str::from_utf8(&raw)
+        .map_err(|_| Error::InvalidArgument("storage configuration must be UTF-8"))?;
+    let cfg: LocalDevicesConfig = toml::from_str(txt)
+        .map_err(|_| Error::InvalidArgument("invalid storage TOML configuration"))?;
+    if cfg.devices.is_empty() {
+        return Err(Error::InvalidArgument(
+            "storage configuration has no devices",
+        ));
+    }
+    let canonical = path.canonicalize()?;
+    let base = canonical.parent().unwrap_or(Path::new("/"));
+    Ok(cfg
+        .devices
+        .into_iter()
+        .map(|d| if d.is_absolute() { d } else { base.join(d) })
+        .collect())
+}
+
+pub(crate) fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}

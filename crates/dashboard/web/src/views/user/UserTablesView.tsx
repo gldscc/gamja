@@ -10,6 +10,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
+import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { useToast } from '@/components/shared/ToastProvider';
 import {
@@ -244,6 +245,8 @@ export function UserTablesView({
 
   // Selected table Items tab state
   const [activeTab, setActiveTab] = React.useState<'items' | 'vector'>('items');
+  const [selectedBranch, setSelectedBranch] = React.useState('main');
+  const [asOfInput, setAsOfInput] = React.useState('');
   const [itemMode, setItemMode] = React.useState<'scan' | 'query' | 'get'>('scan');
   const [queryPk, setQueryPk] = React.useState('');
   const [querySk, setQuerySk] = React.useState('');
@@ -313,6 +316,16 @@ export function UserTablesView({
     [tables, selectedTableName],
   );
 
+  const branchRequestOptions = React.useMemo(() => {
+    const asOfMs = parseAsOfMs(asOfInput);
+    const hasBranch = Boolean(selectedBranch && selectedBranch !== 'main');
+    if (!hasBranch && !asOfMs) return undefined;
+    return {
+      ...(hasBranch ? { branchName: selectedBranch } : {}),
+      ...(asOfMs ? { asOfMs } : {}),
+    };
+  }, [selectedBranch, asOfInput]);
+
   const loadItems = React.useCallback(
     async (tableName: string, mode: 'scan' | 'query' | 'get', pk: string, sk: string) => {
       setItemsLoading(true);
@@ -326,6 +339,7 @@ export function UserTablesView({
             limit: 100,
           },
           csrfToken,
+          branchRequestOptions,
         );
         setItems(res.items ?? []);
         setItemPage(1);
@@ -338,8 +352,13 @@ export function UserTablesView({
         setItemsLoading(false);
       }
     },
-    [csrfToken, toast],
+    [csrfToken, toast, branchRequestOptions],
   );
+
+  React.useEffect(() => {
+    setSelectedBranch('main');
+    setAsOfInput('');
+  }, [selectedTableName]);
 
   React.useEffect(() => {
     if (!activeTable) {
@@ -463,7 +482,7 @@ export function UserTablesView({
     setBusy(true);
     try {
       if (itemEditorMode === 'put') {
-        await putUserTableItem(activeTable.name, parsed, csrfToken);
+        await putUserTableItem(activeTable.name, parsed, csrfToken, branchRequestOptions);
         toast('Item saved.', 'success');
       } else {
         await updateUserTableItem(
@@ -471,6 +490,7 @@ export function UserTablesView({
           editingKey ?? extractItemKey(parsed, activeTable),
           parsed,
           csrfToken,
+          branchRequestOptions,
         );
         toast('Item updated.', 'success');
       }
@@ -491,6 +511,7 @@ export function UserTablesView({
         activeTable.name,
         extractItemKey(deleteItemTarget, activeTable),
         csrfToken,
+        branchRequestOptions,
       );
       toast('Item deleted.', 'success');
       setDeleteItemTarget(null);
@@ -528,6 +549,7 @@ export function UserTablesView({
             include_item: true,
           },
           csrfToken,
+          branchRequestOptions,
         );
         setVecResult(resp);
       } else {
@@ -548,6 +570,7 @@ export function UserTablesView({
             include_item: true,
           },
           csrfToken,
+          branchRequestOptions,
         );
         setVecResult(resp);
       }
@@ -968,6 +991,16 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
           <span>{t('nav.refresh', undefined, locale)}</span>
         </Button>
       </div>
+
+      <BranchTimeTravelBar
+        csrfToken={csrfToken}
+        locale={locale}
+        scope={{ kind: 'table', target: activeTable.name }}
+        selectedBranch={selectedBranch}
+        onSelectBranch={setSelectedBranch}
+        asOfInput={asOfInput}
+        onAsOfInputChange={setAsOfInput}
+      />
 
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'items' | 'vector')}>
         <TabsList>

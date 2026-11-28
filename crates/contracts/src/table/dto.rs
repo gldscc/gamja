@@ -468,3 +468,22 @@ impl AckCdcReq {
         self.partition_id.validate()
     }
 }
+
+/// Optional branch & point-in-time selector wrapping a table RPC request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableBranchContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<u64>,
+}
+
+/// Branch-qualified table request envelope preserving backward-compatible inner codecs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableBranchRequest<T> {
+    pub request: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<u64>,
+}

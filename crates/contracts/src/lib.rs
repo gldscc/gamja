@@ -8,6 +8,7 @@ use std::{
 pub mod admission;
 pub mod agent;
 pub mod block;
+pub mod branch;
 pub mod containers;
 pub mod controller;
 pub mod events;
@@ -27,6 +28,11 @@ pub mod state;
 pub mod table;
 pub mod uploads;
 pub mod usage;
+pub use branch::{
+    AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
+    BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
+    MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+};
 pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 
 use model::{

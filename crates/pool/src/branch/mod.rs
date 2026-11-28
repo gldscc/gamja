@@ -1,0 +1,19 @@
+#![forbid(unsafe_code)]
+//! Zero-copy COW data branching, `as_of` time-travel, `O(|delta|)` diff, atomic merge,
+//! and online GC pin integration over `volume::Store`.
+
+mod catalog;
+mod diff_merge;
+mod gc_roots;
+pub mod keys;
+mod overlay;
+
+#[cfg(test)]
+mod tests;
+
+pub use catalog::BranchStore;
+pub use gc_roots::{
+    active_pin_count, max_active_pin_generation, overlay_entry_count,
+    visit_branch_block_references, visit_branch_live_extents, visit_branch_live_receipts,
+};
+pub use overlay::{BranchOverlayView, BranchView, MAX_BRANCH_DEPTH};

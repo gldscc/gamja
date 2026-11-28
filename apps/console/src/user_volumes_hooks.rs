@@ -351,7 +351,7 @@ impl UserOpsService {
         Ok(map.into_values().collect())
     }
 
-    fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>> {
+    pub(crate) fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>> {
         if let Some(state) = &self.state
             && let Ok(Some(raw)) = state.load(&format!("cu/volumes/{volume_id}"))
             && let Ok(rec) = serde_json::from_slice::<StoredVolumeRecord>(&raw)
