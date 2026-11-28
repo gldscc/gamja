@@ -295,8 +295,16 @@ fn score_dense_prefilter_exact(
         let mut targets: Vec<(PostingListId, usize, VectorRecordId)> =
             Vec::with_capacity(spfresh_pending.len());
         let mut target_doc_ids: Vec<u64> = Vec::with_capacity(spfresh_pending.len());
+        let mut match_scratch = GroupMatchScratch::default();
 
-        for &(doc_u64, list_id, record_id) in &spfresh_pending {
+        let mut group_start = 0;
+        while group_start < spfresh_pending.len() {
+            let list_id = spfresh_pending[group_start].1;
+            let mut group_end = group_start + 1;
+            while group_end < spfresh_pending.len() && spfresh_pending[group_end].1 == list_id {
+                group_end += 1;
+            }
+            let group = &spfresh_pending[group_start..group_end];
             let list = engine.load_search_list_meta(
                 snap,
                 cached,
@@ -305,10 +313,14 @@ fn score_dense_prefilter_exact(
                 list_id,
                 &mut loaded_meta,
             )?;
-            if let Some(slot) = list.record_ids.iter().position(|&id| id == record_id) {
-                targets.push((list_id, slot, record_id));
-                target_doc_ids.push(doc_u64);
-            }
+            match_list_group_candidates(
+                group,
+                &list.record_ids,
+                &mut match_scratch,
+                &mut targets,
+                &mut target_doc_ids,
+            );
+            group_start = group_end;
         }
 
         if !targets.is_empty() {
@@ -323,6 +335,67 @@ fn score_dense_prefilter_exact(
     scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     scored.truncate(cap);
     Ok(scored)
+}
+
+#[derive(Default)]
+struct GroupMatchScratch {
+    head: HashMap<VectorRecordId, usize>,
+    next_same: Vec<usize>,
+    slots: Vec<usize>,
+}
+
+const GROUP_LINEAR_MATCH_THRESHOLD: usize = 4;
+
+fn match_list_group_candidates(
+    group: &[(u64, PostingListId, VectorRecordId)],
+    list_record_ids: &[VectorRecordId],
+    scratch: &mut GroupMatchScratch,
+    targets: &mut Vec<(PostingListId, usize, VectorRecordId)>,
+    target_doc_ids: &mut Vec<u64>,
+) {
+    if group.len() < GROUP_LINEAR_MATCH_THRESHOLD {
+        for &(doc_u64, list_id, record_id) in group {
+            if let Some(slot) = list_record_ids.iter().position(|&id| id == record_id) {
+                targets.push((list_id, slot, record_id));
+                target_doc_ids.push(doc_u64);
+            }
+        }
+        return;
+    }
+
+    scratch.head.clear();
+    scratch.head.reserve(group.len());
+    scratch.next_same.clear();
+    scratch.next_same.resize(group.len(), usize::MAX);
+    scratch.slots.clear();
+    scratch.slots.resize(group.len(), usize::MAX);
+
+    for (idx, &(_, _, record_id)) in group.iter().enumerate() {
+        if let Some(prev_head) = scratch.head.insert(record_id, idx) {
+            scratch.next_same[idx] = prev_head;
+        }
+    }
+
+    let mut remaining = scratch.head.len();
+    for (slot, &rid) in list_record_ids.iter().enumerate() {
+        if let Some(mut idx) = scratch.head.remove(&rid) {
+            while idx != usize::MAX {
+                scratch.slots[idx] = slot;
+                idx = scratch.next_same[idx];
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+
+    for (&(doc_u64, list_id, record_id), &slot) in group.iter().zip(scratch.slots.iter()) {
+        if slot != usize::MAX {
+            targets.push((list_id, slot, record_id));
+            target_doc_ids.push(doc_u64);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,4 +500,118 @@ fn run_multivec_branch(
         }
     };
     Ok((hits, mv_cached.index.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_linear_match(
+        pending: &[(u64, PostingListId, VectorRecordId)],
+        lists: &HashMap<PostingListId, Vec<VectorRecordId>>,
+    ) -> (Vec<(PostingListId, usize, VectorRecordId)>, Vec<u64>) {
+        let mut targets = Vec::new();
+        let mut doc_ids = Vec::new();
+        for &(doc_u64, list_id, record_id) in pending {
+            if let Some(record_ids) = lists.get(&list_id)
+                && let Some(slot) = record_ids.iter().position(|&id| id == record_id)
+            {
+                targets.push((list_id, slot, record_id));
+                doc_ids.push(doc_u64);
+            }
+        }
+        (targets, doc_ids)
+    }
+
+    fn grouped_match(
+        pending: &[(u64, PostingListId, VectorRecordId)],
+        lists: &HashMap<PostingListId, Vec<VectorRecordId>>,
+    ) -> (Vec<(PostingListId, usize, VectorRecordId)>, Vec<u64>) {
+        let mut sorted = pending.to_vec();
+        sorted.sort_unstable_by_key(|&(_, list_id, _)| list_id);
+
+        let mut targets = Vec::new();
+        let mut doc_ids = Vec::new();
+        let mut scratch = GroupMatchScratch::default();
+        let mut start = 0;
+        while start < sorted.len() {
+            let list_id = sorted[start].1;
+            let mut end = start + 1;
+            while end < sorted.len() && sorted[end].1 == list_id {
+                end += 1;
+            }
+            if let Some(record_ids) = lists.get(&list_id) {
+                match_list_group_candidates(
+                    &sorted[start..end],
+                    record_ids,
+                    &mut scratch,
+                    &mut targets,
+                    &mut doc_ids,
+                );
+            }
+            start = end;
+        }
+        (targets, doc_ids)
+    }
+
+    #[test]
+    fn grouped_candidate_matching_matches_reference_linear() {
+        let mut lists: HashMap<PostingListId, Vec<VectorRecordId>> = HashMap::new();
+        // List 1: unsorted with a duplicate record_id (102) to verify first-slot tie-breaking.
+        lists.insert(1, vec![109, 102, 105, 100, 107, 102, 101, 108, 103, 104]);
+        // List 2: 3 candidates (< 4 threshold).
+        lists.insert(2, vec![204, 201, 203, 202, 200]);
+        // List 3: exactly 4 candidates (== 4 threshold) with missing IDs.
+        lists.insert(3, vec![305, 302, 304, 301]);
+        // List 4: empty list.
+        lists.insert(4, Vec::new());
+        // List 5: large list (100 entries) with 12 candidates including duplicates in group.
+        let list5: Vec<VectorRecordId> = (0..100).rev().map(|i| 5000 + i * 3).collect();
+        lists.insert(5, list5);
+
+        let mut pending = vec![
+            // List 1: 6 candidates (>= 4), includes duplicate 102 and missing 999.
+            (10, 1, 102),
+            (11, 1, 999),
+            (12, 1, 104),
+            (13, 1, 109),
+            (14, 1, 102),
+            (15, 1, 100),
+            // List 2: 2 candidates (< 4).
+            (20, 2, 203),
+            (21, 2, 299),
+            // List 3: 4 candidates (== 4).
+            (30, 3, 301),
+            (31, 3, 399),
+            (32, 3, 305),
+            (33, 3, 302),
+            // List 4: 5 candidates on empty list.
+            (40, 4, 400),
+            (41, 4, 401),
+            (42, 4, 402),
+            (43, 4, 403),
+            (44, 4, 404),
+        ];
+        for i in 0..12u64 {
+            let rid = if i % 4 == 0 { 5000 + 30 } else { 5000 + i * 21 };
+            pending.push((50 + i, 5, rid));
+        }
+
+        // Compare against reference linear scan on the exact same sorted order.
+        let mut sorted = pending.clone();
+        sorted.sort_unstable_by_key(|&(_, list_id, _)| list_id);
+
+        let expected = reference_linear_match(&sorted, &lists);
+        let actual = grouped_match(&pending, &lists);
+        assert_eq!(actual, expected);
+        assert!(!actual.0.is_empty());
+        // Verify duplicate record_id 102 in list 1 always picked slot 1 (first occurrence).
+        let list1_102_slots: Vec<usize> = actual
+            .0
+            .iter()
+            .filter(|&&(lid, _, rid)| lid == 1 && rid == 102)
+            .map(|&(_, slot, _)| slot)
+            .collect();
+        assert_eq!(list1_102_slots, vec![1, 1]);
+    }
 }

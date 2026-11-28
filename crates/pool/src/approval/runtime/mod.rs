@@ -34,10 +34,10 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 use volume::{
@@ -152,13 +152,69 @@ pub(super) enum QuorumMode {
     Primary(Arc<crate::replication::QuorumCoordinator>),
 }
 
+#[derive(Default)]
+struct CheckpointSync {
+    in_flight: usize,
+    epoch: u64,
+}
+
 /// The server supplies its bounded mutation workers and checkpoint worker.
 pub struct Runtime {
     pub(crate) bound: SharedPool<Job, SLOTS>,
     checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
     checkpoint_wakeup: Condvar,
+    checkpoint_sync: Mutex<CheckpointSync>,
+    checkpoint_done: Condvar,
     quorum: OrderedRwLock<QUORUM_LOCK_LEVEL, QuorumMode>,
     fenced: AtomicBool,
+}
+
+struct CheckpointInFlight<'a> {
+    runtime: &'a Runtime,
+    entered: bool,
+    contended_busy: bool,
+}
+
+impl<'a> CheckpointInFlight<'a> {
+    fn enter(runtime: &'a Runtime) -> Self {
+        let Ok(mut state) = runtime.checkpoint_sync.lock() else {
+            runtime.fenced.store(true, Ordering::Release);
+            runtime.checkpoint_done.notify_all();
+            return Self {
+                runtime,
+                entered: false,
+                contended_busy: false,
+            };
+        };
+        state.in_flight += 1;
+        Self {
+            runtime,
+            entered: true,
+            contended_busy: false,
+        }
+    }
+
+    fn mark_contended_busy(&mut self) {
+        self.contended_busy = true;
+    }
+}
+
+impl Drop for CheckpointInFlight<'_> {
+    fn drop(&mut self) {
+        if !self.entered {
+            return;
+        }
+        let Ok(mut state) = self.runtime.checkpoint_sync.lock() else {
+            self.runtime.fenced.store(true, Ordering::Release);
+            self.runtime.checkpoint_done.notify_all();
+            return;
+        };
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if !self.contended_busy {
+            state.epoch = state.epoch.wrapping_add(1);
+            self.runtime.checkpoint_done.notify_all();
+        }
+    }
 }
 
 impl Runtime {
@@ -180,6 +236,8 @@ impl Runtime {
             bound,
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             checkpoint_wakeup: Condvar::new(),
+            checkpoint_sync: Mutex::new(CheckpointSync::default()),
+            checkpoint_done: Condvar::new(),
             quorum: OrderedRwLock::new(QuorumMode::Standalone),
             fenced: AtomicBool::new(false),
         });
@@ -228,6 +286,7 @@ impl Runtime {
                         ))
                     }
                 })?;
+        self.notify_checkpoint_progress();
         self.maybe_notify_checkpoint();
         Ok(published.len())
     }
@@ -262,6 +321,7 @@ impl Runtime {
     }
 
     pub fn notify_checkpoint(&self) {
+        self.notify_checkpoint_progress();
         let Ok(mut wake) = self.checkpoint_signal.lock() else {
             self.fenced.store(true, Ordering::Release);
             self.checkpoint_wakeup.notify_all();
@@ -269,6 +329,58 @@ impl Runtime {
         };
         *wake = true;
         self.checkpoint_wakeup.notify_all();
+    }
+
+    fn notify_checkpoint_progress(&self) {
+        let Ok(mut state) = self.checkpoint_sync.lock() else {
+            self.fenced.store(true, Ordering::Release);
+            self.checkpoint_done.notify_all();
+            return;
+        };
+        state.epoch = state.epoch.wrapping_add(1);
+        self.checkpoint_done.notify_all();
+    }
+
+    fn checkpoint_epoch(&self) -> Result<u64> {
+        let state = self
+            .checkpoint_sync
+            .lock()
+            .map_err(|_| self.fence_poisoned("approval checkpoint sync mutex poisoned"))?;
+        Ok(state.epoch)
+    }
+
+    fn wait_checkpoint_progress(
+        &self,
+        observed_epoch: u64,
+        step: Duration,
+        deadline: Instant,
+    ) -> Result<()> {
+        let step_deadline = deadline.min(Instant::now() + step);
+        let mut state = self
+            .checkpoint_sync
+            .lock()
+            .map_err(|_| self.fence_poisoned("approval checkpoint sync mutex poisoned"))?;
+        loop {
+            if state.epoch != observed_epoch {
+                return Ok(());
+            }
+            let target = if state.in_flight > 0 {
+                deadline
+            } else {
+                step_deadline
+            };
+            let Some(wait_for) = target.checked_duration_since(Instant::now()) else {
+                return Ok(());
+            };
+            if wait_for.is_zero() {
+                return Ok(());
+            }
+            let (next_state, _) = self
+                .checkpoint_done
+                .wait_timeout(state, wait_for)
+                .map_err(|_| self.fence_poisoned("approval checkpoint sync mutex poisoned"))?;
+            state = next_state;
+        }
     }
 
     pub fn wait_checkpoint(&self, timeout: Duration) -> bool {
@@ -339,11 +451,18 @@ impl Runtime {
         mut has_pending: impl FnMut() -> Result<bool>,
         max_records: Option<usize>,
     ) -> Result<()> {
-        const MAX_BUSY_RETRIES: usize = 2000;
-        const MAX_EMPTY_RETRIES: usize = 50;
+        const MAX_BUSY_WAIT: Duration = Duration::from_secs(2);
+        const MAX_EMPTY_WAIT: Duration = Duration::from_millis(50);
+        const CONTENTION_BACKOFF: [Duration; 4] = [
+            Duration::from_micros(100),
+            Duration::from_micros(250),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+        ];
         let batch = self.checkpoint_batch_limit();
-        let mut busy_retries = 0usize;
-        let mut empty_retries = 0usize;
+        let mut busy_deadline: Option<Instant> = None;
+        let mut empty_deadline: Option<Instant> = None;
+        let mut backoff_idx = 0usize;
         let mut settled = 0usize;
         while has_pending()? {
             if max_records.is_some_and(|limit| settled >= limit) {
@@ -353,34 +472,60 @@ impl Runtime {
             if self.bound.pool.store.is_draining() {
                 return Err(Error::ResourceExhausted("raw store is draining".into()));
             }
+            let observed_epoch = self.checkpoint_epoch()?;
             match self.checkpoint(batch) {
                 Ok(0) => {
-                    empty_retries += 1;
-                    if empty_retries > MAX_EMPTY_RETRIES {
+                    let deadline =
+                        *empty_deadline.get_or_insert_with(|| Instant::now() + MAX_EMPTY_WAIT);
+                    if Instant::now() >= deadline {
                         return Err(Error::Corruption(
                             "pending approval has no checkpointable journal record".into(),
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                    self.backoff_wait(
+                        observed_epoch,
+                        &CONTENTION_BACKOFF,
+                        &mut backoff_idx,
+                        deadline,
+                    )?;
                 }
                 Ok(count) => {
                     settled = settled.saturating_add(count);
-                    busy_retries = 0;
-                    empty_retries = 0;
+                    busy_deadline = None;
+                    empty_deadline = None;
+                    backoff_idx = 0;
                 }
                 Err(Error::ResourceExhausted(message))
                     if is_retryable_checkpoint_contention(&message) =>
                 {
-                    busy_retries += 1;
-                    if busy_retries > MAX_BUSY_RETRIES {
+                    let deadline =
+                        *busy_deadline.get_or_insert_with(|| Instant::now() + MAX_BUSY_WAIT);
+                    if Instant::now() >= deadline {
                         return Err(Error::ResourceExhausted(message));
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                    self.backoff_wait(
+                        observed_epoch,
+                        &CONTENTION_BACKOFF,
+                        &mut backoff_idx,
+                        deadline,
+                    )?;
                 }
                 Err(error) => return Err(error),
             }
         }
         Ok(())
+    }
+
+    fn backoff_wait(
+        &self,
+        observed_epoch: u64,
+        steps: &[Duration],
+        backoff_idx: &mut usize,
+        deadline: Instant,
+    ) -> Result<()> {
+        let step = steps[*backoff_idx];
+        *backoff_idx = (*backoff_idx + 1).min(steps.len() - 1);
+        self.wait_checkpoint_progress(observed_epoch, step, deadline)
     }
 
     pub fn filesystem(&self, dataset: DatasetId, create: bool) -> Result<Arc<Files>> {
@@ -399,9 +544,17 @@ impl Runtime {
     }
 
     pub fn checkpoint(&self, maximum: usize) -> Result<usize> {
-        io::with_class(Class::Background, || {
+        let mut in_flight = CheckpointInFlight::enter(self);
+        let result = io::with_class(Class::Background, || {
             Ok(self.bound.checkpoint(maximum)?.count())
-        })
+        });
+        if matches!(
+            &result,
+            Err(Error::ResourceExhausted(message)) if message == "approval checkpoint is busy"
+        ) {
+            in_flight.mark_contended_busy();
+        }
+        result
     }
 
     pub fn close_admission(&self) -> Result<()> {

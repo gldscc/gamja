@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
+
 use super::{
     PostingListId, SpfreshConfig, VectorRecordId,
     codec::{decode_posting_list, encode_posting_list},
@@ -184,75 +186,75 @@ impl PostingList {
     /// remains contiguous and valid. Returns `(record_version, pk_hash, raw_f32)` if found.
     pub fn remove_record(&mut self, id: VectorRecordId) -> Option<(u64, u64, Vec<f32>)> {
         let slot = self.record_ids.iter().position(|&rid| rid == id)?;
-        let last = self.record_ids.len() - 1;
         let mut raw_vec = vec![0.0f32; self.dim];
         self.extract_raw_f32(slot, &mut raw_vec).ok()?;
 
         let rec_ver = self.record_versions[slot];
         let pk_hash = self.pk_hashes[slot];
-
-        self.record_ids.swap_remove(slot);
-        self.record_versions.swap_remove(slot);
-        self.pk_hashes.swap_remove(slot);
-
-        let raw_stride = self.raw_encoding.bytes_per_vec(self.dim);
-        if slot != last {
-            self.raw_vecs.copy_within(
-                last * raw_stride..(last + 1) * raw_stride,
-                slot * raw_stride,
-            );
-        }
-        self.raw_vecs.truncate(last * raw_stride);
-
-        match self.quantizer_kind {
-            QuantizerKind::RaBitQ4 => {
-                const META_STRIDE: usize = 16;
-                if slot != last {
-                    self.rabitq4_metas.copy_within(
-                        last * META_STRIDE..(last + 1) * META_STRIDE,
-                        slot * META_STRIDE,
-                    );
-                }
-                self.rabitq4_metas.truncate(last * META_STRIDE);
-
-                let bin_stride = self.binary_code_stride();
-                if bin_stride > 0 {
-                    if slot != last {
-                        self.rabitq1_codes.copy_within(
-                            last * bin_stride..(last + 1) * bin_stride,
-                            slot * bin_stride,
-                        );
-                    }
-                    self.rabitq1_codes.truncate(last * bin_stride);
-                }
-
-                self.swap_fastscan_lane(slot, last);
-            }
-            QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
-                let q = make_quantizer(self.quantizer_kind, self.dim);
-                let code_stride = q.code_bytes();
-                let meta_stride = q.meta_bytes();
-                if slot != last {
-                    if code_stride > 0 {
-                        self.std_codes.copy_within(
-                            last * code_stride..(last + 1) * code_stride,
-                            slot * code_stride,
-                        );
-                    }
-                    if meta_stride > 0 {
-                        self.std_metas.copy_within(
-                            last * meta_stride..(last + 1) * meta_stride,
-                            slot * meta_stride,
-                        );
-                    }
-                }
-                self.std_codes.truncate(last * code_stride);
-                self.std_metas.truncate(last * meta_stride);
-            }
-        }
-
-        self.version = self.version.saturating_add(1);
+        self.remove_slot_at(slot);
         Some((rec_ver, pk_hash, raw_vec))
+    }
+
+    /// Removes the record matching `id` without decoding or allocating its raw vector.
+    /// Returns `true` if a matching record was removed.
+    pub fn remove_record_discard(&mut self, id: VectorRecordId) -> bool {
+        let Some(slot) = self.record_ids.iter().position(|&rid| rid == id) else {
+            return false;
+        };
+        self.remove_slot_at(slot);
+        true
+    }
+
+    /// Removes all records matching any ID in `ids` in a single `O(D + L)` swap-repack pass
+    /// without allocating temporary raw vectors. Returns the number of removed records and
+    /// bumps `self.version` once when at least one record is removed.
+    pub fn remove_records_batch(&mut self, ids: &[VectorRecordId]) -> usize {
+        if ids.is_empty() || self.record_ids.is_empty() {
+            return 0;
+        }
+        if ids.len() == 1 {
+            return usize::from(self.remove_record_discard(ids[0]));
+        }
+
+        let targets: HashSet<VectorRecordId> = ids.iter().copied().collect();
+        let strides = self.payload_strides();
+        let is_rabitq4 = self.quantizer_kind == QuantizerKind::RaBitQ4;
+
+        let mut len = self.record_ids.len();
+        let mut i = 0;
+        let mut removed = 0;
+
+        while i < len {
+            if targets.contains(&self.record_ids[i]) {
+                while len > i + 1 && targets.contains(&self.record_ids[len - 1]) {
+                    len -= 1;
+                    removed += 1;
+                    if is_rabitq4 {
+                        self.clear_fastscan_lane(len);
+                    }
+                }
+                if i == len - 1 {
+                    len -= 1;
+                    removed += 1;
+                    if is_rabitq4 {
+                        self.clear_fastscan_lane(len);
+                    }
+                    break;
+                }
+                len -= 1;
+                removed += 1;
+                self.copy_slot(i, len, strides);
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+
+        if removed > 0 {
+            self.truncate_slots(len, strides);
+            self.version = self.version.saturating_add(1);
+        }
+        removed
     }
 
     /// Returns the per-vector byte stride of derived 1-bit sign codes (`0` when not `RaBitQ4`).
@@ -290,41 +292,149 @@ impl PostingList {
         decode_posting_list(bytes)
     }
 
-    fn swap_fastscan_lane(&mut self, slot: usize, last: usize) {
+    fn remove_slot_at(&mut self, slot: usize) {
+        let last = self.record_ids.len() - 1;
+        let strides = self.payload_strides();
+        if slot != last {
+            self.copy_slot(slot, last, strides);
+        } else if self.quantizer_kind == QuantizerKind::RaBitQ4 {
+            self.clear_fastscan_lane(last);
+        }
+        self.truncate_slots(last, strides);
+        self.version = self.version.saturating_add(1);
+    }
+
+    fn payload_strides(&self) -> PayloadStrides {
+        let (std_code, std_meta) = match self.quantizer_kind {
+            QuantizerKind::RaBitQ4 => (0, 0),
+            QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
+                let q = make_quantizer(self.quantizer_kind, self.dim);
+                (q.code_bytes(), q.meta_bytes())
+            }
+        };
+        PayloadStrides {
+            raw: self.raw_encoding.bytes_per_vec(self.dim),
+            bin: self.binary_code_stride(),
+            std_code,
+            std_meta,
+        }
+    }
+
+    fn copy_slot(&mut self, dst: usize, src: usize, strides: PayloadStrides) {
+        self.record_ids[dst] = self.record_ids[src];
+        self.record_versions[dst] = self.record_versions[src];
+        self.pk_hashes[dst] = self.pk_hashes[src];
+
+        if strides.raw > 0 {
+            self.raw_vecs.copy_within(
+                src * strides.raw..(src + 1) * strides.raw,
+                dst * strides.raw,
+            );
+        }
+
+        match self.quantizer_kind {
+            QuantizerKind::RaBitQ4 => {
+                const META_STRIDE: usize = 16;
+                self.rabitq4_metas.copy_within(
+                    src * META_STRIDE..(src + 1) * META_STRIDE,
+                    dst * META_STRIDE,
+                );
+                if strides.bin > 0 {
+                    self.rabitq1_codes.copy_within(
+                        src * strides.bin..(src + 1) * strides.bin,
+                        dst * strides.bin,
+                    );
+                }
+                self.move_fastscan_lane(dst, src);
+            }
+            QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
+                if strides.std_code > 0 {
+                    self.std_codes.copy_within(
+                        src * strides.std_code..(src + 1) * strides.std_code,
+                        dst * strides.std_code,
+                    );
+                }
+                if strides.std_meta > 0 {
+                    self.std_metas.copy_within(
+                        src * strides.std_meta..(src + 1) * strides.std_meta,
+                        dst * strides.std_meta,
+                    );
+                }
+            }
+        }
+    }
+
+    fn truncate_slots(&mut self, new_len: usize, strides: PayloadStrides) {
+        self.record_ids.truncate(new_len);
+        self.record_versions.truncate(new_len);
+        self.pk_hashes.truncate(new_len);
+        self.raw_vecs.truncate(new_len * strides.raw);
+
+        match self.quantizer_kind {
+            QuantizerKind::RaBitQ4 => {
+                const META_STRIDE: usize = 16;
+                self.rabitq4_metas.truncate(new_len * META_STRIDE);
+                if strides.bin > 0 {
+                    self.rabitq1_codes.truncate(new_len * strides.bin);
+                }
+                self.packed_fastscan
+                    .truncate(new_len.div_ceil(FASTSCAN_BLOCK_LANES));
+            }
+            QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
+                self.std_codes.truncate(new_len * strides.std_code);
+                self.std_metas.truncate(new_len * strides.std_meta);
+            }
+        }
+    }
+
+    fn move_fastscan_lane(&mut self, dst: usize, src: usize) {
+        if self.packed_fastscan.is_empty() || dst == src {
+            return;
+        }
+        let dst_block = dst / FASTSCAN_BLOCK_LANES;
+        let dst_lane = dst % FASTSCAN_BLOCK_LANES;
+        let src_block = src / FASTSCAN_BLOCK_LANES;
+        let src_lane = src % FASTSCAN_BLOCK_LANES;
+
+        if src_block == dst_block {
+            for block in self.packed_fastscan[dst_block].as_blocks_mut() {
+                let val = block.0[src_lane];
+                block.0[dst_lane] = val;
+                block.0[src_lane] = 0;
+            }
+        } else {
+            let (lo, hi) = (dst_block.min(src_block), dst_block.max(src_block));
+            let (left, right) = self.packed_fastscan.split_at_mut(hi);
+            let (dst_blocks, src_blocks) = if dst_block < src_block {
+                (left[lo].as_blocks_mut(), right[0].as_blocks_mut())
+            } else {
+                (right[0].as_blocks_mut(), left[lo].as_blocks_mut())
+            };
+            for (d, s) in dst_blocks.iter_mut().zip(src_blocks.iter_mut()) {
+                d.0[dst_lane] = s.0[src_lane];
+                s.0[src_lane] = 0;
+            }
+        }
+    }
+
+    fn clear_fastscan_lane(&mut self, slot: usize) {
         if self.packed_fastscan.is_empty() {
             return;
         }
-        let dst_block = slot / FASTSCAN_BLOCK_LANES;
-        let dst_lane = slot % FASTSCAN_BLOCK_LANES;
-        let src_block = last / FASTSCAN_BLOCK_LANES;
-        let src_lane = last % FASTSCAN_BLOCK_LANES;
-
-        if slot != last {
-            if src_block == dst_block {
-                for block in self.packed_fastscan[dst_block].as_blocks_mut() {
-                    let val = block.0[src_lane];
-                    block.0[dst_lane] = val;
-                    block.0[src_lane] = 0;
-                }
-            } else {
-                let (left, right) = self.packed_fastscan.split_at_mut(src_block);
-                let dst_blocks = left[dst_block].as_blocks_mut();
-                let src_blocks = right[0].as_blocks_mut();
-                for (dst, src) in dst_blocks.iter_mut().zip(src_blocks.iter_mut()) {
-                    dst.0[dst_lane] = src.0[src_lane];
-                    src.0[src_lane] = 0;
-                }
-            }
-        } else {
-            for block in self.packed_fastscan[src_block].as_blocks_mut() {
-                block.0[src_lane] = 0;
-            }
-        }
-
-        if src_lane == 0 {
-            self.packed_fastscan.pop();
+        let block_idx = slot / FASTSCAN_BLOCK_LANES;
+        let lane = slot % FASTSCAN_BLOCK_LANES;
+        for block in self.packed_fastscan[block_idx].as_blocks_mut() {
+            block.0[lane] = 0;
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct PayloadStrides {
+    raw: usize,
+    bin: usize,
+    std_code: usize,
+    std_meta: usize,
 }
 
 pub(crate) fn encode_raw(encoding: RawEncoding, src: &[f32], dst: &mut [u8]) {
@@ -348,5 +458,193 @@ pub(crate) fn decode_raw_to_f32(encoding: RawEncoding, raw: &[u8], out: &mut [f3
             }
         }
         RawEncoding::Float16 => decode_f16_le(raw, out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct TestRecord {
+        id: VectorRecordId,
+        version: u64,
+        pk_hash: u64,
+        vec: Vec<f32>,
+    }
+
+    fn build_list_and_records(
+        dim: usize,
+        qkind: QuantizerKind,
+        raw_enc: RawEncoding,
+        count: usize,
+    ) -> (PostingList, HashMap<VectorRecordId, TestRecord>) {
+        let mut cfg = SpfreshConfig::new(dim, DistanceMetric::L2, qkind);
+        cfg.raw_encoding = raw_enc;
+        let centroid: Vec<f32> = (0..dim).map(|d| (d as f32) * 0.05).collect();
+        let mut list = PostingList::new(&cfg, 11, 1, centroid);
+        let mut records = HashMap::with_capacity(count);
+        for i in 0..count {
+            let id = 1_000 + i as u64;
+            let version = 10 + i as u64;
+            let pk_hash = (i as u64).wrapping_mul(0x9E37_79B9);
+            let vec: Vec<f32> = (0..dim)
+                .map(|d| ((i * 7 + d * 3) as f32 % 17.0) * 0.25 - 1.5)
+                .collect();
+            list.append_vector(id, version, pk_hash, &vec).unwrap();
+            records.insert(
+                id,
+                TestRecord {
+                    id,
+                    version,
+                    pk_hash,
+                    vec,
+                },
+            );
+        }
+        (list, records)
+    }
+
+    fn assert_list_aligned(list: &PostingList, expected: &HashMap<VectorRecordId, TestRecord>) {
+        assert_eq!(list.len(), expected.len());
+        assert_eq!(list.record_versions.len(), list.len());
+        assert_eq!(list.pk_hashes.len(), list.len());
+
+        let mut cfg = SpfreshConfig::new(list.dim, list.metric, list.quantizer_kind);
+        cfg.raw_encoding = list.raw_encoding;
+        cfg.rotation_seed = list.rotation_seed;
+        let mut reference =
+            PostingList::new(&cfg, list.list_id, list.version, list.centroid.clone());
+
+        let mut seen = HashSet::new();
+        let mut extracted = vec![0.0f32; list.dim];
+        for (slot, &id) in list.record_ids.iter().enumerate() {
+            assert!(seen.insert(id), "duplicate id {id}");
+            let rec = expected.get(&id).expect("unexpected surviving record id");
+            assert_eq!(list.record_versions[slot], rec.version);
+            assert_eq!(list.pk_hashes[slot], rec.pk_hash);
+            list.extract_raw_f32(slot, &mut extracted).unwrap();
+            match list.raw_encoding {
+                RawEncoding::Float32 => assert_eq!(extracted, rec.vec),
+                RawEncoding::Float16 => {
+                    for (&got, &orig) in extracted.iter().zip(&rec.vec) {
+                        assert!((got - orig).abs() < 0.02);
+                    }
+                }
+            }
+            reference
+                .append_vector(rec.id, rec.version, rec.pk_hash, &rec.vec)
+                .unwrap();
+        }
+        assert_eq!(seen.len(), expected.len());
+
+        assert_eq!(list.raw_vecs, reference.raw_vecs);
+        assert_eq!(list.rabitq4_metas, reference.rabitq4_metas);
+        assert_eq!(list.rabitq1_codes, reference.rabitq1_codes);
+        assert_eq!(list.std_codes, reference.std_codes);
+        assert_eq!(list.std_metas, reference.std_metas);
+        assert_eq!(list.packed_fastscan.len(), reference.packed_fastscan.len());
+        for (got_blk, ref_blk) in list
+            .packed_fastscan
+            .iter()
+            .zip(reference.packed_fastscan.iter())
+        {
+            assert_eq!(got_blk.as_blocks(), ref_blk.as_blocks());
+        }
+
+        // Verify GJSPFR01 encode/decode roundtrip preserves exact payload & derived bitplanes.
+        let encoded = list.encode().unwrap();
+        let decoded = PostingList::decode(&encoded).unwrap();
+        assert_eq!(decoded.record_ids, list.record_ids);
+        assert_eq!(decoded.rabitq1_codes, list.rabitq1_codes);
+        assert_eq!(decoded.raw_vecs, list.raw_vecs);
+    }
+
+    #[test]
+    fn remove_record_discard_matches_expected_payloads() {
+        for qkind in [
+            QuantizerKind::RaBitQ4,
+            QuantizerKind::Int8Scalar,
+            QuantizerKind::Float16,
+            QuantizerKind::Float32,
+        ] {
+            for raw_enc in [RawEncoding::Float32, RawEncoding::Float16] {
+                let (mut list, mut expected) = build_list_and_records(32, qkind, raw_enc, 35);
+                let v0 = list.version;
+                assert!(!list.remove_record_discard(999_999));
+                assert_eq!(list.version, v0);
+
+                for victim in [1_000u64, 1_015, 1_034, 1_033, 1_032] {
+                    assert!(list.remove_record_discard(victim));
+                    expected.remove(&victim);
+                }
+                assert!(!list.remove_record_discard(1_000));
+                assert_eq!(list.version, v0 + 5);
+                assert_list_aligned(&list, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn remove_records_batch_handles_edge_cases_and_aligns_payloads() {
+        for qkind in [
+            QuantizerKind::RaBitQ4,
+            QuantizerKind::Int8Scalar,
+            QuantizerKind::Float16,
+            QuantizerKind::Float32,
+        ] {
+            for raw_enc in [RawEncoding::Float32, RawEncoding::Float16] {
+                // 1. Empty list and empty/non-existent batch inputs.
+                let (mut empty_list, _) = build_list_and_records(32, qkind, raw_enc, 0);
+                let empty_ver = empty_list.version;
+                assert_eq!(empty_list.remove_records_batch(&[]), 0);
+                assert_eq!(empty_list.remove_records_batch(&[1, 2, 3]), 0);
+                assert_eq!(empty_list.version, empty_ver);
+
+                // 2. Multi-block list (70 vectors = 3 FastScan32 blocks).
+                let (mut list, mut expected) = build_list_and_records(32, qkind, raw_enc, 70);
+                let v0 = list.version;
+                assert_eq!(list.remove_records_batch(&[]), 0);
+                assert_eq!(list.remove_records_batch(&[888_888, 999_999]), 0);
+                assert_eq!(list.version, v0);
+
+                // Single-item batch fast path.
+                assert_eq!(list.remove_records_batch(&[1_069]), 1);
+                expected.remove(&1_069);
+                assert_list_aligned(&list, &expected);
+
+                // Multi-item batch with duplicates, non-existent IDs, head, block boundaries, and tail.
+                let batch = vec![
+                    1_000, 1_000, // duplicate head
+                    1_005, 1_031, 1_032, 1_033, // across block 0 -> 1 boundary
+                    1_063, 1_064, 1_067, 1_068, // tail / block 2 boundary
+                    777_777, 1_005, // non-existent + repeated
+                ];
+                let removed = list.remove_records_batch(&batch);
+                assert_eq!(removed, 9);
+                for id in [
+                    1_000, 1_005, 1_031, 1_032, 1_033, 1_063, 1_064, 1_067, 1_068,
+                ] {
+                    expected.remove(&id);
+                }
+                assert_list_aligned(&list, &expected);
+
+                // Remove remaining records all at once (with extra non-existent IDs).
+                let mut all_remaining: Vec<VectorRecordId> = expected.keys().copied().collect();
+                all_remaining.sort_unstable();
+                all_remaining.push(555_555);
+                let removed_rest = list.remove_records_batch(&all_remaining);
+                assert_eq!(removed_rest, expected.len());
+                expected.clear();
+                assert!(list.is_empty());
+                assert!(list.raw_vecs.is_empty());
+                assert!(list.packed_fastscan.is_empty());
+                assert!(list.rabitq4_metas.is_empty());
+                assert!(list.rabitq1_codes.is_empty());
+                assert!(list.std_codes.is_empty());
+                assert!(list.std_metas.is_empty());
+                assert_list_aligned(&list, &expected);
+            }
+        }
     }
 }

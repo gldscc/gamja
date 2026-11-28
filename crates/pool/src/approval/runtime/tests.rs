@@ -697,3 +697,122 @@ fn tkv1_standalone_and_quorum_replication_with_crash_replay() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn checkpoint_condvar_wakes_immediately_on_completion_and_panic_unwind() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("pool")];
+    let limits = Limits::default();
+    drop(Pool::create_image(&paths[0], 64 << 20, limits.clone())?);
+    let runtime = Runtime::open(&paths, limits)?;
+
+    // 1. Normal completion wakes a contended waiter immediately via Condvar.
+    let epoch0 = runtime.checkpoint_epoch()?;
+    let guard = CheckpointInFlight::enter(&runtime);
+    let rt_wait = runtime.clone();
+    let started = Instant::now();
+    let waiter = thread::spawn(move || {
+        rt_wait.wait_checkpoint_progress(
+            epoch0,
+            Duration::from_micros(100),
+            Instant::now() + Duration::from_secs(2),
+        )
+    });
+    thread::sleep(Duration::from_millis(5));
+    drop(guard);
+    waiter.join().expect("waiter panicked")?;
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "Condvar wakeup should not wait for full 2s deadline"
+    );
+    assert_eq!(runtime.checkpoint_epoch()?, epoch0.wrapping_add(1));
+
+    // 2. Contended busy drop decrements in_flight without advancing epoch; holder drop advances it.
+    let epoch1 = runtime.checkpoint_epoch()?;
+    let holder = CheckpointInFlight::enter(&runtime);
+    let mut contender = CheckpointInFlight::enter(&runtime);
+    contender.mark_contended_busy();
+    drop(contender);
+    assert_eq!(runtime.checkpoint_epoch()?, epoch1);
+    drop(holder);
+    assert_eq!(runtime.checkpoint_epoch()?, epoch1.wrapping_add(1));
+
+    // 3. Panic unwind while CheckpointInFlight is active still notifies Condvar and resets in_flight.
+    let epoch2 = runtime.checkpoint_epoch()?;
+    let rt_wait2 = runtime.clone();
+    let started2 = Instant::now();
+    let waiter2 = thread::spawn(move || {
+        rt_wait2.wait_checkpoint_progress(
+            epoch2,
+            Duration::from_micros(100),
+            Instant::now() + Duration::from_secs(2),
+        )
+    });
+    let rt_panic = runtime.clone();
+    let panicker = thread::spawn(move || {
+        let _guard = CheckpointInFlight::enter(&rt_panic);
+        thread::sleep(Duration::from_millis(5));
+        panic!("simulated checkpoint panic");
+    });
+    assert!(panicker.join().is_err());
+    waiter2.join().expect("panic waiter panicked")?;
+    assert!(
+        started2.elapsed() < Duration::from_millis(500),
+        "panic unwind should wake Condvar immediately"
+    );
+    assert_eq!(runtime.checkpoint_epoch()?, epoch2.wrapping_add(1));
+    assert_eq!(
+        runtime
+            .checkpoint_sync
+            .lock()
+            .expect("checkpoint_sync intact")
+            .in_flight,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn settle_pending_backoff_resolves_writer_contention_and_preserves_empty_bound() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("pool")];
+    let limits = Limits::default();
+    drop(Pool::create_image(&paths[0], 64 << 20, limits.clone())?);
+    let runtime = Runtime::open(&paths, limits)?;
+
+    // 1. Empty-retry bound (~50ms) returns Corruption cleanly when nothing is checkpointable.
+    let empty_started = Instant::now();
+    let empty_err = runtime.settle_pending(|| Ok(true)).unwrap_err();
+    assert!(matches!(empty_err, Error::Corruption(_)));
+    assert!(
+        empty_started.elapsed() < Duration::from_millis(500),
+        "empty retry bound should complete near 50ms"
+    );
+
+    // 2. Contention on raw Store writer ("raw writer is busy") backs off and succeeds on release.
+    let credits = Credits::new(2, 1024 * 1024, 32 * 1024, [false, true, false])?;
+    let put = runtime
+        .admit_put(
+            DatasetId(7),
+            "contended-key".into(),
+            ObjectCondition::Missing,
+            vec![],
+            credits.acquire(Class::S3, 1, 16)?,
+        )?
+        .submit(&Bytes::from_static(b"contended-value"), || Ok(1))?;
+    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
+    assert!(matches!(wait(put)?, Outcome::Object(_)));
+    assert_eq!(runtime.pending_status()?.total, 1);
+
+    let store = runtime.pool().raw_store();
+    let tx = store.begin_write()?;
+    let rt_settle = runtime.clone();
+    let settler = thread::spawn(move || {
+        rt_settle.settle_pending(|| Ok(!rt_settle.pending_status()?.is_empty()))
+    });
+    thread::sleep(Duration::from_millis(5));
+    drop(tx);
+    settler.join().expect("settler thread panicked")?;
+    assert!(runtime.pending_status()?.is_empty());
+    Ok(())
+}
