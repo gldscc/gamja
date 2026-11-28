@@ -125,6 +125,7 @@ pub(super) fn heartbeat_loop(
     interval: Duration,
 ) {
     let mut last_revision = 0u64;
+    let mut last_limits_revision = 0u64;
     while signal.wait_interval(interval) {
         if let Ok(reply) = controller.discover(&DiscoverRequest {
             since_revision: last_revision,
@@ -139,21 +140,46 @@ pub(super) fn heartbeat_loop(
             let req = admin.build_heartbeat_request(status);
             match tree_state.select_heartbeat_target() {
                 HeartbeatTarget::DirectController => {
-                    let _ = controller.heartbeat(&req);
+                    sync_heartbeat_reply(&controller, &admin, &req, &mut last_limits_revision);
                 }
                 HeartbeatTarget::TreeParent { node_id, rpc_addr } => {
                     if !probe_parent_reachable(&rpc_addr) {
                         tree_state.mark_parent_failed(&node_id);
                     }
-                    let _ = controller.heartbeat(&req);
+                    sync_heartbeat_reply(&controller, &admin, &req, &mut last_limits_revision);
                 }
                 HeartbeatTarget::FallbackParent { node_id, rpc_addr } => {
                     if !probe_parent_reachable(&rpc_addr) {
                         tree_state.mark_parent_failed(&node_id);
                     }
-                    let _ = controller.heartbeat(&req);
+                    sync_heartbeat_reply(&controller, &admin, &req, &mut last_limits_revision);
                 }
             }
+        }
+    }
+}
+
+fn sync_heartbeat_reply(
+    controller: &ControllerClient,
+    admin: &AgentAdminService,
+    req: &contracts::controller::HeartbeatRequest,
+    last_limits_revision: &mut u64,
+) {
+    let Ok(reply) = controller.heartbeat(req) else {
+        return;
+    };
+    if let Some(desired) = reply.desired_state {
+        admin.sync_desired_state(desired);
+    }
+    if reply.revision > *last_limits_revision {
+        *last_limits_revision = reply.revision;
+        if let Ok(limits) = controller.get_runtime_limits() {
+            let found = limits
+                .scrub_iops_limits
+                .into_iter()
+                .find(|r| r.target_node_id == admin.node_id())
+                .map(|r| r.iops_limit);
+            admin.set_scrub_iops_limit(found);
         }
     }
 }

@@ -14,7 +14,10 @@ use model::{Error, Result};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use transport::ShutdownSignal;
@@ -41,6 +44,7 @@ pub struct AgentAdminService {
     pub(super) rpc_addr: RwLock<String>,
     pub(super) metrics_addr: RwLock<Option<String>>,
     pub(super) heartbeat_wake: ShutdownSignal,
+    pub(super) scrub_iops_limit: AtomicU32,
 }
 
 impl AgentAdminService {
@@ -67,6 +71,26 @@ impl AgentAdminService {
     pub fn set_state_local(&self, state: NodeState) {
         *self.node_state.write().unwrap_or_else(|e| e.into_inner()) = state;
         self.wake_heartbeat();
+    }
+
+    pub(super) fn sync_desired_state(&self, desired: NodeState) {
+        if self.store.is_fenced() && desired != NodeState::Fenced {
+            return;
+        }
+        let mut guard = self.node_state.write().unwrap_or_else(|e| e.into_inner());
+        if *guard != desired {
+            *guard = desired;
+        }
+    }
+
+    pub fn scrub_iops_limit_override(&self) -> Option<u32> {
+        let val = self.scrub_iops_limit.load(Ordering::Acquire);
+        (val > 0).then_some(val)
+    }
+
+    pub(super) fn set_scrub_iops_limit(&self, limit: Option<u32>) {
+        self.scrub_iops_limit
+            .store(limit.unwrap_or(0), Ordering::Release);
     }
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {

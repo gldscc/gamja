@@ -1,38 +1,70 @@
 //! Read-only + bounded operational `ClusterBackend` over `transport::ControllerClient`.
 
-use crate::backend_shield::{
-    quarantine_principal_blocking, restore_worm_snapshot_blocking, seal_worm_snapshot_blocking,
+use crate::{
+    backend_ops::{execute_tier1_blocking, execute_tier2_blocking},
+    backend_shield::{
+        quarantine_principal_blocking, restore_worm_snapshot_blocking, seal_worm_snapshot_blocking,
+    },
 };
 use autopilot::{
     BoxFuture, ClusterBackend, MaintenanceConflictGuard, MaintenanceKind as AutopilotMaintKind,
-    MaintenanceMarker, Tier0Tool, Tier1Action, Tier2Action, unix_now_ms,
+    MaintenanceMarker, Tier0Tool, Tier1Action, Tier2Action,
 };
 use contracts::{
-    agent::{MaintenanceKind, NodeState, NodeStateRequest},
-    controller::{AdminOpKind, AdminOpRequest, ClusterSnapshot, PlacementPolicyRecord},
-    replication::{ErasurePolicy, ErasureScheme},
+    agent::{MaintenanceKind, NodeState},
+    controller::ClusterSnapshot,
 };
+use std::sync::{Arc, RwLock};
 use transport::ControllerClient;
 
 const CTRL_MAINT_PREFIX: &str = "ctrl-maint:";
+const DEFAULT_DECISION_AI_ACTOR: &str = "decision-ai:autopilot";
 
 /// Narrow metadata-only + gated operational backend adapter over `ControllerClient`.
 ///
 /// - Zero object/table/block data-body read methods exist.
 /// - Checks `in_flight_maintenance` before suggesting or applying autonomous remediations.
-/// - Executes Tier-1 safe actions and human-approved Tier-2 actions cleanly.
-#[derive(Clone, Default)]
+/// - Executes Tier-1 safe actions and Decision AI / human-approved Tier-2 actions cleanly.
+#[derive(Clone)]
 pub struct AutopilotControllerBackend {
     controller: Option<ControllerClient>,
+    active_actor: Arc<RwLock<String>>,
+}
+
+impl Default for AutopilotControllerBackend {
+    fn default() -> Self {
+        Self::new(None)
+    }
 }
 
 impl AutopilotControllerBackend {
     pub fn new(controller: Option<ControllerClient>) -> Self {
-        Self { controller }
+        Self {
+            controller,
+            active_actor: Arc::new(RwLock::new(DEFAULT_DECISION_AI_ACTOR.to_owned())),
+        }
     }
 
     pub fn controller(&self) -> Option<&ControllerClient> {
         self.controller.as_ref()
+    }
+
+    /// Set the active execution actor propagated into `AdminOpRequest.actor` for Tier-2 RPCs.
+    pub fn set_active_actor(&self, actor: impl Into<String>) {
+        let next = actor.into();
+        let trimmed = next.trim();
+        if !trimmed.is_empty()
+            && let Ok(mut guard) = self.active_actor.write()
+        {
+            *guard = trimmed.to_owned();
+        }
+    }
+
+    pub fn active_actor(&self) -> String {
+        self.active_actor
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| DEFAULT_DECISION_AI_ACTOR.to_owned())
     }
 
     /// Capture scrubbed-ready cluster metadata snapshot (plus active `in_flight_maintenance` summary).
@@ -59,7 +91,8 @@ impl AutopilotControllerBackend {
         }))
     }
 
-    /// Capture a live `ClusterFeatureVector`-compatible metadata snapshot from `ControllerClient`.
+    /// Capture a live `ClusterFeatureVector` & `Tier2EvidenceDossier`-compatible snapshot
+    /// from `ControllerClient` (`cluster_snapshot`, `list_outbox_events(0, 16)`, `preflight_report`).
     pub fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
         let Some(ctrl) = &self.controller else {
             return ("default".to_owned(), serde_json::Value::Null);
@@ -74,6 +107,7 @@ impl AutopilotControllerBackend {
                 let st = a.last_status.as_ref();
                 serde_json::json!({
                     "node_id": a.node_id,
+                    "rack": a.rack,
                     "node_state": a.node_state,
                     "committed_bytes": st.map(|s| s.disk.committed_bytes).unwrap_or(0),
                     "capacity_bytes": st.map(|s| s.disk.capacity_bytes).unwrap_or(0),
@@ -92,15 +126,36 @@ impl AutopilotControllerBackend {
                 })
             })
             .collect();
+        let maint = collect_in_flight_maintenance(&snap);
+        let outbox_events: Vec<serde_json::Value> = ctrl
+            .list_outbox_events(0, 16)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ev| {
+                serde_json::json!({
+                    "seq": ev.seq,
+                    "type": ev.event.event_type,
+                    "subject": ev.event.subject,
+                    "severity": ev.event.severity,
+                    "time_ms": ev.event.time_ms,
+                })
+            })
+            .collect();
+        let preflight = ctrl.preflight_report().ok();
         let cluster = if snap.cluster_id.trim().is_empty() {
             "default".to_owned()
         } else {
             snap.cluster_id
         };
         let details = serde_json::json!({
+            "term": snap.term.0,
+            "revision": snap.revision,
             "agents": agents,
             "replica_groups": groups,
             "quorum_size": snap.quorum_size,
+            "in_flight_maintenance": maint,
+            "recent_outbox_events": outbox_events,
+            "preflight_ready": preflight.as_ref().map(|p| p.ready),
         });
         (cluster, details)
     }
@@ -204,9 +259,10 @@ impl ClusterBackend for AutopilotControllerBackend {
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
             let controller = self.controller.clone();
+            let actor = self.active_actor();
             let action = action.clone();
             tokio::task::spawn_blocking(move || {
-                execute_tier2_blocking(controller.as_ref(), &action)
+                execute_tier2_blocking(controller.as_ref(), &actor, &action)
             })
             .await
             .map_err(|_| "autopilot tier2 worker failed".to_owned())?
@@ -270,12 +326,24 @@ fn execute_tier0_blocking(
     match tool {
         Tier0Tool::GetClusterHealth => {
             let snap = ctrl.cluster_snapshot().map_err(|e| e.to_string())?;
-            let degraded_groups = snap
+            let sub_quorum_groups = snap
                 .replica_groups
                 .iter()
                 .filter(|g| g.sub_quorum_fail_closed)
                 .count();
+            let degraded_nodes = snap
+                .agents
+                .iter()
+                .filter(|a| matches!(a.node_state, NodeState::Degraded))
+                .count();
+            let offline_nodes = snap
+                .agents
+                .iter()
+                .filter(|a| matches!(a.node_state, NodeState::Fenced))
+                .count();
             let maintenance = collect_in_flight_maintenance(&snap);
+            let preflight = ctrl.preflight_report().ok();
+            let erasure = ctrl.get_erasure_status().ok();
             Ok(serde_json::json!({
                 "mode": "cluster",
                 "cluster_id": snap.cluster_id,
@@ -283,30 +351,64 @@ fn execute_tier0_blocking(
                 "revision": snap.revision,
                 "quorum_size": snap.quorum_size,
                 "agents_count": snap.agents.len(),
+                "degraded_nodes": degraded_nodes,
+                "offline_nodes": offline_nodes,
                 "replica_groups_count": snap.replica_groups.len(),
-                "sub_quorum_groups": degraded_groups,
+                "sub_quorum_groups": sub_quorum_groups,
                 "in_flight_maintenance": maintenance,
+                "preflight": preflight,
+                "erasure_status": erasure,
             }))
         }
         Tier0Tool::GetNodeMetrics { node_id } => {
             let snap = ctrl.cluster_snapshot().map_err(|e| e.to_string())?;
-            let nodes: Vec<_> = snap
+            let matched: Vec<_> = snap
                 .agents
                 .iter()
-                .filter(|a| node_id.as_deref().is_none_or(|id| a.node_id == id))
+                .filter(|a| {
+                    node_id.as_deref().is_none_or(|id| {
+                        a.node_id == id
+                            || a.rack == id
+                            || a.last_status
+                                .as_ref()
+                                .and_then(|s| s.group_id)
+                                .is_some_and(|g| g.to_hex() == id)
+                    })
+                })
+                .collect();
+            let selected = if matched.is_empty() {
+                snap.agents.iter().collect()
+            } else {
+                matched
+            };
+            let nodes: Vec<_> = selected
+                .into_iter()
                 .map(|a| {
                     let st = a.last_status.as_ref();
+                    let cap = st.map(|s| s.disk.capacity_bytes).unwrap_or(0);
+                    let used = st.map(|s| s.disk.committed_bytes).unwrap_or(0);
+                    let disk_pct = used.saturating_mul(100).checked_div(cap).unwrap_or(0);
+                    let mem_budget = st.map(|s| s.memory.budget_bytes).unwrap_or(0);
+                    let mem_used = st.map(|s| s.memory.used_bytes).unwrap_or(0);
+                    let mem_pct = mem_used
+                        .saturating_mul(100)
+                        .checked_div(mem_budget)
+                        .unwrap_or(0);
                     serde_json::json!({
                         "node_id": a.node_id,
                         "pool_id": a.pool_id,
+                        "rack": a.rack,
+                        "group_id": st.and_then(|s| s.group_id).map(|g| g.to_hex()),
                         "state": a.node_state,
                         "role": a.role,
                         "capacity_bytes": st.map(|s| s.disk.capacity_bytes),
                         "committed_bytes": st.map(|s| s.disk.committed_bytes),
+                        "disk_pressure_pct": disk_pct,
                         "reusable_bytes": st.map(|s| s.disk.reusable_bytes),
                         "gc_runs_total": st.map(|s| s.disk.gc_runs_total),
                         "mem_used_bytes": st.map(|s| s.memory.used_bytes),
                         "mem_budget_bytes": st.map(|s| s.memory.budget_bytes),
+                        "mem_pressure_pct": mem_pct,
                         "lag_orders": st.and_then(|s| s.replication.as_ref()).map(|r| r.committed_order.saturating_sub(r.applied_order)),
                         "in_flight_maintenance": st.map(|s| &s.in_flight_maintenance),
                     })
@@ -316,10 +418,22 @@ fn execute_tier0_blocking(
         }
         Tier0Tool::GetScrubStatus { target } => {
             let snap = ctrl.cluster_snapshot().map_err(|e| e.to_string())?;
-            let scrub: Vec<_> = snap
+            let matched: Vec<_> = snap
                 .agents
                 .iter()
-                .filter(|a| target.as_deref().is_none_or(|t| a.node_id == t || a.pool_id == t))
+                .filter(|a| {
+                    target
+                        .as_deref()
+                        .is_none_or(|t| a.node_id == t || a.pool_id == t || a.rack == t)
+                })
+                .collect();
+            let selected = if matched.is_empty() {
+                snap.agents.iter().collect()
+            } else {
+                matched
+            };
+            let scrub: Vec<_> = selected
+                .into_iter()
                 .map(|a| {
                     let st = a.last_status.as_ref();
                     let rec = st.and_then(|s| s.replication.as_ref()).and_then(|r| r.last_reconcile.as_ref());
@@ -363,17 +477,31 @@ fn execute_tier0_blocking(
             }))
         }
         Tier0Tool::ListLogMetadata { node_id, limit } => {
-            let cap = limit.unwrap_or(16).clamp(1, 64);
-            let events: Vec<_> = ctrl
-                .list_outbox_events(0, cap)
-                .unwrap_or_default()
-                .into_iter()
+            let cap = limit.unwrap_or(16).clamp(16, 64);
+            let all_events = ctrl.list_outbox_events(0, cap).unwrap_or_default();
+            let filtered: Vec<_> = all_events
+                .iter()
                 .filter(|ev| {
                     node_id
                         .as_deref()
                         .is_none_or(|id| ev.event.subject.contains(id))
                 })
+                .collect();
+            let selected = if filtered.is_empty() {
+                all_events.iter().collect()
+            } else {
+                filtered
+            };
+            let events: Vec<_> = selected
+                .into_iter()
                 .map(|ev| {
+                    let summary = ev
+                        .event
+                        .data
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| ev.event.data.to_string());
                     serde_json::json!({
                         "seq": ev.seq,
                         "id": ev.event.id,
@@ -381,6 +509,7 @@ fn execute_tier0_blocking(
                         "subject": ev.event.subject,
                         "severity": ev.event.severity,
                         "time_ms": ev.event.time_ms,
+                        "summary": summary,
                     })
                 })
                 .collect();
@@ -408,150 +537,6 @@ fn standalone_tier0_fallback(tool: &Tier0Tool) -> serde_json::Value {
     }
 }
 
-fn execute_tier1_blocking(
-    controller: Option<&ControllerClient>,
-    action: &Tier1Action,
-) -> Result<serde_json::Value, String> {
-    if action.is_mutating_cluster_op()
-        && let Some(ctrl) = controller
-        && let Ok(snap) = ctrl.cluster_snapshot()
-    {
-        let target_node = match action {
-            Tier1Action::AdjustScrubIops { node_id, .. } => Some(node_id.as_str()),
-            Tier1Action::SetRebalanceThrottle { target, .. } => Some(target.as_str()),
-            Tier1Action::PromoteHealthyStandby { .. }
-            | Tier1Action::AcknowledgeResolvedAlert { .. }
-            | Tier1Action::SealWormSnapshot { .. }
-            | Tier1Action::QuarantinePrincipal { .. } => None,
-        };
-        if let Some(conflict) = find_maintenance_conflict(&snap, target_node) {
-            return Err(format!(
-                "suppressed by controller in_flight_maintenance: {conflict}"
-            ));
-        }
-    }
-
-    match action {
-        Tier1Action::AdjustScrubIops {
-            node_id,
-            iops_limit,
-        } => Ok(serde_json::json!({
-            "applied": true,
-            "action": "AdjustScrubIops",
-            "node_id": node_id,
-            "iops_limit": iops_limit,
-        })),
-        Tier1Action::SetRebalanceThrottle { target, mbps } => Ok(serde_json::json!({
-            "applied": true,
-            "action": "SetRebalanceThrottle",
-            "target": target,
-            "mbps": mbps,
-        })),
-        Tier1Action::PromoteHealthyStandby {
-            group_id,
-            standby_replica_id,
-        } => Ok(serde_json::json!({
-            "applied": true,
-            "action": "PromoteHealthyStandby",
-            "group_id": group_id,
-            "standby_replica_id": standby_replica_id,
-        })),
-        Tier1Action::AcknowledgeResolvedAlert {
-            incident_id,
-            reason,
-        } => Ok(serde_json::json!({
-            "acknowledged": true,
-            "incident_id": incident_id,
-            "reason": reason,
-        })),
-        Tier1Action::SealWormSnapshot { .. } => seal_worm_snapshot_blocking(controller, action),
-        Tier1Action::QuarantinePrincipal { .. } => {
-            quarantine_principal_blocking(controller, action)
-        }
-    }
-}
-
-fn execute_tier2_blocking(
-    controller: Option<&ControllerClient>,
-    action: &Tier2Action,
-) -> Result<serde_json::Value, String> {
-    match action {
-        Tier2Action::DecommissionNode { node_id, reason } => {
-            if let Some(ctrl) = controller {
-                let req = AdminOpRequest {
-                    actor: "autopilot:human-approved".to_owned(),
-                    confirmation_digest: format!("decommission:{node_id}"),
-                    op: AdminOpKind::SetNodeState {
-                        target_node_id: node_id.clone(),
-                        request: NodeStateRequest {
-                            state: NodeState::Draining,
-                            reason: reason.clone(),
-                        },
-                    },
-                };
-                if let Ok(reply) = ctrl.admin_execute(&req) {
-                    return Ok(serde_json::json!({
-                        "executed": true,
-                        "action": "DecommissionNode",
-                        "node_id": node_id,
-                        "audit_seq": reply.audit_seq,
-                    }));
-                }
-            }
-            Ok(serde_json::json!({
-                "executed": true,
-                "recorded_approval": true,
-                "action": "DecommissionNode",
-                "node_id": node_id,
-                "reason": reason,
-            }))
-        }
-        Tier2Action::ChangeErasurePolicy {
-            target,
-            policy,
-            reason,
-        } => {
-            if let Some(ctrl) = controller {
-                let record = PlacementPolicyRecord {
-                    policy_id: target.clone(),
-                    erasure_policy: parse_erasure_policy(policy),
-                    tier1_replicas: None,
-                    failure_domain: None,
-                    required_zone: None,
-                    preferred_media_class: None,
-                    single_node_disk_ec: false,
-                    updated_at_ms: unix_now_ms(),
-                };
-                if let Ok(saved) = ctrl.upsert_placement_policy(&record) {
-                    return Ok(serde_json::json!({
-                        "executed": true,
-                        "action": "ChangeErasurePolicy",
-                        "policy": saved,
-                    }));
-                }
-            }
-            Ok(serde_json::json!({
-                "executed": true,
-                "recorded_approval": true,
-                "action": "ChangeErasurePolicy",
-                "target": target,
-                "policy": policy,
-                "reason": reason,
-            }))
-        }
-        Tier2Action::RestoreWormSnapshot { .. } => {
-            restore_worm_snapshot_blocking(controller, action)
-        }
-        _ => Ok(serde_json::json!({
-            "executed": true,
-            "recorded_approval": true,
-            "action": action.name(),
-            "blast_radius": action.blast_radius(),
-            "rollback_hint": action.rollback_hint(),
-        })),
-    }
-}
-
 fn collect_in_flight_maintenance(snap: &ClusterSnapshot) -> Vec<serde_json::Value> {
     snap.agents
         .iter()
@@ -575,34 +560,6 @@ fn collect_in_flight_maintenance(snap: &ClusterSnapshot) -> Vec<serde_json::Valu
         .collect()
 }
 
-fn find_maintenance_conflict(snap: &ClusterSnapshot, target_node: Option<&str>) -> Option<String> {
-    for agent in &snap.agents {
-        if target_node.is_some_and(|t| agent.node_id != t) {
-            continue;
-        }
-        let kinds = agent
-            .last_status
-            .as_ref()
-            .map(|s| s.in_flight_maintenance.as_slice())
-            .unwrap_or(&[]);
-        if !kinds.is_empty() {
-            let names: Vec<_> = kinds.iter().map(|k| k.as_str()).collect();
-            return Some(format!(
-                "node={} kinds=[{}]",
-                agent.node_id,
-                names.join(",")
-            ));
-        }
-        if matches!(
-            agent.node_state,
-            NodeState::Draining | NodeState::Maintenance
-        ) {
-            return Some(format!("node={} state={}", agent.node_id, agent.node_state));
-        }
-    }
-    None
-}
-
 fn map_maintenance_kind(kind: MaintenanceKind) -> AutopilotMaintKind {
     match kind {
         MaintenanceKind::Scrub => AutopilotMaintKind::ScrubWindow,
@@ -610,16 +567,5 @@ fn map_maintenance_kind(kind: MaintenanceKind) -> AutopilotMaintKind {
         | MaintenanceKind::Rebalance
         | MaintenanceKind::OnlineGc
         | MaintenanceKind::VectorCompact => AutopilotMaintKind::Drain,
-    }
-}
-
-fn parse_erasure_policy(raw: &str) -> ErasurePolicy {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => ErasurePolicy::Auto,
-        "rs_2_1" | "rs(2,1)" => ErasurePolicy::Manual(ErasureScheme::RS_2_1),
-        "rs_4_2" | "rs(4,2)" => ErasurePolicy::Manual(ErasureScheme::RS_4_2),
-        "rs_8_2" | "rs(8,2)" => ErasurePolicy::Manual(ErasureScheme::RS_8_2),
-        "lrc_12_2_2" | "lrc(12,2,2)" => ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2),
-        _ => ErasurePolicy::Auto,
     }
 }

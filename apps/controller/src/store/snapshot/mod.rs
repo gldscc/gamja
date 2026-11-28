@@ -32,7 +32,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
-use transport::control::Placement;
+use transport::control::{Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 pub fn default_cluster_feature_gate() -> ClusterFeatureGate {
     ClusterFeatureGate {
@@ -101,6 +101,8 @@ pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) worm_locks: Arc<BTreeMap<Arc<str>, Arc<WormLockRecord>>>,
     pub(in crate::store) quarantined_principals: Arc<BTreeMap<Arc<str>, Arc<QuarantinedPrincipal>>>,
     pub(in crate::store) shield_suspected_alerts_total: u64,
+    pub(in crate::store) scrub_iops_limits: Arc<BTreeMap<Arc<str>, Arc<ScrubIopsLimitRecord>>>,
+    pub(in crate::store) rebalance_throttles: Arc<BTreeMap<Arc<str>, Arc<RebalanceThrottleRecord>>>,
 }
 
 impl Default for ControllerReadSnapshot {
@@ -141,6 +143,8 @@ impl Default for ControllerReadSnapshot {
             worm_locks: Arc::new(BTreeMap::new()),
             quarantined_principals: Arc::new(BTreeMap::new()),
             shield_suspected_alerts_total: 0,
+            scrub_iops_limits: Arc::new(BTreeMap::new()),
+            rebalance_throttles: Arc::new(BTreeMap::new()),
         }
     }
 }
@@ -180,6 +184,8 @@ impl PartialEq for ControllerReadSnapshot {
             && self.worm_locks == other.worm_locks
             && self.quarantined_principals == other.quarantined_principals
             && self.shield_suspected_alerts_total == other.shield_suspected_alerts_total
+            && self.scrub_iops_limits == other.scrub_iops_limits
+            && self.rebalance_throttles == other.rebalance_throttles
     }
 }
 
@@ -230,6 +236,8 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) upsert_quarantined: Vec<QuarantinedPrincipal>,
     pub(in crate::store) delete_quarantined: Vec<String>,
     pub(in crate::store) shield_suspected_alerts_delta: u64,
+    pub(in crate::store) upsert_scrub_iops: Vec<ScrubIopsLimitRecord>,
+    pub(in crate::store) upsert_rebalance_throttles: Vec<RebalanceThrottleRecord>,
 }
 
 impl SnapshotDelta {
@@ -292,6 +300,9 @@ impl SnapshotDelta {
         self.shield_suspected_alerts_delta = self
             .shield_suspected_alerts_delta
             .saturating_add(other.shield_suspected_alerts_delta);
+        self.upsert_scrub_iops.extend(other.upsert_scrub_iops);
+        self.upsert_rebalance_throttles
+            .extend(other.upsert_rebalance_throttles);
     }
 }
 
@@ -333,6 +344,8 @@ impl ControllerReadSnapshot {
             worm_locks: Arc::clone(&self.worm_locks),
             quarantined_principals: Arc::clone(&self.quarantined_principals),
             shield_suspected_alerts_total: self.shield_suspected_alerts_total,
+            scrub_iops_limits: Arc::clone(&self.scrub_iops_limits),
+            rebalance_throttles: Arc::clone(&self.rebalance_throttles),
         }
     }
 
@@ -488,6 +501,18 @@ impl ControllerReadSnapshot {
         next.shield_suspected_alerts_total = next
             .shield_suspected_alerts_total
             .saturating_add(delta.shield_suspected_alerts_delta);
+        apply_arc_map_delta(
+            &mut next.scrub_iops_limits,
+            delta.upsert_scrub_iops,
+            Vec::new(),
+            |r| r.target_node_id.as_str(),
+        );
+        apply_arc_map_delta(
+            &mut next.rebalance_throttles,
+            delta.upsert_rebalance_throttles,
+            Vec::new(),
+            |r| r.target.as_str(),
+        );
         if !delta.upsert_branch_timestamps.is_empty() {
             let ts_map = Arc::make_mut(&mut next.branch_timestamps);
             for (ts, gen_num) in delta.upsert_branch_timestamps {

@@ -1,16 +1,26 @@
 //! Plane 1: Event-Driven Pure-Rust Native Decision AI (`0` steady-state LLM overhead).
 
 mod builtin;
+pub mod dossier;
 pub mod engine;
 pub mod features;
+pub mod review;
 pub mod rules;
 mod verify;
 
+pub use dossier::{
+    DossierAssembleInput, DossierClusterSummary, DossierMaintenanceStatus, DossierTargetMetrics,
+    DossierTimelineEvent, Tier2EvidenceDossier,
+};
 pub use engine::{
     CoalescedDecisionOutcome, DecisionEngine, DecisionEvalResult, DecisionPrescription,
     PrescriptionStatus, VerificationCheck, VerificationOutcome,
 };
 pub use features::ClusterFeatureVector;
+pub use review::{
+    CIRCUIT_BREAKER_WINDOW_MS, CircuitBreakerStatus, HourlyCircuitBreaker, ReviewVerdict,
+    Tier2AiReview, build_tier2_review_messages, parse_tier2_review_response,
+};
 pub use rules::{
     CompareOp, DecisionRule, FeatureMetric, RuleActionSpec, RuleCondition, RuleSet, Tier1Template,
     Tier2Template,

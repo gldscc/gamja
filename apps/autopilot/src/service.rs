@@ -9,9 +9,9 @@ use crate::{
     backend::AutopilotControllerBackend,
 };
 use autopilot::{
-    AlertEvent, ApprovalCardStatus, AutopilotConfig, AutopilotEngine, AutopilotError,
-    CoalescedIncident, DecisionPrescription, HumanApprovalCard, TicketOutcome, scrub_outbound,
-    unix_now_ms,
+    AlertEvent, ApprovalCardStatus, AuditLog, AutopilotConfig, AutopilotEngine, AutopilotError,
+    CoalescedIncident, DecisionPrescription, HumanApprovalCard, TicketOutcome, Tier2ApprovalMode,
+    scrub_outbound, unix_now_ms,
 };
 use contracts::events::EventSeverity;
 use model::{Error, Result};
@@ -24,7 +24,8 @@ use tokio::sync::Mutex;
 
 pub use crate::dto::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotStatusReply, DecideRequest,
-    PrescriptionsReply, RejectRequest, TicketIngestPayload, alert_from_cloud_event,
+    PrescriptionsReply, RejectRequest, SetModeReply, SetModeRequest, TicketIngestPayload,
+    alert_from_cloud_event,
 };
 
 /// Thread-safe standalone Autopilot service coordinating `AutopilotEngine` and metrics.
@@ -88,6 +89,34 @@ impl AutopilotService {
         }
     }
 
+    pub(crate) fn set_backend_human_actor(&self, actor: &str) {
+        self.backend.set_active_actor(AuditLog::human_actor(actor));
+    }
+
+    pub(crate) fn sync_backend_decision_ai_actor(&self, engine: &AutopilotEngine) {
+        if engine.tier2_approval_mode() == Tier2ApprovalMode::AutoApprove && engine.is_llm_enabled()
+        {
+            let cfg = engine.config();
+            self.backend
+                .set_active_actor(AuditLog::decision_ai_actor(cfg.provider, &cfg.deep_model));
+        } else {
+            self.backend.set_active_actor("decision-ai:native");
+        }
+    }
+
+    pub async fn set_mode(&self, req: SetModeRequest) -> Result<SetModeReply> {
+        let mode = Tier2ApprovalMode::parse(&req.mode).ok_or(Error::InvalidArgument(
+            "invalid tier2_approval_mode; expected auto_approve, advisory, or manual_only",
+        ))?;
+        let mut engine = self.engine.lock().await;
+        engine.set_tier2_approval_mode(mode);
+        self.sync_backend_decision_ai_actor(&engine);
+        Ok(SetModeReply {
+            tier2_approval_mode: engine.tier2_approval_mode(),
+            circuit_breaker: engine.circuit_breaker_status(),
+        })
+    }
+
     pub async fn ingest_ticket(&self, payload: TicketIngestPayload) -> Result<serde_json::Value> {
         self.ingest_alert(payload.into_alert()).await
     }
@@ -121,6 +150,7 @@ impl AutopilotService {
             .await?;
 
         let mut engine = self.engine.lock().await;
+        self.sync_backend_decision_ai_actor(&engine);
         for marker in snapshot_guard.in_flight_markers() {
             engine
                 .maintenance_guard_mut()
@@ -148,6 +178,8 @@ impl AutopilotService {
             "configured": true,
             "native_decision_enabled": true,
             "llm_enabled": engine.is_llm_enabled(),
+            "tier2_approval_mode": engine.tier2_approval_mode(),
+            "circuit_breaker": engine.circuit_breaker_status(),
             "outcome": outcome,
             "pending_count": pending_count,
             "prescriptions_count": prescriptions_count,
@@ -163,6 +195,7 @@ impl AutopilotService {
             .await?;
 
         let mut engine = self.engine.lock().await;
+        self.sync_backend_decision_ai_actor(&engine);
         for marker in snapshot_guard.in_flight_markers() {
             engine
                 .maintenance_guard_mut()
@@ -172,7 +205,20 @@ impl AutopilotService {
         let eval = engine.decide_now(alert).await.map_err(map_autopilot_err)?;
         self.record_card_windows(&engine);
         self.sync_after_card_decision(&engine);
-        serde_json::to_value(eval).map_err(|e| Error::Backend(Box::new(e)))
+        let mut out = serde_json::to_value(eval).map_err(|e| Error::Backend(Box::new(e)))?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "tier2_approval_mode".to_owned(),
+                serde_json::to_value(engine.tier2_approval_mode())
+                    .map_err(|e| Error::Backend(Box::new(e)))?,
+            );
+            obj.insert(
+                "circuit_breaker".to_owned(),
+                serde_json::to_value(engine.circuit_breaker_status())
+                    .map_err(|e| Error::Backend(Box::new(e)))?,
+            );
+        }
+        Ok(out)
     }
 
     async fn build_decide_alert(&self, req: DecideRequest) -> Result<AlertEvent> {
@@ -379,6 +425,8 @@ impl AutopilotService {
             } else {
                 "native_only"
             },
+            tier2_approval_mode: engine.tier2_approval_mode(),
+            circuit_breaker: engine.circuit_breaker_status(),
             provider: cfg.provider,
             fast_model: cfg.fast_model.clone(),
             deep_model: cfg.deep_model.clone(),
@@ -396,10 +444,12 @@ impl AutopilotService {
 
     pub async fn approve_card(&self, card_id: &str, actor: &str) -> Result<serde_json::Value> {
         let mut engine = self.engine.lock().await;
+        self.set_backend_human_actor(actor);
         let exec = engine
             .approve_card(card_id, actor, unix_now_ms())
             .await
             .map_err(map_autopilot_err)?;
+        self.sync_backend_decision_ai_actor(&engine);
         self.sync_after_card_decision(&engine);
         let chain_valid = engine.audit_log().verify_chain().is_ok();
         Ok(serde_json::json!({

@@ -155,6 +155,20 @@ pub struct ToolCallFunction {
     pub arguments: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseFormat {
+    #[serde(rename = "type")]
+    pub format_type: String,
+}
+
+impl ResponseFormat {
+    pub fn json_object() -> Self {
+        Self {
+            format_type: "json_object".to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: String,
@@ -163,6 +177,8 @@ pub struct ChatCompletionRequest {
     pub tools: Vec<ToolDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
 }
 
 #[derive(Serialize)]
@@ -173,6 +189,8 @@ struct BorrowedChatCompletionRequest<'a> {
     tools: &'a [ToolDefinition],
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<&'a ResponseFormat>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -252,6 +270,29 @@ impl LlmClient {
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
     ) -> Result<(ChatCompletionResponse, ScrubReport), ProviderError> {
+        self.send_completion(tier, messages, tools, None).await
+    }
+
+    /// Execute one tier-routed completion request (with optional strict JSON object mode)
+    /// after scrubbing ALL outbound messages & serialized JSON.
+    pub async fn complete_tier(
+        &self,
+        tier: ModelTier,
+        messages: &[ChatMessage],
+        json_mode: bool,
+    ) -> Result<(ChatCompletionResponse, ScrubReport), ProviderError> {
+        let fmt = json_mode.then(ResponseFormat::json_object);
+        self.send_completion(tier, messages, &[], fmt.as_ref())
+            .await
+    }
+
+    async fn send_completion(
+        &self,
+        tier: ModelTier,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        response_format: Option<&ResponseFormat>,
+    ) -> Result<(ChatCompletionResponse, ScrubReport), ProviderError> {
         let Some(http) = &self.http else {
             return Err(ProviderError::Disabled);
         };
@@ -270,6 +311,7 @@ impl LlmClient {
             messages: &scrubbed_messages,
             tools,
             tool_choice: (!tools.is_empty()).then_some("auto"),
+            response_format,
         };
 
         let raw_json =

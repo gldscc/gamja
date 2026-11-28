@@ -767,6 +767,7 @@ async fn headless_e2e_mock_llm_prompt_injection_approvals_maintenance_and_subscr
             provider: LlmProvider::OpenAiCompat,
             api_key: Some(SecretString::new("sk-test-autopilot-standalone-9999")),
             base_url: format!("http://{llm_addr}/v1"),
+            tier2_approval_mode: autopilot::Tier2ApprovalMode::ManualOnly,
             ..Default::default()
         },
     };
@@ -843,7 +844,19 @@ async fn headless_e2e_mock_llm_prompt_injection_approvals_maintenance_and_subscr
     assert_eq!(app_json["card"]["status"], "approved");
     assert_eq!(app_json["execution_result"]["audit_seq"], 42);
     assert_eq!(app_json["chain_valid"], true);
-    assert_eq!(ctrl_state.admin_ops.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctrl_state
+            .admin_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(
+                op.op,
+                contracts::controller::AdminOpKind::SetNodeState { .. }
+            ))
+            .count(),
+        1
+    );
 
     // 3. Prompt injection ticket with raw secret -> secret scrubbed + handled deterministically with 0 LLM calls
     let (t1_code, t1_body) = http_call(
@@ -1047,6 +1060,7 @@ async fn conversational_tier2_confirmation_rejection_expiry_and_suggested_prompt
             provider: LlmProvider::OpenAiCompat,
             api_key: Some(SecretString::new("sk-test-autopilot-conv-9999")),
             base_url: format!("http://{llm_addr}/v1"),
+            tier2_approval_mode: autopilot::Tier2ApprovalMode::ManualOnly,
             ..Default::default()
         },
     };
@@ -1153,7 +1167,19 @@ async fn conversational_tier2_confirmation_rejection_expiry_and_suggested_prompt
             .any(|id| id.as_str() == Some(rx1_id.as_str()))
     );
     assert!(!ack_json["suggested_prompts"].as_array().unwrap().is_empty());
-    assert_eq!(ctrl_state.admin_ops.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctrl_state
+            .admin_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(
+                op.op,
+                contracts::controller::AdminOpKind::SetNodeState { .. }
+            ))
+            .count(),
+        1
+    );
 
     // Verify prescription status synced to "approved".
     let (_, rx_list_body) = http_call(
@@ -1210,7 +1236,19 @@ async fn conversational_tier2_confirmation_rejection_expiry_and_suggested_prompt
     assert_eq!(rej_json["card"]["card_id"], card2_id);
     assert_eq!(rej_json["card"]["status"], "rejected");
     assert!(rej_json["audit_seq"].as_u64().is_some());
-    assert_eq!(ctrl_state.admin_ops.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctrl_state
+            .admin_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(
+                op.op,
+                contracts::controller::AdminOpKind::SetNodeState { .. }
+            ))
+            .count(),
+        1
+    );
 
     // 4. Decision #3 creates DrainRack card -> after 60s confirmation window expiry, "confirm rack-02" must NOT execute action!
     let (t3_code, t3_body) = http_call(
@@ -1251,7 +1289,19 @@ async fn conversational_tier2_confirmation_rejection_expiry_and_suggested_prompt
     assert_eq!(exp_json["decision_status"], "expired");
     assert_eq!(exp_json["card"]["status"], "rejected");
     assert!(exp_json["audit_seq"].as_u64().is_some());
-    assert_eq!(ctrl_state.admin_ops.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctrl_state
+            .admin_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(
+                op.op,
+                contracts::controller::AdminOpKind::SetNodeState { .. }
+            ))
+            .count(),
+        1
+    );
 
     // 5. Regular /v1/autopilot/ask returns suggested_prompts, prescriptions_referenced, and audit_seq field.
     let (ask_code, ask_body) = http_call(
@@ -1474,7 +1524,27 @@ async fn keyless_two_plane_decide_prescriptions_ask_fallback_and_subscriber_filt
     let confirm_json: serde_json::Value = serde_json::from_str(&confirm_body).unwrap();
     assert_eq!(confirm_json["decision_status"], "approved");
     assert_eq!(confirm_json["card"]["status"], "approved");
-    assert_eq!(ctrl_state.admin_ops.lock().unwrap().len(), 1);
+    {
+        let ops = ctrl_state.admin_ops.lock().unwrap();
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(
+                    op.op,
+                    contracts::controller::AdminOpKind::SetNodeState { .. }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(
+                    op.op,
+                    contracts::controller::AdminOpKind::AdjustScrubIops { .. }
+                ))
+                .count(),
+            2
+        );
+    }
 
     // Status reflects native_only + prescriptions + approved state
     let (st_code, st_body) =

@@ -8,10 +8,23 @@ use super::{
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::AUDIT_LOG;
 use contracts::{
+    controller::AdminOpKind,
     events::{CloudEvent, EventSeverity, HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
 };
 use model::Result;
+use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
+
+pub(in crate::store) const OPS_SCRUB_IOPS_PREFIX: &[u8] = b"\x82scrub_iops/";
+pub(in crate::store) const OPS_REBALANCE_THROTTLE_PREFIX: &[u8] = b"\x82rebal_mbps/";
+
+fn scrub_iops_ops_key(target_node_id: &str) -> Vec<u8> {
+    [OPS_SCRUB_IOPS_PREFIX, target_node_id.as_bytes()].concat()
+}
+
+fn rebalance_throttle_ops_key(target: &str) -> Vec<u8> {
+    [OPS_REBALANCE_THROTTLE_PREFIX, target.as_bytes()].concat()
+}
 
 pub(super) fn append_outbox_event_in_tx(
     tx: &kv::WriteTransaction<'_>,
@@ -469,6 +482,131 @@ pub(super) fn apply_rotate_scim_token(
         external_auth: Some(config),
         ..SnapshotDelta::default()
     };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_set_scrub_iops(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    config: ScrubIopsLimitRecord,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    if let Err(err) = (AdminOpKind::AdjustScrubIops {
+        target_node_id: config.target_node_id.clone(),
+        iops_limit: config.iops_limit,
+    })
+    .validate()
+    {
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: err.to_string(),
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+    let mut tbl = tx.open_table(OPS_STATE)?;
+    let key = scrub_iops_ops_key(&config.target_node_id);
+    let bytes = encode(&config)?;
+    tbl.insert(key.as_slice(), bytes.as_slice())?;
+    drop(tbl);
+
+    let mut delta = SnapshotDelta {
+        upsert_scrub_iops: vec![config.clone()],
+        ..SnapshotDelta::default()
+    };
+    let evt = CloudEvent::new(
+        format!(
+            "scrub-iops-{}-{}",
+            config.target_node_id, audit.timestamp_ms
+        ),
+        format!("gamja-controller/{}", audit.actor),
+        "io.gamja.ops.scrub_iops_adjusted",
+        audit.timestamp_ms,
+        config.target_node_id.clone(),
+        EventSeverity::Info,
+        serde_json::json!({
+            "target_node_id": config.target_node_id,
+            "iops_limit": config.iops_limit,
+        }),
+    );
+    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_set_rebalance_throttle(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    config: RebalanceThrottleRecord,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    if let Err(err) = (AdminOpKind::SetRebalanceThrottle {
+        target: config.target.clone(),
+        mbps: config.mbps,
+    })
+    .validate()
+    {
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: err.to_string(),
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+    let mut tbl = tx.open_table(OPS_STATE)?;
+    let key = rebalance_throttle_ops_key(&config.target);
+    let bytes = encode(&config)?;
+    tbl.insert(key.as_slice(), bytes.as_slice())?;
+    drop(tbl);
+
+    let mut delta = SnapshotDelta {
+        upsert_rebalance_throttles: vec![config.clone()],
+        ..SnapshotDelta::default()
+    };
+    let evt = CloudEvent::new(
+        format!("rebal-throttle-{}-{}", config.target, audit.timestamp_ms),
+        format!("gamja-controller/{}", audit.actor),
+        "io.gamja.ops.rebalance_throttle_adjusted",
+        audit.timestamp_ms,
+        config.target.clone(),
+        EventSeverity::Info,
+        serde_json::json!({
+            "target": config.target,
+            "mbps": config.mbps,
+        }),
+    );
+    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,

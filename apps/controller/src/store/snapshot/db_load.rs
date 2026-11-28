@@ -12,6 +12,7 @@ use crate::store::{
         autorag_dlq_storage_id,
     },
     apply_branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
+    apply_ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
     apply_projections::OPS_PROJECTION_PREFIX,
     apply_shield::{
         OPS_QUARANTINE_PREFIX, OPS_SHIELD_ALERTS_TOTAL_KEY, OPS_SHIELD_POLICY_KEY,
@@ -38,6 +39,7 @@ use std::{
     sync::Arc,
 };
 use transport::control::Placement;
+use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 fn load_arc_map<T: DeserializeOwned>(
     tx: &ReadTransaction,
@@ -213,6 +215,8 @@ pub(in crate::store) fn build_snapshot_from_db(
     let mut autorag_dlq = BTreeMap::new();
     let mut worm_locks = BTreeMap::new();
     let mut quarantined_principals = BTreeMap::new();
+    let mut scrub_iops_limits = BTreeMap::new();
+    let mut rebalance_throttles = BTreeMap::new();
     let shield_policy = ops_tbl
         .get(OPS_SHIELD_POLICY_KEY)?
         .map(|val| {
@@ -268,6 +272,17 @@ pub(in crate::store) fn build_snapshot_from_db(
                 .map_err(|_| Error::Corruption("corrupt ops_state quarantine record".into()))?;
             let id: Arc<str> = Arc::from(rec.principal_id.as_str());
             quarantined_principals.insert(id, Arc::new(rec));
+        } else if key_bytes.starts_with(OPS_SCRUB_IOPS_PREFIX) {
+            let rec: ScrubIopsLimitRecord = serde_json::from_slice(v.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state scrub_iops record".into()))?;
+            let id: Arc<str> = Arc::from(rec.target_node_id.as_str());
+            scrub_iops_limits.insert(id, Arc::new(rec));
+        } else if key_bytes.starts_with(OPS_REBALANCE_THROTTLE_PREFIX) {
+            let rec: RebalanceThrottleRecord = serde_json::from_slice(v.value()).map_err(|_| {
+                Error::Corruption("corrupt ops_state rebalance_throttle record".into())
+            })?;
+            let id: Arc<str> = Arc::from(rec.target.as_str());
+            rebalance_throttles.insert(id, Arc::new(rec));
         } else if let Some((ts, _)) = decode_branch_ts_ops_key(key_bytes)
             && let Ok(gen_bytes) = <[u8; 8]>::try_from(v.value())
         {
@@ -315,6 +330,8 @@ pub(in crate::store) fn build_snapshot_from_db(
         worm_locks: Arc::new(worm_locks),
         quarantined_principals: Arc::new(quarantined_principals),
         shield_suspected_alerts_total,
+        scrub_iops_limits: Arc::new(scrub_iops_limits),
+        rebalance_throttles: Arc::new(rebalance_throttles),
     };
     snapshot.rebuild_join_token_summaries();
     snapshot.rebuild_agent_projections();

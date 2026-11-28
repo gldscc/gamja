@@ -1,20 +1,23 @@
 //! AutopilotEngine orchestrating Plane 1 (Pure-Rust Decision AI) & Plane 2 (On-Demand LLM Pilot).
 
+mod cards;
 mod runner;
+mod tier2_review;
 
 use crate::{
     audit::AuditLog,
     coalescer::{AlertEvent, IncidentCoalescer, MaintenanceConflictGuard, MaintenanceKind},
-    config::AutopilotConfig,
+    config::{AutopilotConfig, Tier2ApprovalMode},
     decision::{
-        CoalescedDecisionOutcome, DecisionEngine, DecisionEvalResult, DecisionPrescription,
-        PrescriptionStatus, RuleSet, VerificationOutcome,
+        CircuitBreakerStatus, CoalescedDecisionOutcome, DecisionEngine, DecisionEvalResult,
+        DecisionPrescription, HourlyCircuitBreaker, RuleSet, VerificationOutcome,
     },
     playbooks::{ClusterBackend, EvidenceBundle},
     policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard, ToolRegistry},
     provider::{LlmClient, ModelTier, ProviderError},
     scrubber::{ScrubReport, scrub_json_value, scrub_outbound},
 };
+use runner::{build_grounded_native_context, build_native_fallback_answer};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -114,11 +117,13 @@ pub struct AutopilotEngine {
     pub(super) client: LlmClient,
     coalescer: IncidentCoalescer,
     maintenance: MaintenanceConflictGuard,
-    decision: DecisionEngine,
+    pub(super) decision: DecisionEngine,
     pub(super) audit: AuditLog,
     pub(super) cards: Vec<HumanApprovalCard>,
     pub(super) next_card_seq: u64,
     pub(super) backend: Arc<dyn ClusterBackend>,
+    pub(super) tier2_approval_mode: Tier2ApprovalMode,
+    pub(super) circuit_breaker: HourlyCircuitBreaker,
 }
 
 impl AutopilotEngine {
@@ -127,6 +132,8 @@ impl AutopilotEngine {
         backend: Arc<dyn ClusterBackend>,
     ) -> Result<Self, AutopilotError> {
         let coalesce_secs = config.coalesce_window_secs;
+        let tier2_approval_mode = config.tier2_approval_mode;
+        let hourly_cap = config.tier2_max_auto_approvals_per_hour;
         let client = LlmClient::new(config).map_err(|e| match e {
             ProviderError::Config(m) => AutopilotError::InvalidConfig(m),
             other => AutopilotError::Provider(other.to_string()),
@@ -140,6 +147,8 @@ impl AutopilotEngine {
             cards: Vec::new(),
             next_card_seq: 1,
             backend,
+            tier2_approval_mode,
+            circuit_breaker: HourlyCircuitBreaker::new(hourly_cap),
         })
     }
 
@@ -149,6 +158,22 @@ impl AutopilotEngine {
 
     pub fn is_llm_enabled(&self) -> bool {
         self.client.is_enabled()
+    }
+
+    pub fn tier2_approval_mode(&self) -> Tier2ApprovalMode {
+        self.tier2_approval_mode
+    }
+
+    pub fn set_tier2_approval_mode(&mut self, mode: Tier2ApprovalMode) {
+        self.tier2_approval_mode = mode;
+    }
+
+    pub fn circuit_breaker_status(&self) -> CircuitBreakerStatus {
+        self.circuit_breaker.status(unix_now_ms())
+    }
+
+    pub fn circuit_breaker_status_at(&self, now_ms: u64) -> CircuitBreakerStatus {
+        self.circuit_breaker.status(now_ms)
     }
 
     pub fn audit_log(&self) -> &AuditLog {
@@ -256,7 +281,12 @@ impl AutopilotEngine {
                 marker_id,
                 kind,
             }),
-            CoalescedDecisionOutcome::Evaluated { incident_id, eval } => {
+            CoalescedDecisionOutcome::Evaluated {
+                incident_id,
+                mut eval,
+            } => {
+                let review_now_ms = eval.prescription.created_at_ms;
+                self.process_tier2_reviews(&mut eval, review_now_ms).await;
                 let summary = format_prescription_summary(&eval.prescription);
                 Ok(TicketOutcome::Completed {
                     incident_id,
@@ -286,7 +316,8 @@ impl AutopilotEngine {
 
     /// Immediately evaluate an alert via Plane 1 [`DecisionEngine`] (bypasses 60s coalescer dedup
     /// for on-demand `POST /v1/autopilot/decide`, while still enforcing `MaintenanceConflictGuard`
-    /// and `PolicyGate`). Makes ZERO LLM calls.
+    /// and `PolicyGate`). Makes ZERO LLM calls for Tier-0/Tier-1 rules; runs Decision AI review
+    /// on newly emitted Tier-2 cards according to [`Tier2ApprovalMode`].
     pub async fn decide_now(
         &mut self,
         alert: AlertEvent,
@@ -296,7 +327,8 @@ impl AutopilotEngine {
         } else {
             format!("decide-{}", alert.event_id)
         };
-        let eval = self
+        let review_now_ms = alert.timestamp_ms;
+        let mut eval = self
             .decision
             .evaluate_alert(
                 &alert,
@@ -309,6 +341,7 @@ impl AutopilotEngine {
                 &mut self.next_card_seq,
             )
             .await;
+        self.process_tier2_reviews(&mut eval, review_now_ms).await;
         Ok(eval)
     }
 
@@ -396,87 +429,6 @@ impl AutopilotEngine {
             scrub_report,
         })
     }
-
-    /// Approve a pending Tier-2 [`HumanApprovalCard`], execute it on the backend, and record human audit.
-    pub async fn approve_card(
-        &mut self,
-        card_id: &str,
-        human_user: &str,
-        now_ms: u64,
-    ) -> Result<ApprovedCardExecution, AutopilotError> {
-        let idx = self
-            .cards
-            .iter()
-            .position(|c| c.card_id == card_id)
-            .ok_or_else(|| AutopilotError::CardNotFound(card_id.to_owned()))?;
-        if self.cards[idx].status != ApprovalCardStatus::Pending {
-            return Err(AutopilotError::CardAlreadyDecided(card_id.to_owned()));
-        }
-        let action = self.cards[idx].action.clone();
-        let result = match &action {
-            crate::policy::Tier2Action::RestoreWormSnapshot { .. } => {
-                self.backend.restore_worm_snapshot(&action).await
-            }
-            _ => self.backend.execute_tier2_approved(&action).await,
-        }
-        .map_err(AutopilotError::Backend)?;
-
-        let card = &mut self.cards[idx];
-        card.status = ApprovalCardStatus::Approved;
-        card.decided_at_ms = Some(now_ms);
-        card.decided_by = Some(human_user.to_owned());
-        card.decision_reason = Some("approved by human operator".to_owned());
-        self.decision
-            .sync_card_status(card_id, ApprovalCardStatus::Approved);
-
-        self.audit.append(
-            now_ms,
-            AuditLog::human_actor(human_user),
-            ActionTier::Tier2HumanApprovalRequired,
-            card.action_name.as_str(),
-            "approved_by_human",
-        );
-
-        Ok(ApprovedCardExecution {
-            card: card.clone(),
-            execution_result: result,
-        })
-    }
-
-    /// Reject a pending Tier-2 [`HumanApprovalCard`] and record human rejection in BLAKE3 audit log.
-    pub fn reject_card(
-        &mut self,
-        card_id: &str,
-        human_user: &str,
-        reason: &str,
-        now_ms: u64,
-    ) -> Result<HumanApprovalCard, AutopilotError> {
-        let idx = self
-            .cards
-            .iter()
-            .position(|c| c.card_id == card_id)
-            .ok_or_else(|| AutopilotError::CardNotFound(card_id.to_owned()))?;
-        if self.cards[idx].status != ApprovalCardStatus::Pending {
-            return Err(AutopilotError::CardAlreadyDecided(card_id.to_owned()));
-        }
-        let card = &mut self.cards[idx];
-        card.status = ApprovalCardStatus::Rejected;
-        card.decided_at_ms = Some(now_ms);
-        card.decided_by = Some(human_user.to_owned());
-        card.decision_reason = Some(reason.to_owned());
-        self.decision
-            .sync_card_status(card_id, ApprovalCardStatus::Rejected);
-
-        self.audit.append(
-            now_ms,
-            AuditLog::human_actor(human_user),
-            ActionTier::Tier2HumanApprovalRequired,
-            card.action_name.as_str(),
-            "rejected_by_human",
-        );
-
-        Ok(card.clone())
-    }
 }
 
 fn format_prescription_summary(rx: &DecisionPrescription) -> String {
@@ -490,114 +442,6 @@ fn format_prescription_summary(rx: &DecisionPrescription) -> String {
     if let Some(card_id) = &rx.approval_card_id {
         let _ = write!(out, " | approve via: confirm {card_id}");
     }
-    out
-}
-
-fn build_grounded_native_context(
-    prescriptions: &[DecisionPrescription],
-    cards: &[HumanApprovalCard],
-    audit: &AuditLog,
-) -> String {
-    let mut out = String::new();
-    let recent: Vec<&DecisionPrescription> = prescriptions.iter().rev().take(8).collect();
-    let _ = writeln!(out, "Active DecisionPrescriptions ({}):", recent.len());
-    for rx in recent {
-        let _ = writeln!(
-            out,
-            "- id={} incident={} rule={} tier={} status={:?} action=\"{}\" root_cause=\"{}\" card={}",
-            rx.prescription_id,
-            rx.incident_id,
-            rx.rule_id,
-            rx.tier,
-            rx.status,
-            rx.recommended_action,
-            rx.root_cause,
-            rx.approval_card_id.as_deref().unwrap_or("none")
-        );
-    }
-
-    let pending: Vec<&HumanApprovalCard> = cards
-        .iter()
-        .filter(|c| c.status == ApprovalCardStatus::Pending)
-        .collect();
-    let _ = writeln!(out, "Pending HumanApprovalCards ({}):", pending.len());
-    for card in pending {
-        let _ = writeln!(
-            out,
-            "- card_id={} action={} blast_radius=\"{}\" rollback=\"{}\" command=\"confirm {}\"",
-            card.card_id, card.action_name, card.blast_radius, card.rollback_hint, card.card_id
-        );
-    }
-
-    let chain_valid = audit.verify_chain().is_ok();
-    let _ = writeln!(
-        out,
-        "BLAKE3 Audit Context: entries={} head_hash={} chain_valid={}",
-        audit.len(),
-        audit.head_hash(),
-        chain_valid
-    );
-    out
-}
-
-fn build_native_fallback_answer(
-    question: &str,
-    prescriptions: &[DecisionPrescription],
-    pending_cards: &[&HumanApprovalCard],
-    audit: &AuditLog,
-) -> String {
-    let mut out = String::from(
-        "Native Decision Engine active (LLM Admin Pilot unconfigured; 0 background LLM calls).\n",
-    );
-    let _ = writeln!(out, "Question: {question}");
-
-    if prescriptions.is_empty() {
-        out.push_str("Active prescriptions: none recorded yet.\n");
-    } else {
-        let recent: Vec<&DecisionPrescription> = prescriptions.iter().rev().take(5).collect();
-        let _ = writeln!(
-            out,
-            "Recent DecisionPrescriptions ({} total, showing {}):",
-            prescriptions.len(),
-            recent.len()
-        );
-        for rx in recent {
-            let status_label = match rx.status {
-                PrescriptionStatus::Executed => "executed",
-                PrescriptionStatus::RolledBack => "rolled_back",
-                PrescriptionStatus::PendingApproval => "pending_approval",
-                PrescriptionStatus::Approved => "approved",
-                PrescriptionStatus::Rejected => "rejected",
-                PrescriptionStatus::SuppressedByMaintenance => "suppressed_by_maintenance",
-                PrescriptionStatus::DeniedByPolicy => "denied_by_policy",
-                PrescriptionStatus::Advisory => "advisory",
-                PrescriptionStatus::Failed => "failed",
-            };
-            let _ = writeln!(
-                out,
-                "- {} [{}] {} ({}) -> {}",
-                rx.prescription_id, status_label, rx.title, rx.rule_id, rx.recommended_action
-            );
-        }
-    }
-
-    if !pending_cards.is_empty() {
-        let _ = writeln!(out, "Pending Tier-2 approvals ({}):", pending_cards.len());
-        for card in pending_cards {
-            let _ = writeln!(
-                out,
-                "- {} ({}) -> run `confirm {}` or `reject {}`",
-                card.card_id, card.action_name, card.card_id, card.card_id
-            );
-        }
-    }
-
-    let _ = write!(
-        out,
-        "Audit chain: {} entries (valid={}). Set GAMJA_AI_API_KEY to enable generative Pilot Q&A.",
-        audit.len(),
-        audit.verify_chain().is_ok()
-    );
     out
 }
 

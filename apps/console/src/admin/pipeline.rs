@@ -513,6 +513,13 @@ impl GuardedOpPipeline<'_> {
                 let client = self.direct_agent_client(&target_node_id)?;
                 agent_op_outcome(client.device_op(request), |res| res.detail.clone())
             }
+            AdminOpKind::AdjustScrubIops { .. }
+            | AdminOpKind::SetRebalanceThrottle { .. }
+            | AdminOpKind::DrainRack { .. } => {
+                return Err(Error::InvalidArgument(
+                    "cluster-wide scrub/rebalance/rack control requires gamja-controller",
+                ));
+            }
         };
 
         Ok(ExecutionOutcome::Direct {

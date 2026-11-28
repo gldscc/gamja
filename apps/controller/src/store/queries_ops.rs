@@ -11,6 +11,7 @@ use contracts::{
     unified_view::{ProjectionId, ProjectionRef},
 };
 use model::{Error, Result};
+use transport::control::{RebalanceThrottleRecord, RuntimeLimitsReply, ScrubIopsLimitRecord};
 
 impl ControllerStore {
     pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<OutboxEventRecord> {
@@ -352,6 +353,38 @@ impl ControllerStore {
                 .map(|q| (**q).clone())
                 .collect(),
             suspected_alerts_total: snap.shield_suspected_alerts_total,
+        }
+    }
+
+    pub fn get_scrub_iops_limit(&self, target_node_id: &str) -> Option<ScrubIopsLimitRecord> {
+        self.snapshot
+            .load()
+            .scrub_iops_limits
+            .get(target_node_id)
+            .map(|r| (**r).clone())
+    }
+
+    pub fn get_rebalance_throttle(&self, target: &str) -> Option<RebalanceThrottleRecord> {
+        self.snapshot
+            .load()
+            .rebalance_throttles
+            .get(target)
+            .map(|r| (**r).clone())
+    }
+
+    pub fn runtime_limits(&self) -> RuntimeLimitsReply {
+        let snap = self.snapshot.load();
+        RuntimeLimitsReply {
+            scrub_iops_limits: snap
+                .scrub_iops_limits
+                .values()
+                .map(|r| (**r).clone())
+                .collect(),
+            rebalance_throttles: snap
+                .rebalance_throttles
+                .values()
+                .map(|r| (**r).clone())
+                .collect(),
         }
     }
 }

@@ -100,6 +100,34 @@ pub struct UpgradeTargetRequest {
     pub target_version: String,
 }
 
+/// Persisted per-node scrub IOPS runtime limit stored in controller `OPS_STATE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScrubIopsLimitRecord {
+    pub target_node_id: String,
+    pub iops_limit: u32,
+    pub updated_at_ms: u64,
+}
+
+/// Persisted rebalance throttle bandwidth limit stored in controller `OPS_STATE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebalanceThrottleRecord {
+    pub target: String,
+    pub mbps: u32,
+    pub updated_at_ms: u64,
+}
+
+/// Runtime operational limits persisted by `gamja-controller` (`POST /v1/ctrl/ops/runtime-limits`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeLimitsReply {
+    #[serde(default)]
+    pub scrub_iops_limits: Vec<ScrubIopsLimitRecord>,
+    #[serde(default)]
+    pub rebalance_throttles: Vec<RebalanceThrottleRecord>,
+}
+
 impl UpgradeTargetRequest {
     pub fn validate(&self) -> Result<()> {
         if self.target_version.is_empty() || self.target_version.len() > 64 {
@@ -240,6 +268,10 @@ impl ControllerClient {
             &serde_json::json!({}),
             None,
         )
+    }
+
+    pub fn get_runtime_limits(&self) -> Result<RuntimeLimitsReply> {
+        self.post_json("/v1/ctrl/ops/runtime-limits", &serde_json::json!({}), None)
     }
 }
 

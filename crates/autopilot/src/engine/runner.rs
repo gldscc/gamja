@@ -2,6 +2,7 @@ use super::{AutopilotEngine, AutopilotError};
 use crate::{
     audit::AuditLog,
     config::MAX_AGENT_STEPS,
+    decision::{DecisionPrescription, PrescriptionStatus},
     policy::{
         ActionTier, ApprovalCardStatus, HumanApprovalCard, PolicyDecision, PolicyGate,
         ToolDefinition,
@@ -9,7 +10,7 @@ use crate::{
     provider::{ChatMessage, ModelTier, ToolCall},
     scrubber::{ScrubReport, scrub_json_value, scrub_outbound},
 };
-use std::sync::Arc;
+use std::{fmt::Write as _, sync::Arc};
 
 pub(super) struct LoopOutcome {
     pub model_used: String,
@@ -299,6 +300,8 @@ impl AutopilotEngine {
                     decided_at_ms: None,
                     decided_by: None,
                     decision_reason: None,
+                    dossier: None,
+                    ai_review: None,
                 };
                 self.cards.push(card.clone());
                 ctx.blocked_cards.push(card);
@@ -339,4 +342,112 @@ fn requests_deep_escalation(content: &str) -> bool {
     lower.contains("escalate_deep_rca")
         || lower.contains("\"needs_deep_rca\":true")
         || lower.contains("\"needs_deep_rca\": true")
+}
+
+pub(super) fn build_grounded_native_context(
+    prescriptions: &[DecisionPrescription],
+    cards: &[HumanApprovalCard],
+    audit: &AuditLog,
+) -> String {
+    let mut out = String::new();
+    let recent: Vec<&DecisionPrescription> = prescriptions.iter().rev().take(8).collect();
+    let _ = writeln!(out, "Active DecisionPrescriptions ({}):", recent.len());
+    for rx in recent {
+        let _ = writeln!(
+            out,
+            "- id={} incident={} rule={} tier={} status={:?} action=\"{}\" root_cause=\"{}\" card={}",
+            rx.prescription_id,
+            rx.incident_id,
+            rx.rule_id,
+            rx.tier,
+            rx.status,
+            rx.recommended_action,
+            rx.root_cause,
+            rx.approval_card_id.as_deref().unwrap_or("none")
+        );
+    }
+
+    let pending: Vec<&HumanApprovalCard> = cards
+        .iter()
+        .filter(|c| c.status == ApprovalCardStatus::Pending)
+        .collect();
+    let _ = writeln!(out, "Pending HumanApprovalCards ({}):", pending.len());
+    for card in pending {
+        let _ = writeln!(
+            out,
+            "- card_id={} action={} blast_radius=\"{}\" rollback=\"{}\" command=\"confirm {}\"",
+            card.card_id, card.action_name, card.blast_radius, card.rollback_hint, card.card_id
+        );
+    }
+
+    let chain_valid = audit.verify_chain().is_ok();
+    let _ = writeln!(
+        out,
+        "BLAKE3 Audit Context: entries={} head_hash={} chain_valid={}",
+        audit.len(),
+        audit.head_hash(),
+        chain_valid
+    );
+    out
+}
+
+pub(super) fn build_native_fallback_answer(
+    question: &str,
+    prescriptions: &[DecisionPrescription],
+    pending_cards: &[&HumanApprovalCard],
+    audit: &AuditLog,
+) -> String {
+    let mut out = String::from(
+        "Native Decision Engine active (LLM Admin Pilot unconfigured; 0 background LLM calls).\n",
+    );
+    let _ = writeln!(out, "Question: {question}");
+
+    if prescriptions.is_empty() {
+        out.push_str("Active prescriptions: none recorded yet.\n");
+    } else {
+        let recent: Vec<&DecisionPrescription> = prescriptions.iter().rev().take(5).collect();
+        let _ = writeln!(
+            out,
+            "Recent DecisionPrescriptions ({} total, showing {}):",
+            prescriptions.len(),
+            recent.len()
+        );
+        for rx in recent {
+            let status_label = match rx.status {
+                PrescriptionStatus::Executed => "executed",
+                PrescriptionStatus::RolledBack => "rolled_back",
+                PrescriptionStatus::PendingApproval => "pending_approval",
+                PrescriptionStatus::Approved => "approved",
+                PrescriptionStatus::Rejected => "rejected",
+                PrescriptionStatus::SuppressedByMaintenance => "suppressed_by_maintenance",
+                PrescriptionStatus::DeniedByPolicy => "denied_by_policy",
+                PrescriptionStatus::Advisory => "advisory",
+                PrescriptionStatus::Failed => "failed",
+            };
+            let _ = writeln!(
+                out,
+                "- {} [{}] {} ({}) -> {}",
+                rx.prescription_id, status_label, rx.title, rx.rule_id, rx.recommended_action
+            );
+        }
+    }
+
+    if !pending_cards.is_empty() {
+        let _ = writeln!(out, "Pending Tier-2 approvals ({}):", pending_cards.len());
+        for card in pending_cards {
+            let _ = writeln!(
+                out,
+                "- {} ({}) -> run `confirm {}` or `reject {}`",
+                card.card_id, card.action_name, card.card_id, card.card_id
+            );
+        }
+    }
+
+    let _ = write!(
+        out,
+        "Audit chain: {} entries (valid={}). Set GAMJA_AI_API_KEY to enable generative Pilot Q&A.",
+        audit.len(),
+        audit.verify_chain().is_ok()
+    );
+    out
 }

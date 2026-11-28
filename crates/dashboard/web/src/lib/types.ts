@@ -999,7 +999,10 @@ export type ConsoleAdminOp =
       table: string;
       index_name: string;
       partition_id?: number;
-    };
+    }
+  | { action: 'scrub_iops_set'; target_node_id: string; iops_limit: number }
+  | { action: 'rebalance_throttle_set'; target: string; mbps: number }
+  | { action: 'rack_drain'; rack_id: string; reason?: string };
 
 export interface AdminOpPreviewReply {
   action: string;
@@ -1077,6 +1080,81 @@ export interface ClusterFeatureVector {
   standby_replica_id?: string | null;
 }
 
+export type Tier2ApprovalMode = 'auto_approve' | 'advisory' | 'manual_only';
+
+export type ReviewVerdict = 'approve' | 'reject' | 'escalate_to_human';
+
+export interface CircuitBreakerStatus {
+  count: number;
+  limit: number;
+  remaining: number;
+  tripped: boolean;
+}
+
+export interface DossierClusterSummary {
+  cluster_id: string;
+  term: number;
+  revision: number;
+  quorum_size: number;
+  total_nodes: number;
+  healthy_nodes: number;
+  degraded_nodes: number;
+  agents_summary: string;
+  groups_summary: string;
+}
+
+export interface DossierTargetMetrics {
+  target_id: string;
+  disk_pressure_pct: number;
+  mem_pressure_pct: number;
+  repl_lag: number;
+  scrub_pct: number;
+  p99_ms: number;
+  features: ClusterFeatureVector;
+}
+
+export interface DossierTimelineEvent {
+  time_ms: number;
+  severity: string;
+  event_type: string;
+  subject: string;
+  summary: string;
+}
+
+export interface DossierMaintenanceStatus {
+  in_flight: string[];
+  conflict_detected: boolean;
+  conflict_detail?: string | null;
+}
+
+export interface Tier2EvidenceDossier {
+  cluster_summary: DossierClusterSummary;
+  target_metrics: DossierTargetMetrics;
+  recent_events: DossierTimelineEvent[];
+  maintenance: DossierMaintenanceStatus;
+  blast_radius: string;
+  preflight_results: string[];
+  rollback_plan: string;
+  evidence_hash: string;
+}
+
+export interface Tier2AiReview {
+  decision: ReviewVerdict | string;
+  confidence_pct: number;
+  reasoning: string;
+  risk_checks: string[];
+  model: string;
+  actor: string;
+  evidence_hash: string;
+  reviewed_at_ms?: number;
+  fallback_reason?: string | null;
+}
+
+export interface DecisionAiModeResponse {
+  tier2_approval_mode: Tier2ApprovalMode;
+  circuit_breaker: CircuitBreakerStatus;
+}
+
 export interface DecisionPrescription {
   prescription_id: string;
   incident_id: string;
@@ -1093,6 +1171,8 @@ export interface DecisionPrescription {
   audit_seq: number;
   created_at_ms: number;
   features?: ClusterFeatureVector;
+  dossier?: Tier2EvidenceDossier | null;
+  ai_review?: Tier2AiReview | null;
 }
 
 export interface AutopilotPrescriptionsResponse {
@@ -1120,6 +1200,8 @@ export interface AutopilotDecideResponse {
   evidence?: unknown;
   suppressed_by_maintenance?: boolean;
   maintenance_marker_id?: string | null;
+  tier2_approval_mode?: Tier2ApprovalMode | string;
+  circuit_breaker?: CircuitBreakerStatus | null;
 }
 
 export interface AutopilotIncident {
@@ -1141,8 +1223,12 @@ export interface AutopilotApprovalCard {
   blast_radius: string;
   rollback_hint: string;
   evidence_summary: string;
+  created_at_ms?: number;
   decided_by?: string | null;
   decided_at_ms?: number | null;
+  decision_reason?: string | null;
+  dossier?: Tier2EvidenceDossier | null;
+  ai_review?: Tier2AiReview | null;
 }
 
 export interface AutopilotAuditEntry {
@@ -1161,6 +1247,8 @@ export interface AutopilotStatus {
   native_decision_enabled?: boolean;
   llm_enabled?: boolean;
   mode?: string;
+  tier2_approval_mode?: Tier2ApprovalMode | string;
+  circuit_breaker?: CircuitBreakerStatus | null;
   provider?: string;
   standalone?: boolean;
   reason?: string;

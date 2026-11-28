@@ -1,16 +1,25 @@
 use super::{
-    JoinTokenSpec, MAX_AUDIT_DETAIL_BYTES, MAX_AUDIT_FIELD_BYTES, MAX_AUDIT_PAGE_LIMIT, PeerRole,
-    ReplicaGroupRecord, hex16_serde, hex32_serde, validate_node_id,
+    JoinTokenSpec, MAX_AUDIT_DETAIL_BYTES, MAX_AUDIT_FIELD_BYTES, MAX_AUDIT_PAGE_LIMIT,
+    MAX_NODE_ID_BYTES, PeerRole, ReplicaGroupRecord, hex16_serde, hex32_serde, validate_node_id,
 };
 use crate::{
     agent::{
-        DeviceOpRequest, NodeStateRequest, OnlineGcRequest, PromoteTermRequest, SealSegmentRequest,
-        StepDownRequest,
+        DeviceOpRequest, MAX_AGENT_REASON_BYTES, NodeStateRequest, OnlineGcRequest,
+        PromoteTermRequest, SealSegmentRequest, StepDownRequest,
     },
-    replication::{ReplicaGroupId, ReplicaId, encode_hex},
+    replication::{ReplicaGroupId, ReplicaId, encode_hex, valid_domain_id},
 };
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
+
+/// Minimum allowed scrub IOPS limit for controller admin ops.
+pub const MIN_SCRUB_IOPS: u32 = 100;
+/// Maximum allowed scrub IOPS limit for controller admin ops.
+pub const MAX_SCRUB_IOPS: u32 = 50_000;
+/// Minimum allowed rebalance throttle (MB/s) for controller admin ops.
+pub const MIN_REBALANCE_MBPS: u32 = 10;
+/// Maximum allowed rebalance throttle (MB/s) for controller admin ops.
+pub const MAX_REBALANCE_MBPS: u32 = 1_000;
 
 /// One tamper-evident BLAKE3 hash-chained immutable audit log entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +198,19 @@ pub enum AdminOpKind {
         target_node_id: String,
         request: DeviceOpRequest,
     },
+    AdjustScrubIops {
+        target_node_id: String,
+        iops_limit: u32,
+    },
+    SetRebalanceThrottle {
+        target: String,
+        mbps: u32,
+    },
+    DrainRack {
+        rack_id: String,
+        #[serde(default)]
+        reason: String,
+    },
 }
 
 impl AdminOpKind {
@@ -203,6 +225,9 @@ impl AdminOpKind {
             Self::PromoteTerm { .. } => "repl_promote",
             Self::SealSegment { .. } => "segment_seal",
             Self::DeviceOp { .. } => "device_op",
+            Self::AdjustScrubIops { .. } => "scrub_iops_set",
+            Self::SetRebalanceThrottle { .. } => "rebalance_throttle_set",
+            Self::DrainRack { .. } => "rack_drain",
         }
     }
 
@@ -219,7 +244,10 @@ impl AdminOpKind {
             | Self::PlannedStepDown { target_node_id, .. }
             | Self::PromoteTerm { target_node_id, .. }
             | Self::SealSegment { target_node_id, .. }
-            | Self::DeviceOp { target_node_id, .. } => target_node_id.clone(),
+            | Self::DeviceOp { target_node_id, .. }
+            | Self::AdjustScrubIops { target_node_id, .. } => target_node_id.clone(),
+            Self::SetRebalanceThrottle { target, .. } => target.clone(),
+            Self::DrainRack { rack_id, .. } => rack_id.clone(),
         }
     }
 
@@ -269,6 +297,44 @@ impl AdminOpKind {
                 request.validate()
             }
             Self::DeviceOp { target_node_id, .. } => validate_node_id(target_node_id),
+            Self::AdjustScrubIops {
+                target_node_id,
+                iops_limit,
+            } => {
+                validate_node_id(target_node_id)?;
+                if !(MIN_SCRUB_IOPS..=MAX_SCRUB_IOPS).contains(iops_limit) {
+                    return Err(Error::InvalidArgument(
+                        "scrub iops_limit outside 100..=50000 bound",
+                    ));
+                }
+                Ok(())
+            }
+            Self::SetRebalanceThrottle { target, mbps } => {
+                if target.len() > MAX_NODE_ID_BYTES || !valid_domain_id(target) {
+                    return Err(Error::InvalidArgument(
+                        "rebalance throttle target must be 1..=128 ASCII [a-zA-Z0-9._-] bytes",
+                    ));
+                }
+                if !(MIN_REBALANCE_MBPS..=MAX_REBALANCE_MBPS).contains(mbps) {
+                    return Err(Error::InvalidArgument(
+                        "rebalance throttle mbps outside 10..=1000 bound",
+                    ));
+                }
+                Ok(())
+            }
+            Self::DrainRack { rack_id, reason } => {
+                if rack_id.len() > MAX_NODE_ID_BYTES || !valid_domain_id(rack_id) {
+                    return Err(Error::InvalidArgument(
+                        "drain rack_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes",
+                    ));
+                }
+                if reason.len() > MAX_AGENT_REASON_BYTES {
+                    return Err(Error::InvalidArgument(
+                        "drain rack reason exceeds maximum length",
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 }

@@ -13,6 +13,8 @@ mod branches;
 mod ca_enroll;
 #[path = "integration/failover.rs"]
 mod failover;
+#[path = "integration/ops_admin_ops.rs"]
+mod ops_admin_ops;
 #[path = "integration/ops_events_hooks.rs"]
 mod ops_events_hooks;
 #[path = "integration/projections.rs"]

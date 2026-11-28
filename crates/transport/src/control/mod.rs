@@ -12,8 +12,8 @@ pub use types::{
 };
 
 pub use crate::control_ops::{
-    HookDlqReplayRequest, HookIdRequest, OutboxListRequest, TelemetryQueryRequest,
-    UpgradeTargetRequest,
+    HookDlqReplayRequest, HookIdRequest, OutboxListRequest, RebalanceThrottleRecord,
+    RuntimeLimitsReply, ScrubIopsLimitRecord, TelemetryQueryRequest, UpgradeTargetRequest,
 };
 pub use crate::control_tables::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest, DescribeTableReply,

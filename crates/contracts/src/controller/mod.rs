@@ -15,7 +15,8 @@ mod tests;
 
 pub use admin::{
     AdminOpKind, AdminOpReply, AdminOpRequest, AuditEntry, AuditListReply, AuditListRequest,
-    ForceRecoverReply, ForceRecoverRequest, verify_audit_chain,
+    ForceRecoverReply, ForceRecoverRequest, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS,
+    MIN_SCRUB_IOPS, verify_audit_chain,
 };
 pub use consensus::{
     ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, VoteReply, VoteRequest,

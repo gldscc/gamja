@@ -456,3 +456,77 @@ pub(super) fn apply_gc_expired_state(
         delta,
     ))
 }
+
+pub(super) fn apply_admin_audit_and_state(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    audit: AuditInput,
+    agent_state_update: Option<(ReplicaId, NodeState)>,
+    group_update: Option<ReplicaGroupRecord>,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut delta = SnapshotDelta::default();
+    if let Some((replica_id, new_state)) = agent_state_update {
+        let mut tbl = tx.open_table(AGENTS)?;
+        if let Some(mut rec) = decode_guard::<AgentRecord>(
+            tbl.get(replica_id.as_bytes().as_slice())?,
+            "corrupt agents record",
+        )? {
+            rec.node_state = new_state;
+            if let Some(st) = rec.last_status.as_mut() {
+                st.node_state = new_state;
+            }
+            let bytes = encode(&rec)?;
+            tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+            delta.agents.push(rec.clone());
+            let sev = match new_state {
+                NodeState::Fenced | NodeState::Degraded => EventSeverity::Warning,
+                _ => EventSeverity::Info,
+            };
+            let evt_type = if matches!(
+                new_state,
+                NodeState::Maintenance | NodeState::Draining | NodeState::Cordoned
+            ) {
+                "io.gamja.node.maintenance_changed"
+            } else if matches!(new_state, NodeState::Fenced | NodeState::Degraded) {
+                "io.gamja.node.quarantined"
+            } else {
+                "io.gamja.node.state_changed"
+            };
+            let evt = CloudEvent::new(
+                format!("admin-state-{}-{}", rec.node_id, audit.timestamp_ms),
+                format!("gamja-controller/{}", audit.actor),
+                evt_type,
+                audit.timestamp_ms,
+                rec.node_id,
+                sev,
+                serde_json::json!({
+                    "replica_id": replica_id.to_hex(),
+                    "state": new_state.as_str(),
+                    "action": audit.action,
+                }),
+            );
+            let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+        }
+    }
+    if let Some(group) = group_update {
+        let mut tbl = tx.open_table(REPLICA_GROUPS)?;
+        let bytes = encode(&group)?;
+        tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+        delta.replica_groups.push(group);
+    }
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}

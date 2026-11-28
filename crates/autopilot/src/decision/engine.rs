@@ -1,12 +1,14 @@
 //! Plane 1: Event-Driven Pure-Rust Native Decision Engine (`0` background LLM calls).
 
 use super::{
+    dossier::Tier2EvidenceDossier,
     features::ClusterFeatureVector,
+    review::Tier2AiReview,
     rules::{RuleActionSpec, RuleSet},
     verify::{
-        build_evidence_summary, default_compensatory_rollback, dispatch_tier1_backend,
-        execute_tier1_and_tier2, format_tier1_action, format_tier2_action, tier1_args_json,
-        tier2_args_json, verify_and_maybe_rollback,
+        default_compensatory_rollback, dispatch_tier1_backend, execute_tier1_and_tier2,
+        format_tier1_action, format_tier2_action, issue_tier2_card, tier1_args_json,
+        verify_and_maybe_rollback,
     },
 };
 use crate::{
@@ -82,6 +84,10 @@ pub struct DecisionPrescription {
     pub audit_seq: u64,
     pub created_at_ms: u64,
     pub features: ClusterFeatureVector,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dossier: Option<Tier2EvidenceDossier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review: Option<Tier2AiReview>,
 }
 
 /// Full result returned by [`DecisionEngine::evaluate_alert`].
@@ -176,6 +182,15 @@ impl DecisionEngine {
         }
     }
 
+    /// Attach a scrubbed [`Tier2AiReview`] to the [`DecisionPrescription`] linked to `card_id`.
+    pub fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
+        for rx in &mut self.prescriptions {
+            if rx.approval_card_id.as_deref() == Some(card_id) {
+                rx.ai_review = Some(review.clone());
+            }
+        }
+    }
+
     /// Run `IncidentCoalescer` -> `MaintenanceConflictGuard` -> `DecisionEngine::evaluate_alert`.
     #[allow(clippy::too_many_arguments)]
     pub async fn process_with_coalescer(
@@ -245,6 +260,8 @@ impl DecisionEngine {
                 audit_seq,
                 created_at_ms: now_ms,
                 features,
+                dossier: None,
+                ai_review: None,
             };
             self.push_prescription(prescription.clone());
             return CoalescedDecisionOutcome::SuppressedByMaintenance {
@@ -333,6 +350,8 @@ impl DecisionEngine {
                 audit_seq,
                 created_at_ms: now_ms,
                 features,
+                dossier: None,
+                ai_review: None,
             };
             self.push_prescription(prescription.clone());
             return DecisionEvalResult {
@@ -358,6 +377,7 @@ impl DecisionEngine {
         let mut executed_tier1 = Vec::new();
         let mut blocked_cards = Vec::new();
         let mut approval_card_id = None;
+        let mut dossier: Option<Tier2EvidenceDossier> = None;
         let mut verification = Some(VerificationOutcome::NotRequired);
         let mut suppressed_by_maintenance = false;
 
@@ -492,58 +512,27 @@ impl DecisionEngine {
                         .seq;
                     (rec, rb_hint, PrescriptionStatus::SuppressedByMaintenance)
                 } else {
-                    let args = tier2_args_json(&t2);
-                    match PolicyGate::evaluate(t2.name(), &args, false) {
-                        PolicyDecision::RequiresHumanApproval {
-                            action: gated,
-                            blast_radius,
-                            rollback_hint: policy_rb,
-                        } => {
-                            let card_id = format!("card-{:06}", *next_card_seq);
-                            *next_card_seq += 1;
-                            let action_name = gated.name().to_owned();
-                            let card = HumanApprovalCard {
-                                card_id: card_id.clone(),
-                                incident_id: Some(incident_id.to_owned()),
-                                action: gated,
-                                action_name: action_name.clone(),
-                                blast_radius,
-                                rollback_hint: policy_rb,
-                                evidence_summary: build_evidence_summary(alert, &rule, &features),
-                                status: ApprovalCardStatus::Pending,
-                                created_at_ms: now_ms,
-                                decided_at_ms: None,
-                                decided_by: None,
-                                decision_reason: None,
-                            };
-                            cards.push(card.clone());
-                            blocked_cards.push(card);
-                            approval_card_id = Some(card_id);
-                            audit_seq = audit
-                                .append(
-                                    now_ms,
-                                    &actor,
-                                    ActionTier::Tier2HumanApprovalRequired,
-                                    action_name,
-                                    "blocked_requires_human_approval",
-                                )
-                                .seq;
-                            (rec, rb_hint, PrescriptionStatus::PendingApproval)
-                        }
-                        PolicyDecision::ForbiddenDataRead { tool_name, .. } => {
-                            audit_seq = audit
-                                .append(
-                                    now_ms,
-                                    &actor,
-                                    ActionTier::Tier0ReadOnly,
-                                    tool_name,
-                                    "rejected_forbidden_tool",
-                                )
-                                .seq;
-                            (rec, rb_hint, PrescriptionStatus::DeniedByPolicy)
-                        }
-                        _ => (rec, rb_hint, PrescriptionStatus::DeniedByPolicy),
-                    }
+                    let st = issue_tier2_card(
+                        &t2,
+                        &rule,
+                        alert,
+                        incident_id,
+                        &features,
+                        evidence.as_ref(),
+                        maintenance,
+                        backend,
+                        audit,
+                        &actor,
+                        now_ms,
+                        cards,
+                        &mut blocked_cards,
+                        next_card_seq,
+                        &mut approval_card_id,
+                        &mut dossier,
+                        &mut audit_seq,
+                    )
+                    .await;
+                    (rec, rb_hint, st)
                 }
             }
             RuleActionSpec::Tier1AndTier2 {
@@ -559,6 +548,8 @@ impl DecisionEngine {
                     alert,
                     incident_id,
                     &features,
+                    evidence.as_ref(),
+                    maintenance,
                     maintenance_active,
                     backend,
                     audit,
@@ -569,6 +560,7 @@ impl DecisionEngine {
                     &mut blocked_cards,
                     next_card_seq,
                     &mut approval_card_id,
+                    &mut dossier,
                     &mut verification,
                     &mut audit_seq,
                 )
@@ -613,6 +605,8 @@ impl DecisionEngine {
             audit_seq,
             created_at_ms: now_ms,
             features,
+            dossier,
+            ai_review: None,
         };
         self.push_prescription(prescription.clone());
 
