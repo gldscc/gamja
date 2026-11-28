@@ -634,3 +634,206 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn readdir_page_readonly_empty_exact_mid_cursor_and_multipage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("readdir_ro.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let proj = pool.projection_store();
+    let payload = pattern_bytes(1024, 31337);
+    let (_, span) = prepare_committed_span_bytes(&pool, DatasetId(1), 5001, 0, &payload)?;
+
+    let pid = ProjectionId::parse("readdir-ro")?;
+    let mut entries = Vec::new();
+    for idx in 0..10 {
+        entries.push(ProjectedSourceObject {
+            logical_path: format!("data/f{idx:02}.bin"),
+            size_bytes: payload.len() as u64,
+            chunks: vec![span.clone()],
+        });
+    }
+    entries.push(ProjectedSourceObject {
+        logical_path: "data/sub/nested.bin".into(),
+        size_bytes: payload.len() as u64,
+        chunks: vec![span],
+    });
+
+    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: pid.clone(),
+        export_path: "/readdir-ro".into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "b".into(),
+            prefix: "".into(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: owner_rbac(true),
+        entries,
+    }))?;
+
+    let data_dir = proj.lookup(&pid, 1, "data", "alice", &[])?;
+    let sub_dir = proj.lookup(&pid, data_dir.inode, "sub", "alice", &[])?;
+    let nested_file = proj.lookup(&pid, sub_dir.inode, "nested.bin", "alice", &[])?;
+
+    // Error boundaries: zero limit, non-directory inode, unknown inode, unauthorized user.
+    assert!(matches!(
+        proj.readdir_page(&pid, data_dir.inode, None, 0, "alice", &[]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        proj.readdir_page(&pid, nested_file.inode, None, 4, "alice", &[]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        proj.readdir_page(&pid, 999_999, None, 4, "alice", &[]),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        proj.readdir_page(&pid, data_dir.inode, None, 4, "eve", &[]),
+        Err(Error::Unauthorized)
+    ));
+
+    // Empty directory returns empty + eof=true.
+    let empty_pid = ProjectionId::parse("readdir-empty")?;
+    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: empty_pid.clone(),
+        export_path: "/empty".into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "b".into(),
+            prefix: "".into(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: owner_rbac(true),
+        entries: Vec::new(),
+    }))?;
+    let empty_page = proj.readdir_page(&empty_pid, 1, None, 8, "alice", &[])?;
+    assert!(empty_page.entries.is_empty());
+    assert!(empty_page.eof);
+
+    // Exact limit matches total count (11 entries in /data).
+    let exact_page = proj.readdir_page(&pid, data_dir.inode, None, 11, "alice", &[])?;
+    assert_eq!(exact_page.entries.len(), 11);
+    assert!(exact_page.eof);
+
+    // Mid-cursor boundaries: exact existing name, non-existent gap name, past-end cursor.
+    let after_f04 = proj.readdir_page(&pid, data_dir.inode, Some("f04.bin"), 3, "alice", &[])?;
+    let got_after_f04: Vec<&str> = after_f04.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(got_after_f04, vec!["f05.bin", "f06.bin", "f07.bin"]);
+    assert!(!after_f04.eof);
+
+    let after_gap = proj.readdir_page(&pid, data_dir.inode, Some("f04.bin~"), 2, "alice", &[])?;
+    let got_after_gap: Vec<&str> = after_gap.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(got_after_gap, vec!["f05.bin", "f06.bin"]);
+    assert!(!after_gap.eof);
+
+    let past_end = proj.readdir_page(&pid, data_dir.inode, Some("zzz"), 5, "alice", &[])?;
+    assert!(past_end.entries.is_empty());
+    assert!(past_end.eof);
+
+    // Multi-page iteration with limit=3 matches full readdir sorted by name.
+    let mut full = proj.readdir(&pid, data_dir.inode, "alice", &[])?;
+    full.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut paged = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = proj.readdir_page(&pid, data_dir.inode, cursor.as_deref(), 3, "alice", &[])?;
+        assert!(page.entries.len() <= 3);
+        cursor = page.entries.last().map(|n| n.name.clone());
+        paged.extend(page.entries);
+        if page.eof {
+            break;
+        }
+    }
+    assert_eq!(paged, full);
+    Ok(())
+}
+
+#[test]
+fn readdir_page_cow_overlay_reflects_mutations_and_tombstones() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("readdir_cow.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let proj = pool.projection_store();
+    let payload = pattern_bytes(1024, 424242);
+    let (_, span) = prepare_committed_span_bytes(&pool, DatasetId(1), 6001, 0, &payload)?;
+
+    let pid = ProjectionId::parse("readdir-cow")?;
+    let branch_id = BranchId::parse("exp/readdir-cow")?;
+    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: pid.clone(),
+        export_path: "/readdir-cow".into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "b".into(),
+            prefix: "".into(),
+        },
+        mode: ProjectionMode::CowBranchOverlay { branch_id },
+        rbac: owner_rbac(false),
+        entries: vec![
+            ProjectedSourceObject {
+                logical_path: "b_base.txt".into(),
+                size_bytes: payload.len() as u64,
+                chunks: vec![span.clone()],
+            },
+            ProjectedSourceObject {
+                logical_path: "d_base.txt".into(),
+                size_bytes: payload.len() as u64,
+                chunks: vec![span.clone()],
+            },
+            ProjectedSourceObject {
+                logical_path: "f_base.txt".into(),
+                size_bytes: payload.len() as u64,
+                chunks: vec![span],
+            },
+        ],
+    }))?;
+
+    proj.create_overlay_file(&pid, 1, "a_new.txt", 0o644, "alice", &[])?;
+    proj.create_overlay_file(&pid, 1, "c_new.txt", 0o644, "alice", &[])?;
+    proj.mkdir_overlay(&pid, 1, "e_dir", 0o755, "alice", &[])?;
+    proj.unlink_overlay(&pid, 1, "d_base.txt", "alice", &[])?;
+    proj.rename_overlay(&pid, 1, "f_base.txt", 1, "g_renamed.txt", "alice", &[])?;
+
+    let mut full = proj.readdir(&pid, 1, "alice", &[])?;
+    full.sort_by(|a, b| a.name.cmp(&b.name));
+    let expected_names: Vec<&str> = full.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(
+        expected_names,
+        vec![
+            "a_new.txt",
+            "b_base.txt",
+            "c_new.txt",
+            "e_dir",
+            "g_renamed.txt"
+        ]
+    );
+
+    // Page size 2 across 5 live entries: [2, 2, 1], eof = [false, false, true].
+    let p1 = proj.readdir_page(&pid, 1, None, 2, "alice", &[])?;
+    assert!(!p1.eof);
+    let p2 = proj.readdir_page(&pid, 1, Some(&p1.entries[1].name), 2, "alice", &[])?;
+    assert!(!p2.eof);
+    let p3 = proj.readdir_page(&pid, 1, Some(&p2.entries[1].name), 2, "alice", &[])?;
+    assert!(p3.eof);
+    let mut combined = Vec::new();
+    combined.extend(p1.entries);
+    combined.extend(p2.entries);
+    combined.extend(p3.entries);
+    assert_eq!(combined, full);
+
+    // Mid-cursor on tombstoned key skips cleanly to subsequent live entries.
+    let after_tombstone = proj.readdir_page(&pid, 1, Some("d_base.txt"), 2, "alice", &[])?;
+    let names_after_tombstone: Vec<&str> = after_tombstone
+        .entries
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(names_after_tombstone, vec!["e_dir", "g_renamed.txt"]);
+    assert!(after_tombstone.eof);
+    Ok(())
+}

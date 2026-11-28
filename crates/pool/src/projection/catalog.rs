@@ -8,9 +8,9 @@ use contracts::{
     branch::{BranchScope, BranchStatus, CreateBranchReq},
     frames::FrameSink,
     unified_view::{
-        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedInode,
-        ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRef,
-        normalize_relative_path,
+        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedDirPage,
+        ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort,
+        ProjectionRef, normalize_relative_path,
     },
 };
 use model::{Error, Result};
@@ -124,23 +124,36 @@ impl ProjectionStore {
             )));
         }
 
-        let mut kv_entries: Vec<(Vec<u8>, Vec<u8>)> =
+        enum KvValue {
+            Bytes(Vec<u8>),
+            U64Be([u8; 8]),
+        }
+        impl KvValue {
+            fn as_slice(&self) -> &[u8] {
+                match self {
+                    Self::Bytes(bytes) => bytes,
+                    Self::U64Be(bytes) => bytes,
+                }
+            }
+        }
+
+        let mut kv_entries: Vec<(Vec<u8>, KvValue)> =
             Vec::with_capacity(built.inodes.len() + built.dentries.len() + 2);
         for inode in &built.inodes {
             kv_entries.push((
                 keys::proj_inode_key(&spec.projection_id, inode.inode),
-                keys::encode_inode(inode)?,
+                KvValue::Bytes(keys::encode_inode(inode)?),
             ));
         }
         for (parent, name, child) in &built.dentries {
             kv_entries.push((
                 keys::proj_dentry_key(&spec.projection_id, *parent, name)?,
-                child.to_be_bytes().to_vec(),
+                KvValue::U64Be(child.to_be_bytes()),
             ));
         }
         kv_entries.push((
             keys::proj_next_inode_key(&spec.projection_id),
-            built.next_inode.to_be_bytes().to_vec(),
+            KvValue::U64Be(built.next_inode.to_be_bytes()),
         ));
         let encoded_ref = keys::encode_projection_ref(&projection_ref)?;
 
@@ -159,7 +172,7 @@ impl ProjectionStore {
                     )));
                 }
                 for (k, v) in &kv_entries {
-                    tx.put(k, v)?;
+                    tx.put(k, v.as_slice())?;
                 }
                 tx.put(&meta_key, &encoded_ref)?;
                 Ok(())
@@ -168,7 +181,7 @@ impl ProjectionStore {
             for chunk in kv_entries.chunks(max_ops) {
                 self.store.transaction_wait(WRITE_WAIT, |tx| {
                     for (k, v) in chunk {
-                        tx.put(k, v)?;
+                        tx.put(k, v.as_slice())?;
                     }
                     Ok(())
                 })?;
@@ -403,6 +416,20 @@ impl ProjectionPort for ProjectionStore {
         let record = self.get_projection(projection_id)?;
         record.rbac.authorize(principal, roles, false)?;
         overlay::list_dir(&self.store, &record, dir_inode)
+    }
+
+    fn readdir_page(
+        &self,
+        projection_id: &ProjectionId,
+        dir_inode: u64,
+        after: Option<&str>,
+        limit: usize,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedDirPage> {
+        let record = self.get_projection(projection_id)?;
+        record.rbac.authorize(principal, roles, false)?;
+        overlay::list_dir_page(&self.store, &record, dir_inode, after, limit)
     }
 
     fn read_range(

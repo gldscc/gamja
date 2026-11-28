@@ -6,8 +6,8 @@ use crate::branch::BranchOverlayView;
 use contracts::{
     BlobPort, OperationAllocator,
     unified_view::{
-        ProjectedChunkSpan, ProjectedInode, ProjectedInodeKind, ProjectionMode, ProjectionRef,
-        encode_receipt_span_bytes, validate_entry_name,
+        ProjectedChunkSpan, ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionId,
+        ProjectionMode, ProjectionRef, encode_receipt_span_bytes, validate_entry_name,
     },
 };
 use model::{CommittedObject, Error, OperationDecision, PreparedReceipt, Result};
@@ -78,6 +78,82 @@ pub(super) fn list_dir(
         entries.push(load_inode(store, record, child_id)?);
     }
     Ok(entries)
+}
+
+pub(super) fn list_dir_page(
+    store: &Arc<Store>,
+    record: &ProjectionRef,
+    dir_inode: u64,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<ProjectedDirPage> {
+    if limit == 0 {
+        return Err(Error::InvalidArgument(
+            "readdir_page limit must be positive",
+        ));
+    }
+    let prefix = keys::proj_dentry_prefix(&record.projection_id, dir_inode);
+    let after_key = after
+        .map(|name| keys::proj_dentry_key(&record.projection_id, dir_inode, name))
+        .transpose()?;
+    match &record.mode {
+        ProjectionMode::ReadOnly => {
+            let snap = store.snapshot()?;
+            let dir = load_inode_from_snap(&snap, &record.projection_id, dir_inode)?;
+            if dir.kind != ProjectedInodeKind::Directory {
+                return Err(Error::InvalidArgument("inode is not a directory"));
+            }
+            let (child_ids, eof) =
+                collect_dentries_page_readonly(&snap, &prefix, after_key.as_deref(), limit)?;
+            let mut entries = Vec::with_capacity(child_ids.len());
+            for child_id in child_ids {
+                entries.push(load_inode_from_snap(
+                    &snap,
+                    &record.projection_id,
+                    child_id,
+                )?);
+            }
+            Ok(ProjectedDirPage { entries, eof })
+        }
+        ProjectionMode::CowBranchOverlay { branch_id } => {
+            let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
+            let dir = load_inode_from_view(&view, &record.projection_id, dir_inode)?;
+            if dir.kind != ProjectedInodeKind::Directory {
+                return Err(Error::InvalidArgument("inode is not a directory"));
+            }
+            let (child_ids, eof) =
+                collect_dentries_page_overlay(&view, &prefix, after_key.as_deref(), limit)?;
+            let mut entries = Vec::with_capacity(child_ids.len());
+            for child_id in child_ids {
+                entries.push(load_inode_from_view(
+                    &view,
+                    &record.projection_id,
+                    child_id,
+                )?);
+            }
+            Ok(ProjectedDirPage { entries, eof })
+        }
+    }
+}
+
+fn load_inode_from_snap(
+    snap: &volume::Snapshot,
+    projection_id: &ProjectionId,
+    inode: u64,
+) -> Result<ProjectedInode> {
+    let key = keys::proj_inode_key(projection_id, inode);
+    let raw = snap.get(&key)?.ok_or(Error::NotFound)?;
+    keys::decode_inode(raw.as_slice())
+}
+
+fn load_inode_from_view(
+    view: &BranchOverlayView,
+    projection_id: &ProjectionId,
+    inode: u64,
+) -> Result<ProjectedInode> {
+    let key = keys::proj_inode_key(projection_id, inode);
+    let raw = view.get(&key)?.ok_or(Error::NotFound)?;
+    keys::decode_inode(&raw)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,6 +479,78 @@ pub(super) fn splice_spans(
         out.push(new_span);
     }
     Ok(out)
+}
+
+fn collect_dentries_page_readonly(
+    snap: &volume::Snapshot,
+    prefix: &[u8],
+    after_key: Option<&[u8]>,
+    limit: usize,
+) -> Result<(Vec<u64>, bool)> {
+    let mut child_ids = Vec::with_capacity(limit.min(MAX_SCAN));
+    let mut cursor: Option<Vec<u8>> = after_key.map(|k| k.to_vec());
+    loop {
+        let want = (limit - child_ids.len()).min(MAX_SCAN);
+        let page = snap.scan_prefix(prefix, cursor.as_deref(), want)?;
+        if page.entries.is_empty() {
+            return Ok((child_ids, true));
+        }
+        for (key, value) in &page.entries {
+            if !key.starts_with(prefix) {
+                return Ok((child_ids, true));
+            }
+            child_ids.push(decode_inode_id(value)?);
+        }
+        if child_ids.len() >= limit {
+            return Ok((child_ids, page.next_cursor.is_none()));
+        }
+        let Some(ref next) = page.next_cursor else {
+            return Ok((child_ids, true));
+        };
+        cursor = Some(next.clone());
+    }
+}
+
+fn collect_dentries_page_overlay(
+    view: &BranchOverlayView,
+    prefix: &[u8],
+    after_key: Option<&[u8]>,
+    limit: usize,
+) -> Result<(Vec<u64>, bool)> {
+    let mut child_ids = Vec::with_capacity(limit.min(MAX_MERGED_SCAN));
+    let mut after: Option<Vec<u8>> = after_key.map(|k| k.to_vec());
+    loop {
+        let remaining = limit - child_ids.len();
+        let want = remaining.saturating_add(1).min(MAX_MERGED_SCAN);
+        let rows = view.scan_merged(prefix, after.as_deref(), want)?;
+        if rows.is_empty() {
+            return Ok((child_ids, true));
+        }
+        let row_count = rows.len();
+        let take_count = row_count.min(remaining);
+        for (key, value) in rows.iter().take(take_count) {
+            if !key.starts_with(prefix) {
+                return Ok((child_ids, true));
+            }
+            child_ids.push(decode_inode_id(value)?);
+        }
+        if child_ids.len() >= limit {
+            if row_count > remaining {
+                return Ok((child_ids, !rows[remaining].0.starts_with(prefix)));
+            }
+            if row_count < want {
+                return Ok((child_ids, true));
+            }
+            let probe_after = rows.last().map(|(k, _)| k.as_slice());
+            let probe = view.scan_merged(prefix, probe_after, 1)?;
+            let eof = probe.first().is_none_or(|(k, _)| !k.starts_with(prefix));
+            return Ok((child_ids, eof));
+        }
+        if row_count < want {
+            return Ok((child_ids, true));
+        }
+        after = rows.last().map(|(k, _)| k.clone());
+    }
 }
 
 fn collect_dentries_readonly(store: &Store, prefix: &[u8]) -> Result<Vec<(String, u64)>> {

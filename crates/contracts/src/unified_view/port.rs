@@ -36,6 +36,14 @@ pub struct ProjectedInode {
     pub spans: Vec<ProjectedChunkSpan>,
 }
 
+/// Bounded page of virtual POSIX directory entries ordered lexicographically by entry name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectedDirPage {
+    pub entries: Vec<ProjectedInode>,
+    pub eof: bool,
+}
+
 /// Durable metadata summary of a mounted unified projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +124,30 @@ pub trait ProjectionPort: Send + Sync {
         principal: &str,
         roles: &[String],
     ) -> Result<Vec<ProjectedInode>>;
+    /// List up to `limit` child inodes of `dir_inode` strictly after `after` in lexicographic name order.
+    fn readdir_page(
+        &self,
+        projection_id: &ProjectionId,
+        dir_inode: u64,
+        after: Option<&str>,
+        limit: usize,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedDirPage> {
+        if limit == 0 {
+            return Err(Error::InvalidArgument(
+                "readdir_page limit must be positive",
+            ));
+        }
+        let mut entries = self.readdir(projection_id, dir_inode, principal, roles)?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(cursor) = after {
+            entries.retain(|node| node.name.as_str() > cursor);
+        }
+        let eof = entries.len() <= limit;
+        entries.truncate(limit);
+        Ok(ProjectedDirPage { entries, eof })
+    }
     #[allow(clippy::too_many_arguments)]
     fn read_range(
         &self,

@@ -5,7 +5,10 @@
 use crate::{
     auto_rag::{
         diff::FastCdcParams,
-        indexer::{AutoRagIndexer, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, NoopEmbedder},
+        indexer::{
+            AutoRagIndexer, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, IndexObjectRequest,
+            NoopEmbedder,
+        },
         store::{
             POLICY_PREFIX, PersistedDlqRecord, decode_json_inline, delete_tagged_tx, dlq_key,
             dlq_policy_prefix, encode_json_inline, ext_dlq_key, ext_dlq_policy_prefix, ext_idx_key,
@@ -369,17 +372,17 @@ impl AutoRagWorker {
                         "Auto-RAG Put event requires payload or source_chunks",
                     ));
                 }
-                let res = indexer.index_object(
+                let res = indexer.index_object(IndexObjectRequest {
                     policy,
-                    &event.bucket,
-                    &event.object_key,
-                    event.etag.as_deref(),
-                    event.content_type.as_deref(),
-                    event.payload.as_deref().unwrap_or(&[]),
-                    event.source_chunks.as_deref(),
-                    prev.as_ref(),
-                    event.timestamp_ms.max(current_now_ms()),
-                )?;
+                    bucket: &event.bucket,
+                    object_key: &event.object_key,
+                    etag: event.etag.as_deref(),
+                    content_type: event.content_type.as_deref(),
+                    payload: event.payload.as_deref().unwrap_or(&[]),
+                    exact_source_chunks: event.source_chunks.as_deref(),
+                    prev_record: prev.as_ref(),
+                    now_ms: event.timestamp_ms.max(current_now_ms()),
+                })?;
                 Ok(ExecutedOutcome {
                     new_record: Some(res.record),
                     indexed_chunks: res.indexed_chunks,

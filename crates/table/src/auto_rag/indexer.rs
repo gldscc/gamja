@@ -70,6 +70,20 @@ pub fn chunk_sort_key(chunk_index: usize) -> String {
     format!("chunk#{chunk_index:06}")
 }
 
+/// Input parameters for [`AutoRagIndexer::index_object`].
+#[derive(Clone, Copy, Debug)]
+pub struct IndexObjectRequest<'a> {
+    pub policy: &'a AutoRagPolicy,
+    pub bucket: &'a str,
+    pub object_key: &'a str,
+    pub etag: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+    pub payload: &'a [u8],
+    pub exact_source_chunks: Option<&'a [Vec<u8>]>,
+    pub prev_record: Option<&'a DocChunkIndexRecord>,
+    pub now_ms: u64,
+}
+
 /// Summary returned by [`AutoRagIndexer::index_object`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexedObjectOutcome {
@@ -114,23 +128,13 @@ impl<'a> AutoRagIndexer<'a> {
     }
 
     /// Incrementally chunk, diff, optionally embed, and upsert object chunks into `target_table`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn index_object(
-        &self,
-        policy: &AutoRagPolicy,
-        bucket: &str,
-        object_key: &str,
-        etag: Option<&str>,
-        content_type: Option<&str>,
-        payload: &[u8],
-        exact_source_chunks: Option<&[Vec<u8>]>,
-        prev_record: Option<&DocChunkIndexRecord>,
-        now_ms: u64,
-    ) -> Result<IndexedObjectOutcome> {
+    pub fn index_object(&self, req: IndexObjectRequest<'_>) -> Result<IndexedObjectOutcome> {
+        let policy = req.policy;
         policy.validate()?;
-        let total_bytes = exact_source_chunks
+        let total_bytes = req
+            .exact_source_chunks
             .map(|chunks| chunks.iter().map(|c| c.len() as u64).sum::<u64>())
-            .unwrap_or(payload.len() as u64);
+            .unwrap_or(req.payload.len() as u64);
         if total_bytes > policy.max_object_bytes {
             return Err(Error::InvalidArgument(
                 "object payload exceeds policy max_object_bytes",
@@ -147,30 +151,32 @@ impl<'a> AutoRagIndexer<'a> {
             attrs.vec_attr_dim,
         );
 
-        let source_chunks: Vec<SourceChunk<'_>> = match exact_source_chunks {
+        let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
-            None => diff::split_fastcdc_source_chunks(payload, self.fastcdc),
+            None => diff::split_fastcdc_source_chunks(req.payload, self.fastcdc),
         };
-        let old_hashes = prev_record
+        let old_hashes = req
+            .prev_record
             .map(|r| r.source_chunk_hashes.as_slice())
             .unwrap_or(&[]);
         let diff_res = diff::diff_source_chunks(old_hashes, &source_chunks);
 
-        let pk = object_partition_key(bucket, object_key);
+        let pk = object_partition_key(req.bucket, req.object_key);
         let existing_items = query_object_items(self.engine, &schema, &pk)?;
 
         if diff_res.exact_match && all_items_satisfy_mode(&existing_items, vec_attr_dim.as_ref()) {
             let skipped = existing_items.len() as u64;
             let record = DocChunkIndexRecord {
                 policy_id: policy.policy_id.clone(),
-                bucket: bucket.to_owned(),
-                object_key: object_key.to_owned(),
-                source_etag: etag.map(str::to_owned),
+                bucket: req.bucket.to_owned(),
+                object_key: req.object_key.to_owned(),
+                source_etag: req.etag.map(str::to_owned),
                 source_chunk_hashes: diff_res.new_hashes,
-                chunk_item_keys: prev_record
+                chunk_item_keys: req
+                    .prev_record
                     .map(|r| r.chunk_item_keys.clone())
                     .unwrap_or_default(),
-                updated_at_ms: now_ms,
+                updated_at_ms: req.now_ms,
             };
             return Ok(IndexedObjectOutcome {
                 record,
@@ -182,7 +188,7 @@ impl<'a> AutoRagIndexer<'a> {
         let (by_sk, by_source_hash, by_chunk_hash) =
             index_existing_items(&existing_items, &sk_attr, &body_attr, vec_attr_dim.as_ref());
 
-        let format = ContentFormat::detect(content_type, object_key);
+        let format = ContentFormat::detect(req.content_type, req.object_key);
         let mut planned: Vec<PlannedChunk> = Vec::new();
         let mut skipped_unchanged_chunks = 0u64;
 
@@ -261,10 +267,13 @@ impl<'a> AutoRagIndexer<'a> {
             let mut item = Item::new();
             item.insert(pk_attr.clone(), AttributeValue::S(pk.clone()));
             item.insert(sk_attr.clone(), AttributeValue::S(sk.clone()));
-            item.insert("bucket".to_owned(), AttributeValue::S(bucket.to_owned()));
+            item.insert(
+                "bucket".to_owned(),
+                AttributeValue::S(req.bucket.to_owned()),
+            );
             item.insert(
                 "object_key".to_owned(),
-                AttributeValue::S(object_key.to_owned()),
+                AttributeValue::S(req.object_key.to_owned()),
             );
             item.insert(
                 "policy_id".to_owned(),
@@ -305,12 +314,12 @@ impl<'a> AutoRagIndexer<'a> {
 
         let record = DocChunkIndexRecord {
             policy_id: policy.policy_id.clone(),
-            bucket: bucket.to_owned(),
-            object_key: object_key.to_owned(),
-            source_etag: etag.map(str::to_owned),
+            bucket: req.bucket.to_owned(),
+            object_key: req.object_key.to_owned(),
+            source_etag: req.etag.map(str::to_owned),
             source_chunk_hashes: diff_res.new_hashes,
             chunk_item_keys,
-            updated_at_ms: now_ms,
+            updated_at_ms: req.now_ms,
         };
         Ok(IndexedObjectOutcome {
             record,
@@ -510,4 +519,70 @@ fn apply_batch_ops(engine: &TableEngine, table_id: TableId, ops: Vec<BatchWriteO
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::auto_rag::CreateAutoRagPolicyReq;
+    use std::sync::Arc;
+    use volume::{Limits, Store, device::Group};
+
+    #[test]
+    fn index_object_request_indexes_and_skips_unchanged_payload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let group = Group::create_image(dir.path().join("idx-req.img"), 16 << 20)?;
+        let store = Arc::new(Store::new(group, Limits::default())?);
+        let engine = TableEngine::new(store);
+        let policy = CreateAutoRagPolicyReq {
+            policy_id: "idx-req-policy".into(),
+            source_bucket: "docs".into(),
+            prefix_filter: "guides/".into(),
+            target_table: "rag_idx_req_tbl".into(),
+            vector_index_name: None,
+            sparse_index_name: Some("rag_bm25".into()),
+            chunk_tokens: 64,
+            chunk_overlap: 8,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1024 * 1024,
+            enabled: true,
+        }
+        .into_policy(1_700_000_000_000)?;
+        ensure_rag_table(&engine, TableId(910), &policy)?;
+
+        let indexer =
+            AutoRagIndexer::new(&engine, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+        let payload = b"# Title\n\nFirst paragraph.\n\nSecond paragraph.";
+
+        let first = indexer.index_object(IndexObjectRequest {
+            policy: &policy,
+            bucket: "docs",
+            object_key: "guides/intro.md",
+            etag: Some("etag-1"),
+            content_type: Some("TEXT/MARKDOWN"),
+            payload,
+            exact_source_chunks: None,
+            prev_record: None,
+            now_ms: 1_700_000_001_000,
+        })?;
+        assert!(first.indexed_chunks > 0);
+        assert_eq!(first.skipped_unchanged_chunks, 0);
+        assert_eq!(first.record.source_etag.as_deref(), Some("etag-1"));
+
+        let second = indexer.index_object(IndexObjectRequest {
+            policy: &policy,
+            bucket: "docs",
+            object_key: "guides/intro.md",
+            etag: Some("etag-1"),
+            content_type: Some("TEXT/MARKDOWN"),
+            payload,
+            exact_source_chunks: None,
+            prev_record: Some(&first.record),
+            now_ms: 1_700_000_002_000,
+        })?;
+        assert_eq!(second.indexed_chunks, 0);
+        assert_eq!(second.skipped_unchanged_chunks, first.indexed_chunks);
+        Ok(())
+    }
 }
