@@ -21,5 +21,7 @@ mod projections;
 mod quorum_ha;
 #[path = "integration/scale_10k.rs"]
 mod scale_10k;
+#[path = "integration/shield.rs"]
+mod shield;
 #[path = "integration/table_split.rs"]
 mod table_split;

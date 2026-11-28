@@ -4,6 +4,8 @@
 mod admin;
 mod maintenance;
 mod node;
+pub mod shield;
+mod shield_service;
 mod start;
 mod telemetry_engine;
 mod tree;
@@ -12,6 +14,11 @@ mod workers;
 pub use admin::AgentAdminService;
 pub use maintenance::{ActiveMaintenanceTracker, MaintenanceGuard};
 pub use node::AgentNode;
+pub use shield::{
+    AgentQuarantineSet, AgentShieldRuntime, SHIELD_STATE_NS, ShieldEventSink,
+    with_principal as with_shield_principal,
+};
+pub use shield_service::ShieldStateHandler;
 pub use telemetry_engine::{AgentTelemetryEngine, resolve_telemetry_state_dir};
 pub use tree::{HeartbeatTarget, TreeSyncState};
 

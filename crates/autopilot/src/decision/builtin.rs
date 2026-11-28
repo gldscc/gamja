@@ -9,6 +9,51 @@ use contracts::events::EventSeverity;
 pub(super) fn builtin_rules() -> Vec<DecisionRule> {
     vec![
         DecisionRule {
+            rule_id: "builtin-ransomware-kill-switch".to_owned(),
+            title: "Ransomware burst detected: freeze WORM snapshot, quarantine principal, and prescribe rollback"
+                .to_owned(),
+            root_cause: "Sustained high-entropy incompressible write burst matched io.gamja.security.ransomware_suspected"
+                .to_owned(),
+            priority: 200,
+            confidence_pct: 98,
+            condition: RuleCondition::Any {
+                conditions: vec![
+                    RuleCondition::KindContains {
+                        value: contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE
+                            .to_owned(),
+                    },
+                    RuleCondition::KindContains {
+                        value: "ransomware_suspected".to_owned(),
+                    },
+                ],
+            },
+            action: RuleActionSpec::Tier1AndTier2 {
+                tier1_actions: vec![
+                    Tier1Template::SealWormSnapshot {
+                        scope: None,
+                        snapshot_id: None,
+                        retain_secs: crate::policy::DEFAULT_WORM_RETAIN_SECS,
+                        reason: "Auto-freeze immutable WORM snapshot on ransomware burst"
+                            .to_owned(),
+                    },
+                    Tier1Template::QuarantinePrincipal {
+                        principal_id: None,
+                        worm_lock_id: None,
+                        reason: "Auto-quarantine principal on ransomware burst".to_owned(),
+                    },
+                ],
+                tier2_action: Tier2Template::RestoreWormSnapshot {
+                    lock_id: None,
+                    target_scope: None,
+                    reason: "Approve one-click lossless rollback to sealed pre-infection WORM snapshot"
+                        .to_owned(),
+                },
+                verify_after_exec: true,
+            },
+            rollback_hint: "Approve Tier-2 RestoreWormSnapshot card to recover pre-infection data"
+                .to_owned(),
+        },
+        DecisionRule {
             rule_id: "builtin-sub-quorum-failover".to_owned(),
             title: "Sub-quorum Raft group requires operator failover approval".to_owned(),
             root_cause: "Replica group fell below quorum or reported partition/fail-closed"

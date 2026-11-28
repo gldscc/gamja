@@ -16,6 +16,185 @@ use crate::{
     scrubber::scrub_outbound,
 };
 
+pub(super) async fn dispatch_tier1_backend(
+    backend: &dyn ClusterBackend,
+    action: &Tier1Action,
+) -> Result<serde_json::Value, String> {
+    match action {
+        Tier1Action::SealWormSnapshot { .. } => backend.seal_worm_snapshot(action).await,
+        Tier1Action::QuarantinePrincipal { .. } => backend.quarantine_principal(action).await,
+        _ => backend.execute_tier1(action).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_tier1_and_tier2(
+    tier1_templates: &[super::rules::Tier1Template],
+    tier2_template: &super::rules::Tier2Template,
+    verify_after_exec: bool,
+    rule: &DecisionRule,
+    alert: &AlertEvent,
+    incident_id: &str,
+    features: &ClusterFeatureVector,
+    maintenance_active: bool,
+    backend: &dyn ClusterBackend,
+    audit: &mut AuditLog,
+    actor: &str,
+    now_ms: u64,
+    executed_tier1: &mut Vec<String>,
+    cards: &mut Vec<crate::policy::HumanApprovalCard>,
+    blocked_cards: &mut Vec<crate::policy::HumanApprovalCard>,
+    next_card_seq: &mut u64,
+    approval_card_id: &mut Option<String>,
+    verification: &mut Option<VerificationOutcome>,
+    audit_seq: &mut u64,
+) -> (String, String, PrescriptionStatus) {
+    use crate::policy::{ApprovalCardStatus, HumanApprovalCard, PolicyDecision, PolicyGate};
+
+    let mut sealed_lock_id: Option<String> = None;
+    let mut all_t1_ok = true;
+    let mut rec_parts = Vec::new();
+
+    for tpl in tier1_templates {
+        let mut t1 = tpl.materialize(features, incident_id);
+        if let Tier1Action::QuarantinePrincipal { worm_lock_id, .. } = &mut t1
+            && let Some(lock_id) = &sealed_lock_id
+        {
+            *worm_lock_id = Some(lock_id.clone());
+        }
+        rec_parts.push(format_tier1_action(&t1));
+        let args = tier1_args_json(&t1);
+        match PolicyGate::evaluate(t1.name(), &args, maintenance_active) {
+            PolicyDecision::ExecuteTier1(gated) => {
+                match dispatch_tier1_backend(backend, &gated).await {
+                    Ok(val) => {
+                        if let Tier1Action::SealWormSnapshot { .. } = &gated {
+                            sealed_lock_id = val
+                                .get("lock_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned)
+                                .or_else(|| Some(format!("worm-{incident_id}")));
+                        }
+                        executed_tier1.push(gated.name().to_owned());
+                        *audit_seq = audit
+                            .append(
+                                now_ms,
+                                actor,
+                                ActionTier::Tier1SafeAutonomous,
+                                gated.name(),
+                                "executed",
+                            )
+                            .seq;
+                        if verify_after_exec {
+                            let rb = default_compensatory_rollback(&gated);
+                            let (st, ver, seq) = verify_and_maybe_rollback(
+                                backend,
+                                &gated,
+                                rb.as_ref(),
+                                features,
+                                audit,
+                                actor,
+                                now_ms,
+                            )
+                            .await;
+                            *verification = Some(ver);
+                            *audit_seq = seq;
+                            if st != PrescriptionStatus::Executed {
+                                all_t1_ok = false;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        all_t1_ok = false;
+                        *audit_seq = audit
+                            .append(
+                                now_ms,
+                                actor,
+                                ActionTier::Tier1SafeAutonomous,
+                                gated.name(),
+                                "backend_error",
+                            )
+                            .seq;
+                    }
+                }
+            }
+            PolicyDecision::DeniedBounds { action_name, .. } => {
+                all_t1_ok = false;
+                *audit_seq = audit
+                    .append(
+                        now_ms,
+                        actor,
+                        ActionTier::Tier1SafeAutonomous,
+                        action_name,
+                        "denied_bounds",
+                    )
+                    .seq;
+            }
+            _ => {
+                all_t1_ok = false;
+            }
+        }
+    }
+
+    let mut t2 = tier2_template.materialize(features);
+    if let Tier2Action::RestoreWormSnapshot { lock_id, .. } = &mut t2 {
+        *lock_id = sealed_lock_id.unwrap_or_else(|| format!("worm-{incident_id}"));
+    }
+    rec_parts.push(format_tier2_action(&t2));
+    let rb_hint = if !rule.rollback_hint.is_empty() {
+        rule.rollback_hint.clone()
+    } else {
+        t2.rollback_hint()
+    };
+
+    let t2_args = tier2_args_json(&t2);
+    let status = match PolicyGate::evaluate(t2.name(), &t2_args, false) {
+        PolicyDecision::RequiresHumanApproval {
+            action: gated,
+            blast_radius,
+            rollback_hint: policy_rb,
+        } => {
+            let card_id = format!("card-{:06}", *next_card_seq);
+            *next_card_seq += 1;
+            let action_name = gated.name().to_owned();
+            let card = HumanApprovalCard {
+                card_id: card_id.clone(),
+                incident_id: Some(incident_id.to_owned()),
+                action: gated,
+                action_name: action_name.clone(),
+                blast_radius,
+                rollback_hint: policy_rb,
+                evidence_summary: build_evidence_summary(alert, rule, features),
+                status: ApprovalCardStatus::Pending,
+                created_at_ms: now_ms,
+                decided_at_ms: None,
+                decided_by: None,
+                decision_reason: None,
+            };
+            cards.push(card.clone());
+            blocked_cards.push(card);
+            *approval_card_id = Some(card_id);
+            *audit_seq = audit
+                .append(
+                    now_ms,
+                    actor,
+                    ActionTier::Tier2HumanApprovalRequired,
+                    action_name,
+                    "blocked_requires_human_approval",
+                )
+                .seq;
+            if all_t1_ok {
+                PrescriptionStatus::PendingApproval
+            } else {
+                PrescriptionStatus::Failed
+            }
+        }
+        _ => PrescriptionStatus::DeniedByPolicy,
+    };
+
+    (rec_parts.join(" + "), rb_hint, status)
+}
+
 pub(super) async fn verify_and_maybe_rollback(
     backend: &dyn ClusterBackend,
     action: &Tier1Action,
@@ -192,7 +371,9 @@ pub(super) fn default_compensatory_rollback(action: &Tier1Action) -> Option<Tier
             })
         }
         Tier1Action::PromoteHealthyStandby { .. }
-        | Tier1Action::AcknowledgeResolvedAlert { .. } => None,
+        | Tier1Action::AcknowledgeResolvedAlert { .. }
+        | Tier1Action::SealWormSnapshot { .. }
+        | Tier1Action::QuarantinePrincipal { .. } => None,
     }
 }
 
@@ -215,6 +396,32 @@ pub(super) fn tier1_args_json(action: &Tier1Action) -> serde_json::Value {
             incident_id,
             reason,
         } => serde_json::json!({ "incident_id": incident_id, "reason": reason }),
+        Tier1Action::SealWormSnapshot {
+            scope,
+            snapshot_id,
+            base_generation,
+            retain_secs,
+            principal_id,
+            reason,
+        } => serde_json::json!({
+            "scope": scope,
+            "snapshot_id": snapshot_id,
+            "base_generation": base_generation,
+            "retain_secs": retain_secs,
+            "principal_id": principal_id,
+            "reason": reason
+        }),
+        Tier1Action::QuarantinePrincipal {
+            principal_id,
+            incident_id,
+            worm_lock_id,
+            reason,
+        } => serde_json::json!({
+            "principal_id": principal_id,
+            "incident_id": incident_id,
+            "worm_lock_id": worm_lock_id,
+            "reason": reason
+        }),
     }
 }
 
@@ -247,6 +454,17 @@ pub(super) fn tier2_args_json(action: &Tier2Action) -> serde_json::Value {
             target_version,
             reason,
         } => serde_json::json!({ "target_version": target_version, "reason": reason }),
+        Tier2Action::RestoreWormSnapshot {
+            lock_id,
+            target_scope,
+            target_generation,
+            reason,
+        } => serde_json::json!({
+            "lock_id": lock_id,
+            "target_scope": target_scope,
+            "target_generation": target_generation,
+            "reason": reason
+        }),
         Tier2Action::UnrecognizedAction { raw_args, .. } => raw_args.clone(),
     }
 }
@@ -268,6 +486,19 @@ pub(super) fn format_tier1_action(action: &Tier1Action) -> String {
             incident_id,
             reason,
         } => format!("AcknowledgeResolvedAlert(incident={incident_id}, reason={reason})"),
+        Tier1Action::SealWormSnapshot {
+            scope,
+            snapshot_id,
+            base_generation,
+            ..
+        } => format!(
+            "SealWormSnapshot(scope={scope}, snapshot={snapshot_id}, gen={base_generation})"
+        ),
+        Tier1Action::QuarantinePrincipal {
+            principal_id,
+            incident_id,
+            ..
+        } => format!("QuarantinePrincipal(principal={principal_id}, incident={incident_id})"),
     }
 }
 
@@ -291,6 +522,14 @@ pub(super) fn format_tier2_action(action: &Tier2Action) -> String {
         Tier2Action::UpgradeCommit { target_version, .. } => {
             format!("UpgradeCommit(version={target_version})")
         }
+        Tier2Action::RestoreWormSnapshot {
+            lock_id,
+            target_scope,
+            target_generation,
+            ..
+        } => format!(
+            "RestoreWormSnapshot(lock={lock_id}, scope={target_scope}, gen={target_generation})"
+        ),
         Tier2Action::UnrecognizedAction { raw_name, .. } => raw_name.clone(),
     }
 }

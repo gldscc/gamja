@@ -3,12 +3,19 @@
 
 mod schedule;
 mod verify;
+pub mod worm;
+pub mod worm_roots;
 
 #[cfg(test)]
 mod tests;
 
 pub use schedule::{
     ScheduleEvaluation, SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
+};
+pub use worm::{RestoredWormSnapshot, SealWormSnapshotReq, WormLockStore};
+pub use worm_roots::{
+    WORM_PIN_PREFIX, WORM_RCPT_PREFIX, is_branch_worm_locked, max_worm_pin_generation,
+    visit_worm_live_receipts, worm_pin_count,
 };
 
 use model::{Error, Result};

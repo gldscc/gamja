@@ -184,6 +184,9 @@ struct MockCtrlState {
     maint_active: AtomicBool,
     outbox: Mutex<Vec<OutboxEventRecord>>,
     admin_ops: Mutex<Vec<AdminOpRequest>>,
+    sealed_worms: Mutex<Vec<contracts::security_shield::WormLockRecord>>,
+    quarantined: Mutex<Vec<contracts::security_shield::QuarantinedPrincipal>>,
+    restored_worms: Mutex<Vec<String>>,
 }
 
 fn start_mock_controller() -> (String, String, ServerHandle, Arc<MockCtrlState>) {
@@ -250,6 +253,9 @@ fn start_mock_controller() -> (String, String, ServerHandle, Arc<MockCtrlState>)
             },
         ]),
         admin_ops: Mutex::new(Vec::new()),
+        sealed_worms: Mutex::new(Vec::new()),
+        quarantined: Mutex::new(Vec::new()),
+        restored_worms: Mutex::new(Vec::new()),
     });
 
     let ca_for_handler = Arc::clone(&ca_arc);
@@ -425,6 +431,76 @@ fn start_mock_controller() -> (String, String, ServerHandle, Arc<MockCtrlState>)
                         outcome: "applied".to_owned(),
                         detail: "node set to draining".to_owned(),
                         payload_json: None,
+                    };
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                }
+                "/v1/ctrl/ops/shield/worm/seal" => {
+                    let seal: transport::SealWormRequest =
+                        serde_json::from_slice(&req.body).unwrap();
+                    let now_ms = unix_now_ms();
+                    let lock = contracts::security_shield::WormLockRecord {
+                        lock_id: seal
+                            .lock_id
+                            .unwrap_or_else(|| format!("worm-{}", seal.base_generation)),
+                        scope: seal.scope,
+                        snapshot_id: seal.snapshot_id,
+                        branch_id: seal.branch_id,
+                        base_generation: seal.base_generation,
+                        retain_until_ms: now_ms + seal.retain_secs * 1_000,
+                        sealed_at_ms: now_ms,
+                        reason: seal.reason,
+                        principal_id: seal.principal_id,
+                        sealed_by: seal.sealed_by.unwrap_or_else(|| "autopilot".to_owned()),
+                    };
+                    st.sealed_worms.lock().unwrap().push(lock.clone());
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&lock).unwrap())
+                }
+                "/v1/ctrl/ops/shield/quarantine" => {
+                    let q: transport::QuarantineRequest =
+                        serde_json::from_slice(&req.body).unwrap();
+                    let rec = contracts::security_shield::QuarantinedPrincipal {
+                        principal_id: q.principal_id,
+                        reason: q.reason,
+                        incident_id: q.incident_id.unwrap_or_else(|| "inc-1".to_owned()),
+                        worm_lock_id: q.worm_lock_id,
+                        quarantined_at_ms: unix_now_ms(),
+                        quarantined_by: q.quarantined_by.unwrap_or_else(|| "autopilot".to_owned()),
+                    };
+                    st.quarantined.lock().unwrap().push(rec.clone());
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&rec).unwrap())
+                }
+                "/v1/ctrl/ops/shield/worm/restore" => {
+                    let r: transport::RestoreWormRequest =
+                        serde_json::from_slice(&req.body).unwrap();
+                    st.restored_worms.lock().unwrap().push(r.lock_id.clone());
+                    let lock = st
+                        .sealed_worms
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|l| l.lock_id == r.lock_id)
+                        .cloned()
+                        .unwrap_or(contracts::security_shield::WormLockRecord {
+                            lock_id: r.lock_id.clone(),
+                            scope: r
+                                .target_scope
+                                .clone()
+                                .unwrap_or_else(|| "finance".to_owned()),
+                            snapshot_id: "pre-infection-snap".to_owned(),
+                            branch_id: None,
+                            base_generation: r.target_generation.unwrap_or(42),
+                            retain_until_ms: unix_now_ms() + 86_400_000,
+                            sealed_at_ms: unix_now_ms(),
+                            reason: "ransomware suspected".to_owned(),
+                            principal_id: "user:mallory".to_owned(),
+                            sealed_by: "native-decision-engine".to_owned(),
+                        });
+                    let reply = transport::RestoreWormReply {
+                        restored: true,
+                        lock,
+                        target_scope: r.target_scope.unwrap_or_else(|| "finance".to_owned()),
+                        target_generation: r.target_generation.unwrap_or(42),
+                        restored_at_ms: unix_now_ms(),
                     };
                     ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
                 }
@@ -1410,6 +1486,64 @@ async fn keyless_two_plane_decide_prescriptions_ask_fallback_and_subscriber_filt
     assert_eq!(st_json["llm_enabled"], false);
     assert_eq!(st_json["mode"], "native_only");
     assert_eq!(st_json["prescriptions_count"], 4);
+
+    // 7. Outbox ransomware_suspected CloudEvent fires Tier-1 WORM seal + Quarantine & Tier-2 Restore card.
+    let rw_payload = contracts::security_shield::RansomwareAlertPayload {
+        principal_id: "user:mallory".to_owned(),
+        bucket: "finance".to_owned(),
+        burst_ops: 64,
+        burst_bytes: 4 * 1024 * 1024,
+        observed_ratio_pct: 99,
+        window_secs: 30,
+        pre_infection_generation: 42,
+        sample_keys: vec!["ledger.csv.locked".to_owned()],
+        detected_at_ms: unix_now_ms(),
+    };
+    let rw_evt = rw_payload
+        .to_cloud_event("evt-ransom-e2e", "gamja-gw-s3/node-01")
+        .unwrap();
+    ctrl_state.outbox.lock().unwrap().push(OutboxEventRecord {
+        seq: 5,
+        created_at_ms: unix_now_ms(),
+        event: rw_evt,
+    });
+
+    let mut restore_card_id: Option<String> = None;
+    for _ in 0..80 {
+        let (_, body) = http_call(api_addr, Method::GET, "/v1/autopilot/status", None, None).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if let Some(card) = v["cards"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|c| c["action_name"] == "RestoreWormSnapshot" && c["status"] == "pending")
+        }) {
+            restore_card_id = card["card_id"].as_str().map(str::to_owned);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let restore_card_id = restore_card_id.expect("expected pending RestoreWormSnapshot card");
+    assert_eq!(ctrl_state.sealed_worms.lock().unwrap().len(), 1);
+    assert_eq!(ctrl_state.quarantined.lock().unwrap().len(), 1);
+    assert_eq!(
+        ctrl_state.quarantined.lock().unwrap()[0].principal_id,
+        "user:mallory"
+    );
+
+    let (rst_code, rst_body) = http_call(
+        api_addr,
+        Method::POST,
+        "/v1/autopilot/ask",
+        None,
+        Some(serde_json::json!({ "question": format!("confirm {restore_card_id}") })),
+    )
+    .await;
+    assert_eq!(rst_code, 200);
+    let rst_json: serde_json::Value = serde_json::from_str(&rst_body).unwrap();
+    assert_eq!(rst_json["decision_status"], "approved");
+    assert_eq!(
+        ctrl_state.restored_worms.lock().unwrap().as_slice(),
+        &["worm-42".to_owned()]
+    );
 
     node.shutdown().await?;
     ctrl_srv.shutdown()?;

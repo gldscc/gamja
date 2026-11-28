@@ -1,5 +1,6 @@
 //! `FilesPort` adapter over `contracts::unified_view::ProjectionPort` for `gamja-gw-nfs`.
 
+use crate::shield::NfsQuarantineSet;
 use contracts::{
     FileProperty,
     files::{
@@ -26,6 +27,7 @@ pub(super) struct ProjectionFilesPort {
     projection_id: ProjectionId,
     principal: String,
     roles: Vec<String>,
+    quarantine: Arc<NfsQuarantineSet>,
     export_id: [u8; 16],
     dataset: u64,
 }
@@ -36,6 +38,7 @@ impl ProjectionFilesPort {
         projection_id: ProjectionId,
         principal: String,
         roles: Vec<String>,
+        quarantine: Arc<NfsQuarantineSet>,
     ) -> Self {
         let export_id = derive_proj_export_id(&projection_id);
         let dataset = u64::from_le_bytes([
@@ -53,12 +56,23 @@ impl ProjectionFilesPort {
             projection_id,
             principal,
             roles,
+            quarantine,
             export_id,
             dataset,
         }
     }
 
+    fn ensure_not_quarantined(&self, is_write: bool) -> FilesResult<()> {
+        if self.quarantine.is_quarantined(&self.principal)
+            && (is_write || self.quarantine.blocks_reads())
+        {
+            return Err(FilesError::Permission);
+        }
+        Ok(())
+    }
+
     fn ensure_writable(&self) -> FilesResult<ProjectionRef> {
+        self.ensure_not_quarantined(true)?;
         let record = self
             .port
             .get_projection(&self.projection_id)
@@ -97,6 +111,7 @@ impl FilesPort for ProjectionFilesPort {
     }
 
     fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
+        self.ensure_not_quarantined(false)?;
         let node = self
             .port
             .getattr(&self.projection_id, inode, &self.principal, &self.roles)
@@ -343,6 +358,7 @@ impl FilesPort for ProjectionFilesPort {
     }
 
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
+        self.ensure_not_quarantined(false)?;
         let mut cursor = Cursor::new(output);
         let len = cursor.get_ref().len() as u64;
         let read = self
@@ -379,6 +395,7 @@ impl FilesPort for ProjectionFilesPort {
         length: u64,
         output: &mut dyn Write,
     ) -> FilesResult<u64> {
+        self.ensure_not_quarantined(false)?;
         self.port
             .read_range(
                 &self.projection_id,

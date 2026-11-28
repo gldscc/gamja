@@ -77,6 +77,11 @@ impl Authority {
             return Err(Error::InvalidArgument("invalid storage id"));
         }
         let access = self.session_access(cookie, csrf).await?;
+        if matches!(action, "put" | "mkdir" | "delete") {
+            self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
+        } else {
+            self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
+        }
         let allowed = match space {
             Space::Files => {
                 access.resource("shares", "get", share)

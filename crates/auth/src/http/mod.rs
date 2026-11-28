@@ -157,6 +157,9 @@ impl Authority {
                 if sts {
                     return sts_error(&error);
                 }
+                if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
+                    return text(403, contracts::QUARANTINED_PRINCIPAL_MESSAGE);
+                }
                 let status = match error {
                     Error::Unauthorized => 401,
                     Error::NotFound => 404,

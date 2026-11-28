@@ -1087,3 +1087,26 @@ export const replayUserAutoRagDlq = (policyId: string, csrf: string, entryId?: s
     entryId ? { entry_id: entryId } : {},
     csrf,
   );
+
+// Ransomware Shield & WORM Locks (Admin only)
+export const getShieldStatus = (options?: RequestOptions) =>
+  request<import('./types').ShieldStatusReply>('/console/api/admin/shield/status', options);
+
+export const updateShieldPolicy = (policy: import('./types').ShieldPolicy, csrf: string) =>
+  jsonPost<import('./types').ShieldPolicy>('/console/api/admin/shield/policy', policy, csrf);
+
+export const sealShieldWorm = (req: import('./types').SealWormRequest, csrf: string) =>
+  jsonPost<import('./types').WormLockRecord>('/console/api/admin/shield/worm/seal', req, csrf);
+
+export const restoreShieldWorm = (req: import('./types').RestoreWormRequest, csrf: string) =>
+  jsonPost<import('./types').RestoreWormReply>('/console/api/admin/shield/worm/restore', req, csrf);
+
+export const quarantineShieldPrincipal = (req: import('./types').QuarantineRequest, csrf: string) =>
+  jsonPost<import('./types').QuarantinedPrincipal>('/console/api/admin/shield/quarantine', req, csrf);
+
+export const unquarantineShieldPrincipal = (principalId: string, csrf: string) =>
+  jsonPost<import('./types').UnquarantineReply>(
+    '/console/api/admin/shield/unquarantine',
+    { principal_id: principalId },
+    csrf,
+  );

@@ -464,14 +464,25 @@ struct ReplayDlqResp {
     still_failing: usize,
 }
 
+type ShieldEventHook = Arc<dyn Fn(CloudEvent) -> Result<()> + Send + Sync>;
+
 /// [`StateStore`] adapter exposing `__gamja_auto_rag` over `:7000` for `gw-s3` outbox & ops.
 pub struct AutoRagStateHandler {
     runtime: Arc<AutoRagRuntime>,
+    shield_hook: Option<ShieldEventHook>,
 }
 
 impl AutoRagStateHandler {
     pub fn new(runtime: Arc<AutoRagRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            shield_hook: None,
+        }
+    }
+
+    pub fn with_shield_hook(mut self, hook: ShieldEventHook) -> Self {
+        self.shield_hook = Some(hook);
+        self
     }
 }
 
@@ -512,6 +523,12 @@ impl StateStore for AutoRagStateHandler {
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
         if key.starts_with("event/") {
             let event = CloudEvent::from_json_bytes(bytes)?;
+            if event.event_type == contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE {
+                if let Some(hook) = &self.shield_hook {
+                    hook(event)?;
+                }
+                return Ok(());
+            }
             let _ = self.runtime.enqueue_cloud_event(event, None)?;
             return Ok(());
         }

@@ -1736,3 +1736,81 @@ export interface AutoRagReplayResponse {
   replayed_ids: string[];
   status: AutoRagStatusReply;
 }
+
+export interface ShieldPolicy {
+  enabled: boolean;
+  compression_ratio_floor: number;
+  min_burst_ops: number;
+  min_burst_bytes: number;
+  window_secs: number;
+  auto_worm_freeze: boolean;
+  auto_quarantine_principal: boolean;
+  worm_retain_secs: number;
+}
+
+export interface WormLockRecord {
+  lock_id: string;
+  scope: string;
+  snapshot_id: string;
+  branch_id?: string | null;
+  base_generation: number;
+  retain_until_ms: number;
+  sealed_at_ms: number;
+  reason: string;
+  principal_id: string;
+  sealed_by: string;
+}
+
+export interface QuarantinedPrincipal {
+  principal_id: string;
+  reason: string;
+  incident_id: string;
+  worm_lock_id?: string | null;
+  quarantined_at_ms: number;
+  quarantined_by: string;
+}
+
+export interface ShieldStatusReply {
+  policy: ShieldPolicy;
+  active_worm_locks: WormLockRecord[];
+  quarantined_principals: QuarantinedPrincipal[];
+  suspected_alerts_total: number;
+}
+
+export interface SealWormRequest {
+  lock_id?: string | null;
+  scope: string;
+  snapshot_id: string;
+  branch_id?: string | null;
+  base_generation: number;
+  retain_secs: number;
+  principal_id: string;
+  reason: string;
+}
+
+export interface RestoreWormRequest {
+  lock_id: string;
+  target_scope?: string | null;
+  target_generation?: number | null;
+  reason?: string | null;
+}
+
+export interface RestoreWormReply {
+  restored: boolean;
+  lock: WormLockRecord;
+  target_scope: string;
+  target_generation: number;
+  restored_at_ms: number;
+}
+
+export interface QuarantineRequest {
+  principal_id: string;
+  reason: string;
+  incident_id?: string | null;
+  worm_lock_id?: string | null;
+}
+
+export interface UnquarantineReply {
+  unquarantined: boolean;
+  principal: QuarantinedPrincipal;
+}

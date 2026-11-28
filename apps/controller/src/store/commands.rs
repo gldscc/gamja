@@ -17,6 +17,7 @@ use contracts::{
         SnapshotSchedule, TenantQuota,
     },
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
+    security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
     unified_view::{CreateProjectionReq, DeleteProjectionReq},
 };
@@ -312,7 +313,7 @@ pub struct AgentRoleUpdate {
 }
 
 /// Deterministic state-machine command replicated inside `ReplicatedBatch`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControllerCommand {
     /// No-op barrier entry committed when a new leader takes office.
@@ -530,6 +531,42 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entry_id: Option<String>,
         limit: usize,
+        now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Persist or update the cluster Ransomware Shield policy in `OPS_STATE`.
+    UpsertShieldPolicy {
+        policy: Box<ShieldPolicy>,
+        audit: AuditInput,
+    },
+    /// Seal a fail-closed immutable WORM snapshot lock (`\x82worm_lock/<lock_id>`) in `OPS_STATE`.
+    SealWormSnapshot {
+        lock: Box<WormLockRecord>,
+        audit: AuditInput,
+    },
+    /// Delete/expire an immutable WORM snapshot lock ONLY when `now_ms >= retain_until_ms`.
+    DeleteWormSnapshot {
+        lock_id: String,
+        now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Record an audited human-approved restoration from a verified WORM snapshot lock.
+    RestoreWormSnapshot {
+        lock_id: String,
+        target_scope: String,
+        target_generation: u64,
+        reason: String,
+        now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Quarantine an offending principal (`\x82quarantine/<principal_id>`) in `OPS_STATE`.
+    QuarantinePrincipal {
+        record: Box<QuarantinedPrincipal>,
+        audit: AuditInput,
+    },
+    /// Release a quarantined principal from `\x82quarantine/<principal_id>` in `OPS_STATE`.
+    UnquarantinePrincipal {
+        principal_id: String,
         now_ms: u64,
         audit: AuditInput,
     },

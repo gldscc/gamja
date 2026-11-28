@@ -287,7 +287,12 @@ impl OnlineGcEngine {
         )?;
 
         if request.dry_run {
-            let max_branch_pin = crate::branch::max_active_pin_generation(&snap_mark)?;
+            let branch_pin = crate::branch::max_active_pin_generation(&snap_mark)?;
+            let worm_pin = crate::backup::max_worm_pin_generation(&snap_mark)?;
+            let max_branch_pin = match (branch_pin, worm_pin) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             let closed = snap_mark.allocated_closed_segments(g_mark)?;
             let mut retained = active_cursors.len() as u64;
             for seg in &closed {
@@ -399,7 +404,13 @@ impl OnlineGcEngine {
             (Vec::new(), verify_cursors.len() as u64)
         } else {
             let mut live_flags = vec![false; closed.len()];
-            if let Some(max_branch_pin) = crate::branch::max_active_pin_generation(&snap_verify)? {
+            let branch_pin = crate::branch::max_active_pin_generation(&snap_verify)?;
+            let worm_pin = crate::backup::max_worm_pin_generation(&snap_verify)?;
+            let max_pin = match (branch_pin, worm_pin) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(max_branch_pin) = max_pin {
                 for (idx, seg) in closed.iter().enumerate() {
                     if seg.generation <= max_branch_pin {
                         live_flags[idx] = true;

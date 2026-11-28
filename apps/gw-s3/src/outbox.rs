@@ -1,20 +1,17 @@
 #![forbid(unsafe_code)]
 //! Non-blocking P2 S3 object outbox emitter (`0 ms` overhead on `PutObject` / `DeleteObject`).
 
+use crate::shield::ShieldOutboxHook;
 use contracts::{
-    ObjectCloning, ObjectPublication, ObjectService, StateStore,
+    StateStore,
     containers::{Directory, Kind as ContainerKind},
     events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES},
-    frames::VerifiedFrameSource,
     object_meta,
-    puts::{PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedBufferedPut, VerifiedPut},
-    shard::{ReadReply, ShardService},
 };
-use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result};
+use model::{DatasetId, ObjectInfo, Result};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
     sync::{
         Arc, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -25,6 +22,10 @@ use tokio::{
     sync::{broadcast, mpsc, watch},
     task::JoinHandle,
 };
+
+#[path = "outbox_service.rs"]
+mod outbox_service;
+pub use outbox_service::OutboxObjectService;
 
 /// State namespace on `gamja-agent` receiving async Auto-RAG object `CloudEvent`s.
 pub const AUTO_RAG_STATE_NS: &str = "__gamja_auto_rag";
@@ -97,13 +98,16 @@ enum OutboxOp {
 }
 
 #[derive(Clone, Debug)]
-struct QueuedOutboxItem {
-    dataset: DatasetId,
-    bucket: Option<String>,
-    key: String,
-    timestamp_ms: u64,
-    seq: u64,
-    op: OutboxOp,
+enum QueuedOutboxItem {
+    Object {
+        dataset: DatasetId,
+        bucket: Option<String>,
+        key: String,
+        timestamp_ms: u64,
+        seq: u64,
+        op: OutboxOp,
+    },
+    Direct(CloudEvent),
 }
 
 struct BucketNameCache {
@@ -179,13 +183,14 @@ impl S3OutboxEmitter {
         let (tx, rx) = mpsc::channel(cap);
         let (broadcast_tx, _) = broadcast::channel(256);
         let buckets = Arc::new(BucketNameCache::new(initial_buckets, catalog));
-        let enqueued_total = Arc::new(AtomicU64::new(0));
-        let delivered_total = Arc::new(AtomicU64::new(0));
-        let dropped_full_total = Arc::new(AtomicU64::new(0));
-        let delivery_errors_total = Arc::new(AtomicU64::new(0));
-        let queue_len = Arc::new(AtomicUsize::new(0));
+        let (enqueued_total, delivered_total, dropped_full_total, delivery_errors_total, queue_len) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         let (stop, stop_rx) = watch::channel(false);
-
         let drain_ctx = DrainCtx {
             rx,
             stop_rx,
@@ -197,7 +202,6 @@ impl S3OutboxEmitter {
             queue_len: Arc::clone(&queue_len),
         };
         let handle = tokio::spawn(run_outbox_drain(drain_ctx));
-
         Arc::new(Self {
             tx,
             broadcast_tx,
@@ -228,7 +232,7 @@ impl S3OutboxEmitter {
         if !should_emit_key(key) {
             return;
         }
-        let item = QueuedOutboxItem {
+        let item = QueuedOutboxItem::Object {
             dataset,
             bucket: self.buckets.try_get(dataset),
             key: key.to_owned(),
@@ -248,7 +252,7 @@ impl S3OutboxEmitter {
         if !should_emit_key(key) {
             return;
         }
-        let item = QueuedOutboxItem {
+        let item = QueuedOutboxItem::Object {
             dataset,
             bucket: self.buckets.try_get(dataset),
             key: key.to_owned(),
@@ -257,6 +261,22 @@ impl S3OutboxEmitter {
             op: OutboxOp::Delete,
         };
         self.try_enqueue(item);
+    }
+
+    /// Non-blocking `try_send` for pre-built `CloudEvent`s (e.g. `io.gamja.security.ransomware_suspected`).
+    pub fn try_emit_cloud_event(&self, event: CloudEvent) {
+        self.try_enqueue(QueuedOutboxItem::Direct(event));
+    }
+
+    pub(crate) fn next_shield_event_id(&self, ts_ms: u64) -> String {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        format!("s3-shield-{ts_ms:013}-{seq:06}")
+    }
+
+    pub(crate) fn bucket_name(&self, dataset: DatasetId) -> String {
+        self.buckets
+            .try_get(dataset)
+            .unwrap_or_else(|| format!("dataset-{}", dataset.0))
     }
 
     fn try_enqueue(&self, item: QueuedOutboxItem) {
@@ -338,28 +358,33 @@ async fn run_outbox_drain(mut ctx: DrainCtx) {
 }
 
 async fn dispatch_one(ctx: &DrainCtx, item: QueuedOutboxItem) {
-    let bucket = match item.bucket {
-        Some(b) => b,
-        None => match ctx.buckets.resolve_async(item.dataset).await {
-            Some(b) => b,
-            None => {
-                ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
-                return;
+    let event = match item {
+        QueuedOutboxItem::Direct(evt) => evt,
+        QueuedOutboxItem::Object {
+            dataset,
+            bucket,
+            key,
+            timestamp_ms,
+            seq,
+            op,
+        } => {
+            let bucket = match bucket {
+                Some(b) => b,
+                None => match ctx.buckets.resolve_async(dataset).await {
+                    Some(b) => b,
+                    None => {
+                        ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                },
+            };
+            match build_cloud_event(&bucket, &key, dataset, timestamp_ms, seq, op) {
+                Ok(evt) => evt,
+                Err(_) => {
+                    ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
             }
-        },
-    };
-    let event = match build_cloud_event(
-        &bucket,
-        &item.key,
-        item.dataset,
-        item.timestamp_ms,
-        item.seq,
-        item.op,
-    ) {
-        Ok(evt) => evt,
-        Err(_) => {
-            ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
-            return;
         }
     };
     let _ = ctx.broadcast_tx.send(event.clone());
@@ -444,203 +469,6 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-/// Transparent [`ObjectService`] wrapper emitting zero-ms outbox events on durable mutations.
-pub struct OutboxObjectService {
-    inner: Arc<dyn ObjectService>,
-    emitter: Arc<S3OutboxEmitter>,
-}
-
-impl OutboxObjectService {
-    pub fn new(inner: Arc<dyn ObjectService>, emitter: Arc<S3OutboxEmitter>) -> Self {
-        Self { inner, emitter }
-    }
-}
-
-struct OutboxPreparingPut {
-    inner: Box<dyn PreparingPut>,
-    emitter: Arc<S3OutboxEmitter>,
-    dataset: DatasetId,
-    key: String,
-}
-
-impl PreparingPut for OutboxPreparingPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.inner.feed(bytes)
-    }
-
-    fn publish<'a>(
-        self: Box<Self>,
-        put: VerifiedPut,
-        worker: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
-        let Self {
-            inner,
-            emitter,
-            dataset,
-            key,
-        } = *self;
-        Box::pin(async move {
-            let info = inner.publish(put, worker).await?;
-            emitter.try_emit_put(dataset, &key, &info);
-            Ok(info)
-        })
-    }
-}
-
-impl ObjectService for OutboxObjectService {
-    fn shard(&self) -> Option<&dyn ShardService> {
-        self.inner.shard()
-    }
-
-    fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
-        self.inner.open_read(dataset, key)
-    }
-
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        self.inner.cloning()
-    }
-
-    fn verified_frames(&self, object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
-        self.inner.verified_frames(object)
-    }
-
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.inner
-            .publication()
-            .map(|_| self as &dyn ObjectPublication)
-    }
-
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.inner.head_object(dataset, key)
-    }
-
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let info = self
-            .inner
-            .put_object(dataset, key, input, condition, metadata)?;
-        self.emitter.try_emit_put(dataset, key, &info);
-        Ok(info)
-    }
-
-    fn prepare_put(
-        self: Arc<Self>,
-        dataset: DatasetId,
-        key: &str,
-        bytes: usize,
-    ) -> Result<Option<PutPreparation>> {
-        match self.inner.clone().prepare_put(dataset, key, bytes)? {
-            Some(PutPreparation::Ingest(prep)) => {
-                Ok(Some(PutPreparation::Ingest(Box::new(OutboxPreparingPut {
-                    inner: prep,
-                    emitter: Arc::clone(&self.emitter),
-                    dataset,
-                    key: key.to_owned(),
-                }))))
-            }
-            Some(PutPreparation::Buffered(_)) | None => Ok(None),
-        }
-    }
-
-    fn put_object_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &[u8],
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let info = self
-            .inner
-            .put_object_bytes(dataset, key, input, condition, metadata)?;
-        self.emitter.try_emit_put(dataset, key, &info);
-        Ok(info)
-    }
-
-    fn put_verified_buffered(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: VerifiedBufferedPut,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let info = self
-            .inner
-            .put_verified_buffered(dataset, key, input, condition, metadata)?;
-        self.emitter.try_emit_put(dataset, key, &info);
-        Ok(info)
-    }
-
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        self.inner.get_range(object, offset, length, output)
-    }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        self.inner.delete_object(dataset, key, condition)?;
-        self.emitter.try_emit_delete(dataset, key);
-        Ok(())
-    }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        self.inner.list_objects(dataset, prefix, after, limit)
-    }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        self.inner.rename_object(dataset, source, destination)
-    }
-}
-
-impl ObjectPublication for OutboxObjectService {
-    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        let Some(pub_svc) = self.inner.publication() else {
-            return Err(model::Error::InvalidArgument(
-                "publication service unavailable",
-            ));
-        };
-        pub_svc.lookup_publication(request)
-    }
-
-    fn put_object_once(
-        &self,
-        request: &PublicationRequest,
-        input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
-        let Some(pub_svc) = self.inner.publication() else {
-            return Err(model::Error::InvalidArgument(
-                "publication service unavailable",
-            ));
-        };
-        let info = pub_svc.put_object_once(request, input)?;
-        self.emitter
-            .try_emit_put(request.dataset_id, &request.key, &info);
-        Ok(info)
-    }
 }
 
 #[cfg(test)]

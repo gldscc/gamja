@@ -18,7 +18,8 @@ pub fn is_anomaly_event(event: &CloudEvent) -> bool {
     if matches!(
         event.severity,
         EventSeverity::Warning | EventSeverity::Critical
-    ) {
+    ) || event.event_type == contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE
+    {
         return true;
     }
     let subject_lower = event.subject.to_ascii_lowercase();
@@ -35,12 +36,14 @@ pub fn is_anomaly_event(event: &CloudEvent) -> bool {
             || s.contains("bit_rot")
             || s.contains("fault")
             || s.contains("gray_failure")
+            || s.contains("ransomware")
     };
     let is_infra_subject = subject_lower.contains("node")
         || subject_lower.contains("disk")
         || subject_lower.contains("nvme")
         || subject_lower.contains("quorum")
-        || subject_lower.contains("raft");
+        || subject_lower.contains("raft")
+        || subject_lower.contains("security.ransomware");
     is_anomaly_keyword(&type_lower)
         || (is_infra_subject && is_anomaly_keyword(&subject_lower))
         || (is_infra_subject
@@ -169,5 +172,16 @@ mod tests {
             serde_json::json!({ "summary": "sub-quorum detected" }),
         );
         assert!(is_anomaly_event(&info_quorum));
+
+        let ransomware_evt = CloudEvent::new(
+            "e4",
+            "gw-s3",
+            contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE,
+            4,
+            "security.ransomware/user:mallory",
+            EventSeverity::Critical,
+            serde_json::json!({ "principal_id": "user:mallory", "bucket": "finance" }),
+        );
+        assert!(is_anomaly_event(&ransomware_evt));
     }
 }

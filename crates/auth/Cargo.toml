@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+arc-swap = "1.9.5"
 streaming = { path = "../streaming" }
 futures-util = "0.3"
 contracts = { path = "../contracts" }

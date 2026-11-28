@@ -2,8 +2,8 @@
 
 use super::features::ClusterFeatureVector;
 use crate::policy::{
-    ActionTier, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS,
-    Tier1Action, Tier2Action,
+    ActionTier, DEFAULT_WORM_RETAIN_SECS, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS,
+    MIN_SCRUB_IOPS, Tier1Action, Tier2Action,
 };
 use contracts::events::EventSeverity;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ pub enum FeatureMetric {
     CreditStalls,
     SubQuorumGroups,
     ScrubLagPct,
+    ObservedRatioPct,
+    BurstOps,
 }
 
 impl FeatureMetric {
@@ -34,6 +36,8 @@ impl FeatureMetric {
             Self::CreditStalls => features.credit_stalls,
             Self::SubQuorumGroups => u64::from(features.sub_quorum_groups),
             Self::ScrubLagPct => u64::from(features.scrub_lag_pct),
+            Self::ObservedRatioPct => u64::from(features.observed_ratio_pct),
+            Self::BurstOps => u64::from(features.burst_ops),
         }
     }
 }
@@ -149,6 +153,26 @@ pub enum Tier1Template {
     AcknowledgeResolvedAlert {
         reason: String,
     },
+    SealWormSnapshot {
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        snapshot_id: Option<String>,
+        #[serde(default = "default_worm_retain_secs")]
+        retain_secs: u64,
+        reason: String,
+    },
+    QuarantinePrincipal {
+        #[serde(default)]
+        principal_id: Option<String>,
+        #[serde(default)]
+        worm_lock_id: Option<String>,
+        reason: String,
+    },
+}
+
+const fn default_worm_retain_secs() -> u64 {
+    DEFAULT_WORM_RETAIN_SECS
 }
 
 impl Tier1Template {
@@ -160,7 +184,13 @@ impl Tier1Template {
             Self::SetRebalanceThrottle { mbps, .. } => {
                 *mbps = (*mbps).clamp(MIN_REBALANCE_MBPS, MAX_REBALANCE_MBPS);
             }
-            Self::PromoteHealthyStandby { .. } | Self::AcknowledgeResolvedAlert { .. } => {}
+            Self::SealWormSnapshot { retain_secs, .. } => {
+                *retain_secs =
+                    (*retain_secs).clamp(1, contracts::security_shield::MAX_WORM_RETAIN_SECS);
+            }
+            Self::PromoteHealthyStandby { .. }
+            | Self::AcknowledgeResolvedAlert { .. }
+            | Self::QuarantinePrincipal { .. } => {}
         }
     }
 
@@ -205,6 +235,48 @@ impl Tier1Template {
                 incident_id: incident_id.to_owned(),
                 reason: reason.clone(),
             },
+            Self::SealWormSnapshot {
+                scope,
+                snapshot_id,
+                retain_secs,
+                reason,
+            } => Tier1Action::SealWormSnapshot {
+                scope: scope
+                    .as_deref()
+                    .or(features.bucket.as_deref())
+                    .unwrap_or(subject)
+                    .to_owned(),
+                snapshot_id: snapshot_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("worm-snap-{incident_id}")),
+                base_generation: features.pre_infection_generation,
+                retain_secs: (*retain_secs)
+                    .clamp(1, contracts::security_shield::MAX_WORM_RETAIN_SECS),
+                principal_id: features
+                    .principal_id
+                    .as_deref()
+                    .unwrap_or(subject)
+                    .to_owned(),
+                reason: reason.clone(),
+            },
+            Self::QuarantinePrincipal {
+                principal_id,
+                worm_lock_id,
+                reason,
+            } => Tier1Action::QuarantinePrincipal {
+                principal_id: principal_id
+                    .as_deref()
+                    .or(features.principal_id.as_deref())
+                    .unwrap_or(subject)
+                    .to_owned(),
+                incident_id: incident_id.to_owned(),
+                worm_lock_id: worm_lock_id
+                    .clone()
+                    .or_else(|| Some(format!("worm-{incident_id}"))),
+                reason: reason.clone(),
+            },
         }
     }
 }
@@ -243,6 +315,13 @@ pub enum Tier2Template {
     },
     UpgradeCommit {
         target_version: String,
+        reason: String,
+    },
+    RestoreWormSnapshot {
+        #[serde(default)]
+        lock_id: Option<String>,
+        #[serde(default)]
+        target_scope: Option<String>,
         reason: String,
     },
 }
@@ -312,6 +391,24 @@ impl Tier2Template {
                 target_version: target_version.clone(),
                 reason: reason.clone(),
             },
+            Self::RestoreWormSnapshot {
+                lock_id,
+                target_scope,
+                reason,
+            } => Tier2Action::RestoreWormSnapshot {
+                lock_id: lock_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("worm-latest")
+                    .to_owned(),
+                target_scope: target_scope
+                    .as_deref()
+                    .or(features.bucket.as_deref())
+                    .unwrap_or(subject)
+                    .to_owned(),
+                target_generation: features.pre_infection_generation,
+                reason: reason.clone(),
+            },
         }
     }
 }
@@ -330,6 +427,12 @@ pub enum RuleActionSpec {
     Tier2 {
         action: Tier2Template,
     },
+    Tier1AndTier2 {
+        tier1_actions: Vec<Tier1Template>,
+        tier2_action: Tier2Template,
+        #[serde(default = "default_true")]
+        verify_after_exec: bool,
+    },
     Advisory {
         recommendation: String,
     },
@@ -343,7 +446,9 @@ impl RuleActionSpec {
     pub const fn action_tier(&self) -> ActionTier {
         match self {
             Self::Tier1 { .. } => ActionTier::Tier1SafeAutonomous,
-            Self::Tier2 { .. } => ActionTier::Tier2HumanApprovalRequired,
+            Self::Tier2 { .. } | Self::Tier1AndTier2 { .. } => {
+                ActionTier::Tier2HumanApprovalRequired
+            }
             Self::Advisory { .. } => ActionTier::Tier0ReadOnly,
         }
     }
@@ -361,6 +466,14 @@ impl RuleActionSpec {
                 }
             }
             Self::Tier2 { .. } => {}
+            Self::Tier1AndTier2 { tier1_actions, .. } => {
+                if tier1_actions.is_empty() {
+                    return Err("Tier1AndTier2 requires at least one Tier-1 action".to_owned());
+                }
+                for act in tier1_actions {
+                    act.clamp_bounds();
+                }
+            }
             Self::Advisory { recommendation } => {
                 if recommendation.trim().is_empty() {
                     return Err("Advisory recommendation must not be empty".to_owned());

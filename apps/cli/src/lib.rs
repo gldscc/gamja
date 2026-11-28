@@ -26,6 +26,7 @@ pub mod output;
 pub mod probe;
 pub mod rag_cmd;
 pub mod remote;
+pub mod shield_cmd;
 pub mod storage;
 pub mod table_cmd;
 
@@ -73,6 +74,7 @@ Operability, Observability & Lifecycle:
   gamja branch <create|list|diff|merge|delete> ...
   gamja mount <create|list|delete> ...
   gamja rag <create|list|status|delete> ...
+  gamja shield <status|quarantine|unquarantine|worm-list|worm-seal|worm-restore> ...
   gamja upgrade <plan|verify> --target-version <ver>
   gamja ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>]
   gamja storage <subcommand> [args...]
@@ -247,6 +249,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
                         | "branch"
                         | "mount"
                         | "rag"
+                        | "shield"
                         | "upgrade"
                         | "ask"
                 )

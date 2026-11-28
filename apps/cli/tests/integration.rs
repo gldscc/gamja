@@ -10,6 +10,8 @@ mod mount;
 mod msa_e2e;
 #[path = "integration/rag.rs"]
 mod rag;
+#[path = "integration/shield.rs"]
+mod shield;
 #[path = "integration/table_vector_e2e.rs"]
 mod table_vector_e2e;
 

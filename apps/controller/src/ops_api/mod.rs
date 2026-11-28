@@ -5,6 +5,7 @@ mod autorag;
 mod branches;
 mod mutations;
 mod projections;
+mod shield;
 
 pub use mutations::format_sse_stream;
 
@@ -427,6 +428,9 @@ pub(crate) async fn handle_request(
         }
         p if p.starts_with("/v1/ctrl/ops/projections/") => {
             projections::handle_projection_request(consensus, p, req).await
+        }
+        p if p.starts_with("/v1/ctrl/ops/shield/") => {
+            shield::handle_shield_request(consensus, p, req).await
         }
         _ => error_json(404, "unknown controller ops API path"),
     }

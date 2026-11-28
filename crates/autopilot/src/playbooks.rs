@@ -34,6 +34,30 @@ pub trait ClusterBackend: Send + Sync {
         action: &'a Tier2Action,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>>;
 
+    /// Seal an immutable WORM snapshot lock for ransomware defense (Tier-1).
+    fn seal_worm_snapshot<'a>(
+        &'a self,
+        action: &'a Tier1Action,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move { self.execute_tier1(action).await })
+    }
+
+    /// Quarantine an offending principal across wait-free auth gates (Tier-1).
+    fn quarantine_principal<'a>(
+        &'a self,
+        action: &'a Tier1Action,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move { self.execute_tier1(action).await })
+    }
+
+    /// Restore cluster/bucket state from a verified WORM snapshot lock (human-approved Tier-2).
+    fn restore_worm_snapshot<'a>(
+        &'a self,
+        action: &'a Tier2Action,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move { self.execute_tier2_approved(action).await })
+    }
+
     /// Optional post-action verification check after a Tier-1 remediation executes.
     fn verify_tier1<'a>(
         &'a self,
@@ -46,7 +70,9 @@ pub trait ClusterBackend: Send + Sync {
                 Tier1Action::AdjustScrubIops { node_id, .. } => Some(node_id.clone()),
                 Tier1Action::SetRebalanceThrottle { target, .. } => Some(target.clone()),
                 Tier1Action::PromoteHealthyStandby { .. }
-                | Tier1Action::AcknowledgeResolvedAlert { .. } => None,
+                | Tier1Action::AcknowledgeResolvedAlert { .. }
+                | Tier1Action::SealWormSnapshot { .. }
+                | Tier1Action::QuarantinePrincipal { .. } => None,
             };
             let metrics = self
                 .execute_tier0(&Tier0Tool::GetNodeMetrics { node_id })
@@ -117,6 +143,7 @@ pub enum PlaybookKind {
     ScrubChecksumMismatch,
     CapacityPressure,
     AuthSpike,
+    RansomwareSuspected,
 }
 
 impl PlaybookKind {
@@ -128,6 +155,7 @@ impl PlaybookKind {
             Self::ScrubChecksumMismatch => "scrub_checksum_mismatch",
             Self::CapacityPressure => "capacity_pressure",
             Self::AuthSpike => "auth_spike",
+            Self::RansomwareSuspected => "ransomware_suspected",
         }
     }
 
@@ -167,6 +195,10 @@ impl PlaybookKind {
                 PlaybookStep::ClusterHealth,
                 PlaybookStep::LogMetadata { limit: 12 },
             ],
+            Self::RansomwareSuspected => &[
+                PlaybookStep::ClusterHealth,
+                PlaybookStep::LogMetadata { limit: 12 },
+            ],
         }
     }
 
@@ -178,7 +210,9 @@ impl PlaybookKind {
                     || contains_ascii_icase(&alert.summary, n)
             })
         };
-        if contains_any(&["disk_io_slow", "io_slow", "nvme", "gray_failure"]) {
+        if contains_any(&["ransomware_suspected", "ransomware"]) {
+            Some(Self::RansomwareSuspected)
+        } else if contains_any(&["disk_io_slow", "io_slow", "nvme", "gray_failure"]) {
             Some(Self::DiskIoSlow)
         } else if contains_any(&["quorum", "raft", "partition"]) {
             Some(Self::QuorumDegraded)

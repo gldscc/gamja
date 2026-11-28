@@ -403,6 +403,10 @@ impl Pool {
         crate::projection::ProjectionStore::new(Arc::clone(&self.store), Arc::clone(&self.blob))
     }
 
+    pub fn worm_lock_store(&self) -> crate::backup::WormLockStore {
+        crate::backup::WormLockStore::new(Arc::clone(&self.store))
+    }
+
     pub fn checkpoint(&self) -> Result<u64> {
         self.store.checkpoint()
     }

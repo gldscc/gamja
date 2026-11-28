@@ -25,6 +25,7 @@ pub mod puts;
 pub mod registry;
 pub mod replication;
 pub mod routing;
+pub mod security_shield;
 pub mod shard;
 pub mod state;
 pub mod table;
@@ -41,6 +42,10 @@ pub use branch::{
     AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
     BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
     MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+};
+pub use security_shield::{
+    QUARANTINED_PRINCIPAL_MESSAGE, QuarantinedPrincipal, RANSOMWARE_SUSPECTED_EVENT_TYPE,
+    RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply, WORM_LOCK_PREFIX, WormLockRecord,
 };
 pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 pub use unified_view::{

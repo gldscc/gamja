@@ -32,9 +32,31 @@ pub struct SigningSession {
     policy: Policy,
     issued: Issued,
     rbac: Option<Arc<crate::rbac::Policy>>,
+    quarantine: Arc<crate::quarantine::QuarantineSet>,
 }
 impl SigningSession {
+    /// Wait-free check whether this signing identity or its subject is quarantined.
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantine.is_quarantined(&self.credential.principal)
+            || self
+                .quarantine
+                .is_quarantined(&self.issued.identity.subject)
+    }
+
+    /// Enforce wait-free quarantine on a SigV4 action; returns canonical quarantine error on denial.
+    pub fn check_quarantine(&self, action: &str) -> Result<()> {
+        if self.is_quarantined()
+            && (!crate::quarantine::is_read_only_s3_action(action) || self.quarantine.block_reads())
+        {
+            return Err(crate::quarantine::QuarantineSet::denied_error());
+        }
+        Ok(())
+    }
+
     pub fn allows(&self, action: &str, resource: &str) -> Result<bool> {
+        if self.check_quarantine(action).is_err() {
+            return Ok(false);
+        }
         Ok(action.len() <= 128
             && resource.len() <= 4096
             && self.issued.expires > crate::now()?
@@ -107,6 +129,7 @@ impl Authority {
                 .collect::<String>()
         );
         let principal = identity.principal(role);
+        self.check_write_allowed(&principal, Some(&identity.subject))?;
         self.create_counted(
             Kind::Credential,
             key(&access)?,
@@ -227,6 +250,7 @@ impl Authority {
             issued,
             policy,
             rbac: self.active_rbac(),
+            quarantine: Arc::clone(&self.quarantine),
         }))
     }
 
@@ -260,6 +284,13 @@ impl Authority {
             return Ok(false);
         };
         if !self.verify_signature("sts-token", access.as_bytes(), &tag) {
+            return Ok(false);
+        }
+        let principal = issued.identity.principal(&issued.role_arn);
+        if (self.quarantine.is_quarantined(&principal)
+            || self.quarantine.is_quarantined(&issued.identity.subject))
+            && (!crate::quarantine::is_read_only_s3_action(action) || self.quarantine.block_reads())
+        {
             return Ok(false);
         }
         let mapping = self

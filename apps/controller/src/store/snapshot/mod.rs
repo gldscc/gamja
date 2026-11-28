@@ -1,11 +1,13 @@
 mod agent_index;
 mod db_load;
+mod delta_helpers;
 
 use agent_index::{
     find_agent_pos, insert_agent_into_sorted_and_index, remove_agent_from_sorted,
     sync_node_index_after_removal,
 };
 pub(in crate::store) use db_load::build_snapshot_from_db;
+use delta_helpers::{apply_arc_map_delta, apply_group_delta};
 
 use super::{
     MAX_DELTA_RING, MAX_OUTBOX_EVENTS,
@@ -22,6 +24,7 @@ use contracts::{
     events::{HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+    security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
     unified_view::ProjectionRef,
 };
@@ -94,6 +97,10 @@ pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) autorag_policies: Arc<BTreeMap<Arc<str>, Arc<AutoRagPolicy>>>,
     pub(in crate::store) autorag_stats: Arc<BTreeMap<Arc<str>, Arc<AutoRagStats>>>,
     pub(in crate::store) autorag_dlq: Arc<BTreeMap<Arc<str>, Arc<AutoRagDlqEntry>>>,
+    pub(in crate::store) shield_policy: Arc<ShieldPolicy>,
+    pub(in crate::store) worm_locks: Arc<BTreeMap<Arc<str>, Arc<WormLockRecord>>>,
+    pub(in crate::store) quarantined_principals: Arc<BTreeMap<Arc<str>, Arc<QuarantinedPrincipal>>>,
+    pub(in crate::store) shield_suspected_alerts_total: u64,
 }
 
 impl Default for ControllerReadSnapshot {
@@ -130,6 +137,10 @@ impl Default for ControllerReadSnapshot {
             autorag_policies: Arc::new(BTreeMap::new()),
             autorag_stats: Arc::new(BTreeMap::new()),
             autorag_dlq: Arc::new(BTreeMap::new()),
+            shield_policy: Arc::new(ShieldPolicy::default()),
+            worm_locks: Arc::new(BTreeMap::new()),
+            quarantined_principals: Arc::new(BTreeMap::new()),
+            shield_suspected_alerts_total: 0,
         }
     }
 }
@@ -165,6 +176,10 @@ impl PartialEq for ControllerReadSnapshot {
             && self.autorag_policies == other.autorag_policies
             && self.autorag_stats == other.autorag_stats
             && self.autorag_dlq == other.autorag_dlq
+            && self.shield_policy == other.shield_policy
+            && self.worm_locks == other.worm_locks
+            && self.quarantined_principals == other.quarantined_principals
+            && self.shield_suspected_alerts_total == other.shield_suspected_alerts_total
     }
 }
 
@@ -209,6 +224,12 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) delete_autorag_stats: Vec<String>,
     pub(in crate::store) upsert_autorag_dlq: Vec<AutoRagDlqEntry>,
     pub(in crate::store) delete_autorag_dlq: Vec<String>,
+    pub(in crate::store) shield_policy: Option<ShieldPolicy>,
+    pub(in crate::store) upsert_worm_locks: Vec<WormLockRecord>,
+    pub(in crate::store) delete_worm_locks: Vec<String>,
+    pub(in crate::store) upsert_quarantined: Vec<QuarantinedPrincipal>,
+    pub(in crate::store) delete_quarantined: Vec<String>,
+    pub(in crate::store) shield_suspected_alerts_delta: u64,
 }
 
 impl SnapshotDelta {
@@ -261,6 +282,16 @@ impl SnapshotDelta {
         self.delete_autorag_stats.extend(other.delete_autorag_stats);
         self.upsert_autorag_dlq.extend(other.upsert_autorag_dlq);
         self.delete_autorag_dlq.extend(other.delete_autorag_dlq);
+        if let Some(policy) = other.shield_policy {
+            self.shield_policy = Some(policy);
+        }
+        self.upsert_worm_locks.extend(other.upsert_worm_locks);
+        self.delete_worm_locks.extend(other.delete_worm_locks);
+        self.upsert_quarantined.extend(other.upsert_quarantined);
+        self.delete_quarantined.extend(other.delete_quarantined);
+        self.shield_suspected_alerts_delta = self
+            .shield_suspected_alerts_delta
+            .saturating_add(other.shield_suspected_alerts_delta);
     }
 }
 
@@ -298,6 +329,10 @@ impl ControllerReadSnapshot {
             autorag_policies: Arc::clone(&self.autorag_policies),
             autorag_stats: Arc::clone(&self.autorag_stats),
             autorag_dlq: Arc::clone(&self.autorag_dlq),
+            shield_policy: Arc::clone(&self.shield_policy),
+            worm_locks: Arc::clone(&self.worm_locks),
+            quarantined_principals: Arc::clone(&self.quarantined_principals),
+            shield_suspected_alerts_total: self.shield_suspected_alerts_total,
         }
     }
 
@@ -317,8 +352,12 @@ impl ControllerReadSnapshot {
 
         next.apply_join_token_delta(delta.join_tokens, delta.evicted_tokens);
         let dedup_agents = next.apply_agent_delta(delta.agents, &delta.removed_agents, record_ring);
-        let dedup_groups =
-            next.apply_group_delta(delta.replica_groups, &delta.removed_groups, record_ring);
+        let dedup_groups = apply_group_delta(
+            &mut next.replica_groups,
+            delta.replica_groups,
+            &delta.removed_groups,
+            record_ring,
+        );
 
         if !delta.placements.is_empty() {
             let placements = Arc::make_mut(&mut next.placements);
@@ -431,6 +470,24 @@ impl ControllerReadSnapshot {
                 map.insert(k, Arc::new(item));
             }
         }
+        if let Some(policy) = delta.shield_policy {
+            next.shield_policy = Arc::new(policy);
+        }
+        apply_arc_map_delta(
+            &mut next.worm_locks,
+            delta.upsert_worm_locks,
+            delta.delete_worm_locks,
+            |l| l.lock_id.as_str(),
+        );
+        apply_arc_map_delta(
+            &mut next.quarantined_principals,
+            delta.upsert_quarantined,
+            delta.delete_quarantined,
+            |q| q.principal_id.as_str(),
+        );
+        next.shield_suspected_alerts_total = next
+            .shield_suspected_alerts_total
+            .saturating_add(delta.shield_suspected_alerts_delta);
         if !delta.upsert_branch_timestamps.is_empty() {
             let ts_map = Arc::make_mut(&mut next.branch_timestamps);
             for (ts, gen_num) in delta.upsert_branch_timestamps {
@@ -539,30 +596,6 @@ impl ControllerReadSnapshot {
         dedup_agents
     }
 
-    fn apply_group_delta(
-        &mut self,
-        groups: Vec<ReplicaGroupRecord>,
-        removed: &[ReplicaGroupId],
-        record_ring: bool,
-    ) -> BTreeMap<ReplicaGroupId, Arc<ReplicaGroupRecord>> {
-        let mut dedup_groups = BTreeMap::new();
-        if removed.is_empty() && groups.is_empty() {
-            return dedup_groups;
-        }
-        let map = Arc::make_mut(&mut self.replica_groups);
-        for gid in removed {
-            map.remove(gid);
-        }
-        for group in groups {
-            let arc_group = Arc::new(group);
-            if record_ring {
-                dedup_groups.insert(arc_group.group_id, Arc::clone(&arc_group));
-            }
-            map.insert(arc_group.group_id, arc_group);
-        }
-        dedup_groups
-    }
-
     pub(super) fn rebuild_join_token_summaries(&mut self) {
         let mut out: Vec<Arc<JoinTokenSummary>> = self
             .join_tokens
@@ -585,24 +618,5 @@ impl ControllerReadSnapshot {
         }
         self.agents_sorted = Arc::new(sorted);
         self.agents_by_node = Arc::new(by_node);
-    }
-}
-
-fn apply_arc_map_delta<T: Clone>(
-    target: &mut Arc<BTreeMap<Arc<str>, Arc<T>>>,
-    upserts: Vec<T>,
-    deletes: Vec<String>,
-    key_fn: impl Fn(&T) -> &str,
-) {
-    if deletes.is_empty() && upserts.is_empty() {
-        return;
-    }
-    let map = Arc::make_mut(target);
-    for id in deletes {
-        map.remove(id.as_str());
-    }
-    for item in upserts {
-        let key: Arc<str> = Arc::from(key_fn(&item));
-        map.insert(key, Arc::new(item));
     }
 }

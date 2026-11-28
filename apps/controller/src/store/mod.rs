@@ -11,6 +11,7 @@ mod apply_autorag;
 mod apply_branches;
 mod apply_ops;
 mod apply_projections;
+mod apply_shield;
 mod apply_tables;
 mod catchup;
 mod commands;

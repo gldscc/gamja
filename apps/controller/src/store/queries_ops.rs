@@ -7,6 +7,7 @@ use contracts::{
     branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus},
     events::{HookConfig, HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, ExternalAuthConfig, IlmPolicy, SnapshotSchedule, TenantQuota},
+    security_shield::{QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord},
     unified_view::{ProjectionId, ProjectionRef},
 };
 use model::{Error, Result};
@@ -307,5 +308,50 @@ impl ControllerStore {
             });
         }
         Ok(out)
+    }
+
+    pub fn shield_policy(&self) -> ShieldPolicy {
+        (*self.snapshot.load().shield_policy).clone()
+    }
+
+    pub fn get_worm_lock(&self, lock_id: &str) -> Result<WormLockRecord> {
+        self.snapshot
+            .load()
+            .worm_locks
+            .get(lock_id)
+            .map(|l| (**l).clone())
+            .ok_or(Error::NotFound)
+    }
+
+    pub fn list_worm_locks(&self) -> Vec<WormLockRecord> {
+        self.snapshot
+            .load()
+            .worm_locks
+            .values()
+            .map(|l| (**l).clone())
+            .collect()
+    }
+
+    pub fn list_quarantined_principals(&self) -> Vec<QuarantinedPrincipal> {
+        self.snapshot
+            .load()
+            .quarantined_principals
+            .values()
+            .map(|q| (**q).clone())
+            .collect()
+    }
+
+    pub fn shield_status(&self) -> ShieldStatusReply {
+        let snap = self.snapshot.load();
+        ShieldStatusReply {
+            policy: (*snap.shield_policy).clone(),
+            active_worm_locks: snap.worm_locks.values().map(|l| (**l).clone()).collect(),
+            quarantined_principals: snap
+                .quarantined_principals
+                .values()
+                .map(|q| (**q).clone())
+                .collect(),
+            suspected_alerts_total: snap.shield_suspected_alerts_total,
+        }
     }
 }

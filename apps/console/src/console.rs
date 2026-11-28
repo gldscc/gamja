@@ -1,7 +1,9 @@
 //! Live stateless `gamja-console` runtime: `:8080` HTTP console/IAM + `:9090` probes/metrics.
 
 use crate::{
-    admin::{AdminGuard, AdminOpExecuteRequest, AdminOpPreviewRequest},
+    admin::{
+        AdminGuard, AdminOpExecuteRequest, AdminOpPreviewRequest, shield::ConsoleShieldService,
+    },
     auth_ops::ConsoleAuthService,
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
@@ -294,10 +296,15 @@ impl ConsoleNode {
         let authority = auth::Authority::new(identity_state, auth_cfg).await?;
         let auth_ops = Arc::new(ConsoleAuthService::new(
             Arc::clone(&authority),
-            controller,
+            controller.clone(),
             router_cfg.public_origin.clone(),
             allow_insecure_loopback,
         ));
+        let shield = Arc::new(ConsoleShieldService::new(
+            Arc::clone(&authority),
+            controller,
+        ));
+        let _ = shield.status().await;
         let drain_timeout = Duration::from_secs(drain_timeout_seconds);
         let internal_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let server = Arc::clone(&authority)
@@ -327,6 +334,7 @@ impl ConsoleNode {
             auth_ops,
             autopilot,
             ops_proxy,
+            shield,
             user_ops,
             router_cfg,
             drain_timeout,

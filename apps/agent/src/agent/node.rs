@@ -1,6 +1,6 @@
 use super::{
     admin::AgentAdminService, capture, maintenance::ActiveMaintenanceTracker,
-    telemetry_engine::AgentTelemetryEngine, tree::TreeSyncState,
+    shield::AgentShieldRuntime, telemetry_engine::AgentTelemetryEngine, tree::TreeSyncState,
 };
 use crate::{
     block::BlockHandle,
@@ -45,6 +45,7 @@ pub struct AgentNode {
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_handle: Option<BlockHandle>,
     pub(super) table_runtime: Option<Arc<TableRuntime>>,
+    pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) admin: Arc<AgentAdminService>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
     pub(super) approval_workers: Option<ApprovalWorkers>,
@@ -153,6 +154,50 @@ impl AgentNode {
 
     pub fn table_runtime(&self) -> Option<Arc<TableRuntime>> {
         self.table_runtime.clone()
+    }
+
+    pub fn shield_detector(&self) -> &Arc<pool::shield::ShieldDetector> {
+        self.shield.detector()
+    }
+
+    pub fn shield_runtime(&self) -> &Arc<AgentShieldRuntime> {
+        &self.shield
+    }
+
+    pub fn subscribe_shield_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<contracts::events::CloudEvent> {
+        self.shield.subscribe_events()
+    }
+
+    pub fn shield_events(&self) -> Vec<contracts::events::CloudEvent> {
+        self.shield.recent_events()
+    }
+
+    pub fn attach_shield_event_sink(&self, sink: Arc<dyn super::shield::ShieldEventSink>) {
+        self.shield.attach_event_sink(sink);
+    }
+
+    pub fn quarantine_principal(
+        &self,
+        record: contracts::security_shield::QuarantinedPrincipal,
+    ) -> Result<()> {
+        self.shield.quarantine().quarantine(record)
+    }
+
+    pub fn unquarantine_principal(
+        &self,
+        principal_id: &str,
+    ) -> Option<contracts::security_shield::QuarantinedPrincipal> {
+        self.shield.quarantine().unquarantine(principal_id)
+    }
+
+    pub fn is_quarantined(&self, principal_id: &str) -> bool {
+        self.shield.quarantine().is_quarantined(principal_id)
+    }
+
+    pub fn shield_status(&self) -> contracts::security_shield::ShieldStatusReply {
+        self.shield.status_reply()
     }
 
     pub fn branch_store(&self) -> Result<pool::branch::BranchStore> {

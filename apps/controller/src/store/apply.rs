@@ -18,6 +18,7 @@ use super::{
         apply_upsert_ilm_policy, apply_upsert_snapshot_schedule, apply_upsert_tenant_quota,
     },
     apply_projections::{apply_create_projection, apply_delete_projection},
+    apply_shield::apply_shield_command,
     apply_tables::{apply_create_table, apply_delete_table, apply_flip_partition_directory},
     catchup::batch_entry_term,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
@@ -612,6 +613,12 @@ fn apply_command_in_tx(
             now_ms,
             audit,
         } => apply_replay_autorag_dlq(tx, meta, policy_id, entry_id, limit, now_ms, audit),
+        cmd @ (ControllerCommand::UpsertShieldPolicy { .. }
+        | ControllerCommand::SealWormSnapshot { .. }
+        | ControllerCommand::DeleteWormSnapshot { .. }
+        | ControllerCommand::RestoreWormSnapshot { .. }
+        | ControllerCommand::QuarantinePrincipal { .. }
+        | ControllerCommand::UnquarantinePrincipal { .. }) => apply_shield_command(tx, meta, cmd),
     }
 }
 

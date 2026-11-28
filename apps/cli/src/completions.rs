@@ -29,6 +29,7 @@ const TOP_COMMANDS: &[&str] = &[
     "branch",
     "mount",
     "rag",
+    "shield",
     "upgrade",
     "ask",
 ];
@@ -80,6 +81,7 @@ fn subcommands_for(cmd: &str) -> &'static str {
         "branch" => "create list diff merge delete",
         "mount" => "create list delete",
         "rag" => "create list status delete",
+        "shield" => "status quarantine unquarantine worm-list worm-seal worm-restore",
         "upgrade" => "plan verify",
         "storage" => {
             "create-image format-device inspect-devices inspect-stripes info gc-offline gc-physical join-image join-device grow-image grow-device replace-device remove-device block"
@@ -164,6 +166,7 @@ fn generate_zsh() -> String {
             "quota" => "List or set tenant capacity and rate quotas",
             "ilm" => "List or set information lifecycle policies",
             "upgrade" => "Plan or verify rolling cluster upgrades",
+            "shield" => "Manage ransomware shield, quarantine, and WORM locks",
             "ask" => "Ask Autopilot an operational question",
             _ => cmd,
         };

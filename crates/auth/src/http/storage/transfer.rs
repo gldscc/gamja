@@ -7,6 +7,9 @@ pub(crate) fn boxed(response: Response<Full<Bytes>>) -> Reply {
     response.map(|b| b.map_err(|never| match never {}).boxed_unsync())
 }
 fn denied(error: Error) -> Reply {
+    if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
+        return boxed(text(403, contracts::QUARANTINED_PRINCIPAL_MESSAGE));
+    }
     boxed(text(
         match error {
             Error::Unauthorized => 401,

@@ -16,12 +16,14 @@ pub mod quota_ilm;
 pub mod replication;
 pub mod roots;
 pub mod scrub;
+pub mod shield;
 pub mod telemetry_ring;
 pub mod telemetry_rollup;
 pub use backup::{
     BackupManifest, BackupObjectInput, BackupVerifyReport, IncrementalBackupEngine, PitrTarget,
-    RestoredObject, RestoredSnapshot, ScheduleEvaluation, SnapshotRecord,
-    SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
+    RestoredObject, RestoredSnapshot, RestoredWormSnapshot, ScheduleEvaluation,
+    SealWormSnapshotReq, SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
+    WormLockStore,
 };
 pub use microstore::{DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard};
 pub use objects::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES;
@@ -34,6 +36,7 @@ pub use quota_ilm::{
     QuotaUsage, RateLimitDecision,
 };
 pub use scrub::{BitRotScrubber, ScrubConfig, ScrubReport};
+pub use shield::{ShieldDetector, is_precompressed_format};
 pub use storage::{Finalization, UploadOutcome};
 pub use telemetry_ring::{
     DownsampleReport, FlushReport, OPS_KEY_PREFIX, RingRecord, RingRecoveryStats, RollupBucket,
