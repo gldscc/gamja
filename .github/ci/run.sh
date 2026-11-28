@@ -138,11 +138,11 @@ docker run \
       step "1/6 check:fmt — Format check (cargo fmt --all --check)"
       cargo fmt --all --check
 
-      step "2/6 console-web — Dashboard web install, typecheck, Vitest & Vite dist build"
+      step "2/6 console-web — Dashboard web install, typecheck, Vite dist build & Vitest"
       NPM_CONFIG_CACHE=/cargo-cache/.npm npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
       npm --prefix crates/dashboard/web run typecheck
-      npm --prefix crates/dashboard/web run test
       npm --prefix crates/dashboard/web run build
+      npm --prefix crates/dashboard/web run test
 
       step "3/6 check:lint — 11-binary MSA Cargo DAG isolation (dag.sh) + workspace clippy (-D warnings)"
       bash .config/checks/dag.sh

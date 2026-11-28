@@ -230,6 +230,7 @@ dispatch_test() {
       exec python3 .config/checks/affected.py test --changed-only ${1+"$@"}
       ;;
     web)
+      ensure_console_web_dist
       exec npm --prefix crates/dashboard/web run test ${1+"$@"}
       ;;
     e2e)
@@ -302,8 +303,8 @@ dispatch_check() {
       ;;
     web)
       npm --prefix crates/dashboard/web run typecheck
-      npm --prefix crates/dashboard/web run test
-      exec npm --prefix crates/dashboard/web run build
+      npm --prefix crates/dashboard/web run build
+      exec npm --prefix crates/dashboard/web run test
       ;;
     deploy)
       build_msa_bins
