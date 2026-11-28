@@ -1,0 +1,79 @@
+---
+title: S3 & GPU Mount
+description: Upload datasets via S3 or OCI Registry and project them directly onto Linux GPU workers over NFSv4 with zero bytes copied.
+---
+
+Unified Views expose existing S3 buckets and deduplicated OCI container images as live POSIX directory trees over NFSv4.0. GPU training workers read weights and shards directly from the storage pool without staging copies onto local NVMe scratch disks.
+
+## How it works
+
+S3 objects, OCI image layers, and NFSv4 files resolve against identical content-addressed chunk manifests inside Gamja. Creating a Unified View with `gamja mount` builds a virtual POSIX inode catalog (`copied_bytes == 0`) with `O(log chunks)` seek over variable-size FastCDC/BLAKE3 spans, while optional `cow` mode isolates any POSIX writes onto a dedicated branch overlay.
+
+<S3GpuMountDiagram />
+
+- **OCI Registry `Range` lazy-pull:** `gamja-gw-registry` (`:5000` / `/v2/*`) deduplicates pushed layers with FastCDC and answers HTTP `GET` and `HEAD` `Range` requests (`206 Partial Content`) by streaming only the exact chunks covering the requested byte span.
+- **Shared S3 + NFS + WebDAV datasets:** Classic shared exports (`GAMJA_BUCKETS="shared=1,objects=2"`, `GAMJA_NFS_DATASET=1`, and WebDAV `/dav/*`) also share one inode namespace with synchronous `FILE_SYNC` durability.
+- **Kubernetes CSI Raw Block:** For single-writer raw block workloads (`volumeMode: Block`), `gamja-csi` attaches Linux `blk-mq` devices over kTLS directly to `gamja-agent:7000`, supporting online lane relocation (`gamja-csi relocate-lane`) and Redfish BMC power fencing.
+
+## Setup & usage
+
+### 1. Upload training data via S3
+
+```sh
+aws --endpoint-url https://localhost --ca-bundle ./local-ca.crt s3 mb s3://datasets
+aws --endpoint-url https://localhost --ca-bundle ./local-ca.crt s3 sync ./imagenet s3://datasets/train/
+```
+
+### 2. Project an S3 bucket or OCI model tag onto NFSv4
+
+Use `gamja mount create` with `--console http://127.0.0.1:8080` (or `GAMJA_CONSOLE`) and mount the `/proj/<id>` path over NFSv4.0 (`--profile nfs` on TCP `:2049`):
+
+```sh
+# Read-only zero-copy mount of an S3 prefix for deterministic training epochs
+gamja mount create \
+  --id train-s3 \
+  --source s3://datasets/train \
+  --export /proj/train-s3 \
+  --mode ro \
+  --json
+
+# Copy-on-write mount of an OCI model image into an isolated checkpoint branch
+gamja mount create \
+  --id llama-weights \
+  --source oci://models/llama:v1 \
+  --export /proj/llama \
+  --mode cow \
+  --branch exp-finetune \
+  --json
+
+# Mount directly on GPU workers
+mount -t nfs4 -o vers=4.0,ro,proto=tcp,port=2049 127.0.0.1:/proj/train-s3 /mnt/gpu/train
+```
+
+List or remove mounts at any time:
+
+```sh
+gamja mount list --source-kind oci_repository_tag --json
+gamja mount delete train-s3 --json
+```
+
+### 3. Lazy-pull a byte range from an OCI model layer
+
+```sh
+curl --cacert ./local-ca.crt -i \
+  -H "Range: bytes=0-65535" \
+  https://localhost/v2/models/llama/blobs/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904
+# Returns HTTP/1.1 206 Partial Content with Accept-Ranges: bytes and Content-Range
+```
+
+## Reference & guarantees
+
+| Capability | Behavior / Bound | Security & Consistency Guarantee |
+| --- | --- | --- |
+| Unified View duplication | `0 bytes` copied | Virtual POSIX inodes point directly to existing S3/OCI chunk spans |
+| Random file seek | `O(log chunks)` | Binary search over FastCDC/BLAKE3 extent spans for sparse tensor reads |
+| OCI Range lazy-pull | `HTTP 206` / `416` | Streams only chunks intersecting the requested `Range` header |
+| Projection write isolation | `ro` or `cow` | `ro` blocks mutations; `cow` writes solely into the target `--branch` |
+| Unified RBAC & CIDR gate | Fail-closed `403` / `EACCES` | `ProjectionRbacScope` enforces owner/role ACLs; NFS requires `GAMJA_NFS_ALLOWED_PEERS` |
+| OCI repository RBAC | Deny-by-default | `GAMJA_REGISTRY_ROLES_JSON` maps OIDC groups to per-repository `pull`/`push` |
+| Online GC safety | Live receipt pinning | Chunks referenced by active projections are pinned against reclamation |

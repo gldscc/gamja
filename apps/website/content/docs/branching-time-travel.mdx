@@ -1,0 +1,80 @@
+---
+title: Data Branching & Time-Travel
+description: Create isolated copy-on-write branches of buckets, tables, vector indexes, and block volumes in under a millisecond with zero bytes copied.
+---
+
+Gamja applies Git-like copy-on-write branching across object buckets, DynamoDB tables, vector indexes, and raw block volumes. Fork production datasets for safe RAG evaluation, CI pipelines, or point-in-time recovery without waiting for full copies.
+
+## How it works
+
+Every bucket, table, and volume resolves through an atomic metadata root pointer. Creating a branch clones only that root pointer (`< 1 ms`, `0` bytes copied) and pins the base generation so background garbage collection never reclaims chunks referenced by any active branch.
+
+<CowBranchDiagram />
+
+- **Zero overhead on `main`:** Production traffic on `main` reads straight from the active root snapshot with `0 ns` branching overhead, while branch mutations write strictly into an isolated delta and tombstone overlay.
+- **Read-only `as_of` time-travel:** Queries specifying a historical generation or Unix millisecond timestamp resolve against preserved pre-images and fail closed if a client attempts to mutate a historical view.
+- **Atomic three-way merge:** Compare exact added, modified, and deleted keys across branches in `O(|delta|)` time, then merge cleanly using `fast-forward`, `source-wins`, or `fail-on-conflict`.
+
+## Setup & usage
+
+### 1. Fork, diff, and merge via `gamja branch`
+
+```sh
+# 1. Fork a 10 TB production bucket in < 1 ms (0 bytes copied)
+gamja branch create exp-rag --scope bucket:docs --parent main --json
+
+# 2. Fork a table at a specific historical Unix millisecond timestamp
+gamja branch create audit-snap --scope table:rag_docs --parent main --as-of ts:1764300000000 --json
+
+# 3. Inspect exact delta differences and merge safely
+gamja branch diff --source exp-rag --target main --json
+gamja branch merge --source exp-rag --target main --strategy fail-on-conflict --json
+
+# 4. Discard an experiment branch instantly
+gamja branch delete exp-rag --json
+```
+
+### 2. Target branches and timestamps over S3 headers
+
+Pass `x-gamja-branch` and optional `x-gamja-as-of` (`<unix-ms>` or `latest`) on standard S3 HTTP requests (`gamja-gw-s3` on `:9000` or `:443`):
+
+```sh
+curl --cacert ./local-ca.crt \
+  -H "x-gamja-branch: exp-rag" \
+  https://localhost/docs/dr-runbook.pdf
+
+curl --cacert ./local-ca.crt \
+  -H "x-gamja-branch: main" \
+  -H "x-gamja-as-of: 1764300000000" \
+  https://localhost/docs/dr-runbook.pdf
+```
+
+### 3. Target branches and timestamps in Table & Vector APIs
+
+Include `"BranchName"` and optional `"AsOfMs"` in DynamoDB JSON (`PutItem`, `GetItem`, `Query`, `Scan`) or Hybrid Vector search requests (`gamja-gw-table` on `:8000`):
+
+```sh
+curl -sS -X POST http://127.0.0.1:8000/v1/vector/hybrid \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "TableName": "rag_docs",
+    "BranchName": "exp-rag",
+    "AsOfMs": "latest",
+    "DenseIndex": "dense_idx",
+    "DenseVector": [0.9, 0.1, 0.0, 0.0],
+    "SparseIndex": "bm25_idx",
+    "TextQuery": "failover runbook",
+    "TopK": 5
+  }'
+```
+
+## Reference & guarantees
+
+| Property | Specification | Guarantee |
+| --- | --- | --- |
+| Branch creation | `< 1 ms` / `0` data bytes | Atomic metadata root clone across `bucket`, `table`, `volume`, or `namespace` |
+| `main` read overhead | `0 ns` | `main` bypasses branch overlay lookups directly to the committed snapshot |
+| Time-travel selectors | `latest`, `gen:<n>`, `ts:<ms>` | Historical `x-gamja-as-of` and `AsOfMs` views reject writes fail-closed |
+| Diff & merge | `fast-forward`, `source-wins`, `fail-on-conflict` | `fail-on-conflict` verifies base generation before promoting changes |
+| GC protection | Base-generation pinning | Online garbage collection retains all chunks referenced by live branches |
+| Console & API parity | `/console/api/{admin,user}/branches*` | RBAC-scoped per tenant; cross-tenant branch access denied fail-closed |

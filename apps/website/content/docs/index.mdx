@@ -1,45 +1,42 @@
 ---
 title: Gamja Storage
-description: A 6-in-1 distributed Rust storage system with zero external databases, 11-binary MSA isolation, and hybrid vector search.
+description: 100% Free & Open Source distributed Rust storage unifying S3, Kubernetes CSI Block, NFSv4, WebDAV, OCI Registry, and Hybrid Vector Tables.
 ---
 
-Gamja is a distributed storage engine written in Rust. It serves six storage interfaces from one Micro-Store core without relying on external databases, metadata stores, or runtime agents.
+Gamja is a 100% Free & Open Source distributed storage system written in memory-safe Rust. It serves six storage protocols, zero-copy data branching, incremental Auto-RAG indexing, and lock-free ransomware defense from one copy-on-write core with zero external databases.
+
+## How it works
+
+Instead of running separate object, file, block, registry, NoSQL, and vector clusters, Gamja places stateless Zone 1 protocol gateways in front of per-drive Zone 2 storage nodes. Every interface reads and writes against one shared copy-on-write pool.
+
+<StoragePlatformOverviewDiagram />
+
+## Setup & usage
+
+Deploy a full local cluster with Docker Compose, inspect cluster readiness, and verify live node telemetry with the `gamja` operator CLI:
+
+```sh
+# 1. Start the 2-Zone stack from deploy/docker/
+docker compose --env-file .env up -d
+
+# 2. Check cluster status, node health, and 5-minute rollups
+gamja status --controller https://127.0.0.1:7443 --pki-dir /var/lib/gamja/pki
+gamja doctor --state-dir /var/lib/gamja/agent
+gamja top --window 5m --once
+```
+
+Continue to [Install & Deploy](/docs/quickstart/) for step-by-step initialization on Docker Compose, Kubernetes Helm, Linux binaries, and optional Decision AI.
+
+## Reference & guarantees
 
 | Interface | Binary & Port | What It Stores | Primary Use |
 | --- | --- | --- | --- |
-| S3 | `gamja-gw-s3` (`:9000` -> `:443`) | Buckets and object keys | App data, backups, shared Files |
-| CSI Block | `gamja-csi` + `drivers/block` | Raw Block volumes & offsets | Kubernetes `ReadWriteOnce` PVCs via `blk-mq`/kTLS |
-| NFSv4.0 | `gamja-gw-nfs` (`:2049`) | POSIX files & directories | Multi-host shared mounts (`FILE_SYNC`) |
-| WebDAV | `gamja-gw-webdav` (`:8081` -> `/dav/*`) | Shared files & locks | Authenticated HTTP file access |
-| OCI Registry | `gamja-gw-registry` (`:5000` -> `/v2/*`) | Container manifests & blobs | CI/CD image push, pull, referrers |
-| Table & Vector RAG | `gamja-gw-table` (`:8000`) | DynamoDB items, dense/sparse/MV vectors | Atomic structured records + hybrid RAG |
+| S3 Object Storage | `gamja-gw-s3` (`:9000` via `:443`) | Buckets, keys, multipart state | App data, backups, shared datasets, Auto-RAG source |
+| CSI Raw Block | `gamja-csi` (`blk-mq` + kTLS) | Raw block volumes & offsets | Kubernetes `ReadWriteOncePod` PVCs & Redfish fencing |
+| NFSv4.0 Files | `gamja-gw-nfs` (`:2049` TCP) | POSIX directories & locks | GPU worker mounts, shared team exports, `FILE_SYNC` |
+| WebDAV Shares | `gamja-gw-webdav` (`:8081` via `/dav/*`) | Shared files & HTTP locks | Authenticated browser & desktop file access |
+| OCI Registry v1.1.1 | `gamja-gw-registry` (`:5000` via `/v2/*`) | Container manifests & blobs | CI/CD images, `Range` lazy-pull, AI model weights |
+| Table & Vector RAG | `gamja-gw-table` (`:8000` via `:443`) | DynamoDB items & hybrid indexes | Transactional 2PC records, BM25, RaBitQ4, ColBERT MaxSim |
 
-## Design Principles
-
-- **Zero external databases.** Metadata, chunk indexes, leases, locks, and vector indexes live in a single copy-on-write engine (`volume::Store` + `kv`). There is no external etcd, FoundationDB, SQLite, or key-value dependency.
-- **11-binary MSA isolation.** Control (`gamja-controller` on `:7443`) and data (`gamja-agent` on `:7000`) are separated from stateless protocol gateways (`gamja-gw-*`), the React 19 + shadcn/ui `gamja-console` (`:8080`, strict CSP, 5-axis Admin IA + 7-menu RBAC User Space, zero LLM keys/egress), the optional 2-plane AI Ops daemon `gamja-autopilot` (`:8082`, pure-Rust Native Decision AI + on-demand LLM Admin Pilot), `gamja-csi`, and the operator CLI (`gamja`). `.config/checks/dag.sh` verifies Cargo dependency boundaries across all 11 binaries on every build.
-- **Safety without runtime surprises.** Every workspace crate outside audited arch-isolated SIMD and `io_uring` leaves compiles with `#![forbid(unsafe_code)]`. Non-test code across 935 Rust files contains `0` `.unwrap()` or `.expect()` calls.
-- **RPO=0 write approval, zero-copy COW branching, unified views, Auto-RAG & Ransomware Shield.** Client writes flush payload bytes and an explicit approval proof in `OverlayWal` before returning `ACK`. Checkpointing merges deltas into the COW B+Tree asynchronously without blocking reads or stalling healthy disks, while `O(1)` COW data branches (`\x82branch/` + `\x82br/<id>\0`) and `as_of` time-travel work across S3 (`x-gamja-branch`, `x-gamja-as-of`), Table/Vector (`BranchName`, `AsOfMs`), Block volumes, React Console, and `gamja branch`. Cross-Protocol Zero-Copy Unified Views (`\x82proj/`, `ProjectionStore`, `ProjectedFilesAdapter`, `gamja mount`) project S3 buckets and FastCDC-deduplicated OCI `repo:tag` layers (with HTTP `206` `Range` lazy-pull) into NFSv4 `/proj/<id>` mounts with `0` copied bytes and `CowBranchOverlay` write isolation. Storage-Native Auto-RAG (`contracts::auto_rag`, `crates/table::auto_rag`, `S3OutboxEmitter`, `AutoRagRuntime`, `gamja rag`, `AutoRagPanel`) keeps S3 `PutObject` latency at `0 ms` overhead while streaming async P2 FastCDC/BLAKE3 incremental chunking into Zero-Egress local BM25 CJK 2-gram (`$0`) or SSRF-guarded `/v1/embeddings` dense+sparse hybrid Table indexes with DLQ replay and atomic `DeleteObject` cleanup. Zero-ms Ransomware Entropy Kill-Switch (`contracts::security_shield`, `ShieldDetector`, `WormLockStore`, `QuarantineSet`, `builtin-ransomware-kill-switch`, `gamja shield`, `ShieldSection.tsx`) reuses existing FastCDC/Zstd `(raw_bytes, compressed_bytes)` ratios (`<50 ns` lock-free sliding window with pre-compressed `.jpg`/`.png`/`.mp4`/`.gz`/`.zst`/`.zip`/`.parquet`/`.safetensors` & magic-byte whitelist -> `0%` false positives) to trigger Tier-1 immutable WORM snapshot sealing + wait-free `ArcSwap` principal quarantine (`403` / `NFS4ERR_PERM`) and Tier-2 one-click lossless rollback.
-- **Zero-knob erasure tiering.** `ErasurePolicy::Auto` scales Tier 1 quorum (`1..=3` replicas) and Tier 2 cold erasure coding from `RS(2,1)` up to `LRC(12,2,2)` based on healthy cluster size, while blocking silent durability downgrades fail-closed.
-
-## When to Use Gamja
-
-Gamja fits teams that want one storage deployment for object, file, block, container, and RAG vector workloads without operating separate Ceph, MinIO, etcd, and vector database clusters. Strict 2-Zone network separation keeps control (`:7443`) and storage (`:7000`) off public interfaces.
-
-## Honest Scope and Limits
-
-Gamja's correctness and crash-recovery guarantees are verified on macOS ARM64 and Linux ARM64 CI (`669` fast tests and `136` durability tests on `fbde16185`, `26` React Console Vitest + strict CSP tests on `c86d65cfb`, and `6` deterministic chaos scenarios). Several areas remain outside current qualification:
-
-- Multi-host bare-metal NVMe long-duration soak testing
-- External vector benchmarks on BEIR or MS MARCO (current numbers use a deterministic seeded 2,048-document corpus)
-- NFSv4.1, Kerberos/GSS authentication, and full AWS IAM policy evaluation
-- Multi-region active-active geo-replication
-
-## Where to Go Next
-
-- [Quickstart](/docs/quickstart/) — Boot the 2-Zone MSA stack in Docker Compose or Helm, or run the Hybrid Vector RAG example.
-- [Architecture](/docs/architecture/) — Control vs. data plane, `GJRPC01`, Micro-Stores, `OverlayWal`, `ErasurePolicy::Auto`, and `O(log N)` placement.
-- [Interfaces](/docs/interfaces/) — Protocol coverage, shared S3/NFS datasets, `drivers/block`, and DynamoDB + Hybrid Vector RAG.
-- [Operations](/docs/operations/) — `gamja` CLI diagnostics, CloudEvents webhooks, `_gamja_ops`, PITR backups, `ClusterFeatureGate`, React 19 Console, and 2-plane AI Autopilot.
-- [Benchmarks](/docs/benchmarks/) — Measured `main` latencies, QPS, and reproduction commands.
-- [Dev & Chaos Lab](/docs/lab/) — `mise` verification gates, `dev/chaos` fault injection, and `examples/rag/`.
+- **Licensing & feature parity:** 100% Free & Open Source. Enterprise SSO (OIDC, SAML 2.0, SCIM 2.0), zero-copy branching, Auto-RAG, WORM ransomware containment, and Decision AI ship built in with zero enterprise paywalls.
+- **Honest scope boundaries:** Automated CI covers single-host Linux ARM64 ext4 (`785` fast tests, `136` real-sync durability tests, `38` Web Console tests, `6` RPO=0 chaos scenarios). Multi-host bare-metal NVMe soak tests, BEIR/MS MARCO web-scale IR benchmarks, NFSv4.1/Kerberos, full AWS IAM policy evaluation, and multi-region active-active geo-replication remain outside current qualification.

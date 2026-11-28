@@ -6,7 +6,7 @@ import { RootProvider } from "fumadocs-ui/provider/next";
 export const metadata: Metadata = {
   title: { default: "Gamja Storage", template: "%s | Gamja Storage" },
   description:
-    "Distributed Rust storage engine for S3, Kubernetes CSI Block, NFSv4, WebDAV, OCI Registry, and DynamoDB-compatible Table + Hybrid Vector RAG.",
+    "Storage-Native Rust engine for S3, Kubernetes CSI Block, NFSv4, WebDAV, OCI Registry, and DynamoDB-compatible Tables with Auto-RAG Hybrid Vector Search.",
   icons: { icon: "/mark.svg" },
 };
 

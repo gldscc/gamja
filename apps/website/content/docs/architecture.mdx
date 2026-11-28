@@ -1,95 +1,80 @@
 ---
-title: Architecture
-description: Control vs. data plane, GJRPC01 transport, per-disk Micro-Stores, OverlayWal RPO=0, Auto EC, and O(log N) placement.
+title: System Architecture & Cycles
+description: How Gamja's 11 isolated Rust binaries cooperate to deliver RPO=0 durability, zero-copy branching, hybrid vector search, and event-driven Decision AI.
 ---
 
-import { StorageScene } from "../../app/components/storage-scene";
+Traditional infrastructure splits object, block, file, container registry, NoSQL, and vector search across six separate clusters, forcing constant ETL copying and 3x disk amplification. Gamja unifies all six interfaces over one copy-on-write storage core running in isolated per-drive Rust binaries, separating stateless Zone 1 gateways from stateful Zone 2 storage agents and optional Decision AI.
 
-Gamja splits cluster coordination, protocol parsing, physical disk ownership, and AI Ops into 11 isolated Rust binaries (10 core binaries plus the optional `gamja-autopilot` daemon) across a strict 2-Zone network boundary.
+## How it works
 
+Every binary compiles with strict compile-time dependency boundaries enforced on every build. Control (`gamja-controller` on `:7443`) manages Raft quorum metadata, `k=32` hierarchical placement (supporting up to `32,768` nodes across 3 levels), built-in ECDSA P-256 CA, and the BLAKE3 audit chain, while data (`gamja-agent` on `:7000`) runs one independent copy-on-write engine per physical NVMe drive over QUIC TLS 1.3 and multiplexed TCP mTLS with `P0`/`P1`/`P2` QoS preemption.
+
+- **Control outage isolation:** If 2 of 3 controllers go down, new enrollments and topology mutations fail closed (`503`), while active S3, NFS, Registry, WebDAV, Table, and CSI Block I/O continue uninterrupted over `:7000` using cached topology.
+- **Zero-knob `ErasurePolicy::Auto`:** Tier 1 hot writes replicate across `1..=3` quorum nodes before `ACK`, while Tier 2 cold `64 MiB` segments automatically scale erasure coding from `RS(2,1)` (3-5 nodes) to `RS(4,2)` (6-9), `RS(8,2)` (10-15), and `LRC(12,2,2)` (16+ nodes) while blocking silent durability downgrades fail-closed.
+- **`O(log N)` hierarchical placement:** Cluster inventory compiles into an immutable tree with bottom-up capability masks and sorted consistent-hash rings, completing replica lookups in `101-142 ns` at `N = 10,000` nodes with zero heap allocations.
+
+## Operating cycles
+
+Step through each of Gamja's four core storage and control loops manually using the controls below.
+
+### 1. Write Durability, Replication & Cold Tiering Telemetry
+
+Client writes flush payload bytes and an explicit approval proof across quorum replicas before returning `200 OK`, then asynchronously seal cold segments to `1.33x` `LRC(12,2,2)` parity while updating lock-free Ransomware Shield compression counters.
+
+<WriteReplicationCycle />
+
+### 2. Zero-Copy Branch Fork, Time-Travel & GC Pinning
+
+Live disk pages are never overwritten in place. Forking a branch clones only a metadata root pointer (`< 1 ms`, `0` bytes copied), pins its base generation against online GC, and isolates branch mutations inside delta overlays.
+
+<BranchTimeTravelCycle />
+
+### 3. Auto-RAG Incremental Indexing & Hybrid Cascade Retrieval
+
+S3 uploads emit non-blocking events (`0 ms` write stall) to an incremental FastCDC/BLAKE3 diff worker, while multi-shard vector queries push 1-bit screening (`87.56%` pruned) and 4-bit `RaBitQ4` + `BM25` scoring down to shards before selective `BatchGet` hydration.
+
+<AutoRagHybridCycle />
+
+### 4. Event-Driven Decision AI (Tier-1 Rust + Tier-2 Dossier & Auto-Approve)
+
+During healthy operation, Decision AI consumes `0%` CPU with zero polling loops. On an anomaly event, pure-Rust Tier-1 rules contain threats offline, while high-impact Tier-2 actions assemble a scrubbed `Tier2EvidenceDossier` for OpenRouter Auto-Approve (`>= 85%` confidence, `12/hr` circuit breaker) or fail-closed human approval when air-gapped.
+
+<DecisionAiCycle />
+
+## Setup & usage
+
+Inspect active placement policy, cluster topology plans, live `1m`/`5m`/`1h` telemetry rollups, shard replication epochs, and dry-run online garbage collection via `gamja`:
+
+```sh
+# Inspect active ErasurePolicy::Auto and placement tiers
+gamja placement policy
+
+# Preview cluster placement plan from inventory
+gamja topology plan-quorum
+
+# Stream 5-minute IOPS, latency, and cache rollups
+gamja top --window 5m --once
+
+# Check replication state or preview online epoch GC
+gamja repl status
+gamja gc gamja-agent-1 --dry-run
 ```
-Zone 1 (gamja-public)                       Zone 2 (gamja-internal — no external ports)
-─────────────────────                       ──────────────────────────────────────────
-HTTPS :443 ──▶ Caddy ──▶ gamja-gw-s3      :9000 ─┐
-                     ──▶ gamja-gw-registry :5000 ─┤   GJRPC01 (:7000)
-                     ──▶ gamja-gw-webdav   :8081 ─┼──▶ QUIC TLS 1.3 / TCP mTLS ──▶ gamja-agent
-                     ──▶ gamja-console     :8080 ─┤    (P0 / P1 / P2 QoS)        (Micro-Stores)
-TCP :2049  ──▶           gamja-gw-nfs      :2049 ─┤
-HTTP :8000 ──▶           gamja-gw-table    :8000 ─┤   mTLS (:7443)
-K8s Worker ──▶ blk-mq/kTLS ── gamja-csi          ─┴──▶ gamja-controller (Raft, k=32 tree, CA)
-                                                   └─▶ gamja-autopilot  (:8082, optional 2-plane AI Ops, sole LLM egress)
-```
 
-## 11-Binary MSA and Cargo DAG Isolation
+## Reference & guarantees
 
-Every binary has a single responsibility and strict compile-time dependency boundaries enforced by `.config/checks/dag.sh`:
-
-| Binary | Port | Role | Prohibited Crates (DAG Check) |
+| Binary | Default Port | Responsibility | Compile-Time Isolation |
 | --- | --- | --- | --- |
-| `gamja-controller` | `:7443` | 1- or 3-node Raft quorum HA, built-in ECDSA P-256 CA, `LivenessLeaseTable`, BLAKE3 audit chain, Outbox | `pool`, `volume` internals, protocol crates, `autopilot` |
-| `gamja-agent` | `:7000` | Physical-disk Micro-Stores, replication, online epoch GC, `BitRotScrubber`, Tier 2 EC | `s3`, `nfs`, `registry`, `webdav`, `auth`, `autopilot`, `hooks` |
-| `gamja-gw-s3` | `:9000` | Stateless S3 gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
-| `gamja-gw-nfs` | `:2049` | Stateless NFSv4.0 gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
-| `gamja-gw-registry` | `:5000` | Stateless OCI v1.1.1 gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
-| `gamja-gw-webdav` | `:8081` | Stateless WebDAV gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
-| `gamja-gw-table` | `:8000` | Stateless DynamoDB + Vector gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
-| `gamja-console` | `:8080` | Stateless React 19 + shadcn/ui console (strict CSP, 5-axis Admin + 7-menu User Space), Guarded Admin Ops, optional proxy via `GAMJA_AUTOPILOT_URL` (0 LLM keys/egress) | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `objects`, `autopilot` |
-| `gamja-autopilot` | `:8082` | Optional 2-plane AI Ops daemon: Plane 1 pure-Rust Native Decision AI (`0` steady-state LLM calls) + Plane 2 on-demand LLM Admin Pilot (sole `GAMJA_AI_API_KEY` & LLM egress) | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `hooks` |
-| `gamja-csi` | Unix sock | Kubernetes Raw Block CSI Controller & Node (`drivers/block` kTLS) | `pool`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `autopilot` |
-| `gamja` | CLI | Operator admin, diagnostics, `ask`, offline `storage` tools | `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `autopilot` |
+| `gamja-controller` | `:7443` | 1- or 3-node Raft quorum, CA, placement, BLAKE3 audit, outbox | Isolated from storage internals, protocols, and AI Ops |
+| `gamja-agent` | `:7000` | Per-NVMe Micro-Stores, WAL approval, replication, `LRC`, scrubbing | Isolated from protocol gateways, auth, and AI Ops |
+| `gamja-gw-s3` | `:9000` | Stateless S3 gateway + `x-gamja-branch` + Auto-RAG outbox | Stateless; zero local disk or storage engine dependencies |
+| `gamja-gw-nfs` | `:2049` | Stateless NFSv4.0 gateway + Unified View POSIX projections | Stateless; zero local disk or storage engine dependencies |
+| `gamja-gw-registry` | `:5000` | Stateless OCI v1.1.1 + FastCDC dedup + `206` `Range` lazy-pull | Stateless; zero local disk or storage engine dependencies |
+| `gamja-gw-webdav` | `:8081` | Stateless `/dav/*` gateway sharing the NFS/S3 namespace | Stateless; zero local disk or storage engine dependencies |
+| `gamja-gw-table` | `:8000` | Stateless DynamoDB 2PC + Hybrid/Multi-Vector pushdown | Stateless; zero local disk or storage engine dependencies |
+| `gamja-console` | `:8080` | React 19 + shadcn/ui Admin/User UI (strict CSP, zero LLM keys) | Compiles without AI engine or external LLM egress |
+| `gamja-autopilot` | `:8082` | Optional Decision AI (`0%` idle) + Admin Pilot (sole LLM egress) | Isolated from storage internals, protocols, and UI |
+| `gamja-csi` | Unix sock | Kubernetes Raw Block CSI (`blk-mq` + kTLS + Redfish fencing) | Isolated from object/file/table protocols and AI Ops |
+| `gamja` | CLI | Cluster ops, `branch`, `mount`, `rag`, `shield`, `ask`, offline `storage` | Operator control and offline maintenance only |
 
-All 10 server, agent, gateway, CSI, and autopilot daemons also expose `:9090` inside `gamja-internal` for lock-free `/livez`, `/readyz`, and Prometheus `/metrics`.
-
-## Control Plane (`:7443`) vs. Data Plane (`:7000`)
-
-- **Control Plane (`gamja-controller` on `:7443`)** uses Raft group commit with `LivenessLeaseTable`, deterministic `k=32` fanout tree distribution (`TREE_FANOUT = 32`, supporting up to `32,768` nodes across 3 levels), `WatchTopologyDelta` incremental state streams, `ClusterFeatureGate` rolling-upgrade coordination, and a transactional outbox for CloudEvents.
-- **Control outage isolation (`control_outage`)**: if 2 of 3 controllers go down, new Join Tokens, node registrations, and topology mutations fail closed (`503`), while existing S3, NFS, Registry, WebDAV, Table, and Block I/O continue uninterrupted over `:7000` using cached topology.
-- **Data Plane (`GJRPC01` on `:7000`)** runs QUIC with TLS 1.3 as primary transport and falls back to multiplexed TCP mTLS. Requests carry explicit QoS classes (`P0` control/fencing, `P1` client data I/O, `P2` background scrub/telemetry/tiering) gated by `CreditGate`. In tests, `P0` preempts `P1` and `P2` frames on the wire (`0.018s` preemption check).
-
-## RAM and SSD
-
-Buffered writes sit in volatile OS page cache until an explicit `fsync`/`fdatasync` or `io_uring` flush completes. A power cut before sync discards RAM changes while committed SSD state remains intact.
-
-<StorageScene scene="memory" title="RAM vs. SSD durability boundary across power loss" />
-
-## OverlayWal and Write Approval
-
-`crates/volume` implements a custom copy-on-write B+Tree (`4096 B` pages, `64 MiB` segments) backed by `OverlayWal` (`Write-Back Delta Overlay`) with strict `RPO = 0`:
-
-1. Payload bytes are written and flushed to storage first.
-2. An explicit approval proof is written and synced to `OverlayWal`.
-3. The live read view updates, and only then does the agent return `ACK`.
-
-On restart after a crash, payload bytes without an approval proof are discarded (preserving `A`), while any write with a persisted approval proof recovers cleanly (preserving `B`), even if the crash occurred before the `ACK` packet reached the client.
-
-<StorageScene scene="journal" title="OverlayWal recovery: payload-only rolls back to A; approved proof recovers B" />
-
-## Checkpoints, Read Views, and Zero-Copy COW Branching
-
-Background checkpointing folds approved `OverlayWal` deltas into a new COW B+Tree root without copying already-persisted payload extents. Old roots pinned by active read views or recovery checkpoints remain protected until all readers release them, at which point Online Epoch GC marks obsolete segments reclaimable.
-
-Building directly on COW roots (`crates/contracts/src/branch.rs` and `crates/pool/src/branch/`), Gamja supports **Zero-Copy Data Branching and Time-Travel**:
-
-- **O(1) COW branch catalog (`\x82branch/`)**: Creating a branch records a `BranchRef` (`BranchScope`: `Bucket`, `Table`, `Volume`, or `Namespace`) in `< 1 ms` with `0` bytes of data copied, pinning its `base_generation` (`\x82branch_pin/`) so Online Epoch GC retains live receipts via `visit_branch_live_receipts`.
-- **Isolated overlays & `0 ns` `main` bypass**: Branch mutations write to `\x82br/<branch_id>\0` overlays and tombstones (`0x00`), while live `main` reads bypass straight to `&Snapshot` via `BranchView::MainFast`.
-- **`as_of` time-travel, `O(|delta|)` diff, and atomic merge**: Historical reads resolve `AsOfPoint::Generation` or `AsOfPoint::TimestampMs` against `\x82branch_hist/` pre-images, diff scans only modified overlay deltas, and `merge_branch` applies `FastForward`, `SourceWins`, or `FailOnConflict` atomically. Block volumes also support `O(1)` COW cloning (`crates/pool/src/block/branch.rs`), while S3 (`x-gamja-branch`, `x-gamja-as-of`) and Table/Vector (`BranchName`, `AsOfMs`) expose branching directly over wire APIs.
-- **Cross-Protocol Zero-Copy Unified View (`crates/contracts/src/unified_view/`, `crates/pool/src/projection/`)**: `ProjectionStore` mounts `S3Bucket` and `OciRepositoryTag` datasets into virtual POSIX catalogs (`\x82proj/`, `\x82proj_inode/`, `copied_bytes == 0`) with `O(log chunks)` `partition_point` seek over FastCDC/BLAKE3 spans, fail-closed `ProjectionRbacScope` ACLs, online GC receipt retention (`visit_projection_live_receipts`), and `CowBranchOverlay` write isolation into `\x82br/<branch_id>/`. `ProjectedFilesAdapter` exposes `/proj/<id>` over NFSv4.0 (`gamja-gw-nfs`), while `gamja-gw-registry` pairs FastCDC v2020 Gear deduplication (`crates/registry/src/cdc/`) with HTTP `206 Partial Content` `Range` lazy-pull and zero-copy OCI projection extraction.
-- **Storage-Native Auto-RAG (`crates/contracts/src/auto_rag.rs`, `crates/table/src/auto_rag/`)**: `S3OutboxEmitter` (`apps/gw-s3`) emits bounded non-blocking `CloudEvent`s (`0 ms` S3 `PutObject`/`DeleteObject` latency overhead) to `AutoRagRuntime` (`gamja-tbl-rag` `P2` worker in `apps/agent`). Pure-Rust format-aware UTF-8/Markdown/JSON/Code/CJK chunking and incremental FastCDC/BLAKE3 chunk diffing (`skipped_unchanged_chunks`) feed Mode 1 Zero-Egress local BM25 CJK 2-gram + Payload indexing (`$0` cost) or Mode 2 bounded `P2` OpenAI-compatible `/v1/embeddings` dense+sparse hybrid indexing (`HttpChunkEmbedder` + `EmbedEndpointConfig` with zeroized bearer key, `[REDACTED]` `Debug`, and SSRF guard rejecting metadata/private IPs unless explicit `allow_local_loopback`), with `\x82rag_dlq/` DLQ replay and atomic `DeleteObject` chunk cleanup.
-- **Zero-ms Ransomware Entropy Kill-Switch & Fail-Closed WORM Snapshots (`crates/contracts/src/security_shield.rs`, `crates/pool/src/shield/`, `crates/pool/src/backup/`)**: Lock-free `<50 ns` zero-alloc sliding-window `ShieldDetector` consumes `(raw_bytes, compressed_bytes)` already produced by FastCDC/Zstd while whitelisting known pre-compressed extensions (`.jpg`, `.png`, `.mp4`, `.gz`, `.zst`, `.zip`, `.parquet`, `.safetensors`) and magic bytes (`0%` false positives). High-entropy burst alerts (`RansomwareAlertPayload`, `io.gamja.security.ransomware_suspected`) trigger `gamja-autopilot`'s `builtin-ransomware-kill-switch` rule for Tier-1 `SealWormSnapshot` + `QuarantinePrincipal` and Tier-2 `RestoreWormSnapshot` `HumanApprovalCard` rollback. `WormLockStore` pins clean generations (`\x82worm_lock/`, `\x82worm_pin/`, `\x82worm_rcpt/`), blocks `delete_or_expire_worm_lock` fail-closed before `retain_until_ms`, stays protected in `visit_live_receipts` + `gc::online`, and enforces wait-free `QuarantineSet` (`ArcSwap` in `crates/auth`) containment across `gamja-controller`, `gamja-console` (`/console/api/admin/shield/*` + `ShieldSection.tsx`), `gamja-gw-s3`, `gamja-gw-nfs`, and `gamja-agent`.
-
-<StorageScene scene="checkpoint" title="Publishing a new COW root while preserving active read views" />
-
-## Micro-Stores and Physical Disks
-
-`crates/pool` routes each physical disk to an independent **Micro-Store** (`volume::Store` + `OverlayWal`), eliminating cross-disk mutex contention and enabling live hot-disk addition. On multi-disk nodes, independent writes execute against separate device queues, while conditional updates to the same object serialize at its deterministic shard owner.
-
-<StorageScene scene="owners" title="Per-disk Micro-Stores vs. shared SSD queues" />
-
-## 1-Hop Extents (`b"\x82ext/"`) and Tiering
-
-- **1-hop physical extents**: Table and vector engines store posting lists (`\x82ext/vec/`), contiguous raw rerank vectors (`\x82ext/vraw/`), sharded sparse term lists (`\x82ext/svec/`), and multi-vector token matrices (`\x82ext/mv/`) as direct 1-hop physical extents rather than inflating inner B+Tree nodes.
-- **Hot-to-Cold tiering & `ErasurePolicy::Auto`**: Hot writes replicate across `1..=3` quorum replicas. Cold immutable `64 MiB` segments run FastCDC (`16/64/256 KiB` chunks), BLAKE3 tenant-scoped deduplication, Zstd compression (stored raw if compression does not shrink), and automatic erasure coding scaling from `RS(2,1)` (3–5 nodes) -> `RS(4,2)` (6–9) -> `RS(8,2)` (10–15) -> `LRC(12,2,2)` (16+ nodes). Single-node deployments with `>= 4` backing disks can enable `single_node_disk_ec` (`RS(2,1)` at 4–5 disks, `RS(4,2)` at 6+).
-
-## `O(log N)` Hierarchical Placement
-
-`crates/placement` compiles cluster inventory into an immutable, epoch-stamped `ClusterMap` backed by a `HierarchicalTree` (`Root -> Zone -> Rack -> Media/Tier -> Node -> ReplicaTarget`). Each internal node maintains bottom-up capability masks (`tier_mask`, `label_bloom`, `max_free_bytes`, `max_primary_affinity`) for `O(1)` subtree pruning and sorted consistent-hash rings searched via binary search (`~101–142 ns` per lookup at `N = 10,000` nodes with zero heap allocation via `select_target_indices_into`).
+- **Memory-safe Rust discipline:** All workspace crates outside audited arch-isolated SIMD and direct-I/O leaves enforce `#![forbid(unsafe_code)]`, with `0` `.unwrap()` or `.expect()` calls across non-test code.
+- **Non-blocking telemetry:** `gamja-agent` records `P2` rollups into a bounded `32 MiB` spill ring when `P0`/`P1` client I/O is saturated, while `:9090/metrics` and `/readyz` stay lock-free.

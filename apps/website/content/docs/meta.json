@@ -1,1 +1,17 @@
-{"title":"Gamja","pages":["index","quickstart","architecture","interfaces","operations","benchmarks","lab"]}
+{
+  "title": "Gamja",
+  "pages": [
+    "---Getting Started---",
+    "index",
+    "quickstart",
+    "---Storage & AI---",
+    "s3-gpu-mount",
+    "tables-vector-rag",
+    "branching-time-travel",
+    "---Security & Operations---",
+    "security-ransomware",
+    "---Architecture & Reference---",
+    "architecture",
+    "benchmarks"
+  ]
+}
