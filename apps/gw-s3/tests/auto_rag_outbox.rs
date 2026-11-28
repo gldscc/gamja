@@ -614,10 +614,12 @@ async fn s3_gateway_emits_outbox_cloudevents_for_put_copy_multipart_and_delete()
         .unwrap();
     assert_eq!(del_res.status(), 204);
 
-    // Wait for async outbox background worker to deliver all 4 CloudEvents to __gamja_auto_rag.
+    // Wait for async outbox background worker to finish delivering all 4 CloudEvents to __gamja_auto_rag.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if rag_state.snapshot().len() >= 4 || tokio::time::Instant::now() >= deadline {
+        if (rag_state.snapshot().len() >= 4 && gw.outbox_stats().delivered_total >= 4)
+            || tokio::time::Instant::now() >= deadline
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
