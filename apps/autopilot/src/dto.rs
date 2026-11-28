@@ -1,8 +1,8 @@
 //! Request/response DTOs, metrics, and alert normalization for standalone `gamja-autopilot`.
 
 use autopilot::{
-    AlertEvent, AuditEntry, CoalescedIncident, DecisionPrescription, HumanApprovalCard,
-    LlmProvider, unix_now_ms,
+    AlertEvent, AuditEntry, CircuitBreakerStatus, CoalescedIncident, DecisionPrescription,
+    HumanApprovalCard, LlmProvider, Tier2ApprovalMode, unix_now_ms,
 };
 use contracts::events::{CloudEvent, EventSeverity};
 use serde::{Deserialize, Serialize};
@@ -280,6 +280,20 @@ pub struct PrescriptionsReply {
     pub total: usize,
 }
 
+/// Request body for `POST /v1/autopilot/mode` switching Decision AI Tier-2 governance mode.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetModeRequest {
+    pub mode: String,
+}
+
+/// Response returned by `POST /v1/autopilot/mode`.
+#[derive(Clone, Debug, Serialize)]
+pub struct SetModeReply {
+    pub tier2_approval_mode: Tier2ApprovalMode,
+    pub circuit_breaker: CircuitBreakerStatus,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AutopilotStatusReply {
     pub configured: bool,
@@ -287,6 +301,8 @@ pub struct AutopilotStatusReply {
     pub native_decision_enabled: bool,
     pub llm_enabled: bool,
     pub mode: &'static str,
+    pub tier2_approval_mode: Tier2ApprovalMode,
+    pub circuit_breaker: CircuitBreakerStatus,
     pub provider: LlmProvider,
     pub fast_model: String,
     pub deep_model: String,

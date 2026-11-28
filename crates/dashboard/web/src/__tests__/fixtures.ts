@@ -6,6 +6,8 @@ import type {
   DecisionPrescription,
   Session,
   TableOverviewView,
+  Tier2AiReview,
+  Tier2EvidenceDossier,
 } from '@/lib/types';
 
 export const ADMIN_SESSION: Session = {
@@ -352,6 +354,89 @@ export const FULL_CLUSTER_SNAPSHOT: ClusterSnapshot = {
   },
 };
 
+export const SAMPLE_DOSSIER: Tier2EvidenceDossier = {
+  cluster_summary: {
+    cluster_id: 'gamja-prod',
+    term: 4,
+    revision: 42,
+    quorum_size: 3,
+    total_nodes: 3,
+    healthy_nodes: 2,
+    degraded_nodes: 1,
+    agents_summary: 'node-1:active, node-2:degraded, node-3:active',
+    groups_summary: 'grp-1(sub_quorum=false)',
+  },
+  target_metrics: {
+    target_id: 'node-2',
+    disk_pressure_pct: 74,
+    mem_pressure_pct: 52,
+    repl_lag: 4,
+    scrub_pct: 100,
+    p99_ms: 14,
+    features: {
+      degraded_nodes: 1,
+      offline_nodes: 0,
+      max_disk_pressure_pct: 74,
+      max_mem_pressure_pct: 52,
+      p99_latency_ms: 14,
+      credit_stalls: 2,
+      sub_quorum_groups: 0,
+      scrub_lag_pct: 0,
+      subject: 'node-2',
+      severity: 'critical',
+      kind: 'node_degraded',
+    },
+  },
+  recent_events: [
+    {
+      time_ms: 1_700_000_090_000,
+      severity: 'critical',
+      event_type: 'io.gamja.disk.smart_error',
+      subject: 'node-2',
+      summary: 'SMART media error rate exceeded 128 blocks/min',
+    },
+  ],
+  maintenance: {
+    in_flight: [],
+    conflict_detected: false,
+    conflict_detail: null,
+  },
+  blast_radius: 'node-2 (1 of 3 storage agents; quorum preserved)',
+  preflight_results: [
+    'get_cluster_health: 2/3 healthy, quorum intact',
+    'get_node_metrics: node-2 disk=74% p99=14ms',
+  ],
+  rollback_plan: 'Uncordon node-2 after NVMe replacement',
+  evidence_hash: '8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c',
+};
+
+export const SAMPLE_AI_REVIEW_APPROVED: Tier2AiReview = {
+  decision: 'approve',
+  confidence_pct: 94,
+  reasoning: 'Quorum remains intact across node-1 and node-3 with zero maintenance conflicts.',
+  risk_checks: [
+    'quorum_size=3 with 2 healthy peers remaining',
+    'no active scrub or rebalance conflict detected',
+  ],
+  model: 'openai/gpt-4o-mini',
+  actor: 'decision-ai:openrouter:openai/gpt-4o-mini',
+  evidence_hash: SAMPLE_DOSSIER.evidence_hash,
+  reviewed_at_ms: 1_700_000_100_500,
+  fallback_reason: null,
+};
+
+export const SAMPLE_AI_REVIEW_FALLBACK: Tier2AiReview = {
+  decision: 'escalate_to_human',
+  confidence_pct: 0,
+  reasoning: 'Decision AI remote review skipped in air-gapped mode; awaiting administrator approval.',
+  risk_checks: ['air_gapped_fallback'],
+  model: 'none',
+  actor: 'decision-ai:fallback',
+  evidence_hash: SAMPLE_DOSSIER.evidence_hash,
+  reviewed_at_ms: 1_700_000_100_500,
+  fallback_reason: 'llm_unconfigured',
+};
+
 export const SAMPLE_PRESCRIPTIONS: DecisionPrescription[] = [
   {
     prescription_id: 'rx-001',
@@ -368,19 +453,9 @@ export const SAMPLE_PRESCRIPTIONS: DecisionPrescription[] = [
     verification: { outcome: 'not_required' },
     audit_seq: 11,
     created_at_ms: 1_700_000_100_000,
-    features: {
-      degraded_nodes: 1,
-      offline_nodes: 0,
-      max_disk_pressure_pct: 74,
-      max_mem_pressure_pct: 52,
-      p99_latency_ms: 14,
-      credit_stalls: 2,
-      sub_quorum_groups: 0,
-      scrub_lag_pct: 0,
-      subject: 'node-2',
-      severity: 'critical',
-      kind: 'node_degraded',
-    },
+    features: SAMPLE_DOSSIER.target_metrics.features,
+    dossier: SAMPLE_DOSSIER,
+    ai_review: SAMPLE_AI_REVIEW_APPROVED,
   },
   {
     prescription_id: 'rx-002',
@@ -404,6 +479,13 @@ export const CONFIGURED_AUTOPILOT_STATUS: AutopilotStatus = {
   native_decision_enabled: true,
   llm_enabled: true,
   mode: 'enabled',
+  tier2_approval_mode: 'auto_approve',
+  circuit_breaker: {
+    count: 2,
+    limit: 12,
+    remaining: 10,
+    tripped: false,
+  },
   provider: 'openai',
   fast_model: 'gpt-4o-mini',
   deep_model: 'o3-mini',
@@ -418,6 +500,8 @@ export const CONFIGURED_AUTOPILOT_STATUS: AutopilotStatus = {
       blast_radius: 'node-2',
       rollback_hint: 'Uncordon node-2',
       evidence_summary: 'Disk degraded',
+      dossier: SAMPLE_DOSSIER,
+      ai_review: SAMPLE_AI_REVIEW_APPROVED,
     },
   ],
   prescriptions: SAMPLE_PRESCRIPTIONS,
@@ -434,5 +518,32 @@ export const NATIVE_ONLY_AUTOPILOT_STATUS: AutopilotStatus = {
   native_decision_enabled: true,
   llm_enabled: false,
   mode: 'native_only',
+  tier2_approval_mode: 'auto_approve',
+  circuit_breaker: {
+    count: 0,
+    limit: 12,
+    remaining: 12,
+    tripped: false,
+  },
   provider: 'none',
+  cards: [
+    {
+      card_id: 'card-001',
+      incident_id: 'inc-1',
+      action_name: 'decommission_node',
+      status: 'pending',
+      blast_radius: 'node-2',
+      rollback_hint: 'Uncordon node-2',
+      evidence_summary: 'Disk degraded',
+      dossier: SAMPLE_DOSSIER,
+      ai_review: SAMPLE_AI_REVIEW_FALLBACK,
+    },
+  ],
+  prescriptions: [
+    {
+      ...SAMPLE_PRESCRIPTIONS[0],
+      ai_review: SAMPLE_AI_REVIEW_FALLBACK,
+    },
+    SAMPLE_PRESCRIPTIONS[1],
+  ],
 };

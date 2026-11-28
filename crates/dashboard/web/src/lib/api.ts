@@ -26,6 +26,7 @@ import type {
   CreateProjectionRequest,
   CreateUserTableRequest,
   DavCredentialsResponse,
+  DecisionAiModeResponse,
   DiffBranchRequest,
   DoctorReport,
   ErasureStatus,
@@ -62,6 +63,7 @@ import type {
   StsCredentialsResponse,
   TableItemsQueryRequest,
   TableItemsResponse,
+  Tier2ApprovalMode,
   UploadStatusResponse,
   UserCatalogResponse,
   UserEndpointsResponse,
@@ -358,9 +360,12 @@ export const multiVecSearchTable = (
     csrf,
   );
 
-// AI Ops Pilot (Autopilot Proxy)
+// Decision AI (Autopilot Proxy)
 export const getAutopilotStatus = (options?: RequestOptions) =>
   request<AutopilotStatus>('/console/api/autopilot/status', options);
+
+export const setDecisionAiMode = (mode: Tier2ApprovalMode, csrf: string) =>
+  jsonPost<DecisionAiModeResponse>('/console/api/autopilot/mode', { mode }, csrf);
 
 export const getAutopilotPrescriptions = (options?: RequestOptions) =>
   request<AutopilotPrescriptionsResponse>('/console/api/autopilot/prescriptions', options);

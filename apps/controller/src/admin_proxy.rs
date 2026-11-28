@@ -24,6 +24,7 @@ use std::{
 };
 use transport::{
     AgentClient, ClientConfig,
+    control::{RebalanceThrottleRecord, ScrubIopsLimitRecord},
     pki::{JoinToken, PeerPrincipal, unix_now_ms},
 };
 
@@ -360,6 +361,112 @@ pub fn execute_admin_op(
                 |_| None,
             )
         }),
+        AdminOpKind::AdjustScrubIops {
+            target_node_id,
+            iops_limit,
+        } => {
+            let config = ScrubIopsLimitRecord {
+                target_node_id: target_node_id.clone(),
+                iops_limit,
+                updated_at_ms: meta.now_ms,
+            };
+            let audit = meta.audit(
+                "ok",
+                format!("scrub iops limit set to {iops_limit} for {target_node_id}"),
+            );
+            let outcome = consensus.propose(ControllerCommand::SetScrubIops {
+                config: config.clone(),
+                audit,
+            })?;
+            let (_, entry) = outcome.into_result()?;
+            let entry = entry.ok_or_else(|| {
+                Error::Corruption("missing audit entry after AdjustScrubIops commit".into())
+            })?;
+            let payload_json =
+                serde_json::to_string(&config).map_err(|e| Error::Backend(Box::new(e)))?;
+            Ok(AdminOpReply {
+                ok: true,
+                audit_seq: entry.seq,
+                audit_hash: entry.entry_hash,
+                outcome: "ok".into(),
+                detail: entry.detail,
+                payload_json: Some(payload_json),
+            })
+        }
+        AdminOpKind::SetRebalanceThrottle { target, mbps } => {
+            let config = RebalanceThrottleRecord {
+                target: target.clone(),
+                mbps,
+                updated_at_ms: meta.now_ms,
+            };
+            let audit = meta.audit(
+                "ok",
+                format!("rebalance throttle set to {mbps} MB/s for {target}"),
+            );
+            let outcome = consensus.propose(ControllerCommand::SetRebalanceThrottle {
+                config: config.clone(),
+                audit,
+            })?;
+            let (_, entry) = outcome.into_result()?;
+            let entry = entry.ok_or_else(|| {
+                Error::Corruption("missing audit entry after SetRebalanceThrottle commit".into())
+            })?;
+            let payload_json =
+                serde_json::to_string(&config).map_err(|e| Error::Backend(Box::new(e)))?;
+            Ok(AdminOpReply {
+                ok: true,
+                audit_seq: entry.seq,
+                audit_hash: entry.entry_hash,
+                outcome: "ok".into(),
+                detail: entry.detail,
+                payload_json: Some(payload_json),
+            })
+        }
+        AdminOpKind::DrainRack { rack_id, reason } => {
+            let agents = consensus.store().list_agents()?;
+            let matching: Vec<_> = agents.into_iter().filter(|a| a.rack == rack_id).collect();
+            if matching.is_empty() {
+                return Err(ProposeError::Other(Error::NotFound));
+            }
+            let updates: Vec<(ReplicaId, NodeState)> = matching
+                .iter()
+                .map(|a| (a.replica_id, NodeState::Draining))
+                .collect();
+            let drained_nodes: Vec<String> = matching.into_iter().map(|a| a.node_id).collect();
+            let trimmed_reason = reason.trim();
+            let detail = if trimmed_reason.is_empty() {
+                format!("drained {} node(s) in rack {rack_id}", drained_nodes.len())
+            } else {
+                format!(
+                    "drained {} node(s) in rack {rack_id}: {trimmed_reason}",
+                    drained_nodes.len()
+                )
+            };
+            let audit = meta.audit("ok", detail);
+            let outcome = consensus.propose(ControllerCommand::SetAgentsState {
+                updates,
+                audit: Some(audit),
+            })?;
+            let (_, entry) = outcome.into_result()?;
+            let entry = entry.ok_or_else(|| {
+                Error::Corruption("missing audit entry after DrainRack commit".into())
+            })?;
+            let payload_json = serde_json::to_string(&serde_json::json!({
+                "rack_id": rack_id,
+                "drained_nodes": drained_nodes,
+                "count": drained_nodes.len(),
+                "reason": trimmed_reason,
+            }))
+            .map_err(|e| Error::Backend(Box::new(e)))?;
+            Ok(AdminOpReply {
+                ok: true,
+                audit_seq: entry.seq,
+                audit_hash: entry.entry_hash,
+                outcome: "ok".into(),
+                detail: entry.detail,
+                payload_json: Some(payload_json),
+            })
+        }
     }
 }
 

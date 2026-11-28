@@ -353,6 +353,8 @@ fn apply_ai_env(cfg: &mut AutopilotConfig, get: &impl Fn(&str) -> Option<String>
             .parse()
             .map_err(|_| Error::InvalidArgument("invalid GAMJA_AI_REQUEST_TIMEOUT_SECS"))?;
     }
+    cfg.apply_decision_ai_env(get)
+        .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration"))?;
     Ok(())
 }
 

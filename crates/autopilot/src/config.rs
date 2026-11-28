@@ -1,7 +1,7 @@
 //! Configuration and zeroized credential handling for Gamja Autopilot.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::fmt;
+use std::{fmt, str::FromStr};
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -26,6 +26,21 @@ pub const DEFAULT_OPENAI_COMPAT_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 /// Default HTTP request timeout in seconds.
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 
+/// Default minimum confidence (`0..=100`) required for Decision AI Tier-2 auto-approval.
+pub const DEFAULT_TIER2_MIN_CONFIDENCE: u8 = 85;
+
+/// Default sliding-window hourly cap on Decision AI Tier-2 automatic approvals.
+pub const DEFAULT_TIER2_MAX_AUTO_APPROVALS_PER_HOUR: u32 = 12;
+
+/// Environment variable overriding [`AutopilotConfig::tier2_approval_mode`].
+pub const ENV_DECISION_AI_TIER2_MODE: &str = "GAMJA_DECISION_AI_TIER2_MODE";
+
+/// Environment variable overriding [`AutopilotConfig::tier2_auto_approve_min_confidence`].
+pub const ENV_DECISION_AI_MIN_CONFIDENCE: &str = "GAMJA_DECISION_AI_MIN_CONFIDENCE";
+
+/// Environment variable overriding [`AutopilotConfig::tier2_max_auto_approvals_per_hour`].
+pub const ENV_DECISION_AI_HOURLY_CAP: &str = "GAMJA_DECISION_AI_HOURLY_CAP";
+
 /// Supported LLM API providers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +48,58 @@ pub enum LlmProvider {
     #[default]
     OpenRouter,
     OpenAiCompat,
+}
+
+/// Decision AI governance mode for Tier-2 high-impact actions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier2ApprovalMode {
+    /// Decision AI evaluates the scrubbed [`Tier2EvidenceDossier`](crate::Tier2EvidenceDossier)
+    /// and auto-approves/executes when confidence and the hourly circuit breaker allow.
+    #[default]
+    AutoApprove,
+    /// Decision AI attaches a scrubbed [`Tier2AiReview`](crate::Tier2AiReview) to the card,
+    /// keeping the card `Pending` for explicit human click.
+    Advisory,
+    /// Skip Decision AI review for Tier-2 cards and require direct human approval.
+    ManualOnly,
+}
+
+impl Tier2ApprovalMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoApprove => "auto_approve",
+            Self::Advisory => "advisory",
+            Self::ManualOnly => "manual_only",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto_approve" | "auto-approve" => Some(Self::AutoApprove),
+            "advisory" => Some(Self::Advisory),
+            "manual_only" | "manual-only" => Some(Self::ManualOnly),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Tier2ApprovalMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Tier2ApprovalMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!(
+                "invalid tier2_approval_mode '{s}'; expected auto_approve, advisory, or manual_only"
+            )
+        })
+    }
 }
 
 /// Execution mode derived from [`AutopilotConfig`].
@@ -124,6 +191,14 @@ fn default_base_url() -> String {
     DEFAULT_OPENROUTER_BASE_URL.to_owned()
 }
 
+const fn default_tier2_min_confidence() -> u8 {
+    DEFAULT_TIER2_MIN_CONFIDENCE
+}
+
+const fn default_tier2_max_auto_approvals_per_hour() -> u32 {
+    DEFAULT_TIER2_MAX_AUTO_APPROVALS_PER_HOUR
+}
+
 /// Configuration for the console-only AI Ops Harness (`crates/autopilot`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,6 +226,15 @@ pub struct AutopilotConfig {
     /// Must be `true` when using `OpenAiCompat` with a key-less local Ollama/vLLM URL.
     #[serde(default)]
     pub allow_keyless_local: bool,
+    /// Decision AI governance mode for Tier-2 high-impact actions (`auto_approve` by default).
+    #[serde(default)]
+    pub tier2_approval_mode: Tier2ApprovalMode,
+    /// Minimum Decision AI confidence (`0..=100`) required to auto-approve a Tier-2 action.
+    #[serde(default = "default_tier2_min_confidence")]
+    pub tier2_auto_approve_min_confidence: u8,
+    /// Sliding 3600s cap on Decision AI automatic Tier-2 approvals.
+    #[serde(default = "default_tier2_max_auto_approvals_per_hour")]
+    pub tier2_max_auto_approvals_per_hour: u32,
 }
 
 impl Default for AutopilotConfig {
@@ -167,11 +251,54 @@ impl Default for AutopilotConfig {
             http_referer: Some("https://gamja.local".to_owned()),
             x_title: Some("Gamja Autopilot".to_owned()),
             allow_keyless_local: false,
+            tier2_approval_mode: Tier2ApprovalMode::AutoApprove,
+            tier2_auto_approve_min_confidence: DEFAULT_TIER2_MIN_CONFIDENCE,
+            tier2_max_auto_approvals_per_hour: DEFAULT_TIER2_MAX_AUTO_APPROVALS_PER_HOUR,
         }
     }
 }
 
 impl AutopilotConfig {
+    /// Apply Decision AI Tier-2 governance env overrides (`GAMJA_DECISION_AI_*`).
+    pub fn apply_decision_ai_env(
+        &mut self,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), String> {
+        if let Some(raw_mode) = get(ENV_DECISION_AI_TIER2_MODE)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            self.tier2_approval_mode = raw_mode.parse()?;
+        }
+        if let Some(raw_conf) = get(ENV_DECISION_AI_MIN_CONFIDENCE)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            let pct: u8 = raw_conf
+                .parse()
+                .map_err(|_| format!("invalid {ENV_DECISION_AI_MIN_CONFIDENCE}: '{raw_conf}'"))?;
+            if pct > 100 {
+                return Err(format!(
+                    "{ENV_DECISION_AI_MIN_CONFIDENCE} must be in 0..=100, got {pct}"
+                ));
+            }
+            self.tier2_auto_approve_min_confidence = pct;
+        }
+        if let Some(raw_cap) = get(ENV_DECISION_AI_HOURLY_CAP)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            self.tier2_max_auto_approvals_per_hour = raw_cap
+                .parse()
+                .map_err(|_| format!("invalid {ENV_DECISION_AI_HOURLY_CAP}: '{raw_cap}'"))?;
+        }
+        Ok(())
+    }
+
+    /// Apply Decision AI Tier-2 governance overrides from process environment variables.
+    pub fn apply_process_decision_ai_env(&mut self) -> Result<(), String> {
+        self.apply_decision_ai_env(|k| std::env::var(k).ok())
+    }
     /// Returns `true` if `api_key` is present and non-empty, or if `OpenAiCompat` is
     /// explicitly configured with a local loopback URL (Ollama/vLLM) and `allow_keyless_local`.
     pub fn is_llm_enabled(&self) -> bool {
@@ -227,6 +354,11 @@ impl AutopilotConfig {
         {
             return Err(
                 "allow_keyless_local requires OpenAiCompat with a loopback base_url".to_owned(),
+            );
+        }
+        if self.tier2_auto_approve_min_confidence > 100 {
+            return Err(
+                "autopilot tier2_auto_approve_min_confidence must be in 0..=100".to_owned(),
             );
         }
         Ok(())
@@ -286,5 +418,38 @@ mod tests {
         cfg.base_url = "https://remote.example.com/v1".to_owned();
         assert!(!cfg.is_llm_enabled());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn tier2_approval_mode_defaults_and_env_overrides() {
+        let mut cfg = AutopilotConfig::default();
+        assert_eq!(cfg.tier2_approval_mode, Tier2ApprovalMode::AutoApprove);
+        assert_eq!(cfg.tier2_auto_approve_min_confidence, 85);
+        assert_eq!(cfg.tier2_max_auto_approvals_per_hour, 12);
+
+        cfg.apply_decision_ai_env(|k| match k {
+            ENV_DECISION_AI_TIER2_MODE => Some("advisory".to_owned()),
+            ENV_DECISION_AI_MIN_CONFIDENCE => Some("92".to_owned()),
+            ENV_DECISION_AI_HOURLY_CAP => Some("5".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.tier2_approval_mode, Tier2ApprovalMode::Advisory);
+        assert_eq!(cfg.tier2_auto_approve_min_confidence, 92);
+        assert_eq!(cfg.tier2_max_auto_approvals_per_hour, 5);
+        assert!(cfg.validate().is_ok());
+
+        assert!(
+            cfg.apply_decision_ai_env(
+                |k| (k == ENV_DECISION_AI_MIN_CONFIDENCE).then(|| "101".to_owned())
+            )
+            .is_err()
+        );
+        assert!(
+            cfg.apply_decision_ai_env(
+                |k| (k == ENV_DECISION_AI_TIER2_MODE).then(|| "invalid".to_owned())
+            )
+            .is_err()
+        );
     }
 }

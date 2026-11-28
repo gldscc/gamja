@@ -1,10 +1,10 @@
 use super::{
-    AGENTS, AUDIT_LOG, CA_ROOT_KEY, CA_STATE, CLAIMS, COMMAND_MUTATION_TAG, ISSUED_CERTS,
-    JOIN_TOKENS, MAX_RECORDS, OWNERS, PLACEMENTS, REPLICA_GROUPS, StoreInner,
+    AUDIT_LOG, CA_ROOT_KEY, CA_STATE, CLAIMS, COMMAND_MUTATION_TAG, ISSUED_CERTS, JOIN_TOKENS,
+    MAX_RECORDS, OWNERS, PLACEMENTS, REPLICA_GROUPS, StoreInner,
     apply_agents::{apply_commit_failover_update, apply_upsert_agent},
     apply_autopilot::{
-        apply_advance_cluster_epoch, apply_gc_expired_state, apply_record_promotion_audit,
-        apply_set_agents_state, apply_upsert_placement_policy,
+        apply_admin_audit_and_state, apply_advance_cluster_epoch, apply_gc_expired_state,
+        apply_record_promotion_audit, apply_set_agents_state, apply_upsert_placement_policy,
     },
     apply_autorag::{
         apply_delete_autorag_policy, apply_record_autorag_status, apply_replay_autorag_dlq,
@@ -12,10 +12,11 @@ use super::{
     },
     apply_branches::{apply_create_branch, apply_delete_branch, apply_merge_branch},
     apply_ops::{
-        append_outbox_event_in_tx, apply_delete_hook, apply_record_outbox_event,
-        apply_remove_hook_dlq, apply_rotate_scim_token, apply_update_feature_gate,
-        apply_upsert_external_auth, apply_upsert_hook, apply_upsert_hook_dlq,
-        apply_upsert_ilm_policy, apply_upsert_snapshot_schedule, apply_upsert_tenant_quota,
+        apply_delete_hook, apply_record_outbox_event, apply_remove_hook_dlq,
+        apply_rotate_scim_token, apply_set_rebalance_throttle, apply_set_scrub_iops,
+        apply_update_feature_gate, apply_upsert_external_auth, apply_upsert_hook,
+        apply_upsert_hook_dlq, apply_upsert_ilm_policy, apply_upsert_snapshot_schedule,
+        apply_upsert_tenant_quota,
     },
     apply_projections::{apply_create_projection, apply_delete_projection},
     apply_shield::apply_shield_command,
@@ -30,11 +31,7 @@ use crate::{
     ca::{CaRootRecord, JoinTokenRecord},
 };
 use arc_swap::ArcSwap;
-use contracts::{
-    agent::NodeState,
-    controller::AgentRecord,
-    events::{CloudEvent, EventSeverity, OutboxEventRecord},
-};
+use contracts::events::OutboxEventRecord;
 use kv::Database;
 use model::{Error, Result};
 use std::sync::Arc;
@@ -424,74 +421,7 @@ fn apply_command_in_tx(
             audit,
             agent_state_update,
             group_update,
-        } => {
-            let mut delta = SnapshotDelta::default();
-            if let Some((replica_id, new_state)) = agent_state_update {
-                let mut tbl = tx.open_table(AGENTS)?;
-                if let Some(mut rec) = decode_guard::<AgentRecord>(
-                    tbl.get(replica_id.as_bytes().as_slice())?,
-                    "corrupt agents record",
-                )? {
-                    rec.node_state = new_state;
-                    if let Some(st) = rec.last_status.as_mut() {
-                        st.node_state = new_state;
-                    }
-                    let bytes = encode(&rec)?;
-                    tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
-                    delta.agents.push(rec.clone());
-                    let sev = match new_state {
-                        NodeState::Fenced | NodeState::Degraded => EventSeverity::Warning,
-                        _ => EventSeverity::Info,
-                    };
-                    let evt_type = if matches!(
-                        new_state,
-                        NodeState::Maintenance | NodeState::Draining | NodeState::Cordoned
-                    ) {
-                        "io.gamja.node.maintenance_changed"
-                    } else if matches!(new_state, NodeState::Fenced | NodeState::Degraded) {
-                        "io.gamja.node.quarantined"
-                    } else {
-                        "io.gamja.node.state_changed"
-                    };
-                    let evt = CloudEvent::new(
-                        format!("admin-state-{}-{}", rec.node_id, audit.timestamp_ms),
-                        format!("gamja-controller/{}", audit.actor),
-                        evt_type,
-                        audit.timestamp_ms,
-                        rec.node_id,
-                        sev,
-                        serde_json::json!({
-                            "replica_id": replica_id.to_hex(),
-                            "state": new_state.as_str(),
-                            "action": audit.action,
-                        }),
-                    );
-                    let _ =
-                        append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
-                }
-            }
-            if let Some(group) = group_update {
-                let mut tbl = tx.open_table(REPLICA_GROUPS)?;
-                let bytes = encode(&group)?;
-                tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
-                delta.replica_groups.push(group);
-            }
-            let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
-            let entry = append_audit_entry(
-                &mut audit_tbl,
-                &mut meta.audit_head_seq,
-                &mut meta.audit_head_hash,
-                audit,
-            )?;
-            meta.revision = meta.revision.saturating_add(1);
-            Ok((
-                ApplyOutcome::Ok {
-                    revision: meta.revision,
-                    audit: Some(Box::new(entry)),
-                },
-                delta,
-            ))
-        }
+        } => apply_admin_audit_and_state(tx, meta, audit, agent_state_update, group_update),
         ControllerCommand::CommitFailoverUpdate {
             group_update,
             agent_updates,
@@ -619,6 +549,12 @@ fn apply_command_in_tx(
         | ControllerCommand::RestoreWormSnapshot { .. }
         | ControllerCommand::QuarantinePrincipal { .. }
         | ControllerCommand::UnquarantinePrincipal { .. }) => apply_shield_command(tx, meta, cmd),
+        ControllerCommand::SetScrubIops { config, audit } => {
+            apply_set_scrub_iops(tx, meta, config, audit)
+        }
+        ControllerCommand::SetRebalanceThrottle { config, audit } => {
+            apply_set_rebalance_throttle(tx, meta, config, audit)
+        }
     }
 }
 

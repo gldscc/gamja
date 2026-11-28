@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
-//! Stateless HTTP/1.1 proxy to standalone `gamja-autopilot` (`:8082`).
+//! Stateless HTTP/1.1 proxy to standalone Decision AI (`gamja-autopilot`, `:8082`).
 //!
 //! `gamja-console` holds zero embedded AI engines, zero LLM API keys (`GAMJA_AI_API_KEY`),
 //! and zero external internet/LLM egress. When `GAMJA_AUTOPILOT_URL` is unconfigured (`None`),
 //! `GET /console/api/autopilot/status` returns a clean `200` standalone-disabled JSON payload
-//! and `POST` endpoints return `503 Service Unavailable`.
+//! (`tier2_approval_mode: "manual_only"`) and `POST` endpoints return `503 Service Unavailable`.
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, StatusCode};
@@ -130,6 +130,9 @@ fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Metho
         (false, true, "/console/api/autopilot/ask") => {
             Ok((Method::POST, "/v1/autopilot/ask".to_owned()))
         }
+        (false, true, "/console/api/autopilot/mode") => {
+            Ok((Method::POST, "/v1/autopilot/mode".to_owned()))
+        }
         (false, true, p) if p.starts_with("/console/api/autopilot/approvals/") => {
             let rest = p
                 .strip_prefix("/console/api/autopilot/approvals/")
@@ -174,6 +177,13 @@ fn unconfigured_reply(method: &Method) -> AutopilotProxyReply {
                 "llm_enabled": false,
                 "standalone": true,
                 "mode": "disabled",
+                "tier2_approval_mode": "manual_only",
+                "circuit_breaker": {
+                    "count": 0,
+                    "limit": 0,
+                    "remaining": 0,
+                    "tripped": false,
+                },
                 "reason": UNCONFIGURED_REASON,
                 "incidents": [],
                 "cards": [],
@@ -195,6 +205,7 @@ fn unconfigured_reply(method: &Method) -> AutopilotProxyReply {
                 "configured": false,
                 "native_decision_enabled": false,
                 "standalone": true,
+                "tier2_approval_mode": "manual_only",
                 "reason": UNCONFIGURED_REASON,
             }),
         )

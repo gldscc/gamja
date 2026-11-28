@@ -3,6 +3,7 @@
 
 pub mod ask_confirm;
 pub mod backend;
+mod backend_ops;
 mod backend_shield;
 pub mod config;
 pub mod dto;
@@ -17,7 +18,8 @@ pub use config::AutopilotAppConfig;
 pub use server::{AutopilotHttpServer, start_api_server, start_ops_server};
 pub use service::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, AutopilotStatusReply,
-    DecideRequest, PrescriptionsReply, RejectRequest, TicketIngestPayload,
+    DecideRequest, PrescriptionsReply, RejectRequest, SetModeReply, SetModeRequest,
+    TicketIngestPayload,
 };
 pub use subscriber::EventSubscriberHandle;
 
@@ -90,7 +92,11 @@ pub struct AutopilotNode {
 
 impl AutopilotNode {
     /// Start `gamja-autopilot` from `config`, bootstrapping controller mTLS if configured.
-    pub async fn start(config: AutopilotAppConfig) -> Result<Self> {
+    pub async fn start(mut config: AutopilotAppConfig) -> Result<Self> {
+        config
+            .ai
+            .apply_process_decision_ai_env()
+            .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration"))?;
         config.validate()?;
         let (bootstrap, controller) = match config.build_bootstrap_config()? {
             Some(boot_cfg) => {
@@ -123,9 +129,13 @@ impl AutopilotNode {
 
     /// Start `gamja-autopilot` with an explicitly constructed `ControllerClient` (useful in tests).
     pub async fn start_with_controller(
-        config: AutopilotAppConfig,
+        mut config: AutopilotAppConfig,
         controller: Option<ControllerClient>,
     ) -> Result<Self> {
+        config
+            .ai
+            .apply_process_decision_ai_env()
+            .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration"))?;
         config.validate()?;
         Self::start_internal(config, controller, None).await
     }

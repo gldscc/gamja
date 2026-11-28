@@ -325,10 +325,12 @@ pub(crate) async fn execute_conversational_directive(
         if let Err(reason) = verify_tier2_policy_gate(&card.action) {
             return Err(Error::Conflict(reason));
         }
+        service.set_backend_human_actor(actor_name);
         let exec = engine
             .approve_card(&card.card_id, actor_name, now_ms)
             .await
             .map_err(map_autopilot_err)?;
+        service.sync_backend_decision_ai_actor(&engine);
         service.sync_after_card_decision(&engine);
         let local_seq = engine.audit_log().entries().last().map(|e| e.seq);
         let ctrl_seq = exec

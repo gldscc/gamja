@@ -1876,6 +1876,13 @@ async fn start_mock_autopilot_server(
                                     "native_decision_enabled": true,
                                     "llm_enabled": true,
                                     "mode": "assisted",
+                                    "tier2_approval_mode": "auto_approve",
+                                    "circuit_breaker": {
+                                        "count": 0,
+                                        "limit": 12,
+                                        "remaining": 12,
+                                        "tripped": false
+                                    },
                                     "provider": "openai_compat",
                                     "fast_model": "qwen2.5-7b",
                                     "deep_model": "qwen2.5-32b",
@@ -1998,6 +2005,29 @@ async fn start_mock_autopilot_server(
                                     "chain_valid": true
                                 }),
                             ),
+                            (Method::POST, "/v1/autopilot/mode") => {
+                                let req: serde_json::Value =
+                                    serde_json::from_str(&body_str).unwrap_or_default();
+                                let mode = req["mode"].as_str().unwrap_or("auto_approve");
+                                match mode {
+                                    "auto_approve" | "advisory" | "manual_only" => (
+                                        200,
+                                        serde_json::json!({
+                                            "tier2_approval_mode": mode,
+                                            "circuit_breaker": {
+                                                "count": 1,
+                                                "limit": 12,
+                                                "remaining": 11,
+                                                "tripped": false
+                                            }
+                                        }),
+                                    ),
+                                    _ => (
+                                        400,
+                                        serde_json::json!({ "error": "invalid tier2_approval_mode" }),
+                                    ),
+                                }
+                            }
                             _ => (404, serde_json::json!({ "error": "not_found" })),
                         };
 
@@ -2156,6 +2186,7 @@ async fn console_autopilot_unconfigured_zero_overhead_and_proxies() -> Result<()
     assert_eq!(status["prescriptions"], serde_json::json!([]));
     assert_eq!(status["standalone"], true);
     assert_eq!(status["mode"], "disabled");
+    assert_eq!(status["tier2_approval_mode"], "manual_only");
     assert_eq!(status["chain_valid"], true);
     assert!(
         status["reason"]
@@ -2253,6 +2284,20 @@ async fn console_autopilot_unconfigured_zero_overhead_and_proxies() -> Result<()
             .status(),
         503
     );
+
+    let mode_unconf = client
+        .post(format!("{origin}/console/api/autopilot/mode"))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({ "mode": "auto_approve" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mode_unconf.status(), 503);
+    let mode_disabled: serde_json::Value = mode_unconf.json().await.unwrap();
+    assert_eq!(mode_disabled["enabled"], false);
+    assert_eq!(mode_disabled["tier2_approval_mode"], "manual_only");
 
     // Ops proxies: Erasure, Telemetry, Doctor, Preflight, Hooks + signed test webhook, Events SSE.
     let erasure: serde_json::Value = client
@@ -2560,7 +2605,22 @@ async fn console_autopilot_proxy_forwards_to_standalone_service() -> Result<()> 
     assert_eq!(rejected["card"]["status"], "rejected");
     assert_eq!(rejected["card"]["decided_by"], "admin");
 
-    // Verify all 7 routes hit standalone mock server with x-gamja-actor.
+    let mode_res: serde_json::Value = client
+        .post(format!("{origin}/console/api/autopilot/mode"))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({ "mode": "advisory" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mode_res["tier2_approval_mode"], "advisory");
+    assert_eq!(mode_res["circuit_breaker"]["limit"], 12);
+
+    // Verify all 8 routes hit standalone mock server with x-gamja-actor.
     {
         let recorded = captured_ap_reqs.lock().unwrap();
         let paths: Vec<&str> = recorded.iter().map(|(_, p, _, _)| p.as_str()).collect();
@@ -2574,6 +2634,7 @@ async fn console_autopilot_proxy_forwards_to_standalone_service() -> Result<()> 
                 "/v1/autopilot/ask",
                 "/v1/autopilot/approvals/card-000001/approve",
                 "/v1/autopilot/approvals/card-000002/reject",
+                "/v1/autopilot/mode",
             ]
         );
         assert!(
@@ -3246,6 +3307,11 @@ async fn console_live_external_auth_admin_rbac_autopilot_and_telemetry_bands() -
             "/console/api/autopilot/approvals/c1/reject",
             Some(serde_json::json!({"reason":"no"})),
         ),
+        (
+            reqwest::Method::POST,
+            "/console/api/autopilot/mode",
+            Some(serde_json::json!({"mode":"manual_only"})),
+        ),
         (reqwest::Method::GET, "/console/api/admin/auth/config", None),
         (
             reqwest::Method::PUT,
@@ -3318,6 +3384,22 @@ async fn console_live_external_auth_admin_rbac_autopilot_and_telemetry_bands() -
         .await
         .unwrap();
     assert_eq!(ap_decide_ok.status(), 200);
+
+    let ap_mode_ok = oidc_admin_client
+        .post(format!("{origin}/console/api/autopilot/mode"))
+        .header("Origin", &origin)
+        .header("Cookie", &oidc_admin_cookie)
+        .header(
+            "X-CSRF-Token",
+            oidc_admin_sess["csrf_token"].as_str().unwrap(),
+        )
+        .json(&serde_json::json!({ "mode": "advisory" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ap_mode_ok.status(), 200);
+    let ap_mode_body: serde_json::Value = ap_mode_ok.json().await.unwrap();
+    assert_eq!(ap_mode_body["tier2_approval_mode"], "advisory");
 
     // 7. Overview 3-band telemetry fields on BOTH /console/api/cluster/snapshot and /console/api/ops/telemetry.
     for path in [

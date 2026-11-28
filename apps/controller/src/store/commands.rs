@@ -24,7 +24,9 @@ use contracts::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use transport::control::{GroupPromotionResult, Owner, Placement};
+use transport::control::{
+    GroupPromotionResult, Owner, Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord,
+};
 
 const fn default_cluster_epoch() -> u64 {
     1
@@ -568,6 +570,16 @@ pub enum ControllerCommand {
     UnquarantinePrincipal {
         principal_id: String,
         now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Persist per-node scrub IOPS limit in `OPS_STATE` with BLAKE3 audit trail.
+    SetScrubIops {
+        config: ScrubIopsLimitRecord,
+        audit: AuditInput,
+    },
+    /// Persist rebalance throttle bandwidth limit in `OPS_STATE` with BLAKE3 audit trail.
+    SetRebalanceThrottle {
+        config: RebalanceThrottleRecord,
         audit: AuditInput,
     },
 }

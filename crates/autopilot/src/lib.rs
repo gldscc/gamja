@@ -25,14 +25,19 @@ pub use coalescer::{
 };
 pub use config::{
     AutopilotConfig, AutopilotExecutionMode, DEFAULT_COALESCE_WINDOW_SECS, DEFAULT_DEEP_MODEL,
-    DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, LlmProvider,
-    MAX_AGENT_STEPS, SecretString, is_explicit_local_url,
+    DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL, DEFAULT_OPENROUTER_BASE_URL,
+    DEFAULT_TIER2_MAX_AUTO_APPROVALS_PER_HOUR, DEFAULT_TIER2_MIN_CONFIDENCE,
+    ENV_DECISION_AI_HOURLY_CAP, ENV_DECISION_AI_MIN_CONFIDENCE, ENV_DECISION_AI_TIER2_MODE,
+    LlmProvider, MAX_AGENT_STEPS, SecretString, Tier2ApprovalMode, is_explicit_local_url,
 };
 pub use decision::{
-    ClusterFeatureVector, CoalescedDecisionOutcome, CompareOp, DecisionEngine, DecisionEvalResult,
-    DecisionPrescription, DecisionRule, FeatureMetric, PrescriptionStatus, RuleActionSpec,
-    RuleCondition, RuleSet, Tier1Template, Tier2Template, VerificationCheck, VerificationOutcome,
-    verify_post_action_snapshot,
+    CIRCUIT_BREAKER_WINDOW_MS, CircuitBreakerStatus, ClusterFeatureVector,
+    CoalescedDecisionOutcome, CompareOp, DecisionEngine, DecisionEvalResult, DecisionPrescription,
+    DecisionRule, DossierAssembleInput, DossierClusterSummary, DossierMaintenanceStatus,
+    DossierTargetMetrics, DossierTimelineEvent, FeatureMetric, HourlyCircuitBreaker,
+    PrescriptionStatus, ReviewVerdict, RuleActionSpec, RuleCondition, RuleSet, Tier1Template,
+    Tier2AiReview, Tier2EvidenceDossier, Tier2Template, VerificationCheck, VerificationOutcome,
+    build_tier2_review_messages, parse_tier2_review_response, verify_post_action_snapshot,
 };
 pub use engine::{
     ApprovedCardExecution, AutopilotEngine, AutopilotError, OperatorAnswer, TicketOutcome,
@@ -50,6 +55,6 @@ pub use policy::{
 };
 pub use provider::{
     ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, LlmClient, ModelTier,
-    ProviderError, ProviderStrategy, ToolCall, ToolCallFunction,
+    ProviderError, ProviderStrategy, ResponseFormat, ToolCall, ToolCallFunction,
 };
 pub use scrubber::{RedactionKind, ScrubOutcome, ScrubReport, scrub_json_value, scrub_outbound};

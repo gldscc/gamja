@@ -309,3 +309,113 @@ fn scale_control_plane_dtos_and_hierarchy_metadata_validate() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn admin_op_kind_decision_ai_control_variants_validate_and_roundtrip() -> Result<()> {
+    let scrub_op = AdminOpKind::AdjustScrubIops {
+        target_node_id: "node-03".into(),
+        iops_limit: 5_000,
+    };
+    assert_eq!(scrub_op.action_name(), "scrub_iops_set");
+    assert_eq!(scrub_op.target_label(), "node-03");
+    scrub_op.validate()?;
+    let scrub_json = serde_json::to_string(&scrub_op).unwrap();
+    assert_eq!(
+        serde_json::from_str::<AdminOpKind>(&scrub_json).unwrap(),
+        scrub_op
+    );
+
+    assert!(
+        AdminOpKind::AdjustScrubIops {
+            target_node_id: "".into(),
+            iops_limit: 5_000,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        AdminOpKind::AdjustScrubIops {
+            target_node_id: "node-03".into(),
+            iops_limit: MIN_SCRUB_IOPS - 1,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        AdminOpKind::AdjustScrubIops {
+            target_node_id: "node-03".into(),
+            iops_limit: MAX_SCRUB_IOPS + 1,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let throttle_op = AdminOpKind::SetRebalanceThrottle {
+        target: "az-a".into(),
+        mbps: 120,
+    };
+    assert_eq!(throttle_op.action_name(), "rebalance_throttle_set");
+    assert_eq!(throttle_op.target_label(), "az-a");
+    throttle_op.validate()?;
+    let throttle_json = serde_json::to_string(&throttle_op).unwrap();
+    assert_eq!(
+        serde_json::from_str::<AdminOpKind>(&throttle_json).unwrap(),
+        throttle_op
+    );
+
+    assert!(
+        AdminOpKind::SetRebalanceThrottle {
+            target: "".into(),
+            mbps: 120,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        AdminOpKind::SetRebalanceThrottle {
+            target: "az-a".into(),
+            mbps: MIN_REBALANCE_MBPS - 1,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        AdminOpKind::SetRebalanceThrottle {
+            target: "az-a".into(),
+            mbps: MAX_REBALANCE_MBPS + 1,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let drain_rack_op = AdminOpKind::DrainRack {
+        rack_id: "rack-a1".into(),
+        reason: "switch replacement".into(),
+    };
+    assert_eq!(drain_rack_op.action_name(), "rack_drain");
+    assert_eq!(drain_rack_op.target_label(), "rack-a1");
+    drain_rack_op.validate()?;
+    let rack_json = serde_json::to_string(&drain_rack_op).unwrap();
+    assert_eq!(
+        serde_json::from_str::<AdminOpKind>(&rack_json).unwrap(),
+        drain_rack_op
+    );
+
+    assert!(
+        AdminOpKind::DrainRack {
+            rack_id: "".into(),
+            reason: "bad".into(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        AdminOpKind::DrainRack {
+            rack_id: "rack-a1".into(),
+            reason: "x".repeat(crate::agent::MAX_AGENT_REASON_BYTES + 1),
+        }
+        .validate()
+        .is_err()
+    );
+    Ok(())
+}

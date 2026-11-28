@@ -114,6 +114,19 @@ pub enum ConsoleAdminOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         partition_id: Option<u64>,
     },
+    ScrubIopsSet {
+        target_node_id: String,
+        iops_limit: u32,
+    },
+    RebalanceThrottleSet {
+        target: String,
+        mbps: u32,
+    },
+    RackDrain {
+        rack_id: String,
+        #[serde(default)]
+        reason: String,
+    },
 }
 
 impl ConsoleAdminOp {
@@ -133,6 +146,9 @@ impl ConsoleAdminOp {
             Self::DeviceOp { .. } => "device_op",
             Self::TableSplitPartition { .. } => "table_split_partition",
             Self::TableCompactVectors { .. } => "table_compact_vectors",
+            Self::ScrubIopsSet { .. } => "scrub_iops_set",
+            Self::RebalanceThrottleSet { .. } => "rebalance_throttle_set",
+            Self::RackDrain { .. } => "rack_drain",
         }
     }
 
@@ -157,6 +173,8 @@ impl ConsoleAdminOp {
                 || format!("{table}:{index_name}"),
                 |pid| format!("{table}:{index_name}:p{pid}"),
             ),
+            Self::RebalanceThrottleSet { target, .. } => target.clone(),
+            Self::RackDrain { rack_id, .. } => rack_id.clone(),
             Self::NodeCordon { target_node_id, .. }
             | Self::NodeUncordon { target_node_id, .. }
             | Self::NodeDrain { target_node_id, .. }
@@ -166,7 +184,8 @@ impl ConsoleAdminOp {
             | Self::ReplReconcile { target_node_id }
             | Self::GcTrigger { target_node_id, .. }
             | Self::SealSegment { target_node_id, .. }
-            | Self::DeviceOp { target_node_id, .. } => target_node_id.clone(),
+            | Self::DeviceOp { target_node_id, .. }
+            | Self::ScrubIopsSet { target_node_id, .. } => target_node_id.clone(),
         }
     }
 
@@ -232,6 +251,22 @@ impl ConsoleAdminOp {
             ),
             Self::DeviceOp { target_node_id, .. } => {
                 format!("Execute device lifecycle operation on agent {target_node_id}.")
+            }
+            Self::ScrubIopsSet {
+                target_node_id,
+                iops_limit,
+            } => format!(
+                "Set background scrub IOPS limit on agent {target_node_id} to {iops_limit} IOPS."
+            ),
+            Self::RebalanceThrottleSet { target, mbps } => {
+                format!("Set rebalance bandwidth throttle for {target} to {mbps} MiB/s.")
+            }
+            Self::RackDrain { rack_id, reason } => {
+                if reason.trim().is_empty() {
+                    format!("Drain all agents in rack {rack_id} for safe maintenance.")
+                } else {
+                    format!("Drain all agents in rack {rack_id} ({reason}).")
+                }
             }
             Self::TableSplitPartition {
                 table,
@@ -387,6 +422,21 @@ impl ConsoleAdminOp {
             } => AdminOpKind::DeviceOp {
                 target_node_id: target_node_id.clone(),
                 request: request.clone(),
+            },
+            Self::ScrubIopsSet {
+                target_node_id,
+                iops_limit,
+            } => AdminOpKind::AdjustScrubIops {
+                target_node_id: target_node_id.clone(),
+                iops_limit: *iops_limit,
+            },
+            Self::RebalanceThrottleSet { target, mbps } => AdminOpKind::SetRebalanceThrottle {
+                target: target.clone(),
+                mbps: *mbps,
+            },
+            Self::RackDrain { rack_id, reason } => AdminOpKind::DrainRack {
+                rack_id: rack_id.clone(),
+                reason: reason.clone(),
             },
             Self::TableSplitPartition { .. } | Self::TableCompactVectors { .. } => {
                 return Err(Error::InvalidArgument(

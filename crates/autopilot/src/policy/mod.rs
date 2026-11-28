@@ -375,6 +375,10 @@ pub struct HumanApprovalCard {
     pub decided_at_ms: Option<u64>,
     pub decided_by: Option<String>,
     pub decision_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dossier: Option<crate::decision::Tier2EvidenceDossier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review: Option<crate::decision::Tier2AiReview>,
 }
 
 /// Result of evaluating a proposed LLM tool call through [`PolicyGate`].

@@ -1,17 +1,18 @@
 //! Post-action Tier-1 verification, compensatory rollback, and formatting helpers.
 
 use super::{
+    dossier::{DossierAssembleInput, Tier2EvidenceDossier},
     engine::{PrescriptionStatus, VerificationCheck, VerificationOutcome},
     features::ClusterFeatureVector,
     rules::DecisionRule,
 };
 use crate::{
     audit::AuditLog,
-    coalescer::AlertEvent,
-    playbooks::ClusterBackend,
+    coalescer::{AlertEvent, MaintenanceConflictGuard},
+    playbooks::{ClusterBackend, EvidenceBundle},
     policy::{
-        ActionTier, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS,
-        Tier1Action, Tier2Action,
+        ActionTier, ApprovalCardStatus, HumanApprovalCard, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS,
+        MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS, PolicyDecision, PolicyGate, Tier1Action, Tier2Action,
     },
     scrubber::scrub_outbound,
 };
@@ -28,6 +29,94 @@ pub(super) async fn dispatch_tier1_backend(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) async fn issue_tier2_card(
+    t2: &Tier2Action,
+    rule: &DecisionRule,
+    alert: &AlertEvent,
+    incident_id: &str,
+    features: &ClusterFeatureVector,
+    evidence: Option<&EvidenceBundle>,
+    maintenance: &MaintenanceConflictGuard,
+    backend: &dyn ClusterBackend,
+    audit: &mut AuditLog,
+    actor: &str,
+    now_ms: u64,
+    cards: &mut Vec<HumanApprovalCard>,
+    blocked_cards: &mut Vec<HumanApprovalCard>,
+    next_card_seq: &mut u64,
+    approval_card_id: &mut Option<String>,
+    dossier_out: &mut Option<Tier2EvidenceDossier>,
+    audit_seq: &mut u64,
+) -> PrescriptionStatus {
+    let t2_args = tier2_args_json(t2);
+    match PolicyGate::evaluate(t2.name(), &t2_args, false) {
+        PolicyDecision::RequiresHumanApproval {
+            action: gated,
+            blast_radius,
+            rollback_hint: policy_rb,
+        } => {
+            let dossier = Tier2EvidenceDossier::assemble(DossierAssembleInput {
+                alert,
+                action: &gated,
+                blast_radius: &blast_radius,
+                rollback_plan: &policy_rb,
+                features,
+                evidence,
+                maintenance,
+                backend,
+            })
+            .await;
+            let card_id = format!("card-{:06}", *next_card_seq);
+            *next_card_seq += 1;
+            let action_name = gated.name().to_owned();
+            let card = HumanApprovalCard {
+                card_id: card_id.clone(),
+                incident_id: Some(incident_id.to_owned()),
+                action: gated,
+                action_name: action_name.clone(),
+                blast_radius,
+                rollback_hint: policy_rb,
+                evidence_summary: build_evidence_summary(alert, rule, features),
+                status: ApprovalCardStatus::Pending,
+                created_at_ms: now_ms,
+                decided_at_ms: None,
+                decided_by: None,
+                decision_reason: None,
+                dossier: Some(dossier.clone()),
+                ai_review: None,
+            };
+            cards.push(card.clone());
+            blocked_cards.push(card);
+            *approval_card_id = Some(card_id);
+            *dossier_out = Some(dossier);
+            *audit_seq = audit
+                .append(
+                    now_ms,
+                    actor,
+                    ActionTier::Tier2HumanApprovalRequired,
+                    action_name,
+                    "blocked_requires_human_approval",
+                )
+                .seq;
+            PrescriptionStatus::PendingApproval
+        }
+        PolicyDecision::ForbiddenDataRead { tool_name, .. } => {
+            *audit_seq = audit
+                .append(
+                    now_ms,
+                    actor,
+                    ActionTier::Tier0ReadOnly,
+                    tool_name,
+                    "rejected_forbidden_tool",
+                )
+                .seq;
+            PrescriptionStatus::DeniedByPolicy
+        }
+        _ => PrescriptionStatus::DeniedByPolicy,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_tier1_and_tier2(
     tier1_templates: &[super::rules::Tier1Template],
     tier2_template: &super::rules::Tier2Template,
@@ -36,21 +125,22 @@ pub(super) async fn execute_tier1_and_tier2(
     alert: &AlertEvent,
     incident_id: &str,
     features: &ClusterFeatureVector,
+    evidence: Option<&EvidenceBundle>,
+    maintenance: &MaintenanceConflictGuard,
     maintenance_active: bool,
     backend: &dyn ClusterBackend,
     audit: &mut AuditLog,
     actor: &str,
     now_ms: u64,
     executed_tier1: &mut Vec<String>,
-    cards: &mut Vec<crate::policy::HumanApprovalCard>,
-    blocked_cards: &mut Vec<crate::policy::HumanApprovalCard>,
+    cards: &mut Vec<HumanApprovalCard>,
+    blocked_cards: &mut Vec<HumanApprovalCard>,
     next_card_seq: &mut u64,
     approval_card_id: &mut Option<String>,
+    dossier_out: &mut Option<Tier2EvidenceDossier>,
     verification: &mut Option<VerificationOutcome>,
     audit_seq: &mut u64,
 ) -> (String, String, PrescriptionStatus) {
-    use crate::policy::{ApprovalCardStatus, HumanApprovalCard, PolicyDecision, PolicyGate};
-
     let mut sealed_lock_id: Option<String> = None;
     let mut all_t1_ok = true;
     let mut rec_parts = Vec::new();
@@ -147,52 +237,32 @@ pub(super) async fn execute_tier1_and_tier2(
         t2.rollback_hint()
     };
 
-    let t2_args = tier2_args_json(&t2);
-    let status = match PolicyGate::evaluate(t2.name(), &t2_args, false) {
-        PolicyDecision::RequiresHumanApproval {
-            action: gated,
-            blast_radius,
-            rollback_hint: policy_rb,
-        } => {
-            let card_id = format!("card-{:06}", *next_card_seq);
-            *next_card_seq += 1;
-            let action_name = gated.name().to_owned();
-            let card = HumanApprovalCard {
-                card_id: card_id.clone(),
-                incident_id: Some(incident_id.to_owned()),
-                action: gated,
-                action_name: action_name.clone(),
-                blast_radius,
-                rollback_hint: policy_rb,
-                evidence_summary: build_evidence_summary(alert, rule, features),
-                status: ApprovalCardStatus::Pending,
-                created_at_ms: now_ms,
-                decided_at_ms: None,
-                decided_by: None,
-                decision_reason: None,
-            };
-            cards.push(card.clone());
-            blocked_cards.push(card);
-            *approval_card_id = Some(card_id);
-            *audit_seq = audit
-                .append(
-                    now_ms,
-                    actor,
-                    ActionTier::Tier2HumanApprovalRequired,
-                    action_name,
-                    "blocked_requires_human_approval",
-                )
-                .seq;
-            if all_t1_ok {
-                PrescriptionStatus::PendingApproval
-            } else {
-                PrescriptionStatus::Failed
-            }
-        }
-        _ => PrescriptionStatus::DeniedByPolicy,
+    let card_status = issue_tier2_card(
+        &t2,
+        rule,
+        alert,
+        incident_id,
+        features,
+        evidence,
+        maintenance,
+        backend,
+        audit,
+        actor,
+        now_ms,
+        cards,
+        blocked_cards,
+        next_card_seq,
+        approval_card_id,
+        dossier_out,
+        audit_seq,
+    )
+    .await;
+    let final_status = match card_status {
+        PrescriptionStatus::PendingApproval if !all_t1_ok => PrescriptionStatus::Failed,
+        other => other,
     };
 
-    (rec_parts.join(" + "), rb_hint, status)
+    (rec_parts.join(" + "), rb_hint, final_status)
 }
 
 pub(super) async fn verify_and_maybe_rollback(

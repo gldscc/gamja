@@ -357,6 +357,7 @@ impl AgentNode {
             rpc_addr: RwLock::new(config.rpc_bind.to_string()),
             metrics_addr: RwLock::new(config.metrics_bind.map(|a| a.to_string())),
             heartbeat_wake: heartbeat_wake.clone(),
+            scrub_iops_limit: std::sync::atomic::AtomicU32::new(0),
         });
 
         let table_services = TableServices::from_ports(

@@ -12,6 +12,7 @@ import {
   CONFIGURED_AUTOPILOT_STATUS,
   FULL_CLUSTER_SNAPSHOT,
   NATIVE_ONLY_AUTOPILOT_STATUS,
+  SAMPLE_DOSSIER,
   SAMPLE_PRESCRIPTIONS,
 } from './fixtures';
 
@@ -22,6 +23,9 @@ vi.mock('@/lib/api', async (importOriginal) => {
     askAutopilot: vi.fn(),
     getAutopilotPrescriptions: vi.fn(),
     runAutopilotDecide: vi.fn(),
+    setDecisionAiMode: vi.fn(),
+    approveAutopilotCard: vi.fn(),
+    rejectAutopilotCard: vi.fn(),
     getHooks: vi.fn(),
     upsertHook: vi.fn(),
     testHook: vi.fn(),
@@ -292,6 +296,111 @@ describe('Admin-only pure conversational PilotWidget', () => {
     // Zero <button> elements inside any chat bubble
     const decideBubble = within(panel).getByText(/Inspect high p99 tail latency \(rx-003\)/);
     expect(decideBubble.querySelectorAll('button')).toHaveLength(0);
+  });
+
+  it('switches Tier2ApprovalMode via Decision AI selector, shows Hourly Breaker, and inspects Tier2EvidenceDossier + OpenRouter verdict', async () => {
+    const user = userEvent.setup();
+    const onAfterAction = vi.fn();
+    vi.mocked(api.getAutopilotPrescriptions).mockResolvedValue({
+      prescriptions: SAMPLE_PRESCRIPTIONS,
+      total: SAMPLE_PRESCRIPTIONS.length,
+    });
+    vi.mocked(api.setDecisionAiMode).mockResolvedValue({
+      tier2_approval_mode: 'advisory',
+      circuit_breaker: {
+        count: 3,
+        limit: 12,
+        remaining: 9,
+        tripped: false,
+      },
+    });
+
+    render(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    expect(within(panel).getByText('2 / 12')).toBeInTheDocument();
+
+    const modeTrigger = within(panel).getByRole('combobox', { name: 'Decision AI Tier-2 Mode' });
+    await user.click(modeTrigger);
+    await user.click(await screen.findByRole('option', { name: 'Advisory' }));
+
+    await waitFor(() =>
+      expect(api.setDecisionAiMode).toHaveBeenCalledWith('advisory', 'csrf-admin'),
+    );
+    expect(await within(panel).findByText('3 / 12')).toBeInTheDocument();
+    expect(onAfterAction).toHaveBeenCalled();
+
+    // Open DecisionAiCardDrawer for Tier-2 prescription/card
+    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    const drawer = await screen.findByRole('dialog');
+    expect(
+      within(drawer).getByText('Decision AI Tier-2 Evidence Dossier & Review'),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByText('T4 / R42 / Q3')).toBeInTheDocument();
+    expect(within(drawer).getByText('No Conflict')).toBeInTheDocument();
+    expect(within(drawer).getAllByText(SAMPLE_DOSSIER.evidence_hash)).toHaveLength(2);
+    expect(
+      within(drawer).getByText('decision-ai:openrouter:openai/gpt-4o-mini'),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByText('Confidence 94%')).toBeInTheDocument();
+    expect(
+      within(drawer).getByText(/Quorum remains intact across node-1 and node-3/),
+    ).toBeInTheDocument();
+  });
+
+  it('renders air-gapped PendingApproval fallback in DecisionAiCardDrawer and supports human Approve Card action', async () => {
+    const user = userEvent.setup();
+    const onAfterAction = vi.fn();
+    vi.mocked(api.getAutopilotPrescriptions).mockResolvedValue({
+      prescriptions: NATIVE_ONLY_AUTOPILOT_STATUS.prescriptions ?? [],
+      total: 2,
+    });
+    vi.mocked(api.approveAutopilotCard).mockResolvedValue({ ok: true });
+
+    render(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={NATIVE_ONLY_AUTOPILOT_STATUS}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    expect(within(panel).getByText('0 / 12')).toBeInTheDocument();
+    expect(within(panel).getByText('llm_unconfigured')).toBeInTheDocument();
+
+    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    const drawer = await screen.findByRole('dialog');
+    expect(within(drawer).getByText('llm_unconfigured')).toBeInTheDocument();
+    expect(within(drawer).getByText('escalate_to_human')).toBeInTheDocument();
+
+    await user.click(within(drawer).getByRole('button', { name: 'Approve Card' }));
+    await waitFor(() =>
+      expect(api.approveAutopilotCard).toHaveBeenCalledWith('card-001', 'csrf-admin'),
+    );
+    expect(onAfterAction).toHaveBeenCalled();
   });
 });
 

@@ -420,6 +420,15 @@ pub(crate) async fn handle_request(
             )
             .await
         }
+        "/v1/ctrl/ops/runtime-limits" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
+                return resp;
+            }
+            if let Err(err) = consensus.require_readable_quorum() {
+                return propose_error_response(err);
+            }
+            ok_json(&consensus.store().runtime_limits())
+        }
         p if p.starts_with("/v1/ctrl/ops/autorag/") => {
             autorag::handle_autorag_request(consensus, p, req).await
         }

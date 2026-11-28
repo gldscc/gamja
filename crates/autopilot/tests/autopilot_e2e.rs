@@ -649,8 +649,9 @@ async fn scenario_4_ask_operator_grounded_llm_and_native_fallback() {
          {pem} db=https://admin:hunter2@db.internal:5432/prod email=ops-lead@example.com"
     ));
 
-    let mut llm_engine =
-        AutopilotEngine::new(openrouter_config(mock.base_url.clone()), backend.clone()).unwrap();
+    let mut llm_cfg = openrouter_config(mock.base_url.clone());
+    llm_cfg.tier2_approval_mode = autopilot::Tier2ApprovalMode::ManualOnly;
+    let mut llm_engine = AutopilotEngine::new(llm_cfg, backend.clone()).unwrap();
     let tier2_alert = AlertEvent {
         event_id: "evt-llm-ctx-1".to_owned(),
         cluster: "prod-kr".to_owned(),

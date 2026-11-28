@@ -2,7 +2,7 @@
 
 use crate::service::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest, RejectRequest,
-    TicketIngestPayload,
+    SetModeRequest, TicketIngestPayload,
 };
 use autopilot::SecretString;
 use bytes::Bytes;
@@ -221,6 +221,11 @@ impl ApiState {
             (false, true, "/v1/autopilot/decide") => {
                 let req: DecideRequest = parse_optional_json(&body_bytes)?;
                 self.service.decide(req).await
+            }
+            (false, true, "/v1/autopilot/mode") => {
+                let req: SetModeRequest = parse_json(&body_bytes)?;
+                let reply = self.service.set_mode(req).await?;
+                serde_json::to_value(reply).map_err(|e| Error::Backend(Box::new(e)))
             }
             (false, true, "/v1/autopilot/ask") => {
                 let ask: AskRequest = parse_json(&body_bytes)?;
