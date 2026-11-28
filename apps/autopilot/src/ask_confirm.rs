@@ -101,6 +101,11 @@ pub(crate) fn tier2_target_matches(action: &Tier2Action, target_id: &str) -> boo
         Tier2Action::ChangeErasurePolicy { target, .. } => target == target_id,
         Tier2Action::DrainRack { rack_id, .. } => rack_id == target_id,
         Tier2Action::UpgradeCommit { target_version, .. } => target_version == target_id,
+        Tier2Action::RestoreWormSnapshot {
+            lock_id,
+            target_scope,
+            ..
+        } => lock_id == target_id || target_scope == target_id,
         Tier2Action::UnrecognizedAction { raw_name, .. } => raw_name == target_id,
     }
 }
@@ -145,6 +150,20 @@ pub(crate) fn verify_tier2_policy_gate(action: &Tier2Action) -> std::result::Res
         } => (
             "upgrade_commit",
             serde_json::json!({ "target_version": target_version, "reason": reason }),
+        ),
+        Tier2Action::RestoreWormSnapshot {
+            lock_id,
+            target_scope,
+            target_generation,
+            reason,
+        } => (
+            "restore_worm_snapshot",
+            serde_json::json!({
+                "lock_id": lock_id,
+                "target_scope": target_scope,
+                "target_generation": target_generation,
+                "reason": reason,
+            }),
         ),
         Tier2Action::UnrecognizedAction { raw_name, raw_args } => {
             (raw_name.as_str(), raw_args.clone())

@@ -2,11 +2,12 @@ use super::{
     admin::AgentAdminService,
     maintenance::ActiveMaintenanceTracker,
     node::AgentNode,
+    shield::{AgentShieldRuntime, SHIELD_STATE_NS},
+    shield_service::ShieldStateHandler,
     telemetry_engine::AgentTelemetryEngine,
     tree::TreeSyncState,
     workers::{
-        epoch_watch_loop, heartbeat_loop, maintenance_loop, online_gc_loop, scrubber_loop,
-        telemetry_loop,
+        maintenance_loop, online_gc_loop, scrubber_loop, spawn_controller_loops, telemetry_loop,
     },
 };
 use crate::{
@@ -22,7 +23,6 @@ use contracts::{
     ObjectService, StateStore,
     agent::{AgentAdmin, NodeState},
     containers::Directory,
-    controller::DiscoverRequest,
     replication::ReplicaGroupId,
     routing::ShardId,
 };
@@ -50,14 +50,12 @@ impl AgentNode {
         let limits = config.limits.build()?;
         let zero_knob = resolve_zero_knob_limits(&config, &limits);
         eprintln!(
-            "gamja-agent zero-knob tuning: node_id={} effective_ram_bytes={} max_connections={} memtable_budget_bytes={} wal_group_commit_max={} rebuild_iops_cap={} scrub_iops_cap={} background_worker_threads={}",
+            "gamja-agent zero-knob tuning: node_id={} ram={} max_conn={} memtable={} wal_gc={} bg_threads={}",
             config.node_id,
             zero_knob.hardware.effective_ram_bytes,
             zero_knob.max_connections,
             zero_knob.memtable_budget_bytes,
             zero_knob.wal_group_commit_max,
-            zero_knob.rebuild_iops_cap,
-            zero_knob.scrub_iops_cap,
             zero_knob.background_worker_threads,
         );
 
@@ -230,8 +228,14 @@ impl AgentNode {
         let branched_user: Arc<dyn ObjectService> = Arc::new(
             crate::catalog::BranchObjectRouter::new(admitted_user, owner.raw_store()),
         );
+        let shield = Arc::new(AgentShieldRuntime::new(
+            config.node_id.clone(),
+            owner.pool().blob(),
+            catalog.clone(),
+        ));
+        let shielded_user = shield.wrap_objects(branched_user);
         let user_objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
-            node::Owner::new(branched_user),
+            node::Owner::new(shielded_user),
         )));
         let s3_parts = owner.tenant_protocol_objects("s3-parts")?;
         let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
@@ -261,9 +265,14 @@ impl AgentNode {
         let branch_table_state: Arc<dyn StateStore> = Arc::new(
             crate::table_runtime::BranchTableStateHandler::new(table_runtime.clone()),
         );
+        let shield_for_rag = Arc::clone(&shield);
         let auto_rag_state: Arc<dyn StateStore> = Arc::new(
-            crate::table_runtime::AutoRagStateHandler::new(table_runtime.auto_rag().clone()),
+            crate::table_runtime::AutoRagStateHandler::new(table_runtime.auto_rag().clone())
+                .with_shield_hook(Arc::new(move |evt| {
+                    shield_for_rag.record_external_event(evt)
+                })),
         );
+        let shield_state: Arc<dyn StateStore> = Arc::new(ShieldStateHandler::new(shield.clone()));
 
         // Cached state namespace resolver.
         let state_owner = owner.clone();
@@ -275,6 +284,9 @@ impl AgentNode {
             }
             if ns == crate::table_runtime::AUTO_RAG_STATE_NS {
                 return Ok(auto_rag_state.clone());
+            }
+            if ns == SHIELD_STATE_NS {
+                return Ok(shield_state.clone());
             }
             let mut cache = state_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(ns) {
@@ -578,32 +590,15 @@ impl AgentNode {
             .as_ref()
             .and_then(|h| h.controller().cloned())
         {
-            let hb_admin = admin.clone();
-            let hb_tree = tree_state.clone();
-            let interval = Duration::from_millis(config.heartbeat_interval_ms);
-            if let Ok(reply) = ctrl.discover(&DiscoverRequest {
-                since_revision: 0,
-                wait_timeout_ms: 0,
-            }) {
-                hb_tree.sync_from_agents(&reply.agents);
-            }
-            // Send first heartbeat synchronously (best-effort) so discovery sees the agent immediately.
-            if let Ok(status) = hb_admin.status() {
-                let req = hb_admin.build_heartbeat_request(status);
-                let _ = ctrl.heartbeat(&req);
-            }
-            let epoch_ctrl = ctrl.clone();
-            let epoch_admin = admin.clone();
-            let epoch_tree = tree_state.clone();
-            let epoch_repl = replication.clone();
-            workers.spawn("gamja-agent-epoch", move |signal| {
-                epoch_watch_loop(epoch_ctrl, epoch_admin, epoch_tree, epoch_repl, signal);
-                Ok(())
-            })?;
-            workers.spawn_with_signal("gamja-agent-hb", heartbeat_wake, move |signal| {
-                heartbeat_loop(ctrl, hb_admin, hb_tree, signal, interval);
-                Ok(())
-            })?;
+            spawn_controller_loops(
+                ctrl,
+                &admin,
+                &tree_state,
+                &replication,
+                &workers,
+                heartbeat_wake,
+                &config,
+            )?;
         }
 
         Ok(Self {
@@ -625,6 +620,7 @@ impl AgentNode {
             root_files,
             block_handle: block_handle_slot,
             table_runtime: Some(table_runtime),
+            shield,
             admin,
             replication,
             approval_workers: Some(approval_workers),

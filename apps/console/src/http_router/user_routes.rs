@@ -137,6 +137,13 @@ impl RouterState {
 
         let is_get = *req.method() == Method::GET;
         let is_post = *req.method() == Method::POST;
+        if !matches!(*req.method(), Method::GET | Method::HEAD)
+            && let Err(_err) = self.authority.check_write_allowed(&auth.principal, None)
+        {
+            return Err(UserApiError::Forbidden(
+                contracts::QUARANTINED_PRINCIPAL_MESSAGE,
+            ));
+        }
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
         let branch_hdr = req

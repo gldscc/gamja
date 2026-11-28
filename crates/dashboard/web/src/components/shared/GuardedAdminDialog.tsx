@@ -22,6 +22,7 @@ export interface GuardedAdminDialogProps {
   preview: AdminOpPreviewReply | null;
   csrfToken: string;
   onExecuted?: (reply: AdminOpExecuteReply) => void;
+  onConfirmOverride?: () => Promise<void>;
 }
 
 export function GuardedAdminDialog({
@@ -31,6 +32,7 @@ export function GuardedAdminDialog({
   preview,
   csrfToken,
   onExecuted,
+  onConfirmOverride,
 }: GuardedAdminDialogProps) {
   const [confirmText, setConfirmText] = React.useState('');
   const [busy, setBusy] = React.useState(false);
@@ -65,7 +67,7 @@ export function GuardedAdminDialog({
     return () => clearInterval(interval);
   }, [open, preview]);
 
-  if (!op || !preview) return null;
+  if (!preview || (!op && !onConfirmOverride)) return null;
 
   const expected = preview.expected_confirmation;
   const expired = remainingSecs <= 0;
@@ -74,10 +76,16 @@ export function GuardedAdminDialog({
 
   async function handleConfirm(event: React.MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
-    if (!op || !preview || !canSubmit) return;
+    if (!preview || !canSubmit) return;
     setBusy(true);
     setError('');
     try {
+      if (onConfirmOverride) {
+        await onConfirmOverride();
+        onOpenChange(false);
+        return;
+      }
+      if (!op) return;
       const reply = await executeAdminOp(
         op,
         preview.confirmation_token,

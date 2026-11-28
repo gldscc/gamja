@@ -268,6 +268,7 @@ pub fn run_with_options(
         "branch" => crate::branch_cmd::run(&conn, &rest, format),
         "mount" => crate::mount_cmd::run(&conn, &rest, format),
         "rag" => crate::rag_cmd::run(&conn, &rest, format),
+        "shield" => crate::shield_cmd::run(&conn, &rest, format),
         "upgrade" => crate::lifecycle_cmd::run_upgrade(&conn, &rest, format),
         "ask" => crate::ops_cmd::run_ask(&conn, &rest, format),
         _ => Err(Error::InvalidArgument("unknown remote command")),

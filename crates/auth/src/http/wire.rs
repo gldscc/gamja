@@ -147,6 +147,20 @@ pub(super) fn escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 pub(super) fn sts_error(error: &Error) -> Response<Full<Bytes>> {
+    if crate::quarantine::QuarantineSet::is_quarantine_error(error) {
+        let mut response = text(
+            403,
+            &format!(
+                "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>{}</Message></Error><RequestId>unavailable</RequestId></ErrorResponse>",
+                contracts::QUARANTINED_PRINCIPAL_MESSAGE
+            ),
+        );
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/xml; charset=utf-8"),
+        );
+        return response;
+    }
     let (status, code) = match error {
         Error::Unauthorized => (403, "AccessDenied"),
         Error::InvalidArgument(_) => (400, "ValidationError"),

@@ -8,6 +8,8 @@ mod branch_http;
 pub mod config;
 pub mod gateway;
 pub mod outbox;
+pub mod shield;
+mod shield_auth;
 
 pub use config::S3GatewayConfig;
 pub use gateway::S3GatewayNode;

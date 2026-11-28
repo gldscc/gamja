@@ -153,6 +153,36 @@ impl ToolRegistry {
                 }),
             ),
             fn_def(
+                "SealWormSnapshot",
+                "Seal a fail-closed immutable WORM retention lock over a pre-infection snapshot.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "scope": { "type": "string" },
+                        "snapshot_id": { "type": "string" },
+                        "base_generation": { "type": "integer", "minimum": 0 },
+                        "retain_secs": { "type": "integer", "minimum": 1 },
+                        "principal_id": { "type": "string" },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["scope", "snapshot_id", "principal_id"]
+                }),
+            ),
+            fn_def(
+                "QuarantinePrincipal",
+                "Quarantine a principal in the wait-free auth quarantine set.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "principal_id": { "type": "string" },
+                        "incident_id": { "type": "string" },
+                        "worm_lock_id": { "type": "string" },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["principal_id", "incident_id"]
+                }),
+            ),
+            fn_def(
                 "escalate_deep_rca",
                 "Escalate triage from fast model to deep RCA model when root cause is unclear or critical.",
                 json!({

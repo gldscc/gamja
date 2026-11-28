@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Check, Copy, KeyRound, RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import { ShieldSection } from '@/components/admin/ShieldSection';
 import { StatusPill } from '@/components/admin/StatusPill';
 import {
   loadExternalAuthState,
@@ -37,6 +38,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ApiError, getAuditLog } from '@/lib/api';
 import { number, utcTimestamp } from '@/lib/format';
+import { t } from '@/lib/i18n';
 import type { AuditEntry } from '@/lib/types';
 
 const INITIAL_AUTH_STATE: NormalizedExternalAuthState = {
@@ -69,7 +71,7 @@ export function SecurityView({
   csrfToken,
 }: AdminViewsSharedProps) {
   const { toast } = useToast();
-  const [tab, setTab] = React.useState<'sso' | 'pki' | 'audit'>('sso');
+  const [tab, setTab] = React.useState<'sso' | 'pki' | 'audit' | 'shield'>('sso');
 
   const [authState, setAuthState] = React.useState<NormalizedExternalAuthState>(INITIAL_AUTH_STATE);
   const [oidcSecretInput, setOidcSecretInput] = React.useState('');
@@ -217,11 +219,12 @@ export function SecurityView({
   const pagedAudit = paginateSlice(filteredAudit, auditPage, auditPageSize);
 
   return (
-    <Tabs value={tab} onValueChange={(v) => setTab(v as 'sso' | 'pki' | 'audit')}>
+    <Tabs value={tab} onValueChange={(v) => setTab(v as 'sso' | 'pki' | 'audit' | 'shield')}>
       <TabsList>
         <TabsTrigger value="sso">External Auth (SSO)</TabsTrigger>
         <TabsTrigger value="pki">PKI & mTLS</TabsTrigger>
         <TabsTrigger value="audit">BLAKE3 Audit</TabsTrigger>
+        <TabsTrigger value="shield">{t('shield.tab')}</TabsTrigger>
       </TabsList>
 
       <TabsContent value="sso" className="space-y-4">
@@ -812,6 +815,10 @@ export function SecurityView({
             />
           </div>
         </Card>
+      </TabsContent>
+
+      <TabsContent value="shield" className="space-y-4">
+        <ShieldSection csrfToken={csrfToken} />
       </TabsContent>
     </Tabs>
   );

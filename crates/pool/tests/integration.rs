@@ -28,3 +28,5 @@ mod pinned_reads;
 mod shared_approval_runtime;
 #[path = "integration/small_objects.rs"]
 mod small_objects;
+#[path = "integration/worm_shield.rs"]
+mod worm_shield;

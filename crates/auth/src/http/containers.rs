@@ -41,6 +41,11 @@ impl Authority {
         if !["list", "create", "delete"].contains(&command.operation.as_str()) {
             return Err(Error::InvalidArgument("invalid container operation"));
         }
+        if command.operation != "list" {
+            self.check_write_allowed(&a.principal, Some(&a.upload_owner))?;
+        } else {
+            self.check_read_allowed(&a.principal, Some(&a.upload_owner))?;
+        }
         if command.operation != "list" && !a.resource(resource, &command.operation, &command.name) {
             return Err(Error::Unauthorized);
         }

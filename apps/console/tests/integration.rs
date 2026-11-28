@@ -4136,6 +4136,13 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
     let hooks_c = hooks_store.clone();
     let dlq_c = dlq_store.clone();
     let auth_c = auth_cfg_store.clone();
+    let shield_store = Arc::new(Mutex::new(contracts::security_shield::ShieldStatusReply {
+        policy: contracts::security_shield::ShieldPolicy::default(),
+        active_worm_locks: Vec::new(),
+        quarantined_principals: Vec::new(),
+        suspected_alerts_total: 0,
+    }));
+    let shield_c = shield_store.clone();
     let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
         let agents = agents_list.clone();
         let groups = groups_list.clone();
@@ -4143,6 +4150,7 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
         let hooks = hooks_c.clone();
         let dlq = dlq_c.clone();
         let auth_cfg = auth_c.clone();
+        let shield = shield_c.clone();
         Box::pin(async move {
             match req.path.as_str() {
                 "/v1/ctrl/discover" => {
@@ -4423,6 +4431,104 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
                     };
                     *auth_cfg.lock().unwrap() = cfg.clone();
                     ControllerHttpResponse::json(200, serde_json::to_vec(&cfg).unwrap())
+                }
+                "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&*shield.lock().unwrap()).unwrap(),
+                ),
+                "/v1/ctrl/ops/shield/policy" => {
+                    let pol: contracts::security_shield::ShieldPolicy =
+                        serde_json::from_slice(&req.body).unwrap();
+                    shield.lock().unwrap().policy = pol.clone();
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&pol).unwrap())
+                }
+                "/v1/ctrl/ops/shield/worm/seal" => {
+                    let seal: transport::SealWormRequest =
+                        serde_json::from_slice(&req.body).unwrap();
+                    let now_ms = 1_700_000_100_000u64;
+                    let lock = contracts::security_shield::WormLockRecord {
+                        lock_id: seal.lock_id.unwrap_or_else(|| {
+                            format!("worm-{}-{}", seal.base_generation, seal.snapshot_id)
+                        }),
+                        scope: seal.scope,
+                        snapshot_id: seal.snapshot_id,
+                        branch_id: seal.branch_id,
+                        base_generation: seal.base_generation,
+                        retain_until_ms: seal
+                            .retain_until_ms
+                            .unwrap_or_else(|| now_ms + seal.retain_secs * 1_000),
+                        sealed_at_ms: seal.sealed_at_ms.unwrap_or(now_ms),
+                        reason: seal.reason,
+                        principal_id: seal.principal_id,
+                        sealed_by: seal.sealed_by.unwrap_or_else(|| "console".into()),
+                    };
+                    shield.lock().unwrap().active_worm_locks.push(lock.clone());
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&lock).unwrap())
+                }
+                "/v1/ctrl/ops/shield/worm/restore" => {
+                    let rst: transport::RestoreWormRequest =
+                        serde_json::from_slice(&req.body).unwrap();
+                    let g = shield.lock().unwrap();
+                    let lock = g
+                        .active_worm_locks
+                        .iter()
+                        .find(|l| l.lock_id == rst.lock_id)
+                        .cloned();
+                    match lock {
+                        Some(lock) => {
+                            let reply = transport::RestoreWormReply {
+                                restored: true,
+                                target_scope: rst
+                                    .target_scope
+                                    .unwrap_or_else(|| lock.scope.clone()),
+                                target_generation: rst
+                                    .target_generation
+                                    .unwrap_or(lock.base_generation),
+                                lock,
+                                restored_at_ms: 1_700_000_200_000,
+                            };
+                            ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                        }
+                        None => {
+                            ControllerHttpResponse::json(404, b"{\"error\":\"not found\"}".to_vec())
+                        }
+                    }
+                }
+                "/v1/ctrl/ops/shield/quarantine" => {
+                    let q: transport::QuarantineRequest =
+                        serde_json::from_slice(&req.body).unwrap();
+                    let rec = contracts::security_shield::QuarantinedPrincipal {
+                        principal_id: q.principal_id,
+                        reason: q.reason,
+                        incident_id: q.incident_id.unwrap_or_else(|| "inc-console-1".into()),
+                        worm_lock_id: q.worm_lock_id,
+                        quarantined_at_ms: 1_700_000_150_000,
+                        quarantined_by: q.quarantined_by.unwrap_or_else(|| "console".into()),
+                    };
+                    let mut g = shield.lock().unwrap();
+                    g.quarantined_principals
+                        .retain(|p| p.principal_id != rec.principal_id);
+                    g.quarantined_principals.push(rec.clone());
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&rec).unwrap())
+                }
+                "/v1/ctrl/ops/shield/unquarantine" => {
+                    let u: transport::UnquarantineRequest =
+                        serde_json::from_slice(&req.body).unwrap();
+                    let mut g = shield.lock().unwrap();
+                    if let Some(pos) = g
+                        .quarantined_principals
+                        .iter()
+                        .position(|p| p.principal_id == u.principal_id)
+                    {
+                        let principal = g.quarantined_principals.remove(pos);
+                        let reply = transport::UnquarantineReply {
+                            unquarantined: true,
+                            principal,
+                        };
+                        ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                    } else {
+                        ControllerHttpResponse::json(404, b"{\"error\":\"not found\"}".to_vec())
+                    }
                 }
                 other => ControllerHttpResponse::json(
                     404,
@@ -5965,6 +6071,170 @@ p, role:team-b, tables, *, team_b_*, allow
         .await
         .unwrap();
     assert_eq!(user_del_rag.status(), 200);
+
+    // 5g. Ransomware Shield Admin RBAC, WORM Seal/Restore & Live Authority Quarantine Enforcement.
+    // Non-admin User A cannot access admin shield status or mutate policy/quarantine (401).
+    let user_shield_get = client_a
+        .get(format!("{origin}/console/api/admin/shield/status"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(user_shield_get.status().as_u16(), 401 | 403));
+
+    let user_shield_quar = client_a
+        .post(format!("{origin}/console/api/admin/shield/quarantine"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "principal_id": principal_b,
+            "reason": "unauthorized"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(user_shield_quar.status().as_u16(), 401 | 403));
+
+    // Admin without CSRF is rejected on mutation (401).
+    let no_csrf_policy = admin_client
+        .post(format!("{origin}/console/api/admin/shield/policy"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .json(&contracts::security_shield::ShieldPolicy::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf_policy.status(), 401);
+
+    // Admin reads status, updates policy, seals WORM lock, and restores WORM lock.
+    let shield_status_1: contracts::security_shield::ShieldStatusReply = admin_client
+        .get(format!("{origin}/console/api/admin/shield/status"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(shield_status_1.policy.enabled);
+
+    let new_shield_policy = contracts::security_shield::ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.95,
+        min_burst_ops: 24,
+        min_burst_bytes: 512 * 1024,
+        window_secs: 20,
+        auto_worm_freeze: true,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 3600,
+    };
+    let pol_save = admin_client
+        .post(format!("{origin}/console/api/admin/shield/policy"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&new_shield_policy)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pol_save.status(), 200);
+
+    let worm_seal_resp = admin_client
+        .post(format!("{origin}/console/api/admin/shield/worm/seal"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "lock_id": "worm-console-42",
+            "scope": "bucket:bucket-a",
+            "snapshot_id": "snap-42",
+            "base_generation": 42,
+            "retain_secs": 3600,
+            "principal_id": principal_a,
+            "reason": "suspected ransomware burst"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(worm_seal_resp.status(), 200);
+
+    let worm_restore_resp = admin_client
+        .post(format!("{origin}/console/api/admin/shield/worm/restore"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "lock_id": "worm-console-42",
+            "target_scope": "bucket:bucket-a",
+            "target_generation": 42,
+            "reason": "verified clean restore"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(worm_restore_resp.status(), 200);
+
+    // Admin quarantines Tenant A -> local Authority ArcSwap immediately rejects Tenant A mutations with 403!
+    let quar_resp = admin_client
+        .post(format!("{origin}/console/api/admin/shield/quarantine"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "principal_id": principal_a,
+            "reason": "high-entropy overwrite burst",
+            "incident_id": "inc-console-1",
+            "worm_lock_id": "worm-console-42"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(quar_resp.status(), 200);
+
+    let blocked_sts = client_a
+        .post(format!("{origin}/console/api/user/sts/credentials"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "duration_secs": 900,
+            "scope": "s3"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_sts.status(), 403);
+    let blocked_msg = blocked_sts.text().await.unwrap();
+    assert!(blocked_msg.contains(contracts::QUARANTINED_PRINCIPAL_MESSAGE));
+
+    // Admin unquarantines Tenant A -> Authority allows Tenant A STS issuance again (200).
+    let unquar_resp = admin_client
+        .post(format!("{origin}/console/api/admin/shield/unquarantine"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "principal_id": principal_a
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unquar_resp.status(), 200);
+
+    let unblocked_sts = client_a
+        .post(format!("{origin}/console/api/user/sts/credentials"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "duration_secs": 900,
+            "scope": "s3"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unblocked_sts.status(), 200);
 
     idp_handle.abort();
     node.shutdown().await?;

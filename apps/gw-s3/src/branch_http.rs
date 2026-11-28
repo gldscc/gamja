@@ -444,6 +444,8 @@ pub(crate) async fn map_object_error(client: &mut TcpStream, err: Error) {
 
 pub(crate) async fn authorize_and_verify(
     authority: Option<&auth::Authority>,
+    quarantine: &auth::QuarantineSet,
+    writers: &crate::shield::RecentWriterTracker,
     static_credentials: &[s3::Credential],
     req: &RawHttpRequest,
     bucket: &str,
@@ -497,6 +499,7 @@ pub(crate) async fn authorize_and_verify(
                 "InvalidAccessKeyId",
                 "unknown access key".to_owned(),
             ))?;
+        let principal = session.credential.principal.clone();
         let (ak, tok) =
             verify_sigv4_signature(req, &session.credential.secret_key).map_err(|_| {
                 (
@@ -506,6 +509,19 @@ pub(crate) async fn authorize_and_verify(
                     "signature mismatch".to_owned(),
                 )
             })?;
+        if (quarantine.is_quarantined(&principal)
+            || quarantine.is_quarantined(&ak)
+            || auth.is_quarantined(&principal)
+            || auth.is_quarantined(&ak))
+            && (is_write || quarantine.block_reads() || auth.quarantine_blocks_reads())
+        {
+            return Err((
+                403,
+                "Forbidden",
+                "AccessDenied",
+                contracts::QUARANTINED_PRINCIPAL_MESSAGE.to_owned(),
+            ));
+        }
         let allowed = auth
             .authorize(&ak, tok.as_deref(), action, &resource)
             .await
@@ -519,6 +535,9 @@ pub(crate) async fn authorize_and_verify(
             })?;
         if !allowed {
             return Err((403, "Forbidden", "AccessDenied", "access denied".to_owned()));
+        }
+        if is_write && let Some(k) = key {
+            writers.record(bucket, k, &principal);
         }
         return Ok(());
     }
@@ -540,6 +559,14 @@ pub(crate) async fn authorize_and_verify(
             "signature mismatch".to_owned(),
         )
     })?;
+    if quarantine.is_quarantined(&grant.access_key) && (is_write || quarantine.block_reads()) {
+        return Err((
+            403,
+            "Forbidden",
+            "AccessDenied",
+            contracts::QUARANTINED_PRINCIPAL_MESSAGE.to_owned(),
+        ));
+    }
     let allowed = grant.buckets.iter().any(|b| b == bucket)
         && if is_write { grant.write } else { grant.read };
     if !allowed {
@@ -549,6 +576,9 @@ pub(crate) async fn authorize_and_verify(
             "AccessDenied",
             "bucket access denied".to_owned(),
         ));
+    }
+    if is_write && let Some(k) = key {
+        writers.record(bucket, k, &grant.access_key);
     }
     Ok(())
 }

@@ -63,6 +63,7 @@ pub(super) fn survey_online(
         if row
             .key()
             .starts_with(crate::branch::keys::BRANCH_PIN_PREFIX)
+            || row.key().starts_with(crate::backup::WORM_PIN_PREFIX)
         {
             add(&mut survey.branch_pins, 1)?;
         }
@@ -361,7 +362,12 @@ pub(super) fn select_candidates(
     if threshold_pct == 0 || limit == 0 {
         return Ok(Vec::new());
     }
-    let max_branch_pin = crate::branch::max_active_pin_generation(source)?;
+    let branch_pin = crate::branch::max_active_pin_generation(source)?;
+    let worm_pin = crate::backup::max_worm_pin_generation(source)?;
+    let max_branch_pin = match (branch_pin, worm_pin) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let mut best: BTreeMap<SegmentRef, CandidateSegment> = BTreeMap::new();
     let prefix = native::kind_prefix(native::LOCATOR);
     let mut rows = source.try_clone()?.export(Some(&prefix))?;

@@ -12,11 +12,16 @@ mod codec;
 mod events_hooks;
 mod ops_routes;
 mod projection_routes;
+mod shield_routes;
 pub mod user_routes;
 
 use crate::{
-    admin::authorize_admin_http, auth_ops::ConsoleAuthService, autopilot_proxy::AutopilotProxy,
-    config::ConsoleConfig, ops_proxy::OpsProxyService, user_ops::UserOpsService,
+    admin::{authorize_admin_http, shield::ConsoleShieldService},
+    auth_ops::ConsoleAuthService,
+    autopilot_proxy::AutopilotProxy,
+    config::ConsoleConfig,
+    ops_proxy::OpsProxyService,
+    user_ops::UserOpsService,
 };
 use auth::Authority;
 use bytes::Bytes;
@@ -96,6 +101,7 @@ pub async fn start_router(
     auth_ops: Arc<ConsoleAuthService>,
     autopilot: Arc<AutopilotProxy>,
     ops: Arc<OpsProxyService>,
+    shield: Arc<ConsoleShieldService>,
     user_ops: Arc<UserOpsService>,
     cfg: RouterConfig,
     drain_timeout: Duration,
@@ -114,6 +120,7 @@ pub async fn start_router(
         auth_ops,
         autopilot,
         ops,
+        shield,
         user_ops,
         cfg,
     });
@@ -175,6 +182,7 @@ pub(super) struct RouterState {
     pub(super) auth_ops: Arc<ConsoleAuthService>,
     pub(super) autopilot: Arc<AutopilotProxy>,
     pub(super) ops: Arc<OpsProxyService>,
+    pub(super) shield: Arc<ConsoleShieldService>,
     pub(super) user_ops: Arc<UserOpsService>,
     pub(super) cfg: RouterConfig,
 }
@@ -312,6 +320,16 @@ impl RouterState {
         } else if path.starts_with("/console/api/admin/auth/") {
             self.handle_admin_auth(is_get, is_post, is_put, &path, &body_bytes)
                 .await?
+        } else if path.starts_with("/console/api/admin/shield/") {
+            self.handle_admin_shield(
+                is_get,
+                is_post,
+                is_put,
+                &path,
+                &body_bytes,
+                &session.principal,
+            )
+            .await?
         } else if path.starts_with("/console/api/events/")
             || path == "/console/api/hooks"
             || path.starts_with("/console/api/hooks/")
@@ -372,6 +390,7 @@ fn is_wave2_route(path: &str) -> bool {
         || path == "/console/api/admin/autorag"
         || path.starts_with("/console/api/admin/autorag/")
         || path.starts_with("/console/api/admin/auth/")
+        || path.starts_with("/console/api/admin/shield/")
         || path == "/console/api/events/stream"
         || path == "/console/api/events/outbox"
         || path == "/console/api/hooks"

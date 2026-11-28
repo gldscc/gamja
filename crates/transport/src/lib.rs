@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod client;
 pub mod control;
 mod control_ops;
+pub mod control_shield;
 mod control_tables;
 pub mod gateway;
 pub mod metrics;
@@ -31,6 +32,10 @@ pub use control::{
     ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest,
     DescribeTableReply, DescribeTableRequest, ListTablesReply, ListTablesRequest,
     SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest,
+};
+pub use control_shield::{
+    DeleteWormRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
+    UnquarantineReply, UnquarantineRequest,
 };
 pub use gateway::{
     GatewayCliSpec, GatewayConfig, GatewayRuntime, bootstrap_gateway_async, bootstrap_gateway_sync,

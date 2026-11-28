@@ -56,6 +56,15 @@ pub(crate) enum RagBackend {
     },
 }
 
+pub(crate) enum ShieldBackend {
+    Local(Arc<Store>),
+    Console {
+        origin: String,
+        cookie: Option<String>,
+        csrf: Option<String>,
+    },
+}
+
 pub(crate) struct BackendFlags {
     pub config_path: Option<PathBuf>,
     pub image_path: Option<PathBuf>,
@@ -252,6 +261,42 @@ impl BackendFlags {
         Ok(RagBackend::Console {
             origin,
             prefix,
+            cookie,
+            csrf,
+        })
+    }
+
+    pub(crate) fn open_shield_backend(&self) -> Result<ShieldBackend> {
+        if let Some(img) = &self.image_path {
+            let group = Group::open(std::slice::from_ref(img))?;
+            let store = Arc::new(Store::new(group, Limits::default())?);
+            return Ok(ShieldBackend::Local(store));
+        }
+        if let Some(cfg_path) = &self.config_path {
+            let devices = read_devices_from_toml(cfg_path)?;
+            let group = Group::open(&devices)?;
+            let store = Arc::new(Store::new(group, Limits::default())?);
+            return Ok(ShieldBackend::Local(store));
+        }
+        let Some(console) = &self.console_url else {
+            return Err(Error::InvalidArgument(
+                "shield command requires --controller <url> --pki-dir <dir>, --console <url>, --config <storage.toml>, or --image <pool.img>",
+            ));
+        };
+        let origin = origin_of(console)?;
+        let mut cookie = self.cookie.clone();
+        let mut csrf = self.csrf.clone();
+        if cookie.is_none()
+            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_deref())
+        {
+            let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
+            cookie = sess.cookie;
+            if csrf.is_none() {
+                csrf = sess.csrf_token;
+            }
+        }
+        Ok(ShieldBackend::Console {
+            origin,
             cookie,
             csrf,
         })

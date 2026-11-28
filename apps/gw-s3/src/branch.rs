@@ -29,6 +29,8 @@ pub(crate) struct BranchProxyState {
     pub buckets: BTreeMap<String, DatasetId>,
     pub static_credentials: Vec<s3::Credential>,
     pub authority: Option<Arc<auth::Authority>>,
+    pub quarantine: Arc<auth::QuarantineSet>,
+    pub writers: Arc<crate::shield::RecentWriterTracker>,
     pub inner_s3_addr: SocketAddr,
 }
 
@@ -241,6 +243,8 @@ async fn handle_branched_request(
     };
     if let Err((status, reason, code, msg)) = authorize_and_verify(
         state.authority.as_deref(),
+        &state.quarantine,
+        &state.writers,
         &state.static_credentials,
         req,
         &bucket,

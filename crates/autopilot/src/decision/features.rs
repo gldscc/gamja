@@ -22,6 +22,18 @@ pub struct ClusterFeatureVector {
     pub group_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby_replica_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub observed_ratio_pct: u32,
+    #[serde(default)]
+    pub pre_infection_generation: u64,
+    #[serde(default)]
+    pub burst_ops: u32,
+    #[serde(default)]
+    pub burst_bytes: u64,
 }
 
 impl ClusterFeatureVector {
@@ -116,6 +128,24 @@ impl ClusterFeatureVector {
         }
         if self.standby_replica_id.is_none() {
             self.standby_replica_id = read_str(obj, &["standby_replica_id", "target_replica_id"]);
+        }
+        if self.principal_id.is_none() {
+            self.principal_id = read_str(obj, &["principal_id", "principal"]);
+        }
+        if self.bucket.is_none() {
+            self.bucket = read_str(obj, &["bucket", "scope", "target_scope"]);
+        }
+        if let Some(v) = read_u32(obj, &["observed_ratio_pct"]) {
+            self.observed_ratio_pct = self.observed_ratio_pct.max(v.min(100));
+        }
+        if let Some(v) = read_u64(obj, &["pre_infection_generation", "base_generation"]) {
+            self.pre_infection_generation = self.pre_infection_generation.max(v);
+        }
+        if let Some(v) = read_u32(obj, &["burst_ops"]) {
+            self.burst_ops = self.burst_ops.max(v);
+        }
+        if let Some(v) = read_u64(obj, &["burst_bytes"]) {
+            self.burst_bytes = self.burst_bytes.max(v);
         }
 
         self.merge_disk_and_mem_ratios(obj);

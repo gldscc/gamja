@@ -212,7 +212,7 @@ fn visit_overlay_receipts(
     Ok(())
 }
 
-fn visit_pinned_base_stages(
+pub(crate) fn visit_pinned_base_stages(
     source: &Snapshot,
     max_pin_gen: u64,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,

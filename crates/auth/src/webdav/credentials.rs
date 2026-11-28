@@ -35,7 +35,8 @@ impl Authority {
         principal: Principal,
         until: u64,
     ) -> Result<Credential> {
-        self.principal_access(&principal).await?;
+        let access = self.principal_access(&principal).await?;
+        self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
         let now = crate::now()?;
         let expires = until.min(now + self.config.credential_max_ttl.as_secs());
         if expires <= now {

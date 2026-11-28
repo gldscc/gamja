@@ -291,7 +291,12 @@ pub(super) fn candidate(
         .get(CURSOR)?
         .map(|value| volume::Address::decode(&value))
         .transpose()?;
-    let max_branch_pin = crate::branch::max_active_pin_generation(source)?;
+    let branch_pin = crate::branch::max_active_pin_generation(source)?;
+    let worm_pin = crate::backup::max_worm_pin_generation(source)?;
+    let max_branch_pin = match (branch_pin, worm_pin) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let prefix = native::kind_prefix(native::LOCATOR);
     let mut rows = source.try_clone()?.export(Some(&prefix))?;
     let mut wrapped = None;

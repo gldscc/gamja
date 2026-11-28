@@ -3,6 +3,7 @@
 
 pub mod ask_confirm;
 pub mod backend;
+mod backend_shield;
 pub mod config;
 pub mod dto;
 pub mod server;

@@ -8,6 +8,8 @@ mod branch_runtime;
 mod ops_telemetry_zeroknob;
 #[path = "integration/shared_approval.rs"]
 mod shared_approval;
+#[path = "integration/shield_runtime.rs"]
+mod shield_runtime;
 #[path = "integration/table_hybrid_runtime.rs"]
 mod table_hybrid_runtime;
 #[path = "integration/table_vector_runtime.rs"]

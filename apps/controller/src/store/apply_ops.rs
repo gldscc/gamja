@@ -72,6 +72,9 @@ pub(super) fn apply_record_outbox_event(
         ));
     }
     let mut delta = SnapshotDelta::default();
+    if event.event_type == contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE {
+        super::apply_shield::increment_suspected_alerts_in_tx(tx, &mut delta)?;
+    }
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, event, created_at_ms)?;
     meta.revision = meta.revision.saturating_add(1);
     Ok((

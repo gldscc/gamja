@@ -13,6 +13,10 @@ use crate::store::{
     },
     apply_branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
     apply_projections::OPS_PROJECTION_PREFIX,
+    apply_shield::{
+        OPS_QUARANTINE_PREFIX, OPS_SHIELD_ALERTS_TOTAL_KEY, OPS_SHIELD_POLICY_KEY,
+        OPS_WORM_LOCK_PREFIX,
+    },
     catchup::CatchupLog,
     commands::{RaftMeta, StoredExternalAuthConfig, StoredHookConfig},
 };
@@ -22,6 +26,7 @@ use contracts::{
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+    security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, TableSchema},
     unified_view::ProjectionRef,
 };
@@ -206,6 +211,25 @@ pub(in crate::store) fn build_snapshot_from_db(
     let mut autorag_policies = BTreeMap::new();
     let mut autorag_stats = BTreeMap::new();
     let mut autorag_dlq = BTreeMap::new();
+    let mut worm_locks = BTreeMap::new();
+    let mut quarantined_principals = BTreeMap::new();
+    let shield_policy = ops_tbl
+        .get(OPS_SHIELD_POLICY_KEY)?
+        .map(|val| {
+            serde_json::from_slice::<ShieldPolicy>(val.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state shield_policy record".into()))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let shield_suspected_alerts_total = ops_tbl
+        .get(OPS_SHIELD_ALERTS_TOTAL_KEY)?
+        .map(|val| {
+            serde_json::from_slice::<u64>(val.value()).map_err(|_| {
+                Error::Corruption("corrupt ops_state shield_alerts_total record".into())
+            })
+        })
+        .transpose()?
+        .unwrap_or(0);
     for row in ops_tbl.iter()? {
         let (k, v) = row?;
         let key_bytes = k.value();
@@ -234,6 +258,16 @@ pub(in crate::store) fn build_snapshot_from_db(
                 .map_err(|_| Error::Corruption("corrupt ops_state autorag dlq record".into()))?;
             let id: Arc<str> = Arc::from(autorag_dlq_storage_id(&rec.policy_id, &rec.entry_id));
             autorag_dlq.insert(id, Arc::new(rec));
+        } else if key_bytes.starts_with(OPS_WORM_LOCK_PREFIX) {
+            let rec: WormLockRecord = serde_json::from_slice(v.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state worm_lock record".into()))?;
+            let id: Arc<str> = Arc::from(rec.lock_id.as_str());
+            worm_locks.insert(id, Arc::new(rec));
+        } else if key_bytes.starts_with(OPS_QUARANTINE_PREFIX) {
+            let rec: QuarantinedPrincipal = serde_json::from_slice(v.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state quarantine record".into()))?;
+            let id: Arc<str> = Arc::from(rec.principal_id.as_str());
+            quarantined_principals.insert(id, Arc::new(rec));
         } else if let Some((ts, _)) = decode_branch_ts_ops_key(key_bytes)
             && let Ok(gen_bytes) = <[u8; 8]>::try_from(v.value())
         {
@@ -277,6 +311,10 @@ pub(in crate::store) fn build_snapshot_from_db(
         autorag_policies: Arc::new(autorag_policies),
         autorag_stats: Arc::new(autorag_stats),
         autorag_dlq: Arc::new(autorag_dlq),
+        shield_policy: Arc::new(shield_policy),
+        worm_locks: Arc::new(worm_locks),
+        quarantined_principals: Arc::new(quarantined_principals),
+        shield_suspected_alerts_total,
     };
     snapshot.rebuild_join_token_summaries();
     snapshot.rebuild_agent_projections();

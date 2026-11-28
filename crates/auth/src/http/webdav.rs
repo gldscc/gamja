@@ -35,6 +35,12 @@ impl Authority {
         match result {
             Ok(response) => response,
             Err(error) => {
+                if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
+                    return storage::transfer::boxed(text(
+                        403,
+                        contracts::QUARANTINED_PRINCIPAL_MESSAGE,
+                    ));
+                }
                 let status = match error {
                     Error::Unauthorized => 401,
                     Error::NotFound => 404,
@@ -140,6 +146,15 @@ impl Authority {
             };
             self.session_access(&cookie, csrf).await?
         };
+        let is_write = !matches!(
+            request.method().as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "PROPFIND"
+        );
+        if is_write {
+            self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
+        } else {
+            self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
+        }
         let owner = access.upload_owner.clone();
         service
             .handle(

@@ -220,6 +220,11 @@ impl BranchStore {
     /// Delete a branch, removing its pin and all `\x82br/<id>\0*` overlay keys.
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
+        let snap_check = self.store.snapshot()?;
+        if crate::backup::is_branch_worm_locked(&snap_check, req.branch_id.as_str())? {
+            return Err(Error::Unauthorized);
+        }
+        drop(snap_check);
         let branch_ref = self.get_branch(&req.branch_id)?;
         let active_branches = self.list_branches(None)?;
         for other in &active_branches {

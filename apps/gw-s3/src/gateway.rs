@@ -6,8 +6,10 @@ use crate::{
         AUTO_RAG_STATE_NS, DEFAULT_OUTBOX_CAPACITY, OutboxObjectService, OutboxSink,
         S3OutboxEmitter, S3OutboxStatsSnapshot, StateStoreOutboxSink,
     },
+    shield::{GatewayShieldDetector, RecentWriterTracker},
+    shield_auth::{GatewayCredentialProvider, sync_quarantine_from_agent},
 };
-use contracts::{ObjectService, events::CloudEvent};
+use contracts::{ObjectService, events::CloudEvent, security_shield::QuarantinedPrincipal};
 use model::{DatasetId, Error, Result};
 use std::{
     collections::BTreeMap,
@@ -28,52 +30,6 @@ use transport::{
     shutdown_bootstrap_and_metrics_async, start_gateway_metrics,
 };
 
-struct AuthorityCredentials(Arc<auth::Authority>);
-
-#[async_trait::async_trait]
-impl s3::CredentialProvider for AuthorityCredentials {
-    async fn request_credential(&self, access: &str) -> Result<Option<s3::RequestCredential>> {
-        let mut session = self
-            .0
-            .signing_session(access)
-            .await?
-            .ok_or(Error::NotFound)?;
-        let credential = &mut session.credential;
-        Ok(Some(s3::RequestCredential {
-            credential: s3::SigningCredential {
-                secret_key: std::mem::take(&mut credential.secret_key),
-                session_token: credential.session_token.take(),
-                expires_at: credential.expires_at,
-                principal: std::mem::take(&mut credential.principal),
-            },
-            policy: Box::new(move |action, resource| session.allows(action, resource)),
-        }))
-    }
-
-    async fn lookup(&self, access: &str) -> Result<Option<s3::SigningCredential>> {
-        Ok(self
-            .0
-            .lookup(access)
-            .await?
-            .map(|credential| s3::SigningCredential {
-                secret_key: credential.secret_key,
-                session_token: credential.session_token,
-                expires_at: credential.expires_at,
-                principal: credential.principal,
-            }))
-    }
-
-    async fn authorize(
-        &self,
-        access: &str,
-        token: Option<&str>,
-        action: &str,
-        resource: &str,
-    ) -> Result<bool> {
-        self.0.authorize(access, token, action, resource).await
-    }
-}
-
 /// Running stateless `gamja-gw-s3` server handle.
 pub struct S3GatewayNode {
     s3_addr: SocketAddr,
@@ -83,8 +39,11 @@ pub struct S3GatewayNode {
     stop: watch::Sender<bool>,
     exited: Option<oneshot::Receiver<()>>,
     task: Option<JoinHandle<Result<()>>>,
+    sync_task: Option<JoinHandle<()>>,
     gateway: Option<s3::Gateway>,
     authority: Option<Arc<auth::Authority>>,
+    quarantine: Arc<auth::QuarantineSet>,
+    shield: Arc<GatewayShieldDetector>,
     outbox: Arc<S3OutboxEmitter>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -123,8 +82,13 @@ impl S3GatewayNode {
             Some(catalog.clone()),
             outbox_sink,
         );
-        let outbox_objects: Arc<dyn ObjectService> =
-            Arc::new(OutboxObjectService::new(raw_objects, Arc::clone(&outbox)));
+        let shield = Arc::new(GatewayShieldDetector::with_defaults());
+        let quarantine = Arc::new(auth::QuarantineSet::new());
+        let writers = Arc::new(RecentWriterTracker::default());
+        let outbox_objects: Arc<dyn ObjectService> = Arc::new(
+            OutboxObjectService::new(raw_objects, Arc::clone(&outbox))
+                .with_shield(Arc::clone(&shield), Arc::clone(&writers)),
+        );
         let objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
             node::Owner::new(outbox_objects),
         )));
@@ -177,9 +141,12 @@ impl S3GatewayNode {
                 write: c.write,
             })
             .collect();
-        if let Some(auth) = &authority {
-            s3_cfg.credential_provider = Some(Arc::new(AuthorityCredentials(auth.clone())));
-        }
+        s3_cfg.credential_provider = Some(Arc::new(GatewayCredentialProvider {
+            authority: authority.clone(),
+            static_credentials: s3_cfg.credentials.clone(),
+            quarantine: Arc::clone(&quarantine),
+            writers: Arc::clone(&writers),
+        }));
         s3_cfg.max_connections = config.max_connections;
         s3_cfg.max_active_requests = config.max_active_requests;
         s3_cfg.storage_workers = config.storage_workers;
@@ -220,7 +187,32 @@ impl S3GatewayNode {
             buckets: buckets_clone,
             static_credentials: static_creds_clone,
             authority: authority.clone(),
+            quarantine: Arc::clone(&quarantine),
+            writers,
             inner_s3_addr,
+        });
+        let mut sync_stopping = stop.subscribe();
+        let sync_pool = pool.clone();
+        let sync_quarantine = Arc::clone(&quarantine);
+        let sync_auth = authority.clone();
+        let sync_task = tokio::spawn(async move {
+            loop {
+                let p = sync_pool.clone();
+                let q = Arc::clone(&sync_quarantine);
+                let a = sync_auth.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = sync_quarantine_from_agent(&p, &q, a.as_deref());
+                })
+                .await;
+                tokio::select! {
+                    _ = sync_stopping.changed() => {
+                        if *sync_stopping.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
         });
         let task = tokio::spawn(async move {
             let res =
@@ -242,8 +234,11 @@ impl S3GatewayNode {
             stop,
             exited: Some(exited),
             task: Some(task),
+            sync_task: Some(sync_task),
             gateway: Some(gateway),
             authority,
+            quarantine,
+            shield,
             outbox,
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -268,6 +263,62 @@ impl S3GatewayNode {
 
     pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<CloudEvent> {
         self.outbox.subscribe()
+    }
+
+    pub fn shield(&self) -> &Arc<GatewayShieldDetector> {
+        &self.shield
+    }
+
+    pub fn quarantine_set(&self) -> &Arc<auth::QuarantineSet> {
+        &self.quarantine
+    }
+
+    pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
+        self.authority.as_ref()
+    }
+
+    pub fn quarantine_principal(&self, record: QuarantinedPrincipal) -> Result<()> {
+        self.quarantine.quarantine(record.clone())?;
+        if let Some(auth) = &self.authority {
+            auth.quarantine_principal(record)?;
+        }
+        Ok(())
+    }
+
+    pub fn unquarantine_principal(&self, principal_id: &str) -> Option<QuarantinedPrincipal> {
+        let local = self.quarantine.unquarantine(principal_id);
+        let auth = self
+            .authority
+            .as_ref()
+            .and_then(|a| a.unquarantine_principal(principal_id));
+        local.or(auth)
+    }
+
+    pub fn replace_quarantine_list(&self, records: Vec<QuarantinedPrincipal>) -> Result<()> {
+        self.quarantine.replace_list(records.clone())?;
+        if let Some(auth) = &self.authority {
+            auth.replace_quarantine_list(records)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_quarantined(&self, principal_id: &str) -> bool {
+        self.quarantine.is_quarantined(principal_id)
+            || self
+                .authority
+                .as_ref()
+                .is_some_and(|a| a.is_quarantined(principal_id))
+    }
+
+    pub fn sync_quarantine_now(&self) -> Result<()> {
+        let Some(boot) = &self.bootstrap else {
+            return Ok(());
+        };
+        sync_quarantine_from_agent(
+            boot.agent_pool(),
+            &self.quarantine,
+            self.authority.as_deref(),
+        )
     }
 
     pub(crate) fn exit_future(
@@ -301,6 +352,9 @@ impl S3GatewayNode {
             metrics.set_ready(false);
         }
         let _ = self.stop.send(true);
+        if let Some(mut sync_task) = self.sync_task.take() {
+            let _ = tokio::time::timeout(remaining_drain(deadline), &mut sync_task).await;
+        }
 
         if let Some(mut task) = self.task.take() {
             match tokio::time::timeout(remaining_drain(deadline), &mut task).await {

@@ -4,17 +4,17 @@ use super::{
     telemetry_engine::AgentTelemetryEngine,
     tree::{HeartbeatTarget, TreeSyncState},
 };
-use crate::{catalog::Catalog, lifecycle::ReplicationCluster};
+use crate::{AgentConfig, catalog::Catalog, lifecycle::ReplicationCluster};
 use contracts::{
     agent::{AgentAdmin, MaintenanceKind, OnlineGcRequest},
     containers::{Directory, Kind as ContainerKind},
     controller::{DiscoverRequest, WatchTopologyDeltaRequest},
 };
-use model::DatasetId;
+use model::{DatasetId, Result};
 use pool::BitRotScrubber;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use transport::{
-    ControllerClient, ShutdownSignal,
+    ControllerClient, ShutdownSignal, TaskSupervisor,
     control::{GroupPromotionResult, PromotionAuditRequest},
     pki::unix_now_ms,
 };
@@ -254,4 +254,41 @@ pub(super) fn telemetry_loop(
             eprintln!("gamja-agent: background P2 telemetry sampling skipped: {err}");
         }
     }
+}
+
+pub(super) fn spawn_controller_loops(
+    ctrl: ControllerClient,
+    admin: &Arc<AgentAdminService>,
+    tree_state: &Arc<TreeSyncState>,
+    replication: &Option<Arc<ReplicationCluster>>,
+    workers: &TaskSupervisor,
+    heartbeat_wake: ShutdownSignal,
+    config: &AgentConfig,
+) -> Result<()> {
+    let hb_admin = admin.clone();
+    let hb_tree = tree_state.clone();
+    let interval = Duration::from_millis(config.heartbeat_interval_ms);
+    if let Ok(reply) = ctrl.discover(&DiscoverRequest {
+        since_revision: 0,
+        wait_timeout_ms: 0,
+    }) {
+        hb_tree.sync_from_agents(&reply.agents);
+    }
+    if let Ok(status) = hb_admin.status() {
+        let req = hb_admin.build_heartbeat_request(status);
+        let _ = ctrl.heartbeat(&req);
+    }
+    let epoch_ctrl = ctrl.clone();
+    let epoch_admin = admin.clone();
+    let epoch_tree = tree_state.clone();
+    let epoch_repl = replication.clone();
+    workers.spawn("gamja-agent-epoch", move |signal| {
+        epoch_watch_loop(epoch_ctrl, epoch_admin, epoch_tree, epoch_repl, signal);
+        Ok(())
+    })?;
+    workers.spawn_with_signal("gamja-agent-hb", heartbeat_wake, move |signal| {
+        heartbeat_loop(ctrl, hb_admin, hb_tree, signal, interval);
+        Ok(())
+    })?;
+    Ok(())
 }

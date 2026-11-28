@@ -2,6 +2,7 @@
 
 mod files_port;
 
+use crate::shield::NfsQuarantineSet;
 use contracts::{
     files::FilesPort,
     routing::ShardId,
@@ -78,10 +79,15 @@ struct ProjectionExportsState {
     ctx: ProjectionMountContext,
     slots: Mutex<SlotTable>,
     read_only: bool,
+    quarantine: Arc<NfsQuarantineSet>,
 }
 
 impl ProjectionExportsState {
-    fn new(ctx: ProjectionMountContext, read_only: bool) -> Self {
+    fn new(
+        ctx: ProjectionMountContext,
+        read_only: bool,
+        quarantine: Arc<NfsQuarantineSet>,
+    ) -> Self {
         Self {
             ctx,
             slots: Mutex::new(SlotTable {
@@ -90,6 +96,7 @@ impl ProjectionExportsState {
                 by_shard: BTreeMap::new(),
             }),
             read_only,
+            quarantine,
         }
     }
 
@@ -109,6 +116,7 @@ impl ProjectionExportsState {
             id.clone(),
             principal.to_owned(),
             roles.to_vec(),
+            Arc::clone(&self.quarantine),
         )) as Arc<dyn FilesPort>;
         let export = Arc::new(RemoteExport::new(port)?);
         table.by_id.insert(id.clone(), (shard, Arc::clone(&export)));
@@ -154,11 +162,26 @@ impl UnifiedExports {
         projections: Option<ProjectionMountContext>,
         read_only: bool,
     ) -> ModelResult<Self> {
+        Self::new_with_quarantine(
+            base,
+            projections,
+            read_only,
+            Arc::new(NfsQuarantineSet::default()),
+        )
+    }
+
+    pub fn new_with_quarantine(
+        base: RemoteExports,
+        projections: Option<ProjectionMountContext>,
+        read_only: bool,
+        quarantine: Arc<NfsQuarantineSet>,
+    ) -> ModelResult<Self> {
         let proj_dir_inode = InodeAddress::encode(ShardId(PROJ_ROOT_SHARD), EXPORT_ROOT)
             .map_err(|_| Error::InvalidArgument("invalid projection root inode"))?;
         Ok(Self {
             base,
-            projections: projections.map(|ctx| ProjectionExportsState::new(ctx, read_only)),
+            projections: projections
+                .map(|ctx| ProjectionExportsState::new(ctx, read_only, quarantine)),
             proj_dir_inode,
         })
     }

@@ -4,14 +4,15 @@
 use crate::{
     config::NfsGatewayConfig,
     projection::{ProjectionMountContext, UnifiedExports},
+    shield::{NfsQuarantineSet, sync_quarantine_from_agent},
 };
-use contracts::files::FilesPort;
+use contracts::{files::FilesPort, security_shield::QuarantinedPrincipal};
 use model::{DatasetId, Error, Result};
 use nfs::remote::RemoteMountRouter;
 use std::{
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -27,6 +28,9 @@ pub struct NfsGatewayNode {
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
+    quarantine: Arc<NfsQuarantineSet>,
+    sync_stop: Arc<(Mutex<bool>, Condvar)>,
+    sync_thread: Option<std::thread::JoinHandle<()>>,
     server: Option<nfs::RunningServer>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -72,10 +76,12 @@ impl NfsGatewayNode {
                 Ok(Arc::new(pool_for_shares.pooled_files(Some(dataset))) as Arc<dyn FilesPort>)
             }),
         )?;
-        let exports = Arc::new(UnifiedExports::new(
+        let quarantine = Arc::new(NfsQuarantineSet::default());
+        let exports = Arc::new(UnifiedExports::new_with_quarantine(
             base_exports,
             projections,
             config.read_only,
+            Arc::clone(&quarantine),
         )?);
 
         let state_ns = format!("nfs-{}", config.state_dataset);
@@ -105,13 +111,39 @@ impl NfsGatewayNode {
 
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
+            start_gateway_metrics(config.metrics_bind, ready.clone(), pool.clone())?;
+
+        let sync_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let sync_stop_bg = Arc::clone(&sync_stop);
+        let sync_q_bg = Arc::clone(&quarantine);
+        let sync_thread = std::thread::Builder::new()
+            .name("gw-nfs-shield-sync".into())
+            .spawn(move || {
+                loop {
+                    let _ = sync_quarantine_from_agent(&pool, &sync_q_bg);
+                    let guard = sync_stop_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = sync_stop_bg
+                        .1
+                        .wait_timeout(guard, Duration::from_secs(2))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                }
+            })
+            .ok();
 
         Ok(Self {
             nfs_addr,
             metrics_addr,
             drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
             ready,
+            quarantine,
+            sync_stop,
+            sync_thread,
             server: Some(server),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -124,6 +156,37 @@ impl NfsGatewayNode {
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics_addr
+    }
+
+    pub fn quarantine_set(&self) -> &Arc<NfsQuarantineSet> {
+        &self.quarantine
+    }
+
+    pub fn quarantine_principal(&self, record: QuarantinedPrincipal) -> Result<()> {
+        self.quarantine.quarantine(record)
+    }
+
+    pub fn unquarantine_principal(&self, principal_id: &str) -> Option<QuarantinedPrincipal> {
+        self.quarantine.unquarantine(principal_id)
+    }
+
+    pub fn replace_quarantine_list(&self, records: Vec<QuarantinedPrincipal>) -> Result<()> {
+        self.quarantine.replace_list(records)
+    }
+
+    pub fn is_quarantined(&self, principal_id: &str) -> bool {
+        self.quarantine.is_quarantined(principal_id)
+    }
+
+    pub fn list_quarantined(&self) -> Vec<QuarantinedPrincipal> {
+        self.quarantine.list()
+    }
+
+    pub fn sync_quarantine_now(&self) -> Result<()> {
+        let Some(boot) = &self.bootstrap else {
+            return Ok(());
+        };
+        sync_quarantine_from_agent(boot.agent_pool(), &self.quarantine)
     }
 
     /// Graceful drain without handoff freeze.
@@ -143,6 +206,14 @@ impl NfsGatewayNode {
         self.ready.store(false, Ordering::Release);
         if let Some(metrics) = &self.metrics {
             metrics.set_ready(false);
+        }
+        {
+            let mut guard = self.sync_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            self.sync_stop.1.notify_all();
+        }
+        if let Some(handle) = self.sync_thread.take() {
+            let _ = handle.join();
         }
         if let Some(server) = self.server.take() {
             if freeze {

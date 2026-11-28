@@ -92,6 +92,7 @@ impl Authority {
             port: port.clone(),
         };
         if request.uri().path() == "/console/api/user/registry/command" {
+            self.check_write_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
             let c = body_json::<Command>(request).await?;
             if c.repository.len() > 255 {
                 return Err(Error::InvalidArgument("repository too long"));
@@ -127,6 +128,7 @@ impl Authority {
             }
             return json(&serde_json::json!({"ok":true}));
         }
+        self.check_read_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
         let q = body_json::<Query>(request).await?;
         if q.prefix.len() > 255
             || q.repository.as_ref().is_some_and(|s| s.len() > 255)

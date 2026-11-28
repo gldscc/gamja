@@ -1,5 +1,8 @@
 //! Read-only + bounded operational `ClusterBackend` over `transport::ControllerClient`.
 
+use crate::backend_shield::{
+    quarantine_principal_blocking, restore_worm_snapshot_blocking, seal_worm_snapshot_blocking,
+};
 use autopilot::{
     BoxFuture, ClusterBackend, MaintenanceConflictGuard, MaintenanceKind as AutopilotMaintKind,
     MaintenanceMarker, Tier0Tool, Tier1Action, Tier2Action, unix_now_ms,
@@ -209,6 +212,51 @@ impl ClusterBackend for AutopilotControllerBackend {
             .map_err(|_| "autopilot tier2 worker failed".to_owned())?
         })
     }
+
+    fn seal_worm_snapshot<'a>(
+        &'a self,
+        action: &'a Tier1Action,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let controller = self.controller.clone();
+            let action = action.clone();
+            tokio::task::spawn_blocking(move || {
+                seal_worm_snapshot_blocking(controller.as_ref(), &action)
+            })
+            .await
+            .map_err(|_| "autopilot seal_worm_snapshot worker failed".to_owned())?
+        })
+    }
+
+    fn quarantine_principal<'a>(
+        &'a self,
+        action: &'a Tier1Action,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let controller = self.controller.clone();
+            let action = action.clone();
+            tokio::task::spawn_blocking(move || {
+                quarantine_principal_blocking(controller.as_ref(), &action)
+            })
+            .await
+            .map_err(|_| "autopilot quarantine_principal worker failed".to_owned())?
+        })
+    }
+
+    fn restore_worm_snapshot<'a>(
+        &'a self,
+        action: &'a Tier2Action,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let controller = self.controller.clone();
+            let action = action.clone();
+            tokio::task::spawn_blocking(move || {
+                restore_worm_snapshot_blocking(controller.as_ref(), &action)
+            })
+            .await
+            .map_err(|_| "autopilot restore_worm_snapshot worker failed".to_owned())?
+        })
+    }
 }
 
 fn execute_tier0_blocking(
@@ -372,7 +420,9 @@ fn execute_tier1_blocking(
             Tier1Action::AdjustScrubIops { node_id, .. } => Some(node_id.as_str()),
             Tier1Action::SetRebalanceThrottle { target, .. } => Some(target.as_str()),
             Tier1Action::PromoteHealthyStandby { .. }
-            | Tier1Action::AcknowledgeResolvedAlert { .. } => None,
+            | Tier1Action::AcknowledgeResolvedAlert { .. }
+            | Tier1Action::SealWormSnapshot { .. }
+            | Tier1Action::QuarantinePrincipal { .. } => None,
         };
         if let Some(conflict) = find_maintenance_conflict(&snap, target_node) {
             return Err(format!(
@@ -414,6 +464,10 @@ fn execute_tier1_blocking(
             "incident_id": incident_id,
             "reason": reason,
         })),
+        Tier1Action::SealWormSnapshot { .. } => seal_worm_snapshot_blocking(controller, action),
+        Tier1Action::QuarantinePrincipal { .. } => {
+            quarantine_principal_blocking(controller, action)
+        }
     }
 }
 
@@ -484,6 +538,9 @@ fn execute_tier2_blocking(
                 "policy": policy,
                 "reason": reason,
             }))
+        }
+        Tier2Action::RestoreWormSnapshot { .. } => {
+            restore_worm_snapshot_blocking(controller, action)
         }
         _ => Ok(serde_json::json!({
             "executed": true,

@@ -17,6 +17,8 @@ pub const MAX_SCRUB_IOPS: u32 = 50_000;
 pub const MIN_REBALANCE_MBPS: u32 = 10;
 /// Maximum allowed rebalance throttle (MB/s).
 pub const MAX_REBALANCE_MBPS: u32 = 1_000;
+/// Default WORM retention seconds for autonomous ransomware freeze (24h).
+pub const DEFAULT_WORM_RETAIN_SECS: u64 = 86_400;
 
 /// Strict 3-tier execution policy enforced in Rust before any action executes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -98,6 +100,21 @@ pub enum Tier1Action {
         incident_id: String,
         reason: String,
     },
+    SealWormSnapshot {
+        scope: String,
+        snapshot_id: String,
+        base_generation: u64,
+        retain_secs: u64,
+        principal_id: String,
+        reason: String,
+    },
+    QuarantinePrincipal {
+        principal_id: String,
+        incident_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worm_lock_id: Option<String>,
+        reason: String,
+    },
 }
 
 impl Tier1Action {
@@ -107,11 +124,20 @@ impl Tier1Action {
             Self::SetRebalanceThrottle { .. } => "SetRebalanceThrottle",
             Self::PromoteHealthyStandby { .. } => "PromoteHealthyStandby",
             Self::AcknowledgeResolvedAlert { .. } => "AcknowledgeResolvedAlert",
+            Self::SealWormSnapshot { .. } => "SealWormSnapshot",
+            Self::QuarantinePrincipal { .. } => "QuarantinePrincipal",
         }
     }
 
     pub const fn is_mutating_cluster_op(&self) -> bool {
         !matches!(self, Self::AcknowledgeResolvedAlert { .. })
+    }
+
+    pub const fn is_security_containment(&self) -> bool {
+        matches!(
+            self,
+            Self::SealWormSnapshot { .. } | Self::QuarantinePrincipal { .. }
+        )
     }
 
     pub fn validate_bounds(&self) -> Result<(), String> {
@@ -157,6 +183,43 @@ impl Tier1Action {
                     );
                 }
             }
+            Self::SealWormSnapshot {
+                scope,
+                snapshot_id,
+                retain_secs,
+                principal_id,
+                ..
+            } => {
+                if scope.trim().is_empty()
+                    || snapshot_id.trim().is_empty()
+                    || principal_id.trim().is_empty()
+                {
+                    return Err(
+                        "SealWormSnapshot requires non-empty scope, snapshot_id, and principal_id"
+                            .to_owned(),
+                    );
+                }
+                if *retain_secs == 0
+                    || *retain_secs > contracts::security_shield::MAX_WORM_RETAIN_SECS
+                {
+                    return Err(format!(
+                        "SealWormSnapshot retain_secs {retain_secs} out of bounds 1..={}",
+                        contracts::security_shield::MAX_WORM_RETAIN_SECS
+                    ));
+                }
+            }
+            Self::QuarantinePrincipal {
+                principal_id,
+                incident_id,
+                ..
+            } => {
+                if principal_id.trim().is_empty() || incident_id.trim().is_empty() {
+                    return Err(
+                        "QuarantinePrincipal requires non-empty principal_id and incident_id"
+                            .to_owned(),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -191,6 +254,12 @@ pub enum Tier2Action {
         target_version: String,
         reason: String,
     },
+    RestoreWormSnapshot {
+        lock_id: String,
+        target_scope: String,
+        target_generation: u64,
+        reason: String,
+    },
     UnrecognizedAction {
         raw_name: String,
         raw_args: serde_json::Value,
@@ -206,6 +275,7 @@ impl Tier2Action {
             Self::ChangeErasurePolicy { .. } => "ChangeErasurePolicy",
             Self::DrainRack { .. } => "DrainRack",
             Self::UpgradeCommit { .. } => "UpgradeCommit",
+            Self::RestoreWormSnapshot { .. } => "RestoreWormSnapshot",
             Self::UnrecognizedAction { raw_name, .. } => raw_name.as_str(),
         }
     }
@@ -234,6 +304,14 @@ impl Tier2Action {
             Self::UpgradeCommit { target_version, .. } => {
                 format!("Irreversible cluster feature-gate commit to '{target_version}'")
             }
+            Self::RestoreWormSnapshot {
+                lock_id,
+                target_scope,
+                target_generation,
+                ..
+            } => format!(
+                "Rollback '{target_scope}' to pre-infection WORM lock '{lock_id}' (generation {target_generation})"
+            ),
             Self::UnrecognizedAction { raw_name, .. } => {
                 format!("Unrecognized/malformed action '{raw_name}' escalated fail-closed")
             }
@@ -260,6 +338,11 @@ impl Tier2Action {
             Self::UpgradeCommit { .. } => {
                 "Feature-gate commit is one-way; restore control-plane snapshot if required"
                     .to_owned()
+            }
+            Self::RestoreWormSnapshot { lock_id, .. } => {
+                format!(
+                    "Take a safety snapshot of current state before restoring WORM lock '{lock_id}'"
+                )
             }
             Self::UnrecognizedAction { .. } => {
                 "Inspect raw tool call parameters and reject if unexpected".to_owned()
@@ -403,6 +486,26 @@ fn try_parse_tier1(norm: &str, args: &serde_json::Value) -> Option<Tier1Action> 
             incident_id: req_str(args, "incident_id")?,
             reason: opt_str(args, "reason").unwrap_or_default(),
         }),
+        "seal_worm_snapshot" => Some(Tier1Action::SealWormSnapshot {
+            scope: req_str(args, "scope")?,
+            snapshot_id: req_str(args, "snapshot_id")?,
+            base_generation: args
+                .get("base_generation")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            retain_secs: args
+                .get("retain_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(DEFAULT_WORM_RETAIN_SECS),
+            principal_id: req_str(args, "principal_id")?,
+            reason: opt_str(args, "reason").unwrap_or_else(|| "ransomware suspected".to_owned()),
+        }),
+        "quarantine_principal" => Some(Tier1Action::QuarantinePrincipal {
+            principal_id: req_str(args, "principal_id")?,
+            incident_id: req_str(args, "incident_id")?,
+            worm_lock_id: opt_str(args, "worm_lock_id"),
+            reason: opt_str(args, "reason").unwrap_or_else(|| "ransomware suspected".to_owned()),
+        }),
         _ => None,
     }
 }
@@ -414,7 +517,7 @@ fn gate_tier1(action: Tier1Action, maintenance_active: bool) -> PolicyDecision {
             reason,
         };
     }
-    if maintenance_active && action.is_mutating_cluster_op() {
+    if maintenance_active && action.is_mutating_cluster_op() && !action.is_security_containment() {
         return PolicyDecision::SuppressedByMaintenance {
             action_name: action.name().to_owned(),
             reason: "autonomous mutating action suppressed during active maintenance window"
@@ -460,6 +563,15 @@ fn parse_tier2_or_unrecognized(
         "upgrade_commit" => Tier2Action::UpgradeCommit {
             target_version: opt_str(args, "target_version")
                 .unwrap_or_else(|| "unspecified".to_owned()),
+            reason,
+        },
+        "restore_worm_snapshot" => Tier2Action::RestoreWormSnapshot {
+            lock_id: opt_str(args, "lock_id").unwrap_or_else(|| "unspecified".to_owned()),
+            target_scope: opt_str(args, "target_scope").unwrap_or_else(|| "unspecified".to_owned()),
+            target_generation: args
+                .get("target_generation")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
             reason,
         },
         _ => Tier2Action::UnrecognizedAction {

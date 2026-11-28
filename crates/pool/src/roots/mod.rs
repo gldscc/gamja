@@ -29,6 +29,7 @@ pub fn visit_live_receipts(
     format::check(source.get(FORMAT_KEY)?.as_deref())?;
     visit_protocol_receipts(source, emit)?;
     crate::branch::visit_branch_live_receipts(source, emit)?;
+    crate::backup::visit_worm_live_receipts(source, emit)?;
     visit_projection_live_receipts(source, emit)?;
     for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
         let transaction = kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;

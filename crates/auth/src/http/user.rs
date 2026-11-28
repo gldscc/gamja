@@ -31,6 +31,7 @@ impl Authority {
         let access = self
             .session_access(cookie, if post { Some(csrf) } else { None })
             .await?;
+        self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
         let q = if post {
             body_json::<Query>(request).await?
         } else {

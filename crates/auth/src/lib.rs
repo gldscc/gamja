@@ -6,6 +6,7 @@ pub mod identity;
 pub mod local;
 pub mod oidc;
 pub mod policy;
+pub mod quarantine;
 pub mod rbac;
 mod records;
 pub mod saml;
@@ -35,6 +36,7 @@ use zeroize::Zeroizing;
 pub use external_auth::{ExternalAuthState, parse_saml_idp_metadata_xml};
 pub use oidc::OidcConfig;
 pub use policy::Mapping;
+pub use quarantine::QuarantineSet;
 pub use saml::SamlConfig;
 pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};
@@ -162,6 +164,7 @@ pub struct Authority {
     pub(crate) config: Config,
     pub(crate) rbac_runtime: std::sync::RwLock<Option<Arc<rbac::Policy>>>,
     pub(crate) external_auth: std::sync::RwLock<Arc<ExternalAuthState>>,
+    pub(crate) quarantine: Arc<quarantine::QuarantineSet>,
     pub(crate) master: Zeroizing<[u8; 32]>,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
@@ -194,6 +197,7 @@ impl Authority {
             config,
             rbac_runtime: std::sync::RwLock::new(initial_rbac),
             external_auth: std::sync::RwLock::new(initial_external_auth),
+            quarantine: Arc::new(quarantine::QuarantineSet::new()),
             master: Zeroizing::new(master),
             requests: Arc::new(Semaphore::new(8)),
             argon: Arc::new(Semaphore::new(1)),
@@ -297,6 +301,80 @@ impl Authority {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Quarantine a principal in the wait-free `ArcSwap` quarantine set.
+    pub fn quarantine_principal(
+        &self,
+        record: contracts::security_shield::QuarantinedPrincipal,
+    ) -> Result<()> {
+        self.quarantine.quarantine(record)
+    }
+
+    /// Remove a principal from quarantine, returning the prior record if present.
+    pub fn unquarantine_principal(
+        &self,
+        principal_id: &str,
+    ) -> Option<contracts::security_shield::QuarantinedPrincipal> {
+        self.quarantine.unquarantine(principal_id)
+    }
+
+    /// Atomically replace the active quarantine list.
+    pub fn replace_quarantine_list(
+        &self,
+        records: Vec<contracts::security_shield::QuarantinedPrincipal>,
+    ) -> Result<()> {
+        self.quarantine.replace_list(records)
+    }
+
+    /// Wait-free check whether `principal_id` is currently quarantined.
+    pub fn is_quarantined(&self, principal_id: &str) -> bool {
+        self.quarantine.is_quarantined(principal_id)
+    }
+
+    /// Snapshot all currently quarantined principals.
+    pub fn list_quarantined(&self) -> Vec<contracts::security_shield::QuarantinedPrincipal> {
+        self.quarantine.list()
+    }
+
+    /// Control whether quarantined principals are also blocked from read inspection.
+    pub fn set_quarantine_block_reads(&self, block: bool) {
+        self.quarantine.set_block_reads(block);
+    }
+
+    /// Returns `true` when quarantined principals are also blocked from read inspection.
+    pub fn quarantine_blocks_reads(&self) -> bool {
+        self.quarantine.block_reads()
+    }
+
+    /// Enforce that neither `principal_id` nor optional `subject` is quarantined for write/mutation/STS ops.
+    pub fn check_write_allowed(&self, principal_id: &str, subject: Option<&str>) -> Result<()> {
+        if self.quarantine.is_quarantined(principal_id)
+            || subject.is_some_and(|s| self.quarantine.is_quarantined(s))
+        {
+            return Err(quarantine::QuarantineSet::denied_error());
+        }
+        Ok(())
+    }
+
+    /// Enforce read inspection policy when a principal is quarantined.
+    pub fn check_read_allowed(&self, principal_id: &str, subject: Option<&str>) -> Result<()> {
+        if self.quarantine.block_reads()
+            && (self.quarantine.is_quarantined(principal_id)
+                || subject.is_some_and(|s| self.quarantine.is_quarantined(s)))
+        {
+            return Err(quarantine::QuarantineSet::denied_error());
+        }
+        Ok(())
+    }
+
+    /// Enforce wait-free quarantine on a SigV4-authenticated S3/service action.
+    pub fn check_sigv4_allowed(&self, principal_id: &str, action: &str) -> Result<()> {
+        if quarantine::is_read_only_s3_action(action) {
+            self.check_read_allowed(principal_id, None)
+        } else {
+            self.check_write_allowed(principal_id, None)
+        }
     }
     pub async fn status(&self) -> Result<Status> {
         let _permit = self.enter()?;

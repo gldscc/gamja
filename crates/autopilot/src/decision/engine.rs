@@ -4,8 +4,9 @@ use super::{
     features::ClusterFeatureVector,
     rules::{RuleActionSpec, RuleSet},
     verify::{
-        build_evidence_summary, default_compensatory_rollback, format_tier1_action,
-        format_tier2_action, tier1_args_json, tier2_args_json, verify_and_maybe_rollback,
+        build_evidence_summary, default_compensatory_rollback, dispatch_tier1_backend,
+        execute_tier1_and_tier2, format_tier1_action, format_tier2_action, tier1_args_json,
+        tier2_args_json, verify_and_maybe_rollback,
     },
 };
 use crate::{
@@ -382,7 +383,7 @@ impl DecisionEngine {
                 let args = tier1_args_json(&t1);
                 let status = match PolicyGate::evaluate(t1.name(), &args, maintenance_active) {
                     PolicyDecision::ExecuteTier1(gated) => {
-                        match backend.execute_tier1(&gated).await {
+                        match dispatch_tier1_backend(backend, &gated).await {
                             Ok(_) => {
                                 executed_tier1.push(gated.name().to_owned());
                                 audit_seq = audit
@@ -544,6 +545,34 @@ impl DecisionEngine {
                         _ => (rec, rb_hint, PrescriptionStatus::DeniedByPolicy),
                     }
                 }
+            }
+            RuleActionSpec::Tier1AndTier2 {
+                tier1_actions,
+                tier2_action,
+                verify_after_exec,
+            } => {
+                execute_tier1_and_tier2(
+                    tier1_actions,
+                    tier2_action,
+                    *verify_after_exec,
+                    &rule,
+                    alert,
+                    incident_id,
+                    &features,
+                    maintenance_active,
+                    backend,
+                    audit,
+                    &actor,
+                    now_ms,
+                    &mut executed_tier1,
+                    cards,
+                    &mut blocked_cards,
+                    next_card_seq,
+                    &mut approval_card_id,
+                    &mut verification,
+                    &mut audit_seq,
+                )
+                .await
             }
             RuleActionSpec::Advisory { recommendation } => {
                 audit_seq = audit

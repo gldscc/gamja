@@ -413,11 +413,13 @@ impl AutopilotEngine {
             return Err(AutopilotError::CardAlreadyDecided(card_id.to_owned()));
         }
         let action = self.cards[idx].action.clone();
-        let result = self
-            .backend
-            .execute_tier2_approved(&action)
-            .await
-            .map_err(AutopilotError::Backend)?;
+        let result = match &action {
+            crate::policy::Tier2Action::RestoreWormSnapshot { .. } => {
+                self.backend.restore_worm_snapshot(&action).await
+            }
+            _ => self.backend.execute_tier2_approved(&action).await,
+        }
+        .map_err(AutopilotError::Backend)?;
 
         let card = &mut self.cards[idx];
         card.status = ApprovalCardStatus::Approved;

@@ -219,7 +219,15 @@ impl AutopilotEngine {
             }
             PolicyDecision::ExecuteTier1(t1) => {
                 let action_name = t1.name();
-                let res = self.backend.execute_tier1(&t1).await;
+                let res = match &t1 {
+                    crate::policy::Tier1Action::SealWormSnapshot { .. } => {
+                        self.backend.seal_worm_snapshot(&t1).await
+                    }
+                    crate::policy::Tier1Action::QuarantinePrincipal { .. } => {
+                        self.backend.quarantine_principal(&t1).await
+                    }
+                    _ => self.backend.execute_tier1(&t1).await,
+                };
                 let (status, payload) = match res {
                     Ok(val) => {
                         let (scrubbed, r) = scrub_json_value(&val);
