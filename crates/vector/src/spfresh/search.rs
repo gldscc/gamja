@@ -1,21 +1,26 @@
-//! Bounded Top-K SPFresh search with FastScan32 `RaBitQ4` scoring, version deduplication,
-//! and pluggable exact SIMD reranking.
+//! Bounded Top-K SPFresh search with RaBitQ 1-bit -> 4-bit FastScan cascade,
+//! version deduplication, and provable error-bound early-stopping rerank.
 
 #![forbid(unsafe_code)]
 
 use std::{
     cell::RefCell,
-    cmp::Ordering,
-    collections::{BinaryHeap, HashMap, HashSet, hash_map::Entry},
+    collections::{BinaryHeap, HashMap, HashSet},
     sync::Arc,
 };
 
-use super::{CentroidDirectory, PostingListId, VectorRecordId, list::PostingList};
+use super::{
+    CentroidDirectory, PostingListId, VectorRecordId,
+    cascade::{
+        ApproxCandidate, CascadeStats, OrderedF32, RerankCandidate, ShortlistEntry,
+        ensure_cos_table, record_latest_approx, rerank_with_early_stopping,
+        scan_rabitq4_list_blocks, stage1_screen_list,
+    },
+    list::PostingList,
+};
 use crate::{
     DistanceMetric, Error, PreparedQuery, Quantizer, QuantizerKind, RaBitQ4Quantizer, Result,
-    fastscan::FASTSCAN_BLOCK_LANES,
-    quantizer::{make_quantizer, read_f32_le},
-    simd,
+    quantizer::make_quantizer, simd,
 };
 
 /// Search parameters for bounded Top-K SPFresh retrieval.
@@ -44,78 +49,27 @@ pub struct SearchHit {
     pub distance: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ApproxCandidate {
-    distance: f32,
-    list_id: PostingListId,
-    slot: usize,
-    id: VectorRecordId,
-}
-
-impl PartialEq for ApproxCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.distance.to_bits() == other.distance.to_bits() && self.id == other.id
-    }
-}
-
-impl Eq for ApproxCandidate {}
-
-impl Ord for ApproxCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.distance
-            .total_cmp(&other.distance)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-
-impl PartialOrd for ApproxCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RerankCandidate {
-    distance: f32,
-    id: VectorRecordId,
-}
-
-impl PartialEq for RerankCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.distance.to_bits() == other.distance.to_bits() && self.id == other.id
-    }
-}
-
-impl Eq for RerankCandidate {}
-
-impl Ord for RerankCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.distance
-            .total_cmp(&other.distance)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-
-impl PartialOrd for RerankCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Reusable per-worker search buffers eliminating per-query heap churn.
 #[derive(Debug, Default)]
 pub struct SearchScratch {
-    centroid_dists: Vec<(f32, PostingListId)>,
-    seen_list_ids: HashSet<PostingListId>,
-    prepared: PreparedQuery,
-    query_residual: Vec<f32>,
-    dedup_map: HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
-    approx_heap: BinaryHeap<ApproxCandidate>,
-    rerank_heap: BinaryHeap<RerankCandidate>,
-    rerank_targets: Vec<(PostingListId, usize, VectorRecordId)>,
-    rerank_vecs: Vec<f32>,
-    decode_scratch: Vec<f32>,
-    reserved_bytes: usize,
+    pub(crate) centroid_dists: Vec<(f32, PostingListId)>,
+    pub(crate) seen_list_ids: HashSet<PostingListId>,
+    pub(crate) prepared: PreparedQuery,
+    pub(crate) temp_prepared: PreparedQuery,
+    pub(crate) query_residual: Vec<f32>,
+    pub(crate) cos_table: Vec<f32>,
+    pub(crate) s1_upper_heap: BinaryHeap<OrderedF32>,
+    pub(crate) s1_candidates: Vec<(f32, usize)>,
+    pub(crate) block_masks: Vec<u32>,
+    pub(crate) loaded_lists: HashMap<PostingListId, Arc<PostingList>>,
+    pub(crate) dedup_map: HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    pub(crate) approx_heap: BinaryHeap<ApproxCandidate>,
+    pub(crate) shortlist: Vec<ShortlistEntry>,
+    pub(crate) rerank_heap: BinaryHeap<RerankCandidate>,
+    pub(crate) rerank_targets: Vec<(PostingListId, usize, VectorRecordId)>,
+    pub(crate) rerank_vecs: Vec<f32>,
+    pub(crate) decode_scratch: Vec<f32>,
+    pub(crate) reserved_bytes: usize,
 }
 
 impl SearchScratch {
@@ -148,9 +102,36 @@ pub fn search_spfresh<F, L>(
     params: SearchParams,
     candidate_lists: Option<&[PostingListId]>,
     allow_id: F,
-    mut load_list: L,
+    load_list: L,
     scratch: &mut SearchScratch,
 ) -> Result<(Vec<SearchHit>, usize)>
+where
+    F: FnMut(u64) -> bool,
+    L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
+{
+    let (hits, probed, _) = search_spfresh_cascade(
+        dir,
+        query,
+        params,
+        candidate_lists,
+        allow_id,
+        load_list,
+        scratch,
+    )?;
+    Ok((hits, probed))
+}
+
+/// Executes bounded Top-K SPFresh search reading raw rerank vectors directly from the loaded
+/// [`Arc<PostingList>`]s, returning `(hits, probed_list_count, CascadeStats)`.
+pub fn search_spfresh_cascade<F, L>(
+    dir: &CentroidDirectory,
+    query: &[f32],
+    params: SearchParams,
+    candidate_lists: Option<&[PostingListId]>,
+    allow_id: F,
+    mut load_list: L,
+    scratch: &mut SearchScratch,
+) -> Result<(Vec<SearchHit>, usize, CascadeStats)>
 where
     F: FnMut(u64) -> bool,
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
@@ -159,7 +140,7 @@ where
     let loaded_lists: RefCell<HashMap<PostingListId, Arc<PostingList>>> =
         RefCell::new(HashMap::with_capacity(params.nprobe.min(dir.entries.len())));
 
-    search_spfresh_with_rerank(
+    search_spfresh_with_cascade(
         dir,
         query,
         params,
@@ -188,11 +169,39 @@ where
 }
 
 /// Executes bounded Top-K SPFresh search with an external batch raw-vector fetcher `rerank_fetch`.
-///
-/// `rerank_fetch` receives `(list_id, slot, record_id)` tuples for the top `k * oversample`
-/// approximate candidates and writes `dim` `f32`s per candidate into `out_f32`.
 #[allow(clippy::too_many_arguments)]
 pub fn search_spfresh_with_rerank<F, L, R>(
+    dir: &CentroidDirectory,
+    query: &[f32],
+    params: SearchParams,
+    candidate_lists: Option<&[PostingListId]>,
+    allow_id: F,
+    load_list: L,
+    rerank_fetch: R,
+    scratch: &mut SearchScratch,
+) -> Result<(Vec<SearchHit>, usize)>
+where
+    F: FnMut(u64) -> bool,
+    L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
+    R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
+{
+    let (hits, probed, _) = search_spfresh_with_cascade(
+        dir,
+        query,
+        params,
+        candidate_lists,
+        allow_id,
+        load_list,
+        rerank_fetch,
+        scratch,
+    )?;
+    Ok((hits, probed))
+}
+
+/// Executes bounded Top-K SPFresh search with an external raw-vector fetcher `rerank_fetch`,
+/// returning `(hits, probed_list_count, CascadeStats)` from the 1-bit -> 4-bit -> early-stop rerank cascade.
+#[allow(clippy::too_many_arguments)]
+pub fn search_spfresh_with_cascade<F, L, R>(
     dir: &CentroidDirectory,
     query: &[f32],
     params: SearchParams,
@@ -201,7 +210,7 @@ pub fn search_spfresh_with_rerank<F, L, R>(
     mut load_list: L,
     mut rerank_fetch: R,
     scratch: &mut SearchScratch,
-) -> Result<(Vec<SearchHit>, usize)>
+) -> Result<(Vec<SearchHit>, usize, CascadeStats)>
 where
     F: FnMut(u64) -> bool,
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
@@ -213,15 +222,22 @@ where
         return Err(Error::InvalidArgument("query dimension mismatch"));
     }
     if params.k == 0 || dir.entries.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, CascadeStats::default()));
     }
     if params.nprobe == 0 || params.oversample == 0 {
         return Err(Error::InvalidArgument("nprobe and oversample must be >= 1"));
     }
 
-    select_candidate_centroids(dir, query, params.nprobe, candidate_lists, scratch)?;
+    select_candidate_centroids(
+        dir,
+        query,
+        params.nprobe,
+        candidate_lists,
+        &mut scratch.centroid_dists,
+        &mut scratch.seen_list_ids,
+    )?;
     if scratch.centroid_dists.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, CascadeStats::default()));
     }
 
     let is_rabitq4 = dir.config.quantizer_kind == QuantizerKind::RaBitQ4;
@@ -230,6 +246,7 @@ where
         (!is_rabitq4).then(|| make_quantizer(dir.config.quantizer_kind, dim));
 
     if let Some(rq) = &rabitq4 {
+        ensure_cos_table(rq.padded_dim(), &mut scratch.cos_table);
         if dir.config.metric != DistanceMetric::L2 {
             rq.prepare_query_into(query, &mut scratch.prepared)?;
         }
@@ -238,8 +255,12 @@ where
     }
 
     let query_norm_sq = simd::dot_f32(query, query);
+    let candidate_cap = params.k.saturating_mul(params.oversample).max(params.k);
     scratch.dedup_map.clear();
+    scratch.loaded_lists.clear();
+    scratch.s1_upper_heap.clear();
     let mut probed_lists = 0usize;
+    let mut stats = CascadeStats::default();
 
     for idx in 0..scratch.centroid_dists.len() {
         let list_id = scratch.centroid_dists[idx].1;
@@ -266,51 +287,34 @@ where
                 rq.prepare_query_into(&scratch.query_residual, &mut scratch.prepared)?;
             }
             let centroid_dot_q = simd::dot_f32(query, &list.centroid);
-            let mut acc_u32 = [0u32; FASTSCAN_BLOCK_LANES];
-            let total = list.len();
-
-            for (block_idx, block) in list.packed_fastscan.iter().enumerate() {
-                let start_slot = block_idx * FASTSCAN_BLOCK_LANES;
-                let lane_count = (total - start_slot).min(FASTSCAN_BLOCK_LANES);
-                block.accumulate(&scratch.prepared.rabitq4_lut, &mut acc_u32);
-
-                for (lane, &acc) in acc_u32[..lane_count].iter().enumerate() {
-                    let slot = start_slot + lane;
-                    let id = list.record_ids[slot];
-                    if !allow_id(id) {
-                        continue;
-                    }
-                    let rec_ver = list.record_versions[slot];
-                    let m_slice = &list.rabitq4_metas[slot * 16..(slot + 1) * 16];
-                    let res_norm_sq = read_f32_le(m_slice, 0);
-                    let vec_norm_sq = read_f32_le(m_slice, 4);
-                    let scale = read_f32_le(m_slice, 8);
-                    let offset = read_f32_le(m_slice, 12);
-                    let est_dot_res = scratch
-                        .prepared
-                        .rabitq4_lut
-                        .estimate_dot(acc, scale, offset);
-                    let approx_dist = match dir.config.metric {
-                        DistanceMetric::L2 => {
-                            (scratch.prepared.norm_sq + res_norm_sq - 2.0 * est_dot_res).max(0.0)
-                        }
-                        DistanceMetric::Dot => -(centroid_dot_q + est_dot_res),
-                        DistanceMetric::Cosine => simd::finish_cosine_distance(
-                            centroid_dot_q + est_dot_res,
-                            query_norm_sq,
-                            vec_norm_sq,
-                        ),
-                    };
-                    record_latest_approx(
-                        &mut scratch.dedup_map,
-                        id,
-                        rec_ver,
-                        approx_dist,
-                        list_id,
-                        slot,
-                    );
-                }
-            }
+            let (s1_ran, screened, kept) = stage1_screen_list(
+                &list,
+                &scratch.prepared,
+                dir.config.metric,
+                query_norm_sq,
+                centroid_dot_q,
+                candidate_cap,
+                &mut allow_id,
+                &scratch.cos_table,
+                &mut scratch.s1_upper_heap,
+                &mut scratch.s1_candidates,
+                &mut scratch.block_masks,
+            );
+            stats.stage1_screened += screened;
+            stats.stage1_kept += kept;
+            stats.stage2_scored += scan_rabitq4_list_blocks(
+                &list,
+                list_id,
+                &scratch.block_masks,
+                &scratch.prepared,
+                dir.config.metric,
+                query_norm_sq,
+                centroid_dot_q,
+                !s1_ran,
+                &mut allow_id,
+                &mut scratch.dedup_map,
+            );
+            scratch.loaded_lists.insert(list_id, list);
         } else if let Some(q) = &std_quantizer {
             let code_stride = q.code_bytes();
             let meta_stride = q.meta_bytes();
@@ -319,6 +323,7 @@ where
                 if !allow_id(id) {
                     continue;
                 }
+                stats.stage2_scored += 1;
                 let rec_ver = list.record_versions[slot];
                 let c_slice = &list.std_codes[slot * code_stride..(slot + 1) * code_stride];
                 let m_slice = &list.std_metas[slot * meta_stride..(slot + 1) * meta_stride];
@@ -342,142 +347,79 @@ where
     }
 
     if scratch.dedup_map.is_empty() {
-        return Ok((Vec::new(), probed_lists));
-    }
-
-    let candidate_cap = params.k.saturating_mul(params.oversample).max(params.k);
-    scratch.approx_heap.clear();
-    for (id, (_, distance, list_id, slot)) in scratch.dedup_map.drain() {
-        push_bounded(
-            &mut scratch.approx_heap,
-            ApproxCandidate {
-                distance,
-                list_id,
-                slot,
-                id,
-            },
-            candidate_cap,
-        );
+        scratch.loaded_lists.clear();
+        return Ok((Vec::new(), probed_lists, stats));
     }
 
     scratch.rerank_targets.clear();
-    for cand in scratch.approx_heap.drain() {
-        scratch
-            .rerank_targets
-            .push((cand.list_id, cand.slot, cand.id));
-    }
-    scratch
-        .rerank_targets
-        .sort_unstable_by_key(|&(list_id, slot, _)| (list_id, slot));
+    scratch.rerank_targets.reserve(candidate_cap);
+    scratch.rerank_vecs.clear();
+    scratch.rerank_vecs.reserve(candidate_cap * dim);
 
-    let rerank_count = scratch.rerank_targets.len();
-    scratch.rerank_vecs.resize(rerank_count * dim, 0.0);
-    rerank_fetch(
-        &scratch.rerank_targets,
-        &mut scratch.rerank_vecs[..rerank_count * dim],
+    let (hits, evaluated, early_stopped) = rerank_with_early_stopping(
+        dir,
+        query,
+        query_norm_sq,
+        params.k,
+        candidate_cap,
+        rabitq4.as_ref(),
+        &scratch.prepared,
+        &scratch.loaded_lists,
+        &mut scratch.dedup_map,
+        &mut scratch.approx_heap,
+        &mut scratch.shortlist,
+        &mut scratch.rerank_targets,
+        &mut scratch.rerank_vecs,
+        &mut scratch.rerank_heap,
+        &mut scratch.query_residual,
+        &mut scratch.temp_prepared,
+        &mut rerank_fetch,
     )?;
-
-    scratch.rerank_heap.clear();
-    for (idx, &(_, _, id)) in scratch.rerank_targets.iter().enumerate() {
-        let raw_vec = &scratch.rerank_vecs[idx * dim..(idx + 1) * dim];
-        let exact_dist = dir.config.metric.distance(query, raw_vec);
-        push_bounded(
-            &mut scratch.rerank_heap,
-            RerankCandidate {
-                distance: exact_dist,
-                id,
-            },
-            params.k,
-        );
-    }
-
-    let mut hits: Vec<SearchHit> = scratch
-        .rerank_heap
-        .drain()
-        .map(|c| SearchHit {
-            id: c.id,
-            distance: c.distance,
-        })
-        .collect();
-    hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
+    scratch.loaded_lists.clear();
+    stats.rerank_evaluated = evaluated;
+    stats.rerank_early_stopped = early_stopped;
     scratch.reserved_bytes = scratch.reserved_bytes.max(scratch.reserved_bytes());
-    Ok((hits, probed_lists))
+    Ok((hits, probed_lists, stats))
 }
 
-fn select_candidate_centroids(
+pub(crate) fn select_candidate_centroids(
     dir: &CentroidDirectory,
     query: &[f32],
     nprobe: usize,
     candidate_lists: Option<&[PostingListId]>,
-    scratch: &mut SearchScratch,
+    centroid_dists: &mut Vec<(f32, PostingListId)>,
+    seen_list_ids: &mut HashSet<PostingListId>,
 ) -> Result<()> {
     match candidate_lists {
         None => {
-            dir.top_nprobe(query, nprobe, &mut scratch.centroid_dists);
+            dir.top_nprobe(query, nprobe, centroid_dists);
             Ok(())
         }
         Some(lists) => {
-            scratch.centroid_dists.clear();
-            scratch.seen_list_ids.clear();
+            centroid_dists.clear();
+            seen_list_ids.clear();
             if lists.is_empty() {
                 return Ok(());
             }
             for &list_id in lists {
-                if !scratch.seen_list_ids.insert(list_id) {
+                if !seen_list_ids.insert(list_id) {
                     continue;
                 }
                 let entry = dir.entry(list_id).ok_or(Error::InvalidArgument(
                     "candidate posting list id not found in directory",
                 ))?;
                 let d = dir.config.metric.distance(query, &entry.centroid);
-                scratch.centroid_dists.push((d, list_id));
+                centroid_dists.push((d, list_id));
             }
-            let probe = nprobe.min(scratch.centroid_dists.len());
-            if probe < scratch.centroid_dists.len() {
-                scratch
-                    .centroid_dists
-                    .select_nth_unstable_by(probe - 1, |a, b| {
-                        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
-                    });
-                scratch.centroid_dists.truncate(probe);
+            let probe = nprobe.min(centroid_dists.len());
+            if probe < centroid_dists.len() {
+                centroid_dists.select_nth_unstable_by(probe - 1, |a, b| {
+                    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+                });
+                centroid_dists.truncate(probe);
             }
-            scratch
-                .centroid_dists
-                .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            centroid_dists.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             Ok(())
         }
-    }
-}
-
-#[inline]
-fn record_latest_approx(
-    dedup_map: &mut HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
-    id: VectorRecordId,
-    rec_ver: u64,
-    approx_dist: f32,
-    list_id: PostingListId,
-    slot: usize,
-) {
-    match dedup_map.entry(id) {
-        Entry::Vacant(e) => {
-            e.insert((rec_ver, approx_dist, list_id, slot));
-        }
-        Entry::Occupied(mut e) => {
-            if rec_ver > e.get().0 {
-                e.insert((rec_ver, approx_dist, list_id, slot));
-            }
-        }
-    }
-}
-
-#[inline]
-fn push_bounded<T: Ord>(heap: &mut BinaryHeap<T>, item: T, cap: usize) {
-    if heap.len() < cap {
-        heap.push(item);
-    } else if let Some(worst) = heap.peek()
-        && item < *worst
-    {
-        heap.pop();
-        heap.push(item);
     }
 }

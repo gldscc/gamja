@@ -128,6 +128,14 @@ pub struct AtomicVectorPerfMetrics {
     pub spfresh_splits_total: AtomicU64,
     pub spfresh_merges_total: AtomicU64,
     pub rabitq4_fastscan_queries_total: AtomicU64,
+    pub cascade_stage1_screened_total: AtomicU64,
+    pub cascade_stage1_kept_total: AtomicU64,
+    pub cascade_stage2_scored_total: AtomicU64,
+    pub cascade_rerank_evaluated_total: AtomicU64,
+    pub cascade_rerank_early_stopped_total: AtomicU64,
+    pub(crate) retired_microbatch_fused_batches: AtomicU64,
+    pub(crate) retired_microbatch_fused_queries: AtomicU64,
+    pub(crate) retired_microbatch_bypassed: AtomicU64,
     pub(crate) item_hydration_reads_total: AtomicU64,
 }
 
@@ -142,6 +150,14 @@ pub struct VectorPerfMetricsSnapshot {
     pub spfresh_splits_total: u64,
     pub spfresh_merges_total: u64,
     pub rabitq4_fastscan_queries_total: u64,
+    pub cascade_stage1_screened_total: u64,
+    pub cascade_stage1_kept_total: u64,
+    pub cascade_stage2_scored_total: u64,
+    pub cascade_rerank_evaluated_total: u64,
+    pub cascade_rerank_early_stopped_total: u64,
+    pub microbatch_fused_batches_total: u64,
+    pub microbatch_fused_queries_total: u64,
+    pub microbatch_bypassed_total: u64,
 }
 
 impl AtomicVectorPerfMetrics {
@@ -157,6 +173,64 @@ impl AtomicVectorPerfMetrics {
             rabitq4_fastscan_queries_total: self
                 .rabitq4_fastscan_queries_total
                 .load(Ordering::Relaxed),
+            cascade_stage1_screened_total: self
+                .cascade_stage1_screened_total
+                .load(Ordering::Relaxed),
+            cascade_stage1_kept_total: self.cascade_stage1_kept_total.load(Ordering::Relaxed),
+            cascade_stage2_scored_total: self.cascade_stage2_scored_total.load(Ordering::Relaxed),
+            cascade_rerank_evaluated_total: self
+                .cascade_rerank_evaluated_total
+                .load(Ordering::Relaxed),
+            cascade_rerank_early_stopped_total: self
+                .cascade_rerank_early_stopped_total
+                .load(Ordering::Relaxed),
+            microbatch_fused_batches_total: self
+                .retired_microbatch_fused_batches
+                .load(Ordering::Relaxed),
+            microbatch_fused_queries_total: self
+                .retired_microbatch_fused_queries
+                .load(Ordering::Relaxed),
+            microbatch_bypassed_total: self.retired_microbatch_bypassed.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_cascade(&self, stats: &vector::spfresh::CascadeStats) {
+        if stats.stage1_screened > 0 {
+            self.cascade_stage1_screened_total
+                .fetch_add(stats.stage1_screened as u64, Ordering::Relaxed);
+        }
+        if stats.stage1_kept > 0 {
+            self.cascade_stage1_kept_total
+                .fetch_add(stats.stage1_kept as u64, Ordering::Relaxed);
+        }
+        if stats.stage2_scored > 0 {
+            self.cascade_stage2_scored_total
+                .fetch_add(stats.stage2_scored as u64, Ordering::Relaxed);
+        }
+        if stats.rerank_evaluated > 0 {
+            self.cascade_rerank_evaluated_total
+                .fetch_add(stats.rerank_evaluated as u64, Ordering::Relaxed);
+        }
+        if stats.rerank_early_stopped > 0 {
+            self.cascade_rerank_early_stopped_total
+                .fetch_add(stats.rerank_early_stopped as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn retire_microbatch(&self, stats: vector::spfresh::MicroBatchStats) {
+        if stats.fused_batches > 0 {
+            self.retired_microbatch_fused_batches
+                .fetch_add(stats.fused_batches, Ordering::Relaxed);
+        }
+        if stats.fused_queries > 0 {
+            self.retired_microbatch_fused_queries
+                .fetch_add(stats.fused_queries, Ordering::Relaxed);
+        }
+        if stats.bypassed_count > 0 {
+            self.retired_microbatch_bypassed
+                .fetch_add(stats.bypassed_count, Ordering::Relaxed);
         }
     }
 

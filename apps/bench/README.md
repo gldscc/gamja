@@ -3,7 +3,7 @@
 `apps/bench` provides three deterministic local benchmarks over a fresh sparse storage image:
 
 1. **Storage API benchmark** (default): serial closed-loop `pool::Pool` object writes, whole reads, range reads, and populated reopen verification.
-2. **Vector and Hybrid Search benchmark** (`--vector-bench`): seeded end-to-end `TableEngine` and `crates/vector` benchmarks covering Dense `SPFresh + RaBitQ4 + FastScan32`, Hybrid Dense + BM25 `RRF(k=60)`, `<1%` selectivity Payload `PreFilterExact` vs `PostFilterIvfBitmap`, and ColBERT multi-vector `MaxSim` (`ExactF32` vs `RaBitQ4`).
+2. **Vector and Hybrid Search benchmark** (`--vector-bench`): seeded end-to-end `TableEngine` and `crates/vector` benchmarks covering Dense `SPFresh + RaBitQ4 + FastScan32`, Hybrid Dense + BM25 `RRF(k=60)`, `<1%` selectivity Payload `PreFilterExact` vs `PostFilterIvfBitmap`, ColBERT multi-vector `MaxSim` (`ExactF32` vs `RaBitQ4`), RaBitQ 1-bit -> 4-bit Cascade + Error-Bound Early-Stopping Rerank (`cascade_early_stopping`), Concurrent Micro-Batch GEMM Query Fusion (`concurrent_microbatch_gemm`), and Multi-Partition Pushdown + Selective Hydration (`multi_partition_pushdown`).
 3. **KV Hotpath benchmark** (`--kv-bench`): `volume::Store` point reads (`BranchPage` + `MemoizedPage`), negative lookups (`PrefixFilter`), 4-thread `OverlayWal` `GroupCommitter` throughput, and reopen key verification.
 
 ## Running
@@ -41,6 +41,9 @@ With `--vector-bench`, `gamja-bench` seeds deterministic corpora (`--seed` contr
 - `hybrid_dense_bm25_rrf`: `2,048` docs combining dense ANN and sparse BM25 `Block-Max WAND` fused with `RRF(k=60)`.
 - `payload_prefilter_vs_postfilter_lt_1pct`: `16/2,048` (`0.78125%`) selectivity comparing `PayloadPreFilterExact` (both raw `crates/vector` microbenchmark and `TableEngine` E2E) against `PostFilterIvfBitmap`.
 - `multivec_maxsim`: `dim=64`, `256` docs with `40` tokens/doc and `4` query tokens comparing `ExactF32` vs `RaBitQ4` `MaxSim`.
+- `cascade_early_stopping`: `2,048` docs, measuring Stage-1 1-bit binary pruning (`stage1_screened` -> `stage1_kept`), Stage-2 `FastScan32`/`FastScan64` scoring, and provable error-bound rerank early stopping (`rerank_early_stopped`).
+- `concurrent_microbatch_gemm`: `32` threads x `100` queries (`3,200` total) through `MicroBatchFusion` across shared `AlignedBlock32` posting lists vs serial `0 us` low-concurrency bypass (`serial_bypassed_count`, `fused_batches`, `fused_queries`, `avg_batch_size`).
+- `multi_partition_pushdown`: `4` `TableEngine` shards comparing unpushed `include_item=true` scatter-gather wire bytes/latency against parallel `include_item=false` pushdown + `O(K)` merge + selective `<= top_k` `BatchGet` hydration (`unpushed_wire_bytes` vs `pushdown_wire_bytes`, `payload_byte_savings_pct`, `speedup_p99_ratio`).
 
 ## Interpreting Results
 

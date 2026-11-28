@@ -1579,3 +1579,147 @@ fn pool_cold_vector_tier_lrc_12_2_2_range_reads_and_local_xor_recovery() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn agent_vector_rpc_concurrent_microbatch_gemm_and_cascade_metrics() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let img = tmp.path().join("agent-microbatch.img");
+    drop(pool::Pool::create_image(&img, 64 << 20, Limits::default())?);
+    let mut cfg = free_agent_config(&img, false);
+    cfg.max_blocking_workers = 8;
+    let node = AgentNode::start(cfg)?;
+    let table_rt = node.table_runtime().expect("table runtime");
+    let tid = TableId(505);
+    let schema = TableSchema {
+        id: tid,
+        name: "agent-mb-tbl".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: Some(KeyAttribute {
+                name: "sk".into(),
+                kind: AttributeType::Number,
+            }),
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: vec![VectorIndexSpec {
+            name: "vec_idx".into(),
+            vector_attr: "emb".into(),
+            dimension: 32,
+            metric: DistanceMetric::L2,
+            quantization: QuantizationKind::RaBitQ4,
+            nlist: 4,
+        }],
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 1_700_000_000_000,
+    };
+    table_rt.create_table(&schema)?;
+
+    let dim = 32usize;
+    let total_docs = 320usize;
+    let mut vectors = Vec::with_capacity(total_docs * dim);
+    let mut rng_state: u64 = 0xA6E7_F05E_1234_5678;
+    let mut next_val = || {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((rng_state >> 40) as f32) / ((1u32 << 24) as f32) - 0.5
+    };
+    for batch_start in (0..total_docs).step_by(25) {
+        let end = (batch_start + 25).min(total_docs);
+        let mut ops = Vec::with_capacity(end - batch_start);
+        for doc_id in batch_start..end {
+            let cluster = doc_id % 4;
+            let mut v = Vec::with_capacity(dim);
+            for d in 0..dim {
+                let base = if d == cluster * 8 { 4.0 } else { 0.0 };
+                v.push(base + next_val() * 0.3);
+            }
+            vectors.push(v.clone());
+            let mut item = BTreeMap::new();
+            item.insert("pk".into(), AttributeValue::S("mb".into()));
+            item.insert("sk".into(), AttributeValue::N(doc_id.to_string()));
+            item.insert("emb".into(), AttributeValue::V(v));
+            ops.push(BatchWriteOp::Put(item));
+        }
+        table_rt.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps { table_id: tid, ops }],
+        })?;
+    }
+    table_rt.compact_vectors(&CompactVectorsReq {
+        table_id: tid,
+        index_name: "vec_idx".into(),
+        partition_id: None,
+    })?;
+
+    let client = TableClient::with_config(ClientConfig::new(node.rpc_addr(), AGENT_TOKEN))?;
+
+    // 1. Sequential single-thread bypass over GJRPC01.
+    let q0 = vectors[0].clone();
+    let expected = client.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec_idx".into(),
+        partition_key: None,
+        vector: q0.clone(),
+        top_k: 10,
+        nprobe: Some(4),
+        oversample: Some(4),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    assert_eq!(expected.hits.len(), 10);
+    assert!(expected.hits.iter().all(|h| h.item.is_none()));
+    let snap_seq = table_rt.metrics_snapshot();
+    assert_eq!(snap_seq.vector_microbatch_bypassed_total, 1);
+    assert_eq!(snap_seq.vector_microbatch_fused_batches_total, 0);
+    assert!(snap_seq.vector_cascade_stage1_screened_total > 0);
+
+    // 2. 8 concurrent threads firing RPCs over GJRPC01 fuse into GEMM batches inside TableRuntime.
+    let threads = 8usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let bar = Arc::clone(&barrier);
+        let cli = client.clone();
+        let q = q0.clone();
+        let exp = expected.hits.clone();
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            for _ in 0..4 {
+                let resp = cli
+                    .vector_query(&VectorQueryReq {
+                        table_id: tid,
+                        index_name: "vec_idx".into(),
+                        partition_key: None,
+                        vector: q.clone(),
+                        top_k: 10,
+                        nprobe: Some(4),
+                        oversample: Some(4),
+                        filter: None,
+                        consistent_read: false,
+                        include_vector: false,
+                        include_item: false,
+                    })
+                    .unwrap();
+                assert_eq!(resp.hits, exp);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let snap_conc = table_rt.metrics_snapshot();
+    assert!(
+        snap_conc.vector_microbatch_fused_batches_total > 0
+            && snap_conc.vector_microbatch_fused_queries_total >= 2,
+        "expected agent GJRPC01 concurrent vector queries to fuse via MicroBatchFusion: {snap_conc:?}"
+    );
+    Ok(())
+}

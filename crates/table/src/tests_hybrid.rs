@@ -816,3 +816,130 @@ fn zero_item_hydration_reads_across_all_branches_and_scratch_reuse() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn spfresh_cascade_telemetry_and_concurrent_microbatch_gemm() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("sota-cascade.img"), 64 << 20)?;
+    let engine = Arc::new(TableEngine::new(store));
+    let tid = TableId(777);
+    let mut schema = hybrid_schema(tid, "sota-cascade");
+    schema.vector_indexes[0].dimension = 64;
+    schema.vector_indexes[0].metric = DistanceMetric::L2;
+    schema.vector_indexes[0].nlist = 4;
+    schema.multi_vector_indexes.clear();
+    schema.sparse_indexes.clear();
+    schema.payload_indexes.clear();
+    engine.create_table(&schema)?;
+
+    let dim = 64usize;
+    let total_docs = 512usize;
+    let mut vectors = Vec::with_capacity(total_docs * dim);
+    let mut state: u64 = 0x507A_CA5C_A0DE_0001;
+    let mut next_f32 = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((state >> 40) as f32) / ((1u32 << 24) as f32) - 0.5
+    };
+    for batch_start in (0..total_docs).step_by(25) {
+        let end = (batch_start + 25).min(total_docs);
+        let mut ops = Vec::with_capacity(end - batch_start);
+        for doc_id in batch_start..end {
+            let cluster = doc_id % 4;
+            let mut v = Vec::with_capacity(dim);
+            for d in 0..dim {
+                let base = if d == cluster * 16 { 4.0 } else { 0.0 };
+                v.push(base + next_f32() * 0.35);
+            }
+            vectors.push(v.clone());
+            let mut item = BTreeMap::new();
+            item.insert("pk".into(), AttributeValue::S("vec".into()));
+            item.insert("sk".into(), AttributeValue::N(doc_id.to_string()));
+            item.insert("emb".into(), AttributeValue::V(v));
+            ops.push(BatchWriteOp::Put(item));
+        }
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps { table_id: tid, ops }],
+        })?;
+    }
+
+    SpfreshMaintainer::new(&engine).maintain_once(tid, "dense_idx")?;
+
+    // 1. Single-threaded queries use 0-wait bypass (fused_batches == 0) and trigger Cascade telemetry.
+    let num_queries = 16usize;
+    let queries: Vec<Vec<f32>> = (0..num_queries).map(|i| vectors[i * 17].clone()).collect();
+    let mut expected = Vec::with_capacity(num_queries);
+    for q in &queries {
+        let resp = engine.vector_query(&contracts::table::VectorQueryReq {
+            table_id: tid,
+            index_name: "dense_idx".into(),
+            partition_key: None,
+            vector: q.clone(),
+            top_k: 10,
+            nprobe: Some(4),
+            oversample: Some(4),
+            filter: None,
+            consistent_read: false,
+            include_vector: false,
+            include_item: false,
+        })?;
+        assert_eq!(resp.hits.len(), 10);
+        expected.push(resp.hits);
+    }
+    let seq_perf = engine.vector_perf_metrics();
+    assert!(
+        seq_perf.cascade_stage1_screened_total > 0,
+        "expected Stage 1 screening on >=64-item posting lists: {seq_perf:?}"
+    );
+    assert!(
+        seq_perf.cascade_stage1_kept_total < seq_perf.cascade_stage1_screened_total,
+        "expected Stage 1 to prune candidates: {seq_perf:?}"
+    );
+    assert!(
+        seq_perf.cascade_rerank_early_stopped_total > 0,
+        "expected rerank early-stopping: {seq_perf:?}"
+    );
+    assert_eq!(seq_perf.microbatch_bypassed_total, num_queries as u64);
+    assert_eq!(seq_perf.microbatch_fused_batches_total, 0);
+
+    // 2. Concurrent queries across 16 threads fuse via MicroBatchFusion with exact parity.
+    let barrier = Arc::new(std::sync::Barrier::new(num_queries));
+    let mut handles = Vec::with_capacity(num_queries);
+    for (qi, exp) in expected.into_iter().enumerate() {
+        let eng = Arc::clone(&engine);
+        let bar = Arc::clone(&barrier);
+        let q = queries[qi].clone();
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            for _ in 0..4 {
+                let resp = eng
+                    .vector_query(&contracts::table::VectorQueryReq {
+                        table_id: tid,
+                        index_name: "dense_idx".into(),
+                        partition_key: None,
+                        vector: q.clone(),
+                        top_k: 10,
+                        nprobe: Some(4),
+                        oversample: Some(4),
+                        filter: None,
+                        consistent_read: false,
+                        include_vector: false,
+                        include_item: false,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    resp.hits, exp,
+                    "concurrent GEMM parity mismatch on query {qi}"
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let mb = engine.microbatch_stats();
+    assert!(
+        mb.fused_batches > 0 && mb.fused_queries >= 2,
+        "expected concurrent queries to fuse GEMM batches: {mb:?}"
+    );
+    Ok(())
+}

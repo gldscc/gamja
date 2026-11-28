@@ -10,7 +10,10 @@ use crate::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
     gateway::gateway_backend::is_partition_retryable_error,
-    vector_http::{VectorGatewayBackend, extract_table_name_field},
+    vector_http::{
+        VectorGatewayBackend, extract_table_name_field,
+        vector_pushdown::{PushdownStats, hydrate_missing_items, scatter_gather_partitions},
+    },
 };
 use contracts::table::{
     AttributeValue, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
@@ -20,7 +23,8 @@ use contracts::table::{
 use serde_json::Value;
 use std::{cmp::Ordering, collections::HashMap};
 use vector_hybrid_codec::{
-    decode_hybrid_query_req, decode_multivec_query_req, encode_hybrid_resp, encode_multivec_resp,
+    decode_hybrid_query_req, decode_multivec_query_req, encode_hybrid_resp_with_pushdown,
+    encode_multivec_resp_with_pushdown,
 };
 
 /// Handle REST `POST /v1/vector/hybrid` or `POST /v1/tables/{table}/vectors/hybrid`.
@@ -95,8 +99,14 @@ fn dispatch_hybrid_search(
     let (req, pk_hint) = decode_hybrid_query_req(body, &schema)?;
     let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
     admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = execute_hybrid_query(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
-    Ok(encode_hybrid_resp(&resp, &schema, pascal_case))
+    let (resp, pushdown) =
+        execute_hybrid_query_with_stats(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
+    Ok(encode_hybrid_resp_with_pushdown(
+        &resp,
+        &schema,
+        pascal_case,
+        Some(&pushdown),
+    ))
 }
 
 fn dispatch_multivec_search(
@@ -115,21 +125,39 @@ fn dispatch_multivec_search(
     let (req, pk_hint) = decode_multivec_query_req(body, &schema)?;
     let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
     admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = execute_multivec_query(&req, pk_hint.as_ref(), &schema, executor, vector_backend)?;
-    Ok(encode_multivec_resp(&resp, &schema, pascal_case))
+    let (resp, pushdown) = execute_multivec_query_with_stats(
+        &req,
+        pk_hint.as_ref(),
+        &schema,
+        executor,
+        vector_backend,
+    )?;
+    Ok(encode_multivec_resp_with_pushdown(
+        &resp,
+        &schema,
+        pascal_case,
+        Some(&pushdown),
+    ))
 }
 
-fn execute_hybrid_query(
+pub(crate) fn execute_hybrid_query_with_stats(
     req: &HybridQueryReq,
     pk_hint: Option<&AttributeValue>,
     schema: &TableSchema,
     executor: &dyn PartitionExecutor,
     vector_backend: &dyn VectorGatewayBackend,
-) -> Result<HybridQueryResp, DynamoError> {
+) -> Result<(HybridQueryResp, PushdownStats), DynamoError> {
     if let Some(pk_attr) = pk_hint {
-        return exec_single_partition_vector(pk_attr, schema, executor, vector_backend, |port| {
-            port.hybrid_query(req)
-        });
+        let resp =
+            exec_single_partition_vector(pk_attr, schema, executor, vector_backend, |port| {
+                port.hybrid_query(req)
+            })?;
+        let stats = PushdownStats {
+            pushdown_partitions: 1,
+            local_topk_merged: resp.items.len(),
+            hydrated_items: resp.items.iter().filter(|h| h.item.is_some()).count(),
+        };
+        return Ok((resp, stats));
     }
     let dir = executor.directory(schema.id)?;
     if dir.partitions.len() <= 1 {
@@ -137,33 +165,81 @@ fn execute_hybrid_query(
             Some(p) => vector_backend.vector_port_for_partition(schema.id, p.id)?,
             None => vector_backend.primary_vector_port()?,
         };
-        return port
-            .hybrid_query(req)
-            .map_err(DynamoErrorMapper::from_model_error);
-    }
-
-    let mut per_partition = Vec::with_capacity(dir.partitions.len());
-    for part in &dir.partitions {
-        let port = vector_backend.vector_port_for_partition(schema.id, part.id)?;
         let resp = port
             .hybrid_query(req)
             .map_err(DynamoErrorMapper::from_model_error)?;
-        per_partition.push(resp);
+        let stats = PushdownStats {
+            pushdown_partitions: 1,
+            local_topk_merged: resp.items.len(),
+            hydrated_items: resp.items.iter().filter(|h| h.item.is_some()).count(),
+        };
+        return Ok((resp, stats));
     }
-    Ok(merge_hybrid_responses(per_partition, req.fusion, req.top_k))
+
+    let pushdown_req = if req.include_item {
+        Some(HybridQueryReq {
+            include_item: false,
+            ..req.clone()
+        })
+    } else {
+        None
+    };
+    let effective_req = pushdown_req.as_ref().unwrap_or(req);
+    let per_partition =
+        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, |port| {
+            port.hybrid_query(effective_req)
+        })?;
+    let local_topk_merged: usize = per_partition.iter().map(|r| r.items.len()).sum();
+    let mut merged = merge_hybrid_responses(per_partition, req.fusion, req.top_k);
+
+    let mut hydrated_items = 0usize;
+    if req.include_item {
+        let missing_keys: Vec<_> = merged
+            .items
+            .iter()
+            .filter(|h| h.item.is_none())
+            .map(|h| h.key.clone())
+            .collect();
+        if !missing_keys.is_empty() {
+            let mut hydrated =
+                hydrate_missing_items(schema, &missing_keys, req.consistent_read, None, executor)?;
+            for hit in &mut merged.items {
+                if hit.item.is_none()
+                    && let Some(item) = hydrated.remove(&canonical_key_bytes(&hit.key))
+                {
+                    hit.item = Some(item);
+                    hydrated_items += 1;
+                }
+            }
+        }
+    }
+
+    let stats = PushdownStats {
+        pushdown_partitions: dir.partitions.len(),
+        local_topk_merged,
+        hydrated_items,
+    };
+    Ok((merged, stats))
 }
 
-fn execute_multivec_query(
+pub(crate) fn execute_multivec_query_with_stats(
     req: &MultiVectorQueryReq,
     pk_hint: Option<&AttributeValue>,
     schema: &TableSchema,
     executor: &dyn PartitionExecutor,
     vector_backend: &dyn VectorGatewayBackend,
-) -> Result<MultiVectorQueryResp, DynamoError> {
+) -> Result<(MultiVectorQueryResp, PushdownStats), DynamoError> {
     if let Some(pk_attr) = pk_hint {
-        return exec_single_partition_vector(pk_attr, schema, executor, vector_backend, |port| {
-            port.multi_vector_query(req)
-        });
+        let resp =
+            exec_single_partition_vector(pk_attr, schema, executor, vector_backend, |port| {
+                port.multi_vector_query(req)
+            })?;
+        let stats = PushdownStats {
+            pushdown_partitions: 1,
+            local_topk_merged: resp.items.len(),
+            hydrated_items: resp.items.iter().filter(|h| h.item.is_some()).count(),
+        };
+        return Ok((resp, stats));
     }
     let dir = executor.directory(schema.id)?;
     if dir.partitions.len() <= 1 {
@@ -171,20 +247,61 @@ fn execute_multivec_query(
             Some(p) => vector_backend.vector_port_for_partition(schema.id, p.id)?,
             None => vector_backend.primary_vector_port()?,
         };
-        return port
-            .multi_vector_query(req)
-            .map_err(DynamoErrorMapper::from_model_error);
-    }
-
-    let mut per_partition = Vec::with_capacity(dir.partitions.len());
-    for part in &dir.partitions {
-        let port = vector_backend.vector_port_for_partition(schema.id, part.id)?;
         let resp = port
             .multi_vector_query(req)
             .map_err(DynamoErrorMapper::from_model_error)?;
-        per_partition.push(resp);
+        let stats = PushdownStats {
+            pushdown_partitions: 1,
+            local_topk_merged: resp.items.len(),
+            hydrated_items: resp.items.iter().filter(|h| h.item.is_some()).count(),
+        };
+        return Ok((resp, stats));
     }
-    Ok(merge_multivec_responses(per_partition, req.top_k))
+
+    let pushdown_req = if req.include_item {
+        Some(MultiVectorQueryReq {
+            include_item: false,
+            ..req.clone()
+        })
+    } else {
+        None
+    };
+    let effective_req = pushdown_req.as_ref().unwrap_or(req);
+    let per_partition =
+        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, |port| {
+            port.multi_vector_query(effective_req)
+        })?;
+    let local_topk_merged: usize = per_partition.iter().map(|r| r.items.len()).sum();
+    let mut merged = merge_multivec_responses(per_partition, req.top_k);
+
+    let mut hydrated_items = 0usize;
+    if req.include_item {
+        let missing_keys: Vec<_> = merged
+            .items
+            .iter()
+            .filter(|h| h.item.is_none())
+            .map(|h| h.key.clone())
+            .collect();
+        if !missing_keys.is_empty() {
+            let mut hydrated =
+                hydrate_missing_items(schema, &missing_keys, req.consistent_read, None, executor)?;
+            for hit in &mut merged.items {
+                if hit.item.is_none()
+                    && let Some(item) = hydrated.remove(&canonical_key_bytes(&hit.key))
+                {
+                    hit.item = Some(item);
+                    hydrated_items += 1;
+                }
+            }
+        }
+    }
+
+    let stats = PushdownStats {
+        pushdown_partitions: dir.partitions.len(),
+        local_topk_merged,
+        hydrated_items,
+    };
+    Ok((merged, stats))
 }
 
 fn exec_single_partition_vector<T>(

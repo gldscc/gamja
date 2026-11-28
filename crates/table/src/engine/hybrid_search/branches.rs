@@ -141,7 +141,7 @@ pub(crate) fn execute_branch(
                             leg_k,
                             nprobe,
                             oversample,
-                            Some(bitset),
+                            Some(Arc::clone(bitset)),
                             Some(&state.cache),
                         )?)
                     }
@@ -210,7 +210,9 @@ fn plan_payload_filter(
     let estimated_candidates = planned.matched_count as u64;
     let constraint = match planned.plan {
         FilterExecutionPlan::PreFilterExact => FilterConstraint::ExactIds(planned.to_sorted_ids()),
-        FilterExecutionPlan::PostFilterIvfBitmap => FilterConstraint::Bitmap(planned.into_bitset()),
+        FilterExecutionPlan::PostFilterIvfBitmap => {
+            FilterConstraint::Bitmap(Arc::new(planned.into_bitset()))
+        }
     };
     Ok(FilterStage::Filtered(PayloadFilterState {
         cache: p_cache,

@@ -2,7 +2,7 @@ use crate::{
     engine::{
         codec::SpfreshMapEntry,
         store_io::{self, scan_snapshot_prefix},
-        vector_tiering::{ColdVectorManifest, load_cold_manifest_snap},
+        vector_tiering::{AtomicVectorPerfMetrics, ColdVectorManifest, load_cold_manifest_snap},
     },
     keys,
 };
@@ -18,7 +18,7 @@ use std::{
 };
 use vector::{
     Error as VecError,
-    spfresh::{CentroidDirectory, PostingList, PostingListId, VectorRecordId},
+    spfresh::{CentroidDirectory, MicroBatchFusion, PostingList, PostingListId, VectorRecordId},
 };
 use volume::{Address, Snapshot, extent::ExtentRef};
 
@@ -161,7 +161,8 @@ pub(super) struct CachedPostingEntry {
 }
 
 /// Cached SPFresh `CentroidDirectory`, lazy codes-only `PostingList` cache, optional
-/// `ColdVectorManifest`, `pk_ord -> (lists, vec_ids)` index, and dense `record_id` maps.
+/// `ColdVectorManifest`, `pk_ord -> (lists, vec_ids)` index, dense `record_id` maps,
+/// and per-index `MicroBatchFusion` GEMM coalescer.
 pub(crate) struct CachedSpfreshIndex {
     pub(super) gen_state: Arc<SpfreshIndexGeneration>,
     pub(super) cached_gen: u64,
@@ -172,6 +173,14 @@ pub(crate) struct CachedSpfreshIndex {
     pub(super) pk_index: HashMap<Vec<u8>, PkPostingIndex>,
     pub(super) record_to_doc: RecordToDocMap,
     pub(super) record_to_key: RecordToKeyMap,
+    pub(crate) microbatch: Arc<MicroBatchFusion>,
+    vector_perf: Arc<AtomicVectorPerfMetrics>,
+}
+
+impl Drop for CachedSpfreshIndex {
+    fn drop(&mut self) {
+        self.vector_perf.retire_microbatch(self.microbatch.stats());
+    }
 }
 
 impl CachedSpfreshIndex {
@@ -182,6 +191,7 @@ impl CachedSpfreshIndex {
         gen_state: Arc<SpfreshIndexGeneration>,
         cached_gen: u64,
         store_generation: u64,
+        vector_perf: Arc<AtomicVectorPerfMetrics>,
     ) -> Result<Option<Self>> {
         let Some(directory) = store_io::load_centroid_directory(snap, table_id, vidx_id)? else {
             return Ok(None);
@@ -244,6 +254,8 @@ impl CachedSpfreshIndex {
             pk_index,
             record_to_doc,
             record_to_key,
+            microbatch: Arc::new(MicroBatchFusion::default()),
+            vector_perf,
         }))
     }
 

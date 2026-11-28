@@ -20,7 +20,7 @@ use volume::Snapshot;
 
 pub(crate) enum FilterConstraint {
     ExactIds(Vec<u32>),
-    Bitmap(DocBitset),
+    Bitmap(Arc<DocBitset>),
 }
 
 impl FilterConstraint {

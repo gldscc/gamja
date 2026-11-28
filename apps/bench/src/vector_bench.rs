@@ -8,6 +8,11 @@ use crate::{
         build_multivec_schema, doc_id_from_key, generate_dense_corpus, nanos, populate_dense_table,
         populate_multivec_table, recall_overlap, summarize_series,
     },
+    vector_bench_sota::{
+        CascadeEarlyStopReport, MicroBatchGemmReport, MultiPartitionPushdownReport,
+        bench_cascade_early_stopping, bench_concurrent_microbatch_gemm,
+        bench_multi_partition_pushdown, compute_dense_truth,
+    },
 };
 use contracts::table::{
     ExecutionPath, FusionStrategy, HybridQueryReq, MultiVectorQueryReq, PayloadPredicate,
@@ -98,6 +103,9 @@ pub struct VectorBenchReport {
     pub hybrid_dense_bm25_rrf: HybridReport,
     pub payload_prefilter_vs_postfilter_lt_1pct: PayloadFilterReport,
     pub multivec_maxsim: MultiVecReport,
+    pub cascade_early_stopping: CascadeEarlyStopReport,
+    pub concurrent_microbatch_gemm: MicroBatchGemmReport,
+    pub multi_partition_pushdown: MultiPartitionPushdownReport,
 }
 
 fn bench_dense(engine: &TableEngine, tid: TableId, corpus: &DenseCorpus) -> Result<DenseReport> {
@@ -547,8 +555,10 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
     fs::create_dir(&store_dir)?;
 
     let group = Group::create_image(store_dir.join("vector.img"), args.settings.capacity_bytes)?;
-    let store = Arc::new(Store::new(group, args.settings.native_limits()?)?);
-    let engine = TableEngine::new(store);
+    let mut limits = args.settings.native_limits()?;
+    limits.max_read_views = limits.max_read_views.max(64);
+    let store = Arc::new(Store::new(group, limits)?);
+    let engine = Arc::new(TableEngine::new(store));
 
     let tid_hybrid = TableId(101);
     let tid_mv = TableId(102);
@@ -559,6 +569,7 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
     let corpus = generate_dense_corpus(args.settings.seed, num_queries);
     let (wand, payload_idx, spfresh_dir, spfresh_storage) =
         populate_dense_table(&engine, tid_hybrid, &corpus)?;
+    let dense_truth = compute_dense_truth(&corpus);
 
     let dense = bench_dense(&engine, tid_hybrid, &corpus)?;
     let hybrid = bench_hybrid(&engine, tid_hybrid, &corpus, &wand)?;
@@ -571,13 +582,21 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         &spfresh_storage,
     )?;
     let multivec = bench_multivec(&engine, tid_mv, args.settings.seed, num_queries)?;
+    let cascade = bench_cascade_early_stopping(&engine, tid_hybrid, &corpus, &dense_truth)?;
+    let microbatch = bench_concurrent_microbatch_gemm(&engine, tid_hybrid, &corpus, &dense_truth)?;
+    let pushdown = bench_multi_partition_pushdown(args, &corpus, &dense_truth)?;
 
     let errors = dense.latency.errors
         + hybrid.latency.errors
         + payload.pre_filter.latency.errors
         + payload.post_filter.latency.errors
         + multivec.exact_f32.latency.errors
-        + multivec.rabitq4.latency.errors;
+        + multivec.rabitq4.latency.errors
+        + cascade.latency.errors
+        + microbatch.serial_latency.errors
+        + microbatch.concurrent_latency.errors
+        + pushdown.unpushed_latency.errors
+        + pushdown.pushdown_latency.errors;
 
     let report = VectorBenchReport {
         format_version: 1,
@@ -588,6 +607,9 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         hybrid_dense_bm25_rrf: hybrid,
         payload_prefilter_vs_postfilter_lt_1pct: payload,
         multivec_maxsim: multivec,
+        cascade_early_stopping: cascade,
+        concurrent_microbatch_gemm: microbatch,
+        multi_partition_pushdown: pushdown,
     };
 
     let out_bytes = serde_json::to_vec_pretty(&report)?;
@@ -596,41 +618,5 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
 }
 
 pub fn human(report: &VectorBenchReport) {
-    let d = &report.dense_rabitq4_fastscan32;
-    println!(
-        "[1] Dense RaBitQ4+FastScan32: Recall@10={:.4} QPS={:.1} p99={:.3} ms",
-        d.recall_at_10,
-        d.latency.qps,
-        d.latency.p99_ns as f64 / 1e6
-    );
-    let h = &report.hybrid_dense_bm25_rrf;
-    println!(
-        "[2] Hybrid Dense+BM25 RRF ({}): Recall@10={:.4} QPS={:.1} p99={:.3} ms",
-        h.execution_path,
-        h.recall_at_10,
-        h.latency.qps,
-        h.latency.p99_ns as f64 / 1e6
-    );
-    let p = &report.payload_prefilter_vs_postfilter_lt_1pct;
-    println!(
-        "[3] <1% Payload ({:.2}% / {} bps): PreFilter p99={:.3} ms (QPS={:.1}) vs PostFilter p99={:.3} ms (QPS={:.1}) | speedup={:.2}x QPS_ratio={:.2}x",
-        p.selectivity_pct,
-        p.selectivity_bps,
-        p.pre_filter.latency.p99_ns as f64 / 1e6,
-        p.pre_filter.latency.qps,
-        p.post_filter.latency.p99_ns as f64 / 1e6,
-        p.post_filter.latency.qps,
-        p.speedup_p99_ratio,
-        p.qps_ratio
-    );
-    let m = &report.multivec_maxsim;
-    println!(
-        "[4] Multi-Vector MaxSim: ExactF32 Recall@10={:.4} QPS={:.1} p99={:.3} ms | RaBitQ4 Recall@10={:.4} QPS={:.1} p99={:.3} ms",
-        m.exact_f32.recall_at_10,
-        m.exact_f32.latency.qps,
-        m.exact_f32.latency.p99_ns as f64 / 1e6,
-        m.rabitq4.recall_at_10,
-        m.rabitq4.latency.qps,
-        m.rabitq4.latency.p99_ns as f64 / 1e6
-    );
+    crate::vector_bench_sota::human(report);
 }

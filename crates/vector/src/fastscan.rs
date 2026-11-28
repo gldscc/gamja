@@ -4,7 +4,7 @@
 
 use crate::{Error, Result, simd};
 
-pub use crate::simd::{fastscan32_lut_blocks, fastscan64_lut_blocks};
+pub use crate::simd::{fastscan32_lut_blocks, fastscan32_lut_blocks_batch, fastscan64_lut_blocks};
 
 /// Number of vectors packed into a single transposed FastScan block.
 pub const FASTSCAN_BLOCK_LANES: usize = 32;
@@ -155,6 +155,37 @@ impl FastScanBlock32 {
             "FastScanBlock32 accumulate_pair padded_dim mismatch"
         );
         simd::fastscan64_lut_blocks(&first.blocks, &second.blocks, query_lut.luts(), out_u32);
+    }
+
+    /// Accumulates quantized 4-bit LUT dot sums across a batch of queries simultaneously.
+    #[inline]
+    pub fn accumulate_batch(
+        &self,
+        query_luts: &[&QueryLut4],
+        out_u32: &mut [[u32; FASTSCAN_BLOCK_LANES]],
+    ) {
+        assert_eq!(
+            query_luts.len(),
+            out_u32.len(),
+            "FastScanBlock32 accumulate_batch length mismatch"
+        );
+        let mut offset = 0usize;
+        while offset < query_luts.len() {
+            let chunk_len = (query_luts.len() - offset).min(32);
+            let mut lut_refs: [&[[u8; 16]]; 32] = [&[]; 32];
+            for (dst, lut) in lut_refs[..chunk_len]
+                .iter_mut()
+                .zip(query_luts[offset..offset + chunk_len].iter())
+            {
+                *dst = lut.luts();
+            }
+            simd::fastscan32_lut_blocks_batch(
+                &self.blocks,
+                &lut_refs[..chunk_len],
+                &mut out_u32[offset..offset + chunk_len],
+            );
+            offset += chunk_len;
+        }
     }
 }
 

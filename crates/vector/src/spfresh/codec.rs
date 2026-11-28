@@ -12,7 +12,8 @@ use super::{
 use crate::{
     DistanceMetric, Error, Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding, Result,
     fastscan::{FASTSCAN_BLOCK_LANES, FastScanBlock32},
-    quantizer::make_quantizer,
+    quantizer::{make_quantizer, read_f32_le},
+    rabitq4::{binary_code_bytes, pack_binary_sign_code_from_blocks},
 };
 
 const FORMAT_VERSION: u32 = 1;
@@ -326,6 +327,26 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
     let std_metas = cur.read_bytes(std_meta_bytes)?.to_vec();
     let raw_vecs = cur.read_bytes(raw_bytes)?.to_vec();
 
+    let mut rabitq1_codes = Vec::new();
+    if quantizer_kind == QuantizerKind::RaBitQ4 && count > 0 {
+        let bin_stride = binary_code_bytes(padded_dim);
+        rabitq1_codes.resize(count * bin_stride, 0);
+        for slot in 0..count {
+            let block_idx = slot / FASTSCAN_BLOCK_LANES;
+            let lane = slot % FASTSCAN_BLOCK_LANES;
+            let meta = &rabitq4_metas[slot * 16..(slot + 1) * 16];
+            let scale = read_f32_le(meta, 8);
+            let offset = read_f32_le(meta, 12);
+            pack_binary_sign_code_from_blocks(
+                packed_fastscan[block_idx].as_blocks(),
+                lane,
+                scale,
+                offset,
+                &mut rabitq1_codes[slot * bin_stride..(slot + 1) * bin_stride],
+            );
+        }
+    }
+
     Ok(PostingList {
         list_id,
         version: list_version,
@@ -340,6 +361,7 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
         pk_hashes,
         packed_fastscan,
         rabitq4_metas,
+        rabitq1_codes,
         std_codes,
         std_metas,
         raw_vecs,

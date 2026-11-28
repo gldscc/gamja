@@ -5,7 +5,9 @@ use crate::{
         decode_f32_vector, decode_multi_vector, decode_sparse_vector, encode_item, encode_key,
     },
     error::DynamoError,
-    vector_http::{decode_partition_key_flex, encode_vector_hit, get_str},
+    vector_http::{
+        decode_partition_key_flex, encode_vector_hit, get_str, vector_pushdown::PushdownStats,
+    },
 };
 use contracts::table::{
     AttributeValue, ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp,
@@ -404,10 +406,11 @@ fn decode_payload_value(val: &Value) -> Result<PayloadValue, DynamoError> {
     Err(DynamoError::validation("unsupported PayloadValue"))
 }
 
-pub(super) fn encode_hybrid_resp(
+pub(super) fn encode_hybrid_resp_with_pushdown(
     resp: &HybridQueryResp,
     schema: &TableSchema,
     pascal_case: bool,
+    pushdown: Option<&PushdownStats>,
 ) -> Value {
     let (k_key, k_item, k_score, k_dr, k_sr) = if pascal_case {
         ("Key", "Item", "Score", "DenseRank", "SparseRank")
@@ -436,23 +439,29 @@ pub(super) fn encode_hybrid_resp(
             Value::Object(m)
         })
         .collect();
-    finish_search_resp(items, resp.plan.as_ref(), pascal_case)
+    finish_search_resp(items, resp.plan.as_ref(), pushdown, pascal_case)
 }
 
-pub(super) fn encode_multivec_resp(
+pub(super) fn encode_multivec_resp_with_pushdown(
     resp: &MultiVectorQueryResp,
     schema: &TableSchema,
     pascal_case: bool,
+    pushdown: Option<&PushdownStats>,
 ) -> Value {
     let items: Vec<Value> = resp
         .items
         .iter()
         .map(|h| encode_vector_hit(h, schema, pascal_case))
         .collect();
-    finish_search_resp(items, resp.plan.as_ref(), pascal_case)
+    finish_search_resp(items, resp.plan.as_ref(), pushdown, pascal_case)
 }
 
-fn finish_search_resp(items: Vec<Value>, plan: Option<&QueryPlanInfo>, pascal_case: bool) -> Value {
+fn finish_search_resp(
+    items: Vec<Value>,
+    plan: Option<&QueryPlanInfo>,
+    pushdown: Option<&PushdownStats>,
+    pascal_case: bool,
+) -> Value {
     let (k_items, k_plan) = if pascal_case {
         ("Items", "Plan")
     } else {
@@ -461,12 +470,19 @@ fn finish_search_resp(items: Vec<Value>, plan: Option<&QueryPlanInfo>, pascal_ca
     let mut out = Map::new();
     out.insert(k_items.into(), Value::Array(items));
     if let Some(plan) = plan {
-        out.insert(k_plan.into(), encode_query_plan(plan, pascal_case));
+        out.insert(
+            k_plan.into(),
+            encode_query_plan(plan, pushdown, pascal_case),
+        );
     }
     Value::Object(out)
 }
 
-fn encode_query_plan(plan: &QueryPlanInfo, pascal_case: bool) -> Value {
+fn encode_query_plan(
+    plan: &QueryPlanInfo,
+    pushdown: Option<&PushdownStats>,
+    pascal_case: bool,
+) -> Value {
     let path_str = match plan.execution_path {
         ExecutionPath::DenseOnly => "DenseOnly",
         ExecutionPath::SparseWand => "SparseWand",
@@ -476,17 +492,52 @@ fn encode_query_plan(plan: &QueryPlanInfo, pascal_case: bool) -> Value {
         ExecutionPath::PostFilterIvfBitmap => "PostFilterIvfBitmap",
         ExecutionPath::MultiVectorMaxSim => "MultiVectorMaxSim",
     };
+    let mut m = Map::new();
     if pascal_case {
-        serde_json::json!({
-            "ExecutionPath": path_str,
-            "EstimatedCandidates": plan.estimated_candidates,
-            "SelectivityBps": plan.selectivity_bps,
-        })
+        m.insert("ExecutionPath".into(), serde_json::json!(path_str));
+        m.insert(
+            "EstimatedCandidates".into(),
+            serde_json::json!(plan.estimated_candidates),
+        );
+        m.insert(
+            "SelectivityBps".into(),
+            serde_json::json!(plan.selectivity_bps),
+        );
+        if let Some(pd) = pushdown {
+            m.insert(
+                "PushdownPartitions".into(),
+                serde_json::json!(pd.pushdown_partitions),
+            );
+            m.insert(
+                "LocalTopkMerged".into(),
+                serde_json::json!(pd.local_topk_merged),
+            );
+            m.insert("HydratedItems".into(), serde_json::json!(pd.hydrated_items));
+        }
     } else {
-        serde_json::json!({
-            "execution_path": path_str,
-            "estimated_candidates": plan.estimated_candidates,
-            "selectivity_bps": plan.selectivity_bps,
-        })
+        m.insert("execution_path".into(), serde_json::json!(path_str));
+        m.insert(
+            "estimated_candidates".into(),
+            serde_json::json!(plan.estimated_candidates),
+        );
+        m.insert(
+            "selectivity_bps".into(),
+            serde_json::json!(plan.selectivity_bps),
+        );
+        if let Some(pd) = pushdown {
+            m.insert(
+                "pushdown_partitions".into(),
+                serde_json::json!(pd.pushdown_partitions),
+            );
+            m.insert(
+                "local_topk_merged".into(),
+                serde_json::json!(pd.local_topk_merged),
+            );
+            m.insert(
+                "hydrated_items".into(),
+                serde_json::json!(pd.hydrated_items),
+            );
+        }
     }
+    Value::Object(m)
 }

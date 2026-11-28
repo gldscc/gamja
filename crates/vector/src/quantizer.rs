@@ -21,12 +21,16 @@ pub struct PreparedQuery {
     pub(crate) i8_scale: f32,
     pub(crate) i8_sum_q: f32,
     pub(crate) rabitq4_lut: QueryLut4,
+    pub(crate) rabitq1_bits: Vec<u8>,
 }
 
 impl PreparedQuery {
     /// Approximate heap capacity currently held by this prepared query in bytes.
     pub fn capacity_bytes(&self) -> usize {
-        self.floats.capacity() * 4 + self.i8_bytes.capacity() + self.rabitq4_lut.capacity_bytes()
+        self.floats.capacity() * 4
+            + self.i8_bytes.capacity()
+            + self.rabitq4_lut.capacity_bytes()
+            + self.rabitq1_bits.capacity()
     }
 }
 
