@@ -42,7 +42,30 @@ const DEFAULT_POLICY: ShieldPolicy = {
   auto_worm_freeze: true,
   auto_quarantine_principal: true,
   worm_retain_secs: 86_400,
+  exempt_principals: [],
+  exempt_buckets: [],
 };
+
+function parseExemptList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\n,]+/)) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function normalizePolicy(policy: ShieldPolicy): ShieldPolicy {
+  return {
+    ...policy,
+    exempt_principals: policy.exempt_principals ?? [],
+    exempt_buckets: policy.exempt_buckets ?? [],
+  };
+}
 
 type GuardedShieldAction =
   | { kind: 'restore_worm'; lock: WormLockRecord }
@@ -61,6 +84,8 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
     suspected_alerts_total: 0,
   });
   const [policyDraft, setPolicyDraft] = React.useState<ShieldPolicy>(DEFAULT_POLICY);
+  const [exemptPrincipalsText, setExemptPrincipalsText] = React.useState('');
+  const [exemptBucketsText, setExemptBucketsText] = React.useState('');
   const [savingPolicy, setSavingPolicy] = React.useState(false);
 
   const [wormPage, setWormPage] = React.useState(1);
@@ -70,15 +95,23 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
 
   const [pendingAction, setPendingAction] = React.useState<GuardedShieldAction | null>(null);
 
+  const syncPolicyDraft = React.useCallback((nextPolicy: ShieldPolicy) => {
+    const normalized = normalizePolicy(nextPolicy);
+    setPolicyDraft(normalized);
+    setExemptPrincipalsText(normalized.exempt_principals.join(', '));
+    setExemptBucketsText(normalized.exempt_buckets.join(', '));
+  }, []);
+
   const refreshStatus = React.useCallback(async () => {
     try {
       const next = await getShieldStatus();
-      setStatus(next);
-      setPolicyDraft(next.policy);
+      const normalizedPolicy = normalizePolicy(next.policy);
+      setStatus({ ...next, policy: normalizedPolicy });
+      syncPolicyDraft(normalizedPolicy);
     } catch {
       // Keep default/last state if shield status endpoint is unavailable.
     }
-  }, []);
+  }, [syncPolicyDraft]);
 
   React.useEffect(() => {
     void refreshStatus();
@@ -87,8 +120,13 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
   async function handleSavePolicy() {
     setSavingPolicy(true);
     try {
-      const saved = await updateShieldPolicy(policyDraft, csrfToken);
-      setPolicyDraft(saved);
+      const nextPolicy: ShieldPolicy = {
+        ...policyDraft,
+        exempt_principals: parseExemptList(exemptPrincipalsText),
+        exempt_buckets: parseExemptList(exemptBucketsText),
+      };
+      const saved = normalizePolicy(await updateShieldPolicy(nextPolicy, csrfToken));
+      syncPolicyDraft(saved);
       setStatus((prev) => ({ ...prev, policy: saved }));
       toast('Saved Ransomware Shield policy', 'success');
     } catch (err) {
@@ -325,6 +363,59 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
                 className="font-mono-gamja"
                 aria-label={t('shield.retain_secs')}
               />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label
+                htmlFor="shield-exempt-principals"
+                className="block text-xs font-medium text-[#595959]"
+              >
+                {t('shield.exempt_principals')}
+              </label>
+              <Input
+                id="shield-exempt-principals"
+                type="text"
+                value={exemptPrincipalsText}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setExemptPrincipalsText(raw);
+                  setPolicyDraft((prev) => ({
+                    ...prev,
+                    exempt_principals: parseExemptList(raw),
+                  }));
+                }}
+                placeholder="svc:backup, user:importer"
+                className="font-mono-gamja"
+                aria-label={t('shield.exempt_principals')}
+              />
+              <p className="text-[11px] text-[#666666]">{t('shield.exempt_principals_hint')}</p>
+            </div>
+            <div className="space-y-1">
+              <label
+                htmlFor="shield-exempt-buckets"
+                className="block text-xs font-medium text-[#595959]"
+              >
+                {t('shield.exempt_buckets')}
+              </label>
+              <Input
+                id="shield-exempt-buckets"
+                type="text"
+                value={exemptBucketsText}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setExemptBucketsText(raw);
+                  setPolicyDraft((prev) => ({
+                    ...prev,
+                    exempt_buckets: parseExemptList(raw),
+                  }));
+                }}
+                placeholder="cold-archive, staging-tmp"
+                className="font-mono-gamja"
+                aria-label={t('shield.exempt_buckets')}
+              />
+              <p className="text-[11px] text-[#666666]">{t('shield.exempt_buckets_hint')}</p>
             </div>
           </div>
 

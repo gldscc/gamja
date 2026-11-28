@@ -62,6 +62,8 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
         auto_worm_freeze: true,
         auto_quarantine_principal: true,
         worm_retain_secs: 86_400,
+        exempt_principals: ['svc:backup'],
+        exempt_buckets: ['cold-archive'],
       },
       active_worm_locks: [
         {
@@ -145,12 +147,26 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     expect(screen.getAllByText('user:mallory').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('inc-rw-1')).toBeInTheDocument();
 
-    // Update policy toggle and save
+    // View existing policy exemptions, edit them, update policy toggle, and save
+    const exemptPrincipalsInput = screen.getByLabelText('Exempt Principals');
+    const exemptBucketsInput = screen.getByLabelText('Exempt Buckets');
+    expect(exemptPrincipalsInput).toHaveValue('svc:backup');
+    expect(exemptBucketsInput).toHaveValue('cold-archive');
+
+    await user.clear(exemptPrincipalsInput);
+    await user.type(exemptPrincipalsInput, 'svc:backup, svc:etl');
+    await user.clear(exemptBucketsInput);
+    await user.type(exemptBucketsInput, 'cold-archive, staging-tmp');
+
     await user.click(screen.getByRole('switch', { name: 'Auto WORM Freeze' }));
     await user.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
     await waitFor(() =>
       expect(api.updateShieldPolicy).toHaveBeenCalledWith(
-        expect.objectContaining({ auto_worm_freeze: false }),
+        expect.objectContaining({
+          auto_worm_freeze: false,
+          exempt_principals: ['svc:backup', 'svc:etl'],
+          exempt_buckets: ['cold-archive', 'staging-tmp'],
+        }),
         'csrf-admin',
       ),
     );

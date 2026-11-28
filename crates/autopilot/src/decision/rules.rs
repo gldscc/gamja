@@ -23,6 +23,7 @@ pub enum FeatureMetric {
     ScrubLagPct,
     ObservedRatioPct,
     BurstOps,
+    DefiniteRansomwareSignal,
 }
 
 impl FeatureMetric {
@@ -38,6 +39,7 @@ impl FeatureMetric {
             Self::ScrubLagPct => u64::from(features.scrub_lag_pct),
             Self::ObservedRatioPct => u64::from(features.observed_ratio_pct),
             Self::BurstOps => u64::from(features.burst_ops),
+            Self::DefiniteRansomwareSignal => u64::from(features.definite_ransomware_signal),
         }
     }
 }

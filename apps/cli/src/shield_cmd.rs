@@ -1,10 +1,10 @@
 //! Ransomware Shield & WORM Retention Lock CLI:
-//! `gamja shield {status, quarantine, unquarantine, worm-list, worm-seal, worm-restore}`.
+//! `gamja shield {status, policy, quarantine, unquarantine, worm-list, worm-seal, worm-restore}`.
 
 use crate::{
     ArgCursor,
     branch_http::{BackendFlags, ShieldBackend, console_get, console_post},
-    output::OutputFormat,
+    output::{OutputFormat, format_aligned_grid},
     remote::ConnectionFlags,
     text,
 };
@@ -25,6 +25,7 @@ const WRITE_WAIT: Duration = Duration::from_secs(2);
 
 pub const SHIELD_USAGE: &str = "Usage:
   gamja shield status [--json]
+  gamja shield policy [--enabled <bool>] [--ratio-floor <f64>] [--min-ops <n>] [--min-bytes <n>] [--window-secs <n>] [--auto-worm <bool>] [--auto-quarantine <bool>] [--retain-secs <n>] [--exempt-principals <csv>] [--add-exempt-principal <id>] [--remove-exempt-principal <id>] [--exempt-buckets <csv>] [--add-exempt-bucket <name>] [--remove-exempt-bucket <name>] [--json]
   gamja shield quarantine --principal <id> --reason <text> [--incident <id>] [--worm-lock-id <id>] [--json]
   gamja shield unquarantine <principal_id> [--json]
   gamja shield worm-list [--json]
@@ -71,6 +72,7 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
     let effective_fmt = if top_json { OutputFormat::Json } else { format };
     match sub_str {
         "status" => cmd_status(conn, &rest, effective_fmt),
+        "policy" => cmd_policy(conn, &rest, effective_fmt),
         "quarantine" => cmd_quarantine(conn, &rest, effective_fmt),
         "unquarantine" => cmd_unquarantine(conn, &rest, effective_fmt),
         "worm-list" => cmd_worm_list(conn, &rest, effective_fmt),
@@ -117,8 +119,10 @@ fn cmd_status(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         format
     };
     match resolve_target(conn, &bf)? {
-        Target::Controller(c) => out_fmt.present(&c.connect_controller()?.shield_status()?),
-        Target::Backend(ShieldBackend::Local(store)) => out_fmt.present(&local_status(&store)?),
+        Target::Controller(c) => present_status(out_fmt, &c.connect_controller()?.shield_status()?),
+        Target::Backend(ShieldBackend::Local(store)) => {
+            present_status(out_fmt, &local_status(&store)?)
+        }
         Target::Backend(ShieldBackend::Console {
             origin,
             cookie,
@@ -130,9 +134,412 @@ fn cmd_status(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
                 cookie.as_deref(),
                 csrf.as_deref(),
             )?;
+            if out_fmt == OutputFormat::Table
+                && let Ok(reply) = serde_json::from_value::<ShieldStatusReply>(val.clone())
+            {
+                print_status_table(&reply);
+                return Ok(());
+            }
             out_fmt.present(&val)
         }
     }
+}
+
+#[derive(Default)]
+struct PolicyUpdates {
+    enabled: Option<bool>,
+    compression_ratio_floor: Option<f64>,
+    min_burst_ops: Option<u32>,
+    min_burst_bytes: Option<u64>,
+    window_secs: Option<u64>,
+    auto_worm_freeze: Option<bool>,
+    auto_quarantine_principal: Option<bool>,
+    worm_retain_secs: Option<u64>,
+    exempt_principals_replace: Option<String>,
+    exempt_principals_add: Vec<String>,
+    exempt_principals_remove: Vec<String>,
+    exempt_buckets_replace: Option<String>,
+    exempt_buckets_add: Vec<String>,
+    exempt_buckets_remove: Vec<String>,
+}
+
+impl PolicyUpdates {
+    fn has_any(&self) -> bool {
+        self.enabled.is_some()
+            || self.compression_ratio_floor.is_some()
+            || self.min_burst_ops.is_some()
+            || self.min_burst_bytes.is_some()
+            || self.window_secs.is_some()
+            || self.auto_worm_freeze.is_some()
+            || self.auto_quarantine_principal.is_some()
+            || self.worm_retain_secs.is_some()
+            || self.exempt_principals_replace.is_some()
+            || !self.exempt_principals_add.is_empty()
+            || !self.exempt_principals_remove.is_empty()
+            || self.exempt_buckets_replace.is_some()
+            || !self.exempt_buckets_add.is_empty()
+            || !self.exempt_buckets_remove.is_empty()
+    }
+
+    fn apply_to(&self, policy: &mut ShieldPolicy) {
+        if let Some(v) = self.enabled {
+            policy.enabled = v;
+        }
+        if let Some(v) = self.compression_ratio_floor {
+            policy.compression_ratio_floor = v;
+        }
+        if let Some(v) = self.min_burst_ops {
+            policy.min_burst_ops = v;
+        }
+        if let Some(v) = self.min_burst_bytes {
+            policy.min_burst_bytes = v;
+        }
+        if let Some(v) = self.window_secs {
+            policy.window_secs = v;
+        }
+        if let Some(v) = self.auto_worm_freeze {
+            policy.auto_worm_freeze = v;
+        }
+        if let Some(v) = self.auto_quarantine_principal {
+            policy.auto_quarantine_principal = v;
+        }
+        if let Some(v) = self.worm_retain_secs {
+            policy.worm_retain_secs = v;
+        }
+        apply_list_updates(
+            &mut policy.exempt_principals,
+            self.exempt_principals_replace.as_deref(),
+            &self.exempt_principals_add,
+            &self.exempt_principals_remove,
+        );
+        apply_list_updates(
+            &mut policy.exempt_buckets,
+            self.exempt_buckets_replace.as_deref(),
+            &self.exempt_buckets_add,
+            &self.exempt_buckets_remove,
+        );
+    }
+}
+
+fn cmd_policy(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut updates = PolicyUpdates::default();
+
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        if bf.consume_common(flag, &mut cursor)? {
+            continue;
+        }
+        match flag {
+            "--enabled" => {
+                let raw = cursor.next_str("--enabled requires true or false")?;
+                updates.enabled = Some(parse_bool_flag(raw, "--enabled requires true or false")?);
+            }
+            "--ratio-floor" => {
+                updates.compression_ratio_floor =
+                    Some(cursor.next_num("--ratio-floor requires a float")?);
+            }
+            "--min-ops" => {
+                updates.min_burst_ops = Some(cursor.next_num("--min-ops requires a u32")?);
+            }
+            "--min-bytes" => {
+                updates.min_burst_bytes = Some(cursor.next_num("--min-bytes requires a u64")?);
+            }
+            "--window-secs" => {
+                updates.window_secs = Some(cursor.next_num("--window-secs requires seconds")?);
+            }
+            "--auto-worm" => {
+                let raw = cursor.next_str("--auto-worm requires true or false")?;
+                updates.auto_worm_freeze =
+                    Some(parse_bool_flag(raw, "--auto-worm requires true or false")?);
+            }
+            "--auto-quarantine" => {
+                let raw = cursor.next_str("--auto-quarantine requires true or false")?;
+                updates.auto_quarantine_principal = Some(parse_bool_flag(
+                    raw,
+                    "--auto-quarantine requires true or false",
+                )?);
+            }
+            "--retain-secs" => {
+                updates.worm_retain_secs = Some(cursor.next_num("--retain-secs requires seconds")?);
+            }
+            "--exempt-principals" => {
+                updates.exempt_principals_replace = Some(
+                    cursor.next_string("--exempt-principals requires a comma-separated list")?,
+                );
+            }
+            "--add-exempt-principal" => {
+                updates
+                    .exempt_principals_add
+                    .push(cursor.next_string("--add-exempt-principal requires a principal_id")?);
+            }
+            "--remove-exempt-principal" => {
+                updates
+                    .exempt_principals_remove
+                    .push(cursor.next_string("--remove-exempt-principal requires a principal_id")?);
+            }
+            "--exempt-buckets" => {
+                updates.exempt_buckets_replace =
+                    Some(cursor.next_string("--exempt-buckets requires a comma-separated list")?);
+            }
+            "--add-exempt-bucket" => {
+                updates
+                    .exempt_buckets_add
+                    .push(cursor.next_string("--add-exempt-bucket requires a bucket name")?);
+            }
+            "--remove-exempt-bucket" => {
+                updates
+                    .exempt_buckets_remove
+                    .push(cursor.next_string("--remove-exempt-bucket requires a bucket name")?);
+            }
+            _ => return Err(Error::InvalidArgument(SHIELD_USAGE)),
+        }
+    }
+
+    let out_fmt = if bf.json_flag {
+        OutputFormat::Json
+    } else {
+        format
+    };
+
+    match resolve_target(conn, &bf)? {
+        Target::Controller(c) => {
+            let client = c.connect_controller()?;
+            let mut policy = client.shield_status()?.policy;
+            if updates.has_any() {
+                updates.apply_to(&mut policy);
+                policy.validate()?;
+                policy = client.shield_update_policy(&policy)?;
+            }
+            present_policy(out_fmt, &policy)
+        }
+        Target::Backend(ShieldBackend::Local(store)) => {
+            let mut policy = local_policy(&store)?;
+            if updates.has_any() {
+                updates.apply_to(&mut policy);
+                policy.validate()?;
+                local_save_policy(&store, &policy)?;
+            }
+            present_policy(out_fmt, &policy)
+        }
+        Target::Backend(ShieldBackend::Console {
+            origin,
+            cookie,
+            csrf,
+        }) => {
+            let status_val = console_get(
+                &origin,
+                "/console/api/admin/shield/status",
+                cookie.as_deref(),
+                csrf.as_deref(),
+            )?;
+            let policy_val = status_val
+                .get("policy")
+                .cloned()
+                .ok_or(Error::Corruption("missing policy in shield status".into()))?;
+            let mut policy: ShieldPolicy = serde_json::from_value(policy_val)
+                .map_err(|_| Error::Corruption("corrupt shield policy JSON".into()))?;
+            if updates.has_any() {
+                updates.apply_to(&mut policy);
+                policy.validate()?;
+                let saved_val = console_post(
+                    &origin,
+                    "/console/api/admin/shield/policy",
+                    cookie.as_deref(),
+                    csrf.as_deref(),
+                    &policy,
+                )?;
+                if out_fmt == OutputFormat::Table
+                    && let Ok(saved) = serde_json::from_value::<ShieldPolicy>(saved_val.clone())
+                {
+                    print_policy_table(&saved);
+                    return Ok(());
+                }
+                return out_fmt.present(&saved_val);
+            }
+            present_policy(out_fmt, &policy)
+        }
+    }
+}
+
+fn parse_bool_flag(raw: &str, err: &'static str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(Error::InvalidArgument(err)),
+    }
+}
+
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn apply_list_updates(
+    list: &mut Vec<String>,
+    replace: Option<&str>,
+    add: &[String],
+    remove: &[String],
+) {
+    if let Some(csv) = replace {
+        *list = parse_csv_list(csv);
+    }
+    for item in add {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            list.push(item.clone());
+        } else if !list.iter().any(|existing| existing == trimmed) {
+            list.push(trimmed.to_owned());
+        }
+    }
+    for item in remove {
+        let trimmed = item.trim();
+        list.retain(|existing| existing != trimmed);
+    }
+}
+
+fn format_exempt_list(items: &[String]) -> String {
+    if items.is_empty() {
+        "(none)".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+fn policy_table_rows(policy: &ShieldPolicy) -> Vec<Vec<String>> {
+    vec![
+        vec!["enabled".to_owned(), policy.enabled.to_string()],
+        vec![
+            "compression_ratio_floor".to_owned(),
+            policy.compression_ratio_floor.to_string(),
+        ],
+        vec!["min_burst_ops".to_owned(), policy.min_burst_ops.to_string()],
+        vec![
+            "min_burst_bytes".to_owned(),
+            policy.min_burst_bytes.to_string(),
+        ],
+        vec!["window_secs".to_owned(), policy.window_secs.to_string()],
+        vec![
+            "auto_worm_freeze".to_owned(),
+            policy.auto_worm_freeze.to_string(),
+        ],
+        vec![
+            "auto_quarantine_principal".to_owned(),
+            policy.auto_quarantine_principal.to_string(),
+        ],
+        vec![
+            "worm_retain_secs".to_owned(),
+            policy.worm_retain_secs.to_string(),
+        ],
+        vec![
+            "exempt_principals".to_owned(),
+            format_exempt_list(&policy.exempt_principals),
+        ],
+        vec![
+            "exempt_buckets".to_owned(),
+            format_exempt_list(&policy.exempt_buckets),
+        ],
+    ]
+}
+
+fn present_policy(out_fmt: OutputFormat, policy: &ShieldPolicy) -> Result<()> {
+    if out_fmt == OutputFormat::Table {
+        print_policy_table(policy);
+        Ok(())
+    } else {
+        out_fmt.present(policy)
+    }
+}
+
+fn print_policy_table(policy: &ShieldPolicy) {
+    let rows = policy_table_rows(policy);
+    println!(
+        "{}",
+        format_aligned_grid(&["FIELD".to_owned(), "VALUE".to_owned()], &rows)
+    );
+}
+
+fn present_status(out_fmt: OutputFormat, reply: &ShieldStatusReply) -> Result<()> {
+    if out_fmt == OutputFormat::Table {
+        print_status_table(reply);
+        Ok(())
+    } else {
+        out_fmt.present(reply)
+    }
+}
+
+fn print_status_table(reply: &ShieldStatusReply) {
+    let mut rows = vec![vec![
+        "suspected_alerts_total".to_owned(),
+        reply.suspected_alerts_total.to_string(),
+    ]];
+    rows.extend(policy_table_rows(&reply.policy));
+    rows.push(vec![
+        "active_worm_locks".to_owned(),
+        reply.active_worm_locks.len().to_string(),
+    ]);
+    rows.push(vec![
+        "quarantined_principals".to_owned(),
+        reply.quarantined_principals.len().to_string(),
+    ]);
+    let mut out = format_aligned_grid(&["FIELD".to_owned(), "VALUE".to_owned()], &rows);
+    if !reply.active_worm_locks.is_empty() {
+        let lock_rows: Vec<Vec<String>> = reply
+            .active_worm_locks
+            .iter()
+            .map(|l| {
+                vec![
+                    l.lock_id.clone(),
+                    l.scope.clone(),
+                    l.snapshot_id.clone(),
+                    l.base_generation.to_string(),
+                    l.principal_id.clone(),
+                ]
+            })
+            .collect();
+        out.push_str("\n\n[active_worm_locks]\n");
+        out.push_str(&format_aligned_grid(
+            &[
+                "LOCK_ID".to_owned(),
+                "SCOPE".to_owned(),
+                "SNAPSHOT_ID".to_owned(),
+                "GEN".to_owned(),
+                "PRINCIPAL".to_owned(),
+            ],
+            &lock_rows,
+        ));
+    }
+    if !reply.quarantined_principals.is_empty() {
+        let quar_rows: Vec<Vec<String>> = reply
+            .quarantined_principals
+            .iter()
+            .map(|q| {
+                vec![
+                    q.principal_id.clone(),
+                    q.incident_id.clone(),
+                    q.worm_lock_id.as_deref().unwrap_or("-").to_owned(),
+                    q.reason.clone(),
+                ]
+            })
+            .collect();
+        out.push_str("\n\n[quarantined_principals]\n");
+        out.push_str(&format_aligned_grid(
+            &[
+                "PRINCIPAL".to_owned(),
+                "INCIDENT".to_owned(),
+                "WORM_LOCK".to_owned(),
+                "REASON".to_owned(),
+            ],
+            &quar_rows,
+        ));
+    }
+    println!("{out}");
 }
 
 fn cmd_worm_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -465,12 +872,23 @@ fn cmd_worm_restore(conn: &ConnectionFlags, args: &[OsString], format: OutputFor
     }
 }
 
-fn local_status(store: &std::sync::Arc<Store>) -> Result<ShieldStatusReply> {
-    let policy = match store.get(LOCAL_POLICY_KEY)? {
+fn local_policy(store: &std::sync::Arc<Store>) -> Result<ShieldPolicy> {
+    match store.get(LOCAL_POLICY_KEY)? {
         Some(raw) => serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("corrupt local shield policy".into()))?,
-        None => ShieldPolicy::default(),
-    };
+            .map_err(|_| Error::Corruption("corrupt local shield policy".into())),
+        None => Ok(ShieldPolicy::default()),
+    }
+}
+
+fn local_save_policy(store: &std::sync::Arc<Store>, policy: &ShieldPolicy) -> Result<()> {
+    policy.validate()?;
+    let encoded = serde_json::to_vec(policy).map_err(|e| Error::Backend(Box::new(e)))?;
+    store.transaction_wait(WRITE_WAIT, |tx| tx.put(LOCAL_POLICY_KEY, &encoded))?;
+    Ok(())
+}
+
+fn local_status(store: &std::sync::Arc<Store>) -> Result<ShieldStatusReply> {
+    let policy = local_policy(store)?;
     let active_worm_locks = WormLockStore::new(std::sync::Arc::clone(store)).list_worm_locks()?;
     let snap = store.snapshot()?;
     let mut quarantined_principals = Vec::new();

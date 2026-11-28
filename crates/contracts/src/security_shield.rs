@@ -23,6 +23,9 @@ pub const MAX_SHIELD_TEXT_BYTES: usize = 512;
 /// Maximum number of sample keys attached to a [`RansomwareAlertPayload`].
 pub const MAX_SHIELD_SAMPLE_KEYS: usize = 16;
 
+/// Maximum number of entries in `exempt_principals` or `exempt_buckets` on [`ShieldPolicy`].
+pub const MAX_SHIELD_EXEMPT_ENTRIES: usize = 256;
+
 /// Maximum WORM retention period in seconds (10 years).
 pub const MAX_WORM_RETAIN_SECS: u64 = 10 * 365 * 86_400;
 
@@ -109,6 +112,10 @@ pub struct ShieldPolicy {
     pub auto_quarantine_principal: bool,
     #[serde(default = "default_worm_retain_secs")]
     pub worm_retain_secs: u64,
+    #[serde(default)]
+    pub exempt_principals: Vec<String>,
+    #[serde(default)]
+    pub exempt_buckets: Vec<String>,
 }
 
 impl Default for ShieldPolicy {
@@ -122,11 +129,19 @@ impl Default for ShieldPolicy {
             auto_worm_freeze: true,
             auto_quarantine_principal: true,
             worm_retain_secs: default_worm_retain_secs(),
+            exempt_principals: Vec::new(),
+            exempt_buckets: Vec::new(),
         }
     }
 }
 
 impl ShieldPolicy {
+    /// Returns `true` when either `principal` or `bucket` matches an explicit exemption entry.
+    pub fn is_exempt(&self, principal: &str, bucket: &str) -> bool {
+        self.exempt_principals.iter().any(|p| p == principal)
+            || self.exempt_buckets.iter().any(|b| b == bucket)
+    }
+
     /// Validate policy thresholds and bounds.
     pub fn validate(&self) -> Result<()> {
         if !self.compression_ratio_floor.is_finite()
@@ -154,6 +169,26 @@ impl ShieldPolicy {
             return Err(Error::InvalidArgument(
                 "worm_retain_secs must be within 1..=315360000",
             ));
+        }
+        if self.exempt_principals.len() > MAX_SHIELD_EXEMPT_ENTRIES {
+            return Err(Error::InvalidArgument(
+                "exempt_principals exceeds max count (256)",
+            ));
+        }
+        for principal in &self.exempt_principals {
+            validate_non_empty_text(
+                principal,
+                MAX_SHIELD_ID_BYTES,
+                "invalid exempt_principal in ShieldPolicy",
+            )?;
+        }
+        if self.exempt_buckets.len() > MAX_SHIELD_EXEMPT_ENTRIES {
+            return Err(Error::InvalidArgument(
+                "exempt_buckets exceeds max count (256)",
+            ));
+        }
+        for bucket in &self.exempt_buckets {
+            validate_non_empty_text(bucket, 256, "invalid exempt_bucket in ShieldPolicy")?;
         }
         Ok(())
     }
@@ -263,9 +298,28 @@ pub struct RansomwareAlertPayload {
     #[serde(default)]
     pub sample_keys: Vec<String>,
     pub detected_at_ms: u64,
+    #[serde(default)]
+    pub overwrite_ops: u32,
+    #[serde(default)]
+    pub delete_ops: u32,
+    #[serde(default)]
+    pub extension_mutated_ops: u32,
+    #[serde(default)]
+    pub ransom_note_detected: bool,
 }
 
 impl RansomwareAlertPayload {
+    /// Returns `true` only when definite destructive ransomware evidence is present:
+    /// a ransom note was detected, or extension-mutated writes occurred alongside
+    /// destruction of existing objects (`overwrite_ops > 0` or `delete_ops > 0`).
+    ///
+    /// Normal overwrite bursts (`overwrite_ops > 0`, `delete_ops == 0`,
+    /// `extension_mutated_ops == 0`, `!ransom_note_detected`) return `false`.
+    pub const fn has_definite_ransomware_signal(&self) -> bool {
+        self.ransom_note_detected
+            || (self.extension_mutated_ops > 0 && (self.overwrite_ops > 0 || self.delete_ops > 0))
+    }
+
     /// Validate payload bounds.
     pub fn validate(&self) -> Result<()> {
         validate_non_empty_text(
@@ -418,7 +472,12 @@ mod tests {
             pre_infection_generation: 42,
             sample_keys: vec!["ledger.csv.locked".into()],
             detected_at_ms: 1_000_000,
+            overwrite_ops: 0,
+            delete_ops: 64,
+            extension_mutated_ops: 64,
+            ransom_note_detected: false,
         };
+        assert!(payload.has_definite_ransomware_signal());
         let evt = payload.to_cloud_event("evt-rw-1", "gamja-pool")?;
         assert_eq!(evt.event_type, RANSOMWARE_SUSPECTED_EVENT_TYPE);
         let decoded = RansomwareAlertPayload::from_cloud_event(&evt)?;
@@ -438,6 +497,206 @@ mod tests {
             suspected_alerts_total: 1,
         };
         reply.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shield_policy_exemptions_validation_and_exact_match() -> Result<()> {
+        let mut policy = ShieldPolicy::default();
+        assert!(policy.exempt_principals.is_empty());
+        assert!(policy.exempt_buckets.is_empty());
+        assert!(!policy.is_exempt("svc:backup", "backups"));
+
+        policy.exempt_principals = vec!["svc:backup".into(), "user:alice".into()];
+        policy.exempt_buckets = vec!["backups".into(), "etl-staging".into()];
+        policy.validate()?;
+
+        assert!(policy.is_exempt("svc:backup", "other"));
+        assert!(policy.is_exempt("other", "backups"));
+        assert!(policy.is_exempt("user:alice", "etl-staging"));
+        // Must require exact match (no prefix, substring, or empty match).
+        assert!(!policy.is_exempt("svc:backup-2", "other"));
+        assert!(!policy.is_exempt("svc", "backup"));
+        assert!(!policy.is_exempt("", ""));
+
+        let too_many_principals = ShieldPolicy {
+            exempt_principals: (0..=MAX_SHIELD_EXEMPT_ENTRIES)
+                .map(|i| format!("p-{i}"))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(too_many_principals.validate().is_err());
+
+        let too_many_buckets = ShieldPolicy {
+            exempt_buckets: (0..=MAX_SHIELD_EXEMPT_ENTRIES)
+                .map(|i| format!("b-{i}"))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(too_many_buckets.validate().is_err());
+
+        let max_ok = ShieldPolicy {
+            exempt_principals: (0..MAX_SHIELD_EXEMPT_ENTRIES)
+                .map(|i| format!("p-{i}"))
+                .collect(),
+            exempt_buckets: (0..MAX_SHIELD_EXEMPT_ENTRIES)
+                .map(|i| format!("b-{i}"))
+                .collect(),
+            ..Default::default()
+        };
+        max_ok.validate()?;
+
+        let empty_principal = ShieldPolicy {
+            exempt_principals: vec!["   ".into()],
+            ..Default::default()
+        };
+        assert!(empty_principal.validate().is_err());
+
+        let ctrl_principal = ShieldPolicy {
+            exempt_principals: vec!["user:\nalice".into()],
+            ..Default::default()
+        };
+        assert!(ctrl_principal.validate().is_err());
+
+        let long_principal = ShieldPolicy {
+            exempt_principals: vec!["a".repeat(MAX_SHIELD_ID_BYTES + 1)],
+            ..Default::default()
+        };
+        assert!(long_principal.validate().is_err());
+
+        let empty_bucket = ShieldPolicy {
+            exempt_buckets: vec!["".into()],
+            ..Default::default()
+        };
+        assert!(empty_bucket.validate().is_err());
+
+        let ctrl_bucket = ShieldPolicy {
+            exempt_buckets: vec!["bucket\x00".into()],
+            ..Default::default()
+        };
+        assert!(ctrl_bucket.validate().is_err());
+
+        let long_bucket = ShieldPolicy {
+            exempt_buckets: vec!["b".repeat(257)],
+            ..Default::default()
+        };
+        assert!(long_bucket.validate().is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn backwards_compatible_deserialization_defaults_new_fields() -> Result<()> {
+        let legacy_policy_json = serde_json::json!({
+            "enabled": true,
+            "compression_ratio_floor": 0.96,
+            "min_burst_ops": 32,
+            "min_burst_bytes": 1048576,
+            "window_secs": 30,
+            "auto_worm_freeze": true,
+            "auto_quarantine_principal": true,
+            "worm_retain_secs": 86400
+        });
+        let policy: ShieldPolicy = serde_json::from_value(legacy_policy_json)
+            .map_err(|_| Error::InvalidArgument("policy json decode"))?;
+        policy.validate()?;
+        assert!(policy.exempt_principals.is_empty());
+        assert!(policy.exempt_buckets.is_empty());
+
+        let legacy_alert_json = serde_json::json!({
+            "principal_id": "user:alice",
+            "bucket": "docs",
+            "burst_ops": 32,
+            "burst_bytes": 2097152,
+            "observed_ratio_pct": 98,
+            "window_secs": 30,
+            "pre_infection_generation": 10,
+            "sample_keys": ["report.json"],
+            "detected_at_ms": 1700000000000u64
+        });
+        let payload: RansomwareAlertPayload = serde_json::from_value(legacy_alert_json)
+            .map_err(|_| Error::InvalidArgument("alert json decode"))?;
+        payload.validate()?;
+        assert_eq!(payload.overwrite_ops, 0);
+        assert_eq!(payload.delete_ops, 0);
+        assert_eq!(payload.extension_mutated_ops, 0);
+        assert!(!payload.ransom_note_detected);
+        assert!(!payload.has_definite_ransomware_signal());
+        Ok(())
+    }
+
+    #[test]
+    fn has_definite_ransomware_signal_boundaries() -> Result<()> {
+        let base = RansomwareAlertPayload {
+            principal_id: "user:alice".into(),
+            bucket: "workspace".into(),
+            burst_ops: 64,
+            burst_bytes: 4 * 1024 * 1024,
+            observed_ratio_pct: 99,
+            window_secs: 30,
+            pre_infection_generation: 12,
+            sample_keys: vec!["doc.json".into()],
+            detected_at_ms: 1_700_000_000_000,
+            overwrite_ops: 0,
+            delete_ops: 0,
+            extension_mutated_ops: 0,
+            ransom_note_detected: false,
+        };
+        base.validate()?;
+        assert!(!base.has_definite_ransomware_signal());
+
+        // Normal document / JSON overwrite burst must NOT trigger definite ransomware signal.
+        let normal_overwrite = RansomwareAlertPayload {
+            overwrite_ops: 64,
+            ..base.clone()
+        };
+        assert!(!normal_overwrite.has_definite_ransomware_signal());
+
+        // Normal batch deletion without extension mutation or ransom note must NOT trigger.
+        let normal_delete = RansomwareAlertPayload {
+            delete_ops: 64,
+            ..base.clone()
+        };
+        assert!(!normal_delete.has_definite_ransomware_signal());
+
+        // Overwrite + delete without extension mutation or ransom note must NOT trigger.
+        let overwrite_and_delete = RansomwareAlertPayload {
+            overwrite_ops: 32,
+            delete_ops: 32,
+            ..base.clone()
+        };
+        assert!(!overwrite_and_delete.has_definite_ransomware_signal());
+
+        // Extension-suffixed writes alone without destructive overwrite/delete must NOT trigger.
+        let new_ext_only = RansomwareAlertPayload {
+            extension_mutated_ops: 16,
+            ..base.clone()
+        };
+        assert!(!new_ext_only.has_definite_ransomware_signal());
+
+        // Delete + extension mutation (original deletion + encrypted extension rename) -> definite.
+        let delete_and_ext = RansomwareAlertPayload {
+            delete_ops: 16,
+            extension_mutated_ops: 16,
+            ..base.clone()
+        };
+        assert!(delete_and_ext.has_definite_ransomware_signal());
+
+        // Overwrite + extension mutation -> definite.
+        let overwrite_and_ext = RansomwareAlertPayload {
+            overwrite_ops: 16,
+            extension_mutated_ops: 16,
+            ..base.clone()
+        };
+        assert!(overwrite_and_ext.has_definite_ransomware_signal());
+
+        // Ransom note creation alone -> definite.
+        let ransom_note_only = RansomwareAlertPayload {
+            ransom_note_detected: true,
+            ..base
+        };
+        assert!(ransom_note_only.has_definite_ransomware_signal());
+
         Ok(())
     }
 }

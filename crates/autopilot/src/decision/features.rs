@@ -34,6 +34,16 @@ pub struct ClusterFeatureVector {
     pub burst_ops: u32,
     #[serde(default)]
     pub burst_bytes: u64,
+    #[serde(default)]
+    pub overwrite_ops: u32,
+    #[serde(default)]
+    pub delete_ops: u32,
+    #[serde(default)]
+    pub extension_mutated_ops: u32,
+    #[serde(default)]
+    pub ransom_note_detected: bool,
+    #[serde(default)]
+    pub definite_ransomware_signal: bool,
 }
 
 impl ClusterFeatureVector {
@@ -147,6 +157,27 @@ impl ClusterFeatureVector {
         if let Some(v) = read_u64(obj, &["burst_bytes"]) {
             self.burst_bytes = self.burst_bytes.max(v);
         }
+        if let Some(v) = read_u32(obj, &["overwrite_ops"]) {
+            self.overwrite_ops = self.overwrite_ops.max(v);
+        }
+        if let Some(v) = read_u32(obj, &["delete_ops"]) {
+            self.delete_ops = self.delete_ops.max(v);
+        }
+        if let Some(v) = read_u32(obj, &["extension_mutated_ops"]) {
+            self.extension_mutated_ops = self.extension_mutated_ops.max(v);
+        }
+        if let Some(flag) = obj.get("ransom_note_detected").and_then(|v| v.as_bool()) {
+            self.ransom_note_detected |= flag;
+        }
+        if obj.contains_key("burst_ops")
+            && let Ok(payload) = serde_json::from_value::<
+                contracts::security_shield::RansomwareAlertPayload,
+            >(value.clone())
+        {
+            self.definite_ransomware_signal |= payload.has_definite_ransomware_signal();
+        }
+        self.definite_ransomware_signal |= self.ransom_note_detected
+            || (self.extension_mutated_ops > 0 && (self.overwrite_ops > 0 || self.delete_ops > 0));
 
         self.merge_disk_and_mem_ratios(obj);
         self.merge_nodes_array(obj.get("nodes").or_else(|| obj.get("agents")));
@@ -375,5 +406,66 @@ mod tests {
         assert_eq!(fv.subject, "node-03");
         assert_eq!(fv.severity, EventSeverity::Critical);
         assert_eq!(fv.kind, "io.gamja.disk.io_slow");
+    }
+
+    #[test]
+    fn extracts_definite_ransomware_signal_and_defaults_legacy_payload() {
+        let legacy_alert = AlertEvent {
+            event_id: "evt-rw-legacy".to_owned(),
+            cluster: "prod".to_owned(),
+            zone: "az-a".to_owned(),
+            subject: "user:backup".to_owned(),
+            event_type: contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE.to_owned(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: 1_700_000_000_000,
+            summary: "high entropy burst".to_owned(),
+            details: json!({
+                "principal_id": "user:backup",
+                "bucket": "backups",
+                "burst_ops": 32,
+                "burst_bytes": 1048576,
+                "observed_ratio_pct": 99,
+                "window_secs": 30,
+                "pre_infection_generation": 10,
+                "sample_keys": ["archive.zst"],
+                "detected_at_ms": 1700000000000u64
+            }),
+        };
+        let legacy_fv = ClusterFeatureVector::extract(&legacy_alert, None, None);
+        assert!(!legacy_fv.definite_ransomware_signal);
+        assert_eq!(legacy_fv.overwrite_ops, 0);
+        assert_eq!(legacy_fv.delete_ops, 0);
+        assert_eq!(legacy_fv.extension_mutated_ops, 0);
+        assert!(!legacy_fv.ransom_note_detected);
+
+        let definite_alert = AlertEvent {
+            event_id: "evt-rw-def".to_owned(),
+            cluster: "prod".to_owned(),
+            zone: "az-a".to_owned(),
+            subject: "user:mallory".to_owned(),
+            event_type: contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE.to_owned(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: 1_700_000_000_000,
+            summary: "ransomware burst".to_owned(),
+            details: json!({
+                "principal_id": "user:mallory",
+                "bucket": "finance",
+                "burst_ops": 32,
+                "burst_bytes": 1048576,
+                "observed_ratio_pct": 99,
+                "window_secs": 30,
+                "pre_infection_generation": 42,
+                "sample_keys": ["ledger.csv.locked"],
+                "detected_at_ms": 1700000000000u64,
+                "overwrite_ops": 12,
+                "delete_ops": 0,
+                "extension_mutated_ops": 12,
+                "ransom_note_detected": false
+            }),
+        };
+        let definite_fv = ClusterFeatureVector::extract(&definite_alert, None, None);
+        assert!(definite_fv.definite_ransomware_signal);
+        assert_eq!(definite_fv.overwrite_ops, 12);
+        assert_eq!(definite_fv.extension_mutated_ops, 12);
     }
 }

@@ -297,9 +297,8 @@ impl AgentShieldRuntime {
 
     pub(super) fn observe_delete(&self, principal: &str, dataset: DatasetId, key: &str) {
         let bucket = self.resolve_bucket(dataset);
-        let _ = self
-            .detector
-            .record_write(principal, &bucket, key, &[], 0, 0, true, unix_now_ms());
+        self.detector
+            .record_delete(principal, &bucket, key, unix_now_ms());
     }
 
     fn publish_event(&self, event: CloudEvent) {
