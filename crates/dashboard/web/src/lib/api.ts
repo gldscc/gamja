@@ -10,6 +10,8 @@ import type {
   AutopilotPrescriptionsResponse,
   AutopilotStatus,
   AutopilotTicketPayload,
+  AutoRagReplayResponse,
+  AutoRagStatusReply,
   AsOfPoint,
   BranchDiffResponse,
   BranchRef,
@@ -19,6 +21,7 @@ import type {
   ClusterTelemetrySummary,
   ConsoleAdminOp,
   CopyObjectRequest,
+  CreateAutoRagPolicyRequest,
   CreateBranchRequest,
   CreateProjectionRequest,
   CreateUserTableRequest,
@@ -1020,5 +1023,67 @@ export const deleteUserProjection = (projectionId: string, csrf: string) =>
   jsonPost<{ deleted: boolean; projection_id: string }>(
     `/console/api/user/projections/${encodeURIComponent(projectionId)}/delete`,
     {},
+    csrf,
+  );
+
+function autoRagQueryString(bucket?: string): string {
+  if (!bucket) return '';
+  return `?${new URLSearchParams({ bucket }).toString()}`;
+}
+
+// Storage-Native Auto-RAG Policies & DLQ (Admin + User Space)
+export const listAdminAutoRag = async (
+  bucket?: string,
+  options?: RequestOptions,
+): Promise<AutoRagStatusReply[]> => {
+  const res = await request<{ policies: AutoRagStatusReply[] }>(
+    `/console/api/admin/autorag${autoRagQueryString(bucket)}`,
+    options,
+  );
+  return Array.isArray(res?.policies) ? res.policies : [];
+};
+
+export const upsertAdminAutoRag = (payload: CreateAutoRagPolicyRequest, csrf: string) =>
+  jsonPost<AutoRagStatusReply>('/console/api/admin/autorag/create', payload, csrf);
+
+export const deleteAdminAutoRag = (policyId: string, csrf: string) =>
+  jsonPost<{ deleted: boolean; policy_id: string }>(
+    `/console/api/admin/autorag/${encodeURIComponent(policyId)}/delete`,
+    {},
+    csrf,
+  );
+
+export const replayAdminAutoRagDlq = (policyId: string, csrf: string, entryId?: string) =>
+  jsonPost<AutoRagReplayResponse>(
+    `/console/api/admin/autorag/${encodeURIComponent(policyId)}/dlq/replay`,
+    entryId ? { entry_id: entryId } : {},
+    csrf,
+  );
+
+export const listUserAutoRag = async (
+  bucket?: string,
+  options?: RequestOptions,
+): Promise<AutoRagStatusReply[]> => {
+  const res = await request<{ policies: AutoRagStatusReply[] }>(
+    `/console/api/user/autorag${autoRagQueryString(bucket)}`,
+    options,
+  );
+  return Array.isArray(res?.policies) ? res.policies : [];
+};
+
+export const upsertUserAutoRag = (payload: CreateAutoRagPolicyRequest, csrf: string) =>
+  jsonPost<AutoRagStatusReply>('/console/api/user/autorag/create', payload, csrf);
+
+export const deleteUserAutoRag = (policyId: string, csrf: string) =>
+  jsonPost<{ deleted: boolean; policy_id: string }>(
+    `/console/api/user/autorag/${encodeURIComponent(policyId)}/delete`,
+    {},
+    csrf,
+  );
+
+export const replayUserAutoRagDlq = (policyId: string, csrf: string, entryId?: string) =>
+  jsonPost<AutoRagReplayResponse>(
+    `/console/api/user/autorag/${encodeURIComponent(policyId)}/dlq/replay`,
+    entryId ? { entry_id: entryId } : {},
     csrf,
   );

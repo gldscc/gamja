@@ -15,6 +15,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
 import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
@@ -675,6 +676,13 @@ export function BucketsView({
           onMountOpenChange={setMountOpen}
         />
 
+        <AutoRagPanel
+          scope="user"
+          csrfToken={csrfToken}
+          locale={locale}
+          availableBuckets={buckets}
+        />
+
         <Dialog open={createBucketOpen} onOpenChange={setCreateBucketOpen}>
           <DialogContent>
             <DialogHeader>
@@ -1066,6 +1074,14 @@ export function BucketsView({
         }}
         mountOpen={mountOpen}
         onMountOpenChange={setMountOpen}
+      />
+
+      <AutoRagPanel
+        scope="user"
+        csrfToken={csrfToken}
+        locale={locale}
+        defaultBucket={selectedBucket}
+        availableBuckets={buckets}
       />
 
       {pendingUploads.length > 0 && (

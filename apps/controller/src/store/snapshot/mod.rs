@@ -1,5 +1,10 @@
+mod agent_index;
 mod db_load;
 
+use agent_index::{
+    find_agent_pos, insert_agent_into_sorted_and_index, remove_agent_from_sorted,
+    sync_node_index_after_removal,
+};
 pub(in crate::store) use db_load::build_snapshot_from_db;
 
 use super::{
@@ -9,6 +14,7 @@ use super::{
 };
 use crate::ca::{CaRootRecord, JoinTokenRecord};
 use contracts::{
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats},
     branch::BranchRef,
     controller::{
         AgentRecord, JoinTokenSummary, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
@@ -85,6 +91,9 @@ pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) branches: Arc<BTreeMap<Arc<str>, Arc<BranchRef>>>,
     pub(in crate::store) branch_timestamps: Arc<BTreeMap<u64, u64>>,
     pub(in crate::store) projections: Arc<BTreeMap<Arc<str>, Arc<ProjectionRef>>>,
+    pub(in crate::store) autorag_policies: Arc<BTreeMap<Arc<str>, Arc<AutoRagPolicy>>>,
+    pub(in crate::store) autorag_stats: Arc<BTreeMap<Arc<str>, Arc<AutoRagStats>>>,
+    pub(in crate::store) autorag_dlq: Arc<BTreeMap<Arc<str>, Arc<AutoRagDlqEntry>>>,
 }
 
 impl Default for ControllerReadSnapshot {
@@ -118,6 +127,9 @@ impl Default for ControllerReadSnapshot {
             branches: Arc::new(BTreeMap::new()),
             branch_timestamps: Arc::new(BTreeMap::new()),
             projections: Arc::new(BTreeMap::new()),
+            autorag_policies: Arc::new(BTreeMap::new()),
+            autorag_stats: Arc::new(BTreeMap::new()),
+            autorag_dlq: Arc::new(BTreeMap::new()),
         }
     }
 }
@@ -150,6 +162,9 @@ impl PartialEq for ControllerReadSnapshot {
             && self.branches == other.branches
             && self.branch_timestamps == other.branch_timestamps
             && self.projections == other.projections
+            && self.autorag_policies == other.autorag_policies
+            && self.autorag_stats == other.autorag_stats
+            && self.autorag_dlq == other.autorag_dlq
     }
 }
 
@@ -188,6 +203,12 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) upsert_branch_timestamps: Vec<(u64, u64)>,
     pub(in crate::store) upsert_projections: Vec<ProjectionRef>,
     pub(in crate::store) delete_projections: Vec<String>,
+    pub(in crate::store) upsert_autorag_policies: Vec<AutoRagPolicy>,
+    pub(in crate::store) delete_autorag_policies: Vec<String>,
+    pub(in crate::store) upsert_autorag_stats: Vec<AutoRagStats>,
+    pub(in crate::store) delete_autorag_stats: Vec<String>,
+    pub(in crate::store) upsert_autorag_dlq: Vec<AutoRagDlqEntry>,
+    pub(in crate::store) delete_autorag_dlq: Vec<String>,
 }
 
 impl SnapshotDelta {
@@ -232,6 +253,14 @@ impl SnapshotDelta {
             .extend(other.upsert_branch_timestamps);
         self.upsert_projections.extend(other.upsert_projections);
         self.delete_projections.extend(other.delete_projections);
+        self.upsert_autorag_policies
+            .extend(other.upsert_autorag_policies);
+        self.delete_autorag_policies
+            .extend(other.delete_autorag_policies);
+        self.upsert_autorag_stats.extend(other.upsert_autorag_stats);
+        self.delete_autorag_stats.extend(other.delete_autorag_stats);
+        self.upsert_autorag_dlq.extend(other.upsert_autorag_dlq);
+        self.delete_autorag_dlq.extend(other.delete_autorag_dlq);
     }
 }
 
@@ -266,6 +295,9 @@ impl ControllerReadSnapshot {
             branches: Arc::clone(&self.branches),
             branch_timestamps: Arc::clone(&self.branch_timestamps),
             projections: Arc::clone(&self.projections),
+            autorag_policies: Arc::clone(&self.autorag_policies),
+            autorag_stats: Arc::clone(&self.autorag_stats),
+            autorag_dlq: Arc::clone(&self.autorag_dlq),
         }
     }
 
@@ -377,6 +409,28 @@ impl ControllerReadSnapshot {
             delta.delete_projections,
             |p| p.projection_id.as_str(),
         );
+        apply_arc_map_delta(
+            &mut next.autorag_policies,
+            delta.upsert_autorag_policies,
+            delta.delete_autorag_policies,
+            |p| p.policy_id.as_str(),
+        );
+        apply_arc_map_delta(
+            &mut next.autorag_stats,
+            delta.upsert_autorag_stats,
+            delta.delete_autorag_stats,
+            |s| s.policy_id.as_str(),
+        );
+        if !delta.delete_autorag_dlq.is_empty() || !delta.upsert_autorag_dlq.is_empty() {
+            let map = Arc::make_mut(&mut next.autorag_dlq);
+            for key in delta.delete_autorag_dlq {
+                map.remove(key.as_str());
+            }
+            for item in delta.upsert_autorag_dlq {
+                let k: Arc<str> = Arc::from(format!("{}/{}", item.policy_id, item.entry_id));
+                map.insert(k, Arc::new(item));
+            }
+        }
         if !delta.upsert_branch_timestamps.is_empty() {
             let ts_map = Arc::make_mut(&mut next.branch_timestamps);
             for (ts, gen_num) in delta.upsert_branch_timestamps {
@@ -531,61 +585,6 @@ impl ControllerReadSnapshot {
         }
         self.agents_sorted = Arc::new(sorted);
         self.agents_by_node = Arc::new(by_node);
-    }
-}
-
-fn find_agent_pos(
-    sorted: &[Arc<AgentRecord>],
-    node_id: &str,
-    replica_id: ReplicaId,
-) -> std::result::Result<usize, usize> {
-    sorted.binary_search_by(|a| (a.node_id.as_str(), a.replica_id).cmp(&(node_id, replica_id)))
-}
-
-fn remove_agent_from_sorted(sorted: &mut Vec<Arc<AgentRecord>>, agent: &AgentRecord) {
-    if let Ok(idx) = find_agent_pos(sorted, &agent.node_id, agent.replica_id) {
-        sorted.remove(idx);
-    }
-}
-
-fn sync_node_index_after_removal(
-    agents_by_node: &mut Arc<BTreeMap<Arc<str>, ReplicaId>>,
-    sorted: &[Arc<AgentRecord>],
-    node_id: &str,
-    removed_rid: ReplicaId,
-) {
-    if agents_by_node.get(node_id) != Some(&removed_rid) {
-        return;
-    }
-    let by_node = Arc::make_mut(agents_by_node);
-    by_node.remove(node_id);
-    let idx = sorted.partition_point(|a| a.node_id.as_str() < node_id);
-    if let Some(next) = sorted.get(idx)
-        && next.node_id == node_id
-    {
-        by_node.insert(Arc::from(node_id), next.replica_id);
-    }
-}
-
-fn insert_agent_into_sorted_and_index(
-    sorted: &mut Vec<Arc<AgentRecord>>,
-    agents_by_node: &mut Arc<BTreeMap<Arc<str>, ReplicaId>>,
-    agent: Arc<AgentRecord>,
-) {
-    let rid = agent.replica_id;
-    let node_id = agent.node_id.as_str();
-    match find_agent_pos(sorted, node_id, rid) {
-        Ok(idx) => sorted[idx] = agent,
-        Err(idx) => {
-            let update_index = match agents_by_node.get(node_id) {
-                None => true,
-                Some(&existing) => rid < existing,
-            };
-            if update_index {
-                Arc::make_mut(agents_by_node).insert(Arc::from(node_id), rid);
-            }
-            sorted.insert(idx, agent);
-        }
     }
 }
 

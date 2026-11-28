@@ -46,6 +46,16 @@ pub(super) fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result
     serde_json::from_slice(bytes).map_err(|_| Error::InvalidArgument("invalid JSON request body"))
 }
 
+pub(super) fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(
+    bytes: &[u8],
+) -> Result<T> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        Ok(T::default())
+    } else {
+        parse_json(bytes)
+    }
+}
+
 pub(super) fn to_val<T: Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|e| Error::Backend(Box::new(e)))
 }

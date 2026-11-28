@@ -1658,3 +1658,81 @@ export interface CreateProjectionRequest {
   source: ProjectionSource;
   mode: ProjectionMode;
 }
+
+export interface EmbedEndpointConfig {
+  endpoint_url: string;
+  model: string;
+  api_key?: string | null;
+  dimensions: number;
+  allow_local_loopback?: boolean;
+}
+
+export interface AutoRagPolicy {
+  policy_id: string;
+  source_bucket: string;
+  prefix_filter: string;
+  target_table: string;
+  vector_index_name?: string | null;
+  sparse_index_name?: string | null;
+  chunk_tokens: number;
+  chunk_overlap: number;
+  sparse_bm25: boolean;
+  dense_embed?: EmbedEndpointConfig | null;
+  max_object_bytes: number;
+  enabled: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface AutoRagStats {
+  policy_id: string;
+  indexed_objects: number;
+  indexed_chunks: number;
+  skipped_unchanged_chunks: number;
+  deleted_objects: number;
+  failed_events: number;
+  dlq_count: number;
+  last_sync_ms: number;
+  last_error?: string | null;
+}
+
+export interface AutoRagDlqEntry {
+  entry_id: string;
+  policy_id: string;
+  event_type: string;
+  bucket: string;
+  object_key: string;
+  error: string;
+  retry_count: number;
+  failed_at_ms: number;
+}
+
+export interface AutoRagStatusReply {
+  policy: AutoRagPolicy;
+  stats: AutoRagStats;
+  dlq_entries: AutoRagDlqEntry[];
+}
+
+export interface CreateAutoRagPolicyRequest {
+  policy_id: string;
+  source_bucket: string;
+  prefix_filter?: string;
+  target_table: string;
+  vector_index_name?: string | null;
+  sparse_index_name?: string | null;
+  chunk_tokens?: number;
+  chunk_overlap?: number;
+  sparse_bm25?: boolean;
+  dense_embed?: EmbedEndpointConfig | null;
+  max_object_bytes?: number;
+  enabled?: boolean;
+}
+
+export interface AutoRagReplayResponse {
+  policy_id: string;
+  attempted: number;
+  recovered: number;
+  still_failing: number;
+  replayed_ids: string[];
+  status: AutoRagStatusReply;
+}

@@ -3,6 +3,8 @@ mod common;
 
 #[path = "integration/audit_chain.rs"]
 mod audit_chain;
+#[path = "integration/autorag.rs"]
+mod autorag;
 #[path = "integration/bootstrap.rs"]
 mod bootstrap;
 #[path = "integration/branches.rs"]

@@ -7,6 +7,7 @@ pub mod branch;
 mod branch_http;
 pub mod config;
 pub mod gateway;
+pub mod outbox;
 
 pub use config::S3GatewayConfig;
 pub use gateway::S3GatewayNode;

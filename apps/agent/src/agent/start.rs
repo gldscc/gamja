@@ -238,7 +238,7 @@ impl AgentNode {
         let registry_objects = owner.protocol_objects("registry")?;
 
         let object_services = ObjectServices::scoped()
-            .with_scope("user", user_objects)
+            .with_scope("user", user_objects.clone())
             .with_scope("tenant:s3-parts", s3_parts)
             .with_scope("tenant:web-multipart-parts", web_parts)
             .with_scope("protocol:registry", registry_objects);
@@ -257,8 +257,12 @@ impl AgentNode {
             Arc::new(crate::table_runtime::NoopGsiRecordSink),
             Some(maintenance.clone()),
         )?;
+        table_runtime.attach_auto_rag_objects(catalog.clone(), user_objects.clone());
         let branch_table_state: Arc<dyn StateStore> = Arc::new(
             crate::table_runtime::BranchTableStateHandler::new(table_runtime.clone()),
+        );
+        let auto_rag_state: Arc<dyn StateStore> = Arc::new(
+            crate::table_runtime::AutoRagStateHandler::new(table_runtime.auto_rag().clone()),
         );
 
         // Cached state namespace resolver.
@@ -268,6 +272,9 @@ impl AgentNode {
         let state_services = StateServices::new().with_resolver(Arc::new(move |ns: &str| {
             if ns == crate::table_runtime::BRANCH_TABLE_STATE_NS {
                 return Ok(branch_table_state.clone());
+            }
+            if ns == crate::table_runtime::AUTO_RAG_STATE_NS {
+                return Ok(auto_rag_state.clone());
             }
             let mut cache = state_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(ns) {

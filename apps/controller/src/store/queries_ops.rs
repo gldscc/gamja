@@ -3,6 +3,7 @@ use super::{
     commands::{StoredExternalAuthConfig, StoredHookConfig},
 };
 use contracts::{
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply},
     branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus},
     events::{HookConfig, HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, ExternalAuthConfig, IlmPolicy, SnapshotSchedule, TenantQuota},
@@ -208,5 +209,103 @@ impl ControllerStore {
             .values()
             .map(|p| (**p).clone())
             .collect())
+    }
+
+    pub fn list_autorag_policies(&self) -> Result<Vec<AutoRagPolicy>> {
+        Ok(self
+            .snapshot
+            .load()
+            .autorag_policies
+            .values()
+            .map(|p| p.masked())
+            .collect())
+    }
+
+    pub fn get_autorag_policy(&self, policy_id: &str) -> Result<AutoRagPolicy> {
+        self.snapshot
+            .load()
+            .autorag_policies
+            .get(policy_id)
+            .map(|p| p.masked())
+            .ok_or(Error::NotFound)
+    }
+
+    pub fn get_autorag_stats(&self, policy_id: &str) -> Result<AutoRagStats> {
+        Ok(self
+            .snapshot
+            .load()
+            .autorag_stats
+            .get(policy_id)
+            .map(|s| (**s).clone())
+            .unwrap_or_else(|| AutoRagStats {
+                policy_id: policy_id.to_owned(),
+                ..AutoRagStats::default()
+            }))
+    }
+
+    pub fn list_autorag_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
+        Ok(self
+            .snapshot
+            .load()
+            .autorag_dlq
+            .values()
+            .filter(|e| policy_id.is_none_or(|pid| e.policy_id == pid))
+            .map(|e| (**e).clone())
+            .collect())
+    }
+
+    pub fn get_autorag_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
+        let snap = self.snapshot.load();
+        let policy = snap
+            .autorag_policies
+            .get(policy_id)
+            .map(|p| p.masked())
+            .ok_or(Error::NotFound)?;
+        let stats = snap
+            .autorag_stats
+            .get(policy_id)
+            .map(|s| (**s).clone())
+            .unwrap_or_else(|| AutoRagStats {
+                policy_id: policy_id.to_owned(),
+                ..AutoRagStats::default()
+            });
+        let dlq_entries = snap
+            .autorag_dlq
+            .values()
+            .filter(|e| e.policy_id == policy_id)
+            .map(|e| (**e).clone())
+            .collect();
+        Ok(AutoRagStatusReply {
+            policy,
+            stats,
+            dlq_entries,
+        })
+    }
+
+    pub fn list_autorag_statuses(&self) -> Result<Vec<AutoRagStatusReply>> {
+        let snap = self.snapshot.load();
+        let mut out = Vec::with_capacity(snap.autorag_policies.len());
+        for policy in snap.autorag_policies.values() {
+            let stats = snap
+                .autorag_stats
+                .get(policy.policy_id.as_str())
+                .map(|s| (**s).clone())
+                .unwrap_or_else(|| AutoRagStats {
+                    policy_id: policy.policy_id.clone(),
+                    ..AutoRagStats::default()
+                });
+            let dlq_entries = snap
+                .autorag_dlq
+                .values()
+                .filter(|e| e.policy_id == policy.policy_id)
+                .map(|e| (**e).clone())
+                .collect();
+            out.push(AutoRagStatusReply {
+                policy: policy.masked(),
+                stats,
+                dlq_entries,
+            });
+        }
+        Ok(out)
     }
 }

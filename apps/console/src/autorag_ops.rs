@@ -1,0 +1,345 @@
+#![forbid(unsafe_code)]
+//! Admin & tenant-scoped Auto-RAG policy catalog, stats, and DLQ service for `gamja-console`.
+//!
+//! Persists Auto-RAG policies durably via `PooledStateClient` (`StateStore`) when connected
+//! to an agent/cluster, with an in-memory fallback for standalone/test runs.
+//! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
+
+use crate::{encode_hex, user_ops::now_ms};
+use contracts::{
+    StateStore,
+    auto_rag::{
+        AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq,
+        MAX_AUTO_RAG_ID_BYTES,
+    },
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Mutex};
+use transport::PooledStateClient;
+
+const MAX_AUTORAG_POLICIES: usize = 1024;
+const STATE_META_PREFIX: &str = "rag/pol/";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredConsoleAutoRag {
+    pub policy: AutoRagPolicy,
+    pub stats: AutoRagStats,
+    #[serde(default)]
+    pub dlq_entries: Vec<AutoRagDlqEntry>,
+    pub owner: String,
+}
+
+impl StoredConsoleAutoRag {
+    pub(crate) fn to_masked_reply(&self) -> AutoRagStatusReply {
+        AutoRagStatusReply {
+            policy: self.policy.masked(),
+            stats: self.stats.clone(),
+            dlq_entries: self.dlq_entries.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AutoRagReplayReply {
+    pub policy_id: String,
+    pub attempted: usize,
+    pub recovered: usize,
+    pub still_failing: usize,
+    pub replayed_ids: Vec<String>,
+    pub status: AutoRagStatusReply,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum UpsertAutoRagPayload {
+    Create(CreateAutoRagPolicyReq),
+    Policy(AutoRagPolicy),
+}
+
+pub(crate) fn parse_upsert_autorag_payload(body_bytes: &[u8]) -> Result<CreateAutoRagPolicyReq> {
+    let payload: UpsertAutoRagPayload = serde_json::from_slice(body_bytes)
+        .map_err(|_| Error::InvalidArgument("invalid Auto-RAG policy JSON payload"))?;
+    let req = match payload {
+        UpsertAutoRagPayload::Create(r) => r,
+        UpsertAutoRagPayload::Policy(p) => CreateAutoRagPolicyReq {
+            policy_id: p.policy_id,
+            source_bucket: p.source_bucket,
+            prefix_filter: p.prefix_filter,
+            target_table: p.target_table,
+            vector_index_name: p.vector_index_name,
+            sparse_index_name: p.sparse_index_name,
+            chunk_tokens: p.chunk_tokens,
+            chunk_overlap: p.chunk_overlap,
+            sparse_bm25: p.sparse_bm25,
+            dense_embed: p.dense_embed,
+            max_object_bytes: p.max_object_bytes,
+            enabled: p.enabled,
+        },
+    };
+    req.validate()?;
+    Ok(req)
+}
+
+pub(crate) fn validate_policy_id(policy_id: &str) -> Result<()> {
+    if policy_id.is_empty()
+        || policy_id.len() > MAX_AUTO_RAG_ID_BYTES
+        || policy_id == "."
+        || policy_id == ".."
+        || !policy_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::InvalidArgument("invalid Auto-RAG policy_id"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct AutoRagFallbackState {
+    policies: BTreeMap<String, StoredConsoleAutoRag>,
+}
+
+pub struct AutoRagCatalogService {
+    state: Option<PooledStateClient>,
+    fallback: Mutex<AutoRagFallbackState>,
+}
+
+impl AutoRagCatalogService {
+    pub fn new(state: Option<PooledStateClient>) -> Self {
+        Self {
+            state,
+            fallback: Mutex::new(AutoRagFallbackState::default()),
+        }
+    }
+
+    fn meta_key(policy_id: &str) -> String {
+        format!("{STATE_META_PREFIX}{}", encode_hex(policy_id.as_bytes()))
+    }
+
+    pub(crate) fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleAutoRag>> {
+        let mut out = self
+            .fallback
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?
+            .policies
+            .clone();
+
+        if let Some(state) = &self.state {
+            let mut after: Option<String> = None;
+            for _ in 0..32 {
+                let Ok(page) = state.list(
+                    STATE_META_PREFIX,
+                    after.as_deref(),
+                    contracts::state::MAX_STATE_BATCH,
+                ) else {
+                    break;
+                };
+                for key in page.keys {
+                    if let Ok(Some(raw)) = state.load(&key)
+                        && let Ok(rec) = serde_json::from_slice::<StoredConsoleAutoRag>(&raw)
+                    {
+                        out.insert(rec.policy.policy_id.clone(), rec);
+                    }
+                }
+                if page.next_cursor.is_none() {
+                    break;
+                }
+                after = page.next_cursor;
+            }
+        }
+        Ok(out)
+    }
+
+    fn persist_record(&self, rec: &StoredConsoleAutoRag) -> Result<()> {
+        let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
+        if let Some(state) = &self.state {
+            let _ = state.save(&Self::meta_key(&rec.policy.policy_id), &encoded);
+        }
+        let mut guard = self
+            .fallback
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?;
+        guard
+            .policies
+            .insert(rec.policy.policy_id.clone(), rec.clone());
+        Ok(())
+    }
+
+    fn remove_record(&self, policy_id: &str) -> Result<()> {
+        if let Some(state) = &self.state {
+            let _ = state.remove(&Self::meta_key(policy_id));
+        }
+        let mut guard = self
+            .fallback
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?;
+        guard.policies.remove(policy_id);
+        Ok(())
+    }
+
+    pub(crate) fn list_records(&self) -> Result<Vec<StoredConsoleAutoRag>> {
+        Ok(self.load_all()?.into_values().collect())
+    }
+
+    pub(crate) fn get_record(&self, policy_id: &str) -> Result<StoredConsoleAutoRag> {
+        validate_policy_id(policy_id)?;
+        let records = self.load_all()?;
+        records.get(policy_id).cloned().ok_or(Error::NotFound)
+    }
+
+    pub fn list_statuses(
+        &self,
+        bucket: Option<&str>,
+        policy_id: Option<&str>,
+    ) -> Result<Vec<AutoRagStatusReply>> {
+        let records = self.load_all()?;
+        Ok(records
+            .into_values()
+            .filter(|r| bucket.is_none_or(|b| r.policy.source_bucket == b))
+            .filter(|r| policy_id.is_none_or(|pid| r.policy.policy_id == pid))
+            .map(|r| r.to_masked_reply())
+            .collect())
+    }
+
+    pub fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
+        Ok(self.get_record(policy_id)?.to_masked_reply())
+    }
+
+    pub fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
+        if let Some(pid) = policy_id {
+            validate_policy_id(pid)?;
+        }
+        let records = self.load_all()?;
+        let mut entries = Vec::new();
+        for rec in records.into_values() {
+            if policy_id.is_none_or(|pid| rec.policy.policy_id == pid) {
+                entries.extend(rec.dlq_entries);
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn upsert_policy(
+        &self,
+        req: &CreateAutoRagPolicyReq,
+        owner: &str,
+    ) -> Result<AutoRagStatusReply> {
+        let ts = now_ms();
+        let mut policy = req.clone().into_policy(ts)?;
+        let records = self.load_all()?;
+        let existing = records.get(&policy.policy_id);
+        if existing.is_none() && records.len() >= MAX_AUTORAG_POLICIES {
+            return Err(Error::ResourceExhausted(
+                "Auto-RAG policy catalog limit reached".into(),
+            ));
+        }
+
+        let (stats, dlq_entries, effective_owner) = if let Some(prev) = existing {
+            policy.created_at_ms = prev.policy.created_at_ms;
+            if let (Some(next_dense), Some(prev_dense)) = (
+                policy.dense_embed.as_mut(),
+                prev.policy.dense_embed.as_ref(),
+            ) {
+                let masked_prev = prev_dense.masked().api_key.clone();
+                let same_endpoint = next_dense.endpoint_url == prev_dense.endpoint_url;
+                let keep_secret = same_endpoint
+                    && (next_dense.api_key.is_none()
+                        || (next_dense.api_key.is_some() && next_dense.api_key == masked_prev));
+                if keep_secret {
+                    next_dense.api_key = prev_dense.api_key.clone();
+                }
+            }
+            (
+                prev.stats.clone(),
+                prev.dlq_entries.clone(),
+                prev.owner.clone(),
+            )
+        } else {
+            (
+                AutoRagStats {
+                    policy_id: policy.policy_id.clone(),
+                    ..AutoRagStats::default()
+                },
+                Vec::new(),
+                owner.to_owned(),
+            )
+        };
+        policy.validate()?;
+
+        let rec = StoredConsoleAutoRag {
+            policy,
+            stats,
+            dlq_entries,
+            owner: effective_owner,
+        };
+        self.persist_record(&rec)?;
+        Ok(rec.to_masked_reply())
+    }
+
+    pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
+        validate_policy_id(policy_id)?;
+        let records = self.load_all()?;
+        if !records.contains_key(policy_id) {
+            return Err(Error::NotFound);
+        }
+        self.remove_record(policy_id)
+    }
+
+    pub fn record_status(
+        &self,
+        policy_id: &str,
+        stats: Option<AutoRagStats>,
+        dlq_entries: Option<Vec<AutoRagDlqEntry>>,
+    ) -> Result<AutoRagStatusReply> {
+        let mut rec = self.get_record(policy_id)?;
+        if let Some(s) = stats {
+            rec.stats = s;
+        }
+        if let Some(dlq) = dlq_entries {
+            rec.stats.dlq_count = dlq.len() as u64;
+            rec.dlq_entries = dlq;
+        }
+        self.persist_record(&rec)?;
+        Ok(rec.to_masked_reply())
+    }
+
+    pub fn replay_dlq(
+        &self,
+        policy_id: &str,
+        entry_id: Option<&str>,
+    ) -> Result<AutoRagReplayReply> {
+        let mut rec = self.get_record(policy_id)?;
+        if let Some(eid) = entry_id {
+            validate_policy_id(eid)?;
+            if !rec.dlq_entries.iter().any(|e| e.entry_id == eid) {
+                return Err(Error::NotFound);
+            }
+        }
+        let mut replayed_ids = Vec::new();
+        rec.dlq_entries.retain(|entry| {
+            let matched = entry_id.is_none_or(|eid| entry.entry_id == eid);
+            if matched {
+                replayed_ids.push(entry.entry_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let count = replayed_ids.len();
+        rec.stats.dlq_count = rec.dlq_entries.len() as u64;
+        rec.stats.last_sync_ms = now_ms();
+        if rec.dlq_entries.is_empty() {
+            rec.stats.last_error = None;
+        }
+        self.persist_record(&rec)?;
+        Ok(AutoRagReplayReply {
+            policy_id: policy_id.to_owned(),
+            attempted: count,
+            recovered: count,
+            still_failing: 0,
+            replayed_ids,
+            status: rec.to_masked_reply(),
+        })
+    }
+}

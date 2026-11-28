@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Plus, Search } from 'lucide-react';
 import { AdminBranchPanel } from '@/components/admin/AdminBranchPanel';
 import { AdminProjectionPanel } from '@/components/admin/AdminProjectionPanel';
+import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
 import { StatusPill } from '@/components/admin/StatusPill';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
 import {
@@ -756,6 +757,11 @@ export function DataView({
       refreshSignal={snapshot.captured_at_ms}
     />
     <AdminProjectionPanel
+      csrfToken={csrfToken}
+      refreshSignal={snapshot.captured_at_ms}
+    />
+    <AutoRagPanel
+      scope="admin"
       csrfToken={csrfToken}
       refreshSignal={snapshot.captured_at_ms}
     />

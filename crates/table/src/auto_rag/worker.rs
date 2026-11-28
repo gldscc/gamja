@@ -1,0 +1,473 @@
+#![forbid(unsafe_code)]
+//! Async P2 Auto-RAG outbox consumer, persistent `\x82rag_dlq/` failure queue,
+//! DLQ replay, and atomic `DeleteObject` cleanup.
+
+use crate::{
+    auto_rag::{
+        diff::FastCdcParams,
+        indexer::{AutoRagIndexer, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, NoopEmbedder},
+        store::{
+            POLICY_PREFIX, PersistedDlqRecord, decode_json_inline, delete_tagged_tx, dlq_key,
+            dlq_policy_prefix, encode_json_inline, ext_dlq_key, ext_dlq_policy_prefix, ext_idx_key,
+            ext_idx_policy_prefix, idx_key, idx_policy_prefix, load_idx_snap, load_policy_snap,
+            load_stats_snap, load_stats_tx, policy_key, read_tagged_json_snap, save_stats_tx,
+            stats_key, write_tagged_bytes_tx,
+        },
+    },
+    engine::{TableEngine, store_io::scan_snapshot_prefix},
+};
+use contracts::{
+    auto_rag::{
+        AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
+        AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
+    },
+    events::CloudEvent,
+};
+use model::{Error, Result, io};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+static DLQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Outcome of processing a single object event against one matching [`AutoRagPolicy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoRagProcessOutcome {
+    pub policy_id: String,
+    pub succeeded: bool,
+    pub indexed_chunks: u64,
+    pub skipped_unchanged_chunks: u64,
+    pub deleted_chunks: u64,
+    pub dlq_entry_id: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Summary returned by [`AutoRagWorker::replay_dlq`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplayDlqReport {
+    pub attempted: usize,
+    pub recovered: usize,
+    pub still_failing: usize,
+}
+
+/// Pure async/offline P2 consumer driving Auto-RAG indexing, atomic deletes, and DLQ replay.
+#[derive(Clone)]
+pub struct AutoRagWorker {
+    engine: TableEngine,
+    embedder: Arc<dyn ChunkEmbedder>,
+    fastcdc: FastCdcParams,
+    embed_batch_size: usize,
+    tx_timeout: Duration,
+    worker_lock: Arc<parking_lot::Mutex<()>>,
+}
+
+impl AutoRagWorker {
+    /// Create a worker wired with a custom [`ChunkEmbedder`] (Mode 1 or Mode 2).
+    pub fn new(engine: TableEngine, embedder: Arc<dyn ChunkEmbedder>) -> Self {
+        Self {
+            engine,
+            embedder,
+            fastcdc: FastCdcParams::default(),
+            embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
+            tx_timeout: Duration::from_secs(10),
+            worker_lock: Arc::new(parking_lot::Mutex::new(())),
+        }
+    }
+
+    /// Create a Mode 1 zero-egress worker backed by [`NoopEmbedder`].
+    pub fn zero_egress(engine: TableEngine) -> Self {
+        Self::new(engine, Arc::new(NoopEmbedder))
+    }
+
+    /// Override FastCDC source chunk boundaries (useful for tests and tuned corpora).
+    pub fn with_fastcdc_params(mut self, params: FastCdcParams) -> Self {
+        self.fastcdc = params;
+        self
+    }
+
+    /// Override bounded dense embedding batch size.
+    pub fn with_embed_batch_size(mut self, batch_size: usize) -> Self {
+        self.embed_batch_size = batch_size.max(1);
+        self
+    }
+
+    /// Persist or update a validated [`AutoRagPolicy`] under `\x82rag_policy/`.
+    pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
+        policy.validate()?;
+        let _guard = self.worker_lock.lock();
+        let pkey = policy_key(&policy.policy_id);
+        let skey = stats_key(&policy.policy_id);
+        let encoded_policy = encode_json_inline(policy)?;
+        let encoded_stats = encode_json_inline(&AutoRagStats {
+            policy_id: policy.policy_id.clone(),
+            ..AutoRagStats::default()
+        })?;
+        self.engine.store().transaction_wait(self.tx_timeout, |tx| {
+            tx.put(&pkey, &encoded_policy)?;
+            if tx.get(&skey)?.is_none() {
+                tx.put(&skey, &encoded_stats)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Load a single policy by `policy_id`.
+    pub fn get_policy(&self, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
+        let snap = self.engine.store().snapshot()?;
+        load_policy_snap(&snap, policy_id)
+    }
+
+    /// List all persisted Auto-RAG policies.
+    pub fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
+        let snap = self.engine.store().snapshot()?;
+        let mut out = Vec::new();
+        scan_snapshot_prefix(&snap, POLICY_PREFIX, None, true, |_k, v| {
+            out.push(decode_json_inline(v)?);
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Delete a policy and its `\x82rag_stats/`, `\x82rag_idx/`, and `\x82rag_dlq/` metadata.
+    pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
+        let _guard = self.worker_lock.lock();
+        let snap = self.engine.store().snapshot()?;
+        let mut keys_to_del = vec![policy_key(policy_id), stats_key(policy_id)];
+        for prefix in [
+            idx_policy_prefix(policy_id),
+            dlq_policy_prefix(policy_id),
+            ext_idx_policy_prefix(policy_id),
+            ext_dlq_policy_prefix(policy_id),
+        ] {
+            scan_snapshot_prefix(&snap, &prefix, None, true, |k, _v| {
+                keys_to_del.push(k.to_vec());
+                Ok(true)
+            })?;
+        }
+        drop(snap);
+        self.engine.store().transaction_wait(self.tx_timeout, |tx| {
+            for k in &keys_to_del {
+                tx.delete(k)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Return current [`AutoRagStats`] for `policy_id`.
+    pub fn stats(&self, policy_id: &str) -> Result<AutoRagStats> {
+        let snap = self.engine.store().snapshot()?;
+        load_stats_snap(&snap, policy_id)
+    }
+
+    /// List pending [`AutoRagDlqEntry`] items under `\x82rag_dlq/`.
+    pub fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
+        let snap = self.engine.store().snapshot()?;
+        let prefix = match policy_id {
+            Some(pid) => dlq_policy_prefix(pid),
+            None => AUTO_RAG_DLQ_PREFIX.to_vec(),
+        };
+        let mut entries = Vec::new();
+        scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
+            let rec: PersistedDlqRecord = read_tagged_json_snap(&snap, v)?;
+            entries.push(rec.entry);
+            Ok(true)
+        })?;
+        Ok(entries)
+    }
+
+    /// Fetch masked policy, cumulative stats, and pending DLQ entries for `policy_id`.
+    pub fn status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
+        let policy = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
+        let stats = self.stats(policy_id)?;
+        let dlq_entries = self.list_dlq(Some(policy_id))?;
+        Ok(AutoRagStatusReply {
+            policy: policy.masked(),
+            stats,
+            dlq_entries,
+        })
+    }
+
+    /// Look up the persisted [`DocChunkIndexRecord`] for `(policy_id, bucket, object_key)`.
+    pub fn get_index_record(
+        &self,
+        policy_id: &str,
+        bucket: &str,
+        object_key: &str,
+    ) -> Result<Option<DocChunkIndexRecord>> {
+        let snap = self.engine.store().snapshot()?;
+        load_idx_snap(&snap, policy_id, bucket, object_key)
+    }
+
+    /// Process a canonical [`CloudEvent`] asynchronously under `io::Class::Background` (`P2`).
+    pub fn process_cloud_event(
+        &self,
+        event: &CloudEvent,
+        payload: Option<&[u8]>,
+    ) -> Result<Vec<AutoRagProcessOutcome>> {
+        let obj_evt = AutoRagObjectEvent::from_cloud_event(event, payload.map(<[u8]>::to_vec))?;
+        self.process_event(&obj_evt)
+    }
+
+    /// Process an [`AutoRagObjectEvent`] asynchronously under `io::Class::Background` (`P2`).
+    pub fn process_event(&self, event: &AutoRagObjectEvent) -> Result<Vec<AutoRagProcessOutcome>> {
+        event.validate()?;
+        io::with_class(io::Class::Background, || {
+            let _guard = self.worker_lock.lock();
+            let policies = self.list_policies()?;
+            let mut outcomes = Vec::new();
+            for policy in policies {
+                if policy.matches_object(&event.bucket, &event.object_key) {
+                    outcomes.push(self.apply_event_to_policy(&policy, event)?);
+                }
+            }
+            Ok(outcomes)
+        })
+    }
+
+    /// Replay pending `\x82rag_dlq/` entries (bounded by `limit`) and clear recovered items.
+    pub fn replay_dlq(&self, policy_id: Option<&str>, limit: usize) -> Result<ReplayDlqReport> {
+        if limit == 0 {
+            return Err(Error::InvalidArgument("replay_dlq limit must be >= 1"));
+        }
+        io::with_class(io::Class::Background, || {
+            let _guard = self.worker_lock.lock();
+            let snap = self.engine.store().snapshot()?;
+            let prefix = match policy_id {
+                Some(pid) => dlq_policy_prefix(pid),
+                None => AUTO_RAG_DLQ_PREFIX.to_vec(),
+            };
+            let mut pending: Vec<(Vec<u8>, PersistedDlqRecord)> = Vec::new();
+            scan_snapshot_prefix(&snap, &prefix, None, true, |k, v| {
+                if pending.len() >= limit {
+                    return Ok(false);
+                }
+                let rec: PersistedDlqRecord = read_tagged_json_snap(&snap, v)?;
+                pending.push((k.to_vec(), rec));
+                Ok(true)
+            })?;
+            drop(snap);
+
+            let mut report = ReplayDlqReport::default();
+            for (dlq_key, mut rec) in pending {
+                report.attempted += 1;
+                let Some(policy) = self.get_policy(&rec.entry.policy_id)? else {
+                    report.still_failing += 1;
+                    continue;
+                };
+                match self.execute_policy_event(&policy, &rec.event) {
+                    Ok(success) => {
+                        report.recovered += 1;
+                        self.commit_success_and_clear_dlq(
+                            &policy,
+                            &rec.event,
+                            &success,
+                            Some((&dlq_key, &rec.entry.entry_id)),
+                        )?;
+                    }
+                    Err(err) => {
+                        report.still_failing += 1;
+                        rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
+                        rec.entry.error = err.to_string();
+                        rec.entry.failed_at_ms = current_now_ms();
+                        let ext_key = ext_dlq_key(&rec.entry.policy_id, &rec.entry.entry_id);
+                        let raw_rec =
+                            serde_json::to_vec(&rec).map_err(|e| Error::Backend(Box::new(e)))?;
+                        let pid = rec.entry.policy_id.clone();
+                        let err_msg = rec.entry.error.clone();
+                        self.engine
+                            .store()
+                            .transaction_wait(self.tx_timeout, |tx| {
+                                write_tagged_bytes_tx(tx, &dlq_key, &ext_key, &raw_rec)?;
+                                let mut stats = load_stats_tx(tx, &pid)?;
+                                stats.last_error = Some(err_msg.clone());
+                                save_stats_tx(tx, &stats)
+                            })?;
+                    }
+                }
+            }
+            Ok(report)
+        })
+    }
+
+    fn apply_event_to_policy(
+        &self,
+        policy: &AutoRagPolicy,
+        event: &AutoRagObjectEvent,
+    ) -> Result<AutoRagProcessOutcome> {
+        match self.execute_policy_event(policy, event) {
+            Ok(success) => {
+                self.commit_success_and_clear_dlq(policy, event, &success, None)?;
+                Ok(AutoRagProcessOutcome {
+                    policy_id: policy.policy_id.clone(),
+                    succeeded: true,
+                    indexed_chunks: success.indexed_chunks,
+                    skipped_unchanged_chunks: success.skipped_unchanged_chunks,
+                    deleted_chunks: success.deleted_chunks,
+                    dlq_entry_id: None,
+                    error: None,
+                })
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                let entry_id = next_dlq_entry_id(event.timestamp_ms);
+                let dlq_rec = PersistedDlqRecord {
+                    entry: AutoRagDlqEntry {
+                        entry_id: entry_id.clone(),
+                        policy_id: policy.policy_id.clone(),
+                        event_type: event.kind.as_str().to_owned(),
+                        bucket: event.bucket.clone(),
+                        object_key: event.object_key.clone(),
+                        error: err_str.clone(),
+                        retry_count: 0,
+                        failed_at_ms: current_now_ms(),
+                    },
+                    event: event.clone(),
+                };
+                let d_key = dlq_key(&policy.policy_id, &entry_id);
+                let ext_key = ext_dlq_key(&policy.policy_id, &entry_id);
+                let encoded =
+                    serde_json::to_vec(&dlq_rec).map_err(|e| Error::Backend(Box::new(e)))?;
+                self.engine
+                    .store()
+                    .transaction_wait(self.tx_timeout, |tx| {
+                        write_tagged_bytes_tx(tx, &d_key, &ext_key, &encoded)?;
+                        let mut stats = load_stats_tx(tx, &policy.policy_id)?;
+                        stats.failed_events = stats.failed_events.saturating_add(1);
+                        stats.dlq_count = stats.dlq_count.saturating_add(1);
+                        stats.last_error = Some(err_str.clone());
+                        save_stats_tx(tx, &stats)
+                    })?;
+                Ok(AutoRagProcessOutcome {
+                    policy_id: policy.policy_id.clone(),
+                    succeeded: false,
+                    indexed_chunks: 0,
+                    skipped_unchanged_chunks: 0,
+                    deleted_chunks: 0,
+                    dlq_entry_id: Some(entry_id),
+                    error: Some(err_str),
+                })
+            }
+        }
+    }
+
+    fn execute_policy_event(
+        &self,
+        policy: &AutoRagPolicy,
+        event: &AutoRagObjectEvent,
+    ) -> Result<ExecutedOutcome> {
+        let prev = self.get_index_record(&policy.policy_id, &event.bucket, &event.object_key)?;
+        let indexer = AutoRagIndexer::new(&self.engine, self.embedder.as_ref(), self.fastcdc)
+            .with_embed_batch_size(self.embed_batch_size);
+        match event.kind {
+            AutoRagEventKind::Put => {
+                if event.payload.is_none() && event.source_chunks.is_none() {
+                    return Err(Error::InvalidArgument(
+                        "Auto-RAG Put event requires payload or source_chunks",
+                    ));
+                }
+                let res = indexer.index_object(
+                    policy,
+                    &event.bucket,
+                    &event.object_key,
+                    event.etag.as_deref(),
+                    event.content_type.as_deref(),
+                    event.payload.as_deref().unwrap_or(&[]),
+                    event.source_chunks.as_deref(),
+                    prev.as_ref(),
+                    event.timestamp_ms.max(current_now_ms()),
+                )?;
+                Ok(ExecutedOutcome {
+                    new_record: Some(res.record),
+                    indexed_chunks: res.indexed_chunks,
+                    skipped_unchanged_chunks: res.skipped_unchanged_chunks,
+                    deleted_chunks: 0,
+                })
+            }
+            AutoRagEventKind::Delete => {
+                let deleted_chunks = indexer.delete_object_chunks(
+                    policy,
+                    &event.bucket,
+                    &event.object_key,
+                    prev.as_ref(),
+                )?;
+                Ok(ExecutedOutcome {
+                    new_record: None,
+                    indexed_chunks: 0,
+                    skipped_unchanged_chunks: 0,
+                    deleted_chunks,
+                })
+            }
+        }
+    }
+
+    fn commit_success_and_clear_dlq(
+        &self,
+        policy: &AutoRagPolicy,
+        event: &AutoRagObjectEvent,
+        outcome: &ExecutedOutcome,
+        clear_dlq: Option<(&[u8], &str)>,
+    ) -> Result<()> {
+        let idx_k = idx_key(&policy.policy_id, &event.bucket, &event.object_key);
+        let ext_idx_k = ext_idx_key(&policy.policy_id, &event.bucket, &event.object_key);
+        let encoded_rec = outcome
+            .new_record
+            .as_ref()
+            .map(|r| serde_json::to_vec(r).map_err(|e| Error::Backend(Box::new(e))))
+            .transpose()?;
+        let sync_ms = event.timestamp_ms.max(current_now_ms());
+
+        self.engine.store().transaction_wait(self.tx_timeout, |tx| {
+            match &encoded_rec {
+                Some(bytes) => write_tagged_bytes_tx(tx, &idx_k, &ext_idx_k, bytes)?,
+                None => delete_tagged_tx(tx, &idx_k, &ext_idx_k)?,
+            }
+            let mut stats = load_stats_tx(tx, &policy.policy_id)?;
+            match event.kind {
+                AutoRagEventKind::Put => {
+                    stats.indexed_objects = stats.indexed_objects.saturating_add(1);
+                    stats.indexed_chunks =
+                        stats.indexed_chunks.saturating_add(outcome.indexed_chunks);
+                    stats.skipped_unchanged_chunks = stats
+                        .skipped_unchanged_chunks
+                        .saturating_add(outcome.skipped_unchanged_chunks);
+                }
+                AutoRagEventKind::Delete => {
+                    stats.deleted_objects = stats.deleted_objects.saturating_add(1);
+                }
+            }
+            stats.last_sync_ms = sync_ms;
+            if let Some((dlq_k, entry_id)) = clear_dlq {
+                let ext_dlq_k = ext_dlq_key(&policy.policy_id, entry_id);
+                delete_tagged_tx(tx, dlq_k, &ext_dlq_k)?;
+                stats.dlq_count = stats.dlq_count.saturating_sub(1);
+                if stats.dlq_count == 0 {
+                    stats.last_error = None;
+                }
+            }
+            save_stats_tx(tx, &stats)
+        })
+    }
+}
+
+struct ExecutedOutcome {
+    new_record: Option<DocChunkIndexRecord>,
+    indexed_chunks: u64,
+    skipped_unchanged_chunks: u64,
+    deleted_chunks: u64,
+}
+
+fn next_dlq_entry_id(timestamp_ms: u64) -> String {
+    let seq = DLQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("dlq-{timestamp_ms:013}-{seq:06}")
+}
+
+fn current_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

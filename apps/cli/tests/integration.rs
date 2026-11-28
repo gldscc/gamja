@@ -8,6 +8,8 @@ mod chaos_nemesis;
 mod mount;
 #[path = "integration/msa_e2e.rs"]
 mod msa_e2e;
+#[path = "integration/rag.rs"]
+mod rag;
 #[path = "integration/table_vector_e2e.rs"]
 mod table_vector_e2e;
 

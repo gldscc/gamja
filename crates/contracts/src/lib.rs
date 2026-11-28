@@ -7,6 +7,8 @@ use std::{
 };
 pub mod admission;
 pub mod agent;
+pub mod auto_rag;
+mod auto_rag_ssrf;
 pub mod block;
 pub mod branch;
 pub mod containers;
@@ -29,6 +31,12 @@ pub mod table;
 pub mod unified_view;
 pub mod uploads;
 pub mod usage;
+pub use auto_rag::{
+    AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
+    AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,
+    EmbedEndpointConfig, MAX_AUTO_RAG_CHUNK_TOKENS, MAX_AUTO_RAG_OBJECT_BYTES,
+    MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_endpoint_url,
+};
 pub use branch::{
     AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
     BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,

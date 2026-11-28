@@ -46,6 +46,16 @@ pub(crate) enum ProjectionBackend {
     },
 }
 
+pub(crate) enum RagBackend {
+    Local(Arc<Store>),
+    Console {
+        origin: String,
+        prefix: &'static str,
+        cookie: Option<String>,
+        csrf: Option<String>,
+    },
+}
+
 pub(crate) struct BackendFlags {
     pub config_path: Option<PathBuf>,
     pub image_path: Option<PathBuf>,
@@ -198,6 +208,48 @@ impl BackendFlags {
             "/console/api/admin/projections"
         };
         Ok(ProjectionBackend::Console {
+            origin,
+            prefix,
+            cookie,
+            csrf,
+        })
+    }
+
+    pub(crate) fn open_rag_backend(&self) -> Result<RagBackend> {
+        if let Some(img) = &self.image_path {
+            let group = Group::open(std::slice::from_ref(img))?;
+            let store = Arc::new(Store::new(group, Limits::default())?);
+            return Ok(RagBackend::Local(store));
+        }
+        if let Some(cfg_path) = &self.config_path {
+            let devices = read_devices_from_toml(cfg_path)?;
+            let group = Group::open(&devices)?;
+            let store = Arc::new(Store::new(group, Limits::default())?);
+            return Ok(RagBackend::Local(store));
+        }
+        let Some(console) = &self.console_url else {
+            return Err(Error::InvalidArgument(
+                "rag command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
+            ));
+        };
+        let origin = origin_of(console)?;
+        let mut cookie = self.cookie.clone();
+        let mut csrf = self.csrf.clone();
+        if cookie.is_none()
+            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_deref())
+        {
+            let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
+            cookie = sess.cookie;
+            if csrf.is_none() {
+                csrf = sess.csrf_token;
+            }
+        }
+        let prefix = if self.user_space {
+            "/console/api/user/autorag"
+        } else {
+            "/console/api/admin/autorag"
+        };
+        Ok(RagBackend::Console {
             origin,
             prefix,
             cookie,

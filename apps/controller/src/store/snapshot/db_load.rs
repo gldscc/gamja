@@ -7,12 +7,17 @@ use crate::store::{
     MAX_DELTA_RING, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE,
     OUTBOX_EVENTS, PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS,
     SNAPSHOT_SCHEDULES, TABLE_CATALOG, TENANT_QUOTAS,
+    apply_autorag::{
+        OPS_AUTORAG_DLQ_PREFIX, OPS_AUTORAG_POLICY_PREFIX, OPS_AUTORAG_STATS_PREFIX,
+        autorag_dlq_storage_id,
+    },
     apply_branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
     apply_projections::OPS_PROJECTION_PREFIX,
     catchup::CatchupLog,
     commands::{RaftMeta, StoredExternalAuthConfig, StoredHookConfig},
 };
 use contracts::{
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats},
     branch::BranchRef,
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, OutboxEventRecord},
@@ -198,6 +203,9 @@ pub(in crate::store) fn build_snapshot_from_db(
     let mut branches = BTreeMap::new();
     let mut branch_timestamps = BTreeMap::new();
     let mut projections = BTreeMap::new();
+    let mut autorag_policies = BTreeMap::new();
+    let mut autorag_stats = BTreeMap::new();
+    let mut autorag_dlq = BTreeMap::new();
     for row in ops_tbl.iter()? {
         let (k, v) = row?;
         let key_bytes = k.value();
@@ -211,6 +219,21 @@ pub(in crate::store) fn build_snapshot_from_db(
                 .map_err(|_| Error::Corruption("corrupt ops_state projection record".into()))?;
             let id: Arc<str> = Arc::from(rec.projection_id.as_str());
             projections.insert(id, Arc::new(rec));
+        } else if key_bytes.starts_with(OPS_AUTORAG_POLICY_PREFIX) {
+            let rec: AutoRagPolicy = serde_json::from_slice(v.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state autorag policy record".into()))?;
+            let id: Arc<str> = Arc::from(rec.policy_id.as_str());
+            autorag_policies.insert(id, Arc::new(rec));
+        } else if key_bytes.starts_with(OPS_AUTORAG_STATS_PREFIX) {
+            let rec: AutoRagStats = serde_json::from_slice(v.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state autorag stats record".into()))?;
+            let id: Arc<str> = Arc::from(rec.policy_id.as_str());
+            autorag_stats.insert(id, Arc::new(rec));
+        } else if key_bytes.starts_with(OPS_AUTORAG_DLQ_PREFIX) {
+            let rec: AutoRagDlqEntry = serde_json::from_slice(v.value())
+                .map_err(|_| Error::Corruption("corrupt ops_state autorag dlq record".into()))?;
+            let id: Arc<str> = Arc::from(autorag_dlq_storage_id(&rec.policy_id, &rec.entry_id));
+            autorag_dlq.insert(id, Arc::new(rec));
         } else if let Some((ts, _)) = decode_branch_ts_ops_key(key_bytes)
             && let Ok(gen_bytes) = <[u8; 8]>::try_from(v.value())
         {
@@ -251,6 +274,9 @@ pub(in crate::store) fn build_snapshot_from_db(
         branches: Arc::new(branches),
         branch_timestamps: Arc::new(branch_timestamps),
         projections: Arc::new(projections),
+        autorag_policies: Arc::new(autorag_policies),
+        autorag_stats: Arc::new(autorag_stats),
+        autorag_dlq: Arc::new(autorag_dlq),
     };
     snapshot.rebuild_join_token_summaries();
     snapshot.rebuild_agent_projections();
