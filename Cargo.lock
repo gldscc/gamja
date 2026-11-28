@@ -909,6 +909,7 @@ dependencies = [
  "objects",
  "placement",
  "pool",
+ "reqwest",
  "serde",
  "serde_json",
  "storage",

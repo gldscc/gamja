@@ -19,7 +19,8 @@ pub use diff::{
     split_fastcdc_source_chunks,
 };
 pub use indexer::{
-    AutoRagIndexer, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, IndexedObjectOutcome, NoopEmbedder,
-    chunk_sort_key, default_rag_table_schema, ensure_rag_table, object_partition_key,
+    AutoRagIndexer, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, IndexObjectRequest,
+    IndexedObjectOutcome, NoopEmbedder, chunk_sort_key, default_rag_table_schema, ensure_rag_table,
+    object_partition_key,
 };
 pub use worker::{AutoRagProcessOutcome, AutoRagWorker, ReplayDlqReport};

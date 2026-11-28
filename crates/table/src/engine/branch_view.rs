@@ -5,7 +5,6 @@ use crate::{
         INLINE_ROW_LIMIT, ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, corrupt,
         decode_item_bytes, encode_lsi_value, parse_overflow_ptr,
     },
-    engine::store_io::scan_snapshot_range,
     keys,
 };
 use contracts::{
@@ -13,8 +12,10 @@ use contracts::{
     table::{Item, TableBranchContext, TableId, TableKey, TableSchema, encode_item_into},
 };
 use model::{Error, Result};
-use std::collections::BTreeMap;
-use volume::{Snapshot, Transaction, tree::MAX_KEY_BYTES};
+use volume::{
+    Snapshot, Transaction,
+    tree::{MAX_KEY_BYTES, MAX_SCAN},
+};
 
 pub(crate) const BRANCH_PREFIX: &[u8] = b"\x82branch/";
 pub(crate) const BRANCH_PIN_PREFIX: &[u8] = b"\x82branch_pin/";
@@ -302,96 +303,646 @@ impl ResolvedBranchView {
         forward: bool,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let range = ScanRange {
+            start_inclusive,
+            end_exclusive,
+            after_exclusive,
+            forward,
+        };
+        if range.is_empty() {
+            return Ok(());
+        }
 
-        scan_snapshot_range(snap, start_inclusive, end_exclusive, None, true, |k, v| {
-            if !is_internal_branch_key(k) {
-                merged.insert(k.to_vec(), Some(v.to_vec()));
+        // Ordered from highest precedence (`chain[0]`) to lowest (`base`).
+        let mut layers: Vec<MergeLayer<'_>> = Vec::with_capacity(self.chain.len() + 2);
+        for bid in &self.chain {
+            let scanner = OverlayRangeScanner::new(snap, bid, range)?;
+            if !scanner.is_exhausted() {
+                layers.push(MergeLayer::Overlay(scanner));
             }
-            Ok(true)
-        })?;
+        }
         if snap.generation() != self.as_of_gen && snap.may_contain_prefix(BRANCH_HIST_PREFIX) {
-            let mut hist_start =
-                Vec::with_capacity(BRANCH_HIST_PREFIX.len() + start_inclusive.len());
-            hist_start.extend_from_slice(BRANCH_HIST_PREFIX);
-            hist_start.extend_from_slice(start_inclusive);
-            let hist_end = end_exclusive.map(|e| {
-                let mut v = Vec::with_capacity(BRANCH_HIST_PREFIX.len() + e.len());
-                v.extend_from_slice(BRANCH_HIST_PREFIX);
-                v.extend_from_slice(e);
-                v
-            });
-            let mut latest_hist: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-            scan_snapshot_range(
-                snap,
-                &hist_start,
-                hist_end.as_deref(),
-                None,
-                true,
-                |hk, hv| {
-                    let (uk, wgen) = decode_branch_hist_key(hk)?;
-                    if uk >= start_inclusive
-                        && end_exclusive.is_none_or(|e| uk < e)
-                        && wgen > self.as_of_gen
-                        && !latest_hist.contains_key(uk)
-                    {
-                        latest_hist
-                            .insert(uk.to_vec(), decode_overlay_value(hv)?.map(<[u8]>::to_vec));
+            let scanner = HistoryRangeScanner::new(snap, self.as_of_gen, range)?;
+            if !scanner.is_exhausted() {
+                layers.push(MergeLayer::History(scanner));
+            }
+        }
+        let base = BaseRangeScanner::new(snap, range)?;
+        if !base.is_exhausted() {
+            layers.push(MergeLayer::Base(base));
+        }
+
+        loop {
+            for layer in &mut layers {
+                layer.ensure_buffered()?;
+            }
+            let mut best_idx: Option<usize> = None;
+            let mut best_key: Option<&[u8]> = None;
+            for (idx, layer) in layers.iter().enumerate() {
+                let Some(k) = layer.head_key() else {
+                    continue;
+                };
+                let is_better = match best_key {
+                    None => true,
+                    Some(bk) => {
+                        if forward {
+                            k < bk
+                        } else {
+                            k > bk
+                        }
                     }
-                    Ok(true)
-                },
-            )?;
-            for (uk, val_opt) in latest_hist {
-                merged.insert(uk, val_opt);
-            }
-        }
-
-        for bid in self.chain.iter().rev() {
-            let bp = branch_overlay_prefix(bid);
-            let mut o_start = Vec::with_capacity(bp.len() + start_inclusive.len());
-            o_start.extend_from_slice(&bp);
-            o_start.extend_from_slice(start_inclusive);
-            let o_end = match end_exclusive {
-                Some(e) => {
-                    let mut v = Vec::with_capacity(bp.len() + e.len());
-                    v.extend_from_slice(&bp);
-                    v.extend_from_slice(e);
-                    Some(v)
+                };
+                if is_better {
+                    best_idx = Some(idx);
+                    best_key = Some(k);
                 }
-                None => keys::prefix_end(&bp),
+            }
+            let Some(chosen_idx) = best_idx else {
+                break;
             };
-            scan_snapshot_range(snap, &o_start, o_end.as_deref(), None, true, |ok, ov| {
-                if let Some(uk) = ok.strip_prefix(bp.as_slice()) {
-                    merged.insert(uk.to_vec(), decode_overlay_value(ov)?.map(<[u8]>::to_vec));
-                }
-                Ok(true)
-            })?;
-        }
-
-        if forward {
-            for (k, v_opt) in merged {
-                if after_exclusive.is_some_and(|a| k.as_slice() <= a) {
-                    continue;
-                }
-                if let Some(v) = v_opt
-                    && !visit(&k, &v)?
-                {
-                    break;
+            let (chosen_key, resolved_val) = layers[chosen_idx].take_head();
+            for layer in &mut layers[chosen_idx + 1..] {
+                if layer.head_key() == Some(chosen_key.as_slice()) {
+                    layer.discard_head();
                 }
             }
+            if let Some(live_val) = resolved_val
+                && !visit(&chosen_key, &live_val)?
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScanRange<'a> {
+    start_inclusive: &'a [u8],
+    end_exclusive: Option<&'a [u8]>,
+    after_exclusive: Option<&'a [u8]>,
+    forward: bool,
+}
+
+impl<'a> ScanRange<'a> {
+    fn is_empty(&self) -> bool {
+        if self
+            .end_exclusive
+            .is_some_and(|e| self.start_inclusive >= e)
+        {
+            return true;
+        }
+        if self.forward {
+            self.after_exclusive
+                .is_some_and(|a| self.end_exclusive.is_some_and(|e| a >= e))
         } else {
-            for (k, v_opt) in merged.into_iter().rev() {
-                if after_exclusive.is_some_and(|a| k.as_slice() >= a) {
-                    continue;
+            self.after_exclusive
+                .is_some_and(|a| a <= self.start_inclusive)
+        }
+    }
+
+    fn reverse_upper_bound(&self) -> Option<&'a [u8]> {
+        match (self.end_exclusive, self.after_exclusive) {
+            (Some(e), Some(a)) => Some(if e < a { e } else { a }),
+            (Some(e), None) => Some(e),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+}
+
+fn clamp_forward_cursor(key: &[u8]) -> Vec<u8> {
+    if key.len() <= MAX_KEY_BYTES {
+        key.to_vec()
+    } else {
+        key[..MAX_KEY_BYTES].to_vec()
+    }
+}
+
+fn clamp_reverse_cursor(key: &[u8]) -> Option<Vec<u8>> {
+    if key.len() <= MAX_KEY_BYTES {
+        Some(key.to_vec())
+    } else {
+        keys::prefix_end(&key[..MAX_KEY_BYTES])
+    }
+}
+
+enum MergeLayer<'a> {
+    Overlay(OverlayRangeScanner<'a>),
+    History(HistoryRangeScanner<'a>),
+    Base(BaseRangeScanner<'a>),
+}
+
+impl MergeLayer<'_> {
+    fn ensure_buffered(&mut self) -> Result<()> {
+        match self {
+            Self::Overlay(s) => s.ensure_buffered(),
+            Self::History(s) => s.ensure_buffered(),
+            Self::Base(s) => s.ensure_buffered(),
+        }
+    }
+
+    fn head_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::Overlay(s) => s.head_key(),
+            Self::History(s) => s.head_key(),
+            Self::Base(s) => s.head_key(),
+        }
+    }
+
+    fn take_head(&mut self) -> (Vec<u8>, Option<Vec<u8>>) {
+        match self {
+            Self::Overlay(s) => s.take_head(),
+            Self::History(s) => s.take_head(),
+            Self::Base(s) => s.take_head(),
+        }
+    }
+
+    fn discard_head(&mut self) {
+        match self {
+            Self::Overlay(s) => s.discard_head(),
+            Self::History(s) => s.discard_head(),
+            Self::Base(s) => s.discard_head(),
+        }
+    }
+}
+
+struct OverlayRangeScanner<'a> {
+    snap: &'a Snapshot,
+    branch_prefix: Vec<u8>,
+    start_inclusive: Vec<u8>,
+    end_exclusive: Option<Vec<u8>>,
+    after_exclusive: Option<Vec<u8>>,
+    forward: bool,
+    cursor: Option<Vec<u8>>,
+    exhausted: bool,
+    buf: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pos: usize,
+}
+
+impl<'a> OverlayRangeScanner<'a> {
+    fn new(snap: &'a Snapshot, branch_id: &BranchId, range: ScanRange<'_>) -> Result<Self> {
+        let branch_prefix = branch_overlay_prefix(branch_id);
+        let mut buf = Vec::new();
+        let mut cursor = None;
+        let mut exhausted = !snap.may_contain_prefix(&branch_prefix) || range.is_empty();
+
+        if !exhausted {
+            if range.forward {
+                match range.after_exclusive {
+                    Some(a) if a >= range.start_inclusive => {
+                        let mut o_after = Vec::with_capacity(branch_prefix.len() + a.len());
+                        o_after.extend_from_slice(&branch_prefix);
+                        o_after.extend_from_slice(a);
+                        cursor = Some(clamp_forward_cursor(&o_after));
+                    }
+                    _ => {
+                        let mut o_start =
+                            Vec::with_capacity(branch_prefix.len() + range.start_inclusive.len());
+                        o_start.extend_from_slice(&branch_prefix);
+                        o_start.extend_from_slice(range.start_inclusive);
+                        if o_start.len() <= MAX_KEY_BYTES
+                            && let Some(raw) = snap.get(&o_start)?
+                        {
+                            buf.push((
+                                range.start_inclusive.to_vec(),
+                                decode_overlay_value(&raw)?.map(<[u8]>::to_vec),
+                            ));
+                        }
+                        cursor = Some(clamp_forward_cursor(&o_start));
+                    }
                 }
-                if let Some(v) = v_opt
-                    && !visit(&k, &v)?
-                {
+            } else {
+                let eff_end = range.reverse_upper_bound();
+                if eff_end.is_some_and(|e| e <= range.start_inclusive) {
+                    exhausted = true;
+                } else {
+                    cursor = match eff_end {
+                        Some(e) => {
+                            let mut o_end = Vec::with_capacity(branch_prefix.len() + e.len());
+                            o_end.extend_from_slice(&branch_prefix);
+                            o_end.extend_from_slice(e);
+                            clamp_reverse_cursor(&o_end)
+                                .or_else(|| keys::prefix_end(&branch_prefix))
+                        }
+                        None => keys::prefix_end(&branch_prefix),
+                    };
+                }
+            }
+        }
+
+        Ok(Self {
+            snap,
+            branch_prefix,
+            start_inclusive: range.start_inclusive.to_vec(),
+            end_exclusive: range.end_exclusive.map(<[u8]>::to_vec),
+            after_exclusive: range.after_exclusive.map(<[u8]>::to_vec),
+            forward: range.forward,
+            cursor,
+            exhausted,
+            buf,
+            pos: 0,
+        })
+    }
+
+    const fn is_exhausted(&self) -> bool {
+        self.exhausted && self.pos >= self.buf.len()
+    }
+
+    fn ensure_buffered(&mut self) -> Result<()> {
+        while self.pos >= self.buf.len() && !self.exhausted {
+            self.buf.clear();
+            self.pos = 0;
+            let page = if self.forward {
+                self.snap.scan(self.cursor.as_deref(), MAX_SCAN)?
+            } else {
+                self.snap.scan_reverse(self.cursor.as_deref(), MAX_SCAN)?
+            };
+            if page.entries.is_empty() {
+                self.exhausted = true;
+                break;
+            }
+            for (ok, ov) in &page.entries {
+                let Some(uk) = ok.strip_prefix(self.branch_prefix.as_slice()) else {
+                    self.exhausted = true;
                     break;
+                };
+                if self.forward {
+                    if self.end_exclusive.as_deref().is_some_and(|e| uk >= e) {
+                        self.exhausted = true;
+                        break;
+                    }
+                    if uk < self.start_inclusive.as_slice()
+                        || self.after_exclusive.as_deref().is_some_and(|a| uk <= a)
+                    {
+                        continue;
+                    }
+                } else {
+                    if uk < self.start_inclusive.as_slice() {
+                        self.exhausted = true;
+                        break;
+                    }
+                    if self.end_exclusive.as_deref().is_some_and(|e| uk >= e)
+                        || self.after_exclusive.as_deref().is_some_and(|a| uk >= a)
+                    {
+                        continue;
+                    }
+                }
+                self.buf
+                    .push((uk.to_vec(), decode_overlay_value(ov)?.map(<[u8]>::to_vec)));
+            }
+            if !self.exhausted {
+                match page.next_cursor.as_deref() {
+                    Some(next) => self.cursor = Some(next.to_vec()),
+                    None => self.exhausted = true,
                 }
             }
         }
         Ok(())
+    }
+
+    fn head_key(&self) -> Option<&[u8]> {
+        self.buf.get(self.pos).map(|(k, _)| k.as_slice())
+    }
+
+    fn take_head(&mut self) -> (Vec<u8>, Option<Vec<u8>>) {
+        let entry = std::mem::take(&mut self.buf[self.pos]);
+        self.pos += 1;
+        entry
+    }
+
+    fn discard_head(&mut self) {
+        self.pos += 1;
+    }
+}
+
+struct HistoryRangeScanner<'a> {
+    snap: &'a Snapshot,
+    as_of_gen: u64,
+    start_inclusive: Vec<u8>,
+    end_exclusive: Option<Vec<u8>>,
+    after_exclusive: Option<Vec<u8>>,
+    hist_start: Vec<u8>,
+    hist_end: Option<Vec<u8>>,
+    forward: bool,
+    cursor: Option<Vec<u8>>,
+    exhausted: bool,
+    current_uk: Option<Vec<u8>>,
+    current_emitted: bool,
+    pending_val: Option<Option<Vec<u8>>>,
+    buf: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pos: usize,
+}
+
+impl<'a> HistoryRangeScanner<'a> {
+    fn new(snap: &'a Snapshot, as_of_gen: u64, range: ScanRange<'_>) -> Result<Self> {
+        let mut hist_start =
+            Vec::with_capacity(BRANCH_HIST_PREFIX.len() + range.start_inclusive.len());
+        hist_start.extend_from_slice(BRANCH_HIST_PREFIX);
+        hist_start.extend_from_slice(range.start_inclusive);
+
+        let hist_end = range.end_exclusive.map(|e| {
+            let mut v = Vec::with_capacity(BRANCH_HIST_PREFIX.len() + e.len());
+            v.extend_from_slice(BRANCH_HIST_PREFIX);
+            v.extend_from_slice(e);
+            v
+        });
+
+        let mut exhausted = range.is_empty();
+        let mut cursor = None;
+        if !exhausted {
+            if range.forward {
+                let seek = match range.after_exclusive {
+                    Some(a) if a >= range.start_inclusive => {
+                        let mut v = Vec::with_capacity(BRANCH_HIST_PREFIX.len() + a.len());
+                        v.extend_from_slice(BRANCH_HIST_PREFIX);
+                        v.extend_from_slice(a);
+                        clamp_forward_cursor(&v)
+                    }
+                    _ => clamp_forward_cursor(&hist_start),
+                };
+                cursor = Some(seek);
+            } else {
+                let eff_end = range.reverse_upper_bound();
+                if eff_end.is_some_and(|e| e <= range.start_inclusive) {
+                    exhausted = true;
+                } else {
+                    cursor = match eff_end {
+                        Some(e) => {
+                            let mut v = Vec::with_capacity(BRANCH_HIST_PREFIX.len() + e.len());
+                            v.extend_from_slice(BRANCH_HIST_PREFIX);
+                            v.extend_from_slice(e);
+                            clamp_reverse_cursor(&v)
+                                .or_else(|| keys::prefix_end(BRANCH_HIST_PREFIX))
+                        }
+                        None => keys::prefix_end(BRANCH_HIST_PREFIX),
+                    };
+                }
+            }
+        }
+
+        Ok(Self {
+            snap,
+            as_of_gen,
+            start_inclusive: range.start_inclusive.to_vec(),
+            end_exclusive: range.end_exclusive.map(<[u8]>::to_vec),
+            after_exclusive: range.after_exclusive.map(<[u8]>::to_vec),
+            hist_start,
+            hist_end,
+            forward: range.forward,
+            cursor,
+            exhausted,
+            current_uk: None,
+            current_emitted: false,
+            pending_val: None,
+            buf: Vec::new(),
+            pos: 0,
+        })
+    }
+
+    const fn is_exhausted(&self) -> bool {
+        self.exhausted && self.pos >= self.buf.len()
+    }
+
+    fn flush_reverse_pending(&mut self) {
+        if let (Some(uk), Some(val_opt)) = (self.current_uk.take(), self.pending_val.take()) {
+            self.buf.push((uk, val_opt));
+        }
+    }
+
+    fn ensure_buffered(&mut self) -> Result<()> {
+        while self.pos >= self.buf.len() && !self.exhausted {
+            self.buf.clear();
+            self.pos = 0;
+            let page = if self.forward {
+                self.snap.scan(self.cursor.as_deref(), MAX_SCAN)?
+            } else {
+                self.snap.scan_reverse(self.cursor.as_deref(), MAX_SCAN)?
+            };
+            if page.entries.is_empty() {
+                self.exhausted = true;
+                if !self.forward {
+                    self.flush_reverse_pending();
+                }
+                break;
+            }
+            for (hk, hv) in &page.entries {
+                if self.forward {
+                    if !hk.starts_with(BRANCH_HIST_PREFIX)
+                        || self
+                            .hist_end
+                            .as_deref()
+                            .is_some_and(|he| hk.as_slice() >= he)
+                    {
+                        self.exhausted = true;
+                        break;
+                    }
+                    let (uk, wgen) = decode_branch_hist_key(hk)?;
+                    if uk < self.start_inclusive.as_slice()
+                        || self.end_exclusive.as_deref().is_some_and(|e| uk >= e)
+                        || self.after_exclusive.as_deref().is_some_and(|a| uk <= a)
+                    {
+                        continue;
+                    }
+                    if self.current_uk.as_deref() != Some(uk) {
+                        self.current_uk = Some(uk.to_vec());
+                        self.current_emitted = false;
+                    }
+                    if !self.current_emitted && wgen > self.as_of_gen {
+                        self.buf
+                            .push((uk.to_vec(), decode_overlay_value(hv)?.map(<[u8]>::to_vec)));
+                        self.current_emitted = true;
+                    }
+                } else {
+                    if !hk.starts_with(BRANCH_HIST_PREFIX)
+                        || hk.as_slice() < self.hist_start.as_slice()
+                    {
+                        self.exhausted = true;
+                        break;
+                    }
+                    let (uk, wgen) = decode_branch_hist_key(hk)?;
+                    if uk < self.start_inclusive.as_slice()
+                        || self.end_exclusive.as_deref().is_some_and(|e| uk >= e)
+                        || self.after_exclusive.as_deref().is_some_and(|a| uk >= a)
+                    {
+                        continue;
+                    }
+                    if self.current_uk.as_deref() != Some(uk) {
+                        self.flush_reverse_pending();
+                        self.current_uk = Some(uk.to_vec());
+                        self.pending_val = None;
+                    }
+                    if wgen > self.as_of_gen {
+                        self.pending_val = Some(decode_overlay_value(hv)?.map(<[u8]>::to_vec));
+                    }
+                }
+            }
+            if !self.exhausted {
+                match page.next_cursor.as_deref() {
+                    Some(next) => self.cursor = Some(next.to_vec()),
+                    None => self.exhausted = true,
+                }
+            }
+            if !self.forward && self.exhausted {
+                self.flush_reverse_pending();
+            }
+        }
+        Ok(())
+    }
+
+    fn head_key(&self) -> Option<&[u8]> {
+        self.buf.get(self.pos).map(|(k, _)| k.as_slice())
+    }
+
+    fn take_head(&mut self) -> (Vec<u8>, Option<Vec<u8>>) {
+        let entry = std::mem::take(&mut self.buf[self.pos]);
+        self.pos += 1;
+        entry
+    }
+
+    fn discard_head(&mut self) {
+        self.pos += 1;
+    }
+}
+
+struct BaseRangeScanner<'a> {
+    snap: &'a Snapshot,
+    start_inclusive: Vec<u8>,
+    end_exclusive: Option<Vec<u8>>,
+    after_exclusive: Option<Vec<u8>>,
+    forward: bool,
+    cursor: Option<Vec<u8>>,
+    exhausted: bool,
+    buf: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pos: usize,
+}
+
+impl<'a> BaseRangeScanner<'a> {
+    fn new(snap: &'a Snapshot, range: ScanRange<'_>) -> Result<Self> {
+        let mut buf = Vec::new();
+        let mut cursor = None;
+        let mut exhausted = range.is_empty();
+
+        if !exhausted {
+            if range.forward {
+                match range.after_exclusive {
+                    Some(a) if a >= range.start_inclusive => {
+                        cursor = Some(clamp_forward_cursor(a));
+                    }
+                    _ => {
+                        if !is_internal_branch_key(range.start_inclusive)
+                            && range.start_inclusive.len() <= MAX_KEY_BYTES
+                            && let Some(val) = snap.get(range.start_inclusive)?
+                        {
+                            buf.push((
+                                range.start_inclusive.to_vec(),
+                                Some(val.as_slice().to_vec()),
+                            ));
+                        }
+                        cursor = Some(clamp_forward_cursor(range.start_inclusive));
+                    }
+                }
+            } else {
+                let eff_end = range.reverse_upper_bound();
+                if eff_end.is_some_and(|e| e <= range.start_inclusive) {
+                    exhausted = true;
+                } else {
+                    cursor = eff_end.and_then(clamp_reverse_cursor);
+                }
+            }
+        }
+
+        Ok(Self {
+            snap,
+            start_inclusive: range.start_inclusive.to_vec(),
+            end_exclusive: range.end_exclusive.map(<[u8]>::to_vec),
+            after_exclusive: range.after_exclusive.map(<[u8]>::to_vec),
+            forward: range.forward,
+            cursor,
+            exhausted,
+            buf,
+            pos: 0,
+        })
+    }
+
+    const fn is_exhausted(&self) -> bool {
+        self.exhausted && self.pos >= self.buf.len()
+    }
+
+    fn ensure_buffered(&mut self) -> Result<()> {
+        while self.pos >= self.buf.len() && !self.exhausted {
+            self.buf.clear();
+            self.pos = 0;
+            let page = if self.forward {
+                self.snap.scan(self.cursor.as_deref(), MAX_SCAN)?
+            } else {
+                self.snap.scan_reverse(self.cursor.as_deref(), MAX_SCAN)?
+            };
+            if page.entries.is_empty() {
+                self.exhausted = true;
+                break;
+            }
+            for (k, v) in &page.entries {
+                if self.forward {
+                    if self
+                        .end_exclusive
+                        .as_deref()
+                        .is_some_and(|e| k.as_slice() >= e)
+                    {
+                        self.exhausted = true;
+                        break;
+                    }
+                    if k.as_slice() < self.start_inclusive.as_slice()
+                        || self
+                            .after_exclusive
+                            .as_deref()
+                            .is_some_and(|a| k.as_slice() <= a)
+                    {
+                        continue;
+                    }
+                } else {
+                    if k.as_slice() < self.start_inclusive.as_slice() {
+                        self.exhausted = true;
+                        break;
+                    }
+                    if self
+                        .end_exclusive
+                        .as_deref()
+                        .is_some_and(|e| k.as_slice() >= e)
+                        || self
+                            .after_exclusive
+                            .as_deref()
+                            .is_some_and(|a| k.as_slice() >= a)
+                    {
+                        continue;
+                    }
+                }
+                if !is_internal_branch_key(k) {
+                    self.buf.push((k.clone(), Some(v.clone())));
+                }
+            }
+            if !self.exhausted {
+                match page.next_cursor.as_deref() {
+                    Some(next) => self.cursor = Some(next.to_vec()),
+                    None => self.exhausted = true,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn head_key(&self) -> Option<&[u8]> {
+        self.buf.get(self.pos).map(|(k, _)| k.as_slice())
+    }
+
+    fn take_head(&mut self) -> (Vec<u8>, Option<Vec<u8>>) {
+        let entry = std::mem::take(&mut self.buf[self.pos]);
+        self.pos += 1;
+        entry
+    }
+
+    fn discard_head(&mut self) {
+        self.pos += 1;
     }
 }
 
@@ -638,4 +1189,304 @@ pub(crate) fn apply_branch_transition(
     state_bytes[16..].copy_from_slice(&write_gen.to_be_bytes());
     tx.put(&state_key, &state_bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::branch::BranchScope;
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+    use volume::{Limits, Store, device::Group};
+
+    fn open_test_store() -> (tempfile::TempDir, Arc<Store>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let group =
+            Group::create_image(dir.path().join("branch_view.img"), 32 << 20).expect("image");
+        let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
+        (dir, store)
+    }
+
+    fn write_branch_meta(
+        store: &Store,
+        name: &str,
+        parent: Option<&str>,
+        base_gen: u64,
+    ) -> BranchId {
+        let bid = BranchId::parse(name).expect("valid branch id");
+        let parent_id = parent.map(|p| BranchId::parse(p).expect("valid parent id"));
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                let meta = BranchRef {
+                    branch_id: bid.clone(),
+                    parent_branch: parent_id.clone(),
+                    scope: BranchScope::Table("t".to_owned()),
+                    base_generation: base_gen,
+                    base_timestamp_ms: 1_000,
+                    created_at_ms: 1_000,
+                    overlay_key_count: 0,
+                    status: BranchStatus::Active,
+                };
+                let json = serde_json::to_vec(&meta).expect("serialize BranchRef");
+                tx.put(&branch_meta_key(&bid), &json)?;
+                let mut pin_key = Vec::from(BRANCH_PIN_PREFIX);
+                pin_key.extend_from_slice(bid.as_bytes());
+                tx.put(&pin_key, &base_gen.to_be_bytes())?;
+                Ok(())
+            })
+            .expect("write branch meta");
+        bid
+    }
+
+    #[test]
+    fn scan_merged_range_matches_reference_across_tombstones_history_and_after_exclusive() {
+        let (_dir, store) = open_test_store();
+
+        // Populate base keys + an internal branch key that must never appear.
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                for (k, v) in [
+                    (b"u/01".as_slice(), b"base-01".as_slice()),
+                    (b"u/02", b"base-02"),
+                    (b"u/03", b"base-03"),
+                    (b"u/04", b"base-04"),
+                    (b"u/05", b"base-05"),
+                    (b"u/06", b"base-06"),
+                    (b"u/07", b"base-07"),
+                    (b"u/08", b"base-08"),
+                    (b"\x82branch/ignored", b"internal"),
+                ] {
+                    tx.put(k, v)?;
+                }
+                Ok(())
+            })
+            .expect("write base");
+
+        let as_of_gen = store.generation().expect("generation");
+        let parent = write_branch_meta(&store, "parent", None, as_of_gen);
+        let child = write_branch_meta(&store, "child", Some("parent"), as_of_gen);
+
+        // Write history pre-images (wgen <= as_of_gen ignored; smallest wgen > as_of_gen wins).
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                // u/02 was tombstoned at as_of_gen via pre-image at as_of_gen+1 (and overwritten at +2).
+                tx.put(
+                    &branch_hist_key(b"u/02", as_of_gen)?,
+                    &encode_live_overlay(b"stale-hist")?,
+                )?;
+                tx.put(
+                    &branch_hist_key(b"u/02", as_of_gen + 1)?,
+                    &[OVERLAY_TOMBSTONE],
+                )?;
+                tx.put(
+                    &branch_hist_key(b"u/02", as_of_gen + 2)?,
+                    &encode_live_overlay(b"newer-hist")?,
+                )?;
+                // u/03 had historical value at as_of_gen+1.
+                tx.put(
+                    &branch_hist_key(b"u/03", as_of_gen + 1)?,
+                    &encode_live_overlay(b"hist-03")?,
+                )?;
+                tx.put(
+                    &branch_hist_key(b"u/03", as_of_gen + 3)?,
+                    &encode_live_overlay(b"later-03")?,
+                )?;
+                // u/07 was absent at as_of_gen (tombstone pre-image), then inserted later into base.
+                tx.put(
+                    &branch_hist_key(b"u/07", as_of_gen + 1)?,
+                    &[OVERLAY_TOMBSTONE],
+                )?;
+                Ok(())
+            })
+            .expect("write history");
+
+        // Parent overlay: sets u/02 (resurrecting over hist tombstone), u/04, tombstones u/05, adds u/09.
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                tx.put(
+                    &branch_overlay_key(&parent, b"u/02")?,
+                    &encode_live_overlay(b"parent-02")?,
+                )?;
+                tx.put(
+                    &branch_overlay_key(&parent, b"u/04")?,
+                    &encode_live_overlay(b"parent-04")?,
+                )?;
+                tx.put(&branch_overlay_key(&parent, b"u/05")?, &[OVERLAY_TOMBSTONE])?;
+                tx.put(
+                    &branch_overlay_key(&parent, b"u/09")?,
+                    &encode_live_overlay(b"parent-09")?,
+                )?;
+                Ok(())
+            })
+            .expect("write parent overlay");
+
+        // Child overlay: tombstones u/04 (hiding parent+base), overrides u/06, resurrects u/07.
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                tx.put(&branch_overlay_key(&child, b"u/04")?, &[OVERLAY_TOMBSTONE])?;
+                tx.put(
+                    &branch_overlay_key(&child, b"u/06")?,
+                    &encode_live_overlay(b"child-06")?,
+                )?;
+                tx.put(
+                    &branch_overlay_key(&child, b"u/07")?,
+                    &encode_live_overlay(b"child-07")?,
+                )?;
+                Ok(())
+            })
+            .expect("write child overlay");
+
+        let snap = store.snapshot().expect("snapshot");
+        let view = ResolvedBranchView::open(
+            &snap,
+            &BranchSelector {
+                branch_name: Some("child".to_owned()),
+                as_of_ms: None,
+            },
+        )
+        .expect("open child view");
+
+        let reference: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::from([
+            (b"u/01".to_vec(), b"base-01".to_vec()),
+            (b"u/02".to_vec(), b"parent-02".to_vec()),
+            (b"u/03".to_vec(), b"hist-03".to_vec()),
+            (b"u/06".to_vec(), b"child-06".to_vec()),
+            (b"u/07".to_vec(), b"child-07".to_vec()),
+            (b"u/08".to_vec(), b"base-08".to_vec()),
+            (b"u/09".to_vec(), b"parent-09".to_vec()),
+        ]);
+
+        let collect_streaming =
+            |start: &[u8], end: Option<&[u8]>, after: Option<&[u8]>, forward: bool| {
+                let mut out = Vec::new();
+                view.scan_merged_range(&snap, start, end, after, forward, |k, v| {
+                    out.push((k.to_vec(), v.to_vec()));
+                    Ok(true)
+                })
+                .expect("scan_merged_range");
+                out
+            };
+
+        let expected_slice =
+            |start: &[u8], end: Option<&[u8]>, after: Option<&[u8]>, forward: bool| {
+                let mut rows: Vec<(Vec<u8>, Vec<u8>)> = reference
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.as_slice() >= start
+                            && end.is_none_or(|e| k.as_slice() < e)
+                            && match after {
+                                Some(a) if forward => k.as_slice() > a,
+                                Some(a) => k.as_slice() < a,
+                                None => true,
+                            }
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if !forward {
+                    rows.reverse();
+                }
+                rows
+            };
+
+        for (start, end, after, forward) in [
+            (b"u/01".as_slice(), Some(b"u/99".as_slice()), None, true),
+            (
+                b"u/01".as_slice(),
+                Some(b"u/99".as_slice()),
+                Some(b"u/04".as_slice()),
+                true,
+            ),
+            (
+                b"u/02".as_slice(),
+                Some(b"u/08".as_slice()),
+                Some(b"u/01".as_slice()),
+                true,
+            ),
+            (b"u/01".as_slice(), Some(b"u/99".as_slice()), None, false),
+            (
+                b"u/01".as_slice(),
+                Some(b"u/99".as_slice()),
+                Some(b"u/06".as_slice()),
+                false,
+            ),
+            (
+                b"u/02".as_slice(),
+                Some(b"u/08".as_slice()),
+                Some(b"u/09".as_slice()),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                collect_streaming(start, end, after, forward),
+                expected_slice(start, end, after, forward),
+                "mismatch for start={start:?}, end={end:?}, after={after:?}, forward={forward}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_merged_range_early_exit_stops_visiting_further_keys() {
+        let (_dir, store) = open_test_store();
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                for i in 0u32..160 {
+                    let key = format!("k/{i:04}");
+                    let val = format!("base-{i:04}");
+                    tx.put(key.as_bytes(), val.as_bytes())?;
+                }
+                Ok(())
+            })
+            .expect("seed base");
+
+        let base_gen = store.generation().expect("generation");
+        let feat = write_branch_meta(&store, "early-exit", None, base_gen);
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                tx.put(
+                    &branch_overlay_key(&feat, b"k/0001")?,
+                    &encode_live_overlay(b"ov-1")?,
+                )?;
+                tx.put(&branch_overlay_key(&feat, b"k/0002")?, &[OVERLAY_TOMBSTONE])?;
+                Ok(())
+            })
+            .expect("seed overlay");
+
+        let snap = store.snapshot().expect("snapshot");
+        let view = ResolvedBranchView::open(
+            &snap,
+            &BranchSelector {
+                branch_name: Some("early-exit".to_owned()),
+                as_of_ms: None,
+            },
+        )
+        .expect("open view");
+
+        let mut fwd_visited = Vec::new();
+        view.scan_merged_range(&snap, b"k/", Some(b"k0"), None, true, |k, v| {
+            fwd_visited.push((k.to_vec(), v.to_vec()));
+            Ok(fwd_visited.len() < 3)
+        })
+        .expect("forward early exit");
+        assert_eq!(
+            fwd_visited,
+            vec![
+                (b"k/0000".to_vec(), b"base-0000".to_vec()),
+                (b"k/0001".to_vec(), b"ov-1".to_vec()),
+                (b"k/0003".to_vec(), b"base-0003".to_vec()),
+            ]
+        );
+
+        let mut rev_visited = Vec::new();
+        view.scan_merged_range(&snap, b"k/", Some(b"k0"), None, false, |k, v| {
+            rev_visited.push((k.to_vec(), v.to_vec()));
+            Ok(rev_visited.len() < 2)
+        })
+        .expect("reverse early exit");
+        assert_eq!(
+            rev_visited,
+            vec![
+                (b"k/0159".to_vec(), b"base-0159".to_vec()),
+                (b"k/0158".to_vec(), b"base-0158".to_vec()),
+            ]
+        );
+    }
 }

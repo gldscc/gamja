@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
-//! Mode 2 OpenAI-compatible `/v1/embeddings` HTTP/HTTPS client with SSRF guards and
-//! `Zeroizing` credential redaction.
+//! Mode 2 OpenAI-compatible `/v1/embeddings` HTTP/HTTPS client with SSRF guards,
+//! custom DNS pinning, HTTP keep-alive connection pooling, and `Zeroizing` credential redaction.
 
 use contracts::auto_rag::{EmbedEndpointConfig, validate_embed_endpoint_url};
 use model::{Error, Result};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
-    io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs},
-    process::{Command, Stdio},
+    future::Future,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, OnceLock, mpsc},
     time::Duration,
 };
 use table::auto_rag::ChunkEmbedder;
@@ -17,6 +18,8 @@ use zeroize::Zeroizing;
 
 const MAX_EMBED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_EMBED_TIMEOUT: Duration = Duration::from_secs(15);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const POOL_MAX_IDLE_PER_HOST: usize = 8;
 
 #[derive(Serialize)]
 struct OpenAiEmbedRequest<'a> {
@@ -37,44 +40,143 @@ struct OpenAiEmbedItem {
     embedding: Vec<f32>,
 }
 
-static TEMP_BODY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-struct TempBodyFile {
-    path: std::path::PathBuf,
+fn embed_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    let res = RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("gamja-embed-io")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to initialize embedder runtime: {e}"))
+    });
+    res.as_ref()
+        .map_err(|msg| Error::Backend(msg.clone().into()))
 }
 
-impl TempBodyFile {
-    fn create(body: &[u8]) -> Result<Self> {
-        let seq = TEMP_BODY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("gamja-embed-{}-{seq}.json", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+fn run_embed_future<F, T>(fut: F) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let rt = embed_runtime()?;
+    match tokio::runtime::Handle::try_current() {
+        Err(_) => rt.block_on(fut),
+        Ok(handle) => {
+            let (tx, rx) = mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let _ = tx.send(fut.await);
+            });
+            let recv = if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| rx.recv())
+            } else {
+                rx.recv()
+            };
+            recv.map_err(|_| Error::Backend("embedder task aborted".into()))?
         }
-        let mut file = opts.open(&path)?;
-        file.write_all(body)?;
-        file.flush()?;
-        Ok(Self { path })
     }
 }
 
-impl Drop for TempBodyFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-#[derive(Clone)]
-struct ParsedEndpoint {
+#[derive(Clone, Debug)]
+struct SsrfSafeDnsResolver {
     is_https: bool,
-    host: String,
-    port: u16,
-    host_header: String,
-    path_and_query: String,
+    allow_local_loopback: bool,
+    #[cfg(test)]
+    override_addrs: Option<Vec<SocketAddr>>,
+}
+
+impl SsrfSafeDnsResolver {
+    fn new(is_https: bool, allow_local_loopback: bool) -> Self {
+        Self {
+            is_https,
+            allow_local_loopback,
+            #[cfg(test)]
+            override_addrs: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_override(is_https: bool, allow_local_loopback: bool, addrs: Vec<SocketAddr>) -> Self {
+        Self {
+            is_https,
+            allow_local_loopback,
+            override_addrs: Some(addrs),
+        }
+    }
+
+    fn verify_and_pin_addrs(
+        addrs: Vec<SocketAddr>,
+        is_https: bool,
+        allow_local_loopback: bool,
+    ) -> Result<Vec<SocketAddr>> {
+        if addrs.is_empty() {
+            return Err(Error::Backend(
+                "embed DNS resolution returned no addresses".into(),
+            ));
+        }
+        for addr in &addrs {
+            verify_resolved_ip(addr.ip(), is_https, allow_local_loopback)?;
+        }
+        Ok(addrs)
+    }
+}
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let is_https = self.is_https;
+        let allow_local_loopback = self.allow_local_loopback;
+        #[cfg(test)]
+        let override_addrs = self.override_addrs.clone();
+
+        Box::pin(async move {
+            #[cfg(test)]
+            let raw_addrs = match override_addrs {
+                Some(addrs) => addrs,
+                None => resolve_host_addrs(&host).await?,
+            };
+            #[cfg(not(test))]
+            let raw_addrs = resolve_host_addrs(&host).await?;
+
+            let verified = Self::verify_and_pin_addrs(raw_addrs, is_https, allow_local_loopback)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let addrs: Addrs = Box::new(verified.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+async fn resolve_host_addrs(
+    host: &str,
+) -> std::result::Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let bare_host = host.trim_matches(|c| c == '[' || c == ']');
+    let addrs = tokio::net::lookup_host((bare_host, 0)).await.map_err(
+        |e| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(Error::Backend(
+                format!("embed DNS resolution failed: {e}").into(),
+            ))
+        },
+    )?;
+    Ok(addrs.collect())
+}
+
+fn build_http_client(
+    resolver: Arc<SsrfSafeDnsResolver>,
+    allow_local_loopback: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .https_only(!allow_local_loopback)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .dns_resolver(resolver)
+        .build()
+        .map_err(|e| Error::Backend(format!("failed to build embed HTTP client: {e}").into()))
 }
 
 /// SSRF-guarded OpenAI-compatible `/v1/embeddings` client implementing [`ChunkEmbedder`].
@@ -86,12 +188,20 @@ pub struct HttpChunkEmbedder {
     dimensions: usize,
     allow_local_loopback: bool,
     timeout: Duration,
+    client: reqwest::Client,
 }
 
 impl HttpChunkEmbedder {
     /// Validate `config` via [`EmbedEndpointConfig::validate`] and construct an embedder.
     pub fn new(config: &EmbedEndpointConfig) -> Result<Self> {
         config.validate()?;
+        let is_https = config.endpoint_url.starts_with("https://");
+        let resolver = Arc::new(SsrfSafeDnsResolver::new(
+            is_https,
+            config.allow_local_loopback,
+        ));
+        let client =
+            build_http_client(resolver, config.allow_local_loopback, DEFAULT_EMBED_TIMEOUT)?;
         Ok(Self {
             endpoint_url: config.endpoint_url.clone(),
             model: config.model.clone(),
@@ -99,201 +209,111 @@ impl HttpChunkEmbedder {
             dimensions: config.dimensions,
             allow_local_loopback: config.allow_local_loopback,
             timeout: DEFAULT_EMBED_TIMEOUT,
+            client,
         })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(Duration::from_millis(50));
+        let is_https = self.endpoint_url.starts_with("https://");
+        let resolver = Arc::new(SsrfSafeDnsResolver::new(
+            is_https,
+            self.allow_local_loopback,
+        ));
+        if let Ok(client) = build_http_client(resolver, self.allow_local_loopback, self.timeout) {
+            self.client = client;
+        }
         self
     }
 
-    fn scrub_secret(&self, msg: String) -> String {
-        match &self.api_key {
-            Some(secret) if !secret.is_empty() => msg.replace(secret.as_str(), "[REDACTED]"),
-            _ => msg,
-        }
-    }
-
-    fn post_json(&self, parsed: &ParsedEndpoint, addr: SocketAddr, body: &[u8]) -> Result<Vec<u8>> {
-        if parsed.is_https {
-            self.post_https_pinned(parsed, addr, body)
-        } else {
-            self.post_http_tcp(parsed, addr, body)
-        }
-    }
-
-    fn post_http_tcp(
-        &self,
-        parsed: &ParsedEndpoint,
-        addr: SocketAddr,
-        body: &[u8],
-    ) -> Result<Vec<u8>> {
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout).map_err(|e| {
-            Error::Backend(
-                self.scrub_secret(format!("embed connect failed: {e}"))
-                    .into(),
-            )
-        })?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-
-        let mut head = Zeroizing::new(format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            parsed.path_and_query,
-            parsed.host_header,
-            body.len(),
+    #[cfg(test)]
+    fn with_dns_override(mut self, addrs: Vec<SocketAddr>) -> Result<Self> {
+        let is_https = self.endpoint_url.starts_with("https://");
+        let resolver = Arc::new(SsrfSafeDnsResolver::with_override(
+            is_https,
+            self.allow_local_loopback,
+            addrs,
         ));
-        if let Some(token) = &self.api_key {
-            head.push_str("Authorization: Bearer ");
-            head.push_str(token.as_str());
-            head.push_str("\r\n");
-        }
-        head.push_str("\r\n");
+        self.client = build_http_client(resolver, self.allow_local_loopback, self.timeout)?;
+        Ok(self)
+    }
 
-        stream
-            .write_all(head.as_bytes())
-            .and_then(|()| stream.write_all(body))
-            .and_then(|()| stream.flush())
-            .map_err(|e| {
-                Error::Backend(self.scrub_secret(format!("embed write failed: {e}")).into())
+    fn scrub_secret(&self, msg: String) -> String {
+        scrub_secret_with(&self.api_key, msg)
+    }
+
+    fn post_json(&self, body: Vec<u8>) -> Result<Vec<u8>> {
+        let client = self.client.clone();
+        let endpoint_url = self.endpoint_url.clone();
+        let api_key = self.api_key.clone();
+        let timeout = self.timeout;
+
+        run_embed_future(async move {
+            let mut req = client
+                .post(&endpoint_url)
+                .timeout(timeout)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "application/json")
+                .body(body);
+            if let Some(token) = &api_key {
+                req = req.bearer_auth(token.as_str());
+            }
+
+            let mut resp = req.send().await.map_err(|e| {
+                Error::Backend(
+                    scrub_secret_with(&api_key, format!("embed request failed: {e}")).into(),
+                )
             })?;
+            let status = resp.status();
+            if resp
+                .content_length()
+                .is_some_and(|len| len > MAX_EMBED_RESPONSE_BYTES as u64)
+            {
+                return Err(Error::ResourceExhausted(
+                    "embedding response exceeded 16 MiB cap".into(),
+                ));
+            }
 
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 8192];
-        let mut parsed_resp = None;
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if raw.len() + n > MAX_EMBED_RESPONSE_BYTES {
-                        return Err(Error::ResourceExhausted(
-                            "embedding response exceeded 16 MiB cap".into(),
-                        ));
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if let Some(resp) = try_parse_complete_http_response(&raw)? {
-                        parsed_resp = Some(resp);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    return Err(Error::Backend(
-                        self.scrub_secret(format!("embed read failed: {e}")).into(),
+            let mut resp_bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                Error::Backend(
+                    scrub_secret_with(&api_key, format!("embed read failed: {e}")).into(),
+                )
+            })? {
+                if resp_bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .is_none_or(|total| total > MAX_EMBED_RESPONSE_BYTES)
+                {
+                    return Err(Error::ResourceExhausted(
+                        "embedding response exceeded 16 MiB cap".into(),
                     ));
                 }
+                resp_bytes.extend_from_slice(&chunk);
             }
-        }
 
-        let (status, resp_body) = match parsed_resp {
-            Some(resp) => resp,
-            None => parse_http_response(&raw)?,
-        };
-        if !(200..300).contains(&status) {
-            let preview = String::from_utf8_lossy(&resp_body[..resp_body.len().min(256)]);
-            return Err(Error::Backend(
-                self.scrub_secret(format!("embed endpoint returned HTTP {status}: {preview}"))
+            if !status.is_success() {
+                let preview = String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(256)]);
+                return Err(Error::Backend(
+                    scrub_secret_with(
+                        &api_key,
+                        format!(
+                            "embed endpoint returned HTTP {}: {preview}",
+                            status.as_u16()
+                        ),
+                    )
                     .into(),
-            ));
-        }
-        Ok(resp_body)
+                ));
+            }
+            Ok(resp_bytes)
+        })
     }
+}
 
-    fn post_https_pinned(
-        &self,
-        parsed: &ParsedEndpoint,
-        addr: SocketAddr,
-        body: &[u8],
-    ) -> Result<Vec<u8>> {
-        let body_file = TempBodyFile::create(body)?;
-
-        let timeout_secs = self.timeout.as_secs().max(1);
-        let resolve_host = parsed.host.trim_matches(|c| c == '[' || c == ']');
-        let resolve_arg = format!("{resolve_host}:{}:{}", parsed.port, addr.ip());
-
-        let mut cfg = Zeroizing::new(format!(
-            "url = \"{}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\n",
-            self.endpoint_url
-        ));
-        if let Some(token) = &self.api_key {
-            cfg.push_str("header = \"Authorization: Bearer ");
-            cfg.push_str(token.as_str());
-            cfg.push_str("\"\n");
-        }
-
-        let mut child = Command::new("curl")
-            .args([
-                "--silent",
-                "--show-error",
-                "--proto",
-                "=https",
-                "--max-redirs",
-                "0",
-                "--connect-timeout",
-                &timeout_secs.to_string(),
-                "--max-time",
-                &(timeout_secs * 2).to_string(),
-                "--resolve",
-                &resolve_arg,
-                "--write-out",
-                "\n%{http_code}",
-                "--data-binary",
-                &format!("@{}", body_file.path.display()),
-                "--config",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Error::Backend(
-                    self.scrub_secret(format!("HTTPS embedder spawn failed: {e}"))
-                        .into(),
-                )
-            })?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(cfg.as_bytes()).map_err(|e| {
-                Error::Backend(
-                    self.scrub_secret(format!("HTTPS embedder stdin failed: {e}"))
-                        .into(),
-                )
-            })?;
-        }
-        let output = child.wait_with_output().map_err(|e| {
-            Error::Backend(
-                self.scrub_secret(format!("HTTPS embedder wait failed: {e}"))
-                    .into(),
-            )
-        })?;
-        if !output.status.success() {
-            let err_txt = String::from_utf8_lossy(&output.stderr);
-            return Err(Error::Backend(
-                self.scrub_secret(format!("HTTPS embed request failed: {}", err_txt.trim()))
-                    .into(),
-            ));
-        }
-        if output.stdout.len() > MAX_EMBED_RESPONSE_BYTES {
-            return Err(Error::ResourceExhausted(
-                "embedding response exceeded 16 MiB cap".into(),
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let Some((body_part, code_part)) = stdout.rsplit_once('\n') else {
-            return Err(Error::Backend("malformed HTTPS embedder output".into()));
-        };
-        let status: u16 = code_part
-            .trim()
-            .parse()
-            .map_err(|_| Error::Backend("invalid HTTP status from HTTPS embedder".into()))?;
-        if !(200..300).contains(&status) {
-            let preview = &body_part[..body_part.len().min(256)];
-            return Err(Error::Backend(
-                self.scrub_secret(format!("embed endpoint returned HTTP {status}: {preview}"))
-                    .into(),
-            ));
-        }
-        Ok(body_part.as_bytes().to_vec())
+fn scrub_secret_with(api_key: &Option<Zeroizing<String>>, msg: String) -> String {
+    match api_key {
+        Some(secret) if !secret.is_empty() => msg.replace(secret.as_str(), "[REDACTED]"),
+        _ => msg,
     }
 }
 
@@ -316,8 +336,6 @@ impl ChunkEmbedder for HttpChunkEmbedder {
             return Ok(Vec::new());
         }
         validate_embed_endpoint_url(&self.endpoint_url, self.allow_local_loopback)?;
-        let parsed = parse_endpoint_url(&self.endpoint_url)?;
-        let addr = resolve_and_verify_ssrf(&parsed, self.allow_local_loopback)?;
         let req_bytes = serde_json::to_vec(&OpenAiEmbedRequest {
             model: &self.model,
             input: texts,
@@ -325,7 +343,7 @@ impl ChunkEmbedder for HttpChunkEmbedder {
         })
         .map_err(|e| Error::Backend(Box::new(e)))?;
 
-        let resp_bytes = self.post_json(&parsed, addr, &req_bytes)?;
+        let resp_bytes = self.post_json(req_bytes)?;
         let decoded: OpenAiEmbedResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
             Error::Backend(self.scrub_secret(format!("invalid embed JSON: {e}")).into())
         })?;
@@ -362,82 +380,6 @@ impl ChunkEmbedder for HttpChunkEmbedder {
             })
             .collect()
     }
-}
-
-fn parse_endpoint_url(url: &str) -> Result<ParsedEndpoint> {
-    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err(Error::InvalidArgument("unsupported embed URL scheme"));
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let path_raw = &rest[authority_end..];
-    let path_and_query = if path_raw.is_empty() || path_raw.starts_with('#') {
-        "/".to_owned()
-    } else if let Some((pq, _frag)) = path_raw.split_once('#') {
-        if pq.is_empty() {
-            "/".to_owned()
-        } else {
-            pq.to_owned()
-        }
-    } else {
-        path_raw.to_owned()
-    };
-
-    let default_port = if is_https { 443 } else { 80 };
-    let (host, port) = if let Some(ipv6_rest) = authority.strip_prefix('[') {
-        let Some(end) = ipv6_rest.find(']') else {
-            return Err(Error::InvalidArgument("malformed IPv6 host"));
-        };
-        let host = format!("[{}]", &ipv6_rest[..end]);
-        let after = &ipv6_rest[end + 1..];
-        let port = if let Some(port_str) = after.strip_prefix(':') {
-            port_str
-                .parse::<u16>()
-                .map_err(|_| Error::InvalidArgument("invalid port"))?
-        } else {
-            default_port
-        };
-        (host, port)
-    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| Error::InvalidArgument("invalid port"))?;
-        (h.to_owned(), port)
-    } else {
-        (authority.to_owned(), default_port)
-    };
-
-    Ok(ParsedEndpoint {
-        is_https,
-        host,
-        port,
-        host_header: authority.to_owned(),
-        path_and_query,
-    })
-}
-
-fn resolve_and_verify_ssrf(
-    parsed: &ParsedEndpoint,
-    allow_local_loopback: bool,
-) -> Result<SocketAddr> {
-    let bare_host = parsed.host.trim_matches(|c| c == '[' || c == ']');
-    let addrs: Vec<SocketAddr> = (bare_host, parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| Error::Backend(format!("embed DNS resolution failed: {e}").into()))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(Error::Backend(
-            "embed DNS resolution returned no addresses".into(),
-        ));
-    }
-    for addr in &addrs {
-        verify_resolved_ip(addr.ip(), parsed.is_https, allow_local_loopback)?;
-    }
-    Ok(addrs[0])
 }
 
 fn verify_resolved_ip(ip: IpAddr, is_https: bool, allow_local_loopback: bool) -> Result<()> {
@@ -499,117 +441,44 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
         || (s0 == 0x2001 && ip.segments()[1] == 0x0db8)
 }
 
-fn try_parse_complete_http_response(raw: &[u8]) -> Result<Option<(u16, Vec<u8>)>> {
-    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Ok(None);
-    };
-    let head = std::str::from_utf8(&raw[..hdr_end])
-        .map_err(|_| Error::Backend("non-UTF8 HTTP headers from embedder".into()))?;
-    let mut is_chunked = false;
-    let mut content_len: Option<usize> = None;
-    for line in head.split("\r\n").skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            } else if name.eq_ignore_ascii_case("content-length") {
-                content_len = val.trim().parse::<usize>().ok();
-            }
-        }
-    }
-    let body_slice = &raw[hdr_end + 4..];
-    if is_chunked {
-        if !body_slice.windows(5).any(|w| w == b"0\r\n\r\n")
-            && !body_slice.starts_with(b"0\r\n\r\n")
-        {
-            return Ok(None);
-        }
-        return parse_http_response(raw).map(Some);
-    }
-    if let Some(len) = content_len {
-        if body_slice.len() < len {
-            return Ok(None);
-        }
-        return parse_http_response(raw).map(Some);
-    }
-    Ok(None)
-}
-
-fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
-    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(Error::Backend(
-            "malformed HTTP response from embedder".into(),
-        ));
-    };
-    let head = std::str::from_utf8(&raw[..hdr_end])
-        .map_err(|_| Error::Backend("non-UTF8 HTTP headers from embedder".into()))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| Error::Backend("missing HTTP status line".into()))?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| Error::Backend("invalid HTTP status code".into()))?;
-
-    let mut is_chunked = false;
-    let mut content_len: Option<usize> = None;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            } else if name.eq_ignore_ascii_case("content-length") {
-                content_len = val.trim().parse::<usize>().ok();
-            }
-        }
-    }
-
-    let body_slice = &raw[hdr_end + 4..];
-    let body = if is_chunked {
-        decode_chunked_body(body_slice)?
-    } else if let Some(len) = content_len {
-        if body_slice.len() < len {
-            return Err(Error::Backend("truncated HTTP response body".into()));
-        }
-        body_slice[..len].to_vec()
-    } else {
-        body_slice.to_vec()
-    };
-    Ok((status, body))
-}
-
-fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            return Err(Error::Backend("malformed chunked response".into()));
-        };
-        let size_str = std::str::from_utf8(&input[..pos])
-            .map_err(|_| Error::Backend("invalid chunk size header".into()))?;
-        let hex_part = size_str.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| Error::Backend("invalid chunk hex size".into()))?;
-        input = &input[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        if input.len() < size + 2 {
-            return Err(Error::Backend("truncated chunk payload".into()));
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut hdr_end = None;
+        let mut content_len = 0usize;
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if hdr_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                hdr_end = Some(pos + 4);
+                for line in String::from_utf8_lossy(&raw[..pos]).split("\r\n") {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = hdr_end
+                && raw.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        hdr_end.map(|_| String::from_utf8_lossy(&raw).into_owned())
+    }
 
     #[test]
     fn ssrf_guard_and_secret_redaction() -> Result<()> {
@@ -642,6 +511,123 @@ mod tests {
     }
 
     #[test]
+    fn custom_dns_resolver_enforces_ssrf_and_pins_resolved_ip() -> Result<()> {
+        let rt = embed_runtime()?;
+        let resolve = |resolver: &SsrfSafeDnsResolver, host: &str| {
+            let name: Name = host.parse().expect("valid DNS name");
+            rt.block_on(resolver.resolve(name))
+                .map(|addrs| addrs.collect::<Vec<_>>())
+        };
+
+        // Reject loopback when allow_local_loopback = false.
+        let r_no_loop = SsrfSafeDnsResolver::with_override(
+            true,
+            false,
+            vec![SocketAddr::from(([127, 0, 0, 1], 443))],
+        );
+        assert!(resolve(&r_no_loop, "evil.example.com").is_err());
+
+        // Reject IPv6 loopback and IPv4-mapped loopback when allow_local_loopback = false.
+        let r_v6_loop = SsrfSafeDnsResolver::with_override(
+            true,
+            false,
+            vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)],
+        );
+        assert!(resolve(&r_v6_loop, "evil.example.com").is_err());
+
+        let r_mapped_loop = SsrfSafeDnsResolver::with_override(
+            true,
+            false,
+            vec![SocketAddr::new(
+                IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+                443,
+            )],
+        );
+        assert!(resolve(&r_mapped_loop, "evil.example.com").is_err());
+
+        // Reject private / link-local / CGNAT / ULA targets even over HTTPS.
+        for forbidden_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 5)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6("fe80::1".parse().expect("valid v6")),
+            IpAddr::V6("fd00::1".parse().expect("valid v6")),
+        ] {
+            let resolver = SsrfSafeDnsResolver::with_override(
+                true,
+                true,
+                vec![SocketAddr::new(forbidden_ip, 443)],
+            );
+            assert!(
+                resolve(&resolver, "rebind.example.com").is_err(),
+                "expected {forbidden_ip} to be rejected"
+            );
+        }
+
+        // Reject mixed public + private DNS responses (fail closed).
+        let r_mixed = SsrfSafeDnsResolver::with_override(
+            true,
+            true,
+            vec![
+                SocketAddr::from(([93, 184, 216, 34], 443)),
+                SocketAddr::from(([169, 254, 169, 254], 443)),
+            ],
+        );
+        assert!(resolve(&r_mixed, "mixed.example.com").is_err());
+
+        // Reject empty resolution and non-HTTPS public resolution.
+        let r_empty = SsrfSafeDnsResolver::with_override(true, true, Vec::new());
+        assert!(resolve(&r_empty, "empty.example.com").is_err());
+
+        let r_plain_public = SsrfSafeDnsResolver::with_override(
+            false,
+            true,
+            vec![SocketAddr::from(([93, 184, 216, 34], 80))],
+        );
+        assert!(resolve(&r_plain_public, "localhost").is_err());
+
+        // Pin verified public IP addresses when valid.
+        let expected = vec![SocketAddr::from(([93, 184, 216, 34], 443))];
+        let r_ok = SsrfSafeDnsResolver::with_override(true, false, expected.clone());
+        assert_eq!(
+            resolve(&r_ok, "api.openai.com").expect("valid public resolution"),
+            expected
+        );
+
+        // Pin loopback via DNS override on an HttpChunkEmbedder request to localhost.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req_txt = read_http_request(&mut stream).expect("http request");
+            assert!(req_txt.contains("POST /v1/embeddings HTTP/1.1"));
+            let json = r#"{"data":[{"index":0,"embedding":[0.25,0.75]}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+            let _ = stream.flush();
+        });
+
+        let cfg = EmbedEndpointConfig {
+            endpoint_url: format!("http://localhost:{}/v1/embeddings", addr.port()),
+            model: "m".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        };
+        let embedder = HttpChunkEmbedder::new(&cfg)?.with_dns_override(vec![addr])?;
+        let vecs = embedder.embed_batch(&["pinned"])?;
+        assert_eq!(vecs, vec![vec![0.25, 0.75]]);
+        server.join().expect("server thread");
+        Ok(())
+    }
+
+    #[test]
     fn posts_openai_embeddings_and_handles_chunked_and_errors() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
@@ -649,47 +635,23 @@ mod tests {
         let handle = std::thread::spawn(move || {
             for idx in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept");
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 4096];
-                let mut hdr_end = None;
-                let mut content_len = 0usize;
-                while let Ok(n) = stream.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if hdr_end.is_none()
-                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        hdr_end = Some(pos + 4);
-                        for line in String::from_utf8_lossy(&raw[..pos]).split("\r\n") {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.eq_ignore_ascii_case("content-length")
-                            {
-                                content_len = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                    }
-                    if let Some(end) = hdr_end
-                        && raw.len() >= end + content_len
-                    {
-                        break;
-                    }
-                }
-                let req_txt = String::from_utf8_lossy(&raw);
+                let req_txt = read_http_request(&mut stream).expect("http request");
                 assert!(req_txt.contains("POST /v1/embeddings HTTP/1.1"));
-                assert!(req_txt.contains("Authorization: Bearer sk-test-9876"));
+                assert!(
+                    req_txt.contains("authorization: Bearer sk-test-9876")
+                        || req_txt.contains("Authorization: Bearer sk-test-9876")
+                );
                 if idx == 0 {
                     let json = r#"{"data":[{"index":1,"embedding":[0.0,1.0,0.0,0.0]},{"index":0,"embedding":[1.0,0.0,0.0,0.0]}]}"#;
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{json}\r\n0\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{json}\r\n0\r\n\r\n",
                         json.len()
                     );
                     stream.write_all(resp.as_bytes()).expect("write");
                 } else {
                     let body = "upstream error sk-test-9876";
                     let resp = format!(
-                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\n\r\n{body}",
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     stream.write_all(resp.as_bytes()).expect("write");
@@ -719,6 +681,200 @@ mod tests {
             !msg.contains("sk-test-9876"),
             "secret leaked in error: {msg}"
         );
+        handle.join().expect("server thread");
+        Ok(())
+    }
+
+    #[test]
+    fn reuses_http_keep_alive_connection_across_batches() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("single keep-alive accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            for step in 0..3 {
+                let req_txt = read_http_request(&mut stream).expect("request on pooled socket");
+                assert!(req_txt.contains("POST /v1/embeddings HTTP/1.1"));
+                let json = format!(
+                    r#"{{"data":[{{"index":0,"embedding":[{}.0,1.0]}}]}}"#,
+                    step + 1
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                    json.len()
+                );
+                stream.write_all(resp.as_bytes()).expect("write");
+                stream.flush().expect("flush");
+            }
+        });
+
+        let cfg = EmbedEndpointConfig {
+            endpoint_url: format!("http://{addr}/v1/embeddings"),
+            model: "nomic-embed-text".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        };
+        let embedder = HttpChunkEmbedder::new(&cfg)?;
+        assert_eq!(embedder.embed_batch(&["one"])?, vec![vec![1.0, 1.0]]);
+        assert_eq!(embedder.embed_batch(&["two"])?, vec![vec![2.0, 1.0]]);
+
+        // Also verify calling inside an active Tokio runtime shares the same keep-alive pool.
+        let rt_ct = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let third = rt_ct.block_on(async { embedder.embed_batch(&["three"]) })?;
+        assert_eq!(third, vec![vec![3.0, 1.0]]);
+
+        handle.join().expect("server thread");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_redirects_and_oversized_responses() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+
+        let handle = std::thread::spawn(move || {
+            // 1. 302 redirect attempt to metadata IP must not be followed.
+            {
+                let (mut stream, _) = listener.accept().expect("accept 1");
+                let _ = read_http_request(&mut stream);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 8\r\nConnection: close\r\n\r\nredirect";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            // 2. Oversized Content-Length header (> 16 MiB) rejected before buffering.
+            {
+                let (mut stream, _) = listener.accept().expect("accept 2");
+                let _ = read_http_request(&mut stream);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_EMBED_RESPONSE_BYTES + 1
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            // 3. Oversized chunked body (> 16 MiB) without Content-Length rejected while streaming.
+            {
+                let (mut stream, _) = listener.accept().expect("accept 3");
+                let _ = read_http_request(&mut stream);
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let chunk_data = vec![b'a'; 1024 * 1024];
+                let chunk_hdr = format!("{:x}\r\n", chunk_data.len());
+                for _ in 0..17 {
+                    if stream.write_all(chunk_hdr.as_bytes()).is_err()
+                        || stream.write_all(&chunk_data).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = EmbedEndpointConfig {
+            endpoint_url: format!("http://{addr}/v1/embeddings"),
+            model: "nomic-embed-text".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        };
+        let embedder = HttpChunkEmbedder::new(&cfg)?;
+
+        let err_redir = embedder
+            .embed_batch(&["redir"])
+            .expect_err("expected 302 rejection");
+        assert!(
+            matches!(err_redir, Error::Backend(_)) && err_redir.to_string().contains("HTTP 302"),
+            "unexpected redirect error: {err_redir}"
+        );
+
+        let err_cl = embedder
+            .embed_batch(&["oversize-cl"])
+            .expect_err("expected oversized content-length rejection");
+        assert!(
+            matches!(err_cl, Error::ResourceExhausted(_)),
+            "unexpected content-length error: {err_cl}"
+        );
+
+        let err_chunked = embedder
+            .embed_batch(&["oversize-chunked"])
+            .expect_err("expected oversized chunked rejection");
+        assert!(
+            matches!(err_chunked, Error::ResourceExhausted(_)),
+            "unexpected chunked error: {err_chunked}"
+        );
+
+        handle.join().expect("server thread");
+        Ok(())
+    }
+
+    #[test]
+    fn validates_response_shape_and_handles_timeout() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+
+        let handle = std::thread::spawn(move || {
+            // 1. Dimension mismatch.
+            {
+                let (mut stream, _) = listener.accept().expect("accept 1");
+                let _ = read_http_request(&mut stream);
+                let json = r#"{"data":[{"index":0,"embedding":[1.0]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            // 2. Duplicate index.
+            {
+                let (mut stream, _) = listener.accept().expect("accept 2");
+                let _ = read_http_request(&mut stream);
+                let json = r#"{"data":[{"index":0,"embedding":[1.0,2.0]},{"index":0,"embedding":[3.0,4.0]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            // 3. Stalled response to trigger request timeout.
+            {
+                let (mut stream, _) = listener.accept().expect("accept 3");
+                let _ = read_http_request(&mut stream);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+
+        let cfg = EmbedEndpointConfig {
+            endpoint_url: format!("http://{addr}/v1/embeddings"),
+            model: "nomic-embed-text".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        };
+        let embedder = HttpChunkEmbedder::new(&cfg)?.with_timeout(Duration::from_millis(80));
+
+        let err_dim = embedder
+            .embed_batch(&["dim"])
+            .expect_err("expected dimension mismatch");
+        assert!(matches!(err_dim, Error::InvalidArgument(_)));
+
+        let err_dup = embedder
+            .embed_batch(&["a", "b"])
+            .expect_err("expected duplicate index");
+        assert!(matches!(err_dup, Error::InvalidArgument(_)));
+
+        let err_timeout = embedder
+            .embed_batch(&["slow"])
+            .expect_err("expected request timeout");
+        assert!(matches!(err_timeout, Error::Backend(_)));
+
         handle.join().expect("server thread");
         Ok(())
     }

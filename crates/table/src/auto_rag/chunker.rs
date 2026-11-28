@@ -19,49 +19,67 @@ impl ContentFormat {
     /// Infer [`ContentFormat`] from optional MIME `content_type` and `object_key` extension.
     pub fn detect(content_type: Option<&str>, object_key: &str) -> Self {
         if let Some(ct) = content_type {
-            let mime = ct
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if mime == "text/markdown" || mime == "text/x-markdown" {
+            let mime = ct.split(';').next().unwrap_or("").trim();
+            if mime.eq_ignore_ascii_case("text/markdown")
+                || mime.eq_ignore_ascii_case("text/x-markdown")
+            {
                 return Self::Markdown;
             }
-            if mime == "application/json"
-                || mime == "application/x-ndjson"
-                || mime == "application/ld+json"
-                || mime.ends_with("+json")
+            if any_eq_ignore_ascii_case(
+                mime,
+                &[
+                    "application/json",
+                    "application/x-ndjson",
+                    "application/ld+json",
+                ],
+            ) || (mime.len() >= 5
+                && mime.as_bytes()[mime.len() - 5..].eq_ignore_ascii_case(b"+json"))
             {
                 return Self::Json;
             }
-            if matches!(
-                mime.as_str(),
-                "application/javascript"
-                    | "application/typescript"
-                    | "text/javascript"
-                    | "text/x-python"
-                    | "text/x-rust"
-                    | "text/x-go"
-                    | "text/x-sql"
-                    | "application/x-yaml"
-                    | "text/yaml"
+            if any_eq_ignore_ascii_case(
+                mime,
+                &[
+                    "application/javascript",
+                    "application/typescript",
+                    "text/javascript",
+                    "text/x-python",
+                    "text/x-rust",
+                    "text/x-go",
+                    "text/x-sql",
+                    "application/x-yaml",
+                    "text/yaml",
+                ],
             ) {
                 return Self::Code;
             }
         }
-        let ext = object_key
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        match ext.as_str() {
-            "md" | "mdx" | "markdown" => Self::Markdown,
-            "json" | "jsonl" | "ndjson" => Self::Json,
-            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "cc"
-            | "h" | "hpp" | "sql" | "yaml" | "yml" | "toml" | "sh" | "bash" => Self::Code,
-            _ => Self::PlainText,
+        if let Some((_, ext)) = object_key.rsplit_once('.') {
+            if any_eq_ignore_ascii_case(ext, &["md", "mdx", "markdown"]) {
+                return Self::Markdown;
+            }
+            if any_eq_ignore_ascii_case(ext, &["json", "jsonl", "ndjson"]) {
+                return Self::Json;
+            }
+            if any_eq_ignore_ascii_case(
+                ext,
+                &[
+                    "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "c", "cpp", "cc", "h",
+                    "hpp", "sql", "yaml", "yml", "toml", "sh", "bash",
+                ],
+            ) {
+                return Self::Code;
+            }
         }
+        Self::PlainText
     }
+}
+
+#[inline]
+fn any_eq_ignore_ascii_case(candidate: &str, patterns: &[&str]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| candidate.eq_ignore_ascii_case(pattern))
 }
 
 /// Single UTF-8-safe text chunk produced by the Auto-RAG chunker.
@@ -505,4 +523,111 @@ fn segment_plain(text: &str) -> Vec<(usize, usize)> {
         }
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContentFormat;
+
+    #[test]
+    fn detect_content_format_is_case_insensitive_for_mime_and_extensions() {
+        assert_eq!(
+            ContentFormat::detect(Some("TEXT/MARKDOWN"), "docs/readme.txt"),
+            ContentFormat::Markdown
+        );
+        assert_eq!(
+            ContentFormat::detect(Some(" Text/X-Markdown ; charset=UTF-8 "), "docs/readme"),
+            ContentFormat::Markdown
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("APPLICATION/JSON"), "docs/data"),
+            ContentFormat::Json
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("Application/Problem+JSON; charset=utf-8"), "docs/err"),
+            ContentFormat::Json
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("Application/Ld+JsOn"), "docs/meta"),
+            ContentFormat::Json
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("TEXT/X-RUST; charset=utf-8"), "docs/snippet"),
+            ContentFormat::Code
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("Application/TypeScript"), "docs/app"),
+            ContentFormat::Code
+        );
+
+        // Extension detection is case-insensitive, including fallback from text/plain.
+        assert_eq!(
+            ContentFormat::detect(None, "docs/README.MD"),
+            ContentFormat::Markdown
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("TEXT/PLAIN"), "docs/guide.MdX"),
+            ContentFormat::Markdown
+        );
+        assert_eq!(
+            ContentFormat::detect(None, "docs/notes.Markdown"),
+            ContentFormat::Markdown
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("application/octet-stream"), "data/payload.JSON"),
+            ContentFormat::Json
+        );
+        assert_eq!(
+            ContentFormat::detect(None, "data/events.NdJson"),
+            ContentFormat::Json
+        );
+        assert_eq!(
+            ContentFormat::detect(None, "src/LIB.RS"),
+            ContentFormat::Code
+        );
+        assert_eq!(
+            ContentFormat::detect(None, "web/App.TSX"),
+            ContentFormat::Code
+        );
+        assert_eq!(
+            ContentFormat::detect(None, "deploy/Values.YAML"),
+            ContentFormat::Code
+        );
+        assert_eq!(
+            ContentFormat::detect(None, "scripts/Run.SH"),
+            ContentFormat::Code
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("TEXT/PLAIN"), "notes/plain.TXT"),
+            ContentFormat::PlainText
+        );
+        assert_eq!(
+            ContentFormat::detect(None, "notes/no_extension"),
+            ContentFormat::PlainText
+        );
+    }
+
+    #[test]
+    fn detect_content_format_handles_short_and_non_ascii_mime_safely() {
+        assert_eq!(
+            ContentFormat::detect(Some(""), "a.txt"),
+            ContentFormat::PlainText
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("   ; charset=utf-8"), "a.txt"),
+            ContentFormat::PlainText
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("+JSON"), "a.txt"),
+            ContentFormat::Json
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("한글+JSON"), "a.txt"),
+            ContentFormat::Json
+        );
+        assert_eq!(
+            ContentFormat::detect(Some("한글"), "a.txt"),
+            ContentFormat::PlainText
+        );
+    }
 }

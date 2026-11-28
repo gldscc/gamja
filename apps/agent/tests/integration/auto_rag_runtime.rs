@@ -149,8 +149,14 @@ impl MockEmbedServer {
                         };
                         let head = String::from_utf8_lossy(&raw[..end]);
                         assert!(head.contains("POST /v1/embeddings HTTP/1.1"));
+                        let expected_auth = format!("Bearer {expected_token}");
                         assert!(
-                            head.contains(&format!("Authorization: Bearer {expected_token}")),
+                            head.split("\r\n").any(|line| {
+                                line.split_once(':').is_some_and(|(name, val)| {
+                                    name.eq_ignore_ascii_case("authorization")
+                                        && val.trim() == expected_auth
+                                })
+                            }),
                             "missing expected bearer token in request headers"
                         );
                         calls_c.fetch_add(1, Ordering::Relaxed);
