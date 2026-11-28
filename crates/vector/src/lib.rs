@@ -28,6 +28,8 @@ mod tests_payload;
 mod tests_simd;
 #[cfg(test)]
 mod tests_sparse;
+#[cfg(test)]
+mod tests_spfresh_sota;
 
 pub use fastscan::{AlignedBlock32, FastScanBlock32, QueryLut4};
 pub use fwht::FwhtRotator;
@@ -51,7 +53,14 @@ pub use sparse::{
     WandSearchScratch, rrf_fuse, rrf_fuse_detailed, tokenize_for_bm25, tokenize_unicode_cjk,
     weighted_linear_fuse, weighted_linear_fuse_with_norm,
 };
-pub use spfresh::search::{SearchHit, SearchParams, SearchScratch};
+pub use spfresh::cascade::CascadeStats;
+pub use spfresh::microbatch::{
+    BatchQuery, FusionScheduler, MicroBatchConfig, MicroBatchFusion, MicroBatchStats,
+    search_spfresh_batch, search_spfresh_batch_with_rerank,
+};
+pub use spfresh::search::{
+    SearchHit, SearchParams, SearchScratch, search_spfresh_cascade, search_spfresh_with_cascade,
+};
 
 /// Distance metric used by a vector index and search query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

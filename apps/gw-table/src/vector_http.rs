@@ -2,6 +2,8 @@
 
 #[path = "vector_hybrid.rs"]
 pub(crate) mod vector_hybrid;
+#[path = "vector_pushdown.rs"]
+pub(crate) mod vector_pushdown;
 
 pub use vector_hybrid::{
     handle_rest_hybrid_search, handle_rest_multivec_search, handle_target_hybrid_search,
@@ -123,12 +125,26 @@ pub fn handle_target_compact_vectors(
     }))
 }
 
+use vector_pushdown::{
+    PushdownStats, canonical_key_bytes, hydrate_missing_items, scatter_gather_partitions,
+};
+
 fn execute_vector_query(
     req: &VectorQueryReq,
     schema: &TableSchema,
     executor: &dyn PartitionExecutor,
     vector_backend: &dyn VectorGatewayBackend,
 ) -> Result<VectorQueryResp, DynamoError> {
+    let (resp, _) = execute_vector_query_with_stats(req, schema, executor, vector_backend)?;
+    Ok(resp)
+}
+
+pub(crate) fn execute_vector_query_with_stats(
+    req: &VectorQueryReq,
+    schema: &TableSchema,
+    executor: &dyn PartitionExecutor,
+    vector_backend: &dyn VectorGatewayBackend,
+) -> Result<(VectorQueryResp, PushdownStats), DynamoError> {
     if let Some(pk_attr) = &req.partition_key {
         let scalar = pk_attr
             .as_key_scalar(schema.key_schema.partition_key.kind)
@@ -138,18 +154,24 @@ fn execute_vector_query(
             .map_err(|e| DynamoError::validation(e.to_string()))?;
         let range = executor.route_key(schema.id, &pk_bytes)?;
         let port = vector_backend.vector_port_for_partition(schema.id, range.id)?;
-        return match port.vector_query(req) {
-            Ok(resp) => Ok(resp),
+        let resp = match port.vector_query(req) {
+            Ok(resp) => resp,
             Err(err) if is_partition_retryable_error(&err) => {
                 let _ = executor.refresh_directory(schema.id)?;
                 let fresh = executor.route_key(schema.id, &pk_bytes)?;
                 let fresh_port = vector_backend.vector_port_for_partition(schema.id, fresh.id)?;
                 fresh_port
                     .vector_query(req)
-                    .map_err(DynamoErrorMapper::from_model_error)
+                    .map_err(DynamoErrorMapper::from_model_error)?
             }
-            Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
+            Err(err) => return Err(DynamoErrorMapper::from_model_error(err)),
         };
+        let stats = PushdownStats {
+            pushdown_partitions: 1,
+            local_topk_merged: resp.hits.len(),
+            hydrated_items: resp.hits.iter().filter(|h| h.item.is_some()).count(),
+        };
+        return Ok((resp, stats));
     }
 
     let dir = executor.directory(schema.id)?;
@@ -158,35 +180,106 @@ fn execute_vector_query(
             Some(p) => vector_backend.vector_port_for_partition(schema.id, p.id)?,
             None => vector_backend.primary_vector_port()?,
         };
-        return port
-            .vector_query(req)
-            .map_err(DynamoErrorMapper::from_model_error);
-    }
-
-    // Fan out scatter-gather across all partitions and merge top_k by score.
-    let mut all_hits: Vec<VectorSearchHit> = Vec::new();
-    let mut total_probed = 0usize;
-    for part in &dir.partitions {
-        let port = vector_backend.vector_port_for_partition(schema.id, part.id)?;
         let resp = port
             .vector_query(req)
             .map_err(DynamoErrorMapper::from_model_error)?;
+        let stats = PushdownStats {
+            pushdown_partitions: 1,
+            local_topk_merged: resp.hits.len(),
+            hydrated_items: resp.hits.iter().filter(|h| h.item.is_some()).count(),
+        };
+        return Ok((resp, stats));
+    }
+
+    // Parallel agent-side pushdown: request non-hydrated O(K) hits, merge globally,
+    // and hydrate at most the final global <= top_k winners when include_item=true.
+    let pushdown_req = if req.include_item {
+        Some(VectorQueryReq {
+            include_item: false,
+            ..req.clone()
+        })
+    } else {
+        None
+    };
+    let effective_req = pushdown_req.as_ref().unwrap_or(req);
+    let per_partition =
+        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, |port| {
+            port.vector_query(effective_req)
+        })?;
+
+    let mut all_hits: Vec<VectorSearchHit> = Vec::new();
+    let mut total_probed = 0usize;
+    for resp in per_partition {
         total_probed = total_probed.saturating_add(resp.probed_lists);
         all_hits.extend(resp.hits);
     }
+    let local_topk_merged = all_hits.len();
     all_hits.sort_by(|a, b| {
-        a.score.total_cmp(&b.score).then_with(|| {
-            a.key
-                .pk
-                .cmp_canonical(&b.key.pk)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| {
+                a.key
+                    .pk
+                    .cmp_canonical(&b.key.pk)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| match (&a.key.sk, &b.key.sk) {
+                (Some(sa), Some(sb)) => sa.cmp_canonical(sb).unwrap_or(std::cmp::Ordering::Equal),
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+            })
     });
     all_hits.truncate(req.top_k);
-    Ok(VectorQueryResp {
-        hits: all_hits,
-        probed_lists: total_probed,
-    })
+
+    let mut hydrated_items = 0usize;
+    if req.include_item {
+        let missing_keys: Vec<_> = all_hits
+            .iter()
+            .filter(|h| h.item.is_none())
+            .map(|h| h.key.clone())
+            .collect();
+        if !missing_keys.is_empty() {
+            let strip_attr = if req.include_vector {
+                None
+            } else {
+                schema
+                    .vector_indexes
+                    .iter()
+                    .find(|v| v.name == req.index_name)
+                    .map(|v| v.vector_attr.as_str())
+            };
+            let mut hydrated = hydrate_missing_items(
+                schema,
+                &missing_keys,
+                req.consistent_read,
+                strip_attr,
+                executor,
+            )?;
+            for hit in &mut all_hits {
+                if hit.item.is_none()
+                    && let Ok(comp) = canonical_key_bytes(&hit.key)
+                    && let Some(item) = hydrated.remove(&comp)
+                {
+                    hit.item = Some(item);
+                    hydrated_items += 1;
+                }
+            }
+        }
+    }
+
+    let stats = PushdownStats {
+        pushdown_partitions: dir.partitions.len(),
+        local_topk_merged,
+        hydrated_items,
+    };
+    Ok((
+        VectorQueryResp {
+            hits: all_hits,
+            probed_lists: total_probed,
+        },
+        stats,
+    ))
 }
 
 pub fn decode_vector_query_req(

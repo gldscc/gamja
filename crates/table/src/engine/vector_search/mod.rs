@@ -10,7 +10,7 @@ pub(crate) use delta::VecDeltaTracker;
 use self::{
     cache::select_target_list_ids,
     delta::{cmp_table_key, scan_hot_vec_delta},
-    rerank::{collect_hits, resolve_shadowed_ids, resolve_spfresh_key},
+    rerank::{AllowIdFn, build_allow_id, collect_hits, resolve_shadowed_ids, resolve_spfresh_key},
 };
 use crate::{
     engine::{
@@ -31,25 +31,8 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering as AtomicOrdering},
 };
-use vector::{
-    DocBitset, QuantizerKind, SearchHit, SearchParams, SearchScratch,
-    spfresh::{PostingListId, VectorRecordId, search_spfresh_with_rerank},
-};
+use vector::{DocBitset, QuantizerKind, SearchHit, SearchParams, spfresh::PostingListId};
 use volume::Snapshot;
-
-thread_local! {
-    static SEARCH_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
-}
-
-fn with_search_scratch<R>(f: impl FnOnce(&mut SearchScratch) -> Result<R>) -> Result<R> {
-    SEARCH_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut scratch) => f(&mut scratch),
-        Err(_) => {
-            let mut fallback = SearchScratch::new();
-            f(&mut fallback)
-        }
-    })
-}
 
 impl TableEngine {
     pub(crate) fn vector_query_impl(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
@@ -205,7 +188,7 @@ impl TableEngine {
         top_k: usize,
         nprobe: Option<usize>,
         oversample: usize,
-        bitset: Option<&DocBitset>,
+        bitset: Option<Arc<DocBitset>>,
     ) -> Result<Vec<(f32, TableKey)>> {
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let metric = to_vector_metric(vidx.metric);
@@ -224,7 +207,7 @@ impl TableEngine {
             query,
             top_k,
             None,
-            bitset,
+            bitset.as_deref(),
             &mut delta_shadowed,
             &mut candidates,
         )?;
@@ -266,7 +249,7 @@ impl TableEngine {
         top_k: usize,
         nprobe: Option<usize>,
         oversample: usize,
-        bitset: Option<&DocBitset>,
+        bitset: Option<Arc<DocBitset>>,
         p_cache: Option<&CachedPayloadIndex>,
     ) -> Result<Vec<(u64, f32)>> {
         let vidx_id = keys::deterministic_index_id(&vidx.name);
@@ -286,7 +269,7 @@ impl TableEngine {
             query,
             top_k,
             None,
-            bitset,
+            bitset.as_deref(),
             &mut delta_shadowed,
             &mut delta_candidates,
         )?;
@@ -376,6 +359,7 @@ impl TableEngine {
             Arc::clone(&gen_state),
             gen_before,
             snap_gen,
+            Arc::clone(&self.vector_perf),
         )?
         else {
             return Ok(None);
@@ -407,7 +391,7 @@ impl TableEngine {
         oversample: usize,
         filter_multiplier: usize,
         target_pk: Option<&KeyScalar>,
-        bitset: Option<&DocBitset>,
+        bitset: Option<Arc<DocBitset>>,
         shadowed: &HashSet<TableKey>,
     ) -> Result<Option<(Arc<CachedSpfreshIndex>, Vec<SearchHit>, usize)>> {
         let Some(cached) = self.get_or_open_spfresh_index(snap, table_id, vidx_id)? else {
@@ -426,14 +410,6 @@ impl TableEngine {
 
         let default_nprobe = nlist.clamp(1, 8);
         let nprobe = req_nprobe.unwrap_or(default_nprobe).min(nlist).max(1);
-        let allow_bitset = |id: VectorRecordId| {
-            bitset.is_none_or(|bs| {
-                cached
-                    .record_to_doc
-                    .get(id)
-                    .is_some_and(|doc_id| bs.contains(doc_id))
-            })
-        };
 
         if let Some(pk) = target_pk {
             let pk_ord = pk.encode_order_key()?;
@@ -445,6 +421,7 @@ impl TableEngine {
                     .saturating_mul(filter_multiplier)
                     .min(pk_entry.vec_ids.len())
                     .max(1);
+                let allow_id = build_allow_id(&cached, Some(pk_ord), None, bitset);
                 let (hits, probed) = self.run_spfresh_search(
                     snap,
                     &cached,
@@ -457,7 +434,7 @@ impl TableEngine {
                         oversample,
                     },
                     Some(&pk_entry.lists),
-                    |id| pk_entry.vec_ids.binary_search(&id).is_ok() && allow_bitset(id),
+                    allow_id,
                 )?;
                 return Ok(Some((cached, hits, probed)));
             }
@@ -480,6 +457,7 @@ impl TableEngine {
                 .saturating_mul(filter_multiplier)
                 .min(active_count)
                 .max(1);
+            let allow_id = build_allow_id(&cached, Some(pk_ord), Some(shadowed_ids), bitset);
             let (hits, probed) = self.run_spfresh_search(
                 snap,
                 &cached,
@@ -492,11 +470,7 @@ impl TableEngine {
                     oversample,
                 },
                 Some(&active_lists),
-                |id| {
-                    !shadowed_ids.contains(&id)
-                        && pk_entry.vec_ids.binary_search(&id).is_ok()
-                        && allow_bitset(id)
-                },
+                allow_id,
             )?;
             return Ok(Some((cached, hits, probed)));
         }
@@ -511,6 +485,7 @@ impl TableEngine {
                 .saturating_mul(filter_multiplier)
                 .min(remaining)
                 .max(1);
+            let allow_id = build_allow_id(&cached, None, Some(shadowed_ids), bitset);
             let (hits, probed) = self.run_spfresh_search(
                 snap,
                 &cached,
@@ -523,7 +498,7 @@ impl TableEngine {
                     oversample,
                 },
                 None,
-                |id| !shadowed_ids.contains(&id) && allow_bitset(id),
+                allow_id,
             )?;
             return Ok(Some((cached, hits, probed)));
         }
@@ -533,6 +508,7 @@ impl TableEngine {
             .saturating_add(shadowed.len())
             .min(total_vecs)
             .max(top_k.min(total_vecs));
+        let allow_id = build_allow_id(&cached, None, None, bitset);
         let (hits, probed) = self.run_spfresh_search(
             snap,
             &cached,
@@ -545,13 +521,13 @@ impl TableEngine {
                 oversample,
             },
             None,
-            allow_bitset,
+            allow_id,
         )?;
         Ok(Some((cached, hits, probed)))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_spfresh_search<F>(
+    fn run_spfresh_search(
         &self,
         snap: &Snapshot,
         cached: &CachedSpfreshIndex,
@@ -560,11 +536,8 @@ impl TableEngine {
         query: &[f32],
         params: SearchParams,
         candidate_lists: Option<&[PostingListId]>,
-        allow_id: F,
-    ) -> Result<(Vec<SearchHit>, usize)>
-    where
-        F: FnMut(u64) -> bool,
-    {
+        allow_id: Option<AllowIdFn>,
+    ) -> Result<(Vec<SearchHit>, usize)> {
         let prefetch_ids =
             select_target_list_ids(&cached.directory, query, params.nprobe, candidate_lists)?;
         cached.prefetch_hot_entries(snap, table_id, vidx_id, &prefetch_ids)?;
@@ -573,31 +546,29 @@ impl TableEngine {
             HashMap::with_capacity(params.nprobe.min(cached.directory.entries.len())),
         );
 
-        let (hits, probed) = with_search_scratch(|scratch| {
-            search_spfresh_with_rerank(
-                &cached.directory,
-                query,
-                params,
-                candidate_lists,
-                allow_id,
-                |list_id| {
-                    self.load_search_list_meta(
-                        snap,
-                        cached,
-                        table_id,
-                        vidx_id,
-                        list_id,
-                        &mut loaded_meta.borrow_mut(),
-                    )
-                },
-                |targets, out_f32| {
-                    let meta = loaded_meta.borrow();
-                    self.fetch_raw_rerank_vectors(snap, cached, &meta, targets, out_f32)
-                },
-                scratch,
-            )
-        })?;
+        let (hits, probed, cascade_stats) = cached.microbatch.search_with_rerank(
+            &cached.directory,
+            query,
+            params,
+            candidate_lists,
+            allow_id,
+            |list_id| {
+                self.load_search_list_meta(
+                    snap,
+                    cached,
+                    table_id,
+                    vidx_id,
+                    list_id,
+                    &mut loaded_meta.borrow_mut(),
+                )
+            },
+            |targets, out_f32| {
+                let meta = loaded_meta.borrow();
+                self.fetch_raw_rerank_vectors(snap, cached, &meta, targets, out_f32)
+            },
+        )?;
 
+        self.vector_perf.record_cascade(&cascade_stats);
         if cached.directory.config.quantizer_kind == QuantizerKind::RaBitQ4 && probed > 0 {
             self.vector_perf
                 .rabitq4_fastscan_queries_total

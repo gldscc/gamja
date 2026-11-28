@@ -39,6 +39,14 @@ pub struct TableRuntimeMetricsSnapshot {
     pub vector_spfresh_splits_total: u64,
     pub vector_spfresh_merges_total: u64,
     pub vector_rabitq4_fastscan_queries_total: u64,
+    pub vector_cascade_stage1_screened_total: u64,
+    pub vector_cascade_stage1_kept_total: u64,
+    pub vector_cascade_stage2_scored_total: u64,
+    pub vector_cascade_rerank_evaluated_total: u64,
+    pub vector_cascade_rerank_early_stopped_total: u64,
+    pub vector_microbatch_fused_batches_total: u64,
+    pub vector_microbatch_fused_queries_total: u64,
+    pub vector_microbatch_bypassed_total: u64,
 }
 
 /// Lock-free counters updated on Table/Vector operations and background sweeps.
@@ -70,6 +78,14 @@ pub struct TableRuntimeMetrics {
     pub vector_spfresh_splits_total: AtomicU64,
     pub vector_spfresh_merges_total: AtomicU64,
     pub vector_rabitq4_fastscan_queries_total: AtomicU64,
+    pub vector_cascade_stage1_screened_total: AtomicU64,
+    pub vector_cascade_stage1_kept_total: AtomicU64,
+    pub vector_cascade_stage2_scored_total: AtomicU64,
+    pub vector_cascade_rerank_evaluated_total: AtomicU64,
+    pub vector_cascade_rerank_early_stopped_total: AtomicU64,
+    pub vector_microbatch_fused_batches_total: AtomicU64,
+    pub vector_microbatch_fused_queries_total: AtomicU64,
+    pub vector_microbatch_bypassed_total: AtomicU64,
 }
 
 impl TableRuntimeMetrics {
@@ -223,6 +239,22 @@ impl TableRuntimeMetrics {
             .store(perf.spfresh_merges_total, Ordering::Relaxed);
         self.vector_rabitq4_fastscan_queries_total
             .store(perf.rabitq4_fastscan_queries_total, Ordering::Relaxed);
+        self.vector_cascade_stage1_screened_total
+            .store(perf.cascade_stage1_screened_total, Ordering::Relaxed);
+        self.vector_cascade_stage1_kept_total
+            .store(perf.cascade_stage1_kept_total, Ordering::Relaxed);
+        self.vector_cascade_stage2_scored_total
+            .store(perf.cascade_stage2_scored_total, Ordering::Relaxed);
+        self.vector_cascade_rerank_evaluated_total
+            .store(perf.cascade_rerank_evaluated_total, Ordering::Relaxed);
+        self.vector_cascade_rerank_early_stopped_total
+            .store(perf.cascade_rerank_early_stopped_total, Ordering::Relaxed);
+        self.vector_microbatch_fused_batches_total
+            .store(perf.microbatch_fused_batches_total, Ordering::Relaxed);
+        self.vector_microbatch_fused_queries_total
+            .store(perf.microbatch_fused_queries_total, Ordering::Relaxed);
+        self.vector_microbatch_bypassed_total
+            .store(perf.microbatch_bypassed_total, Ordering::Relaxed);
     }
 
     pub fn refresh_inventory(&self, engine: &TableEngine) {
@@ -300,6 +332,30 @@ impl TableRuntimeMetrics {
             vector_spfresh_merges_total: self.vector_spfresh_merges_total.load(Ordering::Relaxed),
             vector_rabitq4_fastscan_queries_total: self
                 .vector_rabitq4_fastscan_queries_total
+                .load(Ordering::Relaxed),
+            vector_cascade_stage1_screened_total: self
+                .vector_cascade_stage1_screened_total
+                .load(Ordering::Relaxed),
+            vector_cascade_stage1_kept_total: self
+                .vector_cascade_stage1_kept_total
+                .load(Ordering::Relaxed),
+            vector_cascade_stage2_scored_total: self
+                .vector_cascade_stage2_scored_total
+                .load(Ordering::Relaxed),
+            vector_cascade_rerank_evaluated_total: self
+                .vector_cascade_rerank_evaluated_total
+                .load(Ordering::Relaxed),
+            vector_cascade_rerank_early_stopped_total: self
+                .vector_cascade_rerank_early_stopped_total
+                .load(Ordering::Relaxed),
+            vector_microbatch_fused_batches_total: self
+                .vector_microbatch_fused_batches_total
+                .load(Ordering::Relaxed),
+            vector_microbatch_fused_queries_total: self
+                .vector_microbatch_fused_queries_total
+                .load(Ordering::Relaxed),
+            vector_microbatch_bypassed_total: self
+                .vector_microbatch_bypassed_total
                 .load(Ordering::Relaxed),
         }
     }

@@ -151,9 +151,36 @@ impl TableEngine {
         &self.vector_perf
     }
 
-    /// Captures a point-in-time snapshot of all vector performance counters.
+    /// Captures a point-in-time snapshot of all vector performance counters, including
+    /// active per-index `MicroBatchFusion` counters.
     pub fn vector_perf_metrics(&self) -> VectorPerfMetricsSnapshot {
-        self.vector_perf.snapshot()
+        let mut snap = self.vector_perf.snapshot();
+        for cached in self.spfresh_indexes.read().values() {
+            let ms = cached.microbatch.stats();
+            snap.microbatch_fused_batches_total = snap
+                .microbatch_fused_batches_total
+                .saturating_add(ms.fused_batches);
+            snap.microbatch_fused_queries_total = snap
+                .microbatch_fused_queries_total
+                .saturating_add(ms.fused_queries);
+            snap.microbatch_bypassed_total = snap
+                .microbatch_bypassed_total
+                .saturating_add(ms.bypassed_count);
+        }
+        snap
+    }
+
+    /// Captures aggregated [`vector::spfresh::MicroBatchStats`] across active and retired indexes.
+    pub fn microbatch_stats(&self) -> vector::spfresh::MicroBatchStats {
+        let snap = self.vector_perf_metrics();
+        vector::spfresh::MicroBatchStats {
+            total_queries: snap
+                .microbatch_bypassed_total
+                .saturating_add(snap.microbatch_fused_queries_total),
+            bypassed_count: snap.microbatch_bypassed_total,
+            fused_batches: snap.microbatch_fused_batches_total,
+            fused_queries: snap.microbatch_fused_queries_total,
+        }
     }
 
     /// Overrides the logical `PartitionId` stamped into emitted CDC events.

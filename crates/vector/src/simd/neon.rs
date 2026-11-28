@@ -536,3 +536,75 @@ unsafe fn fastscan64_lut_neon_ptr<const FROM_BLOCKS: bool>(
         unsafe { vst1q_u32(out_ptr.add(i * 4), acc) };
     }
 }
+
+/// Scores 4 queries simultaneously against a single `AlignedBlock32` slice (loaded once per pair).
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn fastscan32_lut_blocks_batch4_neon(
+    packed_blocks: &[AlignedBlock32],
+    luts: [&[[u8; 16]]; 4],
+    out_u32: &mut [[u32; 32]],
+) {
+    let num_pairs = packed_blocks.len();
+    for lut in luts {
+        assert_eq!(lut.len(), num_pairs * 2, "batch4 lut length mismatch");
+    }
+    assert!(out_u32.len() >= 4, "batch4 output slice length < 4");
+    let code_ptr = packed_blocks.as_ptr().cast::<u8>();
+    let mask_0f = vdupq_n_u8(0x0F);
+    let mut acc32 = [[vdupq_n_u32(0); 8]; 4];
+    let mut pair_idx = 0usize;
+    while pair_idx < num_pairs {
+        let chunk_end = (pair_idx + 128).min(num_pairs);
+        let mut acc16 = [[vdupq_n_u16(0); 4]; 4];
+        while pair_idx < chunk_end {
+            // SAFETY: `pair_idx < num_pairs`, so `code_ptr.add(pair_idx * 32)` has 32 valid bytes.
+            let (c0, c1) = unsafe {
+                let p = code_ptr.add(pair_idx * 32);
+                (vld1q_u8(p), vld1q_u8(p.add(16)))
+            };
+            let (lo0, hi0) = (vandq_u8(c0, mask_0f), vshrq_n_u8::<4>(c0));
+            let (lo1, hi1) = (vandq_u8(c1, mask_0f), vshrq_n_u8::<4>(c1));
+            for q in 0..4 {
+                // SAFETY: `2 * pair_idx + 1 < luts[q].len()` was verified by the assert above.
+                let (lut_lo, lut_hi) = unsafe {
+                    (
+                        vld1q_u8(luts[q].get_unchecked(2 * pair_idx).as_ptr()),
+                        vld1q_u8(luts[q].get_unchecked(2 * pair_idx + 1).as_ptr()),
+                    )
+                };
+                let (r_lo0, r_hi0) = (vqtbl1q_u8(lut_lo, lo0), vqtbl1q_u8(lut_hi, hi0));
+                let (r_lo1, r_hi1) = (vqtbl1q_u8(lut_lo, lo1), vqtbl1q_u8(lut_hi, hi1));
+                acc16[q][0] = vaddw_u8(
+                    vaddw_u8(acc16[q][0], vget_low_u8(r_lo0)),
+                    vget_low_u8(r_hi0),
+                );
+                acc16[q][1] = vaddw_u8(
+                    vaddw_u8(acc16[q][1], vget_high_u8(r_lo0)),
+                    vget_high_u8(r_hi0),
+                );
+                acc16[q][2] = vaddw_u8(
+                    vaddw_u8(acc16[q][2], vget_low_u8(r_lo1)),
+                    vget_low_u8(r_hi1),
+                );
+                acc16[q][3] = vaddw_u8(
+                    vaddw_u8(acc16[q][3], vget_high_u8(r_lo1)),
+                    vget_high_u8(r_hi1),
+                );
+            }
+            pair_idx += 1;
+        }
+        for q in 0..4 {
+            for i in 0..4 {
+                acc32[q][i * 2] = vaddw_u16(acc32[q][i * 2], vget_low_u16(acc16[q][i]));
+                acc32[q][i * 2 + 1] = vaddw_u16(acc32[q][i * 2 + 1], vget_high_u16(acc16[q][i]));
+            }
+        }
+    }
+    for (q, q_acc) in acc32.into_iter().enumerate() {
+        let out_ptr = out_u32[q].as_mut_ptr();
+        for (i, acc) in q_acc.into_iter().enumerate() {
+            // SAFETY: `out_u32[q]` has 32 `u32` elements and `i < 8`.
+            unsafe { vst1q_u32(out_ptr.add(i * 4), acc) };
+        }
+    }
+}

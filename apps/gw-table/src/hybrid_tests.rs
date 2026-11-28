@@ -82,19 +82,42 @@ fn hybrid_schema(name: &str, id: u64) -> TableSchema {
 }
 
 struct MockHybridPort {
+    vec_resp: Mutex<VectorQueryResp>,
     hybrid_resp: Mutex<HybridQueryResp>,
     mv_resp: Mutex<MultiVectorQueryResp>,
+    items: Mutex<BTreeMap<String, contracts::table::Item>>,
+    vec_no_item_calls: AtomicUsize,
     hybrid_calls: AtomicUsize,
+    hybrid_no_item_calls: AtomicUsize,
     mv_calls: AtomicUsize,
+    mv_no_item_calls: AtomicUsize,
+    batch_get_keys: AtomicUsize,
 }
 
 impl MockHybridPort {
     fn new(hybrid_resp: HybridQueryResp, mv_resp: MultiVectorQueryResp) -> Self {
+        let mut items = BTreeMap::new();
+        for hit in &hybrid_resp.items {
+            if let Some(it) = &hit.item
+                && let KeyScalar::String(pk) = &hit.key.pk
+            {
+                items.insert(pk.clone(), it.clone());
+            }
+        }
         Self {
+            vec_resp: Mutex::new(VectorQueryResp {
+                hits: Vec::new(),
+                probed_lists: 0,
+            }),
             hybrid_resp: Mutex::new(hybrid_resp),
             mv_resp: Mutex::new(mv_resp),
+            items: Mutex::new(items),
+            vec_no_item_calls: AtomicUsize::new(0),
             hybrid_calls: AtomicUsize::new(0),
+            hybrid_no_item_calls: AtomicUsize::new(0),
             mv_calls: AtomicUsize::new(0),
+            mv_no_item_calls: AtomicUsize::new(0),
+            batch_get_keys: AtomicUsize::new(0),
         }
     }
 }
@@ -118,8 +141,27 @@ impl TablePort for MockHybridPort {
     fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
         unreachable!()
     }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        unreachable!()
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        let items_map = self.items.lock().unwrap();
+        let mut tables = Vec::with_capacity(req.tables.len());
+        for entry in &req.tables {
+            self.batch_get_keys
+                .fetch_add(entry.keys.len(), Ordering::Relaxed);
+            let mut items = Vec::new();
+            for key in &entry.keys {
+                if let KeyScalar::String(pk) = &key.pk
+                    && let Some(item) = items_map.get(pk)
+                {
+                    items.push(item.clone());
+                }
+            }
+            tables.push(contracts::table::BatchGetTableItems {
+                table_id: entry.table_id,
+                items,
+                unprocessed_keys: Vec::new(),
+            });
+        }
+        Ok(BatchGetResp { tables })
     }
     fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
         unreachable!()
@@ -145,11 +187,17 @@ impl TablePort for MockHybridPort {
 }
 
 impl VectorSearchPort for MockHybridPort {
-    fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
-        Ok(VectorQueryResp {
-            hits: Vec::new(),
-            probed_lists: 0,
-        })
+    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
+        if !req.include_item {
+            self.vec_no_item_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut resp = self.vec_resp.lock().unwrap().clone();
+        if !req.include_item {
+            for hit in &mut resp.hits {
+                hit.item = None;
+            }
+        }
+        Ok(resp)
     }
     fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
         Ok(CompactVectorsResp {
@@ -160,12 +208,30 @@ impl VectorSearchPort for MockHybridPort {
     fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
         req.validate()?;
         self.hybrid_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(self.hybrid_resp.lock().unwrap().clone())
+        if !req.include_item {
+            self.hybrid_no_item_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut resp = self.hybrid_resp.lock().unwrap().clone();
+        if !req.include_item {
+            for hit in &mut resp.items {
+                hit.item = None;
+            }
+        }
+        Ok(resp)
     }
     fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
         req.validate()?;
         self.mv_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(self.mv_resp.lock().unwrap().clone())
+        if !req.include_item {
+            self.mv_no_item_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut resp = self.mv_resp.lock().unwrap().clone();
+        if !req.include_item {
+            for hit in &mut resp.items {
+                hit.item = None;
+            }
+        }
+        Ok(resp)
     }
 }
 
@@ -795,6 +861,187 @@ async fn http_hybrid_and_multivec_targets_rest_and_rbac() {
 
     let _ = stop_tx.send(true);
     server.await.unwrap();
+}
+
+#[test]
+fn multi_partition_pushdown_transfers_non_hydrated_and_hydrates_only_top_k() {
+    let schema = hybrid_schema("pushdown_tbl", 88);
+    // Each partition returns top_k=2 hydrated items if un-pushed, but with pushdown
+    // gw-table sends include_item=false during fan-out, merges O(K) non-hydrated hits,
+    // and hydrates at most global top_k=2 winners via BatchGet!
+    let p1 = Arc::new(MockHybridPort::new(
+        HybridQueryResp {
+            items: vec![
+                make_hybrid_hit("alpha", 0.5, Some(1), Some(2)),
+                make_hybrid_hit("beta", 0.2, Some(2), None),
+            ],
+            plan: Some(QueryPlanInfo {
+                execution_path: ExecutionPath::HybridRrf,
+                estimated_candidates: 50,
+                selectivity_bps: 400,
+            }),
+        },
+        MultiVectorQueryResp {
+            items: vec![make_mv_hit("alpha", 1.5)],
+            plan: None,
+        },
+    ));
+    let p2 = Arc::new(MockHybridPort::new(
+        HybridQueryResp {
+            items: vec![
+                make_hybrid_hit("zeta", 0.9, Some(1), Some(1)),
+                make_hybrid_hit("omega", 0.8, Some(2), Some(2)),
+            ],
+            plan: Some(QueryPlanInfo {
+                execution_path: ExecutionPath::HybridRrf,
+                estimated_candidates: 150,
+                selectivity_bps: 200,
+            }),
+        },
+        MultiVectorQueryResp {
+            items: vec![make_mv_hit("zeta", 2.7)],
+            plan: None,
+        },
+    ));
+    let cluster = MockHybridCluster::two_partition(schema.clone(), p1.clone(), p2.clone());
+    let req = HybridQueryReq {
+        table_id: schema.id,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0]),
+        sparse_index: None,
+        sparse_vector: None,
+        text_query: None,
+        fusion: FusionStrategy::WeightedLinear {
+            dense_weight: 0.7,
+            sparse_weight: 0.3,
+        },
+        payload_filter: None,
+        top_k: 2,
+        nprobe: None,
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: true,
+    };
+
+    let (resp, stats) = crate::vector_http::vector_hybrid::execute_hybrid_query_with_stats(
+        &req,
+        None,
+        &schema,
+        cluster.as_ref(),
+        cluster.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(stats.pushdown_partitions, 2);
+    assert_eq!(stats.local_topk_merged, 4);
+    assert_eq!(stats.hydrated_items, 2);
+    assert_eq!(p1.hybrid_no_item_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p2.hybrid_no_item_calls.load(Ordering::Relaxed), 1);
+    // Only p2 owns winners ("zeta" and "omega"); p1 receives 0 BatchGet hydrations!
+    assert_eq!(p1.batch_get_keys.load(Ordering::Relaxed), 0);
+    assert_eq!(p2.batch_get_keys.load(Ordering::Relaxed), 2);
+    assert_eq!(resp.items.len(), 2);
+    assert_eq!(resp.items[0].key.pk, KeyScalar::String("zeta".into()));
+    assert_eq!(resp.items[1].key.pk, KeyScalar::String("omega".into()));
+    assert!(resp.items.iter().all(|h| h.item.is_some()));
+
+    // Verify 0-hop fast path when pk_hint is provided: sends include_item=true directly, 0 BatchGet calls!
+    let (fast_resp, fast_stats) =
+        crate::vector_http::vector_hybrid::execute_hybrid_query_with_stats(
+            &req,
+            Some(&AttributeValue::S("alpha".into())),
+            &schema,
+            cluster.as_ref(),
+            cluster.as_ref(),
+        )
+        .unwrap();
+    assert_eq!(fast_stats.pushdown_partitions, 1);
+    assert_eq!(p1.batch_get_keys.load(Ordering::Relaxed), 0);
+    assert_eq!(p1.hybrid_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(p1.hybrid_no_item_calls.load(Ordering::Relaxed), 1);
+    assert!(fast_resp.items.iter().all(|h| h.item.is_some()));
+
+    // Verify dense vector_query multi-partition pushdown (include_item=false fan-out -> top_k BatchGet hydrate).
+    let (alpha_item, beta_item) = {
+        let m = p1.items.lock().unwrap();
+        (m["alpha"].clone(), m["beta"].clone())
+    };
+    let (zeta_item, omega_item) = {
+        let m = p2.items.lock().unwrap();
+        (m["zeta"].clone(), m["omega"].clone())
+    };
+    *p1.vec_resp.lock().unwrap() = VectorQueryResp {
+        hits: vec![
+            contracts::table::VectorSearchHit {
+                key: TableKey {
+                    pk: KeyScalar::String("alpha".into()),
+                    sk: None,
+                },
+                item: Some(alpha_item),
+                score: 0.05,
+            },
+            contracts::table::VectorSearchHit {
+                key: TableKey {
+                    pk: KeyScalar::String("beta".into()),
+                    sk: None,
+                },
+                item: Some(beta_item),
+                score: 0.90,
+            },
+        ],
+        probed_lists: 2,
+    };
+    *p2.vec_resp.lock().unwrap() = VectorQueryResp {
+        hits: vec![
+            contracts::table::VectorSearchHit {
+                key: TableKey {
+                    pk: KeyScalar::String("zeta".into()),
+                    sk: None,
+                },
+                item: Some(zeta_item),
+                score: 0.10,
+            },
+            contracts::table::VectorSearchHit {
+                key: TableKey {
+                    pk: KeyScalar::String("omega".into()),
+                    sk: None,
+                },
+                item: Some(omega_item),
+                score: 0.80,
+            },
+        ],
+        probed_lists: 2,
+    };
+    let vec_req = VectorQueryReq {
+        table_id: schema.id,
+        index_name: "dense_idx".into(),
+        partition_key: None,
+        vector: vec![1.0, 0.0],
+        top_k: 2,
+        nprobe: None,
+        oversample: None,
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: true,
+    };
+    let (vresp, vstats) = crate::vector_http::execute_vector_query_with_stats(
+        &vec_req,
+        &schema,
+        cluster.as_ref(),
+        cluster.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(vstats.pushdown_partitions, 2);
+    assert_eq!(vstats.local_topk_merged, 4);
+    assert_eq!(vstats.hydrated_items, 2);
+    assert_eq!(p1.vec_no_item_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p2.vec_no_item_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p1.batch_get_keys.load(Ordering::Relaxed), 1);
+    assert_eq!(p2.batch_get_keys.load(Ordering::Relaxed), 3);
+    assert_eq!(vresp.hits[0].key.pk, KeyScalar::String("alpha".into()));
+    assert_eq!(vresp.hits[1].key.pk, KeyScalar::String("zeta".into()));
+    assert!(vresp.hits.iter().all(|h| h.item.is_some()));
 }
 
 async fn signed_post(

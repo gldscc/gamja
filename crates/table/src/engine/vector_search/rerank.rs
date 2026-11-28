@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 use vector::{
-    RawEncoding, SearchHit,
+    DocBitset, RawEncoding, SearchHit,
     spfresh::{PostingListId, VectorRecordId},
 };
 use volume::{Address, Snapshot};
@@ -248,4 +248,42 @@ pub(super) fn collect_hits(
         }
     }
     Ok(())
+}
+
+pub(super) type AllowIdFn = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+pub(super) fn build_allow_id(
+    cached: &Arc<CachedSpfreshIndex>,
+    pk_ord: Option<Vec<u8>>,
+    shadowed_ids: Option<HashSet<VectorRecordId>>,
+    bitset: Option<Arc<DocBitset>>,
+) -> Option<AllowIdFn> {
+    if pk_ord.is_none() && shadowed_ids.is_none() && bitset.is_none() {
+        return None;
+    }
+    let cached = Arc::clone(cached);
+    Some(Arc::new(move |id| {
+        if let Some(excluded) = shadowed_ids.as_ref()
+            && excluded.contains(&id)
+        {
+            return false;
+        }
+        if let Some(pk) = pk_ord.as_ref()
+            && !cached
+                .pk_index
+                .get(pk)
+                .is_some_and(|entry| entry.vec_ids.binary_search(&id).is_ok())
+        {
+            return false;
+        }
+        if let Some(bs) = bitset.as_ref()
+            && !cached
+                .record_to_doc
+                .get(id)
+                .is_some_and(|doc_id| bs.contains(doc_id))
+        {
+            return false;
+        }
+        true
+    }))
 }

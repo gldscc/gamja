@@ -216,3 +216,26 @@ pub(crate) fn fastscan64_lut_blocks_scalar(
         fastscan32_lut_pair_into(&blocks_hi[p].0, lut_lo, lut_hi, &mut out_u32[32..]);
     }
 }
+
+pub(crate) fn fastscan32_lut_blocks_batch_scalar(
+    packed_blocks: &[AlignedBlock32],
+    luts: &[&[[u8; 16]]],
+    out_u32: &mut [[u32; 32]],
+) {
+    assert_eq!(luts.len(), out_u32.len(), "batch lut/out length mismatch");
+    if luts.is_empty() {
+        return;
+    }
+    for out in out_u32.iter_mut() {
+        out.fill(0);
+    }
+    for (p, block) in packed_blocks.iter().enumerate() {
+        for (v, &b) in block.0.iter().enumerate() {
+            let lo = (b & 0x0F) as usize;
+            let hi = (b >> 4) as usize;
+            for (q, lut) in luts.iter().enumerate() {
+                out_u32[q][v] += (lut[2 * p][lo] as u32) + (lut[2 * p + 1][hi] as u32);
+            }
+        }
+    }
+}

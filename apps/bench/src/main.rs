@@ -5,6 +5,7 @@ mod metrics;
 mod settings;
 mod vector_bench;
 mod vector_bench_data;
+mod vector_bench_sota;
 mod workload;
 
 use backend::Backend;

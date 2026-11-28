@@ -5,18 +5,25 @@
 
 #![forbid(unsafe_code)]
 
+pub mod batch;
+pub mod cascade;
 pub mod codec;
 pub mod lire;
 pub mod list;
+pub mod microbatch;
 pub mod search;
 
+pub use batch::{BatchQuery, search_spfresh_batch, search_spfresh_batch_with_rerank};
+pub use cascade::CascadeStats;
 pub use lire::{
     InMemoryPostingStorage, LireOutcome, PostingStorage, VectorDelete, VectorUpsert,
     apply_mutations,
 };
 pub use list::PostingList;
+pub use microbatch::{FusionScheduler, MicroBatchConfig, MicroBatchFusion, MicroBatchStats};
 pub use search::{
-    SearchHit, SearchParams, SearchScratch, search_spfresh, search_spfresh_with_rerank,
+    SearchHit, SearchParams, SearchScratch, search_spfresh, search_spfresh_cascade,
+    search_spfresh_with_cascade, search_spfresh_with_rerank,
 };
 
 use crate::{DistanceMetric, Error, FwhtRotator, QuantizerKind, RawEncoding, Result};

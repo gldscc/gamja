@@ -10,7 +10,8 @@ use crate::{
     DistanceMetric, Error, Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding, Result,
     f16::{decode_f16_le, encode_f16_le},
     fastscan::{FASTSCAN_BLOCK_LANES, FastScanBlock32},
-    quantizer::make_quantizer,
+    quantizer::{make_quantizer, read_f32_le},
+    rabitq4::{binary_code_bytes, pack_binary_sign_code},
     simd,
 };
 
@@ -31,6 +32,8 @@ pub struct PostingList {
     pub pk_hashes: Vec<u64>,
     pub packed_fastscan: Vec<FastScanBlock32>,
     pub rabitq4_metas: Vec<u8>,
+    /// Derived in-memory 1-bit sign codes (`binary_code_bytes(padded_dim)` per slot); not serialized.
+    pub rabitq1_codes: Vec<u8>,
     pub std_codes: Vec<u8>,
     pub std_metas: Vec<u8>,
     pub raw_vecs: Vec<u8>,
@@ -66,6 +69,7 @@ impl PostingList {
             pk_hashes: Vec::new(),
             packed_fastscan: Vec::new(),
             rabitq4_metas: Vec::new(),
+            rabitq1_codes: Vec::new(),
             std_codes: Vec::new(),
             std_metas: Vec::new(),
             raw_vecs: Vec::new(),
@@ -131,6 +135,18 @@ impl PostingList {
                 }
                 self.packed_fastscan[block_idx].pack_vector(lane, &per_vec_code)?;
                 self.rabitq4_metas.extend_from_slice(&meta);
+                let scale = read_f32_le(&meta, 8);
+                let offset = read_f32_le(&meta, 12);
+                let bin_stride = binary_code_bytes(padded_dim);
+                let bin_start = self.rabitq1_codes.len();
+                self.rabitq1_codes.resize(bin_start + bin_stride, 0);
+                pack_binary_sign_code(
+                    &per_vec_code,
+                    scale,
+                    offset,
+                    padded_dim,
+                    &mut self.rabitq1_codes[bin_start..],
+                );
             }
             QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
                 let q = make_quantizer(self.quantizer_kind, self.dim);
@@ -199,6 +215,17 @@ impl PostingList {
                 }
                 self.rabitq4_metas.truncate(last * META_STRIDE);
 
+                let bin_stride = self.binary_code_stride();
+                if bin_stride > 0 {
+                    if slot != last {
+                        self.rabitq1_codes.copy_within(
+                            last * bin_stride..(last + 1) * bin_stride,
+                            slot * bin_stride,
+                        );
+                    }
+                    self.rabitq1_codes.truncate(last * bin_stride);
+                }
+
                 self.swap_fastscan_lane(slot, last);
             }
             QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
@@ -226,6 +253,15 @@ impl PostingList {
 
         self.version = self.version.saturating_add(1);
         Some((rec_ver, pk_hash, raw_vec))
+    }
+
+    /// Returns the per-vector byte stride of derived 1-bit sign codes (`0` when not `RaBitQ4`).
+    #[inline]
+    pub fn binary_code_stride(&self) -> usize {
+        if self.quantizer_kind != QuantizerKind::RaBitQ4 || self.packed_fastscan.is_empty() {
+            return 0;
+        }
+        binary_code_bytes(self.packed_fastscan[0].padded_dim())
     }
 
     /// Decodes the raw rerank vector at `slot` into `out` (`len == self.dim`).

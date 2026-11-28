@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    DistanceMetric, Error, Quantizer, QuantizerKind, Result,
-    fastscan::QueryLut4,
+    DistanceMetric, Error, Quantizer, QuantizerKind, RawEncoding, Result,
+    fastscan::{AlignedBlock32, QueryLut4},
     fwht::FwhtRotator,
     quantizer::{PreparedQuery, read_f32_le, validate_decode_args, validate_encode_args},
     simd,
@@ -237,6 +237,7 @@ impl Quantizer for RaBitQ4Quantizer {
         out.floats.resize(padded_dim, 0.0);
         self.rotator.rotate_into(query, &mut out.floats)?;
         QueryLut4::build_into(&out.floats, &mut out.rabitq4_lut)?;
+        pack_query_sign_bits(&out.floats, &mut out.rabitq1_bits);
         Ok(())
     }
 
@@ -255,6 +256,165 @@ impl Quantizer for RaBitQ4Quantizer {
             DistanceMetric::Cosine => {
                 simd::finish_cosine_distance(est_dot, prepared.norm_sq, vec_norm_sq)
             }
+        }
+    }
+}
+
+/// Byte length of a 1-bit binary sign code packed 64 dimensions per `u64` word.
+#[inline]
+pub(crate) const fn binary_code_bytes(padded_dim: usize) -> usize {
+    padded_dim.div_ceil(64) * 8
+}
+
+#[inline]
+fn set_sign_pair_bits(
+    out_bytes: &mut [u8],
+    pair_idx: usize,
+    packed_byte: u8,
+    scale: f32,
+    offset: f32,
+) {
+    let d0 = 2 * pair_idx;
+    let d1 = d0 + 1;
+    let k0 = (packed_byte & 0x0F) as f32;
+    let k1 = (packed_byte >> 4) as f32;
+    if offset + scale * k0 >= 0.0 {
+        out_bytes[d0 >> 3] |= 1u8 << (d0 & 7);
+    }
+    if offset + scale * k1 >= 0.0 {
+        out_bytes[d1 >> 3] |= 1u8 << (d1 & 7);
+    }
+}
+
+/// Packs 1-bit sign bits (`q_rot >= 0.0`) of a rotated query into `64`-dim `u64` words (LE bytes).
+pub(crate) fn pack_query_sign_bits(rotated_query: &[f32], out_bytes: &mut Vec<u8>) {
+    let byte_len = binary_code_bytes(rotated_query.len());
+    out_bytes.resize(byte_len, 0);
+    out_bytes.fill(0);
+    for (word_idx, chunk) in rotated_query.chunks(64).enumerate() {
+        let mut word = 0u64;
+        for (bit, &q) in chunk.iter().enumerate() {
+            if q >= 0.0 {
+                word |= 1u64 << bit;
+            }
+        }
+        out_bytes[word_idx * 8..(word_idx + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// Derives packed 1-bit sign code (`offset + scale * k >= 0.0`) from a per-vector 4-bit RaBitQ code.
+pub(crate) fn pack_binary_sign_code(
+    per_vec_code: &[u8],
+    scale: f32,
+    offset: f32,
+    padded_dim: usize,
+    out_bytes: &mut [u8],
+) {
+    debug_assert_eq!(out_bytes.len(), binary_code_bytes(padded_dim));
+    out_bytes.fill(0);
+    for (pair_idx, &byte) in per_vec_code.iter().enumerate() {
+        set_sign_pair_bits(out_bytes, pair_idx, byte, scale, offset);
+    }
+}
+
+/// Derives packed 1-bit sign code directly from a transposed `FastScanBlock32` lane.
+pub(crate) fn pack_binary_sign_code_from_blocks(
+    blocks: &[AlignedBlock32],
+    lane: usize,
+    scale: f32,
+    offset: f32,
+    out_bytes: &mut [u8],
+) {
+    debug_assert_eq!(out_bytes.len(), binary_code_bytes(blocks.len() * 2));
+    out_bytes.fill(0);
+    for (pair_idx, block) in blocks.iter().enumerate() {
+        set_sign_pair_bits(out_bytes, pair_idx, block.0[lane], scale, offset);
+    }
+}
+
+/// Computes exact 4-bit dot `<q_rot, r_hat>` and `||r_hat||_2^2` for one transposed `FastScanBlock32` lane.
+pub(crate) fn exact_4bit_dot_and_norm_sq(
+    rotated_query: &[f32],
+    blocks: &[AlignedBlock32],
+    lane: usize,
+    scale: f32,
+    offset: f32,
+) -> (f32, f32) {
+    let mut sum_qk = 0.0f32;
+    let mut sum_q = 0.0f32;
+    let mut sum_k = 0.0f32;
+    let mut sum_kk = 0.0f32;
+    for (pair_idx, block) in blocks.iter().enumerate() {
+        let byte = block.0[lane];
+        let k0 = (byte & 0x0F) as f32;
+        let k1 = (byte >> 4) as f32;
+        let q0 = rotated_query[2 * pair_idx];
+        let q1 = rotated_query[2 * pair_idx + 1];
+        sum_qk += q0 * k0 + q1 * k1;
+        sum_q += q0 + q1;
+        sum_k += k0 + k1;
+        sum_kk += k0 * k0 + k1 * k1;
+    }
+    let padded_dim = (blocks.len() * 2) as f32;
+    let dot_4bit = offset * sum_q + scale * sum_qk;
+    let norm_r_hat_sq =
+        padded_dim * offset * offset + 2.0 * offset * scale * sum_k + scale * scale * sum_kk;
+    (dot_4bit, norm_r_hat_sq)
+}
+
+/// Computes `(d_approx_4bit, d_lower)` where `d_exact >= d_lower` mathematically up to raw encoding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rabitq4_distance_and_lower(
+    metric: DistanceMetric,
+    raw_encoding: RawEncoding,
+    dot_4bit: f32,
+    norm_r_hat_sq: f32,
+    res_norm_sq: f32,
+    vec_norm_sq: f32,
+    query_norm_sq: f32,
+    q_eff_norm_sq: f32,
+    centroid_dot_q: f32,
+) -> (f32, f32) {
+    let res_err = (res_norm_sq - norm_r_hat_sq).max(0.0).sqrt();
+    let res_norm = res_norm_sq.max(0.0).sqrt();
+    let vec_norm = vec_norm_sq.max(0.0).sqrt();
+    let q_norm = query_norm_sq.max(0.0).sqrt();
+    let q_eff_norm = q_eff_norm_sq.max(0.0).sqrt();
+    let is_f16 = raw_encoding == RawEncoding::Float16;
+
+    match metric {
+        DistanceMetric::L2 => {
+            let d_approx = (q_eff_norm_sq + res_norm_sq - 2.0 * dot_4bit).max(0.0);
+            let dot_err = q_eff_norm * res_err + 1e-4 * q_eff_norm * res_norm + 1e-5;
+            let f16_err = if is_f16 {
+                1.1e-3 * (q_eff_norm + res_norm) * vec_norm + 1e-4 * vec_norm_sq + 1e-4
+            } else {
+                0.0
+            };
+            let d_lower = (d_approx - (2.0 * dot_err + f16_err)).max(0.0);
+            (d_approx, d_lower)
+        }
+        DistanceMetric::Dot => {
+            let d_approx = -(centroid_dot_q + dot_4bit);
+            let dot_err = q_eff_norm * res_err + 1e-4 * q_eff_norm * res_norm + 1e-5;
+            let f16_err = if is_f16 {
+                6e-4 * q_norm * vec_norm + 1e-4
+            } else {
+                0.0
+            };
+            let d_lower = d_approx - (dot_err + f16_err);
+            (d_approx, d_lower)
+        }
+        DistanceMetric::Cosine => {
+            let d_approx =
+                simd::finish_cosine_distance(centroid_dot_q + dot_4bit, query_norm_sq, vec_norm_sq);
+            if q_norm == 0.0 || vec_norm == 0.0 || !q_norm.is_finite() || !vec_norm.is_finite() {
+                return (d_approx, d_approx);
+            }
+            let cos_err = res_err / vec_norm + 1e-4 * (res_norm / vec_norm) + 1e-4;
+            let f16_err = if is_f16 { 1.2e-3 } else { 0.0 };
+            let d_lower = (d_approx - (cos_err + f16_err)).max(0.0);
+            (d_approx, d_lower)
         }
     }
 }
