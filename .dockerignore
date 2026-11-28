@@ -3,6 +3,7 @@ dev/
 apps/website/
 **/target
 **/node_modules
+crates/dashboard/ui/dist/
 **/__pycache__
 **/.DS_Store
 **/.env

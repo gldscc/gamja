@@ -111,9 +111,9 @@ CI는 조직 셀프 호스트 러너 그룹 `m1pro-ci`(`[macOS, ARM64, m1pro]`)�
 
 1. **`ci`** (`push` `main` / 동일 저장소 `pull_request` / `workflow_dispatch`): 단일 Linux ARM64 컨테이너 안에서 중복 빌드 없이 순차 검증.
    - `1/6 check:fmt` — `cargo fmt --all --check`
-   - `2/6 check:lint` — `bash .config/checks/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
-   - `3/6 build + test:fast` — 11개 MSA 바이너리 빌드(`bash .config/checks/run.sh build bins`) + `GAMJA_TEST_FAST_SYNC=1` `cargo nextest run --locked --workspace --profile fast` (ext4 `/tmp`)
-   - `4/6 console-web` — `crates/dashboard/web` `npm ci` + `typecheck` + `test` + `build` + `crates/dashboard/ui/dist` 결정적 정합성 검사
+   - `2/6 console-web` — `crates/dashboard/web` `npm ci` + `typecheck` + `build` + `test` (`crates/dashboard/ui/dist`는 Git 추적 없이 온디맨드 빌드)
+   - `3/6 check:lint` — `bash .config/checks/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
+   - `4/6 build + test:fast` — 11개 MSA 바이너리 빌드(`bash .config/checks/run.sh build bins`) + `GAMJA_TEST_FAST_SYNC=1` `cargo nextest run --locked --workspace --profile fast` (ext4 `/tmp`)
    - `5/6 test:durability` — `GAMJA_TEST_FAST_SYNC=0` `cargo nextest run --locked --workspace --profile durability` (ext4 `/tmp`, 실제 OS sync)
    - `6/6 check:deploy` — `run.sh --help` · `affected.py list --json` · `--profile e2e` 스모크 + `python3 .config/checks/deploy.py`로 2-Zone Compose 프로파일 및 `deploy/controller`·`deploy/helm`·`charts/csi` 렌더링과 실 바이너리 `check-config` 검증(클러스터 변경 없음)
 2. **`heavy-nightly`** (`schedule` / `workflow_dispatch`): 실제 ext4 디스크 + `GAMJA_TEST_FAST_SYNC=0`으로 `test:heavy`(`--run-ignored only`) 및 `test:durability` 소크 검증 실행.
