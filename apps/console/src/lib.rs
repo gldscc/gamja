@@ -17,6 +17,7 @@ pub mod ops_proxy;
 pub mod projection_ops;
 pub mod provider;
 pub mod registry_view;
+pub(crate) mod shared;
 pub mod table_admin;
 pub mod table_view;
 pub mod uploads;

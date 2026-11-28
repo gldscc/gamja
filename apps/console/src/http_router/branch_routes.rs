@@ -1,6 +1,6 @@
 use super::{
     RouterState,
-    codec::{parse_json, parse_query, to_val},
+    codec::{parse_json, parse_query, query_param, to_val},
     user_routes::UserHttpAuth,
 };
 use crate::{branch_ops::parse_scope_query, user_ops::ApiResult};
@@ -23,21 +23,13 @@ struct ResolveAsOfBody {
 }
 
 fn parse_as_of_from_query(params: &BTreeMap<String, String>) -> model::Result<AsOfPoint> {
-    if let Some(raw) = params
-        .get("ts_ms")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(raw) = query_param(params, "ts_ms") {
         let ts = raw
             .parse::<u64>()
             .map_err(|_| Error::InvalidArgument("ts_ms must be an unsigned integer"))?;
         return Ok(AsOfPoint::TimestampMs(ts));
     }
-    if let Some(raw) = params
-        .get("generation")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(raw) = query_param(params, "generation") {
         let g = raw
             .parse::<u64>()
             .map_err(|_| Error::InvalidArgument("generation must be an unsigned integer"))?;
@@ -64,27 +56,14 @@ fn parse_as_of_from_body(body_bytes: &[u8]) -> model::Result<AsOfPoint> {
 }
 
 fn parse_diff_from_query(params: &BTreeMap<String, String>) -> model::Result<DiffBranchReq> {
-    let source = params
-        .get("source")
-        .or_else(|| params.get("source_branch"))
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
+    let source = query_param(params, "source")
+        .or_else(|| query_param(params, "source_branch"))
         .ok_or(Error::InvalidArgument("diff requires source branch"))?;
-    let target = params
-        .get("target")
-        .or_else(|| params.get("target_branch"))
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
+    let target = query_param(params, "target")
+        .or_else(|| query_param(params, "target_branch"))
         .unwrap_or("main");
-    let prefix_hex = params
-        .get("prefix_hex")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let limit = params
-        .get("limit")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
+    let prefix_hex = query_param(params, "prefix_hex").map(str::to_owned);
+    let limit = query_param(params, "limit")
         .map(|s| {
             s.parse::<usize>()
                 .map_err(|_| Error::InvalidArgument("diff limit must be an integer"))
@@ -195,7 +174,7 @@ impl RouterState {
             (true, false, "/console/api/user/branches/diff") => {
                 let params = parse_query(query);
                 let req = parse_diff_from_query(&params)?;
-                let entries = self.user_ops.user_diff_branches(auth, req.clone()).await?;
+                let entries = self.user_ops.user_diff_branches(auth, &req).await?;
                 Ok(serde_json::json!({
                     "source_branch": req.source_branch,
                     "target_branch": req.target_branch,
@@ -204,7 +183,7 @@ impl RouterState {
             }
             (false, true, "/console/api/user/branches/diff") => {
                 let req: DiffBranchReq = parse_json(body_bytes)?;
-                let entries = self.user_ops.user_diff_branches(auth, req.clone()).await?;
+                let entries = self.user_ops.user_diff_branches(auth, &req).await?;
                 Ok(serde_json::json!({
                     "source_branch": req.source_branch,
                     "target_branch": req.target_branch,
@@ -217,7 +196,7 @@ impl RouterState {
             }
             (false, true, "/console/api/user/branches/delete") => {
                 let req: DeleteBranchReq = parse_json(body_bytes)?;
-                self.user_ops.user_delete_branch(auth, req.clone()).await?;
+                self.user_ops.user_delete_branch(auth, &req).await?;
                 Ok(serde_json::json!({
                     "deleted": true,
                     "branch_id": req.branch_id,

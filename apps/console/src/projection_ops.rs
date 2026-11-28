@@ -4,7 +4,10 @@
 //! Persists projection metadata durably via `PooledStateClient` (`StateStore`) when connected
 //! to an agent/cluster, with an in-memory fallback for standalone/test runs.
 
-use crate::{encode_hex, user_ops::now_ms};
+use crate::{
+    encode_hex,
+    shared::{now_ms, state_store::load_state_entries},
+};
 use contracts::{
     StateStore,
     unified_view::{
@@ -115,29 +118,11 @@ impl ProjectionCatalogService {
             .projections
             .clone();
 
-        if let Some(state) = &self.state {
-            let mut after: Option<String> = None;
-            for _ in 0..32 {
-                let Ok(page) = state.list(
-                    STATE_META_PREFIX,
-                    after.as_deref(),
-                    contracts::state::MAX_STATE_BATCH,
-                ) else {
-                    break;
-                };
-                for key in page.keys {
-                    if let Ok(Some(raw)) = state.load(&key)
-                        && let Ok(rec) = serde_json::from_slice::<StoredConsoleProjection>(&raw)
-                    {
-                        out.insert(rec.projection.projection_id.as_str().to_owned(), rec);
-                    }
-                }
-                if page.next_cursor.is_none() {
-                    break;
-                }
-                after = page.next_cursor;
+        load_state_entries(self.state.as_ref(), STATE_META_PREFIX, 32, |_, raw| {
+            if let Ok(rec) = serde_json::from_slice::<StoredConsoleProjection>(raw) {
+                out.insert(rec.projection.projection_id.as_str().to_owned(), rec);
             }
-        }
+        });
         Ok(out)
     }
 

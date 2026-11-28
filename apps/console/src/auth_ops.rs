@@ -4,6 +4,7 @@
 //! Coordinates Controller Raft persistence (`/v1/ctrl/ops/auth/*`), safe OIDC discovery
 //! probing, bounded SAML metadata parsing, SCIM token rotation, and live `Authority` reload.
 
+use crate::shared::{now_ms, proxy_transport::ProxyTransport};
 use auth::{Authority, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_metadata_xml};
 use contracts::{
     events::mask_secret,
@@ -17,7 +18,6 @@ use model::{Error, Result};
 use std::{
     fmt::Write as _,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use transport::ControllerClient;
 use zeroize::Zeroizing;
@@ -63,10 +63,14 @@ impl ConsoleAuthService {
     }
 
     pub async fn get_config(&self) -> Result<ExternalAuthConfig> {
-        let mut cfg = if let Some(ctrl) = self.controller.clone() {
-            tokio::task::spawn_blocking(move || ctrl.get_external_auth())
-                .await
-                .map_err(|_| Error::ResourceExhausted("auth config worker failed".into()))??
+        let mut cfg = if let Some(ctrl_cfg) = ProxyTransport::run_with_ctrl(
+            self.controller.as_ref(),
+            "auth config worker failed",
+            |ctrl| ctrl.get_external_auth(),
+        )
+        .await?
+        {
+            ctrl_cfg
         } else {
             self.cache
                 .lock()
@@ -192,10 +196,14 @@ impl ConsoleAuthService {
             scim: req.scim,
         };
 
-        let mut saved = if let Some(ctrl) = self.controller.clone() {
-            tokio::task::spawn_blocking(move || ctrl.upsert_external_auth(&ctrl_req))
-                .await
-                .map_err(|_| Error::ResourceExhausted("auth upsert worker failed".into()))??
+        let mut saved = if let Some(ctrl_saved) = ProxyTransport::run_with_ctrl(
+            self.controller.as_ref(),
+            "auth upsert worker failed",
+            move |ctrl| ctrl.upsert_external_auth(&ctrl_req),
+        )
+        .await?
+        {
+            ctrl_saved
         } else {
             let mut guard = self
                 .cache
@@ -251,10 +259,14 @@ impl ConsoleAuthService {
     }
 
     pub async fn rotate_scim_token(&self) -> Result<ScimRotateTokenResp> {
-        let resp = if let Some(ctrl) = self.controller.clone() {
-            tokio::task::spawn_blocking(move || ctrl.rotate_scim_token())
-                .await
-                .map_err(|_| Error::ResourceExhausted("scim rotate worker failed".into()))??
+        let resp = if let Some(ctrl_resp) = ProxyTransport::run_with_ctrl(
+            self.controller.as_ref(),
+            "scim rotate worker failed",
+            |ctrl| ctrl.rotate_scim_token(),
+        )
+        .await?
+        {
+            ctrl_resp
         } else {
             let mut raw = Zeroizing::new([0u8; 32]);
             getrandom::fill(raw.as_mut()).map_err(|e| Error::Backend(Box::new(e)))?;
@@ -361,11 +373,4 @@ fn trim_opt(val: Option<&str>) -> Option<String> {
     val.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }

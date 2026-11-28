@@ -1,6 +1,6 @@
 use super::{
     RouterState,
-    codec::{parse_json, parse_optional_json, parse_query, to_val},
+    codec::{parse_json, parse_optional_json, parse_query, query_param, to_val},
     user_routes::UserHttpAuth,
 };
 use crate::{
@@ -75,23 +75,14 @@ impl RouterState {
         match (is_get, is_post, path) {
             (true, false, "/console/api/admin/autorag") => {
                 let params = parse_query(query);
-                let bucket = params
-                    .get("bucket")
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty());
-                let policy_id = params
-                    .get("policy_id")
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty());
+                let bucket = query_param(&params, "bucket");
+                let policy_id = query_param(&params, "policy_id");
                 let policies = autorag.list_statuses(bucket, policy_id)?;
                 Ok(serde_json::json!({ "policies": policies }))
             }
             (true, false, "/console/api/admin/autorag/dlq") => {
                 let params = parse_query(query);
-                let policy_id = params
-                    .get("policy_id")
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty());
+                let policy_id = query_param(&params, "policy_id");
                 let entries = autorag.list_dlq(policy_id)?;
                 Ok(serde_json::json!({ "entries": entries }))
             }
@@ -154,10 +145,7 @@ impl RouterState {
         match (is_get, is_post, path) {
             (true, false, "/console/api/user/autorag") => {
                 let params = parse_query(query);
-                let bucket = params
-                    .get("bucket")
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty());
+                let bucket = query_param(&params, "bucket");
                 let policies = self.user_ops.user_list_autorag(auth, bucket).await?;
                 Ok(serde_json::json!({ "policies": policies }))
             }

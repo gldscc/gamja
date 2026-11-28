@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xmltree::Element;
 const MAX_LOCKS: u64 = 256;
+const MAX_PRUNE_PER_SCAN: usize = contracts::state::MAX_STATE_MUTATIONS - 1;
 #[derive(Serialize, Deserialize, Default)]
 struct Control {
     count: u64,
@@ -22,7 +23,10 @@ struct Record {
     deep: bool,
 }
 #[derive(Clone)]
-pub(crate) struct Locks(pub Arc<Scope>);
+pub(crate) struct Locks {
+    scope: Arc<Scope>,
+    prefix: Arc<str>,
+}
 impl std::fmt::Debug for Locks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NativeDavLocks")
@@ -56,17 +60,59 @@ fn encode(v: &impl Serialize) -> Result<Vec<u8>> {
     }
     Ok(b)
 }
-fn load<T: serde::de::DeserializeOwned>(store: &dyn StateStore, key: &str) -> Result<Option<T>> {
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    if bytes.len() > 48 * 1024 {
+        return Err(Error::Corruption("oversized DAV lock".into()));
+    }
+    serde_json::from_slice(bytes).map_err(|_| Error::Corruption("invalid DAV lock record".into()))
+}
+fn load_with_rev<T: serde::de::DeserializeOwned>(
+    store: &dyn StateStore,
+    key: &str,
+) -> Result<Option<(T, model::ChunkId)>> {
     store
         .load(key)?
-        .map(|b| {
-            if b.len() > 48 * 1024 {
-                return Err(Error::Corruption("oversized DAV lock".into()));
-            }
-            serde_json::from_slice(&b)
-                .map_err(|_| Error::Corruption("invalid DAV lock record".into()))
-        })
+        .map(|b| Ok((decode(&b)?, model::ChunkId::from_bytes(&b))))
         .transpose()
+}
+fn load<T: serde::de::DeserializeOwned>(store: &dyn StateStore, key: &str) -> Result<Option<T>> {
+    load_with_rev(store, key).map(|opt| opt.map(|(value, _)| value))
+}
+fn prune_expired(store: &dyn StateStore, keys: &[String]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let cutoff = now();
+    let mut changes = Vec::with_capacity(keys.len() + 1);
+    for key in keys {
+        let Some((record, rev)) = load_with_rev::<Record>(store, key)? else {
+            continue;
+        };
+        if record.expires > cutoff {
+            continue;
+        }
+        changes.push(contracts::StateMutation {
+            key: key.clone(),
+            condition: contracts::StateCondition::Revision(rev),
+            value: None,
+        });
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    if let Some((mut control, control_rev)) = load_with_rev::<Control>(store, "control")? {
+        let pruned = changes.len() as u64;
+        control.count = control
+            .count
+            .checked_sub(pruned)
+            .ok_or(Error::Corruption("DAV lock count underflow".into()))?;
+        changes.push(contracts::StateMutation {
+            key: "control".into(),
+            condition: contracts::StateCondition::Revision(control_rev),
+            value: Some(encode(&control)?),
+        });
+    }
+    store.apply(&changes)
 }
 fn sentinel_lock(
     path: &DavPath,
@@ -107,14 +153,19 @@ impl Record {
     }
 }
 impl Locks {
-    fn prefix(&self) -> String {
-        format!(
+    pub(crate) fn new(scope: Arc<Scope>) -> Self {
+        let prefix: Arc<str> = format!(
             "l/{}/",
             percent_encoding::utf8_percent_encode(
-                &self.0.binding.id,
+                &scope.binding.id,
                 percent_encoding::NON_ALPHANUMERIC
             )
         )
+        .into();
+        Self { scope, prefix }
+    }
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
     }
     fn key(&self, token: &str) -> Result<String> {
         let id = token
@@ -126,24 +177,35 @@ impl Locks {
         Ok(format!("{}{id}", self.prefix()))
     }
     async fn scan(&self) -> Result<Vec<Record>> {
-        let state = self.0.state.clone();
-        let prefix = self.prefix();
-        self.0
+        self.scan_inner(false).await
+    }
+    async fn scan_serialized(&self) -> Result<Vec<Record>> {
+        self.scan_inner(true).await
+    }
+    async fn scan_inner(&self, holding_mutation: bool) -> Result<Vec<Record>> {
+        let state = self.scope.state.clone();
+        let prefix = self.prefix.clone();
+        let (result, expired) = self
+            .scope
             .state
             .work(move || {
                 let mut result = Vec::new();
+                let mut expired = Vec::new();
                 let mut after = None;
+                let cutoff = now();
                 loop {
                     let page = state.records.list(&prefix, after.as_deref(), 16)?;
                     for key in page.keys {
-                        if let Some(record) = load::<Record>(state.records.as_ref(), &key)?
-                            && record.expires > now()
-                        {
-                            result.push(record);
-                            if result.len() > MAX_LOCKS as usize {
-                                return Err(Error::Corruption(
-                                    "DAV lock count exceeds bounds".into(),
-                                ));
+                        if let Some(record) = load::<Record>(state.records.as_ref(), &key)? {
+                            if record.expires > cutoff {
+                                result.push(record);
+                                if result.len() > MAX_LOCKS as usize {
+                                    return Err(Error::Corruption(
+                                        "DAV lock count exceeds bounds".into(),
+                                    ));
+                                }
+                            } else if expired.len() < MAX_PRUNE_PER_SCAN {
+                                expired.push(key);
                             }
                         }
                     }
@@ -152,9 +214,27 @@ impl Locks {
                         break;
                     }
                 }
-                Ok(result)
+                if holding_mutation && !expired.is_empty() {
+                    let _ = prune_expired(state.records.as_ref(), &expired);
+                    expired.clear();
+                }
+                Ok((result, expired))
             })
-            .await
+            .await?;
+        if !expired.is_empty()
+            && let Ok(serial) = self.scope.state.lock_mutation.clone().try_lock_owned()
+        {
+            let state = self.scope.state.clone();
+            let _ = self
+                .scope
+                .state
+                .work(move || {
+                    let _serial = serial;
+                    prune_expired(state.records.as_ref(), &expired)
+                })
+                .await;
+        }
+        Ok(result)
     }
 }
 impl DavLockSystem for Locks {
@@ -173,7 +253,7 @@ impl DavLockSystem for Locks {
             .unwrap_or(Duration::from_secs(600))
             .as_secs()
             .clamp(1, 600);
-        let scope = self.clone();
+        let locks = self.clone();
         let mut owner_bytes = Vec::new();
         if let Some(owner) = owner {
             let _ = owner.write(&mut owner_bytes);
@@ -184,7 +264,7 @@ impl DavLockSystem for Locks {
         Box::pin(async move {
             let sentinel = sentinel_lock(
                 &dav_path,
-                scope.0.auth.owner.clone(),
+                locks.scope.auth.owner.clone(),
                 now() + timeout,
                 shared,
                 deep,
@@ -192,8 +272,11 @@ impl DavLockSystem for Locks {
             if owner.as_ref().is_some_and(|s| s.len() > 2048) {
                 return Err(sentinel);
             }
-            let serial = Arc::new(scope.0.state.lock_mutation.clone().lock_owned().await);
-            let existing = scope.scan().await.map_err(|_| sentinel.clone())?;
+            let serial = Arc::new(locks.scope.state.lock_mutation.clone().lock_owned().await);
+            let existing = locks
+                .scan_serialized()
+                .await
+                .map_err(|_| sentinel.clone())?;
             let mut covering = 0;
             for old in &existing {
                 if covers(&old.path, &path, old.deep) || covers(&path, &old.path, deep) {
@@ -203,12 +286,12 @@ impl DavLockSystem for Locks {
                     }
                 }
             }
-            let state = scope.0.state.clone();
-            let owner_id = scope.0.auth.owner.clone();
-            let prefix = scope.prefix();
-            let held = scope.0.clone();
-            scope
-                .0
+            let state = locks.scope.state.clone();
+            let owner_id = locks.scope.auth.owner.clone();
+            let prefix = locks.prefix.clone();
+            let held = locks.scope.clone();
+            locks
+                .scope
                 .state
                 .work(move || {
                     let _serial = serial;
@@ -277,17 +360,17 @@ impl DavLockSystem for Locks {
         })
     }
     fn unlock(&self, path: &DavPath, token: &str) -> LsFuture<'_, std::result::Result<(), ()>> {
-        let scope = self.clone();
-        let key = scope.key(token);
+        let locks = self.clone();
+        let key = locks.key(token);
         let path = relative(path);
         Box::pin(async move {
             let key = key.map_err(|_| ())?;
-            let serial = Arc::new(scope.0.state.lock_mutation.clone().lock_owned().await);
-            let state = scope.0.state.clone();
-            let owner = scope.0.auth.owner.clone();
-            let held = scope.0.clone();
-            scope
-                .0
+            let serial = Arc::new(locks.scope.state.lock_mutation.clone().lock_owned().await);
+            let state = locks.scope.state.clone();
+            let owner = locks.scope.auth.owner.clone();
+            let held = locks.scope.clone();
+            locks
+                .scope
                 .state
                 .work(move || {
                     let _serial = serial;
@@ -318,8 +401,8 @@ impl DavLockSystem for Locks {
         token: &str,
         timeout: Option<Duration>,
     ) -> LsFuture<'_, std::result::Result<DavLock, ()>> {
-        let scope = self.clone();
-        let key = scope.key(token);
+        let locks = self.clone();
+        let key = locks.key(token);
         let path = relative(path);
         let timeout = timeout
             .unwrap_or(Duration::from_secs(600))
@@ -327,12 +410,12 @@ impl DavLockSystem for Locks {
             .clamp(1, 600);
         Box::pin(async move {
             let key = key.map_err(|_| ())?;
-            let serial = Arc::new(scope.0.state.lock_mutation.clone().lock_owned().await);
-            let state = scope.0.state.clone();
-            let owner = scope.0.auth.owner.clone();
-            let held = scope.0.clone();
-            scope
-                .0
+            let serial = Arc::new(locks.scope.state.lock_mutation.clone().lock_owned().await);
+            let state = locks.scope.state.clone();
+            let owner = locks.scope.auth.owner.clone();
+            let held = locks.scope.clone();
+            locks
+                .scope
                 .state
                 .work(move || {
                     let _serial = serial;
@@ -358,20 +441,20 @@ impl DavLockSystem for Locks {
         deep: bool,
         tokens: &[String],
     ) -> LsFuture<'_, std::result::Result<(), DavLock>> {
-        let scope = self.clone();
+        let locks = self.clone();
         let dav_path = path.clone();
         let path = relative(path);
         let tokens = tokens.to_vec();
         Box::pin(async move {
             let sentinel = sentinel_lock(&dav_path, String::new(), now(), false, deep);
-            let rows = scope.scan().await.map_err(|_| sentinel.clone())?;
+            let rows = locks.scan().await.map_err(|_| sentinel.clone())?;
             let applicable = rows
                 .into_iter()
                 .filter(|r| covers(&r.path, &path, r.deep) || covers(&path, &r.path, deep))
                 .collect::<Vec<_>>();
             for lock in &applicable {
                 let valid = |r: &Record| {
-                    r.principal == scope.0.auth.owner && tokens.iter().any(|t| t == &r.token)
+                    r.principal == locks.scope.auth.owner && tokens.iter().any(|t| t == &r.token)
                 };
                 if !lock.shared && !valid(lock) {
                     return Err(lock.dav().unwrap_or_else(|_| sentinel.clone()));
@@ -401,26 +484,26 @@ impl DavLockSystem for Locks {
         })
     }
     fn delete(&self, path: &DavPath) -> LsFuture<'_, std::result::Result<(), ()>> {
-        let scope = self.clone();
+        let locks = self.clone();
         let path = relative(path);
         Box::pin(async move {
-            if scope
-                .0
+            if locks
+                .scope
                 .destination
                 .as_ref()
                 .is_some_and(|(p, node)| *p == path && node.is_some())
             {
                 return Ok(());
             }
-            let serial = Arc::new(scope.0.state.lock_mutation.clone().lock_owned().await);
-            let rows = scope.scan().await.map_err(|_| ())?;
+            let serial = Arc::new(locks.scope.state.lock_mutation.clone().lock_owned().await);
+            let rows = locks.scan_serialized().await.map_err(|_| ())?;
             for record in rows.into_iter().filter(|r| covers(&path, &r.path, true)) {
-                let key = scope.key(&record.token).map_err(|_| ())?;
-                let state = scope.0.state.clone();
+                let key = locks.key(&record.token).map_err(|_| ())?;
+                let state = locks.scope.state.clone();
                 let serial = serial.clone();
-                let held = scope.0.clone();
-                scope
-                    .0
+                let held = locks.scope.clone();
+                locks
+                    .scope
                     .state
                     .work(move || {
                         let _serial = serial;

@@ -1,8 +1,8 @@
 use super::{
     RouterState,
     codec::{
-        BoxBody, apply_security_headers, parse_json, parse_query, run_blocking, run_ops, to_val,
-        validate_segment_id,
+        RouterBoxBody as BoxBody, bytes_response, parse_json, parse_query, run_blocking, run_ops,
+        to_val, validate_segment_id,
     },
 };
 use crate::table_view::{
@@ -14,8 +14,7 @@ use contracts::ops::{
     ExternalAuthUpsertReq, IlmPolicy, OidcDiscoveryTestReq, RollupWindow, SnapshotSchedule,
     TenantQuota,
 };
-use http::{HeaderValue, Response};
-use http_body_util::Full;
+use http::Response;
 use model::{Error, Result};
 use std::sync::Arc;
 
@@ -59,16 +58,7 @@ impl RouterState {
             .autopilot
             .forward_route(is_get, is_post, path, body_bytes, principal)
             .await?;
-        let mut resp = Response::new(BoxBody::new(Full::new(reply.body)));
-        *resp.status_mut() = reply.status;
-        resp.headers_mut()
-            .insert(http::header::CONTENT_TYPE, reply.content_type);
-        resp.headers_mut().insert(
-            http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
-        apply_security_headers(&mut resp);
-        Ok(resp)
+        Ok(bytes_response(reply.status, reply.content_type, reply.body))
     }
 
     pub(super) async fn handle_ops(
