@@ -1585,7 +1585,9 @@ fn agent_vector_rpc_concurrent_microbatch_gemm_and_cascade_metrics() -> Result<(
     let tmp = tempfile::tempdir()?;
     let img = tmp.path().join("agent-microbatch.img");
     drop(pool::Pool::create_image(&img, 64 << 20, Limits::default())?);
-    let node = AgentNode::start(free_agent_config(&img, false))?;
+    let mut cfg = free_agent_config(&img, false);
+    cfg.max_blocking_workers = 8;
+    let node = AgentNode::start(cfg)?;
     let table_rt = node.table_runtime().expect("table runtime");
     let tid = TableId(505);
     let schema = TableSchema {
