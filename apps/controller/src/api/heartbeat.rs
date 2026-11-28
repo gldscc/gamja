@@ -184,15 +184,18 @@ pub(super) fn handle_agent_heartbeat(
     }
 
     let command = if let (Some(group_id), true) = (req.status.group_id, group_needs_upsert) {
-        let mut group = existing_group.unwrap_or(ReplicaGroupRecord {
-            group_id,
-            leader_replica: req.status.replica_id,
-            term: req.status.last_term,
-            members: vec![req.status.replica_id],
-            erasure: None,
-            last_promotion_ms: 0,
-            sub_quorum_fail_closed: false,
-        });
+        let mut group = existing_group
+            .as_deref()
+            .cloned()
+            .unwrap_or(ReplicaGroupRecord {
+                group_id,
+                leader_replica: req.status.replica_id,
+                term: req.status.last_term,
+                members: vec![req.status.replica_id],
+                erasure: None,
+                last_promotion_ms: 0,
+                sub_quorum_fail_closed: false,
+            });
         if !group.members.contains(&req.status.replica_id) {
             group.members.push(req.status.replica_id);
             group.members.sort();

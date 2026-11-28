@@ -1,4 +1,5 @@
 use super::*;
+use contracts::security_shield::ShieldPolicy;
 use std::time::Instant;
 
 fn test_policy(min_burst_ops: u32, min_burst_bytes: u64) -> ShieldPolicy {

@@ -24,7 +24,7 @@ use super::{
     catchup::batch_entry_term,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     decode_guard, encode, insert_bounded, placement_key, save_raft_meta,
-    snapshot::{ControllerReadSnapshot, SnapshotDelta},
+    snapshot::{ControllerReadSnapshot, SnapshotDelta, TopologySnapshotDelta},
 };
 use crate::{
     audit::append_audit_entry,
@@ -72,7 +72,7 @@ pub(super) fn apply_locked(
         next_meta.applied_term = batch_entry_term(&batch).0;
 
         let (outcome, delta) = apply_command_in_tx(&tx, &mut next_meta, cmd)?;
-        let outbox_events = delta.outbox_events.clone();
+        let outbox_events = delta.ops.outbox_events.clone();
         save_raft_meta(&tx, &next_meta)?;
         tx.commit()?;
         guard.meta = next_meta;
@@ -106,7 +106,7 @@ fn apply_command_in_tx(
                 let bytes = encode(&root)?;
                 ca_tbl.insert(CA_ROOT_KEY, bytes.as_slice())?;
                 meta.revision = meta.revision.saturating_add(1);
-                delta.ca_root = Some(root);
+                delta.topology.ca_root = Some(root);
             }
             Ok((
                 ApplyOutcome::Ok {
@@ -139,7 +139,10 @@ fn apply_command_in_tx(
             )?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                join_tokens: vec![record],
+                topology: TopologySnapshotDelta {
+                    join_tokens: vec![record],
+                    ..TopologySnapshotDelta::default()
+                },
                 ..SnapshotDelta::default()
             };
             Ok((
@@ -178,7 +181,10 @@ fn apply_command_in_tx(
             )?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                join_tokens: vec![rec],
+                topology: TopologySnapshotDelta {
+                    join_tokens: vec![rec],
+                    ..TopologySnapshotDelta::default()
+                },
                 ..SnapshotDelta::default()
             };
             Ok((
@@ -264,9 +270,12 @@ fn apply_command_in_tx(
             )?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                ca_root: Some(ca),
-                join_tokens: vec![tok],
-                issued_certs_count: Some(issued_certs_count),
+                topology: TopologySnapshotDelta {
+                    ca_root: Some(ca),
+                    join_tokens: vec![tok],
+                    issued_certs_count: Some(issued_certs_count),
+                    ..TopologySnapshotDelta::default()
+                },
                 ..SnapshotDelta::default()
             };
             Ok((
@@ -309,8 +318,11 @@ fn apply_command_in_tx(
             )?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                ca_root: Some(ca),
-                issued_certs_count: Some(issued_certs_count),
+                topology: TopologySnapshotDelta {
+                    ca_root: Some(ca),
+                    issued_certs_count: Some(issued_certs_count),
+                    ..TopologySnapshotDelta::default()
+                },
                 ..SnapshotDelta::default()
             };
             Ok((
@@ -328,7 +340,10 @@ fn apply_command_in_tx(
             tbl.insert(record.group_id.as_bytes().as_slice(), bytes.as_slice())?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                replica_groups: vec![record],
+                topology: TopologySnapshotDelta {
+                    replica_groups: vec![record],
+                    ..TopologySnapshotDelta::default()
+                },
                 ..SnapshotDelta::default()
             };
             Ok((
@@ -406,7 +421,10 @@ fn apply_command_in_tx(
             )?;
             meta.revision = meta.revision.saturating_add(1);
             let delta = SnapshotDelta {
-                placements: vec![(key, placement)],
+                topology: TopologySnapshotDelta {
+                    placements: vec![(key, placement)],
+                    ..TopologySnapshotDelta::default()
+                },
                 ..SnapshotDelta::default()
             };
             Ok((

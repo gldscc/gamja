@@ -20,7 +20,8 @@ mod response;
 pub(crate) use guarded_op::{GuardedMutation, run_guarded_op};
 pub(crate) use response::{
     dispatch_optional_with_roles, dispatch_with_roles, error_json, error_response, ok_json,
-    parse_json, parse_optional_json, propose_error_response, require_roles, run_blocking,
+    ok_json_arcs, parse_json, parse_optional_json, propose_error_response, require_roles,
+    run_blocking,
 };
 
 use crate::{

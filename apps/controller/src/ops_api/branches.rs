@@ -1,8 +1,8 @@
 use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
 use crate::{
     api::{
-        error_response, ok_json, parse_json, parse_optional_json, propose_error_response,
-        require_roles, run_blocking,
+        error_response, ok_json, ok_json_arcs, parse_json, parse_optional_json,
+        propose_error_response, require_roles, run_blocking,
     },
     branch_ctrl::ControllerBranchService,
     consensus::ConsensusEngine,
@@ -54,8 +54,8 @@ pub(super) async fn handle_branch_request(
             let consensus = Arc::clone(consensus);
             run_blocking("branch list worker failed", move || {
                 let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.list_branches(body.scope.as_ref()) {
-                    Ok(branches) => ok_json(&branches),
+                match svc.list_branches_arc(body.scope.as_ref()) {
+                    Ok(branches) => ok_json_arcs(&branches),
                     Err(err) => error_response(err),
                 }
             })
@@ -75,8 +75,8 @@ pub(super) async fn handle_branch_request(
             let consensus = Arc::clone(consensus);
             run_blocking("branch get worker failed", move || {
                 let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.get_branch(&body.branch_id) {
-                    Ok(branch) => ok_json(&branch),
+                match svc.get_branch_arc(&body.branch_id) {
+                    Ok(branch) => ok_json(&*branch),
                     Err(err) => error_response(err),
                 }
             })

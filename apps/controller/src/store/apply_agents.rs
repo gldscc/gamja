@@ -97,7 +97,7 @@ pub(super) fn apply_upsert_agent(
                     let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
                     let grp_bytes = encode(&grp)?;
                     grp_tbl.insert(gid.as_bytes().as_slice(), grp_bytes.as_slice())?;
-                    delta.replica_groups.push(grp);
+                    delta.topology.replica_groups.push(grp);
                 }
             }
             None if record.role == ReplicaRole::Primary => {
@@ -137,7 +137,7 @@ pub(super) fn apply_upsert_agent(
                 let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
                 let grp_bytes = encode(&new_grp)?;
                 grp_tbl.insert(gid.as_bytes().as_slice(), grp_bytes.as_slice())?;
-                delta.replica_groups.push(new_grp);
+                delta.topology.replica_groups.push(new_grp);
             }
             None => {
                 // A Follower heartbeated before its Primary established the group:
@@ -202,7 +202,7 @@ pub(super) fn apply_upsert_agent(
         );
         let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, record.last_heartbeat_ms)?;
     }
-    delta.agents.push(*record);
+    delta.topology.agents.push(*record);
     meta.revision = meta.revision.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
@@ -225,7 +225,7 @@ pub(super) fn apply_commit_failover_update(
         let mut tbl = tx.open_table(REPLICA_GROUPS)?;
         let bytes = encode(&group)?;
         tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
-        delta.replica_groups.push(group);
+        delta.topology.replica_groups.push(group);
     }
     if !agent_updates.is_empty() {
         let mut tbl = tx.open_table(AGENTS)?;
@@ -261,11 +261,11 @@ pub(super) fn apply_commit_failover_update(
                 }
                 let bytes = encode(&rec)?;
                 tbl.insert(upd.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
-                delta.agents.push(rec);
+                delta.topology.agents.push(rec);
             }
         }
     }
-    let failover_group = delta.replica_groups.first().cloned();
+    let failover_group = delta.topology.replica_groups.first().cloned();
     let entry = if let Some(audit_input) = audit {
         if let Some(grp) = failover_group {
             let evt = CloudEvent::new(

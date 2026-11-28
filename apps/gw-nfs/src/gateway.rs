@@ -4,7 +4,7 @@
 use crate::{
     config::NfsGatewayConfig,
     projection::{ProjectionMountContext, UnifiedExports},
-    shield::{NfsQuarantineSet, sync_quarantine_from_agent},
+    shield::{QuarantineSet, sync_quarantine_from_agent},
 };
 use contracts::{files::FilesPort, security_shield::QuarantinedPrincipal};
 use model::{DatasetId, Error, Result};
@@ -28,7 +28,7 @@ pub struct NfsGatewayNode {
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
-    quarantine: Arc<NfsQuarantineSet>,
+    quarantine: Arc<QuarantineSet>,
     sync_stop: Arc<(Mutex<bool>, Condvar)>,
     sync_thread: Option<std::thread::JoinHandle<()>>,
     server: Option<nfs::RunningServer>,
@@ -76,7 +76,7 @@ impl NfsGatewayNode {
                 Ok(Arc::new(pool_for_shares.pooled_files(Some(dataset))) as Arc<dyn FilesPort>)
             }),
         )?;
-        let quarantine = Arc::new(NfsQuarantineSet::default());
+        let quarantine = Arc::new(QuarantineSet::default());
         let exports = Arc::new(UnifiedExports::new_with_quarantine(
             base_exports,
             projections,
@@ -158,7 +158,7 @@ impl NfsGatewayNode {
         self.metrics_addr
     }
 
-    pub fn quarantine_set(&self) -> &Arc<NfsQuarantineSet> {
+    pub fn quarantine_set(&self) -> &Arc<QuarantineSet> {
         &self.quarantine
     }
 

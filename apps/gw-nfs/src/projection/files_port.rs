@@ -1,6 +1,6 @@
 //! `FilesPort` adapter over `contracts::unified_view::ProjectionPort` for `gamja-gw-nfs`.
 
-use crate::shield::NfsQuarantineSet;
+use crate::shield::QuarantineSet;
 use contracts::{
     FileProperty,
     files::{
@@ -57,7 +57,7 @@ pub(super) struct ProjectionFilesPort {
     projection_id: ProjectionId,
     principal: String,
     roles: Vec<String>,
-    quarantine: Arc<NfsQuarantineSet>,
+    quarantine: Arc<QuarantineSet>,
     export_id: [u8; 16],
     dataset: u64,
     cursor_cache: Mutex<CookieCursorCache>,
@@ -69,7 +69,7 @@ impl ProjectionFilesPort {
         projection_id: ProjectionId,
         principal: String,
         roles: Vec<String>,
-        quarantine: Arc<NfsQuarantineSet>,
+        quarantine: Arc<QuarantineSet>,
     ) -> Self {
         let export_id = derive_proj_export_id(&projection_id);
         let dataset = u64::from_le_bytes([
@@ -96,7 +96,7 @@ impl ProjectionFilesPort {
 
     fn ensure_not_quarantined(&self, is_write: bool) -> FilesResult<()> {
         if self.quarantine.is_quarantined(&self.principal)
-            && (is_write || self.quarantine.blocks_reads())
+            && (is_write || self.quarantine.block_reads())
         {
             return Err(FilesError::Permission);
         }
@@ -1014,7 +1014,7 @@ mod tests {
             ProjectionId::parse("spy-proj").unwrap(),
             "alice".into(),
             Vec::new(),
-            Arc::new(NfsQuarantineSet::default()),
+            Arc::new(QuarantineSet::default()),
         );
         (spy, port)
     }

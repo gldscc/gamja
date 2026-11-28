@@ -13,6 +13,7 @@ use contracts::{
     controller::PeerRole,
 };
 use model::{Error, Result};
+use std::sync::Arc;
 use transport::pki::unix_now_ms;
 
 /// Synchronous control-plane branch catalog service implementing [`BranchPort`].
@@ -42,6 +43,25 @@ impl<'a> ControllerBranchService<'a> {
             }
             ProposeError::Other(e) => e,
         }
+    }
+
+    /// Fetch a single branch entry as a shared `Arc` without deep cloning.
+    pub(crate) fn get_branch_arc(&self, branch_id: &BranchId) -> Result<Arc<BranchRef>> {
+        self.consensus
+            .require_readable_quorum()
+            .map_err(Self::map_propose_err)?;
+        self.consensus.store().get_branch_arc(branch_id)
+    }
+
+    /// List branch entries as shared `Arc`s without deep cloning.
+    pub(crate) fn list_branches_arc(
+        &self,
+        scope: Option<&BranchScope>,
+    ) -> Result<Vec<Arc<BranchRef>>> {
+        self.consensus
+            .require_readable_quorum()
+            .map_err(Self::map_propose_err)?;
+        self.consensus.store().list_branches_arc(scope)
     }
 
     fn audit(&self, now_ms: u64, action: &str, target: &str, detail: String) -> AuditInput {
@@ -126,8 +146,8 @@ impl BranchPort for ControllerBranchService<'_> {
             .require_readable_quorum()
             .map_err(Self::map_propose_err)?;
         let store = self.consensus.store();
-        let _src = store.get_branch(&req.source_branch)?;
-        let _dst = store.get_branch(&req.target_branch)?;
+        let _src = store.get_branch_arc(&req.source_branch)?;
+        let _dst = store.get_branch_arc(&req.target_branch)?;
         Ok(Vec::new())
     }
 
@@ -137,7 +157,7 @@ impl BranchPort for ControllerBranchService<'_> {
             .require_leader()
             .map_err(Self::map_propose_err)?;
         let store = self.consensus.store();
-        let src_ref = store.get_branch(&req.source_branch)?;
+        let src_ref = store.get_branch_arc(&req.source_branch)?;
         if src_ref.status != BranchStatus::Active {
             return Err(Error::Conflict(format!(
                 "source branch '{}' is not active",
@@ -145,7 +165,7 @@ impl BranchPort for ControllerBranchService<'_> {
             )));
         }
         if !req.target_branch.is_main() {
-            let dst_ref = store.get_branch(&req.target_branch)?;
+            let dst_ref = store.get_branch_arc(&req.target_branch)?;
             if dst_ref.status != BranchStatus::Active {
                 return Err(Error::Conflict(format!(
                     "target branch '{}' is not active",

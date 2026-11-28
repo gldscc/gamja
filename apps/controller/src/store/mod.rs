@@ -210,9 +210,9 @@ impl ControllerStore {
         let mut guard = self.lock_inner()?;
         let capped = cap.clamp(1, MAX_DELTA_RING);
         let mut next = (*self.snapshot.load_full()).clone();
-        next.max_delta_ring = capped;
-        if next.delta_ring.len() > capped {
-            let ring = Arc::make_mut(&mut next.delta_ring);
+        next.topology.delta_ring.max_entries = capped;
+        if next.topology.delta_ring.entries.len() > capped {
+            let ring = Arc::make_mut(&mut next.topology.delta_ring.entries);
             while ring.len() > capped {
                 ring.pop_front();
             }
@@ -231,11 +231,11 @@ impl ControllerStore {
     }
 
     pub fn raft_meta(&self) -> RaftMeta {
-        self.snapshot.load().meta.clone()
+        self.snapshot.load().topology.meta.clone()
     }
 
     pub fn last_log_cursor(&self) -> (u64, AuthorityTerm) {
-        self.snapshot.load().last_cursor
+        self.snapshot.load().topology.last_cursor
     }
 
     pub(in crate::store) fn lock_inner(&self) -> Result<MutexGuard<'_, StoreInner>> {

@@ -11,8 +11,8 @@ pub use mutations::format_sse_stream;
 
 use crate::{
     api::{
-        dispatch_with_roles, error_json, error_response, ok_json, parse_json, parse_optional_json,
-        propose_error_response, require_roles, run_blocking,
+        dispatch_with_roles, error_json, error_response, ok_json, ok_json_arcs, parse_json,
+        parse_optional_json, propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
     ops_ctrl, ops_telemetry,
@@ -81,7 +81,7 @@ pub(crate) async fn handle_request(
                 .store()
                 .list_outbox_events(body.since_seq, body.limit)
             {
-                Ok(events) => ok_json(&events),
+                Ok(events) => ok_json_arcs(&events),
                 Err(err) => error_response(err),
             }
         }
@@ -116,7 +116,7 @@ pub(crate) async fn handle_request(
             {
                 return error_response(err);
             }
-            ok_json(&records)
+            ok_json_arcs(&records)
         }
         "/v1/events/stream" | "/v1/ctrl/events/stream" => {
             if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
@@ -167,7 +167,7 @@ pub(crate) async fn handle_request(
                 return propose_error_response(err);
             }
             match consensus.store().list_hook_dlq() {
-                Ok(entries) => ok_json(&entries),
+                Ok(entries) => ok_json_arcs(&entries),
                 Err(err) => error_response(err),
             }
         }
@@ -288,7 +288,7 @@ pub(crate) async fn handle_request(
                 return propose_error_response(err);
             }
             match consensus.store().list_tenant_quotas() {
-                Ok(quotas) => ok_json(&quotas),
+                Ok(quotas) => ok_json_arcs(&quotas),
                 Err(err) => error_response(err),
             }
         }
@@ -310,7 +310,7 @@ pub(crate) async fn handle_request(
                 return propose_error_response(err);
             }
             match consensus.store().list_ilm_policies() {
-                Ok(policies) => ok_json(&policies),
+                Ok(policies) => ok_json_arcs(&policies),
                 Err(err) => error_response(err),
             }
         }
@@ -332,7 +332,7 @@ pub(crate) async fn handle_request(
                 return propose_error_response(err);
             }
             match consensus.store().list_snapshot_schedules() {
-                Ok(schedules) => ok_json(&schedules),
+                Ok(schedules) => ok_json_arcs(&schedules),
                 Err(err) => error_response(err),
             }
         }

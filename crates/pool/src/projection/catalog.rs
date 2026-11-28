@@ -1,21 +1,22 @@
 #![forbid(unsafe_code)]
 //! O(1) Zero-Copy Projection Catalog (`\x82proj/` & `\x82proj_inode/`) backed by `volume::Store`.
 
-use super::{keys, overlay, read};
+use super::{
+    keys, overlay, read,
+    tree_builder::{build_virtual_tree, encode_tree_kv_entries},
+};
 use crate::{blob::NativeBlob, branch::BranchStore};
 use contracts::{
     BlobPort, OperationAllocator,
     branch::{BranchScope, BranchStatus, CreateBranchReq},
     frames::FrameSink,
     unified_view::{
-        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedDirPage,
-        ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort,
-        ProjectionRef, normalize_relative_path,
+        CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
+        ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRef,
     },
 };
 use model::{Error, Result};
 use std::{
-    collections::BTreeMap,
     io::Write,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -24,16 +25,6 @@ use volume::Store;
 
 const WRITE_WAIT: Duration = Duration::from_secs(2);
 const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
-const ROOT_INODE: u64 = 1;
-
-struct BuiltTree {
-    inodes: Vec<ProjectedInode>,
-    dentries: Vec<(u64, String, u64)>,
-    file_count: u64,
-    dir_count: u64,
-    total_bytes: u64,
-    next_inode: u64,
-}
 
 /// Embedded cross-protocol zero-copy unified view catalog and POSIX/range engine.
 #[derive(Clone)]
@@ -124,37 +115,7 @@ impl ProjectionStore {
             )));
         }
 
-        enum KvValue {
-            Bytes(Vec<u8>),
-            U64Be([u8; 8]),
-        }
-        impl KvValue {
-            fn as_slice(&self) -> &[u8] {
-                match self {
-                    Self::Bytes(bytes) => bytes,
-                    Self::U64Be(bytes) => bytes,
-                }
-            }
-        }
-
-        let mut kv_entries: Vec<(Vec<u8>, KvValue)> =
-            Vec::with_capacity(built.inodes.len() + built.dentries.len() + 2);
-        for inode in &built.inodes {
-            kv_entries.push((
-                keys::proj_inode_key(&spec.projection_id, inode.inode),
-                KvValue::Bytes(keys::encode_inode(inode)?),
-            ));
-        }
-        for (parent, name, child) in &built.dentries {
-            kv_entries.push((
-                keys::proj_dentry_key(&spec.projection_id, *parent, name)?,
-                KvValue::U64Be(child.to_be_bytes()),
-            ));
-        }
-        kv_entries.push((
-            keys::proj_next_inode_key(&spec.projection_id),
-            KvValue::U64Be(built.next_inode.to_be_bytes()),
-        ));
+        let kv_entries = encode_tree_kv_entries(&spec.projection_id, &built)?;
         let encoded_ref = keys::encode_projection_ref(&projection_ref)?;
 
         let max_ops = self
@@ -565,103 +526,6 @@ impl ProjectionPort for ProjectionStore {
             self.now_secs(),
         )
     }
-}
-
-fn build_virtual_tree(spec: &MountProjectionSpec, now_secs: u64) -> Result<BuiltTree> {
-    let dir_mode = if spec.mode.is_read_only() {
-        0o555
-    } else {
-        0o755
-    };
-    let file_mode = if spec.mode.is_read_only() {
-        0o444
-    } else {
-        0o644
-    };
-
-    let mut inodes = vec![ProjectedInode {
-        inode: ROOT_INODE,
-        parent_inode: ROOT_INODE,
-        name: "/".to_owned(),
-        full_path: "/".to_owned(),
-        kind: ProjectedInodeKind::Directory,
-        size_bytes: 0,
-        mode: dir_mode,
-        mtime_secs: now_secs,
-        spans: Vec::new(),
-    }];
-    let mut dentries = Vec::new();
-    let mut dir_map: BTreeMap<(u64, String), u64> = BTreeMap::new();
-    let mut next_inode = ROOT_INODE + 1;
-    let mut dir_count = 1u64;
-    let mut file_count = 0u64;
-    let mut total_bytes = 0u64;
-
-    for entry in &spec.entries {
-        let segments = normalize_relative_path(&entry.logical_path)?;
-        let mut parent = ROOT_INODE;
-        let mut path_acc = String::new();
-        for seg in &segments[..segments.len() - 1] {
-            path_acc.push('/');
-            path_acc.push_str(seg);
-            if let Some(&existing_dir) = dir_map.get(&(parent, seg.clone())) {
-                parent = existing_dir;
-                continue;
-            }
-            let dir_id = next_inode;
-            next_inode = next_inode.checked_add(1).ok_or_else(|| {
-                Error::ResourceExhausted("projected inode space exhausted".into())
-            })?;
-            dir_map.insert((parent, seg.clone()), dir_id);
-            dentries.push((parent, seg.clone(), dir_id));
-            inodes.push(ProjectedInode {
-                inode: dir_id,
-                parent_inode: parent,
-                name: seg.clone(),
-                full_path: path_acc.clone(),
-                kind: ProjectedInodeKind::Directory,
-                size_bytes: 0,
-                mode: dir_mode,
-                mtime_secs: now_secs,
-                spans: Vec::new(),
-            });
-            dir_count += 1;
-            parent = dir_id;
-        }
-
-        let file_name = &segments[segments.len() - 1];
-        path_acc.push('/');
-        path_acc.push_str(file_name);
-        let file_id = next_inode;
-        next_inode = next_inode
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("projected inode space exhausted".into()))?;
-        dentries.push((parent, file_name.clone(), file_id));
-        inodes.push(ProjectedInode {
-            inode: file_id,
-            parent_inode: parent,
-            name: file_name.clone(),
-            full_path: path_acc,
-            kind: ProjectedInodeKind::File,
-            size_bytes: entry.size_bytes,
-            mode: file_mode,
-            mtime_secs: now_secs,
-            spans: entry.chunks.clone(),
-        });
-        file_count += 1;
-        total_bytes = total_bytes
-            .checked_add(entry.size_bytes)
-            .ok_or(Error::InvalidArgument("projection total_bytes overflow"))?;
-    }
-
-    Ok(BuiltTree {
-        inodes,
-        dentries,
-        file_count,
-        dir_count,
-        total_bytes,
-        next_inode,
-    })
 }
 
 fn system_now_ms() -> u64 {

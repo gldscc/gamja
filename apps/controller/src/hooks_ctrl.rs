@@ -136,9 +136,9 @@ impl ControllerHooks {
             remove_dlq_entry(consensus, entry_id.to_owned()).await?;
         } else if record.status == HookDeliveryStatus::DeadLetter {
             let updated = HookDlqEntry {
-                entry_id: persisted.entry_id,
-                hook_id: persisted.hook_id,
-                event: persisted.event,
+                entry_id: persisted.entry_id.clone(),
+                hook_id: persisted.hook_id.clone(),
+                event: persisted.event.clone(),
                 attempts: persisted.attempts.saturating_add(record.attempt),
                 last_error: record
                     .error
@@ -152,10 +152,10 @@ impl ControllerHooks {
         Ok(record)
     }
 
-    pub async fn dispatch_outbox_records(
+    pub async fn dispatch_outbox_records<R: std::borrow::Borrow<OutboxEventRecord>>(
         &self,
         consensus: &Arc<ConsensusEngine>,
-        records: &[OutboxEventRecord],
+        records: &[R],
         target_hook_id: Option<&str>,
     ) -> Result<()> {
         if records.is_empty() {
@@ -172,6 +172,7 @@ impl ControllerHooks {
         }
 
         for rec in records {
+            let rec = rec.borrow();
             if let Some(hook_id) = target_hook_id {
                 if let Ok(report) = self.engine.send_test_event(hook_id, &rec.event).await
                     && let Some(entry) = report.dlq_entry

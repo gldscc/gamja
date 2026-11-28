@@ -3,8 +3,8 @@
 
 use crate::{
     api::{
-        ApiState, GuardedMutation, error_json, error_response, ok_json, propose_error_response,
-        run_guarded_op,
+        ApiState, GuardedMutation, error_json, error_response, ok_json, ok_json_arcs,
+        propose_error_response, run_guarded_op,
     },
     audit::AuditInput,
     ca::{self, JoinTokenRecord},
@@ -83,11 +83,11 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
     }
 
     ok_json(&EnrollReply {
-        cluster_id: ca_root.cluster_id,
+        cluster_id: ca_root.cluster_id.clone(),
         role: token_rec.role,
         node_id: req.node_id,
         serial: signed.serial,
-        ca_cert_pem: ca_root.root_cert_pem,
+        ca_cert_pem: ca_root.root_cert_pem.clone(),
         cert_pem: signed.cert_pem,
         issued_at_ms: signed.issued_at_ms,
         expires_at_ms: signed.expires_at_ms,
@@ -151,11 +151,11 @@ pub(crate) fn handle_renew(
     }
 
     ok_json(&RenewReply {
-        cluster_id: ca_root.cluster_id,
+        cluster_id: ca_root.cluster_id.clone(),
         role: peer.role,
         node_id: peer.node_id,
         serial: signed.serial,
-        ca_cert_pem: ca_root.root_cert_pem,
+        ca_cert_pem: ca_root.root_cert_pem.clone(),
         cert_pem: signed.cert_pem,
         issued_at_ms: signed.issued_at_ms,
         expires_at_ms: signed.expires_at_ms,
@@ -217,7 +217,7 @@ pub(crate) fn handle_list_tokens(state: &ApiState) -> ControllerHttpResponse {
         return propose_error_response(err);
     }
     match state.consensus.store().list_join_tokens() {
-        Ok(tokens) => ok_json(&tokens),
+        Ok(tokens) => ok_json_arcs(&tokens),
         Err(err) => error_response(err),
     }
 }

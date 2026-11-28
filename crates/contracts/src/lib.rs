@@ -22,11 +22,13 @@ pub mod ops;
 pub mod ops_auth;
 pub mod ops_telemetry;
 pub mod puts;
+pub mod quarantine;
 pub mod registry;
 pub mod replication;
 pub mod routing;
 pub mod security_shield;
 pub mod shard;
+pub mod shield;
 pub mod state;
 pub mod table;
 pub mod unified_view;
@@ -43,9 +45,13 @@ pub use branch::{
     BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
     MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
+pub use quarantine::QuarantineSet;
 pub use security_shield::{
     QUARANTINED_PRINCIPAL_MESSAGE, QuarantinedPrincipal, RANSOMWARE_SUSPECTED_EVENT_TYPE,
     RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply, WORM_LOCK_PREFIX, WormLockRecord,
+};
+pub use shield::{
+    ShieldDetector, is_precompressed_format, is_ransom_note_key, is_ransomware_extension,
 };
 pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 pub use unified_view::{

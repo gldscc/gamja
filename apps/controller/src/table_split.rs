@@ -26,7 +26,7 @@ use placement::{
     MediaClass, TierRole, default_primary_affinity,
     replication::{ReplicaTarget, plan_quorum_group},
 };
-use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 use transport::{
     ClientConfig, SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort,
     pki::{PeerPrincipal, unix_now_ms},
@@ -42,7 +42,7 @@ pub(crate) fn assign_initial_partition_group(
     store: &ControllerStore,
     now_ms: u64,
 ) -> Result<(ReplicaGroupRecord, bool)> {
-    for group in store.list_replica_groups()? {
+    for group in store.list_replica_groups_arc()? {
         if group.erasure.is_some() || group.members.len() < 2 || group.sub_quorum_fail_closed {
             continue;
         }
@@ -50,7 +50,7 @@ pub(crate) fn assign_initial_partition_group(
             && leader.node_state == NodeState::Active
             && leader.role == ReplicaRole::Primary
         {
-            return Ok((group, false));
+            return Ok(((*group).clone(), false));
         }
     }
     Ok((allocate_replica_group(store, now_ms, &[])?, true))
@@ -62,10 +62,11 @@ pub(crate) fn allocate_replica_group(
     now_ms: u64,
     prefer_exclude: &[ReplicaId],
 ) -> Result<ReplicaGroupRecord> {
-    let agents: Vec<AgentRecord> = store
-        .list_agents()?
-        .into_iter()
+    let agents: Vec<Arc<AgentRecord>> = store
+        .list_agents_arc()
+        .iter()
         .filter(|a| a.role != ReplicaRole::Follower)
+        .cloned()
         .collect();
     let all_targets = build_replica_targets(&agents);
     let healthy_nodes: BTreeSet<&str> = all_targets
@@ -394,7 +395,7 @@ fn validate_split_key(range: &PartitionRange, split_key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn build_replica_targets(agents: &[AgentRecord]) -> Vec<ReplicaTarget> {
+fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Vec<ReplicaTarget> {
     let mut seen_pools = BTreeSet::new();
     let mut out = Vec::with_capacity(agents.len());
     for agent in agents {

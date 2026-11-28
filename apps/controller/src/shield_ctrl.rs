@@ -92,7 +92,7 @@ impl<'a> ControllerShieldService<'a> {
             })
             .map_err(Self::map_propose_err)?;
         outcome.into_result()?;
-        Ok(self.consensus.store().shield_policy())
+        Ok((*self.consensus.store().shield_policy()).clone())
     }
 
     /// Seal a fail-closed immutable WORM snapshot lock across controller quorum.
@@ -151,7 +151,10 @@ impl<'a> ControllerShieldService<'a> {
             })
             .map_err(Self::map_propose_err)?;
         outcome.into_result()?;
-        self.consensus.store().get_worm_lock(&lock_id)
+        self.consensus
+            .store()
+            .get_worm_lock(&lock_id)
+            .map(|l| (*l).clone())
     }
 
     /// Record an audited human-approved restoration from a verified WORM snapshot lock.
@@ -160,7 +163,7 @@ impl<'a> ControllerShieldService<'a> {
         self.consensus
             .require_leader()
             .map_err(Self::map_propose_err)?;
-        let lock = self.consensus.store().get_worm_lock(&req.lock_id)?;
+        let lock = (*self.consensus.store().get_worm_lock(&req.lock_id)?).clone();
         let target_scope = req
             .target_scope
             .clone()
@@ -203,7 +206,7 @@ impl<'a> ControllerShieldService<'a> {
         self.consensus
             .require_leader()
             .map_err(Self::map_propose_err)?;
-        let prior = self.consensus.store().get_worm_lock(lock_id)?;
+        let prior = (*self.consensus.store().get_worm_lock(lock_id)?).clone();
         let now_ms = unix_now_ms();
         let audit = self.audit(
             now_ms,
@@ -272,13 +275,12 @@ impl<'a> ControllerShieldService<'a> {
         self.consensus
             .require_leader()
             .map_err(Self::map_propose_err)?;
-        let existing = self
+        let existing = (*self
             .consensus
             .store()
-            .list_quarantined_principals()
-            .into_iter()
-            .find(|q| q.principal_id == principal_id)
-            .ok_or(Error::NotFound)?;
+            .get_quarantined_principal(principal_id)
+            .ok_or(Error::NotFound)?)
+        .clone();
         let now_ms = unix_now_ms();
         let audit = self.audit(
             now_ms,

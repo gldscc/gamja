@@ -16,7 +16,7 @@ use contracts::{
     replication::{ErasurePolicy, ReplicaRole, quorum_size, resolve_auto_erasure_scheme},
 };
 use model::Result;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use transport::pki::{PeerPrincipal, unix_now_ms};
 
 pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorReport> {
@@ -24,7 +24,7 @@ pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorR
     let store = consensus.store();
     let meta = store.raft_meta();
     let agents = consensus.liveness().merge_agents(store.list_agents()?);
-    let groups = store.list_replica_groups()?;
+    let groups = store.list_replica_groups_arc()?;
     let dlq = store.list_hook_dlq()?;
     let mut checks = Vec::new();
 
@@ -208,7 +208,7 @@ pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<Topolog
     let store = consensus.store();
     let meta = store.raft_meta();
     let agents = consensus.liveness().merge_agents(store.list_agents()?);
-    let groups = store.list_replica_groups()?;
+    let groups = store.list_replica_groups_arc()?;
     let raw_policies = store.list_placement_policies()?;
 
     let active_set: BTreeSet<_> = agents
@@ -231,11 +231,11 @@ pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<Topolog
         .count();
 
     let policies_vec = if raw_policies.is_empty() {
-        vec![PlacementPolicyRecord {
+        vec![Arc::new(PlacementPolicyRecord {
             policy_id: "default".into(),
             erasure_policy: ErasurePolicy::Auto,
             ..PlacementPolicyRecord::default()
-        }]
+        })]
     } else {
         raw_policies
     };
@@ -312,7 +312,7 @@ pub(crate) fn build_upgrade_plan(
     let store = consensus.store();
     let gate = store.feature_gate();
     let agents = consensus.liveness().merge_agents(store.list_agents()?);
-    let groups = store.list_replica_groups()?;
+    let groups = store.list_replica_groups_arc()?;
 
     let mut versions: Vec<&str> = agents
         .iter()
@@ -379,7 +379,7 @@ pub(crate) fn build_upgrade_plan(
         target_version: target_version.to_owned(),
         can_proceed: blockers.is_empty(),
         current_min_version,
-        feature_gate: gate,
+        feature_gate: (*gate).clone(),
         node_order,
         warnings,
         blockers,
@@ -393,9 +393,9 @@ pub(crate) fn verify_and_activate_upgrade(
 ) -> std::result::Result<UpgradeVerifyReport, ProposeError> {
     let _ = consensus.require_leader()?;
     let store = consensus.store();
-    let mut gate = store.feature_gate();
+    let mut gate = (*store.feature_gate()).clone();
     let agents = consensus.liveness().merge_agents(store.list_agents()?);
-    let groups = store.list_replica_groups()?;
+    let groups = store.list_replica_groups_arc()?;
 
     let mut issues = Vec::new();
     if !consensus.has_active_quorum() {
@@ -486,7 +486,10 @@ pub(crate) fn verify_and_activate_upgrade(
     })
 }
 
-fn has_group_without_spare_quorum(agents: &[AgentRecord], groups: &[ReplicaGroupRecord]) -> bool {
+fn has_group_without_spare_quorum(
+    agents: &[AgentRecord],
+    groups: &[Arc<ReplicaGroupRecord>],
+) -> bool {
     let healthy: BTreeSet<_> = agents
         .iter()
         .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))

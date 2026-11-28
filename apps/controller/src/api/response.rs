@@ -2,6 +2,7 @@ use crate::consensus::ProposeError;
 use contracts::controller::{LeaderRedirect, PeerRole};
 use model::Error;
 use serde::{Serialize, de::DeserializeOwned};
+use std::sync::Arc;
 use transport::{ControllerHttpRequest, ControllerHttpResponse, pki::PeerPrincipal};
 
 pub(crate) fn require_roles<'a>(
@@ -89,6 +90,19 @@ pub(crate) fn ok_json<T: Serialize>(value: &T) -> ControllerHttpResponse {
         Ok(bytes) => ControllerHttpResponse::json(200, bytes),
         Err(err) => error_json(500, &format!("failed to serialize reply: {err}")),
     }
+}
+
+pub(crate) fn ok_json_arcs<T: Serialize>(items: &[Arc<T>]) -> ControllerHttpResponse {
+    struct ArcSlice<'a, T>(&'a [Arc<T>]);
+    impl<T: Serialize> Serialize for ArcSlice<'_, T> {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(Arc::as_ref))
+        }
+    }
+    ok_json(&ArcSlice(items))
 }
 
 pub(crate) fn error_json(status: u16, msg: &str) -> ControllerHttpResponse {

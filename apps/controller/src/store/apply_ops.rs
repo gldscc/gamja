@@ -3,7 +3,7 @@ use super::{
     OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS, SNAPSHOT_SCHEDULES, TENANT_QUOTAS,
     commands::{ApplyOutcome, RaftMeta, RejectedKind, StoredExternalAuthConfig, StoredHookConfig},
     decode_guard, encode,
-    snapshot::SnapshotDelta,
+    snapshot::{OpsSnapshotDelta, SecuritySnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::AUDIT_LOG;
@@ -65,7 +65,7 @@ pub(super) fn append_outbox_event_in_tx(
             let _ = tbl.remove(key.as_slice())?;
         }
     }
-    delta.outbox_events.push(record.clone());
+    delta.ops.outbox_events.push(record.clone());
     Ok(Some(record))
 }
 
@@ -128,7 +128,10 @@ pub(super) fn apply_upsert_hook(
     )?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        upsert_hooks: vec![hook],
+        ops: OpsSnapshotDelta {
+            upsert_hooks: vec![hook],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -167,7 +170,10 @@ pub(super) fn apply_delete_hook(
     )?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        delete_hooks: vec![hook_id],
+        ops: OpsSnapshotDelta {
+            delete_hooks: vec![hook_id],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -189,7 +195,10 @@ pub(super) fn apply_upsert_hook_dlq(
     tbl.insert(entry.entry_id.as_bytes(), bytes.as_slice())?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        upsert_hook_dlq: vec![entry],
+        ops: OpsSnapshotDelta {
+            upsert_hook_dlq: vec![entry],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -210,7 +219,10 @@ pub(super) fn apply_remove_hook_dlq(
     let _ = tbl.remove(entry_id.as_bytes())?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        delete_hook_dlq: vec![entry_id],
+        ops: OpsSnapshotDelta {
+            delete_hook_dlq: vec![entry_id],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -243,7 +255,10 @@ pub(super) fn apply_upsert_tenant_quota(
     drop(tbl);
 
     let mut delta = SnapshotDelta {
-        upsert_quotas: vec![quota.clone()],
+        ops: OpsSnapshotDelta {
+            upsert_quotas: vec![quota.clone()],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let sev = if quota.hard_bytes > 0 && quota.warn_at_pct >= 95 {
@@ -315,7 +330,10 @@ pub(super) fn apply_upsert_ilm_policy(
     )?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        upsert_ilm_policies: vec![policy],
+        ops: OpsSnapshotDelta {
+            upsert_ilm_policies: vec![policy],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -356,7 +374,10 @@ pub(super) fn apply_upsert_snapshot_schedule(
     )?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        upsert_snapshot_schedules: vec![schedule],
+        ops: OpsSnapshotDelta {
+            upsert_snapshot_schedules: vec![schedule],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -380,7 +401,10 @@ pub(super) fn apply_update_feature_gate(
     drop(tbl);
 
     let mut delta = SnapshotDelta {
-        feature_gate: Some(gate.clone()),
+        topology: TopologySnapshotDelta {
+            feature_gate: Some(gate.clone()),
+            ..TopologySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -437,7 +461,10 @@ pub(super) fn apply_upsert_external_auth(
     )?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        external_auth: Some(config),
+        security: SecuritySnapshotDelta {
+            external_auth: Some(config),
+            ..SecuritySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -479,7 +506,10 @@ pub(super) fn apply_rotate_scim_token(
     )?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
-        external_auth: Some(config),
+        security: SecuritySnapshotDelta {
+            external_auth: Some(config),
+            ..SecuritySnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     Ok((
@@ -518,7 +548,10 @@ pub(super) fn apply_set_scrub_iops(
     drop(tbl);
 
     let mut delta = SnapshotDelta {
-        upsert_scrub_iops: vec![config.clone()],
+        ops: OpsSnapshotDelta {
+            upsert_scrub_iops: vec![config.clone()],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(
@@ -582,7 +615,10 @@ pub(super) fn apply_set_rebalance_throttle(
     drop(tbl);
 
     let mut delta = SnapshotDelta {
-        upsert_rebalance_throttles: vec![config.clone()],
+        ops: OpsSnapshotDelta {
+            upsert_rebalance_throttles: vec![config.clone()],
+            ..OpsSnapshotDelta::default()
+        },
         ..SnapshotDelta::default()
     };
     let evt = CloudEvent::new(

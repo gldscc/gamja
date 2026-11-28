@@ -23,26 +23,28 @@ use std::{
 use transport::control::Placement;
 
 impl ControllerStore {
-    pub fn get_ca_root(&self) -> Result<Option<CaRootRecord>> {
-        Ok(self.snapshot.load().ca_root.as_deref().cloned())
+    pub fn get_ca_root(&self) -> Result<Option<Arc<CaRootRecord>>> {
+        Ok(self.snapshot.load().topology.ca_root.clone())
     }
 
-    pub fn get_join_token(&self, token_id: &[u8; 16]) -> Result<Option<JoinTokenRecord>> {
+    pub fn get_join_token(&self, token_id: &[u8; 16]) -> Result<Option<Arc<JoinTokenRecord>>> {
         Ok(self
             .snapshot
             .load()
+            .topology
             .join_tokens
             .get(token_id)
-            .map(|r| (**r).clone()))
+            .cloned())
     }
 
-    pub fn list_join_tokens(&self) -> Result<Vec<JoinTokenSummary>> {
+    pub fn list_join_tokens(&self) -> Result<Vec<Arc<JoinTokenSummary>>> {
         Ok(self
             .snapshot
             .load()
+            .topology
             .join_token_summaries
             .iter()
-            .map(|s| (**s).clone())
+            .cloned()
             .collect())
     }
 
@@ -50,49 +52,72 @@ impl ControllerStore {
         Ok(self
             .snapshot
             .load()
+            .topology
             .agents_sorted
             .iter()
             .map(|a| (**a).clone())
             .collect())
     }
 
-    pub fn find_agent_by_node_id(&self, node_id: &str) -> Result<Option<AgentRecord>> {
-        let snap = self.snapshot.load();
-        Ok(snap
-            .agents_by_node
-            .get(node_id)
-            .and_then(|rid| snap.agents_by_replica.get(rid))
-            .map(|a| (**a).clone()))
+    pub fn list_agents_arc(&self) -> Arc<Vec<Arc<AgentRecord>>> {
+        Arc::clone(&self.snapshot.load().topology.agents_sorted)
     }
 
-    pub fn find_agent_by_replica_id(&self, replica_id: ReplicaId) -> Result<Option<AgentRecord>> {
+    pub fn find_agent_by_node_id(&self, node_id: &str) -> Result<Option<Arc<AgentRecord>>> {
+        let snap = self.snapshot.load();
+        Ok(snap
+            .topology
+            .agents_by_node
+            .get(node_id)
+            .and_then(|rid| snap.topology.agents_by_replica.get(rid))
+            .cloned())
+    }
+
+    pub fn find_agent_by_replica_id(
+        &self,
+        replica_id: ReplicaId,
+    ) -> Result<Option<Arc<AgentRecord>>> {
         Ok(self
             .snapshot
             .load()
+            .topology
             .agents_by_replica
             .get(&replica_id)
-            .map(|a| (**a).clone()))
+            .cloned())
     }
 
     pub fn find_replica_group(
         &self,
         group_id: ReplicaGroupId,
-    ) -> Result<Option<ReplicaGroupRecord>> {
+    ) -> Result<Option<Arc<ReplicaGroupRecord>>> {
         Ok(self
             .snapshot
             .load()
+            .topology
             .replica_groups
             .get(&group_id)
-            .map(|g| (**g).clone()))
+            .cloned())
     }
 
     pub fn list_replica_groups(&self) -> Result<Vec<ReplicaGroupRecord>> {
         Ok(self
             .snapshot
             .load()
+            .topology
             .replica_groups
             .values()
             .map(|g| (**g).clone())
+            .collect())
+    }
+
+    pub fn list_replica_groups_arc(&self) -> Result<Vec<Arc<ReplicaGroupRecord>>> {
+        Ok(self
+            .snapshot
+            .load()
+            .topology
+            .replica_groups
+            .values()
+            .cloned()
             .collect())
     }
 
@@ -101,30 +126,34 @@ impl ControllerStore {
         gateway_pool: [u8; 16],
         dataset: u64,
         shard: u32,
-    ) -> Result<Option<Placement>> {
+    ) -> Result<Option<Arc<Placement>>> {
         let key = placement_key_parts(gateway_pool, dataset, shard);
-        Ok(self
-            .snapshot
-            .load()
-            .placements
-            .get(&key)
-            .map(|p| (**p).clone()))
+        Ok(self.snapshot.load().topology.placements.get(&key).cloned())
     }
 
-    pub fn list_placements(&self) -> Result<Vec<Placement>> {
+    pub fn list_placements(&self) -> Result<Vec<Arc<Placement>>> {
         Ok(self
             .snapshot
             .load()
+            .topology
             .placements
             .values()
-            .map(|p| (**p).clone())
+            .cloned()
             .collect())
     }
 
     pub fn authorize_placement(&self, placement: &Placement) -> Result<()> {
         placement.validate()?;
         let key = placement_key(placement);
-        if self.snapshot.load().placements.get(&key).map(Arc::as_ref) != Some(placement) {
+        if self
+            .snapshot
+            .load()
+            .topology
+            .placements
+            .get(&key)
+            .map(Arc::as_ref)
+            != Some(placement)
+        {
             return Err(Error::Conflict(
                 "controller has no matching approved placement".into(),
             ));
@@ -155,34 +184,43 @@ impl ControllerStore {
     pub fn token_and_cert_counts(&self, now_ms: u64) -> Result<(usize, usize)> {
         let snap = self.snapshot.load();
         let active_tokens = snap
+            .topology
             .join_tokens
             .values()
             .filter(|rec| rec.is_active(now_ms))
             .count();
-        Ok((active_tokens, snap.issued_certs_count))
+        Ok((active_tokens, snap.topology.issued_certs_count))
     }
 
-    /// Wait-free snapshot clone of the full `TableCatalog`.
-    pub fn table_catalog(&self) -> TableCatalog {
-        (*self.snapshot.load().table_catalog).clone()
+    /// Wait-free `Arc` handle to the full `TableCatalog`.
+    pub fn table_catalog(&self) -> Arc<TableCatalog> {
+        Arc::clone(&self.snapshot.load().catalog.table_catalog)
     }
 
-    /// Wait-free snapshot clone of the full `PartitionDirectory`.
-    pub fn partition_directory(&self) -> PartitionDirectory {
-        (*self.snapshot.load().partition_directory).clone()
+    /// Wait-free `Arc` handle to the full `PartitionDirectory`.
+    pub fn partition_directory(&self) -> Arc<PartitionDirectory> {
+        Arc::clone(&self.snapshot.load().catalog.partition_directory)
     }
 
     pub fn get_table_by_name(&self, name: &str) -> Result<Option<TableSchema>> {
-        Ok(self.snapshot.load().table_catalog.tables.get(name).cloned())
+        Ok(self
+            .snapshot
+            .load()
+            .catalog
+            .table_catalog
+            .tables
+            .get(name)
+            .cloned())
     }
 
     pub fn get_table_by_id(&self, table_id: TableId) -> Result<Option<TableSchema>> {
         let snap = self.snapshot.load();
         Ok(snap
+            .catalog
             .table_catalog
             .table_ids
             .get(&table_id)
-            .and_then(|name| snap.table_catalog.tables.get(name))
+            .and_then(|name| snap.catalog.table_catalog.tables.get(name))
             .cloned())
     }
 
@@ -190,6 +228,7 @@ impl ControllerStore {
         Ok(self
             .snapshot
             .load()
+            .catalog
             .table_catalog
             .tables
             .values()
@@ -204,6 +243,7 @@ impl ControllerStore {
     ) -> Result<(Vec<TableSchema>, bool)> {
         let snap = self.snapshot.load();
         let mut iter = snap
+            .catalog
             .table_catalog
             .tables
             .values()
@@ -220,6 +260,7 @@ impl ControllerStore {
         Ok(self
             .snapshot
             .load()
+            .catalog
             .partition_directory
             .partitions
             .get(&table_id)
@@ -230,6 +271,7 @@ impl ControllerStore {
         Ok(self
             .snapshot
             .load()
+            .catalog
             .partition_directory
             .partitions
             .values()
@@ -240,13 +282,15 @@ impl ControllerStore {
     pub fn allocate_table_id(&self) -> TableId {
         let snap = self.snapshot.load();
         let max_existing = snap
+            .catalog
             .table_catalog
             .table_ids
             .keys()
             .next_back()
             .map_or(0, |id| id.get());
         TableId(
-            snap.meta
+            snap.topology
+                .meta
                 .next_table_id
                 .max(max_existing.saturating_add(1))
                 .max(1),
@@ -256,6 +300,7 @@ impl ControllerStore {
     pub fn allocate_partition_id(&self) -> PartitionId {
         let snap = self.snapshot.load();
         let max_existing = snap
+            .catalog
             .partition_directory
             .partitions
             .values()
@@ -263,7 +308,8 @@ impl ControllerStore {
             .max()
             .unwrap_or(0);
         PartitionId(
-            snap.meta
+            snap.topology
+                .meta
                 .next_partition_id
                 .max(max_existing.saturating_add(1))
                 .max(1),
@@ -278,7 +324,7 @@ impl ControllerStore {
                 Error::OutcomeUnknown("failed to generate random replica group ID".into())
             })?;
             let id = ReplicaGroupId(bytes);
-            if bytes != [0u8; 16] && !snap.replica_groups.contains_key(&id) {
+            if bytes != [0u8; 16] && !snap.topology.replica_groups.contains_key(&id) {
                 return Ok(id);
             }
         }
@@ -287,22 +333,27 @@ impl ControllerStore {
         ))
     }
 
-    pub fn get_placement_policy(&self, policy_id: &str) -> Result<Option<PlacementPolicyRecord>> {
+    pub fn get_placement_policy(
+        &self,
+        policy_id: &str,
+    ) -> Result<Option<Arc<PlacementPolicyRecord>>> {
         Ok(self
             .snapshot
             .load()
+            .topology
             .placement_policies
             .get(policy_id)
-            .map(|p| (**p).clone()))
+            .cloned())
     }
 
-    pub fn list_placement_policies(&self) -> Result<Vec<PlacementPolicyRecord>> {
+    pub fn list_placement_policies(&self) -> Result<Vec<Arc<PlacementPolicyRecord>>> {
         Ok(self
             .snapshot
             .load()
+            .topology
             .placement_policies
             .values()
-            .map(|p| (**p).clone())
+            .cloned()
             .collect())
     }
 
@@ -315,8 +366,8 @@ impl ControllerStore {
         merged_agents: &[AgentRecord],
     ) -> (u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>) {
         let snap = self.snapshot.load();
-        let current_rev = snap.meta.revision;
-        let epoch = snap.meta.cluster_epoch.max(1);
+        let current_rev = snap.topology.meta.revision;
+        let epoch = snap.topology.meta.cluster_epoch.max(1);
 
         if since_revision >= current_rev {
             let empty_delta = TopologyDelta {
@@ -328,7 +379,12 @@ impl ControllerStore {
             return (current_rev, epoch, Some(empty_delta), None);
         }
 
-        let oldest_from = snap.delta_ring.front().map(|d| d.from_revision);
+        let oldest_from = snap
+            .topology
+            .delta_ring
+            .entries
+            .front()
+            .map(|d| d.from_revision);
         let ring_covers = since_revision > 0 && oldest_from.is_some_and(|f| since_revision >= f);
 
         if ring_covers {
@@ -345,7 +401,7 @@ impl ControllerStore {
             let merged_map: BTreeMap<ReplicaId, &AgentRecord> =
                 merged_agents.iter().map(|a| (a.replica_id, a)).collect();
 
-            for d in snap.delta_ring.iter() {
+            for d in snap.topology.delta_ring.entries.iter() {
                 if d.to_revision <= since_revision {
                     continue;
                 }

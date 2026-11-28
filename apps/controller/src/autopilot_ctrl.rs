@@ -26,7 +26,7 @@ use model::{Error, Result};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -468,7 +468,7 @@ pub(crate) fn handle_get_placement_policy(
     }
     let id = req.policy_id.as_deref().unwrap_or("default");
     match consensus.store().get_placement_policy(id) {
-        Ok(Some(policy)) => ok_json(&policy),
+        Ok(Some(policy)) => ok_json(&*policy),
         Ok(None) if id == "default" => ok_json(&PlacementPolicyRecord {
             policy_id: "default".into(),
             erasure_policy: ErasurePolicy::Auto,
@@ -489,7 +489,7 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
         Ok(a) => consensus.liveness().merge_agents(a),
         Err(err) => return error_response(err),
     };
-    let groups = match store.list_replica_groups() {
+    let groups = match store.list_replica_groups_arc() {
         Ok(g) => g,
         Err(err) => return error_response(err),
     };
@@ -502,10 +502,12 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
         .find(|p| p.policy_id == "default")
         .or_else(|| policies.first())
         .cloned()
-        .unwrap_or_else(|| PlacementPolicyRecord {
-            policy_id: "default".into(),
-            erasure_policy: ErasurePolicy::Auto,
-            ..PlacementPolicyRecord::default()
+        .unwrap_or_else(|| {
+            Arc::new(PlacementPolicyRecord {
+                policy_id: "default".into(),
+                erasure_policy: ErasurePolicy::Auto,
+                ..PlacementPolicyRecord::default()
+            })
         });
 
     let healthy_nodes = agents
@@ -532,7 +534,7 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
         healthy_nodes,
         policy: active_policy.erasure_policy,
         resolution,
-        active_policy_id: active_policy.policy_id,
+        active_policy_id: active_policy.policy_id.clone(),
     })
 }
 
