@@ -1,178 +1,58 @@
 ---
-title: Quickstart
-description: Boot Gamja with Docker Compose, Kubernetes Helm, the gamja CLI, or the Hybrid Vector RAG table gateway.
+title: Install & Deploy
+description: Run a full 2-Zone Gamja cluster in under five minutes on Docker Compose, Kubernetes Helm, or Linux with zero external databases.
 ---
 
-Gamja never auto-formats disks or initializes PKI on startup. Every deployment starts with an explicit initialization step, followed by issuing one-time Join Tokens (`gjt1...`) so each service enrolls via ECDSA P-256 mTLS with a SPIFFE identity.
+Gamja deploys as 11 isolated Rust binaries (10 core services plus optional `gamja-autopilot`) and never auto-formats disks or generates unverified PKI on startup. Every deployment starts with an explicit initialization step followed by single-use Join Tokens so each service enrolls over ECDSA P-256 mTLS with a SPIFFE identity.
 
-## 1. Docker Compose (2-Zone MSA)
+## How it works
 
-From `deploy/docker/`, prepare environment settings and an initial admin password file (`secrets/` must be `0700`, and the password file `0444` so container UID `10001` can read it):
+Traffic is strictly separated into two network zones. Client applications reach only stateless Zone 1 gateways (`gamja-public`), while Raft metadata consensus, per-NVMe storage replication, metrics, and optional Decision AI remain isolated inside private Zone 2 (`gamja-internal`).
 
-```sh
-cd deploy/docker
-cp .env.example .env
-install -d -m 0700 secrets
-openssl rand -base64 32 > secrets/admin-password
-chmod 0444 secrets/admin-password
+<ZoneTopologyDiagram />
 
-# Build the MSA images and run one-off explicit initializers (`network_mode: none`)
-docker compose --env-file .env build
-docker compose --env-file .env --profile init run --rm init-storage
-docker compose --env-file .env --profile init run --rm init-controller
-```
+- **Stateless rolling restarts:** Gateways (`gamja-gw-*`) and `gamja-console` hold zero disk state and drain cleanly on `SIGTERM` (`GAMJA_DRAIN_TIMEOUT_SECS=30`) without interrupting `gamja-agent` block I/O or NFS leases.
+- **Optional profiles & topologies:** Enable protocol gateways selectively (`--profile nfs`, `--profile registry`, `--profile webdav`, `--profile table`), run a 3-node HA quorum lab (`compose.ha.yaml`), test controller-free single-node dev (`compose.direct.yaml`), or attach isolated Decision AI (`compose.autopilot.yaml`).
+- **Cgroup-aware memory ceilings:** On Kubernetes, `gamja-agent` reads the Pod cgroup `memory.max` automatically to size its store budget (65% of effective limit, 20 MiB floor) and elastic S3-FIFO page cache.
 
-Start `gamja-controller` (`:7443` inside `gamja-internal`) and issue single-use Join Tokens for `gamja-agent`, `gamja-console`, and `gamja-gw-s3`:
+## Setup & usage
 
-```sh
-docker compose --env-file .env up -d gamja-controller
+Select your deployment target below, then validate readiness on `:9090/readyz` and open the Web Console at `https://localhost/console/`.
 
-docker compose --env-file .env exec gamja-controller \
-  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki agent gamja-agent-1 900 1
+<InstallTabs />
 
-docker compose --env-file .env exec gamja-controller \
-  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki console gamja-console-1 900 1
-
-docker compose --env-file .env exec gamja-controller \
-  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki gateway-s3 gamja-gw-s3-1 900 1
-```
-
-Paste those tokens into `.env` (`GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_JOIN_TOKEN`, `GAMJA_GW_S3_JOIN_TOKEN`), then boot the stack and verify the Caddy HTTPS edge (`:443`):
+Export Caddy's local root CA certificate and verify the Console and S3 endpoint in Docker Compose:
 
 ```sh
-docker compose --env-file .env up -d
 docker compose --env-file .env cp gamja-proxy:/data/caddy/pki/authorities/local/root.crt ./local-ca.crt
 curl --cacert ./local-ca.crt https://localhost/console/
 ```
 
-Optional gateways run via Compose profiles (`--profile nfs`, `--profile registry`, `--profile webdav`, `--profile table`) after issuing tokens for `gateway-nfs`, `gateway-registry`, `gateway-webdav`, or `gateway-table`.
-
-- **Optional 2-Plane AI Autopilot overlay:** combine `-f compose.yaml -f compose.autopilot.yaml` to run `gamja-autopilot` (`:8082`: Plane 1 pure-Rust Native Decision AI works offline with zero keys, while Plane 2 generative Admin Pilot uses `GAMJA_AI_API_KEY` when set and falls back to native prescriptions when unset); set `GAMJA_AUTOPILOT_URL=http://gamja-autopilot:8082` on `gamja-console` to enable the Admin-only `Pilot` drawer proxy.
-- **Controller-free single-node dev:** combine `-f compose.yaml -f compose.direct.yaml` to connect gateways directly to `gamja-agent:7000` using static mTLS certs in `./secrets/direct-tls`.
-- **3-node HA quorum lab:** combine `-f compose.yaml -f compose.ha.yaml` to test `r=3 / q=2` leader election (`< 3s` failover) and `control_outage` data-plane continuity.
-
-## 2. Kubernetes Helm
-
-Gamja splits control and storage charts into separate releases:
-
-```sh
-# 1. Install 3-node quorum controller (`:7443` mTLS internal only)
-helm upgrade --install gamja-ctrl ./deploy/controller \
-  --namespace gamja-control --create-namespace \
-  --set replicas=3 \
-  --set 'networkPolicy.ingressClients[0].namespace=storage' \
-  --set 'networkPolicy.ingressClients[0].podLabels.app\.kubernetes\.io/part-of=gamja'
-
-# 2. Run one-time Filesystem PVC initialization job (no auto-format hooks)
-helm upgrade --install gamja ./deploy/helm -n storage --create-namespace \
-  -f deploy/helm/profiles/filesystem.yaml -f site.yaml \
-  --set daemon.enabled=false --set formatJob.enabled=true \
-  --set formatJob.acknowledgeDataDestruction=true --set formatJob.operationId=init01
-
-# 3. Start agent StatefulSet, console, and enabled gateways
-helm upgrade gamja ./deploy/helm -n storage --reset-values \
-  -f deploy/helm/profiles/filesystem.yaml -f site.yaml
-```
-
-For Raw Block PVCs, install `deploy/helm/charts/csi` (or set `csi.enabled=true`). Each worker node must load the `drivers/block` kernel module with Linux kTLS enabled. `autopilot.enabled` defaults to `false`; set `--set autopilot.enabled=true` to deploy `gamja-autopilot` (`:8082`) with outbound LLM egress restricted strictly to that pod.
-
-## 3. Operator CLI (`gamja`)
-
-The slim `gamja` binary talks to `gamja-controller` (`:7443`) and `gamja-agent` (`:7000`) over mTLS, and runs offline storage inspections via `gamja storage`:
+Run day-2 diagnostics and safe staged upgrades (`ClusterFeatureGate`) with `gamja`:
 
 ```sh
 gamja preflight --state-dir /var/lib/gamja/agent
 gamja doctor --state-dir /var/lib/gamja/agent
-gamja status --controller https://127.0.0.1:7443 --pki-dir /var/lib/gamja/pki
-gamja nodes
-gamja top --window 5m
 gamja diag --out /tmp/gamja-diag.tar.zst --state-dir /var/lib/gamja/agent
+gamja upgrade plan --target-version 0.2.0
+gamja upgrade verify --target-version 0.2.0
 ```
 
-Every server, agent, gateway, CSI, and autopilot daemon also exposes lock-free HTTP health and OpenMetrics endpoints on internal `:9090`:
+## Reference & guarantees
 
-```sh
-gamja probe http://127.0.0.1:9090/readyz
-gamja ask "Why is node-2 reporting slow writes?" --autopilot-url http://127.0.0.1:8082
-```
+| Service / Component | Zone | Default Port | Role & Routing |
+| --- | --- | --- | --- |
+| TLS Edge Proxy (`Caddy` / Ingress) | Zone 1 | `:443` | Public HTTPS routing to S3, Console, Registry, WebDAV, Table |
+| Web Console (`gamja-console`) | Zone 1 | `:8080` | Admin & User UI (`/console/*`, `/auth/*`, `/sts`), zero LLM keys |
+| S3 Gateway (`gamja-gw-s3`) | Zone 1 | `:9000` | AWS SigV4 objects, multipart, conditional PUT, `x-gamja-branch` |
+| Table & Vector (`gamja-gw-table`) | Zone 1 | `:8000` | `X-Amz-Target` DynamoDB JSON 1.0, `/v1/vector/*`, `/v1/tables/*` |
+| NFSv4.0 Gateway (`gamja-gw-nfs`) | Zone 1 | `:2049` | TCP NFSv4.0 exports & Unified Views (`GAMJA_NFS_ALLOWED_PEERS`) |
+| OCI Registry (`gamja-gw-registry`) | Zone 1 | `:5000` | `/v2/*` Distribution v1.1.1, FastCDC dedup, `206` `Range` lazy-pull |
+| WebDAV (`gamja-gw-webdav`) | Zone 1 | `:8081` | `/dav/*` HTTP file shares and persistent WebDAV locks |
+| Controller (`gamja-controller`) | Zone 2 | `:7443` | 1- or 3-node Raft quorum, built-in ECDSA P-256 CA, BLAKE3 audit |
+| Storage Agent (`gamja-agent`) | Zone 2 | `:7000` | QUIC TLS 1.3 / TCP mTLS per-NVMe Micro-Stores, replication, LRC |
+| Decision AI (`gamja-autopilot`) | Zone 2 | `:8082` | Optional isolated AI Ops daemon (sole `GAMJA_AI_API_KEY` & LLM egress) |
+| Health & Metrics (all 10 daemons) | Zone 2 | `:9090` | Lock-free `/livez`, `/readyz`, and Prometheus `/metrics` |
 
-## 4. Hybrid Vector RAG (`gamja-gw-table` on `:8000`)
-
-With the `table` profile enabled, create a DynamoDB-compatible table with dense (`RABITQ4`), sparse (`BM25` + `PRE_TOKENIZED_SPARSE`), payload, and multi-vector (`colbert`) indexes:
-
-```sh
-curl -sS -X POST http://127.0.0.1:8000/ \
-  -H 'Content-Type: application/json' \
-  -H 'X-Amz-Target: DynamoDB_20120810.CreateTable' \
-  -d '{
-    "TableName": "rag_docs",
-    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-    "VectorIndexes": [{
-      "IndexName": "dense_idx",
-      "VectorAttribute": "emb",
-      "Dimension": 4,
-      "DistanceMetric": "COSINE",
-      "Quantization": "RABITQ4",
-      "Nlist": 16
-    }],
-    "SparseIndexes": [{
-      "IndexName": "bm25_idx",
-      "Attribute": "body",
-      "Metric": "BM25",
-      "K1Millis": 1200,
-      "BMillis": 750,
-      "Tokenizer": "UNICODE_WORD_CJK_2GRAM"
-    }],
-    "PayloadIndexes": [
-      {"IndexName": "cat_idx", "Attribute": "category", "FieldType": "KEYWORD"},
-      {"IndexName": "active_idx", "Attribute": "active", "FieldType": "BOOL"}
-    ],
-    "MultiVectorIndexes": [{
-      "IndexName": "colbert_idx",
-      "Attribute": "colbert",
-      "Dimensions": 2,
-      "DistanceMetric": "DOT",
-      "Compression": "RABITQ4"
-    }]
-  }'
-```
-
-Insert an item holding text, dense (`V`), sparse (`SV`), multi-vector (`MV`), and payload attributes atomically, then run hybrid RRF search:
-
-```sh
-curl -sS -X POST http://127.0.0.1:8000/ \
-  -H 'Content-Type: application/json' \
-  -H 'X-Amz-Target: DynamoDB_20120810.PutItem' \
-  -d '{
-    "TableName": "rag_docs",
-    "Item": {
-      "pk": {"S": "doc-1"},
-      "body": {"S": "Rust NVMe SPFresh storage engine"},
-      "emb": {"V": [0.9, 0.1, 0.0, 0.0]},
-      "sv": {"SV": [[10, 1.4], [42, 0.8]]},
-      "colbert": {"MV": [[0.9, 0.1], [0.0, 1.0]]},
-      "category": {"S": "storage"},
-      "active": {"BOOL": true}
-    }
-  }'
-
-curl -sS -X POST http://127.0.0.1:8000/v1/vector/hybrid \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "TableName": "rag_docs",
-    "DenseIndex": "dense_idx",
-    "DenseVector": [0.9, 0.1, 0.0, 0.0],
-    "SparseIndex": "bm25_idx",
-    "TextQuery": "Rust NVMe",
-    "Fusion": {"Rrf": {"k": 60}},
-    "PayloadFilter": {"And": [
-      {"Eq": {"attribute": "category", "value": "storage"}},
-      {"BoolEq": {"attribute": "active", "value": true}}
-    ]},
-    "TopK": 5,
-    "Explain": true
-  }'
-```
-
-Zero-dependency Python (`examples/rag/python/gamja_rag.py` with LangChain/LlamaIndex adapters in `adapters.py`) and TypeScript (`examples/rag/ts/gamja_rag.ts`) clients wrap these endpoints directly.
+- **Non-root container hardening:** Every container runs as UID/GID `10001:10001` with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit`, and bounded memory caps.
+- **Deployment verification:** Validate rendered Compose profiles and Helm charts offline against real binary `check-config` checks via `mise run check deploy`.

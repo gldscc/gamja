@@ -1,100 +1,73 @@
 ---
-title: Benchmarks
-description: Observed vector, KV hotpath, SIMD, placement, and transport metrics (PR #37 + PR #38 Before vs After), reproduction commands, and honest limits.
+title: "Reference: Benchmarks"
+description: Verified release-build vector, store, placement, and transport metrics on main alongside reproduction commands and honest scope limits.
 ---
 
-All metrics below were measured directly in release builds on `aarch64` (`m1pro-ci` runner hardware) with `Recall@10 = 1.0` verified against exact brute-force ground truth.
+All metrics below were measured directly in release builds on `aarch64` (`m1pro-ci` runner hardware) with `Recall@10 = 1.0` verified against exact brute-force ground truth and `~9.4 MiB` peak benchmark process RSS.
 
-## PR #38 Vector SOTA Summary (Cascade, Micro-Batch GEMM, Multi-Partition Pushdown)
+## How it works
 
-PR #38 adds three zero-recall-loss vector engine optimizations across `crates/vector`, `crates/table`, `apps/agent`, and `apps/gw-table`:
+Gamja accelerates hybrid retrieval without sacrificing exactness through three coordinated stages:
 
-1. **RaBitQ 1-bit -> 4-bit Multi-Stage Cascade + Provable Error-Bound Early-Stopping Rerank**:
-   - Stage 1 packs 1-bit sign codes (`simd::hamming_binary`) for posting lists `>= 64` entries, pruning `87.56%` of candidates (`stage1_screened=102,400 -> stage1_kept=12,743`).
-   - Stage 2 scores surviving lanes via `FastScan32`/`FastScan64`, and Stage 3 skips raw `f32` vector fetches whenever the RaBitQ4 lower distance bound exceeds the running `k`-th exact threshold (`rerank_early_stopped=283`, `7.08%`), reaching **`22,830.4 QPS`** and **`p99 = 49.8 us`** at **`Recall@10 = 1.0`**.
-2. **Micro-Batched Query Fusion (GEMV -> GEMM with `0 us` Low-Concurrency Bypass)**:
-   - `MicroBatchFusion` coalesces `2..=32` concurrent queries within a `350 us` window across shared `AlignedBlock32` posting lists (`neon::fastscan32_lut_blocks_batch4_neon` / `AVX2` / `AVX-512`), fusing **`106` batches (`3,139` queries, avg `29.61` queries/batch)** under 32-thread contention while single-query calls bypass wait immediately (`bypassed_count=100`, **`22,874.8 QPS`**, **`Recall@10 = 1.0`**).
-3. **Full Agent-Side Vector/BM25/Payload Pushdown (`GJRPC01`)**:
-   - `gamja-gw-table` dispatches multi-partition queries concurrently via `std::thread::scope` with `include_item=false`, merges partition-local top-K hits in `O(K)`, and selectively hydrates only the final `<= top_k` winners via `BatchGet`, cutting wire payload **`4,650,448 B -> 1,774,317 B` (`61.85%` reduction)** and accelerating multi-partition queries **`2,113.1 -> 4,341.4 QPS` (`2.05x`)** and **`p99 841.8 us -> 330.8 us` (`2.55x`)** at **`Recall@10 = 1.0`**.
+1. **1-bit to 4-bit RaBitQ Cascade + Provable Early-Stop Rerank:** Stage 1 packs `1`-bit sign codes for posting lists (`>= 64` entries), pruning `87.56%` of candidates (`102,400 -> 12,743`) via SIMD Hamming distance. Stage 2 scores surviving lanes with `FastScan32`/`FastScan64`, and Stage 3 skips raw `f32` vector reads whenever the `RaBitQ4` lower distance bound proves a candidate cannot enter the exact top-k (`7.08%` reranks skipped), reaching `22,830.4 QPS` and `49.8 us` p99 at `Recall@10 = 1.0`.
+2. **Micro-Batched Query Fusion:** Under high concurrency (`32` threads), `MicroBatchFusion` coalesces `2..=32` queries within a `350 us` window across shared posting blocks (`106` batches / `3,139` queries, averaging `29.61` queries/batch), while single-query calls bypass wait immediately (`0 us` overhead, `22,874.8 QPS`).
+3. **Full Shard-Side Vector/BM25 Pushdown:** Multi-partition queries dispatch in parallel with `include_item: false`, merge local top-k winners, and selectively hydrate only the final `<= top_k` records via `BatchGet`, cutting wire payload by `61.85%` (`4,650,448 B -> 1,774,317 B`) and accelerating 4-shard throughput `2.05x`.
 
-## PR #37 Hotpath Summary
+<BenchmarkCompareChart />
 
-PR #37 eliminated per-query and per-read overhead across the KV, batch I/O, table/vector, and SIMD layers:
+## Setup & usage
 
-- **`crates/volume` KV & Batch I/O**: `BranchDirectory` fixed-offset binary search + `MemoizedPage` (`OnceLock` 1-shot structural validation), `OverlayWal` `GroupCommitter` coalescing concurrent writer epochs into one contiguous WAL frame + one `sync_data`, `PrefixFilter` split-block Bloom + LCP prefix pruning (`0` false negatives), and `io_uring`/coalesced `read_physical_ranges_batch`.
-- **`crates/table` Vector & Hybrid Search**: `SpfreshIndexGeneration` (`AtomicU64` epoch check replacing per-query B+Tree directory peeks), lock-free `VecDeltaTracker` (`0 ns` clean-empty skip), dense `Vec<u32>` `RecordToDocMap` (`O(1)` doc ID mapping), and coalesced posting/raw-vector batch prefetch.
-- **`crates/vector` SIMD Kernels**: `x86_64` `AVX-512` (`F/BW/VNNI`, `FastScan64`, `dot_i8`, `f16`) -> `AVX2/F16C` -> `scalar`, plus `aarch64` NEON `dotprod` (`vdotq_s32`) and IEEE-754 `FP16` kernels.
-
-## `--vector-bench` Seeded Hybrid RAG Corpus (Before vs After)
-
-Measured via `apps/bench` (`--vector-bench --json`, `seed=1`, `queries=100`) using a deterministic seeded corpus on `TableEngine`:
-
-- **Dense & Hybrid corpus:** `2,048` documents, `dim=128`, `16` clusters, `nprobe=8`, `oversample=4`, `top_k=10`
-- **Multi-vector corpus:** `256` documents, `40` tokens/doc, `4` query tokens, `dim=64`
-- **Selective payload filter:** `16` matched documents out of `2,048` (`< 1%` selectivity)
-- **Multi-partition pushdown:** `4` `TableEngine` shards (`2,048` docs, `1 KiB` payload/doc)
-
-| Workload | Before (`p37_vec_baseline`) | After (PR #38) | Speedup / Reduction | Recall@10 |
-| --- | ---: | ---: | ---: | ---: |
-| Dense `SPFresh + FWHT + RaBitQ4 + FastScan32` | `7,890` / `110.1 us` / `304.0 us` | `17,195` / `46.0 us` / `179.9 us` | `2.39x` p50 (`2.18x` QPS) | `1.0` |
-| Dense Cascade + Early-Stop (`cascade_early_stopping`) | `7,890` / `110.1 us` / `304.0 us` | `22,830` / `42.7 us` / `49.8 us` | `6.10x` p99 (`87.56%` S1 pruned, `7.08%` rerank stopped) | `1.0` |
-| Hybrid Dense + BM25 `Block-Max WAND` (`RRF k=60`) | `1,278` / `740.4 us` / `1,228.1 us` | `5,983` / `163.5 us` / `242.9 us` | `4.53x` p50 (`5.06x` p99, `4.68x` QPS) | `1.0` |
-| `TableEngine` Payload Pre-Filter (`< 1%`, `include_item: false`) | `9,242` / `104.2 us` / `173.6 us` | `42,438` / `23.3 us` / `25.0 us` | `4.47x` p50 (`6.94x` p99, `4.59x` QPS) | `1.0` |
-| Multi-Vector `MaxSim` (`ExactF32`) | `5,786` / `160.3 us` / `361.0 us` | `5,632` / `176.8 us` / `220.3 us` | `1.64x` p99 | `1.0` |
-| Multi-Vector `MaxSim` (`RaBitQ4`) | `7,513` / `120.5 us` / `288.8 us` | `9,861` / `98.7 us` / `162.0 us` | `1.31x` QPS (`1.78x` p99) | `1.0` |
-| Micro-Batch GEMM (`32T x 100q`, `MicroBatchFusion`) | Serial `22,875` QPS (`bypassed=100`) | `13,517` QPS (`106` batches / `3,139` fused) | `29.61` avg queries/batch | `1.0` |
-| Multi-Partition Pushdown (`4` shards, `include_item=true`) | `2,113` QPS / `841.8 us` p99 (`4,650,448 B`) | `4,341` QPS / `330.8 us` p99 (`1,774,317 B`) | `2.05x` QPS, `2.55x` p99, `61.85%` fewer bytes | `1.0` |
-
-Microbenchmark baselines on the same corpus: `PreFilterExact` (`2,222,222 QPS`, `p99=458 ns`) vs `PostFilterIvfBitmap` (`24,201 QPS`, `p99=86.5 us`).
-
-## `--kv-bench` Store Hotpaths (`volume::Store`)
-
-Measured via `apps/bench` (`--kv-bench --json`, `seed=1`) over a fresh sparse `volume::Store` image:
-
-| Phase | Observed Result | p50 Latency | p99 Latency | Notes |
-| --- | ---: | ---: | ---: | --- |
-| KV Point Reads (`200` keys) | `466,789.1 QPS` | `1,292 ns` | `13,333 ns` | `BranchDirectory` + `MemoizedPage` |
-| Negative Lookups (`PrefixFilter`) | `6,122,386.5 QPS` | `125 ns` | `125 ns` | `0` false positives, `0` page reads |
-| `OverlayWal` Group Commit (`4T x 100 ops`) | `526.91 ops/s` | `7.96 ms` | `9.06 ms` | `400` durable ops, `600` reopen-verified keys, `0` errors |
-
-## SIMD, Placement, and Transport Microbenchmarks
-
-| Component | Operation | Observed Result | Notes |
-| --- | --- | --- | --- |
-| `crates/vector` (`FastScan32`) | `dim=128` LUT scan | `64.8 ns/block` (`1.31x` vs scalar) | Down from `74.9 ns/block` pre-Phase 17 |
-| `crates/vector` (`FastScan32`) | `dim=384` LUT scan | `289.4 ns/block` (`1.24x` vs scalar) | Down from `294.8 ns/block` pre-Phase 17 |
-| `crates/placement` (`N = 10,000` nodes) | `r=1` lookup | `101.1 – 142.1 ns` | `O(log N)` `HierarchicalTree`, 0 heap allocs |
-| `crates/placement` (`N = 10,000` nodes) | `r=3` lookup | `265.2 – 342.6 ns` | Rack/zone disjoint replica selection |
-| `crates/placement` (`N = 10,000` nodes) | `plan_quorum` | `972.1 – 1,564.3 ns` | End-to-end quorum placement plan |
-| `crates/transport` (`GJRPC01`) | `P0` preemption over `P1`/`P2` | `0.018 s` test duration | Verified wire priority preemption |
-| `crates/pool` (`MicroStore`) | 4-disk parallel write + hot add | `0.037 s` test duration | Zero cross-disk mutex contention |
-
-## Reproducing Locally
-
-Run the exact release benchmarks on your hardware (clean up temporary directories immediately after):
+Reproduce the release benchmarks locally or run the workspace CI verification and chaos fault-injection suites via `mise`:
 
 ```sh
-# 1. Seeded Vector & Hybrid RAG benchmark
+# 1. Build release benchmark binary and run Seeded Hybrid RAG & Vector suite
+mise run build
 TMPD=$(mktemp -d /tmp/gamja-vec.XXXXXX) && rmdir "$TMPD" && \
-  cargo run --offline --locked --release -p bench -- "$TMPD" --vector-bench --json
+  ./target/release/gamja-bench "$TMPD" --vector-bench --json
 rm -rf "$TMPD"
 
-# 2. KV hotpaths & OverlayWal group commit benchmark
+# 2. Run Store hotpaths & durable group commit suite
 TMPD=$(mktemp -d /tmp/gamja-kv.XXXXXX) && rmdir "$TMPD" && \
-  cargo run --offline --locked --release -p bench -- "$TMPD" --kv-bench --json
+  ./target/release/gamja-bench "$TMPD" --kv-bench --json
 rm -rf "$TMPD"
 
-# 3. FastScan32 SIMD vs scalar microbenchmark
-cargo test --offline --locked --release -p vector fastscan32_microbenchmark_simd_vs_scalar -- --nocapture
-
-# 4. 10,000-node O(log N) placement latency
-cargo test --offline --locked --release -p placement ten_thousand_node_lookup_latency_and_log_n_scaling -- --nocapture
+# 3. Run full static, DAG, durability, and deterministic chaos gates
+mise run check:all
+mise run test:fast
+mise run test:durability
+./dev/chaos/run_chaos.sh --quick --require-target
 ```
 
-For single-image `pool::Pool` storage I/O measurements (`native-pool-image`), `apps/bench` also runs deterministic write/read/range workloads (`cargo run --release -p bench -- /tmp/gamja-bench-new --capacity-bytes 1073741824 --iterations 100 --bytes 1048576 --json`). See `apps/bench/README.md` for JSON schema and bounds.
+## Reference & guarantees
 
-## Methodology and Honest Limits
+### Seeded Hybrid RAG & Vector Corpus (`Recall@10 = 1.0`)
 
-- **Synthetic seeded corpus:** `--vector-bench` uses a 2,048-document deterministic corpus (`DIM_DENSE=128`, `NUM_MV_DOCS=256`). It validates relative filter plans, zero-hydration paths, and SIMD kernels, not external recall/QPS rankings on million-scale BEIR or MS MARCO datasets.
-- **Single-host runs:** The numbers above were captured on macOS ARM64 (`release`). OS page cache is not evicted between `--vector-bench` queries, and single-image `gamja-bench` storage tests do not represent multi-host bare-metal NVMe network latency or `O_DIRECT` Raw Block CSI PVC behavior.
-- **Cross-architecture CI:** Every commit is verified on Linux ARM64 (`m1pro-ci`) across `669` fast tests and `136` real-sync durability tests (observed on `fbde16185`, re-verified on `c86d65cfb` alongside `26` `console-web` Vitest + strict CSP tests), `6` chaos scenarios (`run_chaos.sh`), and `x86_64` clippy checks.
+Measured on a deterministic seeded `TableEngine` corpus (`2,048` 128-d dense + BM25 docs across `16` clusters, `nprobe=8`, `oversample=4`, `top_k=10`; `256` 64-d multi-vector docs with `40` tokens/doc; `< 1%` selective payload filter matching `16` docs; `4`-shard pushdown with `1 KiB` payload/doc):
+
+| Workload | Before | Current `main` | Speedup / Reduction | Recall@10 |
+| --- | ---: | ---: | ---: | ---: |
+| Dense `SPFresh + FWHT + RaBitQ4 + FastScan32` | `7,890` QPS / `110.1 us` p50 / `304.0 us` p99 | `17,195` QPS / `46.0 us` p50 / `179.9 us` p99 | `2.39x` p50 (`2.18x` QPS) | `1.0` |
+| Dense Cascade + Early-Stop Rerank | `7,890` QPS / `110.1 us` p50 / `304.0 us` p99 | `22,830` QPS / `42.7 us` p50 / `49.8 us` p99 | `6.10x` p99 (`87.56%` S1 pruned) | `1.0` |
+| Hybrid Dense + BM25 `Block-Max WAND` (`RRF k=60`) | `1,278` QPS / `740.4 us` p50 / `1,228.1 us` p99 | `5,983` QPS / `163.5 us` p50 / `242.9 us` p99 | `4.53x` p50 (`5.06x` p99) | `1.0` |
+| Selective Payload Pre-Filter (`< 1%`, `include_item: false`) | `9,242` QPS / `104.2 us` p50 / `173.6 us` p99 | `42,438` QPS / `23.3 us` p50 / `25.0 us` p99 | `4.47x` p50 (`6.94x` p99) | `1.0` |
+| Multi-Vector `MaxSim` (`ExactF32`) | `5,786` QPS / `160.3 us` p50 / `361.0 us` p99 | `5,632` QPS / `176.8 us` p50 / `220.3 us` p99 | `1.64x` p99 | `1.0` |
+| Multi-Vector `MaxSim` (`RaBitQ4`) | `7,513` QPS / `120.5 us` p50 / `288.8 us` p99 | `9,861` QPS / `98.7 us` p50 / `162.0 us` p99 | `1.31x` QPS (`1.78x` p99) | `1.0` |
+| Micro-Batch GEMM (`32T x 100q`) | Serial `22,875` QPS (`0 us` bypass) | `13,517` QPS (`106` batches / `3,139` fused) | `29.61` avg queries/batch | `1.0` |
+| Multi-Partition Pushdown (`4` shards, `include_item=true`) | `2,113` QPS / `841.8 us` p99 (`4,650,448 B`) | `4,341` QPS / `330.8 us` p99 (`1,774,317 B`) | `2.05x` QPS (`-61.85%` wire bytes) | `1.0` |
+
+### Store, Placement, SIMD & Transport Baselines
+
+| Component | Operation | Observed Result | Notes |
+| --- | --- | ---: | --- |
+| Storage Core | Point reads (`200` keys) | `466,789.1 QPS` (`1,292 ns` p50 / `13,333 ns` p99) | Cached B+Tree page lookup |
+| Durable WAL | Group commit (`4T x 100` ops) | `526.91 ops/s` (`7.96 ms` p50 / `9.06 ms` p99) | `400` durable ops, `600` reopen-verified keys, `0` errors |
+| Vector SIMD (`FastScan32`) | `dim=128` / `dim=384` LUT scan | `64.8 ns/block` / `289.4 ns/block` | `1.31x` / `1.24x` vs scalar (`AVX-512`/`AVX2`/`NEON`) |
+| Placement (`N = 10,000` nodes) | `r=1` / `r=3` / `plan_quorum` | `101.1-142.1 ns` / `265.2-342.6 ns` / `972.1-1,564.3 ns` | `O(log N)` hierarchical tree, `0` heap allocs |
+| Data Plane QoS | `P0` preemption over `P1`/`P2` | `0.018 s` test duration | Verified wire priority preemption |
+| Multi-Disk Pool | 4-disk parallel write + hot add | `0.037 s` test duration | Zero cross-disk mutex contention |
+
+### Methodology & Honest Scope Limits
+
+- **Synthetic seeded corpus:** Vector benchmarks evaluate a deterministic `2,048`-document corpus to validate filter plans, zero-hydration paths, and SIMD kernels rather than external million-scale BEIR or MS MARCO rankings.
+- **Single-host hardware:** Numbers above reflect single-host `aarch64` release runs without OS page-cache eviction between queries; multi-host bare-metal NVMe network latency and `O_DIRECT` Raw Block CSI behavior depend on cluster hardware.
+- **Verified CI & chaos coverage:** Merged `main` is verified on Linux ARM64 (`m1pro-ci`) across `785` fast tests, `136` real-OS-sync durability tests (`GAMJA_TEST_FAST_SYNC=0`), `38` Console Vitest + strict CSP tests, and `6` deterministic `RPO=0` chaos scenarios (`leader_kill`, `network_partition_minority`, `gray_failure_nvme_slow`, `bit_rot_corrupt_shard`, `disk_full_quota_pressure`, `rolling_upgrade_under_load`).

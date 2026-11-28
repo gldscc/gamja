@@ -1,0 +1,103 @@
+---
+title: SSO, Webhooks & Ransomware
+description: Configure live OIDC/SAML/SCIM identity, signed webhook delivery, lock-free ransomware containment, and event-driven Decision AI.
+---
+
+Gamja integrates zero-restart enterprise identity, signed CloudEvents webhooks, write-path ransomware defense, and event-driven Decision AI directly into the storage plane, with every enterprise security feature included 100% Free & Open Source.
+
+## How it works
+
+Identity policies apply live without gateway restarts, while write-path compression telemetry inspects ratios already computed by the storage pipeline in `< 50 ns` with zero heap allocations. Pre-compressed media, archive, Parquet, and SafeTensors files are whitelisted so healthy workloads produce `0%` false positives.
+
+<SecurityShieldDiagram />
+
+- **Tier-1 Instant Containment (Pure Rust, Offline):** When a write burst collapses compression ratios on compressible data, a deterministic hook fires `io.gamja.security.ransomware_suspected`. Pure-Rust Decision AI freezes an immutable WORM snapshot (`WormLockStore`), quarantines the suspect principal (`403` on S3/Console/STS and `NFS4ERR_PERM` on NFSv4), and verifies post-action stability with automatic rollback on regression.
+- **Tier-2 `Tier2EvidenceDossier` & OpenRouter Auto-Approve:** High-impact operations (`RestoreWormSnapshot`, `ForceFailover`, `DrainRack`, `DecommissionNode`, `ChangeErasurePolicy`, `DeleteBucketOrVolume`, `UpgradeCommit`) assemble a scrubbed, BLAKE3-sealed `Tier2EvidenceDossier` and evaluate under `Tier2ApprovalMode`:
+  - **`auto_approve` (default):** Decision AI requests structured JSON adjudication (`Tier2AiReview` with `ReviewVerdict`) via OpenRouter. Actions meeting `>= 85%` confidence within the `12`/hour sliding `HourlyCircuitBreaker` execute automatically under audit actor `decision-ai:openrouter:<model>`.
+  - **Fail-closed Human Fallback:** Whenever air-gapped (`GAMJA_AI_API_KEY` unset), low-confidence (`< 85%`), JSON-invalid, `escalate_to_human`, or circuit-breaker-tripped, the card stays `PendingApproval` for explicit operator click.
+  - **`advisory` and `manual_only`:** `advisory` attaches an AI review while always requiring human confirmation; `manual_only` skips AI review entirely.
+
+## Setup & usage
+
+### 1. Connect live SSO and manage webhooks with DLQ replay
+
+1. **Configure SSO live:** Open the Admin Console (`:8080`, `/console/`) -> *Security -> External Auth* to register OIDC, SAML 2.0, or SCIM 2.0 sync and issue short-lived STS credentials (`/sts`) without restarting gateways.
+2. **Route signed webhooks:** Register Slack, Discord, Teams, PagerDuty, Opsgenie, or HMAC-SHA256 (`X-Gamja-Signature-256`) webhook targets and watch or replay CloudEvents:
+
+```sh
+gamja hook add \
+  --id sec-pagerduty \
+  --name "Security PagerDuty" \
+  --url https://events.pagerduty.com/v2/enqueue \
+  --preset pagerduty \
+  --min-severity warning
+
+gamja events watch --severity warning --type io.gamja.security --once
+gamja hook dlq
+gamja hook replay <entry-id>
+```
+
+### 2. Operate Ransomware Shield & fail-closed WORM snapshots
+
+```sh
+# Inspect active shield policy, quarantined principals, and WORM locks
+gamja shield status --json
+
+# Seal an immutable WORM snapshot before a high-risk operation
+gamja shield worm-seal \
+  --scope bucket:finance \
+  --snapshot-id snap-20261129 \
+  --retain-secs 86400 \
+  --reason "pre-migration retention lock" \
+  --json
+
+# Quarantine or release a principal across S3, NFSv4, Console, and STS
+gamja shield quarantine --principal svc-compromised --reason "entropy burst" --json
+gamja shield unquarantine svc-compromised --json
+
+# Restore cleanly from a verified WORM snapshot
+gamja shield worm-restore <lock_id> --scope bucket:finance --json
+```
+
+Update the live shield policy via Console Admin API (`/console/api/admin/shield/policy`):
+
+```sh
+curl -sS -X POST https://localhost/console/api/admin/shield/policy \
+  -H "Content-Type: application/json" \
+  -H "Origin: https://localhost" \
+  -d '{
+    "enabled": true,
+    "compression_ratio_floor": 0.96,
+    "min_burst_ops": 32,
+    "min_burst_bytes": 1048576,
+    "window_secs": 30,
+    "auto_worm_freeze": true,
+    "auto_quarantine_principal": true,
+    "worm_retain_secs": 86400
+  }'
+```
+
+### 3. Configure Decision AI Tier-2 mode & Admin Pilot
+
+Switch `Tier2ApprovalMode` (`auto_approve`, `advisory`, or `manual_only`) or query prescriptions and the Admin-only Pilot (`0%` idle CPU, zero user data-body reads):
+
+```sh
+curl -sS -X POST http://127.0.0.1:8082/v1/autopilot/mode \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"advisory"}'
+
+gamja ask "Summarize active Decision AI prescriptions and pending approvals" \
+  --autopilot-url http://127.0.0.1:8082
+```
+
+## Reference & guarantees
+
+| Control | Mechanism | Guarantee |
+| --- | --- | --- |
+| Live Identity | OIDC / SAML 2.0 / SCIM 2.0 + STS | Live configuration reload with zero gateway downtime and strict tenant RBAC |
+| Guarded Admin Ops | 4-Layer Console Gate | Admin RBAC, `Origin`/CSRF checks, 60s HMAC Preview/Confirm, BLAKE3 audit chain |
+| Webhooks & DLQ | CloudEvents 1.0 + Circuit Breaker | Bounded retries, `X-Gamja-Signature-256` signing, full DLQ inspection and replay |
+| Ransomware Telemetry | `< 50 ns` sliding-window counter | Whitelists `.jpg`, `.png`, `.mp4`, `.gz`, `.zst`, `.zip`, `.parquet`, `.safetensors` |
+| WORM Retention | Fail-closed pre-expiry guard | Up to `10`-year retention (`315,360,000 s`); protected from online GC until expiry |
+| Decision AI Policy | Tier-0/1 Rust + Tier-2 Mode Gate | `0%` steady-state CPU; user data-body reads forbidden at Rust type boundary |
+| Tier-2 Auto-Approve | `Tier2EvidenceDossier` + Breaker | Default `auto_approve` (`>= 85%`, `12/hr` cap); air-gapped fails closed to human |
