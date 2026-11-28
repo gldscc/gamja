@@ -1,5 +1,7 @@
 #[path = "integration/asymmetric_replication.rs"]
 mod asymmetric_replication;
+#[path = "integration/auto_rag_runtime.rs"]
+mod auto_rag_runtime;
 #[path = "integration/branch_runtime.rs"]
 mod branch_runtime;
 #[path = "integration/ops_telemetry_zeroknob.rs"]

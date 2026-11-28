@@ -6,6 +6,7 @@ pub use crate::user_storage_ops::{
     PresignObjectRequest, PresignObjectResponse, RenameFileRequest,
 };
 use crate::{
+    autorag_ops::AutoRagCatalogService,
     branch_ops::BranchCatalogService,
     encode_hex,
     http_router::user_routes::UserHttpAuth,
@@ -116,6 +117,7 @@ pub struct UserOpsService {
     pub(crate) state: Option<PooledStateClient>,
     pub(crate) branches: BranchCatalogService,
     pub(crate) projections: ProjectionCatalogService,
+    pub(crate) autorag: AutoRagCatalogService,
     pub(crate) fallback: Mutex<UserFallbackState>,
     hmac_key: Zeroizing<[u8; 32]>,
     pub(crate) endpoints: UserEndpointsResponse,
@@ -142,6 +144,7 @@ impl UserOpsService {
             .ok();
         let branch_state = ops.provider().agent_pool().pooled_state("branches").ok();
         let proj_state = ops.provider().agent_pool().pooled_state("projections").ok();
+        let autorag_state = ops.provider().agent_pool().pooled_state("autorag").ok();
         Ok(Self {
             authority,
             authority_addr,
@@ -151,6 +154,7 @@ impl UserOpsService {
             state,
             branches: BranchCatalogService::new(branch_state),
             projections: ProjectionCatalogService::new(proj_state),
+            autorag: AutoRagCatalogService::new(autorag_state),
             fallback: Mutex::new(UserFallbackState::default()),
             hmac_key: Zeroizing::new(key),
             endpoints,

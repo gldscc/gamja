@@ -73,7 +73,33 @@ impl TableRuntime {
             supervisor.register(worker);
         }
 
+        let rag_interval =
+            super::auto_rag::auto_rag_worker_interval(self.config.auto_rag_poll_interval);
+        if !rag_interval.is_zero() {
+            let lease = self
+                .engine
+                .store()
+                .reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let rt = self.clone();
+            let wake_signal = self.auto_rag.wake_signal();
+            supervisor.spawn_with_signal("gamja-tbl-rag", wake_signal, move |signal| {
+                worker_loop(signal, rag_interval, lease, || rt.auto_rag_step())
+            })?;
+        }
+
         Ok(())
+    }
+
+    /// Executes one bounded P2 Auto-RAG outbox consumer pass under `io::Class::Background`.
+    pub fn auto_rag_step(&self) -> Result<usize> {
+        if self.can_mutate().is_err() {
+            return Ok(0);
+        }
+        let processed = self.auto_rag.step_once(self.config.auto_rag_batch_limit)?;
+        if processed > 0 {
+            self.metrics.refresh_inventory(&self.engine);
+        }
+        Ok(processed)
     }
 
     /// Executes one bounded `TtlReaper` pass across all tables with TTL enabled.

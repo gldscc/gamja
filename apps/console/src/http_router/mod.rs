@@ -6,6 +6,7 @@
 //! admin session, and CSRF checks as `auth::Authority`, while forwarding all other routes
 //! cleanly to the internal `Authority` loopback listener.
 
+mod autorag_routes;
 mod branch_routes;
 mod codec;
 mod events_hooks;
@@ -252,7 +253,9 @@ impl RouterState {
             ) || path == "/console/api/admin/branches"
                 || path.starts_with("/console/api/admin/branches/")
                 || path == "/console/api/admin/projections"
-                || path.starts_with("/console/api/admin/projections/"))
+                || path.starts_with("/console/api/admin/projections/")
+                || path == "/console/api/admin/autorag"
+                || path.starts_with("/console/api/admin/autorag/"))
         {
             Some(req.uri().query().unwrap_or("").to_owned())
         } else {
@@ -286,6 +289,18 @@ impl RouterState {
             || path.starts_with("/console/api/admin/projections/")
         {
             self.handle_admin_projections(
+                is_get,
+                is_post,
+                &path,
+                query.as_deref().unwrap_or(""),
+                &body_bytes,
+                &session.principal,
+            )
+            .await?
+        } else if path == "/console/api/admin/autorag"
+            || path.starts_with("/console/api/admin/autorag/")
+        {
+            self.handle_admin_autorag(
                 is_get,
                 is_post,
                 &path,
@@ -354,6 +369,8 @@ fn is_wave2_route(path: &str) -> bool {
         || path.starts_with("/console/api/admin/branches/")
         || path == "/console/api/admin/projections"
         || path.starts_with("/console/api/admin/projections/")
+        || path == "/console/api/admin/autorag"
+        || path.starts_with("/console/api/admin/autorag/")
         || path.starts_with("/console/api/admin/auth/")
         || path == "/console/api/events/stream"
         || path == "/console/api/events/outbox"

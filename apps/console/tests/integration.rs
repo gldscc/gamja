@@ -5725,6 +5725,247 @@ p, role:team-b, tables, *, team_b_*, allow
         assert_eq!(user_del_proj.status(), 200);
     }
 
+    // 5g. Wave 2 Auto-RAG APIs: Admin RBAC, CSRF/Origin, dual bucket+table ACLs, and secret masking.
+    let unauth_admin_rag = admin_client
+        .get(format!("{origin}/console/api/admin/autorag"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_admin_rag.status(), 401);
+
+    let tenant_to_admin_rag = client_a
+        .get(format!("{origin}/console/api/admin/autorag"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tenant_to_admin_rag.status(), 401);
+
+    let bad_csrf_rag = client_a
+        .post(format!("{origin}/console/api/user/autorag/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", "wrong-csrf")
+        .json(&serde_json::json!({
+            "policy_id": "rag-csrf-fail",
+            "source_bucket": "bucket-a",
+            "target_table": "team_a_rag"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf_rag.status(), 401);
+
+    let bad_origin_rag = client_a
+        .post(format!("{origin}/console/api/user/autorag/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", "https://evil.example")
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "policy_id": "rag-origin-fail",
+            "source_bucket": "bucket-a",
+            "target_table": "team_a_rag"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin_rag.status(), 401);
+
+    // Tenant A denied when source_bucket is Tenant B's bucket-b.
+    let cross_bucket_rag = client_a
+        .post(format!("{origin}/console/api/user/autorag/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "policy_id": "rag-cross-bucket",
+            "source_bucket": "bucket-b",
+            "target_table": "team_a_rag"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_bucket_rag.status(), 403);
+
+    // Tenant A denied when target_table is Tenant B's team_b_rag.
+    let cross_table_rag = client_a
+        .post(format!("{origin}/console/api/user/autorag/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "policy_id": "rag-cross-table",
+            "source_bucket": "bucket-a",
+            "target_table": "team_b_rag"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_table_rag.status(), 403);
+
+    // Tenant A creates a Hybrid Auto-RAG policy; secret api_key MUST be masked in all replies.
+    let rag_secret = "sk-tenant-a-secret-5566";
+    let user_create_rag = client_a
+        .post(format!("{origin}/console/api/user/autorag/create"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({
+            "policy_id": "rag-a-hybrid",
+            "source_bucket": "bucket-a",
+            "prefix_filter": "docs/",
+            "target_table": "team_a_rag",
+            "chunk_tokens": 512,
+            "chunk_overlap": 64,
+            "sparse_bm25": true,
+            "dense_embed": {
+                "endpoint_url": "https://api.example.com/v1/embeddings",
+                "model": "text-embedding-3-small",
+                "api_key": rag_secret,
+                "dimensions": 1536
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_create_rag.status(), 200);
+    let user_rag_txt = user_create_rag.text().await.unwrap();
+    assert!(!user_rag_txt.contains(rag_secret));
+    let user_rag_json: serde_json::Value = serde_json::from_str(&user_rag_txt).unwrap();
+    assert_eq!(user_rag_json["policy"]["policy_id"], "rag-a-hybrid");
+    assert_eq!(
+        user_rag_json["policy"]["dense_embed"]["api_key"],
+        "****5566"
+    );
+
+    // Tenant A lists its policy (masked); Tenant B lists 0 policies.
+    let list_a_rag_txt = client_a
+        .get(format!("{origin}/console/api/user/autorag"))
+        .header("Cookie", &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!list_a_rag_txt.contains(rag_secret));
+    let list_a_rag: serde_json::Value = serde_json::from_str(&list_a_rag_txt).unwrap();
+    assert_eq!(list_a_rag["policies"].as_array().unwrap().len(), 1);
+
+    let list_b_rag: serde_json::Value = client_b
+        .get(format!("{origin}/console/api/user/autorag"))
+        .header("Cookie", &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_b_rag["policies"].as_array().unwrap().len(), 0);
+
+    // Tenant B cannot read, replay DLQ, or delete Tenant A's policy (403).
+    let cross_get_rag = client_b
+        .get(format!("{origin}/console/api/user/autorag/rag-a-hybrid"))
+        .header("Cookie", &cookie_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_get_rag.status(), 403);
+
+    let cross_replay_rag = client_b
+        .post(format!(
+            "{origin}/console/api/user/autorag/rag-a-hybrid/dlq/replay"
+        ))
+        .header("Cookie", &cookie_b)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_b)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_replay_rag.status(), 403);
+
+    let cross_del_rag = client_b
+        .post(format!(
+            "{origin}/console/api/user/autorag/rag-a-hybrid/delete"
+        ))
+        .header("Cookie", &cookie_b)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_b)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_del_rag.status(), 403);
+
+    // Admin lists (masked), creates, replays DLQ, and deletes via /console/api/admin/autorag*.
+    let admin_list_rag_txt = admin_client
+        .get(format!("{origin}/console/api/admin/autorag"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!admin_list_rag_txt.contains(rag_secret));
+    let admin_list_rag: serde_json::Value = serde_json::from_str(&admin_list_rag_txt).unwrap();
+    assert_eq!(admin_list_rag["policies"].as_array().unwrap().len(), 1);
+
+    let admin_create_rag = admin_client
+        .post(format!("{origin}/console/api/admin/autorag"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "policy_id": "rag-admin-global",
+            "source_bucket": "bucket-b",
+            "target_table": "team_b_rag"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_create_rag.status(), 200);
+
+    let admin_replay_rag = admin_client
+        .post(format!(
+            "{origin}/console/api/admin/autorag/rag-admin-global/dlq/replay"
+        ))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_replay_rag.status(), 200);
+
+    let admin_del_rag = admin_client
+        .post(format!(
+            "{origin}/console/api/admin/autorag/rag-admin-global/delete"
+        ))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_del_rag.status(), 200);
+
+    let user_del_rag = client_a
+        .post(format!(
+            "{origin}/console/api/user/autorag/rag-a-hybrid/delete"
+        ))
+        .header("Cookie", &cookie_a)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_del_rag.status(), 200);
+
     idp_handle.abort();
     node.shutdown().await?;
     agent_srv.shutdown()?;

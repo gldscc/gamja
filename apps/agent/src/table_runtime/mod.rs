@@ -1,20 +1,31 @@
 //! Agent-hosted Table & Vector runtime atop `volume::Store`, Tier 1 `pool::approval::Runtime`,
 //! and Phase 7C `TaskSupervisor` background workers.
 
+mod auto_rag;
 mod branch;
 mod bridge;
 mod cold_tier;
+mod embedder;
 mod metrics;
 mod workers;
 
+pub use auto_rag::{
+    AUTO_RAG_STATE_NS, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime, AutoRagStateHandler,
+    CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
+};
 pub use branch::{BRANCH_TABLE_STATE_NS, BranchTableStateHandler};
 pub use bridge::PoolDurabilityBridge;
 pub use cold_tier::{InMemoryManifestStore, PoolColdVectorTier};
+pub use embedder::HttpChunkEmbedder;
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
 pub use workers::{GsiRecordSink, NoopGsiRecordSink};
 
 use crate::agent::ActiveMaintenanceTracker;
+use crate::catalog::Catalog;
 use contracts::{
+    ObjectService,
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply},
+    events::CloudEvent,
     replication::ReplicaGroupId,
     table::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
@@ -48,6 +59,9 @@ pub struct TableRuntimeConfig {
     pub vector_compact_interval: Duration,
     pub gsi_apply_interval: Duration,
     pub gsi_batch_limit: usize,
+    pub auto_rag_poll_interval: Duration,
+    pub auto_rag_queue_capacity: usize,
+    pub auto_rag_batch_limit: usize,
 }
 
 impl Default for TableRuntimeConfig {
@@ -60,6 +74,9 @@ impl Default for TableRuntimeConfig {
             vector_compact_interval: Duration::from_secs(10),
             gsi_apply_interval: Duration::from_secs(1),
             gsi_batch_limit: 64,
+            auto_rag_poll_interval: Duration::from_millis(50),
+            auto_rag_queue_capacity: DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
+            auto_rag_batch_limit: DEFAULT_AUTO_RAG_BATCH_LIMIT,
         }
     }
 }
@@ -74,6 +91,7 @@ pub struct TableRuntime {
     pub(crate) config: TableRuntimeConfig,
     pub(crate) gsi_sink: Arc<dyn GsiRecordSink>,
     pub(crate) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
+    pub(crate) auto_rag: Arc<AutoRagRuntime>,
 }
 
 impl TableRuntime {
@@ -110,6 +128,10 @@ impl TableRuntime {
             .with_partition_id(config.partition_id)?;
         let metrics = Arc::new(TableRuntimeMetrics::default());
         metrics.refresh_inventory(&engine);
+        let auto_rag = Arc::new(AutoRagRuntime::new(
+            engine.clone(),
+            config.auto_rag_queue_capacity,
+        ));
         Ok(Arc::new(Self {
             store,
             engine,
@@ -119,7 +141,85 @@ impl TableRuntime {
             config,
             gsi_sink,
             maintenance,
+            auto_rag,
         }))
+    }
+
+    pub fn auto_rag(&self) -> &Arc<AutoRagRuntime> {
+        &self.auto_rag
+    }
+
+    pub fn attach_auto_rag_objects(&self, catalog: Arc<Catalog>, objects: Arc<dyn ObjectService>) {
+        self.auto_rag
+            .attach_object_reader(Arc::new(CatalogAutoRagObjectReader::new(catalog, objects)));
+    }
+
+    pub fn upsert_auto_rag_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
+        self.auto_rag.upsert_policy(policy)
+    }
+
+    pub fn ensure_auto_rag_table(
+        &self,
+        table_id: TableId,
+        policy: &AutoRagPolicy,
+    ) -> Result<TableSchema> {
+        let schema = self.auto_rag.ensure_table(table_id, policy)?;
+        self.metrics.refresh_inventory(&self.engine);
+        Ok(schema)
+    }
+
+    pub fn get_auto_rag_policy(&self, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
+        self.auto_rag.get_policy(policy_id)
+    }
+
+    pub fn list_auto_rag_policies(&self) -> Result<Vec<AutoRagPolicy>> {
+        self.auto_rag.list_policies_masked()
+    }
+
+    pub fn delete_auto_rag_policy(&self, policy_id: &str) -> Result<()> {
+        self.auto_rag.delete_policy(policy_id)
+    }
+
+    pub fn auto_rag_stats(&self, policy_id: &str) -> Result<AutoRagStats> {
+        self.auto_rag.stats(policy_id)
+    }
+
+    pub fn list_auto_rag_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
+        self.auto_rag.list_dlq(policy_id)
+    }
+
+    pub fn auto_rag_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
+        self.auto_rag.status(policy_id)
+    }
+
+    pub fn replay_auto_rag_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+    ) -> Result<table::auto_rag::ReplayDlqReport> {
+        let report = self.auto_rag.replay_dlq(policy_id, limit)?;
+        self.metrics.refresh_inventory(&self.engine);
+        Ok(report)
+    }
+
+    pub fn enqueue_auto_rag_cloud_event(
+        &self,
+        event: CloudEvent,
+        payload: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        self.auto_rag.enqueue_cloud_event(event, payload)
+    }
+
+    pub fn drain_auto_rag_once(&self) -> Result<usize> {
+        let n = self.auto_rag.drain_pending()?;
+        if n > 0 {
+            self.metrics.refresh_inventory(&self.engine);
+        }
+        Ok(n)
+    }
+
+    pub fn auto_rag_queue_stats(&self) -> AutoRagQueueStats {
+        self.auto_rag.queue_stats()
     }
 
     pub fn engine(&self) -> &TableEngine {

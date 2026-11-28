@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auto_rag;
 pub mod engine;
 pub mod expr;
 pub mod keys;
@@ -12,6 +13,8 @@ pub mod workers;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_auto_rag;
 #[cfg(test)]
 mod tests_branch;
 #[cfg(test)]

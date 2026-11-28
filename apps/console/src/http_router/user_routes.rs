@@ -106,8 +106,10 @@ pub(super) fn is_user_wave25_route(path: &str) -> bool {
             | "/console/api/user/endpoints"
             | "/console/api/user/branches"
             | "/console/api/user/projections"
+            | "/console/api/user/autorag"
     ) || path.starts_with("/console/api/user/branches/")
         || path.starts_with("/console/api/user/projections/")
+        || path.starts_with("/console/api/user/autorag/")
         || path.starts_with("/console/api/user/tables/")
         || path.starts_with("/console/api/user/volumes/")
         || path.starts_with("/console/api/user/webhooks/")
@@ -272,6 +274,13 @@ impl RouterState {
                     || p.starts_with("/console/api/user/projections/") =>
             {
                 self.handle_user_projections(auth, is_get, is_post, p, query, body_bytes)
+                    .await
+            }
+            (_, _, p)
+                if p == "/console/api/user/autorag"
+                    || p.starts_with("/console/api/user/autorag/") =>
+            {
+                self.handle_user_autorag(auth, is_get, is_post, p, query, body_bytes)
                     .await
             }
             _ => Err(Error::NotFound.into()),

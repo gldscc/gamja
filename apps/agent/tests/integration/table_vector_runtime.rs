@@ -474,6 +474,8 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
             vector_compact_interval: Duration::from_millis(25),
             gsi_apply_interval: Duration::from_millis(25),
             gsi_batch_limit: 16,
+            auto_rag_poll_interval: Duration::ZERO,
+            ..TableRuntimeConfig::default()
         },
         sink.clone(),
     )?;

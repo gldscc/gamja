@@ -6,6 +6,10 @@ use super::{
         apply_advance_cluster_epoch, apply_gc_expired_state, apply_record_promotion_audit,
         apply_set_agents_state, apply_upsert_placement_policy,
     },
+    apply_autorag::{
+        apply_delete_autorag_policy, apply_record_autorag_status, apply_replay_autorag_dlq,
+        apply_upsert_autorag_policy,
+    },
     apply_branches::{apply_create_branch, apply_delete_branch, apply_merge_branch},
     apply_ops::{
         append_outbox_event_in_tx, apply_delete_hook, apply_record_outbox_event,
@@ -590,6 +594,24 @@ fn apply_command_in_tx(
         ControllerCommand::DeleteProjection { req, audit } => {
             apply_delete_projection(tx, meta, req, audit)
         }
+        ControllerCommand::UpsertAutoRagPolicy { req, now_ms, audit } => {
+            apply_upsert_autorag_policy(tx, meta, req, now_ms, audit)
+        }
+        ControllerCommand::DeleteAutoRagPolicy { policy_id, audit } => {
+            apply_delete_autorag_policy(tx, meta, policy_id, audit)
+        }
+        ControllerCommand::RecordAutoRagStatus {
+            stats,
+            upsert_dlq,
+            audit,
+        } => apply_record_autorag_status(tx, meta, stats, upsert_dlq, audit),
+        ControllerCommand::ReplayAutoRagDlq {
+            policy_id,
+            entry_id,
+            limit,
+            now_ms,
+            audit,
+        } => apply_replay_autorag_dlq(tx, meta, policy_id, entry_id, limit, now_ms, audit),
     }
 }
 

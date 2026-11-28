@@ -1,9 +1,16 @@
 //! Live stateless `gamja-gw-s3` runtime: remote `AgentPool` wiring, `:9000` S3 HTTP, `:9090` probes.
 
-use crate::config::S3GatewayConfig;
-use contracts::ObjectService;
+use crate::{
+    config::S3GatewayConfig,
+    outbox::{
+        AUTO_RAG_STATE_NS, DEFAULT_OUTBOX_CAPACITY, OutboxObjectService, OutboxSink,
+        S3OutboxEmitter, S3OutboxStatsSnapshot, StateStoreOutboxSink,
+    },
+};
+use contracts::{ObjectService, events::CloudEvent};
 use model::{DatasetId, Error, Result};
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     sync::{
         Arc,
@@ -78,6 +85,7 @@ pub struct S3GatewayNode {
     task: Option<JoinHandle<Result<()>>>,
     gateway: Option<s3::Gateway>,
     authority: Option<Arc<auth::Authority>>,
+    outbox: Arc<S3OutboxEmitter>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
 }
@@ -96,13 +104,30 @@ impl S3GatewayNode {
         let pool = bootstrap_handle.agent_pool().clone();
         let raw_objects: Arc<dyn ObjectService> =
             Arc::new(pool.pooled_objects(None, Some("user"))?);
-        let objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
-            node::Owner::new(raw_objects),
-        )));
         let s3_parts: Arc<dyn ObjectService> =
             Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
         let s3_state = Arc::new(pool.pooled_state("s3-state")?);
+        let outbox_state: Arc<dyn contracts::StateStore> =
+            Arc::new(pool.pooled_state(AUTO_RAG_STATE_NS)?);
         let catalog = Arc::new(pool.pooled_catalog());
+
+        let initial_buckets: BTreeMap<String, DatasetId> = config
+            .buckets
+            .iter()
+            .map(|(k, &v)| (k.clone(), DatasetId(v)))
+            .collect();
+        let outbox_sink: Arc<dyn OutboxSink> = Arc::new(StateStoreOutboxSink::new(outbox_state));
+        let outbox = S3OutboxEmitter::start(
+            DEFAULT_OUTBOX_CAPACITY,
+            &initial_buckets,
+            Some(catalog.clone()),
+            outbox_sink,
+        );
+        let outbox_objects: Arc<dyn ObjectService> =
+            Arc::new(OutboxObjectService::new(raw_objects, Arc::clone(&outbox)));
+        let objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
+            node::Owner::new(outbox_objects),
+        )));
 
         let authority = if config.use_identity_authority && config.static_credentials.is_empty() {
             let identity_state = Arc::new(pool.pooled_state("identity")?);
@@ -134,6 +159,7 @@ impl S3GatewayNode {
                     .entry(entry.name)
                     .or_insert(DatasetId(entry.dataset));
             }
+            outbox.seed_buckets(&s3_cfg.buckets);
         }
         s3_cfg.bucket_directory = Some(catalog.clone());
         s3_cfg.persistent_state = Some(s3::PersistentState {
@@ -218,6 +244,7 @@ impl S3GatewayNode {
             task: Some(task),
             gateway: Some(gateway),
             authority,
+            outbox,
             metrics,
             bootstrap: Some(bootstrap_handle),
         })
@@ -229,6 +256,18 @@ impl S3GatewayNode {
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics_addr
+    }
+
+    pub fn outbox(&self) -> &Arc<S3OutboxEmitter> {
+        &self.outbox
+    }
+
+    pub fn outbox_stats(&self) -> S3OutboxStatsSnapshot {
+        self.outbox.stats()
+    }
+
+    pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<CloudEvent> {
+        self.outbox.subscribe()
     }
 
     pub(crate) fn exit_future(
@@ -290,6 +329,7 @@ impl S3GatewayNode {
             capture_error(&mut failure, auth.quiesce(remaining_drain(deadline)).await);
             drop(auth);
         }
+        self.outbox.shutdown(remaining_drain(deadline)).await;
         shutdown_bootstrap_and_metrics_async(
             self.bootstrap.take(),
             self.metrics.take(),

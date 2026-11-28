@@ -39,6 +39,7 @@ All day-2 administration runs through `gamja` (supports `--output table|json|yam
 | `gamja gc <node-id> [--dry-run]` | Trigger or preview online epoch garbage collection |
 | `gamja branch <create\|list\|diff\|merge\|delete>` | Manage `O(1)` zero-copy COW branches, `as_of` time-travel, diff, and atomic merges |
 | `gamja mount <create\|list\|delete>` | Mount S3 buckets or OCI `repo:tag` layers as zero-copy POSIX/NFS unified views (`ro` or `cow`) |
+| `gamja rag <create\|list\|status\|delete>` | Manage Storage-Native Auto-RAG bucket-to-table indexing policies (`Mode 1` local BM25 or `Mode 2` dense+sparse hybrid) |
 | `gamja storage <subcommand>` | Offline `pool` & `volume` inspection, image creation, and device checks |
 
 ## CloudEvents 1.0 and Native Webhooks (`crates/hooks`)
@@ -65,6 +66,7 @@ Built-in formatters cover raw signed webhooks (`HMAC-SHA256` in `X-Gamja-Signatu
 
 - **Zero-Copy COW Branches & Time-Travel:** `gamja branch create|list|diff|merge|delete` (backed by `/v1/ctrl/ops/branches/*`, `/console/api/{admin,user}/branches*`, S3 `x-gamja-branch`/`x-gamja-as-of`, Table/Vector `BranchName`/`AsOfMs`, and Console `Data` / `Buckets` / `Tables & Vector` branch & time-travel UI) creates isolated `O(1)` branches (`< 1 ms`, `0` copied data) with `AsOfPoint::Generation`/`TimestampMs` time-travel, `O(|delta|)` diff, and 3-strategy atomic merge (`FastForward`, `SourceWins`, `FailOnConflict`).
 - **Cross-Protocol Zero-Copy Unified Views:** `gamja mount create|list|delete` (backed by `/v1/ctrl/ops/projections/*`, `/console/api/admin/projections*`, tenant-ACL-enforced `/console/api/user/projections*`, and Console `Data` / `Buckets` / `Registry` one-click Mount UI) projects S3 buckets (`s3://bucket/prefix`) and FastCDC-deduplicated OCI `repo:tag` layers (`oci://repo:tag`, supporting HTTP `206` `Range` lazy-pull) as NFSv4 `/proj/<id>` POSIX trees (`0` copied bytes, `ReadOnly` or `CowBranchOverlay` write isolation).
+- **Storage-Native Auto-RAG:** `gamja rag create|list|status|delete` (backed by `/v1/ctrl/ops/autorag/*`, `/console/api/admin/autorag*`, tenant-ACL-enforced `/console/api/user/autorag*` returning `403` on cross-tenant access, and React Console `AutoRagPanel` in `DataView` and `BucketsView`) indexes S3 objects asynchronously via `S3OutboxEmitter` (`0 ms` `PutObject` latency) + `AutoRagRuntime` (`gamja-tbl-rag` P2 worker), skipping unchanged FastCDC/BLAKE3 chunks (`skipped_unchanged_chunks`), defaulting to `$0` Zero-Egress local BM25 CJK 2-gram + Payload indexing (`Mode 1`) or optional SSRF-guarded OpenAI-compatible `/v1/embeddings` dense+sparse hybrid (`Mode 2` with zeroized bearer key & `[REDACTED]` `Debug`), with `\x82rag_dlq/` replay and atomic `DeleteObject` cleanup.
 - **Snapshots & PITR:** `gamja backup run|verify|restore|schedule` manages point-in-time recovery and manifest verification.
 - **Tenant Quotas & Backpressure:** `gamja quota list|set` configures soft (`80%` warning + ILM trigger) and hard (`95%` fail-closed write rejection) limits that isolate noisy tenants from healthy ones.
 - **Lifecycle Management:** `gamja ilm list|set` defines retention and cold-tier transition rules.

@@ -1,0 +1,176 @@
+#![forbid(unsafe_code)]
+//! Auto-RAG target table schema builder and attribute compatibility verification.
+
+use crate::engine::TableEngine;
+use contracts::{
+    auto_rag::AutoRagPolicy,
+    table::{
+        AttributeType, DistanceMetric, KeyAttribute, KeySchema, PayloadFieldType, PayloadIndexSpec,
+        ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric,
+        SparseTokenizerMode, TableId, TableName, TableSchema, VectorIndexSpec,
+    },
+};
+use model::{Error, Result};
+use std::sync::Arc;
+
+/// Build a canonical Auto-RAG target [`TableSchema`] matching `policy`.
+pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Result<TableSchema> {
+    policy.validate()?;
+    table_id.validate()?;
+
+    let mut vector_indexes = Vec::new();
+    if let Some(dense) = &policy.dense_embed {
+        vector_indexes.push(VectorIndexSpec {
+            name: policy.effective_vector_index_name().to_owned(),
+            vector_attr: "emb".to_owned(),
+            dimension: u16::try_from(dense.dimensions)
+                .map_err(|_| Error::InvalidArgument("vector dimension exceeds u16"))?,
+            metric: DistanceMetric::Cosine,
+            quantization: QuantizationKind::RaBitQ4,
+            nlist: 8,
+        });
+    }
+
+    let mut sparse_indexes = Vec::new();
+    if policy.sparse_bm25 {
+        sparse_indexes.push(SparseIndexSpec {
+            name: policy.effective_sparse_index_name().to_owned(),
+            attribute: "body".to_owned(),
+            metric: SparseMetric::Bm25 {
+                k1_millis: 1200,
+                b_millis: 750,
+            },
+            tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+        });
+    }
+
+    let payload_indexes = vec![
+        PayloadIndexSpec {
+            name: "p_bucket".to_owned(),
+            attribute: "bucket".to_owned(),
+            field_type: PayloadFieldType::Keyword,
+        },
+        PayloadIndexSpec {
+            name: "p_object_key".to_owned(),
+            attribute: "object_key".to_owned(),
+            field_type: PayloadFieldType::Keyword,
+        },
+        PayloadIndexSpec {
+            name: "p_policy_id".to_owned(),
+            attribute: "policy_id".to_owned(),
+            field_type: PayloadFieldType::Keyword,
+        },
+        PayloadIndexSpec {
+            name: "p_chunk_index".to_owned(),
+            attribute: "chunk_index".to_owned(),
+            field_type: PayloadFieldType::Numeric,
+        },
+    ];
+
+    Ok(TableSchema {
+        id: table_id,
+        name: policy.target_table.clone(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".to_owned(),
+                kind: AttributeType::String,
+            },
+            sort_key: Some(KeyAttribute {
+                name: "sk".to_owned(),
+                kind: AttributeType::String,
+            }),
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes,
+        sparse_indexes,
+        payload_indexes,
+        multi_vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: policy.created_at_ms,
+    })
+}
+
+/// Ensure `policy.target_table` exists in `engine` (creating it with `table_id` if absent).
+pub fn ensure_rag_table(
+    engine: &TableEngine,
+    table_id: TableId,
+    policy: &AutoRagPolicy,
+) -> Result<Arc<TableSchema>> {
+    let table_name = TableName::parse(&policy.target_table)?;
+    match engine.get_table_schema_by_name(&table_name) {
+        Ok(schema) => Ok(schema),
+        Err(Error::NotFound) => {
+            let schema = default_rag_table_schema(table_id, policy)?;
+            engine.create_table(&schema)?;
+            engine.get_table_schema_by_name(&table_name)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) struct ResolvedRagTableAttrs {
+    pub(crate) pk_attr: String,
+    pub(crate) sk_attr: String,
+    pub(crate) body_attr: String,
+    pub(crate) vec_attr_dim: Option<(String, usize)>,
+}
+
+pub(crate) fn resolve_table_attrs(
+    schema: &TableSchema,
+    policy: &AutoRagPolicy,
+) -> Result<ResolvedRagTableAttrs> {
+    if schema.key_schema.partition_key.kind != AttributeType::String {
+        return Err(Error::InvalidArgument(
+            "Auto-RAG target table partition key must be String",
+        ));
+    }
+    let Some(sk) = &schema.key_schema.sort_key else {
+        return Err(Error::InvalidArgument(
+            "Auto-RAG target table must have a String sort key",
+        ));
+    };
+    if sk.kind != AttributeType::String {
+        return Err(Error::InvalidArgument(
+            "Auto-RAG target table sort key must be String",
+        ));
+    }
+    let body_attr = if policy.sparse_bm25 {
+        let sparse_name = policy.effective_sparse_index_name();
+        let spec = schema
+            .sparse_indexes
+            .iter()
+            .find(|s| s.name == sparse_name)
+            .ok_or(Error::InvalidArgument(
+                "Auto-RAG target table missing configured sparse BM25 index",
+            ))?;
+        spec.attribute.clone()
+    } else {
+        "body".to_owned()
+    };
+    let vec_attr_dim = if let Some(dense) = &policy.dense_embed {
+        let vec_name = policy.effective_vector_index_name();
+        let spec = schema
+            .vector_indexes
+            .iter()
+            .find(|v| v.name == vec_name)
+            .ok_or(Error::InvalidArgument(
+                "Auto-RAG target table missing configured vector index",
+            ))?;
+        if spec.dimension as usize != dense.dimensions {
+            return Err(Error::InvalidArgument(
+                "Auto-RAG target table vector index dimension mismatches policy",
+            ));
+        }
+        Some((spec.vector_attr.clone(), dense.dimensions))
+    } else {
+        None
+    };
+    Ok(ResolvedRagTableAttrs {
+        pk_attr: schema.key_schema.partition_key.name.clone(),
+        sk_attr: sk.name.clone(),
+        body_attr,
+        vec_attr_dim,
+    })
+}

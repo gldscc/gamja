@@ -8,6 +8,7 @@ pub mod api;
 mod api_pki;
 pub mod audit;
 pub mod autopilot_ctrl;
+pub mod autorag_ctrl;
 pub mod branch_ctrl;
 pub mod ca;
 pub mod config;

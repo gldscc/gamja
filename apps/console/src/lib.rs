@@ -8,6 +8,7 @@
 pub mod admin;
 pub mod auth_ops;
 pub mod autopilot_proxy;
+pub mod autorag_ops;
 pub mod branch_ops;
 pub mod config;
 pub mod console;
@@ -19,6 +20,7 @@ pub mod registry_view;
 pub mod table_admin;
 pub mod table_view;
 pub mod uploads;
+pub mod user_autorag;
 pub mod user_branches;
 pub mod user_ops;
 pub mod user_projections;

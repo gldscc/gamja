@@ -4,6 +4,7 @@ use crate::{
 };
 use contracts::{
     agent::NodeState,
+    auto_rag::{AutoRagDlqEntry, AutoRagStats, CreateAutoRagPolicyReq},
     branch::{CreateBranchReq, DeleteBranchReq, MergeBranchReq},
     controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{
@@ -500,6 +501,36 @@ pub enum ControllerCommand {
     /// Atomically remove a zero-copy unified projection catalog entry from `OPS_STATE`.
     DeleteProjection {
         req: DeleteProjectionReq,
+        audit: AuditInput,
+    },
+    /// Atomically upsert an Auto-RAG indexing policy (and initialize stats) in `OPS_STATE`.
+    UpsertAutoRagPolicy {
+        req: CreateAutoRagPolicyReq,
+        now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Atomically remove an Auto-RAG indexing policy, its stats, and its DLQ entries from `OPS_STATE`.
+    DeleteAutoRagPolicy {
+        policy_id: String,
+        audit: AuditInput,
+    },
+    /// Atomically record Auto-RAG cumulative stats and/or pending DLQ entries in `OPS_STATE`.
+    RecordAutoRagStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stats: Option<AutoRagStats>,
+        #[serde(default)]
+        upsert_dlq: Vec<AutoRagDlqEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<AuditInput>,
+    },
+    /// Atomically replay/clear pending Auto-RAG DLQ entries in `OPS_STATE`.
+    ReplayAutoRagDlq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_id: Option<String>,
+        limit: usize,
+        now_ms: u64,
         audit: AuditInput,
     },
 }

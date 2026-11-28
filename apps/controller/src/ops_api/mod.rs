@@ -1,6 +1,7 @@
 //! HTTP/1.1 JSON-over-mTLS & SSE handlers for outbox events, hooks, DLQ, telemetry,
 //! doctor/preflight, quotas, ILM, backup schedules, topology planning, and upgrade gates.
 
+mod autorag;
 mod branches;
 mod mutations;
 mod projections;
@@ -417,6 +418,9 @@ pub(crate) async fn handle_request(
                 move |peer, _: serde_json::Value| handle_rotate_scim_token(&consensus, peer),
             )
             .await
+        }
+        p if p.starts_with("/v1/ctrl/ops/autorag/") => {
+            autorag::handle_autorag_request(consensus, p, req).await
         }
         p if p.starts_with("/v1/ctrl/ops/branches/") => {
             branches::handle_branch_request(consensus, p, req).await
