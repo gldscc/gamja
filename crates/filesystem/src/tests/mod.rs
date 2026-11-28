@@ -436,5 +436,6 @@ fn directory_symlinks_export_identity_and_recovery_backlog_validation() {
 }
 
 mod approval;
+mod projection;
 mod properties_trees;
 mod retirement;

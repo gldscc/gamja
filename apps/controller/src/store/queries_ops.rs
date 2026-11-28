@@ -6,6 +6,7 @@ use contracts::{
     branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus},
     events::{HookConfig, HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, ExternalAuthConfig, IlmPolicy, SnapshotSchedule, TenantQuota},
+    unified_view::{ProjectionId, ProjectionRef},
 };
 use model::{Error, Result};
 
@@ -188,5 +189,24 @@ impl ControllerStore {
                 .map(|(_, gen_num)| *gen_num)
                 .ok_or(Error::NotFound),
         }
+    }
+
+    pub fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef> {
+        self.snapshot
+            .load()
+            .projections
+            .get(projection_id.as_str())
+            .map(|p| (**p).clone())
+            .ok_or(Error::NotFound)
+    }
+
+    pub fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
+        Ok(self
+            .snapshot
+            .load()
+            .projections
+            .values()
+            .map(|p| (**p).clone())
+            .collect())
     }
 }

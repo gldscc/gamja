@@ -17,6 +17,7 @@ use contracts::{
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
+    unified_view::ProjectionRef,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -83,6 +84,7 @@ pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) external_auth: Arc<StoredExternalAuthConfig>,
     pub(in crate::store) branches: Arc<BTreeMap<Arc<str>, Arc<BranchRef>>>,
     pub(in crate::store) branch_timestamps: Arc<BTreeMap<u64, u64>>,
+    pub(in crate::store) projections: Arc<BTreeMap<Arc<str>, Arc<ProjectionRef>>>,
 }
 
 impl Default for ControllerReadSnapshot {
@@ -115,6 +117,7 @@ impl Default for ControllerReadSnapshot {
             external_auth: Arc::new(StoredExternalAuthConfig::default()),
             branches: Arc::new(BTreeMap::new()),
             branch_timestamps: Arc::new(BTreeMap::new()),
+            projections: Arc::new(BTreeMap::new()),
         }
     }
 }
@@ -146,6 +149,7 @@ impl PartialEq for ControllerReadSnapshot {
             && self.external_auth == other.external_auth
             && self.branches == other.branches
             && self.branch_timestamps == other.branch_timestamps
+            && self.projections == other.projections
     }
 }
 
@@ -182,6 +186,8 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) upsert_branches: Vec<BranchRef>,
     pub(in crate::store) delete_branches: Vec<String>,
     pub(in crate::store) upsert_branch_timestamps: Vec<(u64, u64)>,
+    pub(in crate::store) upsert_projections: Vec<ProjectionRef>,
+    pub(in crate::store) delete_projections: Vec<String>,
 }
 
 impl SnapshotDelta {
@@ -224,6 +230,8 @@ impl SnapshotDelta {
         self.delete_branches.extend(other.delete_branches);
         self.upsert_branch_timestamps
             .extend(other.upsert_branch_timestamps);
+        self.upsert_projections.extend(other.upsert_projections);
+        self.delete_projections.extend(other.delete_projections);
     }
 }
 
@@ -257,6 +265,7 @@ impl ControllerReadSnapshot {
             external_auth: Arc::clone(&self.external_auth),
             branches: Arc::clone(&self.branches),
             branch_timestamps: Arc::clone(&self.branch_timestamps),
+            projections: Arc::clone(&self.projections),
         }
     }
 
@@ -361,6 +370,12 @@ impl ControllerReadSnapshot {
             delta.upsert_branches,
             delta.delete_branches,
             |b| b.branch_id.as_str(),
+        );
+        apply_arc_map_delta(
+            &mut next.projections,
+            delta.upsert_projections,
+            delta.delete_projections,
+            |p| p.projection_id.as_str(),
         );
         if !delta.upsert_branch_timestamps.is_empty() {
             let ts_map = Arc::make_mut(&mut next.branch_timestamps);

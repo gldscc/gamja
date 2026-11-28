@@ -116,6 +116,10 @@ impl RegistryGatewayNode {
         self.metrics_addr
     }
 
+    pub fn gateway(&self) -> Option<&registry::Gateway> {
+        self.gateway.as_ref()
+    }
+
     pub(crate) fn exit_future(
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {

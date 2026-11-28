@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { ChevronRight, Copy, Package, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { ChevronRight, Copy, Layers, Package, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { useToast } from '@/components/shared/ToastProvider';
 import {
   AlertDialog,
@@ -87,6 +88,11 @@ export function RegistryView({
 
   // Delete tag/manifest
   const [deleteTarget, setDeleteTarget] = React.useState<RegistryImage | null>(null);
+
+  // Unified projection mount state
+  const [mountOpen, setMountOpen] = React.useState(false);
+  const [mountTargetRepo, setMountTargetRepo] = React.useState<string | null>(null);
+  const [mountTargetRef, setMountTargetRef] = React.useState<string>('latest');
 
   const loadRepos = React.useCallback(
     async (prefix = '') => {
@@ -279,18 +285,19 @@ export function RegistryView({
                 <TableHead>Repository</TableHead>
                 <TableHead>Logical Usage</TableHead>
                 <TableHead>Endpoint</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {repoData && !repoData.configured ? (
                 <TableRow>
-                  <TableCell colSpan={3} className="py-8 text-center text-xs text-[#595959]">
+                  <TableCell colSpan={4} className="py-8 text-center text-xs text-[#595959]">
                     OCI Registry is not configured on this cluster.
                   </TableCell>
                 </TableRow>
               ) : pagedRepos.rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={3} className="py-8 text-center text-xs text-[#595959]">
+                  <TableCell colSpan={4} className="py-8 text-center text-xs text-[#595959]">
                     {loadingRepos ? 'Loading repositories...' : 'No accessible repositories.'}
                   </TableCell>
                 </TableRow>
@@ -316,6 +323,21 @@ export function RegistryView({
                       <TableCell className="font-mono-gamja text-xs text-[#595959]">
                         {repoData?.endpoint || '-'}
                       </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setMountTargetRepo(repo);
+                            setMountTargetRef('latest');
+                            setMountOpen(true);
+                          }}
+                          aria-label={`Mount repository ${repo}`}
+                        >
+                          <Layers className="h-3.5 w-3.5" />
+                          <span>{t('projections.mount_action', undefined, locale)}</span>
+                        </Button>
+                      </TableCell>
                     </TableRow>
                   );
                 })
@@ -332,6 +354,19 @@ export function RegistryView({
             ariaLabel="Repositories pagination"
           />
         </Card>
+
+        <ProjectionMountSection
+          csrfToken={csrfToken}
+          locale={locale}
+          sourceKind="oci_repository_tag"
+          defaultTarget={
+            mountTargetRepo
+              ? { kind: 'oci_repository_tag', bucketOrRepo: mountTargetRepo, prefixOrRef: mountTargetRef }
+              : null
+          }
+          mountOpen={mountOpen}
+          onMountOpenChange={setMountOpen}
+        />
 
         <Dialog open={createRepoOpen} onOpenChange={setCreateRepoOpen}>
           <DialogContent>
@@ -513,15 +548,29 @@ export function RegistryView({
           <span className="font-mono-gamja font-semibold text-[#161616]">{selectedRepo}</span>
         </div>
 
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => void loadRepoImages(selectedRepo, mode)}
-          disabled={loadingImages}
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>{t('nav.refresh', undefined, locale)}</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setMountTargetRepo(selectedRepo);
+              setMountTargetRef(sampleTag);
+              setMountOpen(true);
+            }}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span>{t('projections.mount_action', undefined, locale)}</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void loadRepoImages(selectedRepo, mode)}
+            disabled={loadingImages}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>{t('nav.refresh', undefined, locale)}</span>
+          </Button>
+        </div>
       </div>
 
       <Card className="overflow-hidden">
@@ -601,6 +650,19 @@ export function RegistryView({
           ariaLabel="Registry images pagination"
         />
       </Card>
+
+      <ProjectionMountSection
+        csrfToken={csrfToken}
+        locale={locale}
+        sourceKind="oci_repository_tag"
+        defaultTarget={{
+          kind: 'oci_repository_tag',
+          bucketOrRepo: mountTargetRepo ?? selectedRepo,
+          prefixOrRef: mountTargetRef || sampleTag,
+        }}
+        mountOpen={mountOpen}
+        onMountOpenChange={setMountOpen}
+      />
 
       <Card>
         <CardHeader>

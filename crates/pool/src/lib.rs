@@ -10,6 +10,7 @@ pub mod gc;
 pub mod microstore;
 mod objects;
 mod owner;
+pub mod projection;
 mod protocol;
 pub mod quota_ilm;
 pub mod replication;

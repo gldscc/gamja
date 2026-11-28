@@ -1622,3 +1622,39 @@ export interface BranchDiffResponse {
   target_branch: string;
   entries: BranchDiffEntry[];
 }
+
+export type ProjectionSource =
+  | { kind: 's3_bucket'; bucket: string; prefix: string }
+  | { kind: 'oci_repository_tag'; repository: string; reference: string };
+
+export type ProjectionMode =
+  | { kind: 'read_only' }
+  | { kind: 'cow_branch_overlay'; branch_id: string };
+
+export interface ProjectionRbacScope {
+  owner_principal: string;
+  allowed_principals: string[];
+  allow_read_roles: string[];
+  allow_write_roles: string[];
+  read_only_for_non_owners: boolean;
+}
+
+export interface ProjectionRef {
+  projection_id: string;
+  export_path: string;
+  source: ProjectionSource;
+  mode: ProjectionMode;
+  rbac: ProjectionRbacScope;
+  file_count: number;
+  dir_count: number;
+  total_bytes: number;
+  copied_bytes: number;
+  created_at_ms: number;
+}
+
+export interface CreateProjectionRequest {
+  projection_id: string;
+  export_path: string;
+  source: ProjectionSource;
+  mode: ProjectionMode;
+}

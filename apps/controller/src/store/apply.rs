@@ -13,6 +13,7 @@ use super::{
         apply_upsert_external_auth, apply_upsert_hook, apply_upsert_hook_dlq,
         apply_upsert_ilm_policy, apply_upsert_snapshot_schedule, apply_upsert_tenant_quota,
     },
+    apply_projections::{apply_create_projection, apply_delete_projection},
     apply_tables::{apply_create_table, apply_delete_table, apply_flip_partition_directory},
     catchup::batch_entry_term,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
@@ -583,6 +584,12 @@ fn apply_command_in_tx(
             apply_merge_branch(tx, meta, req, now_ms, audit)
         }
         ControllerCommand::DeleteBranch { req, audit } => apply_delete_branch(tx, meta, req, audit),
+        ControllerCommand::CreateProjection { req, now_ms, audit } => {
+            apply_create_projection(tx, meta, req, now_ms, audit)
+        }
+        ControllerCommand::DeleteProjection { req, audit } => {
+            apply_delete_projection(tx, meta, req, audit)
+        }
     }
 }
 

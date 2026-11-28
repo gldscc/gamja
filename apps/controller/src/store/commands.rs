@@ -17,6 +17,7 @@ use contracts::{
     },
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
+    unified_view::{CreateProjectionReq, DeleteProjectionReq},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -488,6 +489,17 @@ pub enum ControllerCommand {
     /// Atomically remove a COW branch entry from `OPS_STATE`.
     DeleteBranch {
         req: DeleteBranchReq,
+        audit: AuditInput,
+    },
+    /// Atomically create a zero-copy unified projection catalog entry in `OPS_STATE`.
+    CreateProjection {
+        req: CreateProjectionReq,
+        now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Atomically remove a zero-copy unified projection catalog entry from `OPS_STATE`.
+    DeleteProjection {
+        req: DeleteProjectionReq,
         audit: AuditInput,
     },
 }

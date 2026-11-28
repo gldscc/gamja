@@ -1,0 +1,228 @@
+#![forbid(unsafe_code)]
+//! Synchronous [`ProjectionPort`] trait, request DTOs, inode summaries, and POSIX path validation.
+
+use crate::unified_view::{
+    MountProjectionSpec, ProjectedChunkSpan, ProjectionId, ProjectionMode, ProjectionRbacScope,
+    ProjectionSource,
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+
+/// Maximum byte length of a projection export or logical path.
+pub const MAX_PROJECTION_PATH_BYTES: usize = 1024;
+
+/// Kind of inode in a projected virtual POSIX hierarchy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectedInodeKind {
+    Directory,
+    File,
+}
+
+/// Virtual POSIX inode pointing to zero-copy base or COW branch overlay chunk spans.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectedInode {
+    pub inode: u64,
+    pub parent_inode: u64,
+    pub name: String,
+    pub full_path: String,
+    pub kind: ProjectedInodeKind,
+    pub size_bytes: u64,
+    pub mode: u32,
+    pub mtime_secs: u64,
+    #[serde(default)]
+    pub spans: Vec<ProjectedChunkSpan>,
+}
+
+/// Durable metadata summary of a mounted unified projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectionRef {
+    pub projection_id: ProjectionId,
+    pub export_path: String,
+    pub source: ProjectionSource,
+    pub mode: ProjectionMode,
+    pub rbac: ProjectionRbacScope,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub total_bytes: u64,
+    pub copied_bytes: u64,
+    pub created_at_ms: u64,
+}
+
+/// Request to mount a zero-copy unified projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProjectionReq {
+    pub spec: MountProjectionSpec,
+}
+
+impl CreateProjectionReq {
+    pub fn new(spec: MountProjectionSpec) -> Self {
+        Self { spec }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.spec.validate()
+    }
+}
+
+impl From<MountProjectionSpec> for CreateProjectionReq {
+    fn from(spec: MountProjectionSpec) -> Self {
+        Self { spec }
+    }
+}
+
+/// Request to unmount and delete a projection catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteProjectionReq {
+    pub projection_id: ProjectionId,
+}
+
+impl DeleteProjectionReq {
+    pub fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Synchronous port for mounting, inspecting, reading, and COW-mutating unified projections.
+pub trait ProjectionPort: Send + Sync {
+    fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef>;
+    fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef>;
+    fn list_projections(&self) -> Result<Vec<ProjectionRef>>;
+    fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()>;
+    fn getattr(
+        &self,
+        projection_id: &ProjectionId,
+        inode: u64,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedInode>;
+    fn lookup(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedInode>;
+    fn readdir(
+        &self,
+        projection_id: &ProjectionId,
+        dir_inode: u64,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<Vec<ProjectedInode>>;
+    #[allow(clippy::too_many_arguments)]
+    fn read_range(
+        &self,
+        projection_id: &ProjectionId,
+        inode: u64,
+        offset: u64,
+        length: u64,
+        principal: &str,
+        roles: &[String],
+        output: &mut dyn Write,
+    ) -> Result<u64>;
+    #[allow(clippy::too_many_arguments)]
+    fn write_overlay(
+        &self,
+        projection_id: &ProjectionId,
+        inode: u64,
+        offset: u64,
+        data: &[u8],
+        principal: &str,
+        roles: &[String],
+    ) -> Result<u64>;
+    fn create_overlay_file(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        mode: u32,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedInode>;
+    fn mkdir_overlay(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        mode: u32,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedInode>;
+    fn unlink_overlay(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    fn rename_overlay(
+        &self,
+        projection_id: &ProjectionId,
+        source_parent_inode: u64,
+        source_name: &str,
+        target_parent_inode: u64,
+        target_name: &str,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<()>;
+}
+
+/// Validate a projection export path (`/mount` or `/`, no `..`, no control bytes).
+pub fn validate_export_path(path: &str) -> Result<()> {
+    if !path.starts_with('/') {
+        return Err(Error::InvalidArgument("invalid projection export_path"));
+    }
+    if path == "/" {
+        return Ok(());
+    }
+    let _ = split_valid_segments(&path[1..], "invalid projection export_path")?;
+    Ok(())
+}
+
+/// Normalize a relative source object path into validated non-empty POSIX segments.
+pub fn normalize_relative_path(raw: &str) -> Result<Vec<String>> {
+    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
+    split_valid_segments(trimmed, "invalid projected object path")
+}
+
+fn split_valid_segments(trimmed: &str, msg: &'static str) -> Result<Vec<String>> {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PROJECTION_PATH_BYTES
+        || trimmed.ends_with('/')
+        || trimmed.contains("//")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidArgument(msg));
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(Error::InvalidArgument(msg));
+        }
+        segments.push(seg.to_owned());
+    }
+    Ok(segments)
+}
+
+/// Validate a single POSIX child entry name (no `/`, empty, `.`, `..`, or control bytes).
+pub fn validate_entry_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidArgument("invalid projected POSIX entry name"));
+    }
+    Ok(())
+}

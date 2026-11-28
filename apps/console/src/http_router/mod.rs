@@ -10,6 +10,7 @@ mod branch_routes;
 mod codec;
 mod events_hooks;
 mod ops_routes;
+mod projection_routes;
 pub mod user_routes;
 
 use crate::{
@@ -249,7 +250,9 @@ impl RouterState {
                 path.as_str(),
                 "/console/api/events/outbox" | "/console/api/ops/telemetry"
             ) || path == "/console/api/admin/branches"
-                || path.starts_with("/console/api/admin/branches/"))
+                || path.starts_with("/console/api/admin/branches/")
+                || path == "/console/api/admin/projections"
+                || path.starts_with("/console/api/admin/projections/"))
         {
             Some(req.uri().query().unwrap_or("").to_owned())
         } else {
@@ -271,6 +274,18 @@ impl RouterState {
             || path.starts_with("/console/api/admin/branches/")
         {
             self.handle_admin_branches(
+                is_get,
+                is_post,
+                &path,
+                query.as_deref().unwrap_or(""),
+                &body_bytes,
+                &session.principal,
+            )
+            .await?
+        } else if path == "/console/api/admin/projections"
+            || path.starts_with("/console/api/admin/projections/")
+        {
+            self.handle_admin_projections(
                 is_get,
                 is_post,
                 &path,
@@ -337,6 +352,8 @@ fn is_wave2_route(path: &str) -> bool {
         || path.starts_with("/console/api/autopilot/")
         || path == "/console/api/admin/branches"
         || path.starts_with("/console/api/admin/branches/")
+        || path == "/console/api/admin/projections"
+        || path.starts_with("/console/api/admin/projections/")
         || path.starts_with("/console/api/admin/auth/")
         || path == "/console/api/events/stream"
         || path == "/console/api/events/outbox"

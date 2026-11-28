@@ -20,6 +20,7 @@ import type {
   ConsoleAdminOp,
   CopyObjectRequest,
   CreateBranchRequest,
+  CreateProjectionRequest,
   CreateUserTableRequest,
   DavCredentialsResponse,
   DiffBranchRequest,
@@ -44,6 +45,7 @@ import type {
   PreflightReport,
   PresignObjectRequest,
   PresignObjectResponse,
+  ProjectionRef,
   RbacPolicy,
   RbacSettings,
   RegistryQueryResponse,
@@ -972,3 +974,51 @@ export const deleteUserBranch = (branchId: string, csrf: string) =>
 
 export const resolveUserAsOf = (asOf: AsOfPoint, csrf: string) =>
   jsonPost<{ generation: number }>('/console/api/user/branches/resolve-as-of', { as_of: asOf }, csrf);
+
+function projectionQueryString(sourceKind?: 's3_bucket' | 'oci_repository_tag'): string {
+  if (!sourceKind) return '';
+  return `?${new URLSearchParams({ source_kind: sourceKind }).toString()}`;
+}
+
+// Unified View Projections (Admin + User Space)
+export const listAdminProjections = async (
+  sourceKind?: 's3_bucket' | 'oci_repository_tag',
+  options?: RequestOptions,
+): Promise<ProjectionRef[]> => {
+  const res = await request<{ projections: ProjectionRef[] }>(
+    `/console/api/admin/projections${projectionQueryString(sourceKind)}`,
+    options,
+  );
+  return Array.isArray(res?.projections) ? res.projections : [];
+};
+
+export const createAdminProjection = (payload: CreateProjectionRequest, csrf: string) =>
+  jsonPost<ProjectionRef>('/console/api/admin/projections/create', payload, csrf);
+
+export const deleteAdminProjection = (projectionId: string, csrf: string) =>
+  jsonPost<{ deleted: boolean; projection_id: string }>(
+    `/console/api/admin/projections/${encodeURIComponent(projectionId)}/delete`,
+    {},
+    csrf,
+  );
+
+export const listUserProjections = async (
+  sourceKind?: 's3_bucket' | 'oci_repository_tag',
+  options?: RequestOptions,
+): Promise<ProjectionRef[]> => {
+  const res = await request<{ projections: ProjectionRef[] }>(
+    `/console/api/user/projections${projectionQueryString(sourceKind)}`,
+    options,
+  );
+  return Array.isArray(res?.projections) ? res.projections : [];
+};
+
+export const createUserProjection = (payload: CreateProjectionRequest, csrf: string) =>
+  jsonPost<ProjectionRef>('/console/api/user/projections/create', payload, csrf);
+
+export const deleteUserProjection = (projectionId: string, csrf: string) =>
+  jsonPost<{ deleted: boolean; projection_id: string }>(
+    `/console/api/user/projections/${encodeURIComponent(projectionId)}/delete`,
+    {},
+    csrf,
+  );

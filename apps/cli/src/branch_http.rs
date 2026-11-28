@@ -5,7 +5,7 @@ use crate::{
     http_client::{console_login, http_post_json, http_request, origin_of},
 };
 use model::{Error, Result};
-use pool::branch::BranchStore;
+use pool::{blob::NativeBlob, branch::BranchStore, projection::ProjectionStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -28,6 +28,16 @@ struct LocalDevicesConfig {
 
 pub(crate) enum BranchBackend {
     Local(BranchStore),
+    Console {
+        origin: String,
+        prefix: &'static str,
+        cookie: Option<String>,
+        csrf: Option<String>,
+    },
+}
+
+pub(crate) enum ProjectionBackend {
+    Local(ProjectionStore),
     Console {
         origin: String,
         prefix: &'static str,
@@ -144,6 +154,50 @@ impl BackendFlags {
             "/console/api/admin/branches"
         };
         Ok(BranchBackend::Console {
+            origin,
+            prefix,
+            cookie,
+            csrf,
+        })
+    }
+
+    pub(crate) fn open_projection_backend(&self) -> Result<ProjectionBackend> {
+        if let Some(img) = &self.image_path {
+            let group = Group::open(std::slice::from_ref(img))?;
+            let store = Arc::new(Store::new(group, Limits::default())?);
+            let blob = Arc::new(NativeBlob::initialize(Arc::clone(&store))?);
+            return Ok(ProjectionBackend::Local(ProjectionStore::new(store, blob)));
+        }
+        if let Some(cfg_path) = &self.config_path {
+            let devices = read_devices_from_toml(cfg_path)?;
+            let group = Group::open(&devices)?;
+            let store = Arc::new(Store::new(group, Limits::default())?);
+            let blob = Arc::new(NativeBlob::initialize(Arc::clone(&store))?);
+            return Ok(ProjectionBackend::Local(ProjectionStore::new(store, blob)));
+        }
+        let Some(console) = &self.console_url else {
+            return Err(Error::InvalidArgument(
+                "mount command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
+            ));
+        };
+        let origin = origin_of(console)?;
+        let mut cookie = self.cookie.clone();
+        let mut csrf = self.csrf.clone();
+        if cookie.is_none()
+            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_deref())
+        {
+            let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
+            cookie = sess.cookie;
+            if csrf.is_none() {
+                csrf = sess.csrf_token;
+            }
+        }
+        let prefix = if self.user_space {
+            "/console/api/user/projections"
+        } else {
+            "/console/api/admin/projections"
+        };
+        Ok(ProjectionBackend::Console {
             origin,
             prefix,
             cookie,

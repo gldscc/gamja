@@ -7,14 +7,16 @@ const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const DOCKER_INDEX: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 #[derive(Deserialize)]
-pub(super) struct Descriptor {
+pub(crate) struct Descriptor {
     #[serde(rename = "mediaType")]
     pub media: String,
     pub digest: String,
     pub size: u64,
+    #[serde(default, deserialize_with = "annotations")]
+    pub annotations: BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
-pub(super) struct Document {
+pub(crate) struct Document {
     #[serde(rename = "schemaVersion")]
     schema: u32,
     #[serde(default, rename = "mediaType")]
@@ -87,7 +89,7 @@ fn annotations<'de, D: serde::Deserializer<'de>>(
     }
     deserializer.deserialize_map(Bound)
 }
-pub(super) fn parse(bytes: &[u8], media: Option<&str>) -> Result<Document> {
+pub(crate) fn parse(bytes: &[u8], media: Option<&str>) -> Result<Document> {
     let mut document: Document =
         serde_json::from_slice(bytes).map_err(|_| Error::invalid_manifest())?;
     if document.schema != 2 {
@@ -141,6 +143,9 @@ pub(super) fn parse(bytes: &[u8], media: Option<&str>) -> Result<Document> {
 impl Document {
     pub fn is_index(&self) -> bool {
         matches!(self.media.as_str(), OCI_INDEX | DOCKER_INDEX)
+    }
+    pub fn layers(&self) -> &[Descriptor] {
+        &self.layers
     }
     pub fn dependencies(&self) -> Vec<&Descriptor> {
         if self.is_index() {

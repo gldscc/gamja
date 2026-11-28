@@ -1,7 +1,10 @@
 //! Live `gamja-gw-nfs` NFSv4.0 server backed remotely by `gamja-agent:7000` (`FilesClient`,
 //! `CatalogClient`, `StateClient(nfs-<dataset>)`) and `nfs::remote::RemoteExports`.
 
-use crate::config::NfsGatewayConfig;
+use crate::{
+    config::NfsGatewayConfig,
+    projection::{ProjectionMountContext, UnifiedExports},
+};
 use contracts::files::FilesPort;
 use model::{DatasetId, Error, Result};
 use nfs::remote::RemoteMountRouter;
@@ -33,6 +36,15 @@ impl NfsGatewayNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire `RemoteExports` + `StateClient`,
     /// enforce explicit `allowed_peers` IP/CIDR allowlist, and start `:2049` + optional `:9090`.
     pub fn start(config: NfsGatewayConfig, handoff: Option<nfs::HandoffToken>) -> Result<Self> {
+        Self::start_with_projections(config, handoff, None)
+    }
+
+    /// Start `gamja-gw-nfs` with optional zero-copy [`ProjectionMountContext`] exports under `/proj/<id>`.
+    pub fn start_with_projections(
+        config: NfsGatewayConfig,
+        handoff: Option<nfs::HandoffToken>,
+        projections: Option<ProjectionMountContext>,
+    ) -> Result<Self> {
         config.validate()?;
         let (exact_peers, peer_cidrs) = config.parse_allowed_peers()?;
         let boot_cfg = config.build_bootstrap_config()?;
@@ -52,13 +64,18 @@ impl NfsGatewayNode {
         };
 
         let pool_for_shares = pool.clone();
-        let exports = Arc::new(RemoteMountRouter::into_routed(
+        let base_exports = RemoteMountRouter::into_routed(
             export_id,
             catalog,
             root_files,
             Arc::new(move |dataset: DatasetId| {
                 Ok(Arc::new(pool_for_shares.pooled_files(Some(dataset))) as Arc<dyn FilesPort>)
             }),
+        )?;
+        let exports = Arc::new(UnifiedExports::new(
+            base_exports,
+            projections,
+            config.read_only,
         )?);
 
         let state_ns = format!("nfs-{}", config.state_dataset);

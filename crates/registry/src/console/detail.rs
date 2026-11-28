@@ -15,6 +15,33 @@ fn preview(state: &State, key: &str, max: usize) -> wire::Result<(Vec<u8>, bool)
     state.objects.get_range(&object, 0, length, &mut bytes)?;
     Ok((bytes, object.size > max as u64))
 }
+fn preview_blob(
+    state: &State,
+    repo: &str,
+    digest: &str,
+    max: usize,
+) -> wire::Result<(Vec<u8>, bool)> {
+    match preview(state, &wire::blob_key(repo, digest), max) {
+        Ok(res) => Ok(res),
+        Err(_) => {
+            let Some((total, chunks)) = crate::cdc::load_blob(state, repo, digest)? else {
+                return Err(wire::Error::missing_blob());
+            };
+            let length = total.min(max as u64);
+            let mut bytes = Vec::with_capacity(length as usize);
+            crate::cdc::stream_range(
+                state.objects.as_ref(),
+                state.config.dataset,
+                &chunks,
+                total,
+                0,
+                length,
+                &mut bytes,
+            )?;
+            Ok((bytes, total > max as u64))
+        }
+    }
+}
 pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<Manifest> {
     wire::repository(repo)?;
     let _guard = state.repositories[crate::server::shard(repo)]
@@ -91,7 +118,7 @@ pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<M
             && let Some(digest) = text(config, "digest")
         {
             wire::digest(&digest)?;
-            if let Ok((config, false)) = preview(state, &wire::blob_key(repo, &digest), 64 * 1024)
+            if let Ok((config, false)) = preview_blob(state, repo, &digest, 64 * 1024)
                 && let Ok(config) = serde_json::from_slice::<Value>(&config)
             {
                 created = text(&config, "created");

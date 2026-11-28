@@ -26,6 +26,7 @@ pub mod routing;
 pub mod shard;
 pub mod state;
 pub mod table;
+pub mod unified_view;
 pub mod uploads;
 pub mod usage;
 pub use branch::{
@@ -34,6 +35,11 @@ pub use branch::{
     MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
 pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
+pub use unified_view::{
+    CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
+    ProjectedInode, ProjectedInodeKind, ProjectedSourceObject, ProjectionId, ProjectionMode,
+    ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+};
 
 use model::{
     CommittedObject, DatasetId, NamespacePage, ObjectCondition, ObjectInfo, ObjectPage,
