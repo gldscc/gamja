@@ -415,6 +415,25 @@ fn four_slow_streaming_consumers_do_not_deadlock_rpc_runtime_p0_rpc() -> Result<
                     msg.extend_from_slice(&chunk);
                     let _ = frame_tx.send(msg);
                 }
+            } else if req_head.path == "/v1/control" {
+                let resp_head = ResponseHead {
+                    status: 200,
+                    headers: Vec::new(),
+                }
+                .encode()
+                .unwrap();
+                let p0_hdr = FrameHeader::new(
+                    QosTier::P0,
+                    FLAG_RESPONSE | FLAG_FIN,
+                    hdr.opcode,
+                    hdr.stream_id,
+                    resp_head.len() as u32,
+                    1024,
+                )
+                .unwrap();
+                let mut msg = p0_hdr.encode().to_vec();
+                msg.extend_from_slice(&resp_head);
+                let _ = frame_tx.send(msg);
             } else if req_head.path == "/v1/agent/status" {
                 let resp_head = ResponseHead {
                     status: 200,
@@ -447,6 +466,10 @@ fn four_slow_streaming_consumers_do_not_deadlock_rpc_runtime_p0_rpc() -> Result<
         CONTENT_TYPE,
         HeaderValue::from_static("application/x-gamja-rpc"),
     );
+
+    // Warm up the persistent multiplexed connection so all 4 slow streams + P0 share one socket.
+    let warmup = rpc.send("/v1/control", &headers, RpcRequestBody::Bytes(b""), Some(0))?;
+    assert_eq!(warmup.status, 200);
 
     // Open 4 concurrent streaming responses on RPC_RUNTIME and intentionally never read them.
     let mut slow_handles = Vec::new();
