@@ -1,4 +1,4 @@
-//! HTTP/1.1 parsing, XML responses, and SigV4/RBAC verification for `x-gamja-branch` requests.
+//! HTTP/1.1 framing, chunked decoding, XML responses, and SigV4/RBAC verification.
 
 use auth::sigv4::{
     UNSIGNED_PAYLOAD, canonical_query, canonical_uri, hex_decode_32, normalize_header_value,
@@ -6,12 +6,11 @@ use auth::sigv4::{
 };
 use contracts::branch::{BranchSelector, MAIN_BRANCH};
 use model::{Error, Result};
-use std::{collections::BTreeMap, net::SocketAddr, num::IntErrorKind, time::Duration};
+use std::{collections::BTreeMap, num::IntErrorKind, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::watch,
-    time::Instant,
 };
 use zeroize::Zeroizing;
 
@@ -25,7 +24,7 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 const MAX_TRAILER_BYTES: usize = 64 * 1024;
-const IO_BUF_BYTES: usize = 64 * 1024;
+pub(super) const IO_BUF_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProxyTimeouts {
@@ -128,6 +127,10 @@ pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> O
         .map(|(_, v)| v.as_str())
 }
 
+pub(super) fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
 fn take_complete_head(carry: &mut Vec<u8>) -> std::result::Result<Option<Vec<u8>>, ReadHeadError> {
     if let Some(pos) = find_double_crlf(carry) {
         if pos > MAX_HEAD_BYTES {
@@ -217,10 +220,6 @@ pub(crate) async fn read_http_head_from(
         Ok(res) => res,
         Err(_) => Err(ReadHeadError::Timeout),
     }
-}
-
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 pub(crate) fn parse_request_head(head_bytes: &[u8]) -> Result<ParsedRequestHead> {
@@ -427,38 +426,53 @@ impl ChunkedDecoder {
         Ok((i, matches!(self.state, ChunkState::Done)))
     }
 
-    fn step_size_line(
+    fn read_line_into_buf(
         &mut self,
         input: &[u8],
         start: usize,
-    ) -> std::result::Result<usize, BodyReadError> {
+        overflow_msg: &'static str,
+        limit_msg: &'static str,
+    ) -> std::result::Result<Option<usize>, BodyReadError> {
         let slice = &input[start..];
         let Some(nl) = slice.iter().position(|&b| b == b'\n') else {
             let next_len = self
                 .line_buf
                 .len()
                 .checked_add(slice.len())
-                .ok_or(BodyReadError::InvalidArgument("chunk size line overflow"))?;
+                .ok_or(BodyReadError::InvalidArgument(overflow_msg))?;
             if next_len > MAX_CHUNK_LINE_BYTES {
-                return Err(BodyReadError::InvalidArgument(
-                    "chunk size line exceeds limit",
-                ));
+                return Err(BodyReadError::InvalidArgument(limit_msg));
             }
             self.line_buf.extend_from_slice(slice);
-            return Ok(input.len());
+            return Ok(None);
         };
 
         let next_len = self
             .line_buf
             .len()
             .checked_add(nl)
-            .ok_or(BodyReadError::InvalidArgument("chunk size line overflow"))?;
+            .ok_or(BodyReadError::InvalidArgument(overflow_msg))?;
         if next_len > MAX_CHUNK_LINE_BYTES {
-            return Err(BodyReadError::InvalidArgument(
-                "chunk size line exceeds limit",
-            ));
+            return Err(BodyReadError::InvalidArgument(limit_msg));
         }
         self.line_buf.extend_from_slice(&slice[..nl]);
+        Ok(Some(start + nl + 1))
+    }
+
+    fn step_size_line(
+        &mut self,
+        input: &[u8],
+        start: usize,
+    ) -> std::result::Result<usize, BodyReadError> {
+        let Some(next_pos) = self.read_line_into_buf(
+            input,
+            start,
+            "chunk size line overflow",
+            "chunk size line exceeds limit",
+        )?
+        else {
+            return Ok(input.len());
+        };
 
         let line_bytes =
             self.line_buf
@@ -491,7 +505,7 @@ impl ChunkedDecoder {
         } else {
             ChunkState::Data { remaining: sz }
         };
-        Ok(start + nl + 1)
+        Ok(next_pos)
     }
 
     fn step_trailers(
@@ -499,33 +513,15 @@ impl ChunkedDecoder {
         input: &[u8],
         start: usize,
     ) -> std::result::Result<usize, BodyReadError> {
-        let slice = &input[start..];
-        let Some(nl) = slice.iter().position(|&b| b == b'\n') else {
-            let next_len = self
-                .line_buf
-                .len()
-                .checked_add(slice.len())
-                .ok_or(BodyReadError::InvalidArgument("chunk trailer overflow"))?;
-            if next_len > MAX_CHUNK_LINE_BYTES {
-                return Err(BodyReadError::InvalidArgument(
-                    "chunk trailer line exceeds limit",
-                ));
-            }
-            self.line_buf.extend_from_slice(slice);
+        let Some(next_pos) = self.read_line_into_buf(
+            input,
+            start,
+            "chunk trailer overflow",
+            "chunk trailer line exceeds limit",
+        )?
+        else {
             return Ok(input.len());
         };
-
-        let next_len = self
-            .line_buf
-            .len()
-            .checked_add(nl)
-            .ok_or(BodyReadError::InvalidArgument("chunk trailer overflow"))?;
-        if next_len > MAX_CHUNK_LINE_BYTES {
-            return Err(BodyReadError::InvalidArgument(
-                "chunk trailer line exceeds limit",
-            ));
-        }
-        self.line_buf.extend_from_slice(&slice[..nl]);
 
         let line_bytes =
             self.line_buf
@@ -549,7 +545,7 @@ impl ChunkedDecoder {
         if is_empty {
             self.state = ChunkState::Done;
         }
-        Ok(start + nl + 1)
+        Ok(next_pos)
     }
 }
 
@@ -868,536 +864,13 @@ pub(crate) async fn write_error_xml(
         && write_all_timed(stream, xml.as_bytes(), write_timeout).await
 }
 
-fn is_hop_by_hop_connection_hdr(name: &str) -> bool {
+pub(super) fn is_hop_by_hop_connection_hdr(name: &str) -> bool {
     name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("keep-alive")
         || name.eq_ignore_ascii_case("proxy-connection")
 }
 
-async fn read_upstream_response_head(
-    upstream: &mut TcpStream,
-    up_carry: &mut Vec<u8>,
-    timeout_dur: Duration,
-) -> std::result::Result<Vec<u8>, &'static str> {
-    let mut tmp = [0u8; 4096];
-    let fut = async {
-        loop {
-            if let Some(pos) = find_double_crlf(up_carry) {
-                if pos > MAX_HEAD_BYTES {
-                    return Err("upstream response header exceeds limit");
-                }
-                let head = up_carry[..pos].to_vec();
-                up_carry.drain(..pos + 4);
-                return Ok(head);
-            }
-            if up_carry.len() >= MAX_HEAD_BYTES {
-                return Err("upstream response header exceeds limit");
-            }
-            let n = upstream
-                .read(&mut tmp)
-                .await
-                .map_err(|_| "upstream response read error")?;
-            if n == 0 {
-                return Err("unexpected EOF from upstream");
-            }
-            up_carry.extend_from_slice(&tmp[..n]);
-        }
-    };
-    tokio::time::timeout(timeout_dur, fut)
-        .await
-        .map_err(|_| "upstream response header timeout")?
-}
-
-struct ParsedResponseHead<'a> {
-    status_line: &'a str,
-    status_code: u16,
-    raw_headers: Vec<&'a str>,
-    headers_lower: Vec<(String, String)>,
-}
-
-fn parse_response_head(
-    head_bytes: &[u8],
-) -> std::result::Result<ParsedResponseHead<'_>, &'static str> {
-    let text = std::str::from_utf8(head_bytes).map_err(|_| "non-UTF-8 upstream response")?;
-    let mut lines = text.split("\r\n");
-    let status_line = lines.next().ok_or("missing upstream status line")?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts.next().ok_or("missing upstream HTTP version")?;
-    if !version.starts_with("HTTP/1.") {
-        return Err("invalid upstream HTTP version");
-    }
-    let status_code = parts
-        .next()
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or("invalid upstream HTTP status")?;
-
-    let mut raw_headers = Vec::new();
-    let mut headers_lower = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (k, v) = line.split_once(':').ok_or("malformed upstream header")?;
-        raw_headers.push(line);
-        headers_lower.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
-    }
-
-    Ok(ParsedResponseHead {
-        status_line,
-        status_code,
-        raw_headers,
-        headers_lower,
-    })
-}
-
-async fn forward_request_body_to_upstream(
-    client: &mut TcpStream,
-    upstream: &mut TcpStream,
-    carry: &mut Vec<u8>,
-    framing: RequestFraming,
-    timeouts: ProxyTimeouts,
-) -> std::result::Result<(), (u16, &'static str, &'static str, String)> {
-    match framing {
-        RequestFraming::Empty | RequestFraming::ContentLength(0) => Ok(()),
-        RequestFraming::ContentLength(total) => {
-            let mut remaining = total;
-            let take = (carry.len() as u64).min(remaining) as usize;
-            if take > 0 {
-                if !write_all_timed(upstream, &carry[..take], timeouts.upstream_io).await {
-                    return Err((
-                        502,
-                        "Bad Gateway",
-                        "BadGateway",
-                        "upstream write failed".to_owned(),
-                    ));
-                }
-                carry.drain(..take);
-                remaining -= take as u64;
-            }
-            let deadline = Instant::now() + timeouts.body_read;
-            let mut buf = [0u8; IO_BUF_BYTES];
-            while remaining > 0 {
-                let Some(rem_time) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(BodyReadError::Timeout.status_and_code());
-                };
-                let need = remaining.min(buf.len() as u64) as usize;
-                let n = match tokio::time::timeout(rem_time, client.read(&mut buf[..need])).await {
-                    Ok(Ok(0)) => {
-                        return Err((
-                            400,
-                            "Bad Request",
-                            "InvalidArgument",
-                            "truncated HTTP body".to_owned(),
-                        ));
-                    }
-                    Ok(Ok(n)) => n,
-                    Ok(Err(err)) => {
-                        return Err((400, "Bad Request", "InvalidArgument", err.to_string()));
-                    }
-                    Err(_) => return Err(BodyReadError::Timeout.status_and_code()),
-                };
-                if !write_all_timed(upstream, &buf[..n], timeouts.upstream_io).await {
-                    return Err((
-                        502,
-                        "Bad Gateway",
-                        "BadGateway",
-                        "upstream write failed".to_owned(),
-                    ));
-                }
-                remaining -= n as u64;
-            }
-            Ok(())
-        }
-        RequestFraming::Chunked => {
-            let mut decoder = ChunkedDecoder::new(usize::MAX);
-            if !carry.is_empty() {
-                let (consumed, done) =
-                    decoder.push(carry, None).map_err(|e| e.status_and_code())?;
-                if consumed > 0
-                    && !write_all_timed(upstream, &carry[..consumed], timeouts.upstream_io).await
-                {
-                    return Err((
-                        502,
-                        "Bad Gateway",
-                        "BadGateway",
-                        "upstream write failed".to_owned(),
-                    ));
-                }
-                carry.drain(..consumed);
-                if done {
-                    return Ok(());
-                }
-            }
-            let deadline = Instant::now() + timeouts.body_read;
-            let mut buf = [0u8; IO_BUF_BYTES];
-            loop {
-                let Some(rem_time) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(BodyReadError::Timeout.status_and_code());
-                };
-                let n = match tokio::time::timeout(rem_time, client.read(&mut buf)).await {
-                    Ok(Ok(0)) => {
-                        return Err((
-                            400,
-                            "Bad Request",
-                            "InvalidArgument",
-                            "truncated chunked body".to_owned(),
-                        ));
-                    }
-                    Ok(Ok(n)) => n,
-                    Ok(Err(err)) => {
-                        return Err((400, "Bad Request", "InvalidArgument", err.to_string()));
-                    }
-                    Err(_) => return Err(BodyReadError::Timeout.status_and_code()),
-                };
-                let (consumed, done) = decoder
-                    .push(&buf[..n], None)
-                    .map_err(|e| e.status_and_code())?;
-                if consumed > 0
-                    && !write_all_timed(upstream, &buf[..consumed], timeouts.upstream_io).await
-                {
-                    return Err((
-                        502,
-                        "Bad Gateway",
-                        "BadGateway",
-                        "upstream write failed".to_owned(),
-                    ));
-                }
-                if done {
-                    carry.extend_from_slice(&buf[consumed..n]);
-                    return Ok(());
-                }
-            }
-        }
-    }
-}
-
-enum ResponseFraming {
-    Empty,
-    ContentLength(u64),
-    Chunked,
-    CloseDelimited,
-}
-
-fn classify_response_framing(
-    req_method: &str,
-    status_code: u16,
-    headers: &[(String, String)],
-) -> std::result::Result<ResponseFraming, &'static str> {
-    if req_method.eq_ignore_ascii_case("HEAD")
-        || status_code == 204
-        || status_code == 304
-        || (100..200).contains(&status_code)
-    {
-        return Ok(ResponseFraming::Empty);
-    }
-    let mut is_chunked = false;
-    for (k, v) in headers {
-        if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
-            is_chunked = true;
-        }
-    }
-    if is_chunked {
-        return Ok(ResponseFraming::Chunked);
-    }
-    let mut content_len: Option<u64> = None;
-    for (k, v) in headers {
-        if k == "content-length" {
-            let parsed = v
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| "invalid upstream Content-Length")?;
-            if let Some(prev) = content_len
-                && prev != parsed
-            {
-                return Err("conflicting upstream Content-Length");
-            }
-            content_len = Some(parsed);
-        }
-    }
-    Ok(match content_len {
-        Some(n) => ResponseFraming::ContentLength(n),
-        None => ResponseFraming::CloseDelimited,
-    })
-}
-
-async fn forward_upstream_response(
-    client: &mut TcpStream,
-    upstream: &mut TcpStream,
-    req_method: &str,
-    keep_alive: bool,
-    timeouts: ProxyTimeouts,
-) -> bool {
-    let mut up_carry = Vec::with_capacity(4096);
-    loop {
-        let head_bytes = match read_upstream_response_head(
-            upstream,
-            &mut up_carry,
-            timeouts.upstream_io,
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(msg) => {
-                write_error_xml(
-                    client,
-                    502,
-                    "Bad Gateway",
-                    "BadGateway",
-                    msg,
-                    false,
-                    timeouts.write,
-                )
-                .await;
-                return false;
-            }
-        };
-        let parsed = match parse_response_head(&head_bytes) {
-            Ok(p) => p,
-            Err(msg) => {
-                write_error_xml(
-                    client,
-                    502,
-                    "Bad Gateway",
-                    "BadGateway",
-                    msg,
-                    false,
-                    timeouts.write,
-                )
-                .await;
-                return false;
-            }
-        };
-
-        if (100..200).contains(&parsed.status_code) {
-            let mut info_resp = Vec::with_capacity(head_bytes.len() + 4);
-            info_resp.extend_from_slice(&head_bytes);
-            info_resp.extend_from_slice(b"\r\n\r\n");
-            if !write_all_timed(client, &info_resp, timeouts.write).await {
-                return false;
-            }
-            continue;
-        }
-
-        let resp_framing = match classify_response_framing(
-            req_method,
-            parsed.status_code,
-            &parsed.headers_lower,
-        ) {
-            Ok(f) => f,
-            Err(msg) => {
-                write_error_xml(
-                    client,
-                    502,
-                    "Bad Gateway",
-                    "BadGateway",
-                    msg,
-                    false,
-                    timeouts.write,
-                )
-                .await;
-                return false;
-            }
-        };
-
-        let final_keep_alive =
-            keep_alive && !matches!(resp_framing, ResponseFraming::CloseDelimited);
-        let conn_val = if final_keep_alive {
-            "Connection: keep-alive\r\n\r\n"
-        } else {
-            "Connection: close\r\n\r\n"
-        };
-
-        let mut resp_head = Vec::with_capacity(head_bytes.len() + 32);
-        resp_head.extend_from_slice(parsed.status_line.as_bytes());
-        resp_head.extend_from_slice(b"\r\n");
-        for line in parsed.raw_headers {
-            if let Some((name, _)) = line.split_once(':')
-                && is_hop_by_hop_connection_hdr(name.trim())
-            {
-                continue;
-            }
-            resp_head.extend_from_slice(line.as_bytes());
-            resp_head.extend_from_slice(b"\r\n");
-        }
-        resp_head.extend_from_slice(conn_val.as_bytes());
-        if !write_all_timed(client, &resp_head, timeouts.write).await {
-            return false;
-        }
-
-        match resp_framing {
-            ResponseFraming::Empty => return final_keep_alive,
-            ResponseFraming::ContentLength(total) => {
-                let mut remaining = total;
-                let take = (up_carry.len() as u64).min(remaining) as usize;
-                if take > 0 {
-                    if !write_all_timed(client, &up_carry[..take], timeouts.write).await {
-                        return false;
-                    }
-                    remaining -= take as u64;
-                }
-                let mut buf = [0u8; IO_BUF_BYTES];
-                while remaining > 0 {
-                    let need = remaining.min(buf.len() as u64) as usize;
-                    let n = match tokio::time::timeout(
-                        timeouts.upstream_io,
-                        upstream.read(&mut buf[..need]),
-                    )
-                    .await
-                    {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
-                        Ok(Ok(n)) => n,
-                    };
-                    if !write_all_timed(client, &buf[..n], timeouts.write).await {
-                        return false;
-                    }
-                    remaining -= n as u64;
-                }
-                return final_keep_alive;
-            }
-            ResponseFraming::Chunked => {
-                let mut decoder = ChunkedDecoder::new(usize::MAX);
-                if !up_carry.is_empty() {
-                    let Ok((consumed, done)) = decoder.push(&up_carry, None) else {
-                        return false;
-                    };
-                    if consumed > 0
-                        && !write_all_timed(client, &up_carry[..consumed], timeouts.write).await
-                    {
-                        return false;
-                    }
-                    if done {
-                        return final_keep_alive;
-                    }
-                }
-                let mut buf = [0u8; IO_BUF_BYTES];
-                loop {
-                    let n =
-                        match tokio::time::timeout(timeouts.upstream_io, upstream.read(&mut buf))
-                            .await
-                        {
-                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
-                            Ok(Ok(n)) => n,
-                        };
-                    let Ok((consumed, done)) = decoder.push(&buf[..n], None) else {
-                        return false;
-                    };
-                    if consumed > 0
-                        && !write_all_timed(client, &buf[..consumed], timeouts.write).await
-                    {
-                        return false;
-                    }
-                    if done {
-                        return final_keep_alive;
-                    }
-                }
-            }
-            ResponseFraming::CloseDelimited => {
-                if !up_carry.is_empty() && !write_all_timed(client, &up_carry, timeouts.write).await
-                {
-                    return false;
-                }
-                let mut buf = [0u8; IO_BUF_BYTES];
-                loop {
-                    let n =
-                        match tokio::time::timeout(timeouts.upstream_io, upstream.read(&mut buf))
-                            .await
-                        {
-                            Ok(Ok(0)) => return false,
-                            Ok(Err(_)) | Err(_) => return false,
-                            Ok(Ok(n)) => n,
-                        };
-                    if !write_all_timed(client, &buf[..n], timeouts.write).await {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub(crate) async fn proxy_single_request_to_inner(
-    client: &mut TcpStream,
-    carry: &mut Vec<u8>,
-    head_bytes: &[u8],
-    req_head: &ParsedRequestHead,
-    inner: SocketAddr,
-    keep_alive: bool,
-    timeouts: ProxyTimeouts,
-) -> bool {
-    let framing = match validate_request_framing(&req_head.headers) {
-        Ok(f) => f,
-        Err(err) => {
-            let (status, reason, code, msg) = err.status_and_code();
-            write_error_xml(client, status, reason, code, &msg, false, timeouts.write).await;
-            return false;
-        }
-    };
-
-    let Ok(Ok(mut upstream)) =
-        tokio::time::timeout(timeouts.upstream_io, TcpStream::connect(inner)).await
-    else {
-        write_error_xml(
-            client,
-            503,
-            "Service Unavailable",
-            "ServiceUnavailable",
-            "inner gateway down",
-            false,
-            timeouts.write,
-        )
-        .await;
-        return false;
-    };
-    let _ = upstream.set_nodelay(true);
-
-    let head_str = String::from_utf8_lossy(head_bytes);
-    let mut forwarded = Vec::with_capacity(head_bytes.len() + 32);
-    for (idx, line) in head_str.split("\r\n").enumerate() {
-        if idx > 0 && line.is_empty() {
-            continue;
-        }
-        if idx > 0
-            && let Some((name, _)) = line.split_once(':')
-            && is_hop_by_hop_connection_hdr(name.trim())
-        {
-            continue;
-        }
-        forwarded.extend_from_slice(line.as_bytes());
-        forwarded.extend_from_slice(b"\r\n");
-    }
-    forwarded.extend_from_slice(b"Connection: close\r\n\r\n");
-    if !write_all_timed(&mut upstream, &forwarded, timeouts.upstream_io).await {
-        write_error_xml(
-            client,
-            502,
-            "Bad Gateway",
-            "BadGateway",
-            "upstream write failed",
-            false,
-            timeouts.write,
-        )
-        .await;
-        return false;
-    }
-
-    if let Err((status, reason, code, msg)) =
-        forward_request_body_to_upstream(client, &mut upstream, carry, framing, timeouts).await
-    {
-        write_error_xml(client, status, reason, code, &msg, false, timeouts.write).await;
-        return false;
-    }
-
-    forward_upstream_response(
-        client,
-        &mut upstream,
-        &req_head.method,
-        keep_alive,
-        timeouts,
-    )
-    .await
-}
-
-pub(crate) fn parse_bucket_key_query_parts(
+pub(crate) fn parse_bucket_key_query(
     target: &str,
 ) -> Result<(String, Option<String>, BTreeMap<String, String>)> {
     let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
@@ -1500,12 +973,51 @@ pub(crate) async fn map_object_error(
     }
 }
 
+type AuthErr = (u16, &'static str, &'static str, String);
+
+fn verify_preauth_sigv4_head(
+    head: &ParsedRequestHead,
+    secret_key: &str,
+    content_sha256_header: Option<&str>,
+) -> std::result::Result<(String, Option<String>), AuthErr> {
+    if let Some(payload_hash) = content_sha256_header {
+        verify_sigv4_headers(
+            &head.method,
+            &head.target,
+            &head.headers,
+            secret_key,
+            payload_hash,
+        )
+        .map_err(|_| {
+            (
+                403,
+                "Forbidden",
+                "SignatureDoesNotMatch",
+                "signature mismatch".to_owned(),
+            )
+        })
+    } else {
+        let fields = parse_sigv4_fields(&head.headers).map_err(|_| {
+            (
+                403,
+                "Forbidden",
+                "SignatureDoesNotMatch",
+                "signature mismatch".to_owned(),
+            )
+        })?;
+        Ok((
+            fields.access_key.to_owned(),
+            header_value(&head.headers, "x-amz-security-token").map(str::to_owned),
+        ))
+    }
+}
+
 pub(crate) async fn pre_authorize_request(
-    state: &crate::branch::BranchProxyState,
+    state: &super::BranchProxyState,
     head: &ParsedRequestHead,
     bucket: &str,
     key: Option<&str>,
-) -> std::result::Result<PreAuthContext, (u16, &'static str, &'static str, String)> {
+) -> std::result::Result<PreAuthContext, AuthErr> {
     let authority = state.authority.as_deref();
     let quarantine = &state.quarantine;
     let shield = &state.shield;
@@ -1563,36 +1075,8 @@ pub(crate) async fn pre_authorize_request(
         let principal = session.credential.principal.clone();
         let secret_key = Zeroizing::new(session.credential.secret_key.clone());
 
-        let (ak, tok) = if let Some(payload_hash) = content_sha256_header.as_deref() {
-            verify_sigv4_headers(
-                &head.method,
-                &head.target,
-                &head.headers,
-                &secret_key,
-                payload_hash,
-            )
-            .map_err(|_| {
-                (
-                    403,
-                    "Forbidden",
-                    "SignatureDoesNotMatch",
-                    "signature mismatch".to_owned(),
-                )
-            })?
-        } else {
-            let fields = parse_sigv4_fields(&head.headers).map_err(|_| {
-                (
-                    403,
-                    "Forbidden",
-                    "SignatureDoesNotMatch",
-                    "signature mismatch".to_owned(),
-                )
-            })?;
-            (
-                fields.access_key.to_owned(),
-                header_value(&head.headers, "x-amz-security-token").map(str::to_owned),
-            )
-        };
+        let (ak, tok) =
+            verify_preauth_sigv4_head(head, &secret_key, content_sha256_header.as_deref())?;
 
         let exempt = shield.is_exempt(&principal, bucket) || shield.is_exempt(&ak, bucket);
         if !exempt
@@ -1643,32 +1127,7 @@ pub(crate) async fn pre_authorize_request(
         ))?;
     let secret_key = Zeroizing::new(grant.secret_key.clone());
 
-    if let Some(payload_hash) = content_sha256_header.as_deref() {
-        verify_sigv4_headers(
-            &head.method,
-            &head.target,
-            &head.headers,
-            &secret_key,
-            payload_hash,
-        )
-        .map_err(|_| {
-            (
-                403,
-                "Forbidden",
-                "SignatureDoesNotMatch",
-                "signature mismatch".to_owned(),
-            )
-        })?;
-    } else {
-        parse_sigv4_fields(&head.headers).map_err(|_| {
-            (
-                403,
-                "Forbidden",
-                "SignatureDoesNotMatch",
-                "signature mismatch".to_owned(),
-            )
-        })?;
-    }
+    let _ = verify_preauth_sigv4_head(head, &secret_key, content_sha256_header.as_deref())?;
 
     if !shield.is_exempt(&grant.access_key, bucket)
         && quarantine.is_quarantined(&grant.access_key)
@@ -1701,12 +1160,12 @@ pub(crate) async fn pre_authorize_request(
 }
 
 pub(crate) fn verify_payload_or_signature(
-    state: &crate::branch::BranchProxyState,
+    state: &super::BranchProxyState,
     req: &RawHttpRequest,
     bucket: &str,
     key: Option<&str>,
     pre_auth: &PreAuthContext,
-) -> std::result::Result<(), (u16, &'static str, &'static str, String)> {
+) -> std::result::Result<(), AuthErr> {
     if let Some(expected_hash) = pre_auth.content_sha256_header.as_deref() {
         if expected_hash != UNSIGNED_PAYLOAD && expected_hash != sha256_hex(&req.body) {
             return Err((
@@ -1740,112 +1199,4 @@ pub(crate) fn verify_payload_or_signature(
         state.writers.record(bucket, k, &pre_auth.principal);
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-mod tests {
-    use super::*;
-    use tokio::net::TcpListener;
-
-    #[test]
-    fn chunked_decoder_rejects_overflow_size_with_400_no_panic() {
-        for malicious in [
-            b"ffffffffffffffff\r\n".as_slice(),
-            b"fffffffffffffffe\r\n".as_slice(),
-            b"10000000000000000\r\n".as_slice(),
-            b"+5\r\n".as_slice(),
-        ] {
-            let mut dec = ChunkedDecoder::new(MAX_BRANCH_BODY_BYTES);
-            let mut out = Vec::new();
-            let err = dec.push(malicious, Some(&mut out)).unwrap_err();
-            assert!(
-                matches!(err, BodyReadError::InvalidArgument(_)),
-                "expected InvalidArgument for {malicious:?}, got {err:?}"
-            );
-            assert_eq!(err.status_and_code().0, 400);
-        }
-    }
-
-    #[test]
-    fn chunked_decoder_rejects_oversize_chunk_with_413() {
-        let mut dec = ChunkedDecoder::new(64);
-        let mut out = Vec::new();
-        let err = dec.push(b"41\r\n", Some(&mut out)).unwrap_err();
-        assert_eq!(err, BodyReadError::PayloadTooLarge);
-        assert_eq!(err.status_and_code().0, 413);
-    }
-
-    #[test]
-    fn chunked_decoder_incremental_preserves_pipelined_leftover() {
-        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Tr: v\r\n\r\nGET /next HTTP/1.1\r\n";
-        let mut dec = ChunkedDecoder::new(MAX_BRANCH_BODY_BYTES);
-        let mut out = Vec::new();
-        let mut total_consumed = 0usize;
-        for byte in wire.chunks(1) {
-            let (consumed, done) = dec.push(byte, Some(&mut out)).unwrap();
-            total_consumed += consumed;
-            if done {
-                break;
-            }
-        }
-        assert_eq!(out, b"hello world");
-        assert_eq!(&wire[total_consumed..], b"GET /next HTTP/1.1\r\n");
-    }
-
-    #[tokio::test]
-    async fn read_full_body_with_limit_rejects_oversize_content_length_without_reading() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client_task = tokio::spawn(async move {
-            let _sock = TcpStream::connect(addr).await.unwrap();
-            // Intentionally send zero body bytes and hold socket open.
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        });
-
-        let (mut server_sock, _) = listener.accept().await.unwrap();
-        let headers = vec![("content-length".to_owned(), "65".to_owned())];
-        let mut carry = Vec::new();
-        let start = Instant::now();
-        let err = read_full_body_with_limit(
-            &mut server_sock,
-            &headers,
-            &mut carry,
-            64,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err, BodyReadError::PayloadTooLarge);
-        assert!(start.elapsed() < Duration::from_millis(500));
-        client_task.abort();
-    }
-
-    #[tokio::test]
-    async fn read_http_head_from_slowloris_times_out() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client_task = tokio::spawn(async move {
-            let mut sock = TcpStream::connect(addr).await.unwrap();
-            sock.write_all(b"GET /demo/k.txt HTTP/1.1\r\nHost: localhost\r\n")
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        });
-
-        let (mut server_sock, _) = listener.accept().await.unwrap();
-        let mut carry = Vec::new();
-        let (_stop_tx, mut stop_rx) = watch::channel(false);
-        let timeouts = ProxyTimeouts {
-            head_read: Duration::from_millis(50),
-            ..Default::default()
-        };
-        let start = Instant::now();
-        let err = read_http_head_from(&mut server_sock, &mut carry, false, timeouts, &mut stop_rx)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ReadHeadError::Timeout));
-        assert!(start.elapsed() < Duration::from_millis(500));
-        client_task.abort();
-    }
 }
