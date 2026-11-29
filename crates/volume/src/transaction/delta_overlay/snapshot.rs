@@ -4,14 +4,21 @@ use std::{
     sync::Arc,
 };
 
+use super::{OverlayEntry, OverlayMap};
+
 /// Immutable point-in-time overlay published via `ArcSwap` for lock-free 2-tier reads.
 ///
-/// Uses a two-tier sorted representation (`base` shared via `Arc` + bounded `delta` of at most
-/// `DELTA_COMPACT_LIMIT` entries) so repeated single-key `put_overlay` calls amortize map cloning.
+/// Uses a two-tier sorted representation (`base` shared via `Arc` + amortized `delta` bounded by
+/// `max(base.len(), DELTA_COMPACT_LIMIT)` entries) with `Arc<[u8]>` keys and values so repeated
+/// single-key `put_overlay` calls amortize map cloning without copying payload bytes.
 #[derive(Debug, Clone)]
 pub(crate) struct OverlaySnapshot {
-    base: Arc<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
-    delta: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    base: Arc<OverlayMap>,
+    delta: OverlayMap,
+}
+
+fn borrow_entry<'a>((key, value): OverlayEntry<'a>) -> (&'a [u8], Option<&'a [u8]>) {
+    (key.as_ref(), value.as_deref())
 }
 
 impl OverlaySnapshot {
@@ -22,10 +29,7 @@ impl OverlaySnapshot {
         }
     }
 
-    pub(super) fn from_parts(
-        base: Arc<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
-        delta: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    ) -> Arc<Self> {
+    pub(super) fn from_parts(base: Arc<OverlayMap>, delta: OverlayMap) -> Arc<Self> {
         Arc::new(Self { base, delta })
     }
 
@@ -113,15 +117,15 @@ impl OverlaySnapshot {
 }
 
 pub(crate) struct OverlayRangeIter<'a> {
-    base: Range<'a, Vec<u8>, Option<Vec<u8>>>,
-    delta: Range<'a, Vec<u8>, Option<Vec<u8>>>,
-    base_next: Option<(&'a Vec<u8>, &'a Option<Vec<u8>>)>,
-    delta_next: Option<(&'a Vec<u8>, &'a Option<Vec<u8>>)>,
+    base: Range<'a, Arc<[u8]>, Option<Arc<[u8]>>>,
+    delta: Range<'a, Arc<[u8]>, Option<Arc<[u8]>>>,
+    base_next: Option<OverlayEntry<'a>>,
+    delta_next: Option<OverlayEntry<'a>>,
     reverse: bool,
 }
 
 impl<'a> OverlayRangeIter<'a> {
-    fn step_base(&mut self) -> Option<(&'a Vec<u8>, &'a Option<Vec<u8>>)> {
+    fn step_base(&mut self) -> Option<OverlayEntry<'a>> {
         if self.reverse {
             self.base.next_back()
         } else {
@@ -129,7 +133,7 @@ impl<'a> OverlayRangeIter<'a> {
         }
     }
 
-    fn step_delta(&mut self) -> Option<(&'a Vec<u8>, &'a Option<Vec<u8>>)> {
+    fn step_delta(&mut self) -> Option<OverlayEntry<'a>> {
         if self.reverse {
             self.delta.next_back()
         } else {
@@ -145,38 +149,40 @@ impl<'a> Iterator for OverlayRangeIter<'a> {
         loop {
             let entry = match (self.base_next, self.delta_next) {
                 (None, None) => return None,
-                (Some((bk, bv)), None) => {
+                (Some(base), None) => {
                     self.base_next = self.step_base();
-                    (bk.as_slice(), bv.as_deref())
+                    borrow_entry(base)
                 }
-                (None, Some((dk, dv))) => {
+                (None, Some(delta)) => {
                     self.delta_next = self.step_delta();
-                    (dk.as_slice(), dv.as_deref())
+                    borrow_entry(delta)
                 }
-                (Some((bk, bv)), Some((dk, dv))) => {
+                (Some(base), Some(delta)) => {
+                    let (bk, _) = base;
+                    let (dk, _) = delta;
                     let ord = if self.reverse { dk.cmp(bk) } else { bk.cmp(dk) };
                     match ord {
                         std::cmp::Ordering::Equal => {
                             // `delta` overrides `base` for the same key.
                             self.base_next = self.step_base();
                             self.delta_next = self.step_delta();
-                            (dk.as_slice(), dv.as_deref())
+                            borrow_entry(delta)
                         }
                         std::cmp::Ordering::Less if !self.reverse => {
                             self.base_next = self.step_base();
-                            (bk.as_slice(), bv.as_deref())
+                            borrow_entry(base)
                         }
                         std::cmp::Ordering::Greater if self.reverse => {
                             self.delta_next = self.step_delta();
-                            (dk.as_slice(), dv.as_deref())
+                            borrow_entry(delta)
                         }
                         _ if !self.reverse => {
                             self.delta_next = self.step_delta();
-                            (dk.as_slice(), dv.as_deref())
+                            borrow_entry(delta)
                         }
                         _ => {
                             self.base_next = self.step_base();
-                            (bk.as_slice(), bv.as_deref())
+                            borrow_entry(base)
                         }
                     }
                 }

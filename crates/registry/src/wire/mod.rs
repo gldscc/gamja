@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 pub type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 pub type Reply = Response<Body>;
 pub(crate) type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug)]
 pub(crate) struct Error {
     pub status: u16,
     pub code: &'static str,
@@ -190,14 +191,18 @@ pub(crate) fn valid_id(value: &str) -> bool {
             }
         })
 }
+/// Return the hex portion of a `sha256:<hex>` digest without panicking on short or malformed inputs.
+pub(crate) fn digest_hex(digest: &str) -> &str {
+    digest.strip_prefix("sha256:").unwrap_or(digest)
+}
 pub(crate) fn repo_key(repo: &str) -> String {
     format!("r/{}", hex::encode(repo))
 }
 pub(crate) fn blob_key(repo: &str, digest: &str) -> String {
-    format!("{}/blobs/{}", repo_key(repo), &digest[7..])
+    format!("{}/blobs/{}", repo_key(repo), digest_hex(digest))
 }
 pub(crate) fn manifest_key(repo: &str, digest: &str) -> String {
-    format!("{}/manifests/{}", repo_key(repo), &digest[7..])
+    format!("{}/manifests/{}", repo_key(repo), digest_hex(digest))
 }
 pub(crate) fn range(value: Option<&http::HeaderValue>, size: u64) -> Result<Option<(u64, u64)>> {
     let Some(value) = value else { return Ok(None) };

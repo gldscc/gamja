@@ -913,3 +913,171 @@ fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
         assert!(reopened2.get(b"base/delete").unwrap().is_none());
     }
 }
+
+#[test]
+fn delta_overlay_bulk_writes_memory_lease_consistency_and_cow_flush() {
+    use std::collections::BTreeMap;
+    use volume::OverlayOp;
+
+    const ENTRY_OVERHEAD_BYTES: usize = 64;
+
+    fn expected_overlay_charge(overlay: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> usize {
+        overlay
+            .iter()
+            .map(|(k, v)| ENTRY_OVERHEAD_BYTES + k.len() + v.as_ref().map_or(0, Vec::len))
+            .sum()
+    }
+
+    fn drain_forward(snap: &volume::Snapshot) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = snap.scan(cursor.as_deref(), 64).unwrap();
+            out.extend(page.entries.clone());
+            cursor = page.next_cursor.clone();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        out
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlay-bulk-500.img");
+    let limits = Limits::for_memory_budget(16 * 1024 * 1024).unwrap();
+    let store = create(&path, limits);
+
+    let mut effective_model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    store
+        .transaction(|tx| {
+            for i in 0u32..100 {
+                let key = format!("bulk/{i:04}").into_bytes();
+                let val = format!("tree-base-{i:04}").into_bytes();
+                tx.put(&key, &val)?;
+                effective_model.insert(key, val);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let gen_before = store.generation().unwrap();
+    let baseline = store.budget_stats();
+    let baseline_general = baseline.used_bytes - baseline.cache_bytes;
+    let mut overlay_model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+
+    // Execute >500 overlay operations spanning multiple amortized doubling compactions
+    // (64 -> 128 -> 256 -> 512), including overwrites and deletes.
+    let mut snap_after_150 = None;
+    let mut model_after_150 = None;
+    let mut snap_after_350 = None;
+    let mut model_after_350 = None;
+
+    for step in 0u32..560 {
+        let key = format!("bulk/{step:04}").into_bytes();
+        let val = vec![(step % 251) as u8; 48 + (step as usize % 64)];
+        store.put_overlay(&key, &val).unwrap();
+        overlay_model.insert(key.clone(), Some(val.clone()));
+        effective_model.insert(key, val);
+
+        // Mix in overwrites and deletes against both compacted `base` and active `delta`.
+        if step > 10 && step % 7 == 0 {
+            let victim = format!("bulk/{:04}", step - 5).into_bytes();
+            store.delete_overlay(&victim).unwrap();
+            overlay_model.insert(victim.clone(), None);
+            effective_model.remove(&victim);
+        }
+        if step > 20 && step % 9 == 0 {
+            let target = format!("bulk/{:04}", step - 12).into_bytes();
+            let updated = format!("updated-{step:04}-payload").into_bytes();
+            store.put_overlay(&target, &updated).unwrap();
+            overlay_model.insert(target.clone(), Some(updated.clone()));
+            effective_model.insert(target, updated);
+        }
+
+        if step == 149 {
+            snap_after_150 = Some(store.snapshot().unwrap());
+            model_after_150 = Some(effective_model.clone());
+        }
+        if step == 349 {
+            snap_after_350 = Some(store.snapshot().unwrap());
+            model_after_350 = Some(effective_model.clone());
+        }
+    }
+
+    // Batch with same-batch overwrite + delete + resurrection.
+    store
+        .apply_overlay_batch(&[
+            OverlayOp::Put(b"bulk/0000", b"batch-first"),
+            OverlayOp::Put(b"bulk/0000", b"batch-second"),
+            OverlayOp::Delete(b"bulk/0001"),
+            OverlayOp::Put(b"bulk/0002", b"resurrect-2"),
+            OverlayOp::Delete(b"bulk/0002"),
+        ])
+        .unwrap();
+    overlay_model.insert(b"bulk/0000".to_vec(), Some(b"batch-second".to_vec()));
+    effective_model.insert(b"bulk/0000".to_vec(), b"batch-second".to_vec());
+    overlay_model.insert(b"bulk/0001".to_vec(), None);
+    effective_model.remove(b"bulk/0001".as_slice());
+    overlay_model.insert(b"bulk/0002".to_vec(), None);
+    effective_model.remove(b"bulk/0002".as_slice());
+
+    // Overlay has not auto-flushed; verify exact MemoryLease accounting with zero 2x-3x drift.
+    assert_eq!(store.generation().unwrap(), gen_before);
+    let expected_bytes = expected_overlay_charge(&overlay_model);
+    assert_eq!(store.overlay_pending_ops(), overlay_model.len());
+    assert_eq!(store.overlay_pending_bytes(), expected_bytes);
+
+    // Point-in-time snapshot consistency across compactions before dropping snapshots.
+    let s150 = snap_after_150.take().unwrap();
+    let m150 = model_after_150.unwrap();
+    assert_eq!(
+        drain_forward(&s150),
+        m150.into_iter().collect::<Vec<(Vec<u8>, Vec<u8>)>>()
+    );
+    drop(s150);
+
+    let s350 = snap_after_350.take().unwrap();
+    let m350 = model_after_350.unwrap();
+    assert_eq!(
+        drain_forward(&s350),
+        m350.into_iter().collect::<Vec<(Vec<u8>, Vec<u8>)>>()
+    );
+    drop(s350);
+
+    let after_writes = store.budget_stats();
+    assert_eq!(
+        after_writes.used_bytes - after_writes.cache_bytes - baseline_general,
+        expected_bytes
+    );
+
+    let snap_merged = store.snapshot().unwrap();
+    let expected_effective: Vec<(Vec<u8>, Vec<u8>)> = effective_model.clone().into_iter().collect();
+    assert_eq!(drain_forward(&snap_merged), expected_effective);
+
+    // Flush via 2-way streaming merge into COW B+Tree.
+    let stats = store.flush_delta_overlay().unwrap();
+    assert_eq!(stats.flushed_ops, overlay_model.len());
+    assert_eq!(stats.flushed_bytes, expected_bytes);
+    assert_eq!(stats.generation, gen_before + 1);
+    assert_eq!(store.overlay_pending_ops(), 0);
+    assert_eq!(store.overlay_pending_bytes(), 0);
+
+    // Snapshot captured before flush remains consistent; dropping it restores exact baseline lease.
+    assert_eq!(drain_forward(&snap_merged), expected_effective);
+    drop(snap_merged);
+    let after_flush = store.budget_stats();
+    assert_eq!(
+        after_flush.used_bytes - after_flush.cache_bytes,
+        baseline_general
+    );
+
+    // Verify flushed COW B+Tree state via fresh snapshot.
+    let snap_flushed = store.snapshot().unwrap();
+    assert_eq!(drain_forward(&snap_flushed), expected_effective);
+    assert!(snap_flushed.get(b"bulk/0001").unwrap().is_none());
+    assert!(snap_flushed.get(b"bulk/0002").unwrap().is_none());
+    assert_eq!(
+        snap_flushed.get(b"bulk/0000").unwrap().unwrap().as_slice(),
+        b"batch-second"
+    );
+}
