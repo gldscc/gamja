@@ -32,11 +32,19 @@ impl ConsensusEngine {
             });
         }
         if req.term.0 > meta.current_term {
-            meta = self.store.persist_term_and_vote(req.term.0, None)?;
-            st.current_term = meta.current_term;
-            st.role = ConsensusRole::Follower;
-            st.leader_id = None;
-            st.leader_addr = None;
+            match self.store.persist_term_and_vote(req.term.0, None) {
+                Ok(updated) => {
+                    meta = updated;
+                    st.current_term = meta.current_term;
+                    st.role = ConsensusRole::Follower;
+                    st.leader_id = None;
+                    st.leader_addr = None;
+                }
+                Err(err) => {
+                    self.demote_locked(st, None, None);
+                    return Err(err);
+                }
+            }
         }
 
         let (my_last_order, my_last_term) = self.store.last_log_cursor();
@@ -44,15 +52,24 @@ impl ConsensusEngine {
         let can_vote = meta.voted_for.is_none() || meta.voted_for == Some(req.candidate);
 
         if can_vote && log_up_to_date {
-            meta = self
+            match self
                 .store
-                .persist_term_and_vote(meta.current_term, Some(req.candidate))?;
-            st.current_term = meta.current_term;
-            st.election_deadline = Instant::now() + random_election_timeout(&self.config);
-            return Ok(VoteReply {
-                term: AuthorityTerm(meta.current_term),
-                granted: true,
-            });
+                .persist_term_and_vote(meta.current_term, Some(req.candidate))
+            {
+                Ok(updated) => {
+                    meta = updated;
+                    st.current_term = meta.current_term;
+                    st.election_deadline = Instant::now() + random_election_timeout(&self.config);
+                    return Ok(VoteReply {
+                        term: AuthorityTerm(meta.current_term),
+                        granted: true,
+                    });
+                }
+                Err(err) => {
+                    self.demote_locked(st, None, None);
+                    return Err(err);
+                }
+            }
         }
 
         Ok(VoteReply {
@@ -78,7 +95,13 @@ impl ConsensusEngine {
                 });
             }
             if req.term.0 > meta.current_term {
-                meta = self.store.persist_term_and_vote(req.term.0, None)?;
+                match self.store.persist_term_and_vote(req.term.0, None) {
+                    Ok(updated) => meta = updated,
+                    Err(err) => {
+                        self.demote_locked(st, None, None);
+                        return Err(err);
+                    }
+                }
             }
             st.current_term = meta.current_term;
             st.role = ConsensusRole::Follower;

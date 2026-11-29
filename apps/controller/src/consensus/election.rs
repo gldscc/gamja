@@ -74,7 +74,7 @@ impl ConsensusEngine {
                 .store
                 .persist_term_and_vote(next_term, Some(self.config.replica_id))
             else {
-                st.election_deadline = Instant::now() + random_election_timeout(&self.config);
+                self.demote_locked(st, None, None);
                 return;
             };
             st.current_term = meta.current_term;
@@ -133,7 +133,12 @@ impl ConsensusEngine {
                     received += 1;
                     any_responded = true;
                     if reply.term.0 > new_term {
-                        self.step_down_to_term(reply.term.0, None, None);
+                        if let Err(err) = self.step_down_to_term(reply.term.0, None, None) {
+                            eprintln!(
+                                "gamja-controller: failed to persist higher term {} on vote reply: {err}",
+                                reply.term.0
+                            );
+                        }
                         return;
                     }
                     if reply.granted {
@@ -229,7 +234,12 @@ impl ConsensusEngine {
             match rx.recv_timeout(rem) {
                 Ok((peer, Ok(reply))) => {
                     if reply.term.0 > term.0 {
-                        self.step_down_to_term(reply.term.0, None, None);
+                        if let Err(err) = self.step_down_to_term(reply.term.0, None, None) {
+                            eprintln!(
+                                "gamja-controller: failed to persist higher term {} on heartbeat reply: {err}",
+                                reply.term.0
+                            );
+                        }
                         return;
                     }
                     acks += 1;

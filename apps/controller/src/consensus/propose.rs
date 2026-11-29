@@ -381,7 +381,7 @@ impl ConsensusEngine {
                 }
                 Ok((peer_id, PeerReplicateResult::StaleTerm { current_term })) => {
                     let _ = peer_id;
-                    self.step_down_to_term(current_term.0, None, None);
+                    self.step_down_to_term(current_term.0, None, None)?;
                     return Err(ProposeError::NotLeader(
                         self.leader_redirect("stepped down on higher controller term"),
                     ));

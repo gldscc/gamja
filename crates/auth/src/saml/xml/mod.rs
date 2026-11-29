@@ -57,6 +57,18 @@ impl Element {
         self.children_elements().find(|el| el.local == local)
     }
 
+    pub fn count_children_local(&self, local: &str) -> usize {
+        self.children_elements()
+            .filter(|el| el.local == local)
+            .count()
+    }
+
+    pub fn count_descendants_local(&self, local: &str) -> usize {
+        self.children_elements()
+            .map(|el| usize::from(el.local == local) + el.count_descendants_local(local))
+            .sum()
+    }
+
     pub fn text(&self) -> String {
         let mut out = String::new();
         for node in &self.children {

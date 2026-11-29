@@ -5,6 +5,8 @@ mod election;
 mod peers;
 mod propose;
 mod rpc;
+#[cfg(test)]
+mod tests;
 mod types;
 
 pub(crate) use types::ControllerTlsMaterial;
@@ -24,7 +26,7 @@ use contracts::{
 use model::Result;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -260,17 +262,12 @@ impl ConsensusEngine {
         out
     }
 
-    pub(super) fn step_down_to_term(
+    fn demote_locked(
         &self,
-        higher_term: u64,
+        mut st: MutexGuard<'_, ConsensusState>,
         leader_id: Option<ReplicaId>,
         leader_addr: Option<Arc<str>>,
     ) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if higher_term > st.current_term {
-            let _ = self.store.persist_term_and_vote(higher_term, None);
-            st.current_term = higher_term;
-        }
         st.role = ConsensusRole::Follower;
         st.leader_id = leader_id;
         st.leader_addr = leader_addr;
@@ -279,14 +276,27 @@ impl ConsensusEngine {
         self.liveness.on_step_down();
     }
 
-    pub(super) fn step_down_quorum_lost(&self) {
+    pub(super) fn step_down_to_term(
+        &self,
+        higher_term: u64,
+        leader_id: Option<ReplicaId>,
+        leader_addr: Option<Arc<str>>,
+    ) -> Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.role = ConsensusRole::Follower;
-        st.leader_id = None;
-        st.leader_addr = None;
-        st.election_deadline = Instant::now() + random_election_timeout(&self.config);
-        drop(st);
-        self.liveness.on_step_down();
+        if higher_term > st.current_term {
+            if let Err(err) = self.store.persist_term_and_vote(higher_term, None) {
+                self.demote_locked(st, None, None);
+                return Err(err);
+            }
+            st.current_term = higher_term;
+        }
+        self.demote_locked(st, leader_id, leader_addr);
+        Ok(())
+    }
+
+    pub(super) fn step_down_quorum_lost(&self) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.demote_locked(st, None, None);
     }
 }
 

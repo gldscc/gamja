@@ -711,3 +711,426 @@ p, role:share-rw, files, *, dataset-team/*, allow"
     server.shutdown().await.unwrap();
     let _ = URL_SAFE_NO_PAD;
 }
+
+fn sign_c14n_element(keypair: &EcdsaKeyPair, c14n_target: &str, target_id: &str) -> String {
+    let rng = SystemRandom::new();
+    let digest_b64 = STANDARD.encode(Sha256::digest(c14n_target.as_bytes()));
+    let c14n_signed_info = format!(
+        "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
+<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod>\
+<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256\"></ds:SignatureMethod>\
+<ds:Reference URI=\"#{target_id}\">\
+<ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"></ds:Transform><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms>\
+<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>\
+<ds:DigestValue>{digest_b64}</ds:DigestValue>\
+</ds:Reference></ds:SignedInfo>"
+    );
+    let sig_bytes = keypair.sign(&rng, c14n_signed_info.as_bytes()).unwrap();
+    let sig_b64 = STANDARD.encode(sig_bytes.as_ref());
+    format!(
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{c14n_signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>"
+    )
+}
+
+fn build_c14n_assertion(
+    assertion_id: &str,
+    issuer: &str,
+    subject: &str,
+    subject_confirmation_xml: &str,
+    audience: &str,
+    not_after_offset: i64,
+) -> String {
+    let issue_instant = iso_offset(0);
+    let not_before = iso_offset(-30);
+    let not_after = iso_offset(not_after_offset);
+    format!(
+        "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{assertion_id}\" IssueInstant=\"{issue_instant}\" Version=\"2.0\">\
+<saml:Issuer>{issuer}</saml:Issuer>\
+<saml:Subject><saml:NameID>{subject}</saml:NameID>{subject_confirmation_xml}</saml:Subject>\
+<saml:Conditions NotBefore=\"{not_before}\" NotOnOrAfter=\"{not_after}\"><saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions>\
+<saml:AttributeStatement><saml:Attribute Name=\"groups\"><saml:AttributeValue>finance-readers</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>\
+</saml:Assertion>"
+    )
+}
+
+fn wrap_saml_response(
+    response_id: &str,
+    in_response_to: &str,
+    acs_url: &str,
+    issuer: &str,
+    body_xml: &str,
+) -> String {
+    let issue_instant = iso_offset(0);
+    format!(
+        "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" Destination=\"{acs_url}\" ID=\"{response_id}\" InResponseTo=\"{in_response_to}\" IssueInstant=\"{issue_instant}\" Version=\"2.0\">\
+<saml:Issuer xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\">{issuer}</saml:Issuer>\
+<samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"></samlp:StatusCode></samlp:Status>\
+{body_xml}\
+</samlp:Response>"
+    )
+}
+
+async fn submit_saml_xml(
+    authority: &Authority,
+    build_xml: impl FnOnce(&str) -> String,
+) -> Result<auth::ConsoleSession> {
+    let start = authority.saml_start().await.unwrap();
+    let loc = url::Url::parse(&start.authorization_url).unwrap();
+    let relay_state = loc
+        .query_pairs()
+        .find(|(k, _)| k == "RelayState")
+        .unwrap()
+        .1
+        .into_owned();
+    let req_id = format!("_{relay_state}");
+    let xml = build_xml(&req_id);
+    authority
+        .saml_acs(
+            &STANDARD.encode(xml.as_bytes()),
+            Some(&relay_state),
+            &start.pending_cookie,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn saml_xsw_and_mandatory_subject_confirmation_hardening() {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let keypair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let cert_pem = build_p256_cert_pem(keypair.public_key().as_ref());
+
+    let origin = "http://127.0.0.1:18443";
+    let acs_url = format!("{origin}/auth/saml/acs");
+    let sp_entity = format!("{origin}/auth/saml/metadata");
+    let issuer = "https://idp.corp.local/saml";
+
+    let mut cfg = Config::new(origin).unwrap();
+    cfg.allow_insecure_loopback = true;
+    cfg.bootstrap_admin_password = Some(zeroize::Zeroizing::new("super-secret-admin-pass".into()));
+    cfg.console = Some(Arc::new(NullConsole));
+    cfg.saml = Some(SamlConfig {
+        entity_id: issuer.into(),
+        sso_url: "https://idp.corp.local/sso".into(),
+        sp_entity_id: None,
+        idp_certificate_pem: cert_pem,
+        groups_attribute: "groups".into(),
+        roles_attribute: "roles".into(),
+        email_attribute: "email".into(),
+        name_attribute: "displayName".into(),
+        clock_skew_secs: 60,
+        label: Some("Corp SAML".into()),
+    });
+    cfg.rbac = Some(Arc::new(
+        auth::rbac::Policy::new(auth::rbac::Settings {
+            scopes: vec!["groups".into()],
+            default_role: None,
+            policy_csv: "g, groups:finance-readers, role:finance-ro\np, role:finance-ro, buckets, get, finance-ledger, allow"
+                .into(),
+        })
+        .unwrap(),
+    ));
+
+    let authority = Authority::new(Arc::new(Memory::default()), cfg)
+        .await
+        .unwrap();
+
+    let valid_sc = |req_id: &str, noa_offset: i64| {
+        let not_after = iso_offset(noa_offset);
+        format!(
+            "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">\
+<saml:SubjectConfirmationData InResponseTo=\"{req_id}\" NotOnOrAfter=\"{not_after}\" Recipient=\"{acs_url}\"></saml:SubjectConfirmationData>\
+</saml:SubjectConfirmation>"
+        )
+    };
+
+    let sign_assertion = |c14n_assertion: &str, assertion_id: &str| {
+        let sig = sign_c14n_element(&keypair, c14n_assertion, assertion_id);
+        c14n_assertion.replacen(
+            &format!("<saml:Issuer>{issuer}</saml:Issuer>"),
+            &format!("<saml:Issuer>{issuer}</saml:Issuer>{sig}"),
+            1,
+        )
+    };
+
+    // 1. Single-Assertion signed Response with complete valid SubjectConfirmationData -> succeeds.
+    let ok_res = submit_saml_xml(&authority, |req_id| {
+        let a = build_c14n_assertion(
+            "_a_ok",
+            issuer,
+            "alice@corp.io",
+            &valid_sc(req_id, 300),
+            &sp_entity,
+            300,
+        );
+        wrap_saml_response(
+            "_r_ok",
+            req_id,
+            &acs_url,
+            issuer,
+            &sign_assertion(&a, "_a_ok"),
+        )
+    })
+    .await;
+    assert!(ok_res.is_ok());
+
+    // 2. Response with 2 Assertions (valid signed + injected unsigned) -> rejected.
+    let two_assertions_res = submit_saml_xml(&authority, |req_id| {
+        let signed_a = sign_assertion(
+            &build_c14n_assertion(
+                "_a_signed",
+                issuer,
+                "alice@corp.io",
+                &valid_sc(req_id, 300),
+                &sp_entity,
+                300,
+            ),
+            "_a_signed",
+        );
+        let unsigned_evil = build_c14n_assertion(
+            "_a_evil",
+            issuer,
+            "evil@corp.io",
+            &valid_sc(req_id, 300),
+            &sp_entity,
+            300,
+        );
+        wrap_saml_response(
+            "_r_two_a",
+            req_id,
+            &acs_url,
+            issuer,
+            &format!("{signed_a}{unsigned_evil}"),
+        )
+    })
+    .await;
+    assert!(matches!(two_assertions_res, Err(Error::Unauthorized)));
+
+    // 2b. Unsigned injected Assertion first + valid signed Assertion second -> rejected.
+    let evil_first_res = submit_saml_xml(&authority, |req_id| {
+        let signed_a = sign_assertion(
+            &build_c14n_assertion(
+                "_a_signed2",
+                issuer,
+                "alice@corp.io",
+                &valid_sc(req_id, 300),
+                &sp_entity,
+                300,
+            ),
+            "_a_signed2",
+        );
+        let unsigned_evil = build_c14n_assertion(
+            "_a_evil2",
+            issuer,
+            "evil@corp.io",
+            &valid_sc(req_id, 300),
+            &sp_entity,
+            300,
+        );
+        wrap_saml_response(
+            "_r_evil_first",
+            req_id,
+            &acs_url,
+            issuer,
+            &format!("{unsigned_evil}{signed_a}"),
+        )
+    })
+    .await;
+    assert!(matches!(evil_first_res, Err(Error::Unauthorized)));
+
+    // 2c. Nested extra Assertion inside Extensions -> rejected.
+    let nested_extra_res = submit_saml_xml(&authority, |req_id| {
+        let signed_a = sign_assertion(
+            &build_c14n_assertion(
+                "_a_signed3",
+                issuer,
+                "alice@corp.io",
+                &valid_sc(req_id, 300),
+                &sp_entity,
+                300,
+            ),
+            "_a_signed3",
+        );
+        let nested_a = build_c14n_assertion(
+            "_a_nested",
+            issuer,
+            "evil@corp.io",
+            &valid_sc(req_id, 300),
+            &sp_entity,
+            300,
+        );
+        wrap_saml_response(
+            "_r_nested_a",
+            req_id,
+            &acs_url,
+            issuer,
+            &format!("<samlp:Extensions>{nested_a}</samlp:Extensions>{signed_a}"),
+        )
+    })
+    .await;
+    assert!(matches!(nested_extra_res, Err(Error::Unauthorized)));
+
+    // 2d. Single Assertion hidden inside Extensions (not direct child of Response) -> rejected.
+    let non_direct_assertion_res = submit_saml_xml(&authority, |req_id| {
+        let signed_a = sign_assertion(
+            &build_c14n_assertion(
+                "_a_hidden",
+                issuer,
+                "alice@corp.io",
+                &valid_sc(req_id, 300),
+                &sp_entity,
+                300,
+            ),
+            "_a_hidden",
+        );
+        wrap_saml_response(
+            "_r_hidden_a",
+            req_id,
+            &acs_url,
+            issuer,
+            &format!("<samlp:Extensions>{signed_a}</samlp:Extensions>"),
+        )
+    })
+    .await;
+    assert!(matches!(non_direct_assertion_res, Err(Error::Unauthorized)));
+
+    // 3. Assertion with 2 Signature elements -> rejected.
+    let two_assertion_sigs_res = submit_saml_xml(&authority, |req_id| {
+        let c14n_a = build_c14n_assertion(
+            "_a_2sig",
+            issuer,
+            "alice@corp.io",
+            &valid_sc(req_id, 300),
+            &sp_entity,
+            300,
+        );
+        let sig = sign_c14n_element(&keypair, &c14n_a, "_a_2sig");
+        let doubled = c14n_a.replacen(
+            &format!("<saml:Issuer>{issuer}</saml:Issuer>"),
+            &format!("<saml:Issuer>{issuer}</saml:Issuer>{sig}{sig}"),
+            1,
+        );
+        wrap_saml_response("_r_2asig", req_id, &acs_url, issuer, &doubled)
+    })
+    .await;
+    assert!(matches!(two_assertion_sigs_res, Err(Error::Unauthorized)));
+
+    // 3b. Response with 2 Signature elements -> rejected.
+    let two_response_sigs_res = submit_saml_xml(&authority, |req_id| {
+        let c14n_a = build_c14n_assertion(
+            "_a_resp2sig",
+            issuer,
+            "alice@corp.io",
+            &valid_sc(req_id, 300),
+            &sp_entity,
+            300,
+        );
+        let c14n_r = wrap_saml_response("_r_2rsig", req_id, &acs_url, issuer, &c14n_a);
+        let r_sig = sign_c14n_element(&keypair, &c14n_r, "_r_2rsig");
+        c14n_r.replacen(
+            "</saml:Issuer>",
+            &format!("</saml:Issuer>{r_sig}{r_sig}"),
+            1,
+        )
+    })
+    .await;
+    assert!(matches!(two_response_sigs_res, Err(Error::Unauthorized)));
+
+    // 4. Assertion-only signed Response missing SubjectConfirmationData or its required attributes -> rejected.
+    let not_after = iso_offset(300);
+    let expired_noa = iso_offset(-120);
+    let invalid_confirmations = [
+        String::new(),
+        "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"></saml:SubjectConfirmation>".to_owned(),
+        format!(
+            "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">\
+<saml:SubjectConfirmationData NotOnOrAfter=\"{not_after}\" Recipient=\"{acs_url}\"></saml:SubjectConfirmationData>\
+</saml:SubjectConfirmation>"
+        ),
+        format!(
+            "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">\
+<saml:SubjectConfirmationData InResponseTo=\"_wrong_request_id\" NotOnOrAfter=\"{not_after}\" Recipient=\"{acs_url}\"></saml:SubjectConfirmationData>\
+</saml:SubjectConfirmation>"
+        ),
+        format!(
+            "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">\
+<saml:SubjectConfirmationData InResponseTo=\"__REQ_ID__\" NotOnOrAfter=\"{not_after}\"></saml:SubjectConfirmationData>\
+</saml:SubjectConfirmation>"
+        ),
+        format!(
+            "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">\
+<saml:SubjectConfirmationData InResponseTo=\"__REQ_ID__\" NotOnOrAfter=\"{not_after}\" Recipient=\"https://evil.example/acs\"></saml:SubjectConfirmationData>\
+</saml:SubjectConfirmation>"
+        ),
+        format!(
+            "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">\
+<saml:SubjectConfirmationData InResponseTo=\"__REQ_ID__\" Recipient=\"{acs_url}\"></saml:SubjectConfirmationData>\
+</saml:SubjectConfirmation>"
+        ),
+        format!(
+            "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">\
+<saml:SubjectConfirmationData InResponseTo=\"__REQ_ID__\" NotOnOrAfter=\"{expired_noa}\" Recipient=\"{acs_url}\"></saml:SubjectConfirmationData>\
+</saml:SubjectConfirmation>"
+        ),
+    ];
+    for (idx, sc_template) in invalid_confirmations.iter().enumerate() {
+        let res = submit_saml_xml(&authority, |req_id| {
+            let sc_xml = sc_template.replace("__REQ_ID__", req_id);
+            let assertion_id = format!("_a_scd_{idx}");
+            let c14n_a = build_c14n_assertion(
+                &assertion_id,
+                issuer,
+                "alice@corp.io",
+                &sc_xml,
+                &sp_entity,
+                300,
+            );
+            wrap_saml_response(
+                &format!("_r_scd_{idx}"),
+                req_id,
+                &acs_url,
+                issuer,
+                &sign_assertion(&c14n_a, &assertion_id),
+            )
+        })
+        .await;
+        assert!(
+            matches!(res, Err(Error::Unauthorized)),
+            "expected Unauthorized for SubjectConfirmation case {idx}"
+        );
+    }
+
+    // 5. Response-only signed Response: valid SubjectConfirmationData succeeds, missing fails.
+    let resp_only_ok = submit_saml_xml(&authority, |req_id| {
+        let c14n_a = build_c14n_assertion(
+            "_a_ro_ok",
+            issuer,
+            "alice@corp.io",
+            &valid_sc(req_id, 300),
+            &sp_entity,
+            300,
+        );
+        let c14n_r = wrap_saml_response("_r_ro_ok", req_id, &acs_url, issuer, &c14n_a);
+        let r_sig = sign_c14n_element(&keypair, &c14n_r, "_r_ro_ok");
+        c14n_r.replacen("</saml:Issuer>", &format!("</saml:Issuer>{r_sig}"), 1)
+    })
+    .await;
+    assert!(resp_only_ok.is_ok());
+
+    let resp_only_missing_scd = submit_saml_xml(&authority, |req_id| {
+        let c14n_a = build_c14n_assertion(
+            "_a_ro_missing",
+            issuer,
+            "alice@corp.io",
+            "",
+            &sp_entity,
+            300,
+        );
+        let c14n_r = wrap_saml_response("_r_ro_missing", req_id, &acs_url, issuer, &c14n_a);
+        let r_sig = sign_c14n_element(&keypair, &c14n_r, "_r_ro_missing");
+        c14n_r.replacen("</saml:Issuer>", &format!("</saml:Issuer>{r_sig}"), 1)
+    })
+    .await;
+    assert!(matches!(resp_only_missing_scd, Err(Error::Unauthorized)));
+}
