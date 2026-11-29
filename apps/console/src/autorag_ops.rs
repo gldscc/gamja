@@ -18,7 +18,10 @@ use contracts::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 use transport::PooledStateClient;
 
 const MAX_AUTORAG_POLICIES: usize = 1024;
@@ -104,12 +107,16 @@ struct AutoRagFallbackState {
 }
 
 pub struct AutoRagCatalogService {
-    state: Option<PooledStateClient>,
+    state: Option<Arc<dyn StateStore>>,
     fallback: Mutex<AutoRagFallbackState>,
 }
 
 impl AutoRagCatalogService {
     pub fn new(state: Option<PooledStateClient>) -> Self {
+        Self::with_store(state.map(|s| Arc::new(s) as Arc<dyn StateStore>))
+    }
+
+    pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
         Self {
             state,
             fallback: Mutex::new(AutoRagFallbackState::default()),
@@ -128,7 +135,7 @@ impl AutoRagCatalogService {
             .policies
             .clone();
 
-        load_state_entries(self.state.as_ref(), STATE_META_PREFIX, 32, |_, raw| {
+        load_state_entries(self.state.as_deref(), STATE_META_PREFIX, 32, |_, raw| {
             if let Ok(rec) = serde_json::from_slice::<StoredConsoleAutoRag>(raw) {
                 out.insert(rec.policy.policy_id.clone(), rec);
             }
@@ -139,7 +146,7 @@ impl AutoRagCatalogService {
     fn persist_record(&self, rec: &StoredConsoleAutoRag) -> Result<()> {
         let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
         if let Some(state) = &self.state {
-            let _ = state.save(&Self::meta_key(&rec.policy.policy_id), &encoded);
+            state.save(&Self::meta_key(&rec.policy.policy_id), &encoded)?;
         }
         let mut guard = self
             .fallback
@@ -153,7 +160,7 @@ impl AutoRagCatalogService {
 
     fn remove_record(&self, policy_id: &str) -> Result<()> {
         if let Some(state) = &self.state {
-            let _ = state.remove(&Self::meta_key(policy_id));
+            state.remove(&Self::meta_key(policy_id))?;
         }
         let mut guard = self
             .fallback
@@ -326,5 +333,87 @@ impl AutoRagCatalogService {
             replayed_ids,
             status: rec.to_masked_reply(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{StateMutation, StatePage, StateValue};
+
+    struct FailingStateStore;
+
+    impl StateStore for FailingStateStore {
+        fn load(&self, _key: &str) -> Result<Option<StateValue>> {
+            Ok(None)
+        }
+
+        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+            Err(Error::Io(std::io::Error::other(
+                "injected autorag save failure",
+            )))
+        }
+
+        fn remove(&self, _key: &str) -> Result<()> {
+            Err(Error::Io(std::io::Error::other(
+                "injected autorag remove failure",
+            )))
+        }
+
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+            Err(Error::Io(std::io::Error::other("injected apply failure")))
+        }
+    }
+
+    #[test]
+    fn persist_and_remove_autorag_propagate_state_errors_without_fallback_mutation() {
+        let svc = AutoRagCatalogService::with_store(Some(Arc::new(FailingStateStore)));
+        let rec = StoredConsoleAutoRag {
+            policy: AutoRagPolicy {
+                policy_id: "rag-fail-1".into(),
+                source_bucket: "bucket-a".into(),
+                prefix_filter: String::new(),
+                target_table: "docs_tbl".into(),
+                vector_index_name: None,
+                sparse_index_name: None,
+                chunk_tokens: 256,
+                chunk_overlap: 32,
+                sparse_bm25: true,
+                dense_embed: None,
+                max_object_bytes: 1024 * 1024,
+                enabled: true,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            stats: AutoRagStats {
+                policy_id: "rag-fail-1".into(),
+                ..AutoRagStats::default()
+            },
+            dlq_entries: Vec::new(),
+            owner: "alice".into(),
+        };
+        assert!(svc.persist_record(&rec).is_err());
+        assert!(svc.fallback.lock().unwrap().policies.is_empty());
+
+        svc.fallback
+            .lock()
+            .unwrap()
+            .policies
+            .insert("rag-fail-1".into(), rec);
+        assert!(svc.remove_record("rag-fail-1").is_err());
+        assert!(
+            svc.fallback
+                .lock()
+                .unwrap()
+                .policies
+                .contains_key("rag-fail-1")
+        );
     }
 }

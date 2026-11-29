@@ -306,7 +306,7 @@ fn state_namespace_access(role: PeerRole, ns: &str) -> Option<bool> {
         PeerRole::GatewayRegistry => matches!(ns, "registry" | "identity").then_some(false),
         PeerRole::GatewayWebdav => matches!(ns, "webdav-locks" | "identity").then_some(false),
         PeerRole::Console => match ns {
-            "identity" | "web-multipart" => Some(false),
+            "identity" | "web-multipart" | "branches" | "projections" | "autorag" => Some(false),
             "registry" => Some(true),
             _ => None,
         },
@@ -332,4 +332,27 @@ pub(crate) fn authorize_catalog_mutation(
         return Err(Error::Unauthorized);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_state_namespace_access_allows_catalog_rw_and_registry_ro() {
+        for ns in [
+            "identity",
+            "web-multipart",
+            "branches",
+            "projections",
+            "autorag",
+        ] {
+            assert_eq!(state_namespace_access(PeerRole::Console, ns), Some(false));
+        }
+        assert_eq!(
+            state_namespace_access(PeerRole::Console, "registry"),
+            Some(true)
+        );
+        assert_eq!(state_namespace_access(PeerRole::Console, "s3-state"), None);
+    }
 }

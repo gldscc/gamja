@@ -8,7 +8,6 @@ use crate::{
     user_ops::{ApiResult, UserApiError, UserOpsService, now_ms, validate_segment},
     user_tables_ops::eval_effective_rules,
 };
-use contracts::StateStore;
 use model::{Error, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -118,7 +117,7 @@ impl UserOpsService {
             .map_err(|_| Error::ResourceExhausted("volume lock poisoned".into()))?
             .volumes
             .clone();
-        load_state_entries(self.state.as_ref(), "cu/volumes/", 8, |_, raw| {
+        load_state_entries(self.state.as_deref(), "cu/volumes/", 8, |_, raw| {
             if let Ok(rec) = serde_json::from_slice::<StoredVolumeRecord>(raw) {
                 map.insert(rec.volume.id.clone(), rec);
             }
@@ -142,14 +141,16 @@ impl UserOpsService {
             .cloned())
     }
 
-    fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()> {
+    pub(crate) fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()> {
         let bytes = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
         if let Some(state) = &self.state {
-            let _ = state.save(&format!("cu/volumes/{}", rec.volume.id), &bytes);
+            state.save(&format!("cu/volumes/{}", rec.volume.id), &bytes)?;
         }
-        if let Ok(mut guard) = self.fallback.lock() {
-            guard.volumes.insert(rec.volume.id.clone(), rec.clone());
-        }
+        let mut guard = self
+            .fallback
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("volume lock poisoned".into()))?;
+        guard.volumes.insert(rec.volume.id.clone(), rec.clone());
         Ok(())
     }
 
@@ -163,7 +164,7 @@ impl UserOpsService {
             .cloned()
             .unwrap_or_default();
         let prefix = format!("cu/snapshots/{volume_id}/");
-        load_state_entries(self.state.as_ref(), &prefix, 8, |_, raw| {
+        load_state_entries(self.state.as_deref(), &prefix, 8, |_, raw| {
             if let Ok(snap) = serde_json::from_slice::<VolumeSnapshot>(raw) {
                 map.insert(snap.snap_id.clone(), snap);
             }
@@ -173,21 +174,23 @@ impl UserOpsService {
         Ok(list)
     }
 
-    fn save_snapshot(&self, snap: &VolumeSnapshot) -> Result<()> {
+    pub(crate) fn save_snapshot(&self, snap: &VolumeSnapshot) -> Result<()> {
         let bytes = serde_json::to_vec(snap).map_err(|e| Error::Backend(Box::new(e)))?;
         if let Some(state) = &self.state {
-            let _ = state.save(
+            state.save(
                 &format!("cu/snapshots/{}/{}", snap.volume_id, snap.snap_id),
                 &bytes,
-            );
+            )?;
         }
-        if let Ok(mut guard) = self.fallback.lock() {
-            guard
-                .snapshots
-                .entry(snap.volume_id.clone())
-                .or_default()
-                .insert(snap.snap_id.clone(), snap.clone());
-        }
+        let mut guard = self
+            .fallback
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("snapshot lock poisoned".into()))?;
+        guard
+            .snapshots
+            .entry(snap.volume_id.clone())
+            .or_default()
+            .insert(snap.snap_id.clone(), snap.clone());
         Ok(())
     }
 }

@@ -1,12 +1,11 @@
 //! Shared paginated `StateStore` scan helper for `gamja-console`.
 
 use contracts::StateStore;
-use transport::PooledStateClient;
 
 /// Iterate up to `max_pages` batches from `StateStore::list(prefix, ...)` and invoke
 /// `on_entry(key, value_bytes)` for each loadable entry.
 pub(crate) fn load_state_entries<F>(
-    state: Option<&PooledStateClient>,
+    state: Option<&dyn StateStore>,
     prefix: &str,
     max_pages: usize,
     mut on_entry: F,

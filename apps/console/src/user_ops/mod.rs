@@ -23,6 +23,7 @@ use crate::{
 };
 use auth::Authority;
 use bytes::Bytes;
+use contracts::StateStore;
 use hmac::{Hmac, Mac};
 use http::{HeaderValue, Method, Request};
 use http_body_util::Full;
@@ -36,7 +37,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use transport::PooledStateClient;
 use zeroize::Zeroizing;
 
 const MAX_AUTHORITY_REPLY_BYTES: usize = 512 * 1024;
@@ -66,7 +66,7 @@ pub struct UserOpsService {
     pub(crate) ops: Arc<OpsProxyService>,
     pub(crate) bucket_storage: Arc<RemoteBucketStorage>,
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
-    pub(crate) state: Option<PooledStateClient>,
+    pub(crate) state: Option<Arc<dyn StateStore>>,
     pub(crate) branches: BranchCatalogService,
     pub(crate) projections: ProjectionCatalogService,
     pub(crate) autorag: AutoRagCatalogService,
@@ -90,7 +90,10 @@ impl UserOpsService {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|e| Error::Backend(Box::new(e)))?;
         let pool = ops.provider().agent_pool();
-        let state = pool.pooled_state("web-multipart").ok();
+        let state = pool
+            .pooled_state("web-multipart")
+            .ok()
+            .map(|s| Arc::new(s) as Arc<dyn StateStore>);
         let branch_state = pool.pooled_state("branches").ok();
         let proj_state = pool.pooled_state("projections").ok();
         let autorag_state = pool.pooled_state("autorag").ok();
@@ -109,6 +112,12 @@ impl UserOpsService {
             endpoints,
             public_origin,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_state_store(mut self, state: Option<Arc<dyn StateStore>>) -> Self {
+        self.state = state;
+        self
     }
 
     pub fn endpoints(&self) -> &UserEndpointsResponse {
@@ -169,5 +178,254 @@ impl UserOpsService {
                     .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        provider::ClusterProvider,
+        user_volumes_hooks::{UserVolume, VolumeSnapshot},
+    };
+    use contracts::{
+        ObjectService, StateCondition, StateMutation, StatePage, StateValue, files::FilesPort,
+    };
+    use http::StatusCode;
+    use model::DatasetId;
+    use std::{
+        net::Ipv4Addr,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+
+    #[derive(Default)]
+    struct ToggleFailStateStore {
+        fail_writes: AtomicBool,
+        data: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl ToggleFailStateStore {
+        fn failing() -> Self {
+            Self {
+                fail_writes: AtomicBool::new(true),
+                data: Mutex::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    impl StateStore for ToggleFailStateStore {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            Ok(self.data.lock().unwrap().get(key).cloned().map(Into::into))
+        }
+
+        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected state.save failure",
+                )));
+            }
+            self.data
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn remove(&self, key: &str) -> Result<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected state.remove failure",
+                )));
+            }
+            self.data.lock().unwrap().remove(key);
+            Ok(())
+        }
+
+        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+            let guard = self.data.lock().unwrap();
+            let mut keys: Vec<String> = guard
+                .keys()
+                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+                .take(limit.saturating_add(1))
+                .cloned()
+                .collect();
+            let next_cursor = if keys.len() > limit {
+                keys.pop();
+                keys.last().cloned()
+            } else {
+                None
+            };
+            Ok(StatePage { keys, next_cursor })
+        }
+
+        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected state.apply failure",
+                )));
+            }
+            let mut guard = self.data.lock().unwrap();
+            for c in changes {
+                let cur = guard.get(&c.key);
+                let ok = match c.condition {
+                    StateCondition::Any => true,
+                    StateCondition::Missing => cur.is_none(),
+                    StateCondition::Revision(rev) => {
+                        cur.is_some_and(|v| model::ChunkId::from_bytes(v) == rev)
+                    }
+                };
+                if !ok {
+                    return Err(Error::Conflict("state CAS mismatch".into()));
+                }
+            }
+            for c in changes {
+                match &c.value {
+                    Some(v) => {
+                        guard.insert(c.key.clone(), v.clone());
+                    }
+                    None => {
+                        guard.remove(&c.key);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    async fn build_user_ops_with_state(state: Arc<dyn StateStore>) -> UserOpsService {
+        let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
+        auth_cfg.allow_insecure_loopback = true;
+        let authority = Authority::new(Arc::new(ToggleFailStateStore::default()), auth_cfg)
+            .await
+            .unwrap();
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(loopback),
+            AgentPoolConfig::loopback("test-token"),
+        )
+        .unwrap();
+        let catalog = Arc::new(pool.pooled_catalog());
+        let objects: Arc<dyn ObjectService> =
+            Arc::new(pool.pooled_objects(None, Some("user")).unwrap());
+        let bucket_storage = Arc::new(RemoteBucketStorage::new(Arc::clone(&catalog) as _, objects));
+        let pool_for_files = pool.clone();
+        let files_factory = Arc::new(move |dataset: DatasetId| -> Arc<dyn FilesPort> {
+            Arc::new(pool_for_files.pooled_files(Some(dataset)))
+        });
+        let file_share_storage = Arc::new(RemoteFileShareStorage::new(
+            Arc::clone(&catalog) as _,
+            files_factory,
+            "127.0.0.1".into(),
+            2049,
+        ));
+        let provider = Arc::new(ClusterProvider::new(pool, None, false));
+        let ops = Arc::new(OpsProxyService::new(provider, None).unwrap());
+        let endpoints = UserEndpointsResponse {
+            s3: None,
+            table: None,
+            dynamodb: None,
+            registry: None,
+            webdav: None,
+            nfs: None,
+        };
+        UserOpsService::new(
+            authority,
+            loopback,
+            ops,
+            bucket_storage,
+            file_share_storage,
+            "http://127.0.0.1:8080".into(),
+            endpoints,
+        )
+        .unwrap()
+        .with_state_store(Some(state))
+    }
+
+    #[tokio::test]
+    async fn state_save_failures_propagate_without_mutating_user_fallback() {
+        let store = Arc::new(ToggleFailStateStore::failing());
+        let svc = build_user_ops_with_state(store.clone()).await;
+
+        let err = svc.save_table_owner("orders", "alice").unwrap_err();
+        assert_eq!(
+            ConsoleErrorMapper::status_code(&err),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            !svc.fallback
+                .lock()
+                .unwrap()
+                .table_owners
+                .contains_key("orders")
+        );
+
+        // Seed fallback directly and verify remove_table_owner propagates Err without deleting fallback.
+        svc.fallback
+            .lock()
+            .unwrap()
+            .table_owners
+            .insert("seeded".into(), "alice".into());
+        let rm_err = svc.remove_table_owner("seeded").unwrap_err();
+        assert_eq!(
+            ConsoleErrorMapper::status_code(&rm_err),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            svc.fallback
+                .lock()
+                .unwrap()
+                .table_owners
+                .get("seeded")
+                .map(String::as_str),
+            Some("alice")
+        );
+
+        let vol = StoredVolumeRecord {
+            volume: UserVolume {
+                id: "vol-fail-1".into(),
+                pvc_name: None,
+                namespace: Some("alice".into()),
+                capacity_bytes: 1024,
+                used_bytes: Some(0),
+                tier: "nvme".into(),
+                storage_class: None,
+                mount_state: "Detached".into(),
+                attached_node: None,
+                volume_mode: None,
+                access_modes: None,
+                created_at_ms: Some(1),
+            },
+            owner: Some("alice".into()),
+            generation: 1,
+            restored_from_snap_id: None,
+        };
+        let vol_err = svc.save_volume(&vol).unwrap_err();
+        assert_eq!(
+            ConsoleErrorMapper::status_code(&vol_err),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            !svc.fallback
+                .lock()
+                .unwrap()
+                .volumes
+                .contains_key("vol-fail-1")
+        );
+
+        let snap = VolumeSnapshot {
+            snap_id: "snap-fail-1".into(),
+            volume_id: "vol-fail-1".into(),
+            name: Some("s1".into()),
+            size_bytes: Some(1024),
+            state: Some("ready".into()),
+            created_at_ms: Some(2),
+        };
+        let snap_err = svc.save_snapshot(&snap).unwrap_err();
+        assert_eq!(
+            ConsoleErrorMapper::status_code(&snap_err),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(svc.fallback.lock().unwrap().snapshots.is_empty());
     }
 }

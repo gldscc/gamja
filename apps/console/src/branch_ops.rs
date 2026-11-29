@@ -17,7 +17,10 @@ use contracts::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 use transport::PooledStateClient;
 
 type LoadedCatalog = (
@@ -45,12 +48,16 @@ struct BranchFallbackState {
 }
 
 pub struct BranchCatalogService {
-    state: Option<PooledStateClient>,
+    state: Option<Arc<dyn StateStore>>,
     fallback: Mutex<BranchFallbackState>,
 }
 
 impl BranchCatalogService {
     pub fn new(state: Option<PooledStateClient>) -> Self {
+        Self::with_store(state.map(|s| Arc::new(s) as Arc<dyn StateStore>))
+    }
+
+    pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
         let mut init = BranchFallbackState {
             next_gen: 1,
             branches: BTreeMap::new(),
@@ -94,12 +101,12 @@ impl BranchCatalogService {
             {
                 next_gen = next_gen.max(g);
             }
-            load_state_entries(Some(state), STATE_META_PREFIX, 32, |_, raw| {
+            load_state_entries(Some(state.as_ref()), STATE_META_PREFIX, 32, |_, raw| {
                 if let Ok(rec) = serde_json::from_slice::<StoredConsoleBranch>(raw) {
                     branches.insert(rec.branch.branch_id.as_str().to_owned(), rec);
                 }
             });
-            load_state_entries(Some(state), STATE_TS_PREFIX, 32, |key, raw| {
+            load_state_entries(Some(state.as_ref()), STATE_TS_PREFIX, 32, |key, raw| {
                 if let Some(ts) = Self::parse_ts_key(key)
                     && raw.len() == 8
                     && let Ok(g) = model::binary::read_u64_be(raw)
@@ -117,9 +124,9 @@ impl BranchCatalogService {
     fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()> {
         let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
         if let Some(state) = &self.state {
-            let _ = state.save(&Self::meta_key(&rec.branch.branch_id), &encoded);
-            let _ = state.save(STATE_GEN_KEY, &next_gen.to_be_bytes());
-            let _ = state.save(&Self::ts_key(ts_ms, next_gen), &next_gen.to_be_bytes());
+            state.save(&Self::meta_key(&rec.branch.branch_id), &encoded)?;
+            state.save(STATE_GEN_KEY, &next_gen.to_be_bytes())?;
+            state.save(&Self::ts_key(ts_ms, next_gen), &next_gen.to_be_bytes())?;
         }
         let mut guard = self
             .fallback
@@ -139,7 +146,7 @@ impl BranchCatalogService {
 
     fn remove_branch(&self, branch_id: &BranchId) -> Result<()> {
         if let Some(state) = &self.state {
-            let _ = state.remove(&Self::meta_key(branch_id));
+            state.remove(&Self::meta_key(branch_id))?;
         }
         let mut guard = self
             .fallback
@@ -375,7 +382,118 @@ pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::branch::MergeStrategy;
+    use contracts::{StateMutation, StatePage, StateValue, branch::MergeStrategy};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailAfterSavesStore {
+        allow_saves: usize,
+        saves: AtomicUsize,
+        fail_removes: bool,
+    }
+
+    impl FailAfterSavesStore {
+        fn new(allow_saves: usize, fail_removes: bool) -> Self {
+            Self {
+                allow_saves,
+                saves: AtomicUsize::new(0),
+                fail_removes,
+            }
+        }
+    }
+
+    impl StateStore for FailAfterSavesStore {
+        fn load(&self, _key: &str) -> Result<Option<StateValue>> {
+            Ok(None)
+        }
+
+        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+            let n = self.saves.fetch_add(1, Ordering::SeqCst);
+            if n >= self.allow_saves {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected branch save failure",
+                )));
+            }
+            Ok(())
+        }
+
+        fn remove(&self, _key: &str) -> Result<()> {
+            if self.fail_removes {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected branch remove failure",
+                )));
+            }
+            Ok(())
+        }
+
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+            Err(Error::Io(std::io::Error::other("injected apply failure")))
+        }
+    }
+
+    #[test]
+    fn persist_branch_and_remove_branch_propagate_state_errors_without_fallback_mutation()
+    -> Result<()> {
+        for allow_saves in [0, 1, 2] {
+            let svc = BranchCatalogService::with_store(Some(Arc::new(FailAfterSavesStore::new(
+                allow_saves,
+                true,
+            ))));
+            let rec = StoredConsoleBranch {
+                branch: BranchRef {
+                    branch_id: BranchId::parse("exp/fail-1")?,
+                    parent_branch: None,
+                    scope: BranchScope::Table("orders".into()),
+                    base_generation: 1,
+                    base_timestamp_ms: 10,
+                    created_at_ms: 10,
+                    overlay_key_count: 0,
+                    status: BranchStatus::Active,
+                },
+                owner: "alice".into(),
+            };
+            assert!(svc.persist_branch(&rec, 2, 100).is_err());
+            let guard = svc.fallback.lock().unwrap();
+            assert!(guard.branches.is_empty());
+            assert_eq!(guard.next_gen, 1);
+            assert!(!guard.timestamps.contains_key(&100));
+        }
+
+        let svc =
+            BranchCatalogService::with_store(Some(Arc::new(FailAfterSavesStore::new(0, true))));
+        let id = BranchId::parse("exp/seeded")?;
+        svc.fallback.lock().unwrap().branches.insert(
+            id.as_str().to_owned(),
+            StoredConsoleBranch {
+                branch: BranchRef {
+                    branch_id: id.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Table("orders".into()),
+                    base_generation: 1,
+                    base_timestamp_ms: 10,
+                    created_at_ms: 10,
+                    overlay_key_count: 0,
+                    status: BranchStatus::Active,
+                },
+                owner: "alice".into(),
+            },
+        );
+        assert!(svc.remove_branch(&id).is_err());
+        assert!(
+            svc.fallback
+                .lock()
+                .unwrap()
+                .branches
+                .contains_key(id.as_str())
+        );
+        Ok(())
+    }
 
     #[test]
     fn branch_catalog_lifecycle_and_as_of_resolution() -> Result<()> {

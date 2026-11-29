@@ -20,7 +20,7 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use transport::PooledStateClient;
 
@@ -94,12 +94,16 @@ struct ProjectionFallbackState {
 }
 
 pub struct ProjectionCatalogService {
-    state: Option<PooledStateClient>,
+    state: Option<Arc<dyn StateStore>>,
     fallback: Mutex<ProjectionFallbackState>,
 }
 
 impl ProjectionCatalogService {
     pub fn new(state: Option<PooledStateClient>) -> Self {
+        Self::with_store(state.map(|s| Arc::new(s) as Arc<dyn StateStore>))
+    }
+
+    pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
         Self {
             state,
             fallback: Mutex::new(ProjectionFallbackState::default()),
@@ -118,7 +122,7 @@ impl ProjectionCatalogService {
             .projections
             .clone();
 
-        load_state_entries(self.state.as_ref(), STATE_META_PREFIX, 32, |_, raw| {
+        load_state_entries(self.state.as_deref(), STATE_META_PREFIX, 32, |_, raw| {
             if let Ok(rec) = serde_json::from_slice::<StoredConsoleProjection>(raw) {
                 out.insert(rec.projection.projection_id.as_str().to_owned(), rec);
             }
@@ -129,7 +133,7 @@ impl ProjectionCatalogService {
     fn persist_projection(&self, rec: &StoredConsoleProjection) -> Result<()> {
         let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
         if let Some(state) = &self.state {
-            let _ = state.save(&Self::meta_key(&rec.projection.projection_id), &encoded);
+            state.save(&Self::meta_key(&rec.projection.projection_id), &encoded)?;
         }
         let mut guard = self
             .fallback
@@ -144,7 +148,7 @@ impl ProjectionCatalogService {
 
     fn remove_projection(&self, id: &ProjectionId) -> Result<()> {
         if let Some(state) = &self.state {
-            let _ = state.remove(&Self::meta_key(id));
+            state.remove(&Self::meta_key(id))?;
         }
         let mut guard = self
             .fallback
@@ -244,4 +248,89 @@ fn compute_tree_stats(req: &CreateProjectionReq) -> Result<(u64, u64, u64)> {
         1u64.saturating_add(dirs.len() as u64),
         total_bytes,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{StateMutation, StatePage, StateValue};
+
+    struct FailingStateStore;
+
+    impl StateStore for FailingStateStore {
+        fn load(&self, _key: &str) -> Result<Option<StateValue>> {
+            Ok(None)
+        }
+
+        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+            Err(Error::Io(std::io::Error::other(
+                "injected projection save failure",
+            )))
+        }
+
+        fn remove(&self, _key: &str) -> Result<()> {
+            Err(Error::Io(std::io::Error::other(
+                "injected projection remove failure",
+            )))
+        }
+
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+            Err(Error::Io(std::io::Error::other("injected apply failure")))
+        }
+    }
+
+    #[test]
+    fn persist_and_remove_projection_propagate_state_errors_without_fallback_mutation() -> Result<()>
+    {
+        let svc = ProjectionCatalogService::with_store(Some(Arc::new(FailingStateStore)));
+        let id = ProjectionId::parse("proj-fail-1")?;
+        let rec = StoredConsoleProjection {
+            projection: ProjectionRef {
+                projection_id: id.clone(),
+                export_path: "/proj-fail-1".into(),
+                source: ProjectionSource::S3Bucket {
+                    bucket: "bucket-a".into(),
+                    prefix: "".into(),
+                },
+                mode: ProjectionMode::ReadOnly,
+                rbac: ProjectionRbacScope {
+                    owner_principal: "alice".into(),
+                    allowed_principals: Vec::new(),
+                    allow_read_roles: Vec::new(),
+                    allow_write_roles: Vec::new(),
+                    read_only_for_non_owners: true,
+                },
+                file_count: 0,
+                dir_count: 1,
+                total_bytes: 0,
+                copied_bytes: 0,
+                created_at_ms: 1,
+            },
+            owner: "alice".into(),
+        };
+        assert!(svc.persist_projection(&rec).is_err());
+        assert!(svc.fallback.lock().unwrap().projections.is_empty());
+
+        svc.fallback
+            .lock()
+            .unwrap()
+            .projections
+            .insert(id.as_str().to_owned(), rec);
+        assert!(svc.remove_projection(&id).is_err());
+        assert!(
+            svc.fallback
+                .lock()
+                .unwrap()
+                .projections
+                .contains_key(id.as_str())
+        );
+        Ok(())
+    }
 }

@@ -21,6 +21,13 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Semaphore;
+
+/// Default hard cap for the in-memory deduplication cache.
+pub const DEFAULT_MAX_DEDUP_ENTRIES: usize = 10_000;
+
+/// Maximum number of webhook deliveries executed concurrently during event fanout.
+const MAX_CONCURRENT_FANOUT: usize = 16;
 
 /// Configuration for [`HookEngine`].
 #[derive(Clone, Debug)]
@@ -32,6 +39,7 @@ pub struct HookDispatcherConfig {
     pub circuit_breaker: CircuitBreakerConfig,
     pub max_dlq_entries: usize,
     pub max_delivery_history: usize,
+    pub max_dedup_entries: usize,
 }
 
 impl Default for HookDispatcherConfig {
@@ -44,6 +52,7 @@ impl Default for HookDispatcherConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             max_dlq_entries: 1024,
             max_delivery_history: 2048,
+            max_dedup_entries: DEFAULT_MAX_DEDUP_ENTRIES,
         }
     }
 }
@@ -66,12 +75,48 @@ pub struct HookDispatchReport {
     pub dlq_entry: Option<HookDlqEntry>,
 }
 
+type DedupKey = (String, String, String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DedupEntry {
+    seen_ms: u64,
+    expires_at_ms: u64,
+}
+
 #[derive(Default)]
 struct EngineState {
     hooks: BTreeMap<String, RegisteredHook>,
-    dedup_seen_ms: BTreeMap<(String, String, String), u64>,
+    dedup_seen_ms: BTreeMap<DedupKey, DedupEntry>,
     dlq: VecDeque<HookDlqEntry>,
     deliveries: VecDeque<HookDeliveryRecord>,
+}
+
+impl EngineState {
+    fn prune_dedup_entries(&mut self, now_ms: u64) {
+        self.dedup_seen_ms
+            .retain(|_, entry| entry.expires_at_ms > now_ms);
+    }
+
+    fn record_dedup_entry(&mut self, key: DedupKey, entry: DedupEntry, max_entries: usize) {
+        if max_entries == 0 {
+            self.dedup_seen_ms.clear();
+            return;
+        }
+        if !self.dedup_seen_ms.contains_key(&key) {
+            while self.dedup_seen_ms.len() >= max_entries {
+                let oldest_key = self
+                    .dedup_seen_ms
+                    .iter()
+                    .min_by_key(|(k, v)| (v.expires_at_ms, v.seen_ms, *k))
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest_key else {
+                    break;
+                };
+                self.dedup_seen_ms.remove(&evict_key);
+            }
+        }
+        self.dedup_seen_ms.insert(key, entry);
+    }
 }
 
 /// Thread-safe Hook & Alert Engine supporting presets, HMAC signing, dedup, circuit breaking, and DLQ.
@@ -170,6 +215,13 @@ impl HookEngine {
             .unwrap_or_default()
     }
 
+    pub fn dedup_cache_len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|s| s.dedup_seen_ms.len())
+            .unwrap_or(0)
+    }
+
     /// Evaluate whether `event` matches `filter` (`min_severity`, `event_types`, `subjects`).
     pub fn matches_filter(filter: &HookEventFilter, event: &CloudEvent) -> bool {
         if event.severity < filter.min_severity {
@@ -208,15 +260,44 @@ impl HookEngine {
         event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        let snapshot: Vec<HookConfig> = self.list_hooks();
-        let mut reports = Vec::with_capacity(snapshot.len());
-        for hook in snapshot {
-            if !hook.enabled {
-                continue;
-            }
-            reports.push(self.dispatch_to_hook(&hook.id, event, now_ms, true).await?);
+        let enabled_hooks: Vec<HookConfig> = self
+            .list_hooks()
+            .into_iter()
+            .filter(|hook| hook.enabled)
+            .collect();
+        if enabled_hooks.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(reports)
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FANOUT));
+        let mut join_set = tokio::task::JoinSet::new();
+        let total = enabled_hooks.len();
+        let shared_event = Arc::new(event.clone());
+
+        for (idx, hook) in enabled_hooks.into_iter().enumerate() {
+            let engine = self.clone();
+            let event = Arc::clone(&shared_event);
+            let permit_sem = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = permit_sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| HookError::Internal(format!("fanout semaphore closed: {e}")))?;
+                let report = engine
+                    .dispatch_to_hook(&hook.id, &event, now_ms, true)
+                    .await?;
+                Ok::<(usize, HookDispatchReport), HookError>((idx, report))
+            });
+        }
+
+        let mut ordered: Vec<Option<HookDispatchReport>> = vec![None; total];
+        while let Some(res) = join_set.join_next().await {
+            let (idx, report) =
+                res.map_err(|e| HookError::Internal(format!("hook fanout task failed: {e}")))??;
+            ordered[idx] = Some(report);
+        }
+
+        Ok(ordered.into_iter().flatten().collect())
     }
 
     /// Deliver a test or targeted event to a specific hook, bypassing filter & dedup checks.
@@ -276,6 +357,9 @@ impl HookEngine {
     ) -> Result<HookDispatchReport> {
         let (config, secret) = {
             let mut state = self.lock_state()?;
+            if apply_filter_and_dedup && !state.dedup_seen_ms.is_empty() {
+                state.prune_dedup_entries(now_ms);
+            }
             let hook = state
                 .hooks
                 .get(hook_id)
@@ -290,15 +374,17 @@ impl HookEngine {
                     dlq_entry: None,
                 });
             }
-            if apply_filter_and_dedup && hook.config.dedup_window_secs > 0 {
+            let dedup_window_secs = hook.config.dedup_window_secs;
+            if apply_filter_and_dedup && dedup_window_secs > 0 {
                 let key = (
                     hook_id.to_owned(),
                     event.event_type.clone(),
                     event.subject.clone(),
                 );
-                let window_ms = hook.config.dedup_window_secs.saturating_mul(1000);
-                if let Some(&prev_ms) = state.dedup_seen_ms.get(&key)
-                    && now_ms.saturating_sub(prev_ms) < window_ms
+                let window_ms = dedup_window_secs.saturating_mul(1000);
+                if let Some(&entry) = state.dedup_seen_ms.get(&key)
+                    && entry.expires_at_ms > now_ms
+                    && now_ms.saturating_sub(entry.seen_ms) < window_ms
                 {
                     return Ok(HookDispatchReport {
                         hook_id: hook_id.to_owned(),
@@ -309,7 +395,14 @@ impl HookEngine {
                         dlq_entry: None,
                     });
                 }
-                state.dedup_seen_ms.insert(key, now_ms);
+                state.record_dedup_entry(
+                    key,
+                    DedupEntry {
+                        seen_ms: now_ms,
+                        expires_at_ms: now_ms.saturating_add(window_ms),
+                    },
+                    self.config.max_dedup_entries,
+                );
             }
             let hook_mut = state
                 .hooks
@@ -450,10 +543,10 @@ impl HookEngine {
     }
 }
 
-/// Glob wildcard matching (`*` matches zero or more characters).
+/// Glob wildcard matching (`*` matches zero or more characters) with zero heap allocations.
 pub fn wildcard_match(pattern: &str, value: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let v: Vec<char> = value.chars().collect();
+    let p = pattern.as_bytes();
+    let v = value.as_bytes();
     let (mut pi, mut vi) = (0usize, 0usize);
     let (mut star_pi, mut star_vi) = (None, 0usize);
 
@@ -461,7 +554,7 @@ pub fn wildcard_match(pattern: &str, value: &str) -> bool {
         if pi < p.len() && p[pi] == v[vi] {
             pi += 1;
             vi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == b'*' {
             star_pi = Some(pi);
             star_vi = vi;
             pi += 1;
@@ -473,7 +566,7 @@ pub fn wildcard_match(pattern: &str, value: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
@@ -484,4 +577,44 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wildcard_match;
+
+    #[test]
+    fn wildcard_match_ascii_and_stars() {
+        assert!(wildcard_match("", ""));
+        assert!(wildcard_match("*", ""));
+        assert!(wildcard_match("***", ""));
+        assert!(wildcard_match("*", "anything"));
+        assert!(wildcard_match("io.gamja.node.*", "io.gamja.node.degraded"));
+        assert!(wildcard_match("*.degraded", "io.gamja.node.degraded"));
+        assert!(wildcard_match("*node*", "io.gamja.node.degraded"));
+        assert!(wildcard_match("a**b*c", "axxxbyyyc"));
+        assert!(wildcard_match("a*b*c", "abc"));
+
+        assert!(!wildcard_match("", "a"));
+        assert!(!wildcard_match("io.gamja.node.*", "io.gamja.pool.degraded"));
+        assert!(!wildcard_match("*.degraded", "io.gamja.node.healthy"));
+        assert!(!wildcard_match("a**b*c", "axxxbyyy"));
+        assert!(!wildcard_match("exact", "exact-extra"));
+    }
+
+    #[test]
+    fn wildcard_match_multibyte_utf8_korean_and_emoji() {
+        assert!(wildcard_match("노드-*", "노드-서울-01"));
+        assert!(wildcard_match("*-장애-*", "클러스터-장애-발생"));
+        assert!(wildcard_match("*한글*", "prefix-한글-suffix"));
+        assert!(wildcard_match("alert-🚨-*", "alert-🚨-critical"));
+        assert!(wildcard_match("*-🚀", "deploy-🚀"));
+        assert!(wildcard_match("노드-*-🚀-*", "노드-42-🚀-완료"));
+        assert!(wildcard_match("é*é", "éé"));
+
+        assert!(!wildcard_match("노드-*", "풀-서울-01"));
+        assert!(!wildcard_match("*-🚀", "deploy-🛸"));
+        assert!(!wildcard_match("한글", "한굴"));
+        assert!(!wildcard_match("🚨*", "🚧-warn"));
+    }
 }
