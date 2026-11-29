@@ -41,6 +41,7 @@ import {
   previewAdminOp,
 } from '@/lib/api';
 import { getLocale, setLocale as persistLocale } from '@/lib/i18n';
+import { createPollingController, isAbortError, type PollingController } from '@/lib/polling';
 import type {
   AdminOpPreviewReply,
   AuthStatus,
@@ -58,22 +59,46 @@ import type {
   TableOverviewView,
   UserVolume,
 } from '@/lib/types';
-import {
-  AutomationView,
-  DataView,
-  OverviewView,
-  SecurityView,
-  TopologyView,
-} from '@/views/admin';
-import {
-  BucketsView,
-  CredentialsView,
-  FilesView,
-  RegistryView,
-  UserTablesView,
-  UserVolumesView,
-  UserWebhooksView,
-} from '@/views/user';
+
+export { createPollingController, isAbortError, type PollingController } from '@/lib/polling';
+
+const OverviewView = React.lazy(() =>
+  import('@/views/admin/OverviewView').then((m) => ({ default: m.OverviewView })),
+);
+const TopologyView = React.lazy(() =>
+  import('@/views/admin/TopologyView').then((m) => ({ default: m.TopologyView })),
+);
+const DataView = React.lazy(() =>
+  import('@/views/admin/DataView').then((m) => ({ default: m.DataView })),
+);
+const AutomationView = React.lazy(() =>
+  import('@/views/admin/AutomationView').then((m) => ({ default: m.AutomationView })),
+);
+const SecurityView = React.lazy(() =>
+  import('@/views/admin/SecurityView').then((m) => ({ default: m.SecurityView })),
+);
+
+const BucketsView = React.lazy(() =>
+  import('@/views/user/BucketsView').then((m) => ({ default: m.BucketsView })),
+);
+const UserTablesView = React.lazy(() =>
+  import('@/views/user/UserTablesView').then((m) => ({ default: m.UserTablesView })),
+);
+const FilesView = React.lazy(() =>
+  import('@/views/user/FilesView').then((m) => ({ default: m.FilesView })),
+);
+const RegistryView = React.lazy(() =>
+  import('@/views/user/RegistryView').then((m) => ({ default: m.RegistryView })),
+);
+const UserVolumesView = React.lazy(() =>
+  import('@/views/user/UserVolumesView').then((m) => ({ default: m.UserVolumesView })),
+);
+const UserWebhooksView = React.lazy(() =>
+  import('@/views/user/UserWebhooksView').then((m) => ({ default: m.UserWebhooksView })),
+);
+const CredentialsView = React.lazy(() =>
+  import('@/views/user/CredentialsView').then((m) => ({ default: m.CredentialsView })),
+);
 
 const ADMIN_PAGES: readonly AdminPage[] = [
   'overview',
@@ -162,6 +187,17 @@ function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): Con
   }
 }
 
+function ViewLoadingFallback() {
+  return (
+    <Card aria-busy="true">
+      <CardContent className="flex items-center gap-2.5 p-6 text-xs text-[#595959]">
+        <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#595959]" />
+        <span>Loading view...</span>
+      </CardContent>
+    </Card>
+  );
+}
+
 function DoctorDialog({
   open,
   onOpenChange,
@@ -173,27 +209,55 @@ function DoctorDialog({
   const [preflight, setPreflight] = React.useState<PreflightReport | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState('');
+  const diagGuardRef = React.useRef<{ seq: number; controller: AbortController | null }>({
+    seq: 0,
+    controller: null,
+  });
+
+  const cancelDiagnostics = React.useCallback(() => {
+    diagGuardRef.current.seq += 1;
+    diagGuardRef.current.controller?.abort();
+    diagGuardRef.current.controller = null;
+  }, []);
 
   const runDiagnostics = React.useCallback(async () => {
+    diagGuardRef.current.controller?.abort();
+    const controller = new AbortController();
+    const seq = ++diagGuardRef.current.seq;
+    diagGuardRef.current.controller = controller;
+    const isCurrent = () => seq === diagGuardRef.current.seq && !controller.signal.aborted;
+
     setLoading(true);
     setError('');
     try {
       const [docRes, preRes] = await Promise.all([
-        getOpsDoctor(),
-        getOpsPreflight().catch(() => null),
+        getOpsDoctor({ signal: controller.signal }),
+        getOpsPreflight({ signal: controller.signal }).catch((err) => {
+          if (isAbortError(err) || controller.signal.aborted) throw err;
+          return null;
+        }),
       ]);
+      if (!isCurrent()) return;
       setDoctor(docRes);
       setPreflight(preRes);
-    } catch {
+    } catch (err) {
+      if (!isCurrent() || isAbortError(err)) return;
       setError('Diagnostics unavailable.');
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        setLoading(false);
+      }
     }
   }, []);
 
   React.useEffect(() => {
-    if (open) void runDiagnostics();
-  }, [open, runDiagnostics]);
+    if (open) {
+      void runDiagnostics();
+    } else {
+      cancelDiagnostics();
+    }
+    return () => cancelDiagnostics();
+  }, [open, runDiagnostics, cancelDiagnostics]);
 
   const checks: DoctorCheckItem[] = doctor?.checks ?? preflight?.checks ?? [];
 
@@ -400,35 +464,79 @@ function ConsoleApp() {
   const [pilotOpen, setPilotOpen] = React.useState(false);
   const [attachedPilotTarget, setAttachedPilotTarget] = React.useState<AutopilotContext | null>(null);
 
+  // Request race guards
+  const bootGuardRef = React.useRef<{ seq: number; controller: AbortController | null }>({
+    seq: 0,
+    controller: null,
+  });
+  const authStatusGuardRef = React.useRef<{ seq: number; controller: AbortController | null }>({
+    seq: 0,
+    controller: null,
+  });
+  const adminPollControllerRef = React.useRef<PollingController | null>(null);
+
+  const loadAuthStatusGuarded = React.useCallback(() => {
+    authStatusGuardRef.current.controller?.abort();
+    const controller = new AbortController();
+    const seq = ++authStatusGuardRef.current.seq;
+    authStatusGuardRef.current.controller = controller;
+    getAuthStatus({ signal: controller.signal })
+      .then((status) => {
+        if (seq === authStatusGuardRef.current.seq && !controller.signal.aborted) {
+          setAuthStatus(status);
+        }
+      })
+      .catch((err) => {
+        if (
+          seq === authStatusGuardRef.current.seq &&
+          !controller.signal.aborted &&
+          !isAbortError(err)
+        ) {
+          setAuthStatus(null);
+        }
+      });
+  }, []);
+
   const handleLocaleChange = React.useCallback((next: Locale) => {
     const resolved = persistLocale(next);
     setLocaleState(resolved);
   }, []);
 
-  const enterSession = React.useCallback((nextSession: Session) => {
-    setSession(nextSession);
-    const route = parseHashRoute(nextSession.is_admin);
-    setWorkspace(route.workspace);
-    setActivePage(route.page);
-    setPhase('ready');
-    getAuthStatus()
-      .then(setAuthStatus)
-      .catch(() => setAuthStatus(null));
-  }, []);
+  const enterSession = React.useCallback(
+    (nextSession: Session) => {
+      setSession(nextSession);
+      const route = parseHashRoute(nextSession.is_admin);
+      setWorkspace(route.workspace);
+      setActivePage(route.page);
+      setPhase('ready');
+      loadAuthStatusGuarded();
+    },
+    [loadAuthStatusGuarded],
+  );
 
   const boot = React.useCallback(async () => {
+    bootGuardRef.current.controller?.abort();
+    const controller = new AbortController();
+    const seq = ++bootGuardRef.current.seq;
+    bootGuardRef.current.controller = controller;
+    const isCurrent = () => seq === bootGuardRef.current.seq && !controller.signal.aborted;
+
     setPhase('booting');
     setLoginError('');
     try {
-      const sess = await getSession();
+      const sess = await getSession({ signal: controller.signal });
+      if (!isCurrent()) return;
       enterSession(sess);
     } catch (err) {
+      if (!isCurrent() || isAbortError(err)) return;
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         try {
-          const status = await getAuthStatus();
+          const status = await getAuthStatus({ signal: controller.signal });
+          if (!isCurrent()) return;
           setAuthStatus(status);
           setPhase('login');
-        } catch {
+        } catch (authErr) {
+          if (!isCurrent() || isAbortError(authErr)) return;
           setPhase('offline');
         }
       } else {
@@ -439,6 +547,14 @@ function ConsoleApp() {
 
   React.useEffect(() => {
     void boot();
+    return () => {
+      bootGuardRef.current.seq += 1;
+      bootGuardRef.current.controller?.abort();
+      bootGuardRef.current.controller = null;
+      authStatusGuardRef.current.seq += 1;
+      authStatusGuardRef.current.controller?.abort();
+      authStatusGuardRef.current.controller = null;
+    };
   }, [boot]);
 
   React.useEffect(() => {
@@ -452,57 +568,117 @@ function ConsoleApp() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [phase, session]);
 
+  React.useEffect(() => {
+    if (phase !== 'ready' || !session?.is_admin) {
+      adminPollControllerRef.current?.dispose();
+      adminPollControllerRef.current = null;
+      return;
+    }
+
+    const controller = createPollingController({
+      fetcher: async (signal) => {
+        const [snap, tel, ap] = await Promise.all([
+          getClusterSnapshot({ signal }),
+          getOpsTelemetry('1m', { signal }).catch((err) => {
+            if (isAbortError(err) || signal.aborted) throw err;
+            return null;
+          }),
+          getAutopilotStatus({ signal }).catch((err) => {
+            if (isAbortError(err) || signal.aborted) throw err;
+            return null;
+          }),
+        ]);
+        return { snap, tel, ap };
+      },
+      onSuccess: ({ snap, tel, ap }) => {
+        setClusterSnapshot(snap);
+        setTelemetry(tel);
+        setAutopilotStatus(ap);
+      },
+      onError: (err) => {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setSession(null);
+          setLoginError('Session expired or access denied.');
+          setPhase('login');
+        }
+      },
+    });
+    adminPollControllerRef.current = controller;
+
+    return () => {
+      if (adminPollControllerRef.current === controller) {
+        adminPollControllerRef.current = null;
+      }
+      controller.dispose();
+    };
+  }, [phase, session?.is_admin]);
+
   const refreshAdminState = React.useCallback(async () => {
     if (!session?.is_admin) return;
-    try {
-      const [snap, tel, ap] = await Promise.all([
-        getClusterSnapshot(),
-        getOpsTelemetry('1m').catch(() => null),
-        getAutopilotStatus().catch(() => null),
-      ]);
-      setClusterSnapshot(snap);
-      setTelemetry(tel);
-      setAutopilotStatus(ap);
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        setSession(null);
-        setLoginError('Session expired or access denied.');
-        setPhase('login');
-      }
-    }
+    const controller = adminPollControllerRef.current;
+    if (!controller) return;
+    await controller.run('supersede');
   }, [session?.is_admin]);
 
   React.useEffect(() => {
-    if (phase !== 'ready' || !session?.is_admin || workspace !== 'admin') return;
-    void refreshAdminState();
+    if (phase !== 'ready' || !session?.is_admin || workspace !== 'admin') {
+      adminPollControllerRef.current?.abort();
+      return;
+    }
+    const controller = adminPollControllerRef.current;
+    if (!controller) return;
+    void controller.run('supersede');
     const timer = setInterval(() => {
-      if (!document.hidden) void refreshAdminState();
+      if (!document.hidden) void controller.run('single-flight');
     }, 5000);
-    return () => clearInterval(timer);
-  }, [phase, session?.is_admin, workspace, refreshAdminState]);
+    return () => {
+      clearInterval(timer);
+      controller.abort();
+    };
+  }, [phase, session?.is_admin, workspace]);
 
   // Preload lightweight user resource lists for Quick Open
   React.useEffect(() => {
     if (phase !== 'ready' || !session) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let active = true;
+    const isCurrent = () => active && !signal.aborted;
+
     void Promise.all([
-      getCatalog()
-        .then((r) => setUserBuckets(r.buckets ?? []))
+      getCatalog({}, { signal })
+        .then((r) => {
+          if (isCurrent()) setUserBuckets(r.buckets ?? []);
+        })
         .catch(() => {}),
-      getUserTables()
-        .then((r) => setUserTables(r.tables ?? []))
+      getUserTables({ signal })
+        .then((r) => {
+          if (isCurrent()) setUserTables(r.tables ?? []);
+        })
         .catch(() => {}),
-      getShares()
-        .then((r) => setUserShares(r.shares ?? []))
+      getShares({ signal })
+        .then((r) => {
+          if (isCurrent()) setUserShares(r.shares ?? []);
+        })
         .catch(() => {}),
-      getRegistry({}, { csrf: session.csrf_token })
-        .then((r) =>
-          setUserRepos((r.items ?? []).filter((x): x is string => typeof x === 'string')),
-        )
+      getRegistry({}, { csrf: session.csrf_token, signal })
+        .then((r) => {
+          if (isCurrent()) {
+            setUserRepos((r.items ?? []).filter((x): x is string => typeof x === 'string'));
+          }
+        })
         .catch(() => {}),
-      getUserVolumes()
-        .then((r) => setUserVolumes(r.volumes ?? []))
+      getUserVolumes({ signal })
+        .then((r) => {
+          if (isCurrent()) setUserVolumes(r.volumes ?? []);
+        })
         .catch(() => {}),
     ]);
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [phase, session]);
 
   // Global Cmd+K / Ctrl+K shortcut
@@ -546,6 +722,12 @@ function ConsoleApp() {
 
   const handleSignOut = React.useCallback(async () => {
     if (!session) return;
+    bootGuardRef.current.seq += 1;
+    bootGuardRef.current.controller?.abort();
+    bootGuardRef.current.controller = null;
+    adminPollControllerRef.current?.dispose();
+    adminPollControllerRef.current = null;
+
     try {
       await logout(session.csrf_token);
     } catch {
@@ -558,10 +740,8 @@ function ConsoleApp() {
     setPilotOpen(false);
     setAttachedPilotTarget(null);
     setPhase('login');
-    getAuthStatus()
-      .then(setAuthStatus)
-      .catch(() => setAuthStatus(null));
-  }, [session]);
+    loadAuthStatusGuarded();
+  }, [loadAuthStatusGuarded, session]);
 
   const handleTriggerAdminOp = React.useCallback(
     async (op: ConsoleAdminOp) => {
@@ -687,124 +867,126 @@ function ConsoleApp() {
           resetKey={`${resolvedWorkspace}:${activePage}`}
           onReset={resolvedWorkspace === 'admin' ? () => void refreshAdminState() : undefined}
         >
-          {resolvedWorkspace === 'admin' ? (
-            clusterSnapshot ? (
-              <>
-                {activePage === 'overview' && (
-                  <OverviewView
-                    snapshot={clusterSnapshot}
-                    telemetry={telemetry}
-                    csrfToken={session.csrf_token}
-                    onOpenDetail={handleOpenDetail}
-                    onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
-                    onRefresh={() => void refreshAdminState()}
-                  />
-                )}
-                {activePage === 'topology' && (
-                  <TopologyView
-                    snapshot={clusterSnapshot}
-                    telemetry={telemetry}
-                    csrfToken={session.csrf_token}
-                    onOpenDetail={handleOpenDetail}
-                    onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
-                    onRefresh={() => void refreshAdminState()}
-                  />
-                )}
-                {activePage === 'data' && (
-                  <DataView
-                    snapshot={clusterSnapshot}
-                    telemetry={telemetry}
-                    csrfToken={session.csrf_token}
-                    onOpenDetail={handleOpenDetail}
-                    onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
-                    onRefresh={() => void refreshAdminState()}
-                  />
-                )}
-                {activePage === 'automation' && (
-                  <AutomationView
-                    snapshot={clusterSnapshot}
-                    telemetry={telemetry}
-                    csrfToken={session.csrf_token}
-                    onOpenDetail={handleOpenDetail}
-                    onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
-                    onRefresh={() => void refreshAdminState()}
-                  />
-                )}
-                {activePage === 'security' && (
-                  <SecurityView
-                    snapshot={clusterSnapshot}
-                    telemetry={telemetry}
-                    csrfToken={session.csrf_token}
-                    onOpenDetail={handleOpenDetail}
-                    onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
-                    onRefresh={() => void refreshAdminState()}
-                  />
-                )}
-              </>
+          <React.Suspense fallback={<ViewLoadingFallback />}>
+            {resolvedWorkspace === 'admin' ? (
+              clusterSnapshot ? (
+                <>
+                  {activePage === 'overview' && (
+                    <OverviewView
+                      snapshot={clusterSnapshot}
+                      telemetry={telemetry}
+                      csrfToken={session.csrf_token}
+                      onOpenDetail={handleOpenDetail}
+                      onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
+                      onRefresh={() => void refreshAdminState()}
+                    />
+                  )}
+                  {activePage === 'topology' && (
+                    <TopologyView
+                      snapshot={clusterSnapshot}
+                      telemetry={telemetry}
+                      csrfToken={session.csrf_token}
+                      onOpenDetail={handleOpenDetail}
+                      onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
+                      onRefresh={() => void refreshAdminState()}
+                    />
+                  )}
+                  {activePage === 'data' && (
+                    <DataView
+                      snapshot={clusterSnapshot}
+                      telemetry={telemetry}
+                      csrfToken={session.csrf_token}
+                      onOpenDetail={handleOpenDetail}
+                      onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
+                      onRefresh={() => void refreshAdminState()}
+                    />
+                  )}
+                  {activePage === 'automation' && (
+                    <AutomationView
+                      snapshot={clusterSnapshot}
+                      telemetry={telemetry}
+                      csrfToken={session.csrf_token}
+                      onOpenDetail={handleOpenDetail}
+                      onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
+                      onRefresh={() => void refreshAdminState()}
+                    />
+                  )}
+                  {activePage === 'security' && (
+                    <SecurityView
+                      snapshot={clusterSnapshot}
+                      telemetry={telemetry}
+                      csrfToken={session.csrf_token}
+                      onOpenDetail={handleOpenDetail}
+                      onTriggerAdminOp={(op: ConsoleAdminOp) => void handleTriggerAdminOp(op)}
+                      onRefresh={() => void refreshAdminState()}
+                    />
+                  )}
+                </>
+              ) : (
+                <Card>
+                  <CardContent className="flex items-center justify-between p-6 text-xs text-[#595959]">
+                    <span>Loading cluster snapshot...</span>
+                    <Button variant="secondary" size="sm" onClick={() => void refreshAdminState()}>
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Refresh</span>
+                    </Button>
+                  </CardContent>
+                </Card>
+              )
             ) : (
-              <Card>
-                <CardContent className="flex items-center justify-between p-6 text-xs text-[#595959]">
-                  <span>Loading cluster snapshot...</span>
-                  <Button variant="secondary" size="sm" onClick={() => void refreshAdminState()}>
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Refresh</span>
-                  </Button>
-                </CardContent>
-              </Card>
-            )
-          ) : (
-            <>
-              {activePage === 'buckets' && (
-                <BucketsView
-                  csrfToken={session.csrf_token}
-                  locale={locale}
-                  selectedBucket={selectedBucket}
-                  onSelectBucket={setSelectedBucket}
-                  onBucketsLoaded={setUserBuckets}
-                />
-              )}
-              {activePage === 'tables' && (
-                <UserTablesView
-                  csrfToken={session.csrf_token}
-                  locale={locale}
-                  selectedTableName={selectedUserTable}
-                  onSelectTableName={setSelectedUserTable}
-                  onTablesLoaded={setUserTables}
-                />
-              )}
-              {activePage === 'files' && (
-                <FilesView
-                  csrfToken={session.csrf_token}
-                  locale={locale}
-                  selectedShareId={selectedShareId}
-                  onSelectShareId={setSelectedShareId}
-                  onSharesLoaded={setUserShares}
-                />
-              )}
-              {activePage === 'registry' && (
-                <RegistryView
-                  csrfToken={session.csrf_token}
-                  locale={locale}
-                  selectedRepo={selectedRepo}
-                  onSelectRepo={setSelectedRepo}
-                  onReposLoaded={setUserRepos}
-                />
-              )}
-              {activePage === 'volumes' && (
-                <UserVolumesView
-                  csrfToken={session.csrf_token}
-                  locale={locale}
-                  selectedVolumeId={selectedVolumeId}
-                  onSelectVolumeId={setSelectedVolumeId}
-                  onVolumesLoaded={setUserVolumes}
-                />
-              )}
-              {activePage === 'webhooks' && (
-                <UserWebhooksView csrfToken={session.csrf_token} locale={locale} />
-              )}
-              {activePage === 'credentials' && <CredentialsView session={session} locale={locale} />}
-            </>
-          )}
+              <>
+                {activePage === 'buckets' && (
+                  <BucketsView
+                    csrfToken={session.csrf_token}
+                    locale={locale}
+                    selectedBucket={selectedBucket}
+                    onSelectBucket={setSelectedBucket}
+                    onBucketsLoaded={setUserBuckets}
+                  />
+                )}
+                {activePage === 'tables' && (
+                  <UserTablesView
+                    csrfToken={session.csrf_token}
+                    locale={locale}
+                    selectedTableName={selectedUserTable}
+                    onSelectTableName={setSelectedUserTable}
+                    onTablesLoaded={setUserTables}
+                  />
+                )}
+                {activePage === 'files' && (
+                  <FilesView
+                    csrfToken={session.csrf_token}
+                    locale={locale}
+                    selectedShareId={selectedShareId}
+                    onSelectShareId={setSelectedShareId}
+                    onSharesLoaded={setUserShares}
+                  />
+                )}
+                {activePage === 'registry' && (
+                  <RegistryView
+                    csrfToken={session.csrf_token}
+                    locale={locale}
+                    selectedRepo={selectedRepo}
+                    onSelectRepo={setSelectedRepo}
+                    onReposLoaded={setUserRepos}
+                  />
+                )}
+                {activePage === 'volumes' && (
+                  <UserVolumesView
+                    csrfToken={session.csrf_token}
+                    locale={locale}
+                    selectedVolumeId={selectedVolumeId}
+                    onSelectVolumeId={setSelectedVolumeId}
+                    onVolumesLoaded={setUserVolumes}
+                  />
+                )}
+                {activePage === 'webhooks' && (
+                  <UserWebhooksView csrfToken={session.csrf_token} locale={locale} />
+                )}
+                {activePage === 'credentials' && <CredentialsView session={session} locale={locale} />}
+              </>
+            )}
+          </React.Suspense>
         </ViewErrorBoundary>
       </ConsoleShell>
 

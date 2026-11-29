@@ -1,18 +1,12 @@
 use auth::http::console::ConsoleAsset;
 
+include!(concat!(env!("OUT_DIR"), "/dist_assets.rs"));
+
 pub(crate) fn get(path: &str) -> Option<ConsoleAsset> {
     match path {
         "/console/" => Some(ConsoleAsset {
             content_type: "text/html; charset=utf-8",
             bytes: include_bytes!("../../ui/dist/index.html"),
-        }),
-        "/console/assets/console.js" => Some(ConsoleAsset {
-            content_type: "text/javascript; charset=utf-8",
-            bytes: include_bytes!("../../ui/dist/assets/console.js"),
-        }),
-        "/console/assets/console.css" => Some(ConsoleAsset {
-            content_type: "text/css; charset=utf-8",
-            bytes: include_bytes!("../../ui/dist/assets/console.css"),
         }),
         "/console/404" => Some(ConsoleAsset {
             content_type: "text/html; charset=utf-8",
@@ -38,6 +32,6 @@ pub(crate) fn get(path: &str) -> Option<ConsoleAsset> {
             content_type: "image/svg+xml",
             bytes: include_bytes!("../../ui/brand/mark-inverse.svg"),
         }),
-        _ => None,
+        other => get_dist_asset(other),
     }
 }
