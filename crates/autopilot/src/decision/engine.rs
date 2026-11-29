@@ -6,9 +6,9 @@ use super::{
     review::Tier2AiReview,
     rules::{RuleActionSpec, RuleSet},
     verify::{
-        default_compensatory_rollback, dispatch_tier1_backend, execute_tier1_and_tier2,
-        format_tier1_action, format_tier2_action, issue_tier2_card, tier1_args_json,
-        verify_and_maybe_rollback,
+        IssueTier2CardContext, Tier1AndTier2Context, default_compensatory_rollback,
+        dispatch_tier1_backend, execute_tier1_and_tier2, format_tier1_action, format_tier2_action,
+        issue_tier2_card, tier1_args_json, verify_and_maybe_rollback,
     },
 };
 use crate::{
@@ -122,6 +122,29 @@ pub enum CoalescedDecisionOutcome {
     },
 }
 
+/// Inputs and mutable runtime state for [`DecisionEngine::process_with_coalescer`].
+pub struct CoalescedDecisionContext<'a> {
+    pub alert: &'a AlertEvent,
+    pub coalescer: &'a mut IncidentCoalescer,
+    pub maintenance: &'a MaintenanceConflictGuard,
+    pub backend: &'a dyn ClusterBackend,
+    pub audit: &'a mut AuditLog,
+    pub cards: &'a mut Vec<HumanApprovalCard>,
+    pub next_card_seq: &'a mut u64,
+}
+
+/// Inputs and mutable runtime state for [`DecisionEngine::evaluate_alert`].
+pub struct EvaluateAlertContext<'a> {
+    pub alert: &'a AlertEvent,
+    pub incident_id: &'a str,
+    pub snapshot: Option<&'a serde_json::Value>,
+    pub maintenance: &'a MaintenanceConflictGuard,
+    pub backend: &'a dyn ClusterBackend,
+    pub audit: &'a mut AuditLog,
+    pub cards: &'a mut Vec<HumanApprovalCard>,
+    pub next_card_seq: &'a mut u64,
+}
+
 /// Pure-Rust deterministic rule engine with PolicyGate enforcement, Tier-1 verify/rollback,
 /// Tier-2 HumanApprovalCard issuance, and BLAKE3 audit logging.
 pub struct DecisionEngine {
@@ -192,25 +215,18 @@ impl DecisionEngine {
     }
 
     /// Run `IncidentCoalescer` -> `MaintenanceConflictGuard` -> `DecisionEngine::evaluate_alert`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn process_with_coalescer(
         &mut self,
-        alert: &AlertEvent,
-        coalescer: &mut IncidentCoalescer,
-        maintenance: &MaintenanceConflictGuard,
-        backend: &dyn ClusterBackend,
-        audit: &mut AuditLog,
-        cards: &mut Vec<HumanApprovalCard>,
-        next_card_seq: &mut u64,
+        ctx: CoalescedDecisionContext<'_>,
     ) -> CoalescedDecisionOutcome {
-        let now_ms = alert.timestamp_ms;
-        let incident = match coalescer.ingest(alert) {
+        let now_ms = ctx.alert.timestamp_ms;
+        let incident = match ctx.coalescer.ingest(ctx.alert) {
             CoalesceDecision::SuppressedDuplicate {
                 incident_id,
                 suppressed_duplicates,
                 ..
             } => {
-                audit.append(
+                ctx.audit.append(
                     now_ms,
                     "autopilot:coalescer",
                     ActionTier::Tier0ReadOnly,
@@ -225,17 +241,18 @@ impl DecisionEngine {
             CoalesceDecision::NewRoot(inc) => inc,
         };
 
-        if let Some(marker) = maintenance.active_conflict(
-            &alert.cluster,
-            Some(&alert.zone),
-            Some(&alert.subject),
+        if let Some(marker) = ctx.maintenance.active_conflict(
+            &ctx.alert.cluster,
+            Some(&ctx.alert.zone),
+            Some(&ctx.alert.subject),
             now_ms,
         ) {
             let marker_id = marker.marker_id.clone();
             let kind = marker.kind;
-            let features = ClusterFeatureVector::extract(alert, None, None);
+            let features = ClusterFeatureVector::extract(ctx.alert, None, None);
             let rx_id = self.allocate_prescription_id();
-            let audit_seq = audit
+            let audit_seq = ctx
+                .audit
                 .append(
                     now_ms,
                     "autopilot:maintenance_guard",
@@ -273,16 +290,16 @@ impl DecisionEngine {
         }
 
         let eval = self
-            .evaluate_alert(
-                alert,
-                &incident.incident_id,
-                None,
-                maintenance,
-                backend,
-                audit,
-                cards,
-                next_card_seq,
-            )
+            .evaluate_alert(EvaluateAlertContext {
+                alert: ctx.alert,
+                incident_id: &incident.incident_id,
+                snapshot: None,
+                maintenance: ctx.maintenance,
+                backend: ctx.backend,
+                audit: ctx.audit,
+                cards: ctx.cards,
+                next_card_seq: ctx.next_card_seq,
+            })
             .await;
         CoalescedDecisionOutcome::Evaluated {
             incident_id: incident.incident_id,
@@ -292,18 +309,17 @@ impl DecisionEngine {
 
     /// Deterministically extract features, match rules, enforce PolicyGate, execute Tier-1
     /// (with post-action verification & auto-rollback) or issue Tier-2 HumanApprovalCards.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn evaluate_alert(
-        &mut self,
-        alert: &AlertEvent,
-        incident_id: &str,
-        snapshot: Option<&serde_json::Value>,
-        maintenance: &MaintenanceConflictGuard,
-        backend: &dyn ClusterBackend,
-        audit: &mut AuditLog,
-        cards: &mut Vec<HumanApprovalCard>,
-        next_card_seq: &mut u64,
-    ) -> DecisionEvalResult {
+    pub async fn evaluate_alert(&mut self, ctx: EvaluateAlertContext<'_>) -> DecisionEvalResult {
+        let EvaluateAlertContext {
+            alert,
+            incident_id,
+            snapshot,
+            maintenance,
+            backend,
+            audit,
+            cards,
+            next_card_seq,
+        } = ctx;
         let now_ms = alert.timestamp_ms;
         let actor = AuditLog::autopilot_actor(NATIVE_DECISION_ACTOR);
         let active_marker = maintenance.active_conflict(
@@ -512,25 +528,25 @@ impl DecisionEngine {
                         .seq;
                     (rec, rb_hint, PrescriptionStatus::SuppressedByMaintenance)
                 } else {
-                    let st = issue_tier2_card(
-                        &t2,
-                        &rule,
+                    let st = issue_tier2_card(IssueTier2CardContext {
+                        t2: &t2,
+                        rule: &rule,
                         alert,
                         incident_id,
-                        &features,
-                        evidence.as_ref(),
+                        features: &features,
+                        evidence: evidence.as_ref(),
                         maintenance,
                         backend,
                         audit,
-                        &actor,
+                        actor: &actor,
                         now_ms,
                         cards,
-                        &mut blocked_cards,
+                        blocked_cards: &mut blocked_cards,
                         next_card_seq,
-                        &mut approval_card_id,
-                        &mut dossier,
-                        &mut audit_seq,
-                    )
+                        approval_card_id: &mut approval_card_id,
+                        dossier_out: &mut dossier,
+                        audit_seq: &mut audit_seq,
+                    })
                     .await;
                     (rec, rb_hint, st)
                 }
@@ -540,30 +556,30 @@ impl DecisionEngine {
                 tier2_action,
                 verify_after_exec,
             } => {
-                execute_tier1_and_tier2(
-                    tier1_actions,
-                    tier2_action,
-                    *verify_after_exec,
-                    &rule,
+                execute_tier1_and_tier2(Tier1AndTier2Context {
+                    tier1_templates: tier1_actions,
+                    tier2_template: tier2_action,
+                    verify_after_exec: *verify_after_exec,
+                    rule: &rule,
                     alert,
                     incident_id,
-                    &features,
-                    evidence.as_ref(),
+                    features: &features,
+                    evidence: evidence.as_ref(),
                     maintenance,
                     maintenance_active,
                     backend,
                     audit,
-                    &actor,
+                    actor: &actor,
                     now_ms,
-                    &mut executed_tier1,
+                    executed_tier1: &mut executed_tier1,
                     cards,
-                    &mut blocked_cards,
+                    blocked_cards: &mut blocked_cards,
                     next_card_seq,
-                    &mut approval_card_id,
-                    &mut dossier,
-                    &mut verification,
-                    &mut audit_seq,
-                )
+                    approval_card_id: &mut approval_card_id,
+                    dossier_out: &mut dossier,
+                    verification: &mut verification,
+                    audit_seq: &mut audit_seq,
+                })
                 .await
             }
             RuleActionSpec::Advisory { recommendation } => {

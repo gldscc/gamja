@@ -5,8 +5,8 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{PreparedTxRecord, corrupt, hash_opt_item},
         projection::{
-            apply_item_transition, enforce_split_range_tx, load_row_tx, load_schema_tx,
-            validate_key_against_schema,
+            ItemTransition, apply_item_transition, enforce_split_range_tx, load_row_tx,
+            load_schema_tx, validate_key_against_schema,
         },
         write_tx::TableWriteTx,
     },
@@ -397,14 +397,16 @@ fn apply_transact_action_tx(
             }
             apply_item_transition(
                 tx,
-                schema,
-                partition_id,
-                &key,
-                old_item.as_ref(),
-                old_bytes,
-                Some(item),
-                now_ms,
-                true,
+                ItemTransition {
+                    schema,
+                    partition_id,
+                    key: &key,
+                    old_item: old_item.as_ref(),
+                    old_logical_bytes: old_bytes,
+                    new_item: Some(item),
+                    timestamp_ms: now_ms,
+                    emit_cdc: true,
+                },
             )
         }
         TransactWriteAction::Update {
@@ -425,14 +427,16 @@ fn apply_transact_action_tx(
             )?;
             apply_item_transition(
                 tx,
-                schema,
-                partition_id,
-                &key,
-                old_item.as_ref(),
-                old_bytes,
-                Some(&new_item),
-                now_ms,
-                true,
+                ItemTransition {
+                    schema,
+                    partition_id,
+                    key: &key,
+                    old_item: old_item.as_ref(),
+                    old_logical_bytes: old_bytes,
+                    new_item: Some(&new_item),
+                    timestamp_ms: now_ms,
+                    emit_cdc: true,
+                },
             )
         }
         TransactWriteAction::Delete { condition, .. } => {
@@ -446,14 +450,16 @@ fn apply_transact_action_tx(
             if old_item.is_some() {
                 apply_item_transition(
                     tx,
-                    schema,
-                    partition_id,
-                    &key,
-                    old_item.as_ref(),
-                    old_bytes,
-                    None,
-                    now_ms,
-                    true,
+                    ItemTransition {
+                        schema,
+                        partition_id,
+                        key: &key,
+                        old_item: old_item.as_ref(),
+                        old_logical_bytes: old_bytes,
+                        new_item: None,
+                        timestamp_ms: now_ms,
+                        emit_cdc: true,
+                    },
                 )?;
             }
             Ok(())

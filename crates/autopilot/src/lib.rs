@@ -32,12 +32,13 @@ pub use config::{
 };
 pub use decision::{
     CIRCUIT_BREAKER_WINDOW_MS, CircuitBreakerStatus, ClusterFeatureVector,
-    CoalescedDecisionOutcome, CompareOp, DecisionEngine, DecisionEvalResult, DecisionPrescription,
-    DecisionRule, DossierAssembleInput, DossierClusterSummary, DossierMaintenanceStatus,
-    DossierTargetMetrics, DossierTimelineEvent, FeatureMetric, HourlyCircuitBreaker,
-    PrescriptionStatus, ReviewVerdict, RuleActionSpec, RuleCondition, RuleSet, Tier1Template,
-    Tier2AiReview, Tier2EvidenceDossier, Tier2Template, VerificationCheck, VerificationOutcome,
-    build_tier2_review_messages, parse_tier2_review_response, verify_post_action_snapshot,
+    CoalescedDecisionContext, CoalescedDecisionOutcome, CompareOp, DecisionEngine,
+    DecisionEvalResult, DecisionPrescription, DecisionRule, DossierAssembleInput,
+    DossierClusterSummary, DossierMaintenanceStatus, DossierTargetMetrics, DossierTimelineEvent,
+    EvaluateAlertContext, FeatureMetric, HourlyCircuitBreaker, PrescriptionStatus, ReviewVerdict,
+    RuleActionSpec, RuleCondition, RuleSet, Tier1Template, Tier2AiReview, Tier2EvidenceDossier,
+    Tier2Template, VerificationCheck, VerificationOutcome, build_tier2_review_messages,
+    parse_tier2_review_response, verify_post_action_snapshot,
 };
 pub use engine::{
     ApprovedCardExecution, AutopilotEngine, AutopilotError, OperatorAnswer, TicketOutcome,

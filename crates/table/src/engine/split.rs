@@ -4,7 +4,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{SplitFenceState, corrupt, decode_item_bytes, decode_row_from_snapshot},
-        projection::{apply_item_transition, load_schema_tx, load_split_state_tx},
+        projection::{ItemTransition, apply_item_transition, load_schema_tx, load_split_state_tx},
         store_io::scan_snapshot_range,
     },
     keys,
@@ -155,14 +155,16 @@ impl TableEngine {
                     };
                     apply_item_transition(
                         tx,
-                        &schema,
-                        self.default_partition_id,
-                        key,
-                        old_item.as_ref(),
-                        old_bytes,
-                        Some(item),
-                        now_ms,
-                        false,
+                        ItemTransition {
+                            schema: &schema,
+                            partition_id: self.default_partition_id,
+                            key,
+                            old_item: old_item.as_ref(),
+                            old_logical_bytes: old_bytes,
+                            new_item: Some(item),
+                            timestamp_ms: now_ms,
+                            emit_cdc: false,
+                        },
                     )?;
                     cur += 1;
                     if cur - idx >= max_batch_rows

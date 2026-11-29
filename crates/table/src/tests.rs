@@ -402,7 +402,6 @@ fn recall_at_10_across_float32_int8_and_rabitq4() -> Result<()> {
             }
         }
         let recall = total_hits as f64 / (n_queries * 10) as f64;
-        eprintln!("Recall@10 ({quant:?}): {recall:.3}");
         assert!(
             recall >= min_recall,
             "Recall@10 for {quant:?} was {recall:.3}, expected >= {min_recall:.2}"

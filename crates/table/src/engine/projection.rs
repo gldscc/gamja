@@ -81,20 +81,31 @@ pub fn load_row_tx(
     Ok(Some((item, bytes)))
 }
 
+/// Input parameters for [`apply_item_transition`].
+pub struct ItemTransition<'a> {
+    pub schema: &'a TableSchema,
+    pub partition_id: PartitionId,
+    pub key: &'a TableKey,
+    pub old_item: Option<&'a Item>,
+    pub old_logical_bytes: usize,
+    pub new_item: Option<&'a Item>,
+    pub timestamp_ms: u64,
+    pub emit_cdc: bool,
+}
+
 /// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,
 /// `vec_delta`, table counters, and ordered `/cdc/` outbox inside `tx`.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_item_transition(
-    tx: &mut TableWriteTx,
-    schema: &TableSchema,
-    partition_id: PartitionId,
-    key: &TableKey,
-    old_item: Option<&Item>,
-    old_logical_bytes: usize,
-    new_item: Option<&Item>,
-    timestamp_ms: u64,
-    emit_cdc: bool,
-) -> Result<()> {
+pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'_>) -> Result<()> {
+    let ItemTransition {
+        schema,
+        partition_id,
+        key,
+        old_item,
+        old_logical_bytes,
+        new_item,
+        timestamp_ms,
+        emit_cdc,
+    } = transition;
     let table_id = schema.id;
     let r_key = keys::row_key(table_id, key)?;
     let old_raw = if old_item.is_some() {

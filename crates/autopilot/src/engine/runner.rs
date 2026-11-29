@@ -23,19 +23,32 @@ pub(super) struct LoopOutcome {
     pub scrub_report: ScrubReport,
 }
 
+pub(super) struct LlmLoopRequest<'a> {
+    pub incident_id: Option<&'a str>,
+    pub system_prompt: &'a str,
+    pub user_prompt: &'a str,
+    pub tools: &'a [ToolDefinition],
+    pub initial_tier: ModelTier,
+    pub readonly_only: bool,
+    pub maintenance_active: bool,
+    pub now_ms: u64,
+}
+
 impl AutopilotEngine {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_llm_loop(
         &mut self,
-        incident_id: Option<&str>,
-        system_prompt: &str,
-        user_prompt: &str,
-        tools: &[ToolDefinition],
-        initial_tier: ModelTier,
-        readonly_only: bool,
-        maintenance_active: bool,
-        now_ms: u64,
+        req: LlmLoopRequest<'_>,
     ) -> Result<LoopOutcome, AutopilotError> {
+        let LlmLoopRequest {
+            incident_id,
+            system_prompt,
+            user_prompt,
+            tools,
+            initial_tier,
+            readonly_only,
+            maintenance_active,
+            now_ms,
+        } = req;
         let max_steps = self
             .client
             .config()

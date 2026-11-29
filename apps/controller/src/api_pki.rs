@@ -46,13 +46,15 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
     };
     let (signed, cert_record) = match ca::sign_workload_leaf(
         &ca_root,
-        ca_root.next_serial,
-        token_rec.role,
-        &req.node_id,
-        &req.dns_names,
-        &req.ip_addrs,
-        &req.pubkey_sec1,
-        now_secs,
+        &ca::WorkloadLeafSpec {
+            serial: ca_root.next_serial,
+            role: token_rec.role,
+            node_id: &req.node_id,
+            dns_names: &req.dns_names,
+            ip_addrs: &req.ip_addrs,
+            pubkey_sec1: &req.pubkey_sec1,
+            now_unix_secs: now_secs,
+        },
     ) {
         Ok(pair) => pair,
         Err(err) => return error_response(err),
@@ -116,13 +118,15 @@ pub(crate) fn handle_renew(
     };
     let (signed, cert_record) = match ca::sign_workload_leaf(
         &ca_root,
-        ca_root.next_serial,
-        peer.role,
-        &peer.node_id,
-        &req.dns_names,
-        &req.ip_addrs,
-        &req.pubkey_sec1,
-        now_secs,
+        &ca::WorkloadLeafSpec {
+            serial: ca_root.next_serial,
+            role: peer.role,
+            node_id: &peer.node_id,
+            dns_names: &req.dns_names,
+            ip_addrs: &req.ip_addrs,
+            pubkey_sec1: &req.pubkey_sec1,
+            now_unix_secs: now_secs,
+        },
     ) {
         Ok(pair) => pair,
         Err(err) => return error_response(err),

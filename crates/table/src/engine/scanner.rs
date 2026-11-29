@@ -65,26 +65,18 @@ impl TableEngine {
 
         let snap = self.store.snapshot()?;
         enforce_split_range_snapshot(&snap, req.table_id, &parsed.pk)?;
+        let ctx = QueryExecutionContext {
+            snap: &snap,
+            req,
+            schema: &schema,
+            pk: &parsed.pk,
+            sk_cond: parsed.sk.as_ref(),
+            filter: filter.as_ref(),
+            proj: proj.as_ref(),
+        };
         let resp = match lsi_spec {
-            None => execute_primary_query(
-                &snap,
-                req,
-                &schema,
-                &parsed.pk,
-                parsed.sk.as_ref(),
-                filter.as_ref(),
-                proj.as_ref(),
-            )?,
-            Some(lsi) => execute_lsi_query(
-                &snap,
-                req,
-                &schema,
-                lsi,
-                &parsed.pk,
-                parsed.sk.as_ref(),
-                filter.as_ref(),
-                proj.as_ref(),
-            )?,
+            None => execute_primary_query(&ctx)?,
+            Some(lsi) => execute_lsi_query(&ctx, lsi)?,
         };
         self.record_read(req.table_id);
         Ok(resp)
@@ -182,16 +174,26 @@ impl TableEngine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_primary_query(
-    snap: &Snapshot,
-    req: &QueryReq,
-    schema: &TableSchema,
-    pk: &contracts::table::KeyScalar,
-    sk_cond: Option<&SortKeyCondition>,
-    filter: Option<&CompiledFilter<'_>>,
-    proj: Option<&CompiledProjection>,
-) -> Result<QueryResp> {
+struct QueryExecutionContext<'a> {
+    snap: &'a Snapshot,
+    req: &'a QueryReq,
+    schema: &'a TableSchema,
+    pk: &'a contracts::table::KeyScalar,
+    sk_cond: Option<&'a SortKeyCondition>,
+    filter: Option<&'a CompiledFilter<'a>>,
+    proj: Option<&'a CompiledProjection>,
+}
+
+fn execute_primary_query(ctx: &QueryExecutionContext<'_>) -> Result<QueryResp> {
+    let QueryExecutionContext {
+        snap,
+        req,
+        schema,
+        pk,
+        sk_cond,
+        filter,
+        proj,
+    } = *ctx;
     let prefix = keys::row_pk_prefix(req.table_id, pk)?;
     let (range_start, range_end) = primary_sk_bounds(&prefix, sk_cond)?;
     let start_after = match &req.exclusive_start_key {
@@ -252,17 +254,19 @@ fn execute_primary_query(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_lsi_query(
-    snap: &Snapshot,
-    req: &QueryReq,
-    schema: &TableSchema,
+    ctx: &QueryExecutionContext<'_>,
     lsi: &contracts::table::LocalSecondaryIndex,
-    pk: &contracts::table::KeyScalar,
-    sk_cond: Option<&SortKeyCondition>,
-    filter: Option<&CompiledFilter<'_>>,
-    proj: Option<&CompiledProjection>,
 ) -> Result<QueryResp> {
+    let QueryExecutionContext {
+        snap,
+        req,
+        schema,
+        pk,
+        sk_cond,
+        filter,
+        proj,
+    } = *ctx;
     let lsi_id = keys::deterministic_index_id(&lsi.name);
     let prefix = keys::lsi_pk_prefix(req.table_id, lsi_id, pk)?;
     let (range_start, range_end) = lsi_sk_bounds(&prefix, sk_cond)?;

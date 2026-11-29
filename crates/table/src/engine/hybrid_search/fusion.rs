@@ -161,35 +161,38 @@ pub(crate) fn build_hybrid_plan_info(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct HybridResponseContext<'a> {
+    pub engine: &'a TableEngine,
+    pub snap: &'a Snapshot,
+    pub req: &'a HybridQueryReq,
+    pub dense_active: bool,
+    pub sparse_active: bool,
+    pub dense_hits: DenseBranchHits,
+    pub sparse_hits: &'a [(u64, f32)],
+    pub p_cache: Option<&'a CachedPayloadIndex>,
+}
+
 pub(crate) fn materialize_hybrid_response(
-    engine: &TableEngine,
-    snap: &Snapshot,
-    req: &HybridQueryReq,
-    dense_active: bool,
-    sparse_active: bool,
-    dense_hits: DenseBranchHits,
-    sparse_hits: &[(u64, f32)],
-    p_cache: Option<&CachedPayloadIndex>,
+    ctx: HybridResponseContext<'_>,
 ) -> Result<Vec<HybridScoredItem>> {
-    if let DenseBranchHits::Unmapped(raw_dense) = dense_hits {
-        return materialize_dense_only_items(engine, snap, req, raw_dense);
+    if let DenseBranchHits::Unmapped(raw_dense) = ctx.dense_hits {
+        return materialize_dense_only_items(ctx.engine, ctx.snap, ctx.req, raw_dense);
     }
     let fused = fuse_results(
-        dense_active,
-        sparse_active,
-        dense_hits.as_mapped(),
-        sparse_hits,
-        req.fusion,
-        req.top_k,
+        ctx.dense_active,
+        ctx.sparse_active,
+        ctx.dense_hits.as_mapped(),
+        ctx.sparse_hits,
+        ctx.req.fusion,
+        ctx.req.top_k,
     );
     materialize_hybrid_items(
-        engine,
-        snap,
-        req.table_id,
+        ctx.engine,
+        ctx.snap,
+        ctx.req.table_id,
         &fused,
-        req.include_item,
-        p_cache,
+        ctx.req.include_item,
+        ctx.p_cache,
     )
 }
 
