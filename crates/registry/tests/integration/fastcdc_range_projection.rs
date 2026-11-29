@@ -2,8 +2,8 @@ use crate::support::{self, DATASET, TestAuth, begin, client};
 use contracts::{
     ObjectService,
     unified_view::{
-        CreateProjectionReq, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope,
-        ProjectionSource,
+        CreateProjectionReq, ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort,
+        ProjectionRbacScope, ProjectionSource,
     },
 };
 use model::*;
@@ -402,8 +402,7 @@ async fn fastcdc_dedup_range_lazy_pull_and_zero_copy_oci_projection() {
             model_node.inode,
             150_000,
             16_384,
-            "bob",
-            &[],
+            ProjectionActor::new("bob", &[]),
             &mut got,
         )
         .unwrap();

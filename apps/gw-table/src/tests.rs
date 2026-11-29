@@ -2,7 +2,7 @@
 
 use crate::{
     admission::{TableAdmissionController, read_cost_rcu, transact_cost_wcu, write_cost_wcu},
-    auth_sigv4::{IamPolicy, SigV4Verifier, sign_v4},
+    auth_sigv4::{IamPolicy, SigV4Credentials, SigV4Request, SigV4Verifier, sign_v4},
     config::{StaticTableCredential, TableGatewayConfig},
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     dynamo_json::{
@@ -778,10 +778,12 @@ async fn sigv4_and_iam_deny_wins_verification() {
         .as_secs();
     let amz_date = format_amz_date(now);
     let auth = sign_v4(
-        TEST_AK,
-        TEST_SK,
-        "us-east-1",
-        "dynamodb",
+        SigV4Credentials {
+            access_key: TEST_AK,
+            secret_key: TEST_SK,
+            region: "us-east-1",
+            service: "dynamodb",
+        },
         "POST",
         "/",
         "127.0.0.1:8000",
@@ -802,11 +804,13 @@ async fn sigv4_and_iam_deny_wins_verification() {
     // Valid signature + Allow succeeds
     let id = verifier
         .verify_and_authorize_at(
-            "POST",
-            "/",
-            "",
-            &headers,
-            body,
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body,
+            },
             "dynamodb:PutItem",
             Some("protected_1"),
             true,
@@ -819,11 +823,13 @@ async fn sigv4_and_iam_deny_wins_verification() {
     // Explicit Deny overrides Allow
     let denied = verifier
         .verify_and_authorize_at(
-            "POST",
-            "/",
-            "",
-            &headers,
-            body,
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body,
+            },
             "dynamodb:DeleteItem",
             Some("protected_1"),
             true,
@@ -836,11 +842,13 @@ async fn sigv4_and_iam_deny_wins_verification() {
     // Tampered body fails SigV4 check
     let bad_sig = verifier
         .verify_and_authorize_at(
-            "POST",
-            "/",
-            "",
-            &headers,
-            br#"{"TableName":"tampered"}"#,
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body: br#"{"TableName":"tampered"}"#,
+            },
             "dynamodb:PutItem",
             Some("protected_1"),
             true,
@@ -1169,10 +1177,12 @@ async fn signed_post(
         .as_secs();
     let amz_date = format_amz_date(now);
     let auth = sign_v4(
-        TEST_AK,
-        TEST_SK,
-        "us-east-1",
-        service,
+        SigV4Credentials {
+            access_key: TEST_AK,
+            secret_key: TEST_SK,
+            region: "us-east-1",
+            service,
+        },
         "POST",
         path,
         &host,

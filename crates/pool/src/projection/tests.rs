@@ -11,8 +11,8 @@ use contracts::{
     frames::VerifiedBlobSource,
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-        ProjectedInodeKind, ProjectedSourceObject, ProjectionId, ProjectionMode, ProjectionPort,
-        ProjectionRbacScope, ProjectionSource,
+        ProjectedInodeKind, ProjectedSourceObject, ProjectionActor, ProjectionId, ProjectionMode,
+        ProjectionPort, ProjectionRbacScope, ProjectionSource,
     },
 };
 use model::{
@@ -297,8 +297,7 @@ fn log_chunks_random_range_seek_reads_only_intersecting_chunks() -> Result<()> {
         file_node.inode,
         seek_offset,
         seek_len,
-        "alice",
-        &[],
+        ProjectionActor::new("alice", &[]),
         &mut got,
     )?;
     assert_eq!(n, seek_len);
@@ -323,8 +322,7 @@ fn log_chunks_random_range_seek_reads_only_intersecting_chunks() -> Result<()> {
         file_node.inode,
         single_off,
         512,
-        "alice",
-        &[],
+        ProjectionActor::new("alice", &[]),
         &mut got,
     )?;
     assert_eq!(
@@ -378,7 +376,13 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
     let ro_dir = proj.lookup(&ro_id, 1, "dataset", "alice", &[])?;
     let ro_file = proj.lookup(&ro_id, ro_dir.inode, "train.csv", "alice", &[])?;
     assert!(matches!(
-        proj.write_overlay(&ro_id, ro_file.inode, 0, b"nope", "alice", &[]),
+        proj.write_overlay(
+            &ro_id,
+            ro_file.inode,
+            0,
+            b"nope",
+            ProjectionActor::new("alice", &[]),
+        ),
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
@@ -400,8 +404,7 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
             "train.csv",
             1,
             "moved.csv",
-            "alice",
-            &[]
+            ProjectionActor::new("alice", &[]),
         ),
         Err(Error::Unauthorized)
     ));
@@ -432,13 +435,13 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
 
     // Partial write inside train.csv [4096 .. 4109) leaves prefix & suffix zero-copy from S3 receipt.
     let patch = b"PATCHED_SLICE";
+    let writer_roles = [String::from("ml-writer")];
     let written = proj.write_overlay(
         &cow_id,
         cow_file.inode,
         4096,
         patch,
-        "dave",
-        &["ml-writer".into()],
+        ProjectionActor::new("dave", &writer_roles),
     )?;
     assert_eq!(written, patch.len() as u64);
 
@@ -448,8 +451,7 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
         cow_file.inode,
         0,
         src_bytes.len() as u64,
-        "alice",
-        &[],
+        ProjectionActor::new("alice", &[]),
         &mut projected_full,
     )?;
     let mut expected_cow = src_bytes.clone();
@@ -467,8 +469,7 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
         ro_file.inode,
         0,
         src_bytes.len() as u64,
-        "alice",
-        &[],
+        ProjectionActor::new("alice", &[]),
         &mut ro_check,
     )?;
     assert_eq!(ro_check, src_bytes);
@@ -476,19 +477,31 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
     // mkdir + create + write + rename + unlink inside overlay.
     let sub = proj.mkdir_overlay(&cow_id, 1, "notes", 0o755, "alice", &[])?;
     let note = proj.create_overlay_file(&cow_id, sub.inode, "draft.txt", 0o644, "alice", &[])?;
-    proj.write_overlay(&cow_id, note.inode, 0, b"hello-overlay", "alice", &[])?;
+    proj.write_overlay(
+        &cow_id,
+        note.inode,
+        0,
+        b"hello-overlay",
+        ProjectionActor::new("alice", &[]),
+    )?;
     proj.rename_overlay(
         &cow_id,
         sub.inode,
         "draft.txt",
         sub.inode,
         "final.txt",
-        "alice",
-        &[],
+        ProjectionActor::new("alice", &[]),
     )?;
     let renamed = proj.lookup(&cow_id, sub.inode, "final.txt", "alice", &[])?;
     let mut note_data = Vec::new();
-    proj.read_range(&cow_id, renamed.inode, 0, 64, "alice", &[], &mut note_data)?;
+    proj.read_range(
+        &cow_id,
+        renamed.inode,
+        0,
+        64,
+        ProjectionActor::new("alice", &[]),
+        &mut note_data,
+    )?;
     assert_eq!(note_data, b"hello-overlay");
 
     proj.unlink_overlay(&cow_id, cow_dir.inode, "train.csv", "alice", &[])?;
@@ -565,7 +578,13 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
         // - bob (allowed_principals, no write role) can read, denied write (fail-closed!)
         assert!(proj.lookup(&pid, 1, "checkpoint.bin", "bob", &[]).is_ok());
         assert!(matches!(
-            proj.write_overlay(&pid, file_inode_id, 0, b"bad", "bob", &[]),
+            proj.write_overlay(
+                &pid,
+                file_inode_id,
+                0,
+                b"bad",
+                ProjectionActor::new("bob", &[]),
+            ),
             Err(Error::Unauthorized)
         ));
         // - carol (allow_read_roles = analyst) can read, denied write
@@ -579,13 +598,13 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
         ));
 
         // Write via authorized writer role, then delete original S3 object & seal segment!
+        let writer_roles = [String::from("ml-writer")];
         proj.write_overlay(
             &pid,
             file_inode_id,
             1024,
             b"SURVIVE_GC",
-            "dave",
-            &["ml-writer".into()],
+            ProjectionActor::new("dave", &writer_roles),
         )?;
         objects.delete_object(DatasetId(1), "models/checkpoint.bin", ObjectCondition::Any)?;
         pool.raw_store().seal_active_data_segments()?;
@@ -610,8 +629,7 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
         file_inode_id,
         0,
         file_bytes.len() as u64,
-        "bob",
-        &[],
+        ProjectionActor::new("bob", &[]),
         &mut out,
     )?;
     let mut expected = file_bytes;
@@ -797,7 +815,14 @@ fn readdir_page_cow_overlay_reflects_mutations_and_tombstones() -> Result<()> {
     proj.create_overlay_file(&pid, 1, "c_new.txt", 0o644, "alice", &[])?;
     proj.mkdir_overlay(&pid, 1, "e_dir", 0o755, "alice", &[])?;
     proj.unlink_overlay(&pid, 1, "d_base.txt", "alice", &[])?;
-    proj.rename_overlay(&pid, 1, "f_base.txt", 1, "g_renamed.txt", "alice", &[])?;
+    proj.rename_overlay(
+        &pid,
+        1,
+        "f_base.txt",
+        1,
+        "g_renamed.txt",
+        ProjectionActor::new("alice", &[]),
+    )?;
 
     let mut full = proj.readdir(&pid, 1, "alice", &[])?;
     full.sort_by(|a, b| a.name.cmp(&b.name));

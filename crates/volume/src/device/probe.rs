@@ -35,7 +35,10 @@ pub fn inspect_device(path: &Path) -> Result<DeviceProbe> {
             return Ok(DeviceProbe::Unsupported);
         }
     }
-    let file = IoFile::new(direct_io::open_device_file(path, false, false, false)?);
+    let file = IoFile::new(direct_io::open_device_file(
+        path,
+        direct_io::DirectOpenFlags::read_only(),
+    )?);
     let metadata = file.metadata()?;
     let raw = {
         #[cfg(target_os = "linux")]

@@ -149,7 +149,10 @@ impl Group {
     /// A retired control uses the header recorded in its replacement proof.
     pub fn inspect_authoritative_root(path: &Path, header: &DeviceHeader) -> Result<Root> {
         direct_io::verify_io_backend()?;
-        let file = IoFile::new(direct_io::open_device_file(path, false, false, false)?);
+        let file = IoFile::new(direct_io::open_device_file(
+            path,
+            direct_io::DirectOpenFlags::read_only(),
+        )?);
         RootSelection::read(&file, header).map(|selection| selection.committed)
     }
 

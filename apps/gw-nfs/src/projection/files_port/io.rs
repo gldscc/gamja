@@ -6,7 +6,7 @@ use contracts::{
         FileAttributes, FileKind, FileSetAttributes, FileTime, FilesError, FilesResult,
         MAX_WRITE_GROUP_OPS, WriteGroupError, WriteOp, WriteSlice,
     },
-    unified_view::{ProjectedInode, ProjectedInodeKind, ProjectionId},
+    unified_view::{ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId},
 };
 use model::Error;
 use std::io::{Cursor, Write};
@@ -51,8 +51,7 @@ impl ProjectionFilesPort {
                             inode,
                             pos,
                             &zeros[..take],
-                            &self.principal,
-                            &self.roles,
+                            ProjectionActor::new(&self.principal, &self.roles),
                         )
                         .map_err(map_proj_error)?;
                     pos += wrote;
@@ -80,8 +79,7 @@ impl ProjectionFilesPort {
                 inode,
                 offset,
                 len,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
                 &mut cursor,
             )
             .map_err(map_proj_error)?;
@@ -102,8 +100,7 @@ impl ProjectionFilesPort {
                 inode,
                 offset,
                 length,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
                 output,
             )
             .map_err(map_proj_error)
@@ -118,8 +115,7 @@ impl ProjectionFilesPort {
                 inode,
                 offset,
                 input,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
             )
             .map_err(map_proj_error)?;
         Ok(n as usize)
@@ -194,8 +190,7 @@ impl ProjectionFilesPort {
                     op.inode,
                     op.offset,
                     op.data,
-                    &self.principal,
-                    &self.roles,
+                    ProjectionActor::new(&self.principal, &self.roles),
                 )
                 .map_err(|e| WriteGroupError::Failed {
                     error: map_proj_error(e),

@@ -96,6 +96,20 @@ impl DeleteProjectionReq {
     }
 }
 
+/// Borrowed caller identity and roles for [`ProjectionPort`] operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectionActor<'a> {
+    pub principal: &'a str,
+    pub roles: &'a [String],
+}
+
+impl<'a> ProjectionActor<'a> {
+    /// Construct a [`ProjectionActor`] from a principal name and role slice.
+    pub const fn new(principal: &'a str, roles: &'a [String]) -> Self {
+        Self { principal, roles }
+    }
+}
+
 /// Synchronous port for mounting, inspecting, reading, and COW-mutating unified projections.
 pub trait ProjectionPort: Send + Sync {
     fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef>;
@@ -148,26 +162,22 @@ pub trait ProjectionPort: Send + Sync {
         entries.truncate(limit);
         Ok(ProjectedDirPage { entries, eof })
     }
-    #[allow(clippy::too_many_arguments)]
     fn read_range(
         &self,
         projection_id: &ProjectionId,
         inode: u64,
         offset: u64,
         length: u64,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
         output: &mut dyn Write,
     ) -> Result<u64>;
-    #[allow(clippy::too_many_arguments)]
     fn write_overlay(
         &self,
         projection_id: &ProjectionId,
         inode: u64,
         offset: u64,
         data: &[u8],
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<u64>;
     fn create_overlay_file(
         &self,
@@ -195,7 +205,6 @@ pub trait ProjectionPort: Send + Sync {
         principal: &str,
         roles: &[String],
     ) -> Result<()>;
-    #[allow(clippy::too_many_arguments)]
     fn rename_overlay(
         &self,
         projection_id: &ProjectionId,
@@ -203,8 +212,7 @@ pub trait ProjectionPort: Send + Sync {
         source_name: &str,
         target_parent_inode: u64,
         target_name: &str,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<()>;
 }
 

@@ -1,5 +1,5 @@
 use super::{
-    RouterState,
+    AdminRouteCtx, AdminRouteMethod, RouterState,
     codec::{
         RouterBoxBody as BoxBody, bytes_response, parse_json, parse_query, run_blocking, run_ops,
         to_val, validate_segment_id,
@@ -21,25 +21,21 @@ use std::sync::Arc;
 impl RouterState {
     pub(super) async fn handle_admin_auth(
         &self,
-        is_get: bool,
-        is_post: bool,
-        is_put: bool,
-        path: &str,
-        body_bytes: &[u8],
+        ctx: AdminRouteCtx<'_>,
     ) -> Result<serde_json::Value> {
-        match (is_get, is_post, is_put, path) {
-            (true, false, false, "/console/api/admin/auth/config") => {
+        match (ctx.method, ctx.path) {
+            (AdminRouteMethod::Get, "/console/api/admin/auth/config") => {
                 to_val(self.auth_ops.get_config().await?)
             }
-            (false, false, true, "/console/api/admin/auth/config") => {
-                let req: ExternalAuthUpsertReq = parse_json(body_bytes)?;
+            (AdminRouteMethod::Put, "/console/api/admin/auth/config") => {
+                let req: ExternalAuthUpsertReq = parse_json(ctx.body_bytes)?;
                 to_val(self.auth_ops.upsert_config(req).await?)
             }
-            (false, true, false, "/console/api/admin/auth/oidc/test") => {
-                let req: OidcDiscoveryTestReq = parse_json(body_bytes)?;
+            (AdminRouteMethod::Post, "/console/api/admin/auth/oidc/test") => {
+                let req: OidcDiscoveryTestReq = parse_json(ctx.body_bytes)?;
                 to_val(self.auth_ops.test_oidc_discovery(req).await?)
             }
-            (false, true, false, "/console/api/admin/auth/scim/rotate") => {
+            (AdminRouteMethod::Post, "/console/api/admin/auth/scim/rotate") => {
                 to_val(self.auth_ops.rotate_scim_token().await?)
             }
             _ => Err(Error::NotFound),
@@ -48,30 +44,28 @@ impl RouterState {
 
     pub(super) async fn handle_autopilot(
         &self,
-        is_get: bool,
-        is_post: bool,
+        method: AdminRouteMethod,
         path: &str,
         body_bytes: Bytes,
         principal: &str,
     ) -> Result<Response<BoxBody>> {
         let reply = self
             .autopilot
-            .forward_route(is_get, is_post, path, body_bytes, principal)
+            .forward_route(
+                method == AdminRouteMethod::Get,
+                method == AdminRouteMethod::Post,
+                path,
+                body_bytes,
+                principal,
+            )
             .await?;
         Ok(bytes_response(reply.status, reply.content_type, reply.body))
     }
 
-    pub(super) async fn handle_ops(
-        &self,
-        is_get: bool,
-        is_post: bool,
-        path: &str,
-        query: &str,
-        body_bytes: &[u8],
-    ) -> Result<serde_json::Value> {
-        match (is_get, is_post, path) {
-            (true, false, "/console/api/ops/telemetry") => {
-                let params = parse_query(query);
+    pub(super) async fn handle_ops(&self, ctx: AdminRouteCtx<'_>) -> Result<serde_json::Value> {
+        match (ctx.method, ctx.path) {
+            (AdminRouteMethod::Get, "/console/api/ops/telemetry") => {
+                let params = parse_query(ctx.query);
                 let window = match params.get("window").map(String::as_str) {
                     Some("5m") => RollupWindow::FiveMin,
                     Some("1h") => RollupWindow::OneHour,
@@ -79,37 +73,37 @@ impl RouterState {
                 };
                 to_val(run_ops(&self.ops, move |ops| ops.telemetry(window)).await?)
             }
-            (true, false, "/console/api/ops/doctor") => {
+            (AdminRouteMethod::Get, "/console/api/ops/doctor") => {
                 to_val(run_ops(&self.ops, |ops| ops.doctor()).await?)
             }
-            (true, false, "/console/api/ops/preflight") => {
+            (AdminRouteMethod::Get, "/console/api/ops/preflight") => {
                 to_val(run_ops(&self.ops, |ops| ops.preflight()).await?)
             }
-            (true, false, "/console/api/ops/quotas") => {
+            (AdminRouteMethod::Get, "/console/api/ops/quotas") => {
                 let list = run_ops(&self.ops, |ops| ops.list_quotas()).await?;
                 Ok(serde_json::json!({ "quotas": list }))
             }
-            (false, true, "/console/api/ops/quotas") => {
-                let q: TenantQuota = parse_json(body_bytes)?;
+            (AdminRouteMethod::Post, "/console/api/ops/quotas") => {
+                let q: TenantQuota = parse_json(ctx.body_bytes)?;
                 to_val(run_ops(&self.ops, move |ops| ops.upsert_quota(q)).await?)
             }
-            (true, false, "/console/api/ops/ilm") => {
+            (AdminRouteMethod::Get, "/console/api/ops/ilm") => {
                 let list = run_ops(&self.ops, |ops| ops.list_ilm()).await?;
                 Ok(serde_json::json!({ "policies": list }))
             }
-            (false, true, "/console/api/ops/ilm") => {
-                let p: IlmPolicy = parse_json(body_bytes)?;
+            (AdminRouteMethod::Post, "/console/api/ops/ilm") => {
+                let p: IlmPolicy = parse_json(ctx.body_bytes)?;
                 to_val(run_ops(&self.ops, move |ops| ops.upsert_ilm(p)).await?)
             }
-            (true, false, "/console/api/ops/backups/schedules") => {
+            (AdminRouteMethod::Get, "/console/api/ops/backups/schedules") => {
                 let list = run_ops(&self.ops, |ops| ops.list_backup_schedules()).await?;
                 Ok(serde_json::json!({ "schedules": list }))
             }
-            (false, true, "/console/api/ops/backups/schedules") => {
-                let s: SnapshotSchedule = parse_json(body_bytes)?;
+            (AdminRouteMethod::Post, "/console/api/ops/backups/schedules") => {
+                let s: SnapshotSchedule = parse_json(ctx.body_bytes)?;
                 to_val(run_ops(&self.ops, move |ops| ops.upsert_backup_schedule(s)).await?)
             }
-            (true, false, "/console/api/ops/erasure") => {
+            (AdminRouteMethod::Get, "/console/api/ops/erasure") => {
                 to_val(run_ops(&self.ops, |ops| ops.erasure_summary()).await?)
             }
             _ => Err(Error::NotFound),

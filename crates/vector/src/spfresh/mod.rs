@@ -22,8 +22,8 @@ pub use lire::{
 pub use list::{PostingList, PostingListAppendScratch};
 pub use microbatch::{FusionScheduler, MicroBatchConfig, MicroBatchFusion, MicroBatchStats};
 pub use search::{
-    SearchHit, SearchParams, SearchScratch, search_spfresh, search_spfresh_cascade,
-    search_spfresh_with_cascade, search_spfresh_with_rerank,
+    SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh,
+    search_spfresh_cascade, search_spfresh_with_cascade, search_spfresh_with_rerank,
 };
 
 use crate::{DistanceMetric, Error, FwhtRotator, QuantizerKind, RawEncoding, Result};

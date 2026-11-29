@@ -27,9 +27,9 @@ pub mod quarantine;
 pub mod registry;
 pub mod replication;
 pub mod routing;
-pub mod security_shield;
 pub mod shard;
 pub mod shield;
+pub use shield::types as security_shield;
 pub mod state;
 pub mod table;
 pub mod unified_view;
@@ -57,8 +57,8 @@ pub use shield::{
 pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 pub use unified_view::{
     CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-    ProjectedInode, ProjectedInodeKind, ProjectedSourceObject, ProjectionId, ProjectionMode,
-    ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+    ProjectedInode, ProjectedInodeKind, ProjectedSourceObject, ProjectionActor, ProjectionId,
+    ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
 };
 
 use model::{

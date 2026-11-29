@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Zero-ms lock-free ransomware burst detector consuming existing FastCDC/Zstd ratios.
 
-use crate::security_shield::{RansomwareAlertPayload, ShieldPolicy};
+use super::types::{RansomwareAlertPayload, ShieldPolicy};
 use model::{Error, Result};
 use std::sync::{
     RwLock,

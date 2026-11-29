@@ -11,8 +11,9 @@ use contracts::{
     state::RecordVisit,
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-        ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort,
-        ProjectionRbacScope, ProjectionRef, ProjectionSource, normalize_relative_path,
+        ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode,
+        ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+        normalize_relative_path,
     },
 };
 use gamja_gw_nfs::{
@@ -914,8 +915,7 @@ impl ProjectionPort for MemProjectionPort {
         inode: u64,
         offset: u64,
         length: u64,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
         output: &mut dyn Write,
     ) -> Result<u64> {
         let guard = self.0.lock().unwrap();
@@ -923,7 +923,7 @@ impl ProjectionPort for MemProjectionPort {
             .projections
             .get(projection_id)
             .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, false)?;
+        pref.rbac.authorize(actor.principal, actor.roles, false)?;
         let node = inodes.get(&inode).ok_or(Error::NotFound)?;
         if node.kind != ProjectedInodeKind::File {
             return Err(Error::InvalidArgument("cannot read directory inode"));
@@ -963,15 +963,14 @@ impl ProjectionPort for MemProjectionPort {
         inode: u64,
         offset: u64,
         data: &[u8],
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<u64> {
         let mut guard = self.0.lock().unwrap();
         let (pref, inodes, _, _) = guard
             .projections
             .get(projection_id)
             .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, true)?;
+        pref.rbac.authorize(actor.principal, actor.roles, true)?;
         if pref.mode.is_read_only() {
             return Err(Error::Unauthorized);
         }
@@ -1117,15 +1116,14 @@ impl ProjectionPort for MemProjectionPort {
         source_name: &str,
         target_parent_inode: u64,
         target_name: &str,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<()> {
         let mut guard = self.0.lock().unwrap();
         let (pref, inodes, dentries, _) = guard
             .projections
             .get_mut(projection_id)
             .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, true)?;
+        pref.rbac.authorize(actor.principal, actor.roles, true)?;
         if pref.mode.is_read_only() {
             return Err(Error::Unauthorized);
         }
@@ -1460,7 +1458,14 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_isolation_and_rbac() -> 
 
     // Source ReadOnly view remains untouched.
     let mut ro_verify = Vec::new();
-    proj_port.read_range(&ro_id, 2, 10, 11, "alice", &[], &mut ro_verify)?;
+    proj_port.read_range(
+        &ro_id,
+        2,
+        10,
+        11,
+        ProjectionActor::new("alice", &[]),
+        &mut ro_verify,
+    )?;
     assert_eq!(ro_verify, &c0[10..21]);
 
     gw.shutdown()?;

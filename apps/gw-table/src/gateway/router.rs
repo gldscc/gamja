@@ -6,7 +6,7 @@ use super::validate::{
 };
 use crate::{
     admission::TableAdmissionController,
-    auth_sigv4::SigV4Verifier,
+    auth_sigv4::{SigV4Request, SigV4Verifier},
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorMapper},
     mapper::{TableControlPlane, dispatch_target, inspect_target_auth},
@@ -135,13 +135,16 @@ impl GatewayApp {
             Ok(m) => m,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
+        let request = SigV4Request {
+            method,
+            path,
+            query,
+            headers,
+            body: body_bytes,
+        };
         if let Err(err) = self
             .authorize_tables(
-                method,
-                path,
-                query,
-                headers,
-                body_bytes,
+                request,
                 auth_meta.iam_action,
                 &auth_meta.table_names,
                 auth_meta.is_write,
@@ -194,18 +197,16 @@ impl GatewayApp {
                 Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
             },
         };
+        let request = SigV4Request {
+            method,
+            path,
+            query,
+            headers,
+            body: body_bytes,
+        };
         if let Err(err) = self
             .verifier
-            .verify_and_authorize(
-                method,
-                path,
-                query,
-                headers,
-                body_bytes,
-                iam_action,
-                Some(table_name),
-                false,
-            )
+            .verify_and_authorize(request, iam_action, Some(table_name), false)
             .await
         {
             return DynamoErrorMapper::to_http_response(&err, req_id);
@@ -243,14 +244,9 @@ impl GatewayApp {
         map_blocking_result(result, "application/json", req_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn authorize_tables(
         &self,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &http::HeaderMap,
-        body: &[u8],
+        request: SigV4Request<'_>,
         action: &str,
         tables: &[&str],
         is_write: bool,
@@ -258,23 +254,14 @@ impl GatewayApp {
         if tables.is_empty() {
             let _ = self
                 .verifier
-                .verify_and_authorize(method, path, query, headers, body, action, None, is_write)
+                .verify_and_authorize(request, action, None, is_write)
                 .await?;
             return Ok(());
         }
         for &table in tables {
             let _ = self
                 .verifier
-                .verify_and_authorize(
-                    method,
-                    path,
-                    query,
-                    headers,
-                    body,
-                    action,
-                    Some(table),
-                    is_write,
-                )
+                .verify_and_authorize(request, action, Some(table), is_write)
                 .await?;
         }
         Ok(())

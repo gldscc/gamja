@@ -5,7 +5,7 @@ use contracts::{
     files::{
         DirEntry, DirPage, FileKind, FileSetAttributes, FilesError, FilesResult, MAX_DIR_PAGE_LIMIT,
     },
-    unified_view::ProjectedDirPage,
+    unified_view::{ProjectedDirPage, ProjectionActor},
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -276,8 +276,7 @@ impl ProjectionFilesPort {
                 source,
                 target_directory,
                 target,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
             )
             .map_err(map_proj_error)
     }

@@ -14,7 +14,9 @@ use super::{
     CentroidDirectory, PostingListId,
     cascade::CascadeStats,
     list::PostingList,
-    search::{SearchHit, SearchParams, SearchScratch, search_spfresh_with_cascade},
+    search::{
+        SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_with_cascade,
+    },
 };
 use crate::{Error, Result};
 
@@ -161,10 +163,12 @@ impl MicroBatchFusion {
         let loaded_lists: RefCell<HashMap<PostingListId, Arc<PostingList>>> =
             RefCell::new(HashMap::new());
         self.search_with_rerank(
-            dir,
-            query,
-            params,
-            candidate_lists,
+            SpfreshSearchCtx {
+                dir,
+                query,
+                params,
+                candidate_lists,
+            },
             None,
             |list_id| {
                 let list = load_list(list_id)?;
@@ -191,13 +195,9 @@ impl MicroBatchFusion {
     ///
     /// When the execution slot is free and no other query is queued, bypasses batch waiting
     /// immediately (`0us` wait, `bypassed_count += 1`).
-    #[allow(clippy::too_many_arguments)]
     pub fn search_with_rerank<L, R>(
         &self,
-        dir: &CentroidDirectory,
-        query: &[f32],
-        params: SearchParams,
-        candidate_lists: Option<&[PostingListId]>,
+        ctx: SpfreshSearchCtx<'_>,
         allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
         load_list: L,
         rerank_fetch: R,
@@ -220,10 +220,7 @@ impl MicroBatchFusion {
             };
             let mut scratch = SearchScratch::new();
             return search_spfresh_with_cascade(
-                dir,
-                query,
-                params,
-                candidate_lists,
+                ctx,
                 |id| allow_id.as_ref().is_none_or(|f| f(id)),
                 load_list,
                 rerank_fetch,
@@ -236,9 +233,9 @@ impl MicroBatchFusion {
         guard.stats.total_queries += 1;
         guard.waiting.push_back(PendingRequest {
             ticket,
-            query: query.to_vec(),
-            params,
-            candidate_lists: candidate_lists.map(|s| s.to_vec()),
+            query: ctx.query.to_vec(),
+            params: ctx.params,
+            candidate_lists: ctx.candidate_lists.map(|s| s.to_vec()),
             allow_id,
         });
         self.cv.notify_all();
@@ -284,7 +281,7 @@ impl MicroBatchFusion {
                     cv: &self.cv,
                     active: true,
                 };
-                let batch_res = execute_batch(dir, &batch, load_list, rerank_fetch);
+                let batch_res = execute_batch(ctx.dir, &batch, load_list, rerank_fetch);
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let leader_res = match batch_res {
                     Ok(mut items) => {

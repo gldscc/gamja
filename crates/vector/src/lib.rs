@@ -59,7 +59,8 @@ pub use spfresh::microbatch::{
     search_spfresh_batch, search_spfresh_batch_with_rerank,
 };
 pub use spfresh::search::{
-    SearchHit, SearchParams, SearchScratch, search_spfresh_cascade, search_spfresh_with_cascade,
+    SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_cascade,
+    search_spfresh_with_cascade,
 };
 
 /// Distance metric used by a vector index and search query.

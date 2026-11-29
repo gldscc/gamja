@@ -1,7 +1,7 @@
 use super::*;
 use contracts::unified_view::{
-    CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInodeKind, ProjectionMode,
-    ProjectionRbacScope, ProjectionSource,
+    CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInodeKind,
+    ProjectionActor, ProjectionMode, ProjectionRbacScope, ProjectionSource,
 };
 use model::Error;
 use std::{
@@ -169,8 +169,7 @@ impl ProjectionPort for PagedSpyProjectionPort {
         _inode: u64,
         _offset: u64,
         _length: u64,
-        _p: &str,
-        _r: &[String],
+        _actor: ProjectionActor<'_>,
         _out: &mut dyn Write,
     ) -> model::Result<u64> {
         Ok(0)
@@ -182,8 +181,7 @@ impl ProjectionPort for PagedSpyProjectionPort {
         _inode: u64,
         _offset: u64,
         _data: &[u8],
-        _p: &str,
-        _r: &[String],
+        _actor: ProjectionActor<'_>,
     ) -> model::Result<u64> {
         Err(Error::Unauthorized)
     }
@@ -230,8 +228,7 @@ impl ProjectionPort for PagedSpyProjectionPort {
         _src_name: &str,
         _dst_parent: u64,
         _dst_name: &str,
-        _p: &str,
-        _r: &[String],
+        _actor: ProjectionActor<'_>,
     ) -> model::Result<()> {
         Err(Error::Unauthorized)
     }

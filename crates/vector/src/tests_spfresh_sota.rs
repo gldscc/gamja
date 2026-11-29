@@ -15,8 +15,8 @@ use crate::{
     simd,
     spfresh::{
         CentroidDirectory, InMemoryPostingStorage, PostingList, PostingListId, SpfreshConfig,
-        VectorUpsert, apply_mutations, search_spfresh_batch, search_spfresh_cascade,
-        search_spfresh_with_rerank,
+        SpfreshSearchCtx, VectorUpsert, apply_mutations, search_spfresh_batch,
+        search_spfresh_cascade, search_spfresh_with_rerank,
     },
 };
 
@@ -503,10 +503,7 @@ fn microbatch_single_query_bypass_and_16_thread_gemm_fusion_parity() {
     for q in 0..num_queries {
         let query = &queries[q * dim..(q + 1) * dim];
         let (hits, _) = search_spfresh_with_rerank(
-            &dir,
-            query,
-            params,
-            None,
+            SpfreshSearchCtx::new(&dir, query, params),
             |_| true,
             |id| Ok(Arc::clone(list_map.get(&id).ok_or(Error::NotFound)?)),
             |targets, out| {

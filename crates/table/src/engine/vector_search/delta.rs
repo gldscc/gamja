@@ -185,57 +185,64 @@ pub(super) fn cmp_table_key(a: &TableKey, b: &TableKey) -> Ordering {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct DeltaQuerySpec<'a> {
+    pub(super) table_id: TableId,
+    pub(super) vidx_id: u32,
+    pub(super) dim: usize,
+    pub(super) metric: DistanceMetric,
+    pub(super) query: &'a [f32],
+    pub(super) cap: usize,
+    pub(super) target_pk: Option<&'a KeyScalar>,
+    pub(super) bitset: Option<&'a DocBitset>,
+}
+
+pub(super) struct DeltaScanOutput<'a> {
+    pub(super) shadowed: &'a mut HashSet<TableKey>,
+    pub(super) candidates: &'a mut Vec<(f32, TableKey)>,
+}
+
 pub(super) fn scan_hot_vec_delta(
     snap: &Snapshot,
     tracker: &VecDeltaTracker,
     observed_state: u64,
-    table_id: TableId,
-    vidx_id: u32,
-    dim: usize,
-    metric: DistanceMetric,
-    query: &[f32],
-    cap: usize,
-    target_pk: Option<&KeyScalar>,
-    bitset: Option<&DocBitset>,
-    shadowed: &mut HashSet<TableKey>,
-    candidates: &mut Vec<(f32, TableKey)>,
+    spec: &DeltaQuerySpec<'_>,
+    out: DeltaScanOutput<'_>,
 ) -> Result<()> {
     let snap_gen = snap.generation();
     if tracker.is_clean_empty_at(snap_gen) {
         return Ok(());
     }
 
-    let prefix = match target_pk {
-        Some(pk) => keys::vec_delta_pk_prefix(table_id, vidx_id, pk)?,
-        None => keys::vec_delta_index_prefix(table_id, vidx_id)?,
+    let prefix = match spec.target_pk {
+        Some(pk) => keys::vec_delta_pk_prefix(spec.table_id, spec.vidx_id, pk)?,
+        None => keys::vec_delta_index_prefix(spec.table_id, spec.vidx_id)?,
     };
     if !snap.may_contain_prefix(&prefix) {
-        if target_pk.is_none() {
+        if spec.target_pk.is_none() {
             tracker.mark_clean_empty_if_unchanged(observed_state, snap_gen);
         }
         return Ok(());
     }
 
-    let cap = cap.max(1);
+    let cap = spec.cap.max(1);
     let mut heap: BinaryHeap<DeltaCandidate> = BinaryHeap::with_capacity(cap.min(256));
-    let mut vec_buf = Vec::with_capacity(dim);
+    let mut vec_buf = Vec::with_capacity(spec.dim);
     let mut saw_any = false;
 
     scan_snapshot_prefix(snap, &prefix, None, true, |k, v| {
         saw_any = true;
-        let key = keys::decode_vec_delta_key(table_id, vidx_id, k)?;
-        if decode_vec_delta_into(v, dim, &mut vec_buf)? {
-            if let Some(bs) = bitset
-                && !resolve_doc_id_from_snap(snap, table_id, &key)?
+        let key = keys::decode_vec_delta_key(spec.table_id, spec.vidx_id, k)?;
+        if decode_vec_delta_into(v, spec.dim, &mut vec_buf)? {
+            if let Some(bs) = spec.bitset
+                && !resolve_doc_id_from_snap(snap, spec.table_id, &key)?
                     .is_some_and(|id| bs.contains(id))
             {
-                shadowed.insert(key);
+                out.shadowed.insert(key);
                 return Ok(true);
             }
-            let score = metric.distance(query, &vec_buf);
+            let score = spec.metric.distance(spec.query, &vec_buf);
             if heap.len() < cap {
-                shadowed.insert(key.clone());
+                out.shadowed.insert(key.clone());
                 heap.push(DeltaCandidate { score, key });
             } else if let Some(worst) = heap.peek()
                 && score
@@ -243,23 +250,24 @@ pub(super) fn scan_hot_vec_delta(
                     .then_with(|| cmp_table_key(&key, &worst.key))
                     == Ordering::Less
             {
-                shadowed.insert(key.clone());
+                out.shadowed.insert(key.clone());
                 heap.pop();
                 heap.push(DeltaCandidate { score, key });
             } else {
-                shadowed.insert(key);
+                out.shadowed.insert(key);
             }
         } else {
-            shadowed.insert(key);
+            out.shadowed.insert(key);
         }
         Ok(true)
     })?;
 
-    if !saw_any && target_pk.is_none() {
+    if !saw_any && spec.target_pk.is_none() {
         tracker.mark_clean_empty_if_unchanged(observed_state, snap_gen);
     }
 
-    candidates.extend(heap.into_iter().map(|c| (c.score, c.key)));
+    out.candidates
+        .extend(heap.into_iter().map(|c| (c.score, c.key)));
     Ok(())
 }
 

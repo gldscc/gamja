@@ -6,8 +6,8 @@ use contracts::{
     },
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-        ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort,
-        ProjectionRbacScope, ProjectionRef, ProjectionSource,
+        ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode,
+        ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
     },
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
@@ -268,8 +268,7 @@ impl ProjectionPort for MemProjectionPort {
         inode: u64,
         offset: u64,
         length: u64,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
         output: &mut dyn Write,
     ) -> Result<u64> {
         let guard = self.0.lock().unwrap();
@@ -277,7 +276,7 @@ impl ProjectionPort for MemProjectionPort {
             .projections
             .get(projection_id)
             .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, false)?;
+        pref.rbac.authorize(actor.principal, actor.roles, false)?;
         let node = inodes.get(&inode).ok_or(Error::NotFound)?;
         if node.kind != ProjectedInodeKind::File {
             return Err(Error::InvalidArgument("cannot read directory inode"));
@@ -317,15 +316,14 @@ impl ProjectionPort for MemProjectionPort {
         inode: u64,
         offset: u64,
         data: &[u8],
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<u64> {
         let mut guard = self.0.lock().unwrap();
         let (pref, inodes, _, _) = guard
             .projections
             .get(projection_id)
             .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, true)?;
+        pref.rbac.authorize(actor.principal, actor.roles, true)?;
         if pref.mode.is_read_only() {
             return Err(Error::Unauthorized);
         }
@@ -471,15 +469,14 @@ impl ProjectionPort for MemProjectionPort {
         source_name: &str,
         target_parent_inode: u64,
         target_name: &str,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<()> {
         let mut guard = self.0.lock().unwrap();
         let (pref, inodes, dentries, _) = guard
             .projections
             .get_mut(projection_id)
             .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, true)?;
+        pref.rbac.authorize(actor.principal, actor.roles, true)?;
         if pref.mode.is_read_only() {
             return Err(Error::Unauthorized);
         }
@@ -745,19 +742,11 @@ impl ProjectionPort for ReversedReaddirPort {
         inode: u64,
         offset: u64,
         length: u64,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
         output: &mut dyn Write,
     ) -> Result<u64> {
-        self.0.read_range(
-            projection_id,
-            inode,
-            offset,
-            length,
-            principal,
-            roles,
-            output,
-        )
+        self.0
+            .read_range(projection_id, inode, offset, length, actor, output)
     }
 
     fn write_overlay(
@@ -766,11 +755,10 @@ impl ProjectionPort for ReversedReaddirPort {
         inode: u64,
         offset: u64,
         data: &[u8],
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<u64> {
         self.0
-            .write_overlay(projection_id, inode, offset, data, principal, roles)
+            .write_overlay(projection_id, inode, offset, data, actor)
     }
 
     fn create_overlay_file(
@@ -818,8 +806,7 @@ impl ProjectionPort for ReversedReaddirPort {
         source_name: &str,
         target_parent_inode: u64,
         target_name: &str,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<()> {
         self.0.rename_overlay(
             projection_id,
@@ -827,8 +814,7 @@ impl ProjectionPort for ReversedReaddirPort {
             source_name,
             target_parent_inode,
             target_name,
-            principal,
-            roles,
+            actor,
         )
     }
 }

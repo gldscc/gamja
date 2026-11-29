@@ -64,6 +64,25 @@ impl From<SigV4Error> for model::Error {
     }
 }
 
+/// Borrowed HTTP request inputs for SigV4 canonicalization and verification.
+#[derive(Clone, Copy, Debug)]
+pub struct SigV4Request<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    pub headers: &'a HeaderMap,
+    pub body: &'a [u8],
+}
+
+/// Access credentials and signing scope for [`sign_v4`].
+#[derive(Clone, Copy, Debug)]
+pub struct SigV4Credentials<'a> {
+    pub access_key: &'a str,
+    pub secret_key: &'a str,
+    pub region: &'a str,
+    pub service: &'a str,
+}
+
 /// Service-parameterized AWS SigV4 (`AWS4-HMAC-SHA256`) request verifier.
 #[derive(Clone, Debug)]
 pub struct SigV4Verifier {
@@ -127,26 +146,18 @@ impl SigV4Verifier {
     /// HMAC verification once the caller resolves the secret key.
     pub fn parse_and_validate<'a>(
         &self,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &'a HeaderMap,
-        body: &[u8],
+        request: SigV4Request<'a>,
     ) -> Result<ValidatedRequest<'a>, SigV4Error> {
-        self.parse_and_validate_at(method, path, query, headers, body, unix_now_secs())
+        self.parse_and_validate_at(request, unix_now_secs())
     }
 
     /// Deterministic timestamp variant of [`Self::parse_and_validate`].
     pub fn parse_and_validate_at<'a>(
         &self,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &'a HeaderMap,
-        body: &[u8],
+        request: SigV4Request<'a>,
         now_secs: u64,
     ) -> Result<ValidatedRequest<'a>, SigV4Error> {
-        let auth_raw = canonical::single_header_str(headers, http::header::AUTHORIZATION)?
+        let auth_raw = canonical::single_header_str(request.headers, http::header::AUTHORIZATION)?
             .ok_or_else(|| {
                 SigV4Error::new(
                     SigV4ErrorKind::MissingAuthorization,
@@ -163,9 +174,10 @@ impl SigV4Verifier {
             ));
         }
 
-        let amz_date = canonical::single_header_str(headers, "x-amz-date")?.ok_or_else(|| {
-            SigV4Error::new(SigV4ErrorKind::MissingDate, "missing x-amz-date header")
-        })?;
+        let amz_date =
+            canonical::single_header_str(request.headers, "x-amz-date")?.ok_or_else(|| {
+                SigV4Error::new(SigV4ErrorKind::MissingDate, "missing x-amz-date header")
+            })?;
         let epoch_secs = parse_amz_date(amz_date, parsed.date)?;
         if self.max_clock_skew_secs > 0 && now_secs.abs_diff(epoch_secs) > self.max_clock_skew_secs
         {
@@ -175,12 +187,9 @@ impl SigV4Verifier {
             ));
         }
 
-        let payload_hash = verify_payload_hash(headers, body)?;
+        let payload_hash = verify_payload_hash(request.headers, request.body)?;
         let string_to_sign = build_string_to_sign(
-            method,
-            path,
-            query,
-            headers,
+            request,
             &parsed.signed_headers,
             amz_date,
             parsed.date,
@@ -205,36 +214,19 @@ impl SigV4Verifier {
     pub fn verify(
         &self,
         secret_key: &str,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &HeaderMap,
-        body: &[u8],
+        request: SigV4Request<'_>,
     ) -> Result<VerifiedRequest, SigV4Error> {
-        self.verify_at(
-            secret_key,
-            method,
-            path,
-            query,
-            headers,
-            body,
-            unix_now_secs(),
-        )
+        self.verify_at(secret_key, request, unix_now_secs())
     }
 
     /// One-shot SigV4 verification at an explicit Unix epoch timestamp.
-    #[allow(clippy::too_many_arguments)]
     pub fn verify_at(
         &self,
         secret_key: &str,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &HeaderMap,
-        body: &[u8],
+        request: SigV4Request<'_>,
         now_secs: u64,
     ) -> Result<VerifiedRequest, SigV4Error> {
-        let validated = self.parse_and_validate_at(method, path, query, headers, body, now_secs)?;
+        let validated = self.parse_and_validate_at(request, now_secs)?;
         validated.verify_signature(secret_key)?;
         Ok(VerifiedRequest {
             access_key: validated.access_key.to_owned(),
@@ -286,12 +278,8 @@ impl ValidatedRequest<'_> {
 }
 
 /// Sign an HTTP request and return the full `AWS4-HMAC-SHA256 ...` `Authorization` header value.
-#[allow(clippy::too_many_arguments)]
 pub fn sign_v4(
-    access_key: &str,
-    secret_key: &str,
-    region: &str,
-    service: &str,
+    credentials: SigV4Credentials<'_>,
     method: &str,
     path: &str,
     query: &str,
@@ -299,6 +287,12 @@ pub fn sign_v4(
     amz_date: &str,
     payload_hash: &str,
 ) -> String {
+    let SigV4Credentials {
+        access_key,
+        secret_key,
+        region,
+        service,
+    } = credentials;
     let date = amz_date.get(..8).unwrap_or(amz_date);
     let mut normalized: Vec<(String, String)> = headers
         .iter()

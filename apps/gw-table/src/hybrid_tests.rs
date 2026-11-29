@@ -4,7 +4,7 @@
 
 use crate::{
     admission::TableAdmissionController,
-    auth_sigv4::{SigV4Verifier, sign_v4},
+    auth_sigv4::{SigV4Credentials, SigV4Verifier, sign_v4},
     config::StaticTableCredential,
     coordinator_2pc::PartitionExecutor,
     dynamo_json::{
@@ -1059,10 +1059,12 @@ async fn signed_post(
         .as_secs();
     let amz_date = format_amz_date(now);
     let auth = sign_v4(
-        TEST_AK,
-        TEST_SK,
-        "us-east-1",
-        service,
+        SigV4Credentials {
+            access_key: TEST_AK,
+            secret_key: TEST_SK,
+            region: "us-east-1",
+            service,
+        },
         "POST",
         path,
         &host,

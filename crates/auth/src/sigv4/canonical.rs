@@ -1,5 +1,5 @@
 use super::{
-    SIGV4_ALGORITHM, SigV4Error, SigV4ErrorKind, UNSIGNED_PAYLOAD,
+    SIGV4_ALGORITHM, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD,
     crypto::{constant_time_eq_32, hex_decode_32, hex_encode_lower, hex_nibble, sha256_hex},
 };
 use http::HeaderMap;
@@ -121,12 +121,8 @@ pub(super) fn verify_payload_hash(headers: &HeaderMap, body: &[u8]) -> Result<St
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_string_to_sign(
-    method: &str,
-    path: &str,
-    query: &str,
-    headers: &HeaderMap,
+    request: SigV4Request<'_>,
     signed_headers: &[&str],
     amz_date: &str,
     date: &str,
@@ -139,7 +135,7 @@ pub(super) fn build_string_to_sign(
         let lower = h_name.to_ascii_lowercase();
         let mut joined_val = String::new();
         let mut found = false;
-        for v in headers.get_all(lower.as_str()) {
+        for v in request.headers.get_all(lower.as_str()) {
             let s = v.to_str().map_err(|_| {
                 SigV4Error::new(SigV4ErrorKind::InvalidHeader, "non-ASCII signed header")
             })?;
@@ -169,16 +165,16 @@ pub(super) fn build_string_to_sign(
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(method.as_bytes());
+    hasher.update(request.method.as_bytes());
     hasher.update(b"\n");
-    if path.is_empty() || path == "/" {
+    if request.path.is_empty() || request.path == "/" {
         hasher.update(b"/");
     } else {
-        hasher.update(canonical_uri(path).as_bytes());
+        hasher.update(canonical_uri(request.path).as_bytes());
     }
     hasher.update(b"\n");
-    if !query.is_empty() {
-        hasher.update(canonical_query(query).as_bytes());
+    if !request.query.is_empty() {
+        hasher.update(canonical_query(request.query).as_bytes());
     }
     hasher.update(b"\n");
     for (name, val) in &header_entries {

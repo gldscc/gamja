@@ -186,6 +186,34 @@ pub(super) struct RouterState {
     pub(super) cfg: RouterConfig,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdminRouteMethod {
+    Get,
+    Post,
+    Put,
+    Other,
+}
+
+impl AdminRouteMethod {
+    pub(super) fn from_http(method: &Method) -> Self {
+        match *method {
+            Method::GET => Self::Get,
+            Method::POST => Self::Post,
+            Method::PUT => Self::Put,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdminRouteCtx<'a> {
+    pub(super) method: AdminRouteMethod,
+    pub(super) path: &'a str,
+    pub(super) query: &'a str,
+    pub(super) body_bytes: &'a [u8],
+    pub(super) principal: &'a str,
+}
+
 impl RouterState {
     async fn handle(&self, req: Request<Incoming>, peer: IpAddr) -> Response<BoxBody> {
         let forwarded_proto = req
@@ -245,9 +273,10 @@ impl RouterState {
         )
         .await?;
 
-        let is_get = *req.method() == Method::GET;
-        let is_post = *req.method() == Method::POST;
-        let is_put = *req.method() == Method::PUT;
+        let method = AdminRouteMethod::from_http(req.method());
+        let is_get = method == AdminRouteMethod::Get;
+        let is_post = method == AdminRouteMethod::Post;
+        let is_put = method == AdminRouteMethod::Put;
         let path = req.uri().path().to_owned();
 
         if is_get && path == "/console/api/events/stream" {
@@ -276,9 +305,17 @@ impl RouterState {
 
         if path == "/console/api/autopilot" || path.starts_with("/console/api/autopilot/") {
             return self
-                .handle_autopilot(is_get, is_post, &path, body_bytes, &session.principal)
+                .handle_autopilot(method, &path, body_bytes, &session.principal)
                 .await;
         }
+
+        let admin_ctx = AdminRouteCtx {
+            method,
+            path: &path,
+            query: query.as_deref().unwrap_or(""),
+            body_bytes: &body_bytes,
+            principal: &session.principal,
+        };
 
         let val = if path == "/console/api/admin/branches"
             || path.starts_with("/console/api/admin/branches/")
@@ -317,18 +354,9 @@ impl RouterState {
             )
             .await?
         } else if path.starts_with("/console/api/admin/auth/") {
-            self.handle_admin_auth(is_get, is_post, is_put, &path, &body_bytes)
-                .await?
+            self.handle_admin_auth(admin_ctx).await?
         } else if path.starts_with("/console/api/admin/shield/") {
-            self.handle_admin_shield(
-                is_get,
-                is_post,
-                is_put,
-                &path,
-                &body_bytes,
-                &session.principal,
-            )
-            .await?
+            self.handle_admin_shield(admin_ctx).await?
         } else if path.starts_with("/console/api/events/")
             || path == "/console/api/hooks"
             || path.starts_with("/console/api/hooks/")
@@ -342,14 +370,7 @@ impl RouterState {
             )
             .await?
         } else if path.starts_with("/console/api/ops/") {
-            self.handle_ops(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-            )
-            .await?
+            self.handle_ops(admin_ctx).await?
         } else if is_post && path.starts_with("/console/api/tables/") {
             self.handle_table_search(&path, &body_bytes).await?
         } else {

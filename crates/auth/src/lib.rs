@@ -47,7 +47,7 @@ pub use quarantine::QuarantineSet;
 pub use saml::SamlConfig;
 pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};
-pub use sigv4::{SigV4Error, SigV4Verifier};
+pub use sigv4::{SigV4Credentials, SigV4Error, SigV4Request, SigV4Verifier};
 pub use sts::{SigningCredential, TemporaryCredentials};
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 
