@@ -18,10 +18,13 @@ pub mod policy;
 pub mod provider;
 pub mod scrubber;
 
-pub use audit::{AuditEntry, AuditIntegrityError, AuditLog, GENESIS_PREV_HASH};
+pub use audit::{
+    AuditEntry, AuditIntegrityError, AuditLog, GENESIS_PREV_HASH, MAX_IN_MEMORY_AUDIT_ENTRIES,
+};
 pub use coalescer::{
-    AlertEvent, CoalesceDecision, CoalescedIncident, IncidentCoalescer, MaintenanceConflictGuard,
-    MaintenanceKind, MaintenanceMarker,
+    AlertEvent, CoalesceDecision, CoalescedIncident, IncidentCoalescer, MAX_ACTIVE_INCIDENTS,
+    MAX_CORRELATED_EVENT_IDS, MAX_EVENT_TYPES, MaintenanceConflictGuard, MaintenanceKind,
+    MaintenanceMarker,
 };
 pub use config::{
     AutopilotConfig, AutopilotExecutionMode, DEFAULT_COALESCE_WINDOW_SECS, DEFAULT_DEEP_MODEL,
@@ -41,8 +44,8 @@ pub use decision::{
     parse_tier2_review_response, verify_post_action_snapshot,
 };
 pub use engine::{
-    ApprovedCardExecution, AutopilotEngine, AutopilotError, OperatorAnswer, TicketOutcome,
-    unix_now_ms,
+    ApprovedCardExecution, AutopilotEngine, AutopilotError, MAX_RETAINED_CARDS, OperatorAnswer,
+    TicketOutcome, unix_now_ms,
 };
 pub use playbooks::{
     BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook,

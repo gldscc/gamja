@@ -8,6 +8,9 @@ use std::fmt;
 pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// Default maximum number of [`AuditEntry`] records retained in memory by [`AuditLog`].
+pub const MAX_IN_MEMORY_AUDIT_ENTRIES: usize = 10_000;
+
 const HASH_DOMAIN: &[u8] = b"gamja.autopilot.audit.v1";
 
 /// One immutable record in the Autopilot BLAKE3 audit chain.
@@ -82,10 +85,20 @@ impl fmt::Display for AuditIntegrityError {
 
 impl std::error::Error for AuditIntegrityError {}
 
-/// Append-only BLAKE3 hash-chained audit log.
+/// Append-only BLAKE3 hash-chained audit log with a bounded in-memory sliding window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
+    #[serde(default)]
+    base_seq: u64,
+    #[serde(default)]
+    base_prev_hash: Option<String>,
+    #[serde(default)]
+    next_seq: u64,
+    #[serde(default)]
+    head_hash: Option<String>,
+    #[serde(skip)]
+    max_entries: Option<usize>,
 }
 
 impl AuditLog {
@@ -93,8 +106,24 @@ impl AuditLog {
         Self::default()
     }
 
+    pub fn with_max_entries(limit: usize) -> Self {
+        Self {
+            max_entries: Some(limit.max(1)),
+            ..Self::default()
+        }
+    }
+
     pub fn from_entries(entries: Vec<AuditEntry>) -> Self {
-        Self { entries }
+        let next_seq = entries.last().map_or(1, |e| e.seq.saturating_add(1));
+        let head_hash = entries.last().map(|e| e.entry_hash.clone());
+        Self {
+            entries,
+            base_seq: 0,
+            base_prev_hash: None,
+            next_seq,
+            head_hash,
+            max_entries: None,
+        }
     }
 
     pub fn entries(&self) -> &[AuditEntry] {
@@ -112,7 +141,16 @@ impl AuditLog {
     pub fn head_hash(&self) -> &str {
         self.entries
             .last()
-            .map_or(GENESIS_PREV_HASH, |e| e.entry_hash.as_str())
+            .map(|e| e.entry_hash.as_str())
+            .or(self.head_hash.as_deref())
+            .or(self.base_prev_hash.as_deref())
+            .unwrap_or(GENESIS_PREV_HASH)
+    }
+
+    fn effective_max_entries(&self) -> usize {
+        self.max_entries
+            .unwrap_or(MAX_IN_MEMORY_AUDIT_ENTRIES)
+            .max(1)
     }
 
     /// Append a new entry with `actor` (`decision-ai:<provider>:<model>`, `autopilot:{model}` or `human:{user}`), chaining `prev_hash`.
@@ -157,7 +195,13 @@ impl AuditLog {
         status: impl Into<String>,
         detail: Option<String>,
     ) -> &AuditEntry {
-        let seq = (self.entries.len() as u64) + 1;
+        let seq = if self.next_seq > 0 {
+            self.next_seq
+        } else {
+            self.entries
+                .last()
+                .map_or(self.base_seq.saturating_add(1), |e| e.seq.saturating_add(1))
+        };
         let prev_hash = self.head_hash().to_owned();
         let actor = actor.into();
         let action = action.into();
@@ -174,6 +218,23 @@ impl AuditLog {
             entry_hash: String::new(),
         };
         entry.entry_hash = compute_entry_hash(&entry);
+
+        let max_entries = self.effective_max_entries();
+        if self.entries.len() >= max_entries {
+            let target_len = max_entries.saturating_sub(1);
+            let excess = self.entries.len().saturating_sub(target_len);
+            let chunk = (max_entries / 8).max(1);
+            let evict_count = excess.max(chunk).min(self.entries.len());
+            if evict_count > 0 {
+                let last_evicted = &self.entries[evict_count - 1];
+                self.base_seq = last_evicted.seq;
+                self.base_prev_hash = Some(last_evicted.entry_hash.clone());
+                self.entries.drain(..evict_count);
+            }
+        }
+
+        self.next_seq = seq.saturating_add(1);
+        self.head_hash = Some(entry.entry_hash.clone());
         let idx = self.entries.len();
         self.entries.push(entry);
         &self.entries[idx]
@@ -200,9 +261,21 @@ impl AuditLog {
 
     /// Verify sequence numbers, `prev_hash` linkage, and BLAKE3 `entry_hash` digests.
     pub fn verify_chain(&self) -> Result<(), AuditIntegrityError> {
-        let mut expected_prev = GENESIS_PREV_HASH.to_owned();
+        if let Some(base_hash) = self.base_prev_hash.as_deref()
+            && !is_valid_blake3_hex(base_hash)
+        {
+            return Err(AuditIntegrityError::InvalidHexHash {
+                seq: self.base_seq,
+                field: "base_prev_hash",
+            });
+        }
+        let mut expected_prev = self
+            .base_prev_hash
+            .as_deref()
+            .unwrap_or(GENESIS_PREV_HASH)
+            .to_owned();
         for (idx, entry) in self.entries.iter().enumerate() {
-            let expected_seq = (idx as u64) + 1;
+            let expected_seq = self.base_seq.saturating_add(idx as u64).saturating_add(1);
             if entry.seq != expected_seq {
                 return Err(AuditIntegrityError::SequenceMismatch {
                     expected: expected_seq,
@@ -323,5 +396,101 @@ mod tests {
             AuditLog::from_entries(tampered).verify_chain(),
             Err(AuditIntegrityError::EntryHashMismatch { seq: 1, .. })
         ));
+    }
+
+    #[test]
+    fn rollover_bounds_memory_preserves_chain_detects_tampering_and_loads_legacy_json() {
+        let cap = 16usize;
+        let mut log = AuditLog::with_max_entries(cap);
+        for i in 1..=100u64 {
+            let entry = log.append(
+                1_700_000_000_000 + i,
+                AuditLog::autopilot_actor("native"),
+                ActionTier::Tier0ReadOnly,
+                format!("action-{i}"),
+                "executed",
+            );
+            assert_eq!(entry.seq, i);
+            assert!(log.len() <= cap);
+            assert!(log.verify_chain().is_ok());
+        }
+
+        assert!(log.len() <= cap);
+        assert!(log.base_seq > 0);
+        assert_eq!(log.entries().last().map(|e| e.seq), Some(100));
+        assert_eq!(
+            log.head_hash(),
+            log.entries()
+                .last()
+                .map(|e| e.entry_hash.as_str())
+                .unwrap_or("")
+        );
+        for pair in log.entries().windows(2) {
+            assert_eq!(pair[1].seq, pair[0].seq + 1);
+            assert_eq!(pair[1].prev_hash, pair[0].entry_hash);
+        }
+
+        // Serde round-trip preserves rollover anchors and allows further chaining.
+        let json = serde_json::to_string(&log).unwrap();
+        let mut round_tripped: AuditLog = serde_json::from_str(&json).unwrap();
+        assert!(round_tripped.verify_chain().is_ok());
+        let next_entry = round_tripped.append(
+            1_700_000_000_101,
+            AuditLog::human_actor("ops"),
+            ActionTier::Tier2HumanApprovalRequired,
+            "ForceFailover",
+            "approved",
+        );
+        assert_eq!(next_entry.seq, 101);
+        assert!(round_tripped.verify_chain().is_ok());
+
+        // Tampering post-rollover is still caught by verify_chain().
+        let mut tampered = log.clone();
+        let tampered_seq = tampered.entries[0].seq;
+        tampered.entries[0].action = "tampered_action".to_owned();
+        assert!(matches!(
+            tampered.verify_chain(),
+            Err(AuditIntegrityError::EntryHashMismatch { seq, .. }) if seq == tampered_seq
+        ));
+
+        let mut tampered_anchor = log.clone();
+        tampered_anchor.base_prev_hash = Some(GENESIS_PREV_HASH.to_owned());
+        assert!(matches!(
+            tampered_anchor.verify_chain(),
+            Err(AuditIntegrityError::PrevHashMismatch { seq, .. }) if seq == tampered_seq
+        ));
+
+        // Legacy JSON without anchor fields deserializes cleanly and derives next_seq & head_hash.
+        let mut legacy_source = AuditLog::new();
+        legacy_source.append(
+            1_700_000_000_001,
+            AuditLog::autopilot_actor("native"),
+            ActionTier::Tier0ReadOnly,
+            "probe",
+            "ok",
+        );
+        legacy_source.append(
+            1_700_000_000_002,
+            AuditLog::autopilot_actor("native"),
+            ActionTier::Tier0ReadOnly,
+            "scrub",
+            "ok",
+        );
+        let legacy_json = serde_json::json!({
+            "entries": legacy_source.entries(),
+        })
+        .to_string();
+        let mut legacy: AuditLog = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy.head_hash(), legacy_source.head_hash());
+        assert!(legacy.verify_chain().is_ok());
+        let appended = legacy.append(
+            1_700_000_000_003,
+            AuditLog::human_actor("bob"),
+            ActionTier::Tier0ReadOnly,
+            "verify",
+            "ok",
+        );
+        assert_eq!(appended.seq, 3);
+        assert!(legacy.verify_chain().is_ok());
     }
 }

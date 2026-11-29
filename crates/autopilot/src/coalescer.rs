@@ -2,7 +2,17 @@
 
 use contracts::events::{CloudEvent, EventSeverity};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
+/// Maximum number of active incidents retained in [`IncidentCoalescer`].
+pub const MAX_ACTIVE_INCIDENTS: usize = 4_096;
+/// Maximum number of unique correlated event IDs stored per [`CoalescedIncident`].
+pub const MAX_CORRELATED_EVENT_IDS: usize = 128;
+/// Maximum number of unique event types stored per [`CoalescedIncident`].
+pub const MAX_EVENT_TYPES: usize = 32;
 
 /// Normalized alert fed into [`IncidentCoalescer`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,14 +85,23 @@ pub enum CoalesceDecision {
     },
 }
 
+#[derive(Clone, Debug)]
+struct ActiveIncident {
+    seq: u64,
+    incident: CoalescedIncident,
+}
+
 /// Groups correlated/flapping alerts on `(cluster, zone, subject)` inside a `window_ms` window.
 ///
-/// Keyed by `Arc<str>` subject so duplicate-alert lookups borrow `&str` with zero key allocations.
+/// Keyed by `Arc<str>` subject so duplicate-alert lookups borrow `&str` with zero key allocations,
+/// while bounding active incidents, event types, and correlated event IDs against alert storms.
 #[derive(Clone, Debug)]
 pub struct IncidentCoalescer {
     window_ms: u64,
     next_seq: u64,
-    active_by_subject: HashMap<Arc<str>, Vec<CoalescedIncident>>,
+    incidents: HashMap<String, ActiveIncident>,
+    active_by_subject: HashMap<Arc<str>, Vec<String>>,
+    expiry_order: BTreeMap<(u64, u64), String>,
 }
 
 impl IncidentCoalescer {
@@ -90,7 +109,9 @@ impl IncidentCoalescer {
         Self {
             window_ms: window_secs.max(1).saturating_mul(1000),
             next_seq: 1,
+            incidents: HashMap::new(),
             active_by_subject: HashMap::new(),
+            expiry_order: BTreeMap::new(),
         }
     }
 
@@ -99,26 +120,34 @@ impl IncidentCoalescer {
     }
 
     pub fn active_incidents(&self) -> Vec<&CoalescedIncident> {
-        self.active_by_subject
+        self.expiry_order
             .values()
-            .flat_map(|list| list.iter())
+            .filter_map(|id| self.incidents.get(id).map(|entry| &entry.incident))
             .collect()
     }
 
     pub fn get(&self, incident_id: &str) -> Option<&CoalescedIncident> {
-        self.active_by_subject
-            .values()
-            .flat_map(|list| list.iter())
-            .find(|inc| inc.incident_id == incident_id)
+        self.incidents.get(incident_id).map(|entry| &entry.incident)
     }
 
     /// Ingest an alert, opening a root ticket or suppressing a duplicate within the window.
     pub fn ingest(&mut self, alert: &AlertEvent) -> CoalesceDecision {
-        if let Some(bucket) = self.active_by_subject.get_mut(alert.subject.as_str())
-            && let Some(existing) = bucket
-                .iter_mut()
-                .find(|inc| inc.cluster == alert.cluster && inc.zone == alert.zone)
+        let existing_id = self
+            .active_by_subject
+            .get(alert.subject.as_str())
+            .and_then(|bucket| {
+                bucket.iter().find(|id| {
+                    self.incidents.get(id.as_str()).is_some_and(|entry| {
+                        entry.incident.cluster == alert.cluster && entry.incident.zone == alert.zone
+                    })
+                })
+            })
+            .cloned();
+
+        if let Some(id) = existing_id
+            && let Some(entry) = self.incidents.get_mut(&id)
         {
+            let existing = &mut entry.incident;
             let within_window = alert.timestamp_ms >= existing.first_seen_ms
                 && alert.timestamp_ms.saturating_sub(existing.first_seen_ms) <= self.window_ms;
             if within_window {
@@ -128,10 +157,14 @@ impl IncidentCoalescer {
                 if alert.severity > existing.max_severity {
                     existing.max_severity = alert.severity;
                 }
-                if !existing.event_types.contains(&alert.event_type) {
+                if existing.event_types.len() < MAX_EVENT_TYPES
+                    && !existing.event_types.contains(&alert.event_type)
+                {
                     existing.event_types.push(alert.event_type.clone());
                 }
-                if !existing.correlated_event_ids.contains(&alert.event_id) {
+                if existing.correlated_event_ids.len() < MAX_CORRELATED_EVENT_IDS
+                    && !existing.correlated_event_ids.contains(&alert.event_id)
+                {
                     existing.correlated_event_ids.push(alert.event_id.clone());
                 }
                 existing.latest_summary.clear();
@@ -142,18 +175,68 @@ impl IncidentCoalescer {
                     suppressed_duplicates: existing.suppressed_duplicates,
                 };
             }
-            let incident = Self::build_incident(&mut self.next_seq, alert);
-            *existing = incident.clone();
-            return CoalesceDecision::NewRoot(incident);
+            self.remove_incident_by_id(&id);
         }
 
+        self.prune_expired(alert.timestamp_ms);
+        while self.incidents.len() >= MAX_ACTIVE_INCIDENTS {
+            let Some((_, oldest_id)) = self.expiry_order.pop_first() else {
+                break;
+            };
+            self.remove_incident_by_id(&oldest_id);
+        }
+
+        let seq = self.next_seq;
         let incident = Self::build_incident(&mut self.next_seq, alert);
+        let id = incident.incident_id.clone();
+        let first_seen_ms = incident.first_seen_ms;
         let subject_key: Arc<str> = Arc::from(alert.subject.as_str());
         self.active_by_subject
             .entry(subject_key)
             .or_default()
-            .push(incident.clone());
+            .push(id.clone());
+        self.expiry_order.insert((first_seen_ms, seq), id.clone());
+        self.incidents.insert(
+            id,
+            ActiveIncident {
+                seq,
+                incident: incident.clone(),
+            },
+        );
         CoalesceDecision::NewRoot(incident)
+    }
+
+    fn prune_expired(&mut self, now_ms: u64) {
+        let Some(cutoff_exclusive) = now_ms.checked_sub(self.window_ms) else {
+            return;
+        };
+        while let Some((&(first_seen_ms, _), _)) = self.expiry_order.first_key_value() {
+            if first_seen_ms < cutoff_exclusive {
+                let Some((_, id)) = self.expiry_order.pop_first() else {
+                    break;
+                };
+                self.remove_incident_by_id(&id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove_incident_by_id(&mut self, incident_id: &str) {
+        if let Some(entry) = self.incidents.remove(incident_id) {
+            self.expiry_order
+                .remove(&(entry.incident.first_seen_ms, entry.seq));
+            if let Some(bucket) = self
+                .active_by_subject
+                .get_mut(entry.incident.subject.as_str())
+            {
+                bucket.retain(|id| id != incident_id);
+                if bucket.is_empty() {
+                    self.active_by_subject
+                        .remove(entry.incident.subject.as_str());
+                }
+            }
+        }
     }
 
     fn build_incident(next_seq: &mut u64, alert: &AlertEvent) -> CoalescedIncident {
@@ -336,5 +419,67 @@ mod tests {
                 .active_conflict("prod-kr", Some("az-a"), Some("node-01"), 11_000)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn coalescer_storm_caps_active_incidents_and_metadata_while_preserving_counts() {
+        let mut high_card = IncidentCoalescer::new(60);
+        let mut first_id = String::new();
+        let mut last_id = String::new();
+        for i in 0..10_000u64 {
+            let mut alert = sample_alert(&format!("hc-{i}"), 10_000 + (i % 500));
+            alert.subject = format!("ephemeral-pod-{i}");
+            let decision = high_card.ingest(&alert);
+            let CoalesceDecision::NewRoot(inc) = decision else {
+                panic!("expected NewRoot for distinct subject #{i}");
+            };
+            if i == 0 {
+                first_id = inc.incident_id;
+            } else if i == 9_999 {
+                last_id = inc.incident_id;
+            }
+            assert!(high_card.active_incidents().len() <= MAX_ACTIVE_INCIDENTS);
+        }
+        assert_eq!(high_card.active_incidents().len(), MAX_ACTIVE_INCIDENTS);
+        assert!(high_card.get(&first_id).is_none());
+        assert!(high_card.get(&last_id).is_some());
+
+        // Advancing beyond window prunes expired incidents before inserting new ones.
+        let mut post_expiry = sample_alert("after-expiry", 100_000);
+        post_expiry.subject = "fresh-node".to_owned();
+        assert!(matches!(
+            high_card.ingest(&post_expiry),
+            CoalesceDecision::NewRoot(_)
+        ));
+        assert_eq!(high_card.active_incidents().len(), 1);
+
+        // 10,000 repeated alerts on one subject cap correlated_event_ids & event_types while
+        // preserving exact alert_count and suppressed_duplicates.
+        let mut repeated = IncidentCoalescer::new(60);
+        let mut root_id = String::new();
+        for i in 0..10_000usize {
+            let mut alert = sample_alert(&format!("storm-evt-{i}"), 20_000 + (i as u64 % 1_000));
+            alert.event_type = format!("io.gamja.alert.type_{}", i % 64);
+            match repeated.ingest(&alert) {
+                CoalesceDecision::NewRoot(inc) => {
+                    assert_eq!(i, 0);
+                    root_id = inc.incident_id;
+                }
+                CoalesceDecision::SuppressedDuplicate {
+                    incident_id,
+                    alert_count,
+                    suppressed_duplicates,
+                } => {
+                    assert_eq!(incident_id, root_id);
+                    assert_eq!(alert_count, i + 1);
+                    assert_eq!(suppressed_duplicates, i);
+                }
+            }
+        }
+        let inc = repeated.get(&root_id).expect("root incident retained");
+        assert_eq!(inc.alert_count, 10_000);
+        assert_eq!(inc.suppressed_duplicates, 9_999);
+        assert_eq!(inc.correlated_event_ids.len(), MAX_CORRELATED_EVENT_IDS);
+        assert_eq!(inc.event_types.len(), MAX_EVENT_TYPES);
     }
 }

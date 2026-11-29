@@ -98,8 +98,11 @@ impl AutopilotEngine {
             params.audit_detail,
         );
 
+        let decided_card = self.cards[idx].clone();
+        self.prune_cards();
+
         Ok(ApprovedCardExecution {
-            card: self.cards[idx].clone(),
+            card: decided_card,
             execution_result: result,
         })
     }
@@ -172,7 +175,10 @@ impl AutopilotEngine {
             params.audit_detail,
         );
 
-        Ok(self.cards[idx].clone())
+        let decided_card = self.cards[idx].clone();
+        self.prune_cards();
+
+        Ok(decided_card)
     }
 
     fn find_pending_card(&self, card_id: &str) -> Result<usize, AutopilotError> {

@@ -107,6 +107,9 @@ pub struct ApprovedCardExecution {
     pub execution_result: serde_json::Value,
 }
 
+/// Maximum number of [`HumanApprovalCard`] entries retained in memory by [`AutopilotEngine`].
+pub const MAX_RETAINED_CARDS: usize = 2_048;
+
 /// Core 2-plane AI Ops Harness runtime.
 ///
 /// - Plane 1 (`handle_ticket`, `ingest_ticket`, `decide_now`): pure-Rust deterministic Decision AI
@@ -238,6 +241,26 @@ impl AutopilotEngine {
             .collect()
     }
 
+    pub(super) fn prune_cards(&mut self) {
+        self.prune_cards_with_limit(MAX_RETAINED_CARDS);
+    }
+
+    /// Evict the oldest non-`Pending` approval cards while `self.cards.len() > max_retained`.
+    pub fn prune_cards_with_limit(&mut self, max_retained: usize) {
+        if self.cards.len() <= max_retained {
+            return;
+        }
+        let mut to_evict = self.cards.len() - max_retained;
+        self.cards.retain(|card| {
+            if to_evict > 0 && card.status != ApprovalCardStatus::Pending {
+                to_evict -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Process an incoming operational alert deterministically through Plane 1 Decision AI
     /// (Coalescer -> Maintenance Guard -> Pre-Flight Playbook -> Feature Extraction -> Rule Engine
     /// -> PolicyGate -> Tier-1 Exec/Verify/Rollback or Tier-2 Approval Card -> BLAKE3 Audit).
@@ -287,6 +310,7 @@ impl AutopilotEngine {
             } => {
                 let review_now_ms = eval.prescription.created_at_ms;
                 self.process_tier2_reviews(&mut eval, review_now_ms).await;
+                self.prune_cards();
                 let summary = format_prescription_summary(&eval.prescription);
                 Ok(TicketOutcome::Completed {
                     incident_id,
@@ -342,6 +366,7 @@ impl AutopilotEngine {
             })
             .await;
         self.process_tier2_reviews(&mut eval, review_now_ms).await;
+        self.prune_cards();
         Ok(eval)
     }
 
@@ -451,4 +476,122 @@ pub fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        playbooks::BoxFuture,
+        policy::{Tier0Tool, Tier1Action, Tier2Action},
+    };
+
+    struct NoopBackend;
+
+    impl ClusterBackend for NoopBackend {
+        fn execute_tier0<'a>(
+            &'a self,
+            _tool: &'a Tier0Tool,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+
+        fn execute_tier1<'a>(
+            &'a self,
+            _action: &'a Tier1Action,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+
+        fn execute_tier2_approved<'a>(
+            &'a self,
+            _action: &'a Tier2Action,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+    }
+
+    fn make_card(id: &str, status: ApprovalCardStatus, ts: u64) -> HumanApprovalCard {
+        HumanApprovalCard {
+            card_id: id.to_owned(),
+            incident_id: Some(format!("inc-{id}")),
+            action: Tier2Action::ForceFailover {
+                group_id: "g1".to_owned(),
+                target_replica_id: "r2".to_owned(),
+                reason: "test".to_owned(),
+            },
+            action_name: "ForceFailover".to_owned(),
+            blast_radius: "single group".to_owned(),
+            rollback_hint: "failback".to_owned(),
+            evidence_summary: "test".to_owned(),
+            status,
+            created_at_ms: ts,
+            decided_at_ms: (status != ApprovalCardStatus::Pending).then_some(ts + 1),
+            decided_by: None,
+            decision_reason: None,
+            dossier: None,
+            ai_review: None,
+        }
+    }
+
+    #[test]
+    fn prune_cards_evicts_oldest_decided_while_preserving_pending() {
+        let mut engine =
+            AutopilotEngine::new(AutopilotConfig::default(), Arc::new(NoopBackend)).unwrap();
+
+        engine.cards = vec![
+            make_card("c-0-pending", ApprovalCardStatus::Pending, 1),
+            make_card("c-1-approved", ApprovalCardStatus::Approved, 2),
+            make_card("c-2-rejected", ApprovalCardStatus::Rejected, 3),
+            make_card("c-3-pending", ApprovalCardStatus::Pending, 4),
+            make_card("c-4-approved", ApprovalCardStatus::Approved, 5),
+        ];
+
+        engine.prune_cards_with_limit(3);
+        let remaining_ids: Vec<&str> = engine
+            .approval_cards()
+            .iter()
+            .map(|c| c.card_id.as_str())
+            .collect();
+        assert_eq!(
+            remaining_ids,
+            vec!["c-0-pending", "c-3-pending", "c-4-approved"]
+        );
+        assert_eq!(engine.pending_cards().len(), 2);
+
+        // Exceeding MAX_RETAINED_CARDS via card decision prunes oldest decided cards automatically.
+        engine.cards.clear();
+        for i in 0..MAX_RETAINED_CARDS {
+            let status = if i == 10 || i == 500 {
+                ApprovalCardStatus::Pending
+            } else if i % 2 == 0 {
+                ApprovalCardStatus::Approved
+            } else {
+                ApprovalCardStatus::Rejected
+            };
+            engine
+                .cards
+                .push(make_card(&format!("card-{i:04}"), status, i as u64));
+        }
+        engine
+            .cards
+            .push(make_card("card-extra", ApprovalCardStatus::Pending, 9_999));
+        engine
+            .reject_card("card-extra", "alice", "superseded", 10_000)
+            .unwrap();
+
+        assert_eq!(engine.approval_cards().len(), MAX_RETAINED_CARDS);
+        assert!(
+            engine
+                .approval_cards()
+                .iter()
+                .all(|c| c.card_id != "card-0000")
+        );
+        let pending_ids: Vec<&str> = engine
+            .pending_cards()
+            .iter()
+            .map(|c| c.card_id.as_str())
+            .collect();
+        assert_eq!(pending_ids, vec!["card-0010", "card-0500"]);
+    }
 }
