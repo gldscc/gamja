@@ -45,13 +45,21 @@ impl StagedValue {
     }
 }
 
-/// Loads and verifies a 1-hop `ExtentRef` from `snap` at `key`, returning `(ExtentRef, payload)`.
-pub fn load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<(ExtentRef, Vec<u8>)> {
-    let raw = snap.get(key)?.ok_or(Error::NotFound)?;
+/// Loads and verifies a 1-hop `ExtentRef` from `snap` at `key` if present,
+/// returning `Ok(None)` when the key does not exist.
+pub fn try_load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<Option<(ExtentRef, Vec<u8>)>> {
+    let Some(raw) = snap.get(key)? else {
+        return Ok(None);
+    };
     let ext = ExtentRef::decode(&raw)?;
     let mut buf = vec![0u8; ext.byte_len as usize];
     snap.read_bytes(ext.address, &mut buf)?;
-    Ok((ext, buf))
+    Ok(Some((ext, buf)))
+}
+
+/// Loads and verifies a 1-hop `ExtentRef` from `snap` at `key`, returning `(ExtentRef, payload)`.
+pub fn load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<(ExtentRef, Vec<u8>)> {
+    try_load_extent_snap(snap, key)?.ok_or(Error::NotFound)
 }
 
 /// In-transaction KV overlay reading from an immutable `volume::Snapshot` and staging

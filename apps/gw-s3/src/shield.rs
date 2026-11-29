@@ -9,14 +9,17 @@ pub use contracts::shield::{
 };
 use model::{DatasetId, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{HashMap, VecDeque},
     io::Read,
-    sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const SAMPLE_BYTES: usize = 4096;
+const WRITER_SHARDS: usize = 16;
 const MAX_WRITER_CACHE: usize = 4096;
+const MAX_WRITERS_PER_SHARD: usize = MAX_WRITER_CACHE / WRITER_SHARDS;
+const WRITER_TTL: Duration = Duration::from_secs(300);
 
 /// Lock-free fixed-size sliding-window ransomware burst detector for `gamja-gw-s3`,
 /// delegating to [`contracts::shield::ShieldDetector`].
@@ -223,32 +226,140 @@ pub fn estimate_compressed_bytes(raw_bytes: u64, sample: &[u8]) -> u64 {
     }
 }
 
-/// Bounded map recording recent authenticated S3 writers (`(bucket, key) -> principal_id`).
-#[derive(Default)]
-pub struct RecentWriterTracker {
-    writers: RwLock<BTreeMap<(String, String), String>>,
+fn writer_shard_index(bucket: &str, key: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bucket.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for &b in key.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & (WRITER_SHARDS - 1)
 }
 
-impl RecentWriterTracker {
-    pub fn record(&self, bucket: &str, key: &str, principal: &str) {
-        if bucket.is_empty() || key.is_empty() || principal.is_empty() {
-            return;
-        }
-        if let Ok(mut guard) = self.writers.write() {
-            if guard.len() >= MAX_WRITER_CACHE {
-                guard.clear();
+struct WriterEntry {
+    principal: String,
+    recorded_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct WriterShard {
+    entries: HashMap<(String, String), WriterEntry>,
+    order: VecDeque<(u64, (String, String))>,
+    next_seq: u64,
+}
+
+impl WriterShard {
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.recorded_at) <= WRITER_TTL);
+        if self.order.len() > MAX_WRITERS_PER_SHARD.saturating_mul(2) {
+            self.order
+                .retain(|(seq, k)| self.entries.get(k).is_some_and(|e| e.seq == *seq));
+        } else {
+            while let Some((seq, front_key)) = self.order.front() {
+                if self.entries.get(front_key).is_some_and(|e| e.seq == *seq) {
+                    break;
+                }
+                self.order.pop_front();
             }
-            guard.insert((bucket.to_owned(), key.to_owned()), principal.to_owned());
         }
     }
 
+    fn record_at(&mut self, bucket: &str, key: &str, principal: &str, now: Instant) {
+        self.prune_expired(now);
+
+        let composite_key = (bucket.to_owned(), key.to_owned());
+        if !self.entries.contains_key(&composite_key) {
+            while self.entries.len() >= MAX_WRITERS_PER_SHARD {
+                let Some((seq, oldest_key)) = self.order.pop_front() else {
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&oldest_key)
+                    .is_some_and(|entry| entry.seq == seq)
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            composite_key.clone(),
+            WriterEntry {
+                principal: principal.to_owned(),
+                recorded_at: now,
+                seq,
+            },
+        );
+        self.order.push_back((seq, composite_key));
+        if self.order.len() > MAX_WRITERS_PER_SHARD.saturating_mul(2) {
+            self.order
+                .retain(|(s, k)| self.entries.get(k).is_some_and(|e| e.seq == *s));
+        }
+    }
+
+    fn take_at(&mut self, bucket: &str, key: &str, now: Instant) -> Option<String> {
+        let entry = self.entries.remove(&(bucket.to_owned(), key.to_owned()))?;
+        if now.saturating_duration_since(entry.recorded_at) > WRITER_TTL {
+            return None;
+        }
+        Some(entry.principal)
+    }
+}
+
+/// 16-shard bounded map recording recent authenticated S3 writers (`(bucket, key) -> principal_id`).
+pub struct RecentWriterTracker {
+    shards: [Mutex<WriterShard>; WRITER_SHARDS],
+}
+
+impl Default for RecentWriterTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecentWriterTracker {
+    pub fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(WriterShard::default())),
+        }
+    }
+
+    pub fn record(&self, bucket: &str, key: &str, principal: &str) {
+        self.record_at(bucket, key, principal, Instant::now());
+    }
+
     pub fn take_or_fallback(&self, bucket: &str, key: &str) -> String {
-        if let Ok(mut guard) = self.writers.write()
-            && let Some(principal) = guard.remove(&(bucket.to_owned(), key.to_owned()))
+        if bucket.is_empty() || key.is_empty() {
+            return "s3:anonymous".to_owned();
+        }
+        let idx = writer_shard_index(bucket, key);
+        let now = Instant::now();
+        if let Ok(mut guard) = self.shards[idx].lock()
+            && let Some(principal) = guard.take_at(bucket, key, now)
         {
             return principal;
         }
         "s3:anonymous".to_owned()
+    }
+
+    fn record_at(&self, bucket: &str, key: &str, principal: &str, now: Instant) {
+        if bucket.is_empty() || key.is_empty() || principal.is_empty() {
+            return;
+        }
+        let idx = writer_shard_index(bucket, key);
+        if let Ok(mut guard) = self.shards[idx].lock() {
+            guard.record_at(bucket, key, principal, now);
+        }
     }
 }
 
@@ -342,5 +453,172 @@ impl ShieldOutboxHook {
                 emitter.try_emit_cloud_event(event);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_writer_tracker_distributes_across_all_16_shards() {
+        let tracker = RecentWriterTracker::new();
+        let mut keys_per_shard: [Option<String>; WRITER_SHARDS] = std::array::from_fn(|_| None);
+        let mut found = 0usize;
+        let mut n = 0usize;
+        while found < WRITER_SHARDS {
+            let key = format!("obj-{n}");
+            let shard = writer_shard_index("bucket-alpha", &key);
+            if keys_per_shard[shard].is_none() {
+                let principal = format!("user-{shard}");
+                tracker.record("bucket-alpha", &key, &principal);
+                keys_per_shard[shard] = Some(key);
+                found += 1;
+            }
+            n += 1;
+            assert!(n < 10_000, "failed to cover all 16 shards");
+        }
+
+        for (shard, maybe_key) in keys_per_shard.iter().enumerate() {
+            let shard_len = tracker.shards[shard].lock().unwrap().entries.len();
+            assert_eq!(shard_len, 1);
+            let key = maybe_key.as_ref().unwrap();
+            assert_eq!(
+                tracker.take_or_fallback("bucket-alpha", key),
+                format!("user-{shard}")
+            );
+            assert_eq!(
+                tracker.take_or_fallback("bucket-alpha", key),
+                "s3:anonymous"
+            );
+        }
+    }
+
+    #[test]
+    fn recent_writer_tracker_prunes_expired_first_then_evicts_only_oldest() {
+        let tracker = RecentWriterTracker::new();
+        let expired_at = Instant::now();
+        let active_at = expired_at + WRITER_TTL;
+        let now = active_at + Duration::from_secs(10);
+
+        // Collect enough keys that all map to shard 0 so cap/eviction is exercised deterministically.
+        let mut shard0_keys = Vec::with_capacity(MAX_WRITERS_PER_SHARD + 16);
+        let mut n = 0usize;
+        while shard0_keys.len() < MAX_WRITERS_PER_SHARD + 16 {
+            let key = format!("hot-{n}");
+            if writer_shard_index("bucket-hot", &key) == 0 {
+                shard0_keys.push(key);
+            }
+            n += 1;
+            assert!(n < 100_000, "failed to collect shard-0 keys");
+        }
+
+        // Also record an entry in a different shard to confirm isolation.
+        let other_key = (0usize..1000)
+            .map(|i| format!("other-{i}"))
+            .find(|k| writer_shard_index("bucket-hot", k) != 0)
+            .unwrap();
+        tracker.record_at("bucket-hot", &other_key, "user-other", active_at);
+
+        // Insert 4 expired writers and fill the rest of shard 0 with active writers.
+        let expired_count = 4usize;
+        let initial_active_count = MAX_WRITERS_PER_SHARD - expired_count;
+        for (i, key) in shard0_keys.iter().take(expired_count).enumerate() {
+            tracker.record_at("bucket-hot", key, &format!("expired-{i}"), expired_at);
+        }
+        for (i, key) in shard0_keys
+            .iter()
+            .skip(expired_count)
+            .take(initial_active_count)
+            .enumerate()
+        {
+            tracker.record_at("bucket-hot", key, &format!("active-{i}"), active_at);
+        }
+        assert_eq!(
+            tracker.shards[0].lock().unwrap().entries.len(),
+            MAX_WRITERS_PER_SHARD
+        );
+
+        // Recording 1 more writer must prune the 4 expired entries first without evicting any active writer.
+        let extra_key = &shard0_keys[MAX_WRITERS_PER_SHARD];
+        tracker.record_at("bucket-hot", extra_key, "active-extra", now);
+        assert_eq!(
+            tracker.shards[0].lock().unwrap().entries.len(),
+            initial_active_count + 1
+        );
+
+        // Fill past the per-shard cap with 10 newer active writers; only the oldest active entries are evicted.
+        let overflow = 10usize;
+        for (i, key) in shard0_keys
+            .iter()
+            .skip(MAX_WRITERS_PER_SHARD + 1)
+            .take(overflow)
+            .enumerate()
+        {
+            tracker.record_at("bucket-hot", key, &format!("newest-{i}"), now);
+        }
+        assert_eq!(
+            tracker.shards[0].lock().unwrap().entries.len(),
+            MAX_WRITERS_PER_SHARD
+        );
+
+        // Expired entries are gone.
+        for key in shard0_keys.iter().take(expired_count) {
+            assert_eq!(tracker.take_or_fallback("bucket-hot", key), "s3:anonymous");
+        }
+
+        // Oldest active entries (exceeded by 1 + overflow - expired_count = 7) were evicted.
+        let expected_evicted = (1 + overflow).saturating_sub(expired_count);
+        for key in shard0_keys
+            .iter()
+            .skip(expired_count)
+            .take(expected_evicted)
+        {
+            assert_eq!(tracker.take_or_fallback("bucket-hot", key), "s3:anonymous");
+        }
+
+        // Remaining active entries and all newest entries are preserved.
+        for (idx, key) in shard0_keys
+            .iter()
+            .skip(expired_count + expected_evicted)
+            .take(initial_active_count - expected_evicted)
+            .enumerate()
+        {
+            let expected_principal = format!("active-{}", idx + expected_evicted);
+            assert_eq!(
+                tracker.take_or_fallback("bucket-hot", key),
+                expected_principal
+            );
+        }
+        assert_eq!(
+            tracker.take_or_fallback("bucket-hot", extra_key),
+            "active-extra"
+        );
+        for (i, key) in shard0_keys
+            .iter()
+            .skip(MAX_WRITERS_PER_SHARD + 1)
+            .take(overflow)
+            .enumerate()
+        {
+            assert_eq!(
+                tracker.take_or_fallback("bucket-hot", key),
+                format!("newest-{i}")
+            );
+        }
+        assert_eq!(
+            tracker.take_or_fallback("bucket-hot", &other_key),
+            "user-other"
+        );
+
+        // Direct take_at on an expired entry also returns None.
+        tracker.record_at("bucket-hot", &shard0_keys[0], "stale-user", expired_at);
+        let idx = writer_shard_index("bucket-hot", &shard0_keys[0]);
+        assert_eq!(
+            tracker.shards[idx]
+                .lock()
+                .unwrap()
+                .take_at("bucket-hot", &shard0_keys[0], now),
+            None
+        );
     }
 }

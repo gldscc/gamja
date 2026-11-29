@@ -10,7 +10,7 @@ use crate::{
         },
         sparse_tiering::load_cold_sparse_manifest_snap,
         store_io::scan_snapshot_prefix,
-        write_tx::load_extent_snap,
+        write_tx::{load_extent_snap, try_load_extent_snap},
     },
     keys,
 };
@@ -20,11 +20,15 @@ use contracts::table::{
 use model::Result;
 use parking_lot::RwLock;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
 };
 use vector::{Bm25Params, MultiVectorIndex, PayloadIndex, PayloadValue, sparse::PostingList};
 use volume::Snapshot;
+
+/// Maximum number of decoded hot sparse buckets retained per [`CachedSparseIndex`].
+/// Bounds resident posting-list memory on large BM25 corpora via FIFO eviction.
+pub(crate) const MAX_HOT_SPARSE_BUCKETS: usize = 16;
 
 pub(crate) struct CachedPayloadIndex {
     pub version: u64,
@@ -33,7 +37,68 @@ pub(crate) struct CachedPayloadIndex {
     pub key_to_doc: HashMap<Vec<u8>, u32>,
 }
 
-type HotSparseBuckets = RwLock<HashMap<u32, Arc<BTreeMap<u32, Arc<PostingList>>>>>;
+struct HotSparseBucketsState {
+    max_buckets: usize,
+    buckets: HashMap<u32, Arc<BTreeMap<u32, Arc<PostingList>>>>,
+    order: VecDeque<u32>,
+}
+
+pub(crate) struct HotSparseBuckets {
+    inner: RwLock<HotSparseBucketsState>,
+}
+
+impl HotSparseBuckets {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(MAX_HOT_SPARSE_BUCKETS)
+    }
+
+    pub(crate) fn with_capacity(max_buckets: usize) -> Self {
+        Self {
+            inner: RwLock::new(HotSparseBucketsState {
+                max_buckets,
+                buckets: HashMap::with_capacity(max_buckets.min(16)),
+                order: VecDeque::with_capacity(max_buckets.min(16)),
+            }),
+        }
+    }
+
+    pub(crate) fn get(&self, bucket_id: u32) -> Option<Arc<BTreeMap<u32, Arc<PostingList>>>> {
+        self.inner.read().buckets.get(&bucket_id).cloned()
+    }
+
+    pub(crate) fn insert_if_absent(
+        &self,
+        bucket_id: u32,
+        bucket: Arc<BTreeMap<u32, Arc<PostingList>>>,
+    ) -> Arc<BTreeMap<u32, Arc<PostingList>>> {
+        let mut state = self.inner.write();
+        if let Some(existing) = state.buckets.get(&bucket_id) {
+            return Arc::clone(existing);
+        }
+        if state.max_buckets == 0 {
+            return bucket;
+        }
+        while state.buckets.len() >= state.max_buckets {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            state.buckets.remove(&oldest);
+        }
+        state.order.push_back(bucket_id);
+        state.buckets.insert(bucket_id, Arc::clone(&bucket));
+        bucket
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.read().buckets.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_bucket(&self, bucket_id: u32) -> bool {
+        self.inner.read().buckets.contains_key(&bucket_id)
+    }
+}
 
 pub(crate) struct CachedSparseIndex {
     pub version: u64,
@@ -63,21 +128,20 @@ impl CachedSparseIndex {
         term_id: u32,
     ) -> Result<Option<Arc<PostingList>>> {
         let bucket_id = keys::sparse_bucket_id(term_id);
-        if let Some(bucket) = self.hot_buckets.read().get(&bucket_id) {
+        if let Some(bucket) = self.hot_buckets.get(bucket_id) {
             return Ok(bucket.get(&term_id).cloned());
         }
 
         let ext_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
-        if snap.get(&ext_key)?.is_some() {
-            let (_ext, bytes) = load_extent_snap(snap, &ext_key)?;
+        if let Some((_ext, bytes)) = try_load_extent_snap(snap, &ext_key)? {
             let decoded = decode_sparse_bucket(&bytes)?;
             let wrapped: BTreeMap<u32, Arc<PostingList>> = decoded
                 .into_iter()
                 .map(|(tid, list)| (tid, Arc::new(list)))
                 .collect();
-            let arc = Arc::new(wrapped);
-            let mut map = self.hot_buckets.write();
-            let entry = map.entry(bucket_id).or_insert_with(|| Arc::clone(&arc));
+            let entry = self
+                .hot_buckets
+                .insert_if_absent(bucket_id, Arc::new(wrapped));
             return Ok(entry.get(&term_id).cloned());
         }
 
@@ -85,7 +149,7 @@ impl CachedSparseIndex {
             && cm.buckets.contains_key(&bucket_id)
         {
             let cached_bucket = engine.load_cold_sparse_bucket(table_id, sidx_id, cm, bucket_id)?;
-            return Ok(cached_bucket.get(&term_id).map(|l| Arc::new(l.clone())));
+            return Ok(cached_bucket.get(&term_id).cloned());
         }
 
         Ok(None)
@@ -207,7 +271,7 @@ impl TableEngine {
             doc_count: meta.doc_count,
             doc_lens,
             cold_manifest,
-            hot_buckets: RwLock::new(HashMap::new()),
+            hot_buckets: HotSparseBuckets::new(),
         });
         let mut guard = self.sparse_indexes.write();
         if let Some(existing) = guard.get(&(table_id, sidx_id))
@@ -292,4 +356,257 @@ pub(crate) fn resolve_doc_id_from_snap(
         return Err(corrupt("invalid doc_map length"));
     }
     Ok(Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{
+        hybrid_codec::{ColdSparseExtent, encode_sparse_bucket},
+        vector_tiering::ColdVectorTierPort,
+    };
+    use contracts::{
+        replication::{
+            ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardDigest, ShardPlacement,
+            StripeManifest, StripeState,
+        },
+        table::SparseMetric,
+    };
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use vector::sparse::PostingBlock;
+    use volume::{Limits, Store, device::Group, extent::ExtentRef};
+
+    fn sample_posting_list(doc_id: u64, weight: f32) -> PostingList {
+        PostingList {
+            blocks: vec![PostingBlock {
+                max_doc_id: doc_id,
+                block_max_score: weight,
+                built_avg_dl: 10.0,
+                max_tf: weight,
+                min_doc_len: 10,
+                doc_ids: vec![doc_id],
+                weights: vec![weight],
+            }],
+            doc_freq: 1,
+        }
+    }
+
+    fn open_temp_store(name: &str) -> Result<(tempfile::TempDir, Arc<Store>)> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join(name);
+        let store = Arc::new(Store::new(
+            Group::create_image(&img, 32 << 20)?,
+            Limits::default(),
+        )?);
+        Ok((dir, store))
+    }
+
+    fn test_cached_sparse_index(
+        cold_manifest: Option<Arc<ColdSparseManifest>>,
+    ) -> CachedSparseIndex {
+        CachedSparseIndex {
+            version: 1,
+            metric: SparseMetric::Bm25 {
+                k1_millis: 1200,
+                b_millis: 750,
+            },
+            params: Bm25Params::default(),
+            total_doc_len: 10,
+            doc_count: 1,
+            doc_lens: HashMap::from([(7, 10)]),
+            cold_manifest,
+            hot_buckets: HotSparseBuckets::new(),
+        }
+    }
+
+    struct MockColdSparseTier {
+        segment: Vec<u8>,
+        reads: AtomicUsize,
+    }
+
+    impl ColdVectorTierPort for MockColdSparseTier {
+        fn scheme(&self) -> ErasureScheme {
+            ErasureScheme::RS_2_1
+        }
+
+        fn seal_segment(&self, _segment_id: SegmentId, _bytes: &[u8]) -> Result<StripeManifest> {
+            unreachable!("seal_segment not used in cold read test")
+        }
+
+        fn read_range_direct(
+            &self,
+            _manifest: &StripeManifest,
+            offset: u64,
+            length: u64,
+            expected_digest: Option<[u8; 32]>,
+            output: &mut dyn Write,
+        ) -> Result<u64> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let start = offset as usize;
+            let end = start + (length as usize);
+            let slice = &self.segment[start..end];
+            if let Some(expected) = expected_digest {
+                assert_eq!(*blake3::hash(slice).as_bytes(), expected);
+            }
+            output.write_all(slice)?;
+            Ok(length)
+        }
+    }
+
+    #[test]
+    fn hot_sparse_buckets_enforces_capacity_and_fifo_eviction() {
+        let small = HotSparseBuckets::with_capacity(2);
+        let b0 = Arc::new(BTreeMap::from([(0, Arc::new(sample_posting_list(1, 1.0)))]));
+        let b1 = Arc::new(BTreeMap::from([(1, Arc::new(sample_posting_list(2, 2.0)))]));
+        let b1_dup = Arc::new(BTreeMap::from([(1, Arc::new(sample_posting_list(9, 9.0)))]));
+        let b2 = Arc::new(BTreeMap::from([(2, Arc::new(sample_posting_list(3, 3.0)))]));
+
+        small.insert_if_absent(0, Arc::clone(&b0));
+        small.insert_if_absent(1, Arc::clone(&b1));
+        let existing = small.insert_if_absent(1, b1_dup);
+        assert!(Arc::ptr_eq(&existing, &b1));
+        assert_eq!(small.len(), 2);
+
+        small.insert_if_absent(2, Arc::clone(&b2));
+        assert_eq!(small.len(), 2);
+        assert!(!small.contains_bucket(0));
+        assert!(small.contains_bucket(1));
+        assert!(small.contains_bucket(2));
+
+        let bounded = HotSparseBuckets::new();
+        let total = MAX_HOT_SPARSE_BUCKETS + 5;
+        for bucket_id in 0..total as u32 {
+            let bucket = Arc::new(BTreeMap::from([(
+                bucket_id,
+                Arc::new(sample_posting_list(u64::from(bucket_id) + 1, 1.0)),
+            )]));
+            bounded.insert_if_absent(bucket_id, bucket);
+        }
+        assert_eq!(bounded.len(), MAX_HOT_SPARSE_BUCKETS);
+        for evicted in 0..5u32 {
+            assert!(!bounded.contains_bucket(evicted));
+        }
+        for retained in 5..total as u32 {
+            assert!(bounded.contains_bucket(retained));
+        }
+    }
+
+    #[test]
+    fn try_load_extent_snap_and_sparse_hot_load_single_lookup() -> Result<()> {
+        let (_dir, store) = open_temp_store("hybrid-hot-single.img")?;
+        let table_id = TableId(11);
+        let sidx_id = 42;
+        let term_id = 5u32;
+        let bucket_id = keys::sparse_bucket_id(term_id);
+        let present_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
+        let missing_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id + 1)?;
+        let encoded_bucket =
+            encode_sparse_bucket(&BTreeMap::from([(term_id, sample_posting_list(7, 1.5))]))?;
+
+        store.transaction_wait(Duration::from_secs(5), |tx| {
+            let addr = tx.append_bytes(&encoded_bucket)?;
+            let ext = ExtentRef {
+                address: addr,
+                byte_len: encoded_bucket.len() as u32,
+                flags: 0,
+            };
+            tx.put(&present_key, &ext.encode())?;
+            Ok(())
+        })?;
+
+        let snap = store.snapshot()?;
+        assert!(try_load_extent_snap(&snap, &missing_key)?.is_none());
+        let (_ext, loaded_bytes) =
+            try_load_extent_snap(&snap, &present_key)?.expect("present extent");
+        assert_eq!(loaded_bytes, encoded_bucket);
+
+        let engine = TableEngine::new(store.clone());
+        let cached = test_cached_sparse_index(None);
+        assert!(
+            cached
+                .get_or_load_posting_list(&engine, &snap, table_id, sidx_id, term_id + 1)?
+                .is_none()
+        );
+        let first = cached
+            .get_or_load_posting_list(&engine, &snap, table_id, sidx_id, term_id)?
+            .expect("hot posting list");
+        let second = cached
+            .get_or_load_posting_list(&engine, &snap, table_id, sidx_id, term_id)?
+            .expect("cached hot posting list");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.doc_freq, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_sparse_cache_hit_reuses_arc_posting_list_zero_copy() -> Result<()> {
+        let (_dir, store) = open_temp_store("hybrid-cold-zero-copy.img")?;
+        let table_id = TableId(12);
+        let sidx_id = 77;
+        let term_id = 7u32;
+        let bucket_id = keys::sparse_bucket_id(term_id);
+        let segment =
+            encode_sparse_bucket(&BTreeMap::from([(term_id, sample_posting_list(7, 2.5))]))?;
+        let digest = *blake3::hash(&segment).as_bytes();
+        let shard_bytes = segment.len().div_ceil(2) as u64;
+        let shards = (0..3u8)
+            .map(|i| ShardPlacement {
+                shard_index: i,
+                replica: ReplicaId([i + 1; 16]),
+                node: format!("node-{i:02}"),
+                digest: ShardDigest::from_bytes(&[i + 1]),
+            })
+            .collect();
+        let segment_id = SegmentId([5u8; 16]);
+        let cold_manifest = Arc::new(ColdSparseManifest {
+            segment_id,
+            stripe_manifest: StripeManifest {
+                version: StripeManifest::VERSION,
+                segment: segment_id,
+                group: ReplicaGroupId([9u8; 16]),
+                manifest_epoch: 1,
+                scheme: ErasureScheme::RS_2_1,
+                segment_bytes: segment.len() as u64,
+                shard_bytes,
+                segment_digest: ShardDigest::from_bytes(&segment),
+                shards,
+                state: StripeState::Sealed,
+                hot_local_released: true,
+            },
+            buckets: BTreeMap::from([(
+                bucket_id,
+                ColdSparseExtent {
+                    offset: 0,
+                    byte_len: segment.len() as u32,
+                    digest,
+                },
+            )]),
+        });
+
+        let tier = Arc::new(MockColdSparseTier {
+            segment,
+            reads: AtomicUsize::new(0),
+        });
+        let engine = TableEngine::new(store.clone()).with_cold_tier(tier.clone());
+        let cached = test_cached_sparse_index(Some(cold_manifest));
+        let snap = store.snapshot()?;
+
+        let first = cached
+            .get_or_load_posting_list(&engine, &snap, table_id, sidx_id, term_id)?
+            .expect("cold miss loads posting list");
+        let second = cached
+            .get_or_load_posting_list(&engine, &snap, table_id, sidx_id, term_id)?
+            .expect("cold hit returns cached posting list");
+
+        assert_eq!(tier.reads.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+        let perf = engine.vector_perf_metrics();
+        assert_eq!(perf.cold_cache_misses_total, 1);
+        assert_eq!(perf.cold_cache_hits_total, 1);
+        Ok(())
+    }
 }

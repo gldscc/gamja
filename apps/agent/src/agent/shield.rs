@@ -5,13 +5,10 @@
 use super::shield_service::ShieldObjectService;
 use crate::catalog::Catalog;
 use contracts::{
-    ObjectService,
+    ObjectService, QuarantineSet,
     containers::{Directory, Kind as ContainerKind},
     events::CloudEvent,
-    security_shield::{
-        QUARANTINED_PRINCIPAL_MESSAGE, QuarantinedPrincipal, RANSOMWARE_SUSPECTED_EVENT_TYPE,
-        ShieldStatusReply,
-    },
+    security_shield::{RANSOMWARE_SUSPECTED_EVENT_TYPE, ShieldStatusReply},
 };
 use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result};
 use pool::{WormLockStore, blob::NativeBlob, shield::ShieldDetector};
@@ -20,7 +17,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -59,102 +56,26 @@ pub trait ShieldEventSink: Send + Sync {
     fn emit(&self, event: &CloudEvent) -> Result<()>;
 }
 
-/// Fast-path atomic + `RwLock` quarantine set for `apps/agent`.
-pub struct AgentQuarantineSet {
-    has_entries: AtomicBool,
-    block_reads: AtomicBool,
-    entries: RwLock<BTreeMap<String, QuarantinedPrincipal>>,
+fn check_quarantine_write(quarantine: &QuarantineSet, principal_id: &str) -> Result<()> {
+    if quarantine.is_quarantined(principal_id) {
+        return Err(QuarantineSet::denied_error());
+    }
+    Ok(())
 }
 
-impl Default for AgentQuarantineSet {
-    fn default() -> Self {
-        Self {
-            has_entries: AtomicBool::new(false),
-            block_reads: AtomicBool::new(false),
-            entries: RwLock::new(BTreeMap::new()),
-        }
+fn check_quarantine_read(quarantine: &QuarantineSet, principal_id: &str) -> Result<()> {
+    if quarantine.block_reads() && quarantine.is_quarantined(principal_id) {
+        return Err(QuarantineSet::denied_error());
     }
+    Ok(())
 }
 
-impl AgentQuarantineSet {
-    pub fn is_quarantined(&self, principal_id: &str) -> bool {
-        if !self.has_entries.load(Ordering::Acquire) {
-            return false;
-        }
-        self.entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(principal_id)
-    }
-
-    pub fn quarantine(&self, record: QuarantinedPrincipal) -> Result<()> {
-        record.validate()?;
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(record.principal_id.clone(), record);
-        self.has_entries.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    pub fn unquarantine(&self, principal_id: &str) -> Option<QuarantinedPrincipal> {
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.remove(principal_id);
-        self.has_entries.store(!guard.is_empty(), Ordering::Release);
-        removed
-    }
-
-    pub fn replace_list(&self, records: Vec<QuarantinedPrincipal>) -> Result<()> {
-        let mut next = BTreeMap::new();
-        for record in records {
-            record.validate()?;
-            next.insert(record.principal_id.clone(), record);
-        }
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        *guard = next;
-        self.has_entries.store(!guard.is_empty(), Ordering::Release);
-        Ok(())
-    }
-
-    pub fn list(&self) -> Vec<QuarantinedPrincipal> {
-        if !self.has_entries.load(Ordering::Acquire) {
-            return Vec::new();
-        }
-        self.entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    pub fn set_block_reads(&self, block: bool) {
-        self.block_reads.store(block, Ordering::Release);
-    }
-
-    pub fn blocks_reads(&self) -> bool {
-        self.block_reads.load(Ordering::Acquire)
-    }
-
-    pub fn check_write_allowed(&self, principal_id: &str) -> Result<()> {
-        if self.is_quarantined(principal_id) {
-            return Err(Error::Conflict(QUARANTINED_PRINCIPAL_MESSAGE.to_owned()));
-        }
-        Ok(())
-    }
-
-    pub fn check_read_allowed(&self, principal_id: &str) -> Result<()> {
-        if self.blocks_reads() && self.is_quarantined(principal_id) {
-            return Err(Error::Conflict(QUARANTINED_PRINCIPAL_MESSAGE.to_owned()));
-        }
-        Ok(())
-    }
-}
-
-/// Agent-local ransomware shield runtime combining `ShieldDetector`, `AgentQuarantineSet`,
-/// and `CloudEvent` emission.
+/// Agent-local ransomware shield runtime combining `ShieldDetector`, wait-free
+/// [`contracts::QuarantineSet`], and `CloudEvent` emission.
 pub struct AgentShieldRuntime {
     node_id: String,
     detector: Arc<ShieldDetector>,
-    quarantine: Arc<AgentQuarantineSet>,
+    quarantine: Arc<QuarantineSet>,
     blob: Arc<NativeBlob>,
     catalog: Arc<Catalog>,
     bucket_cache: RwLock<BTreeMap<DatasetId, String>>,
@@ -176,7 +97,7 @@ impl AgentShieldRuntime {
         Self {
             node_id: node_id.into(),
             detector: Arc::new(ShieldDetector::with_defaults()),
-            quarantine: Arc::new(AgentQuarantineSet::default()),
+            quarantine: Arc::new(QuarantineSet::new()),
             blob,
             catalog,
             bucket_cache: RwLock::new(initial_buckets),
@@ -191,8 +112,16 @@ impl AgentShieldRuntime {
         &self.detector
     }
 
-    pub fn quarantine(&self) -> &Arc<AgentQuarantineSet> {
+    pub fn quarantine(&self) -> &Arc<QuarantineSet> {
         &self.quarantine
+    }
+
+    pub fn check_write_allowed(&self, principal_id: &str) -> Result<()> {
+        check_quarantine_write(&self.quarantine, principal_id)
+    }
+
+    pub fn check_read_allowed(&self, principal_id: &str) -> Result<()> {
+        check_quarantine_read(&self.quarantine, principal_id)
     }
 
     pub fn attach_event_sink(&self, sink: Arc<dyn ShieldEventSink>) {
@@ -397,4 +326,69 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::security_shield::QuarantinedPrincipal;
+
+    fn sample_principal(id: &str, incident_id: &str) -> QuarantinedPrincipal {
+        QuarantinedPrincipal {
+            principal_id: id.to_owned(),
+            reason: "ransomware suspected".to_owned(),
+            incident_id: incident_id.to_owned(),
+            worm_lock_id: Some("worm-1".to_owned()),
+            quarantined_at_ms: 1_700_000_000_000,
+            quarantined_by: "native-decision-engine".to_owned(),
+        }
+    }
+
+    #[test]
+    fn quarantine_enforcement_preserves_upsert_replace_lookup_and_block_reads() {
+        let set = QuarantineSet::new();
+        assert!(check_quarantine_write(&set, "user:alice").is_ok());
+        assert!(check_quarantine_read(&set, "user:alice").is_ok());
+
+        set.quarantine(sample_principal("user:zoe", "inc-2"))
+            .unwrap();
+        set.quarantine(sample_principal("user:alice", "inc-1"))
+            .unwrap();
+        // Upsert updates existing principal record in place.
+        set.quarantine(sample_principal("user:alice", "inc-1b"))
+            .unwrap();
+
+        assert!(set.is_quarantined("user:alice"));
+        assert_eq!(set.get("user:alice").unwrap().incident_id, "inc-1b");
+        let ids: Vec<String> = set.list().into_iter().map(|r| r.principal_id).collect();
+        assert_eq!(ids, vec!["user:alice", "user:zoe"]);
+
+        let write_err = check_quarantine_write(&set, "user:alice").unwrap_err();
+        assert!(QuarantineSet::is_quarantine_error(&write_err));
+        assert!(check_quarantine_write(&set, "user:bob").is_ok());
+
+        // Reads stay allowed unless `block_reads` is enabled.
+        assert!(check_quarantine_read(&set, "user:alice").is_ok());
+        set.set_block_reads(true);
+        let read_err = check_quarantine_read(&set, "user:alice").unwrap_err();
+        assert!(QuarantineSet::is_quarantine_error(&read_err));
+        assert!(check_quarantine_read(&set, "user:bob").is_ok());
+
+        // Invalid replace_list preserves existing quarantine entries.
+        let mut invalid = sample_principal("user:bad", "inc-bad");
+        invalid.principal_id.clear();
+        assert!(set.replace_list(vec![invalid]).is_err());
+        assert!(set.is_quarantined("user:alice"));
+
+        // Valid replace_list swaps entries atomically and preserves sorted listing.
+        set.replace_list(vec![sample_principal("user:mallory", "inc-3")])
+            .unwrap();
+        assert!(!set.is_quarantined("user:alice"));
+        assert!(set.is_quarantined("user:mallory"));
+
+        let removed = set.unquarantine("user:mallory").expect("removed record");
+        assert_eq!(removed.incident_id, "inc-3");
+        assert!(check_quarantine_write(&set, "user:mallory").is_ok());
+        assert!(check_quarantine_read(&set, "user:mallory").is_ok());
+    }
 }

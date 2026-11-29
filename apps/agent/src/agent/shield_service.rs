@@ -121,13 +121,13 @@ impl ShieldObjectService {
         let principal = self
             .active_principal()
             .unwrap_or_else(|| DEFAULT_AGENT_PRINCIPAL.to_owned());
-        self.shield.quarantine().check_write_allowed(&principal)?;
+        self.shield.check_write_allowed(&principal)?;
         Ok(principal)
     }
 
     fn check_read(&self) -> Result<()> {
         if let Some(principal) = self.active_principal() {
-            self.shield.quarantine().check_read_allowed(&principal)?;
+            self.shield.check_read_allowed(&principal)?;
         }
         Ok(())
     }
