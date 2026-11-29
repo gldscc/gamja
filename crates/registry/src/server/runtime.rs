@@ -28,10 +28,8 @@ impl Gateway {
                     }
                 },
                 Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
-                accepted=listener.accept(),if tasks.len()<self.state.config.max_connections=>{
-                    let(socket,peer)=accepted?;
-                    let Ok(permit)=slots.clone().try_acquire_owned()else{continue};
-                    socket.set_nodelay(true)?;
+                (socket, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < self.state.config.max_connections => {
+                    let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                     let gateway=self.clone();
                     let mut stopping=stopping.subscribe();
                     tasks.spawn(async move{
@@ -139,5 +137,92 @@ impl Gateway {
                 lifetime,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Authorizer, Config};
+    use bytes::Bytes;
+    use http_body_util::Empty;
+    use std::net::IpAddr;
+
+    struct AllowAll;
+
+    #[async_trait::async_trait]
+    impl Authorizer for AllowAll {
+        async fn authorize(
+            &self,
+            _peer: IpAddr,
+            _headers: &http::HeaderMap,
+            _repository: Option<&str>,
+            _action: Action,
+        ) -> DomainResult<Option<String>> {
+            Ok(Some("test-user".into()))
+        }
+
+        fn challenge(&self, _repository: Option<&str>, _action: Action) -> String {
+            "Bearer realm=\"test\"".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_survives_abrupt_client_close_and_serves_next_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool::Pool::create_image(
+            dir.path().join("pool.img"),
+            32 << 20,
+            volume::Limits::default(),
+        )
+        .unwrap();
+        let mut config = Config::new(DatasetId(7), dir.path().join("spool"));
+        config.request_timeout = Duration::from_secs(5);
+        let gateway = Gateway::new(
+            pool.tenant_protocol_objects("registry-blobs").unwrap(),
+            pool.protocol_records("registry-state").unwrap(),
+            config,
+            Arc::new(AllowAll),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let server_gateway = gateway.clone();
+        let server_task = tokio::spawn(async move {
+            server_gateway
+                .serve(listener, async {
+                    let _ = stop_rx.await;
+                })
+                .await
+        });
+
+        for _ in 0..5 {
+            let probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+            drop(probe);
+        }
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(http::Method::GET)
+            .uri("/v2/")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        drop(sender);
+        let _ = conn_task.await;
+
+        let _ = stop_tx.send(());
+        server_task.await.unwrap().unwrap();
+        gateway.quiesce(Duration::from_secs(5)).await.unwrap();
     }
 }

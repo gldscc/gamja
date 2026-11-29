@@ -8,6 +8,7 @@ publish = false
 auth = { path = "../../crates/auth" }
 contracts = { path = "../../crates/contracts" }
 model = { path = "../../crates/model" }
+streaming = { path = "../../crates/streaming" }
 transport = { path = "../../crates/transport" }
 base64 = "0.22"
 bytes = "1"

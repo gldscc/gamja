@@ -130,8 +130,7 @@ pub async fn start_router(
         loop {
             tokio::select! {
                 _ = stopping.changed() => break,
-                accepted = listener.accept(), if tasks.len() < 64 => {
-                    let (stream, peer) = accepted.map_err(|e| Error::Backend(Box::new(e)))?;
+                (stream, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < 64 => {
                     let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
                     let ctx = Arc::clone(&ctx);
                     let mut conn_stop = stopping.clone();

@@ -164,9 +164,7 @@ async fn serve_branch_proxy_with_timeouts(
                 }
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                let _ = stream.set_nodelay(true);
+            (stream, _) = streaming::net::accept_resilient(&listener), if tasks.len() < MAX_BRANCH_PROXY_CONNECTIONS => {
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                     drop(stream);
                     continue;

@@ -1,6 +1,7 @@
 //! Bounded synchronous producers with asynchronous or synchronous consumers.
 //! Payload buffers are recycled only after the last Bytes clone/slice is dropped.
 mod frame;
+pub mod net;
 mod pool;
 mod reader;
 mod writer;
