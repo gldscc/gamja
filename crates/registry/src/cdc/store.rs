@@ -6,10 +6,10 @@ use crate::{
     server::{State, shard},
     storage::{self, encoded},
     upload::Upload,
-    wire::{Error, Result},
+    wire::{self, Error, Result},
 };
 use contracts::{ObjectService, StateStore};
-use model::{DatasetId, ObjectCondition};
+use model::{DatasetId, ObjectCondition, ObjectInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,7 +18,8 @@ use std::{
 };
 
 const INLINE_CHUNK_LIMIT: usize = 256;
-const STATE_BATCH_LIMIT: usize = 64;
+const STATE_BATCH_LIMIT: usize = contracts::state::MAX_STATE_MUTATIONS;
+const PART_STREAM_WINDOW_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +56,11 @@ fn chunk_meta_key(chunk_hex: &str) -> String {
 }
 
 fn chunk_use_key(chunk_hex: &str, repo: &str, digest: &str) -> String {
-    format!("cdc-use/{chunk_hex}/{}/{}", hex::encode(repo), &digest[7..])
+    format!(
+        "cdc-use/{chunk_hex}/{}/{}",
+        hex::encode(repo),
+        wire::digest_hex(digest)
+    )
 }
 
 fn chunk_use_prefix(chunk_hex: &str) -> String {
@@ -63,17 +68,30 @@ fn chunk_use_prefix(chunk_hex: &str) -> String {
 }
 
 fn blob_meta_key(repo: &str, digest: &str) -> String {
-    format!("cdc-blob/{}/{}", hex::encode(repo), &digest[7..])
+    format!(
+        "cdc-blob/{}/{}",
+        hex::encode(repo),
+        wire::digest_hex(digest)
+    )
 }
 
 fn overflow_manifest_key(repo: &str, digest: &str) -> String {
-    format!("cdc/manifests/{}/{}", hex::encode(repo), &digest[7..])
+    format!(
+        "cdc/manifests/{}/{}",
+        hex::encode(repo),
+        wire::digest_hex(digest)
+    )
 }
 
 struct PartReader<'a> {
-    state: &'a State,
-    value: &'a Upload,
+    objects: &'a dyn ObjectService,
+    records: &'a dyn StateStore,
+    dataset: DatasetId,
+    upload_id: &'a str,
+    parts: u32,
     next_part: u32,
+    current_object: Option<ObjectInfo>,
+    current_offset: u64,
     current_data: Vec<u8>,
     current_pos: usize,
     full_hash: Sha256,
@@ -82,10 +100,31 @@ struct PartReader<'a> {
 
 impl<'a> PartReader<'a> {
     fn new(state: &'a State, value: &'a Upload) -> Self {
+        Self::from_ports(
+            state.objects.as_ref(),
+            state.records.as_ref(),
+            state.config.dataset,
+            &value.id,
+            value.parts,
+        )
+    }
+
+    fn from_ports(
+        objects: &'a dyn ObjectService,
+        records: &'a dyn StateStore,
+        dataset: DatasetId,
+        upload_id: &'a str,
+        parts: u32,
+    ) -> Self {
         Self {
-            state,
-            value,
+            objects,
+            records,
+            dataset,
+            upload_id,
+            parts,
             next_part: 0,
+            current_object: None,
+            current_offset: 0,
             current_data: Vec::new(),
             current_pos: 0,
             full_hash: Sha256::new(),
@@ -94,27 +133,53 @@ impl<'a> PartReader<'a> {
     }
 
     fn load_next_part(&mut self) -> Result<bool> {
-        if self.next_part >= self.value.parts {
-            return Ok(false);
+        loop {
+            if let Some(object) = &self.current_object {
+                let remaining = object.size.saturating_sub(self.current_offset);
+                if remaining > 0 {
+                    let take = remaining.min(PART_STREAM_WINDOW_BYTES);
+                    let needed = usize::try_from(take).map_err(|_| {
+                        Error::new(
+                            500,
+                            "UNKNOWN",
+                            "stream window size exceeds addressable memory",
+                        )
+                    })?;
+                    self.current_data.clear();
+                    if self.current_data.capacity() < needed {
+                        self.current_data.reserve_exact(needed);
+                    }
+                    self.objects.get_range(
+                        object,
+                        self.current_offset,
+                        take,
+                        &mut self.current_data,
+                    )?;
+                    if self.current_data.len() as u64 != take {
+                        return Err(Error::new(500, "UNKNOWN", "upload part short read"));
+                    }
+                    self.current_offset += take;
+                    self.current_pos = 0;
+                    return Ok(true);
+                }
+                self.current_object = None;
+                self.current_offset = 0;
+            }
+
+            if self.next_part >= self.parts {
+                return Ok(false);
+            }
+            let pkey = format!("part/{}/{:08}", self.upload_id, self.next_part);
+            let (part, _) = storage::load_from::<PartRef>(self.records, &pkey)?
+                .ok_or_else(|| Error::new(500, "UNKNOWN", "upload part metadata missing"))?;
+            let object = self.objects.head_object(self.dataset, &part.key)?;
+            if object.size != part.bytes {
+                return Err(Error::new(500, "UNKNOWN", "upload part size mismatch"));
+            }
+            self.next_part += 1;
+            self.current_object = Some(object);
+            self.current_offset = 0;
         }
-        let pkey = format!("part/{}/{:08}", self.value.id, self.next_part);
-        let (part, _) = storage::load::<PartRef>(self.state, &pkey)?
-            .ok_or_else(|| Error::new(500, "UNKNOWN", "upload part metadata missing"))?;
-        let object = self
-            .state
-            .objects
-            .head_object(self.state.config.dataset, &part.key)?;
-        if object.size != part.bytes {
-            return Err(Error::new(500, "UNKNOWN", "upload part size mismatch"));
-        }
-        self.current_data.clear();
-        self.current_data.reserve(object.size as usize);
-        self.state
-            .objects
-            .get_range(&object, 0, object.size, &mut self.current_data)?;
-        self.current_pos = 0;
-        self.next_part += 1;
-        Ok(true)
     }
 }
 
@@ -126,6 +191,9 @@ struct PartRef {
 
 impl Read for PartReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         loop {
             if self.current_pos < self.current_data.len() {
                 let avail = &self.current_data[self.current_pos..];
@@ -388,14 +456,19 @@ pub(crate) fn mount_blob(
     let unique: BTreeSet<&str> = spans.iter().map(|s| s.chunk_sha256.as_str()).collect();
     let chunk_list: Vec<&str> = unique.into_iter().collect();
     for batch in chunk_list.chunks(STATE_BATCH_LIMIT) {
+        // Acquire each unique shard mutex once in ascending index order to prevent
+        // same-thread self-deadlock on bucket collisions and cross-thread AB-BA deadlocks.
+        let mut shard_indices: Vec<usize> =
+            batch.iter().map(|chunk_hex| shard(chunk_hex)).collect();
+        shard_indices.sort_unstable();
+        shard_indices.dedup();
+        let mut guards = Vec::with_capacity(shard_indices.len());
+        for idx in shard_indices {
+            guards.push(state.cdc_chunks[idx].lock().map_err(|_| Error::busy())?);
+        }
+
         let mut mutations = Vec::with_capacity(batch.len());
-        let mut guards = Vec::with_capacity(batch.len());
         for chunk_hex in batch {
-            guards.push(
-                state.cdc_chunks[shard(chunk_hex)]
-                    .lock()
-                    .map_err(|_| Error::busy())?,
-            );
             mutations.push(storage::any(
                 chunk_use_key(chunk_hex, to_repo, digest),
                 Some(vec![1]),
@@ -499,4 +572,345 @@ pub(crate) fn stream_range(
         idx += 1;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Gateway, manifest};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    struct Allow;
+
+    #[async_trait::async_trait]
+    impl crate::Authorizer for Allow {
+        async fn authorize(
+            &self,
+            _: std::net::IpAddr,
+            _: &http::HeaderMap,
+            _: Option<&str>,
+            _: crate::Action,
+        ) -> model::Result<Option<String>> {
+            Ok(Some("test".into()))
+        }
+
+        fn challenge(&self, _: Option<&str>, _: crate::Action) -> String {
+            "Basic realm=\"test\"".into()
+        }
+    }
+
+    struct WindowSpyObjects {
+        inner: Arc<dyn ObjectService>,
+        part_ranges: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl WindowSpyObjects {
+        fn new(inner: Arc<dyn ObjectService>) -> Self {
+            Self {
+                inner,
+                part_ranges: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ObjectService for WindowSpyObjects {
+        fn cloning(&self) -> Option<&dyn contracts::ObjectCloning> {
+            self.inner.cloning()
+        }
+
+        fn head_object(&self, dataset: DatasetId, key: &str) -> model::Result<ObjectInfo> {
+            self.inner.head_object(dataset, key)
+        }
+
+        fn put_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            input: &mut dyn Read,
+            condition: ObjectCondition,
+            metadata: &[u8],
+        ) -> model::Result<ObjectInfo> {
+            self.inner
+                .put_object(dataset, key, input, condition, metadata)
+        }
+
+        fn put_object_bytes(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            input: &[u8],
+            condition: ObjectCondition,
+            metadata: &[u8],
+        ) -> model::Result<ObjectInfo> {
+            self.inner
+                .put_object_bytes(dataset, key, input, condition, metadata)
+        }
+
+        fn get_range(
+            &self,
+            object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> model::Result<()> {
+            if object.key.starts_with("parts/") {
+                self.part_ranges.lock().unwrap().push((offset, length));
+            }
+            self.inner.get_range(object, offset, length, output)
+        }
+
+        fn delete_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            condition: ObjectCondition,
+        ) -> model::Result<()> {
+            self.inner.delete_object(dataset, key, condition)
+        }
+
+        fn list_objects(
+            &self,
+            dataset: DatasetId,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> model::Result<model::ObjectPage> {
+            self.inner.list_objects(dataset, prefix, after, limit)
+        }
+
+        fn rename_object(
+            &self,
+            dataset: DatasetId,
+            source: &str,
+            destination: &str,
+        ) -> model::Result<()> {
+            self.inner.rename_object(dataset, source, destination)
+        }
+    }
+
+    fn fill_pseudo_random(len: usize, mut seed: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        for byte in &mut out {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = seed as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn mount_blob_concurrent_100_chunks_no_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool::Pool::create_image(
+            dir.path().join("pool"),
+            128 << 20,
+            volume::Limits::default(),
+        )
+        .unwrap();
+        let dataset = DatasetId(7);
+        let gateway = Gateway::new(
+            pool.tenant_protocol_objects("cdc-mount").unwrap(),
+            pool.protocol_records("cdc-mount").unwrap(),
+            Config::new(dataset, dir.path().join("spool")),
+            Arc::new(Allow),
+        )
+        .unwrap();
+
+        let all_chunks: Vec<String> = (0u32..128)
+            .map(|i| hex::encode(Sha256::digest(i.to_le_bytes())))
+            .collect();
+        let build_spans = |slice: &[String]| -> Vec<CdcChunkSpan> {
+            slice
+                .iter()
+                .enumerate()
+                .map(|(i, chunk_sha256)| CdcChunkSpan {
+                    offset: (i as u64) * 64,
+                    length: 64,
+                    chunk_sha256: chunk_sha256.clone(),
+                })
+                .collect()
+        };
+
+        let digest_a = format!("sha256:{}", "a".repeat(64));
+        let digest_b = format!("sha256:{}", "b".repeat(64));
+        let spans_a = build_spans(&all_chunks[..120]);
+        let spans_b = build_spans(&all_chunks[8..]);
+        persist_blob_record(&gateway.state, "src-repo", &digest_a, 120 * 64, spans_a).unwrap();
+        persist_blob_record(&gateway.state, "src-repo", &digest_b, 120 * 64, spans_b).unwrap();
+
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 5;
+        let barrier = Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for tid in 0..THREADS {
+                let state = &gateway.state;
+                let barrier = &barrier;
+                let digest_a = &digest_a;
+                let digest_b = &digest_b;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        let digest = if (tid + round).is_multiple_of(2) {
+                            digest_a
+                        } else {
+                            digest_b
+                        };
+                        let to_repo = format!("dst-repo-{tid}-{round}");
+                        assert!(mount_blob(state, "src-repo", &to_repo, digest).unwrap());
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            head_blob(&gateway.state, "dst-repo-0-0", &digest_a).unwrap(),
+            Some(120 * 64)
+        );
+        let (_, mounted_spans) = load_blob(&gateway.state, "dst-repo-1-0", &digest_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mounted_spans.len(), 120);
+    }
+
+    #[test]
+    fn part_reader_streams_multi_window_part_with_fastcdc_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool =
+            pool::Pool::create_image(dir.path().join("pool"), 64 << 20, volume::Limits::default())
+                .unwrap();
+        let dataset = DatasetId(7);
+        let spy = Arc::new(WindowSpyObjects::new(
+            pool.tenant_protocol_objects("cdc-stream").unwrap(),
+        ));
+        let gateway = Gateway::new(
+            spy.clone(),
+            pool.protocol_records("cdc-stream").unwrap(),
+            Config::new(dataset, dir.path().join("spool")),
+            Arc::new(Allow),
+        )
+        .unwrap();
+
+        let part0 = fill_pseudo_random(2 * 1024 * 1024 + 512 * 1024 + 137, 0x9e37_79b9_7f4a_7c15);
+        let part1: Vec<u8> = Vec::new();
+        let part2 = fill_pseudo_random(17_321, 0x243f_6a88_85a3_08d3);
+
+        let mut full_payload = Vec::with_capacity(part0.len() + part2.len());
+        full_payload.extend_from_slice(&part0);
+        full_payload.extend_from_slice(&part2);
+        let expected_digest = format!("sha256:{}", hex::encode(Sha256::digest(&full_payload)));
+
+        let upload_id = "upload-stream-test";
+        let parts_data: [&[u8]; 3] = [&part0, &part1, &part2];
+        let mut state_mutations = Vec::new();
+        for (idx, bytes) in parts_data.iter().enumerate() {
+            let obj_key = format!("parts/{upload_id}/{idx:08}");
+            spy.put_object_bytes(dataset, &obj_key, bytes, ObjectCondition::Any, &[])
+                .unwrap();
+            let part_ref = serde_json::to_vec(&serde_json::json!({
+                "key": obj_key,
+                "bytes": bytes.len() as u64,
+            }))
+            .unwrap();
+            state_mutations.push(storage::any(
+                format!("part/{upload_id}/{idx:08}"),
+                Some(part_ref),
+            ));
+        }
+        gateway.state.records.apply(&state_mutations).unwrap();
+
+        let upload = Upload {
+            id: upload_id.into(),
+            repo: "stream-repo".into(),
+            owner: "test".into(),
+            bytes: full_payload.len() as u64,
+            parts: 3,
+            phase: "open".into(),
+            expires: u64::MAX,
+            digest: None,
+            cleanup: 0,
+        };
+
+        let mut reader = PartReader::new(&gateway.state, &upload);
+        let mut streamed = Vec::new();
+        reader.read_to_end(&mut streamed).unwrap();
+        assert_eq!(streamed, full_payload);
+        assert_eq!(reader.total_bytes, full_payload.len() as u64);
+        assert!(reader.current_data.capacity() <= PART_STREAM_WINDOW_BYTES as usize);
+        assert_eq!(
+            format!("sha256:{}", hex::encode(reader.full_hash.finalize())),
+            expected_digest
+        );
+
+        let recorded_ranges = spy.part_ranges.lock().unwrap().clone();
+        assert_eq!(
+            recorded_ranges,
+            vec![
+                (0, PART_STREAM_WINDOW_BYTES),
+                (PART_STREAM_WINDOW_BYTES, PART_STREAM_WINDOW_BYTES),
+                (2 * PART_STREAM_WINDOW_BYTES, 512 * 1024 + 137),
+                (0, 17_321),
+            ]
+        );
+        assert!(
+            recorded_ranges
+                .iter()
+                .all(|(_, len)| *len <= PART_STREAM_WINDOW_BYTES)
+        );
+
+        let collect_chunks = |input: &mut dyn Read| -> Vec<(usize, [u8; 32])> {
+            let mut out = Vec::new();
+            chunker::stream_chunks(input, |chunk| {
+                out.push((chunk.len(), Sha256::digest(chunk).into()));
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        let mut parity_reader = PartReader::new(&gateway.state, &upload);
+        let streamed_chunks = collect_chunks(&mut parity_reader);
+        let mut cursor = std::io::Cursor::new(&full_payload);
+        let baseline_chunks = collect_chunks(&mut cursor);
+        assert_eq!(streamed_chunks, baseline_chunks);
+
+        let published =
+            publish_upload(&gateway.state, &upload, "stream-repo", &expected_digest).unwrap();
+        assert_eq!(published, Some(full_payload.len() as u64));
+        let (total_bytes, spans) = load_blob(&gateway.state, "stream-repo", &expected_digest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total_bytes, full_payload.len() as u64);
+        let mut restored = Vec::new();
+        stream_range(
+            gateway.state.objects.as_ref(),
+            dataset,
+            &spans,
+            total_bytes,
+            0,
+            total_bytes,
+            &mut restored,
+        )
+        .unwrap();
+        assert_eq!(restored, full_payload);
+    }
+
+    #[test]
+    fn digest_hex_handles_canonical_short_and_malformed_inputs() {
+        assert_eq!(wire::digest_hex("sha256:abc"), "abc");
+        assert_eq!(wire::digest_hex("sha256:"), "");
+        assert_eq!(wire::digest_hex("sha256"), "sha256");
+        assert_eq!(wire::digest_hex(""), "");
+        assert_eq!(wire::digest_hex("deadbeef"), "deadbeef");
+        assert_eq!(wire::digest_hex("sha512:deadbeef"), "sha512:deadbeef");
+
+        for sample in ["sha256:abc", "sha256", "", "deadbeef"] {
+            let _ = chunk_use_key("chunk0", "repo", sample);
+            let _ = blob_meta_key("repo", sample);
+            let _ = overflow_manifest_key("repo", sample);
+            let _ = manifest::mkey("repo", sample);
+            let _ = manifest::fprefix("repo", sample);
+            let _ = wire::blob_key("repo", sample);
+            let _ = wire::manifest_key("repo", sample);
+        }
+    }
 }

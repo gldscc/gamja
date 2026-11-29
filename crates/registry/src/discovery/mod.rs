@@ -128,7 +128,9 @@ pub(crate) async fn referrers(
         .work(move |state| {
             let _memory = memory;
             let prefix = manifest::fprefix(&repo, &digest);
-            let mut cursor = last.as_ref().map(|last| format!("{prefix}{}", &last[7..]));
+            let mut cursor = last
+                .as_ref()
+                .map(|last| format!("{prefix}{}", wire::digest_hex(last)));
             let mut descriptors = Vec::new();
             let mut next = None;
             let mut scanned = 0;

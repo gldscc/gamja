@@ -24,7 +24,7 @@ pub(crate) struct Tag {
     pub name: String,
 }
 pub(crate) fn mkey(repo: &str, digest: &str) -> String {
-    format!("m/{}/{}", hex::encode(repo), &digest[7..])
+    format!("m/{}/{}", hex::encode(repo), wire::digest_hex(digest))
 }
 pub(crate) fn tprefix(repo: &str) -> String {
     format!("t/{}/", hex::encode(repo))
@@ -33,10 +33,10 @@ pub(crate) fn tkey(repo: &str, tag: &str) -> String {
     format!("{}{}!{}", tprefix(repo), tag.to_ascii_lowercase(), tag)
 }
 pub(crate) fn fprefix(repo: &str, subject: &str) -> String {
-    format!("f/{}/{}/", hex::encode(repo), &subject[7..])
+    format!("f/{}/{}/", hex::encode(repo), wire::digest_hex(subject))
 }
 fn fkey(repo: &str, subject: &str, digest: &str) -> String {
-    format!("{}{}", fprefix(repo, subject), &digest[7..])
+    format!("{}{}", fprefix(repo, subject), wire::digest_hex(digest))
 }
 pub(crate) fn by_digest(state: &State, repo: &str, digest: &str) -> Result<Record> {
     load::<Record>(state, &mkey(repo, digest))?

@@ -81,49 +81,63 @@ fn entry_charge(key_len: usize, value: Option<&[u8]>) -> usize {
     ENTRY_OVERHEAD_BYTES + key_len + value.map_or(0, <[u8]>::len)
 }
 
+pub(super) type OverlayMap = BTreeMap<Arc<[u8]>, Option<Arc<[u8]>>>;
+pub(super) type OverlayEntry<'a> = (&'a Arc<[u8]>, &'a Option<Arc<[u8]>>);
+
 pub(super) struct DeltaOverlayState {
-    pub(super) entries: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    pub(super) base: Arc<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
-    pub(super) delta: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    pub(super) base: Arc<OverlayMap>,
+    pub(super) delta: OverlayMap,
     pub(super) charged: usize,
+    pub(super) unique_entries: usize,
     pub(super) lease: Lease,
     pub(super) wal: OverlayWal,
 }
 
 impl DeltaOverlayState {
+    pub(super) fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.delta.is_empty()
+    }
+
     pub(super) fn rebuild_snapshot(&self) -> Arc<OverlaySnapshot> {
-        OverlaySnapshot::from_parts(self.base.clone(), self.delta.clone())
+        OverlaySnapshot::from_parts(Arc::clone(&self.base), self.delta.clone())
     }
 
     fn apply_in_memory(&mut self, ops: &[OverlayOp<'_>]) {
-        let need_compact = self.delta.len() + ops.len() >= DELTA_COMPACT_LIMIT;
         for &op in ops {
             let key = op.key();
             let value = op.value();
             let new_charge = entry_charge(key.len(), value);
-            if let Some(slot) = self.entries.get_mut(key) {
+            if let Some(slot) = self.delta.get_mut(key) {
                 let old_charge = entry_charge(key.len(), slot.as_deref());
-                *slot = value.map(<[u8]>::to_vec);
+                *slot = value.map(Arc::from);
+                debug_assert!(self.charged >= old_charge);
+                self.charged = self.charged - old_charge + new_charge;
+            } else if let Some((existing_key, base_value)) = self.base.get_key_value(key) {
+                let old_charge = entry_charge(key.len(), base_value.as_deref());
+                self.delta
+                    .insert(Arc::clone(existing_key), value.map(Arc::from));
+                debug_assert!(self.charged >= old_charge);
                 self.charged = self.charged - old_charge + new_charge;
             } else {
-                self.entries.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+                self.delta.insert(Arc::from(key), value.map(Arc::from));
                 self.charged += new_charge;
-            }
-            if !need_compact {
-                self.delta.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+                self.unique_entries += 1;
             }
         }
-        if need_compact {
-            self.base = Arc::new(self.entries.clone());
-            self.delta.clear();
+        if self.delta.len() >= self.base.len().max(DELTA_COMPACT_LIMIT) {
+            let base_map = Arc::make_mut(&mut self.base);
+            for (k, v) in std::mem::take(&mut self.delta) {
+                base_map.insert(k, v);
+            }
+            debug_assert_eq!(base_map.len(), self.unique_entries);
         }
     }
 
     pub(super) fn clear_after_flush(&mut self) -> Result<()> {
-        self.entries.clear();
         self.delta.clear();
         self.base = Arc::new(BTreeMap::new());
         self.charged = 0;
+        self.unique_entries = 0;
         self.lease.resize(0)?;
         self.wal.checkpoint()?;
         Ok(())
@@ -147,10 +161,8 @@ impl DeltaOverlayManager {
         lock_domain: LockDomain,
     ) -> Result<Self> {
         let (control_path, is_image, group_id) = group.control_device_info();
-        let (mut wal, mut recovered) =
-            OverlayWal::open_and_replay(control_path, is_image, group_id)?;
+        let (mut wal, recovered) = OverlayWal::open_and_replay(control_path, is_image, group_id)?;
         let threshold = default_flush_threshold_bytes(limits);
-        let mut entries = BTreeMap::new();
         let mut charged = 0usize;
         if !recovered.is_empty() {
             for (key, value) in &recovered {
@@ -167,18 +179,21 @@ impl DeltaOverlayManager {
             };
             match lease_attempt {
                 Ok(lease) => {
-                    entries = std::mem::take(&mut recovered);
-                    let base = Arc::new(entries.clone());
-                    let snapshot = OverlaySnapshot::from_parts(base.clone(), BTreeMap::new());
-                    let pending_count = entries.len();
+                    let base_map: OverlayMap = recovered
+                        .into_iter()
+                        .map(|(key, value)| (Arc::from(key), value.map(Arc::from)))
+                        .collect();
+                    let pending_count = base_map.len();
+                    let base = Arc::new(base_map);
+                    let snapshot = OverlaySnapshot::from_parts(Arc::clone(&base), BTreeMap::new());
                     return Ok(Self {
                         state: OrderedMutex::new_in(
                             lock_domain,
                             DeltaOverlayState {
-                                entries,
                                 base,
                                 delta: BTreeMap::new(),
                                 charged,
+                                unique_entries: pending_count,
                                 lease,
                                 wal,
                             },
@@ -203,10 +218,10 @@ impl DeltaOverlayManager {
             state: OrderedMutex::new_in(
                 lock_domain,
                 DeltaOverlayState {
-                    entries,
                     base: Arc::new(BTreeMap::new()),
                     delta: BTreeMap::new(),
                     charged,
+                    unique_entries: 0,
                     lease,
                     wal,
                 },
@@ -383,7 +398,7 @@ impl Store {
             .checked_add(added_bytes)
             .ok_or_else(crate::budget::exhausted)?;
         if state.lease.resize(target_peak).is_err() {
-            if !state.entries.is_empty() {
+            if !state.is_empty() {
                 self.flush_overlay_state(&mut state)?;
                 state.lease.resize(added_bytes)?;
             } else {
@@ -410,7 +425,7 @@ impl Store {
         self.inner
             .delta_overlay
             .pending_count
-            .store(state.entries.len(), Ordering::Release);
+            .store(state.unique_entries, Ordering::Release);
         self.inner
             .delta_overlay
             .pending_bytes
@@ -427,5 +442,184 @@ impl Store {
     pub(crate) fn overlay_wal_path(&self) -> Result<PathBuf> {
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
         Ok(state.wal.path().to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Group;
+
+    fn expected_charge(model: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> usize {
+        model
+            .iter()
+            .map(|(k, v)| entry_charge(k.len(), v.as_deref()))
+            .sum()
+    }
+
+    #[test]
+    fn amortized_doubling_compaction_arc_sharing_and_exact_charge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("delta-overlay-unit.img");
+        let limits = Limits::for_memory_budget(16 * 1024 * 1024)?;
+        let store = Store::new(Group::create_image(&path, 32 << 20)?, limits)?;
+
+        let mut model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+
+        // 1. Insert 63 keys: no compaction yet (`delta.len() < 64`).
+        for i in 0..63u32 {
+            let key = format!("k/{i:04}").into_bytes();
+            let val = format!("v/{i:04}").into_bytes();
+            store.put_overlay(&key, &val)?;
+            model.insert(key, Some(val));
+        }
+        {
+            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(state.base.len(), 0);
+            assert_eq!(state.delta.len(), 63);
+            assert_eq!(state.unique_entries, 63);
+            assert_eq!(state.charged, expected_charge(&model));
+            assert_eq!(state.lease.bytes(), state.charged);
+        }
+
+        // 2. 64th key compacts `delta` into `base` (`64 >= 0.max(64)`).
+        store.put_overlay(b"k/0063", b"v/0063")?;
+        model.insert(b"k/0063".to_vec(), Some(b"v/0063".to_vec()));
+
+        // Pin a snapshot so `Arc::strong_count(&state.base) > 1` on the next compaction,
+        // and capture the `Arc<[u8]>` data pointers for `k/0000`.
+        let snap_64 = store.snapshot()?;
+        let (k0_ptr, v0_ptr) = {
+            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(state.base.len(), 64);
+            assert_eq!(state.delta.len(), 0);
+            assert_eq!(state.unique_entries, 64);
+            let (k0, v0) = state
+                .base
+                .get_key_value(b"k/0000".as_slice())
+                .ok_or_else(|| Error::Corruption("missing k/0000".into()))?;
+            (
+                Arc::as_ptr(k0),
+                v0.as_ref()
+                    .map(Arc::as_ptr)
+                    .ok_or_else(|| Error::Corruption("missing v0".into()))?,
+            )
+        };
+
+        // 3. Insert 63 more keys (total 127): still in `delta` (`63 < base.len() == 64`).
+        for i in 64..127u32 {
+            let key = format!("k/{i:04}").into_bytes();
+            let val = format!("v/{i:04}").into_bytes();
+            store.put_overlay(&key, &val)?;
+            model.insert(key, Some(val));
+        }
+        {
+            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(state.base.len(), 64);
+            assert_eq!(state.delta.len(), 63);
+            assert_eq!(state.unique_entries, 127);
+        }
+
+        // 4. 128th key compacts (`64 >= 64`) via `Arc::make_mut`, preserving `Arc<[u8]>` pointers
+        // without copying existing payload bytes even while `snap_64` is alive.
+        store.put_overlay(b"k/0127", b"v/0127")?;
+        model.insert(b"k/0127".to_vec(), Some(b"v/0127".to_vec()));
+        {
+            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(state.base.len(), 128);
+            assert_eq!(state.delta.len(), 0);
+            assert_eq!(state.unique_entries, 128);
+            let (k0, v0) = state
+                .base
+                .get_key_value(b"k/0000".as_slice())
+                .ok_or_else(|| Error::Corruption("missing k/0000 after compact".into()))?;
+            assert!(std::ptr::eq(Arc::as_ptr(k0), k0_ptr));
+            assert!(std::ptr::eq(
+                v0.as_ref()
+                    .map(Arc::as_ptr)
+                    .ok_or_else(|| Error::Corruption("missing v0 after compact".into()))?,
+                v0_ptr
+            ));
+        }
+        assert!(snap_64.get(b"k/0064")?.is_none());
+        assert_eq!(snap_64.get(b"k/0063")?.unwrap().as_slice(), b"v/0063");
+
+        // 5. Insert 127 more keys (total 255): must NOT compact at 64, stays in `delta` until 128.
+        for i in 128..255u32 {
+            let key = format!("k/{i:04}").into_bytes();
+            let val = format!("v/{i:04}").into_bytes();
+            store.put_overlay(&key, &val)?;
+            model.insert(key, Some(val));
+        }
+        {
+            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(state.base.len(), 128);
+            assert_eq!(state.delta.len(), 127);
+            assert_eq!(state.unique_entries, 255);
+        }
+
+        // 6. 256th distinct key triggers compaction (`128 >= 128`) to `base.len() == 256`.
+        store.put_overlay(b"k/0255", b"v/0255")?;
+        model.insert(b"k/0255".to_vec(), Some(b"v/0255".to_vec()));
+        {
+            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(state.base.len(), 256);
+            assert_eq!(state.delta.len(), 0);
+            assert_eq!(state.unique_entries, 256);
+            assert_eq!(state.charged, expected_charge(&model));
+            assert_eq!(state.lease.bytes(), state.charged);
+        }
+
+        // 7. Add new keys to `delta`, then overwrite & delete keys in both `base` and `delta`
+        // so both tiers are populated and overlapping at flush time.
+        store.put_overlay(b"k/0256", b"v/0256")?;
+        store.put_overlay(b"k/0257", b"v/0257")?;
+        model.insert(b"k/0256".to_vec(), Some(b"v/0256".to_vec()));
+        model.insert(b"k/0257".to_vec(), Some(b"v/0257".to_vec()));
+
+        store.apply_overlay_batch(&[
+            OverlayOp::Put(b"k/0001", b"base-overwrite-long-value"),
+            OverlayOp::Put(b"k/0001", b"base-overwrite-short"),
+            OverlayOp::Delete(b"k/0002"),
+            OverlayOp::Put(b"k/0256", b"delta-overwrite"),
+            OverlayOp::Delete(b"k/0257"),
+        ])?;
+        model.insert(b"k/0001".to_vec(), Some(b"base-overwrite-short".to_vec()));
+        model.insert(b"k/0002".to_vec(), None);
+        model.insert(b"k/0256".to_vec(), Some(b"delta-overwrite".to_vec()));
+        model.insert(b"k/0257".to_vec(), None);
+
+        {
+            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(state.base.len(), 256);
+            assert_eq!(state.delta.len(), 4);
+            assert_eq!(state.unique_entries, model.len());
+            assert_eq!(state.charged, expected_charge(&model));
+            assert_eq!(state.lease.bytes(), state.charged);
+            assert_eq!(store.overlay_pending_ops(), model.len());
+            assert_eq!(store.overlay_pending_bytes(), state.charged);
+        }
+
+        let stats = store.flush_delta_overlay()?;
+        assert_eq!(stats.flushed_ops, 258);
+        assert_eq!(stats.flushed_bytes, expected_charge(&model));
+        {
+            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert!(state.is_empty());
+            assert_eq!(state.unique_entries, 0);
+            assert_eq!(state.charged, 0);
+            assert_eq!(state.lease.bytes(), 0);
+        }
+        assert!(store.get(b"k/0002")?.is_none());
+        assert!(store.get(b"k/0257")?.is_none());
+        assert_eq!(
+            store.get(b"k/0001")?.unwrap().as_slice(),
+            b"base-overwrite-short"
+        );
+        assert_eq!(
+            store.get(b"k/0256")?.unwrap().as_slice(),
+            b"delta-overwrite"
+        );
+        Ok(())
     }
 }

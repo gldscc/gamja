@@ -1,22 +1,25 @@
 #![allow(clippy::unwrap_used)]
 use std::{
-    collections::BTreeMap,
-    io::Cursor,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet},
+    io::{Cursor, Read, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use contracts::{
-    BlobPort, ObjectService,
+    BlobPort, MAX_OBJECT_BATCH, ObjectService,
     branch::{AsOfPoint, BranchId, BranchSelector},
 };
 use filesystem::FileSystem;
 use metadata::MetadataStore;
 use model::{
-    ChunkId, DatasetId, Error, ObjectCondition, ObjectReference, OperationDecision, OperationId,
-    PreparedReceipt, Result,
+    ChunkId, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, ObjectReference,
+    OperationDecision, OperationId, PreparedReceipt, Result,
 };
 use objects::{
-    FileObjects, ObjectBranchStore, ObjectBranchView, ScopedBranchObjects,
+    BranchedObjectService, FileObjects, ObjectBranchStore, ObjectBranchView, ScopedBranchObjects,
     decode_branch_object_key, encode_branch_object_key,
 };
 
@@ -556,4 +559,379 @@ fn objects_as_of_time_travel_and_read_only_guard() {
         generation: 1,
         change: 1,
     });
+}
+
+#[derive(Default)]
+struct ScanMetrics {
+    overlay_calls: AtomicUsize,
+    overlay_rows: AtomicUsize,
+    overlay_max_limit: AtomicUsize,
+    base_calls: AtomicUsize,
+    base_max_limit: AtomicUsize,
+}
+
+impl ScanMetrics {
+    fn reset(&self) {
+        self.overlay_calls.store(0, Ordering::Relaxed);
+        self.overlay_rows.store(0, Ordering::Relaxed);
+        self.overlay_max_limit.store(0, Ordering::Relaxed);
+        self.base_calls.store(0, Ordering::Relaxed);
+        self.base_max_limit.store(0, Ordering::Relaxed);
+    }
+}
+
+struct CountingBranchView {
+    inner: Arc<dyn ObjectBranchView>,
+    metrics: Arc<ScanMetrics>,
+    cap_per_scan: Option<usize>,
+}
+
+impl ObjectBranchView for CountingBranchView {
+    fn branch_id(&self) -> &BranchId {
+        self.inner.branch_id()
+    }
+
+    fn as_of_generation(&self) -> u64 {
+        self.inner.as_of_generation()
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.inner.put(key, value)
+    }
+
+    fn put_receipt(&self, key: &[u8], receipt: &PreparedReceipt, app_meta: &[u8]) -> Result<()> {
+        self.inner.put_receipt(key, receipt, app_meta)
+    }
+
+    fn delete(&self, key: &[u8]) -> Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn scan_prefix(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.metrics.overlay_calls.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .overlay_max_limit
+            .fetch_max(limit, Ordering::Relaxed);
+        let effective = self.cap_per_scan.map_or(limit, |cap| limit.min(cap));
+        let rows = self.inner.scan_prefix(prefix, after, effective)?;
+        self.metrics
+            .overlay_rows
+            .fetch_add(rows.len(), Ordering::Relaxed);
+        Ok(rows)
+    }
+}
+
+struct CountingBranchStore {
+    inner: Arc<dyn ObjectBranchStore>,
+    metrics: Arc<ScanMetrics>,
+    cap_per_scan: Option<usize>,
+}
+
+impl ObjectBranchStore for CountingBranchStore {
+    fn open_view(
+        &self,
+        branch_id: &BranchId,
+        as_of: Option<AsOfPoint>,
+    ) -> Result<Arc<dyn ObjectBranchView>> {
+        let view = self.inner.open_view(branch_id, as_of)?;
+        Ok(Arc::new(CountingBranchView {
+            inner: view,
+            metrics: Arc::clone(&self.metrics),
+            cap_per_scan: self.cap_per_scan,
+        }))
+    }
+
+    fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
+        self.inner.resolve_as_of(as_of)
+    }
+}
+
+struct CountingObjectService {
+    inner: Arc<dyn ObjectService>,
+    metrics: Arc<ScanMetrics>,
+}
+
+impl ObjectService for CountingObjectService {
+    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+        self.inner.head_object(dataset, key)
+    }
+
+    fn put_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &mut dyn Read,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.inner
+            .put_object(dataset, key, input, condition, application_metadata)
+    }
+
+    fn get_range(
+        &self,
+        object: &ObjectInfo,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        self.inner.get_range(object, offset, length, output)
+    }
+
+    fn delete_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+    ) -> Result<()> {
+        self.inner.delete_object(dataset, key, condition)
+    }
+
+    fn list_objects(
+        &self,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        self.metrics.base_calls.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .base_max_limit
+            .fetch_max(limit, Ordering::Relaxed);
+        self.inner.list_objects(dataset, prefix, after, limit)
+    }
+
+    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
+        self.inner.rename_object(dataset, source, destination)
+    }
+}
+
+fn assert_paginated_parity(
+    svc: &BranchedObjectService,
+    prefix: &str,
+    limit: usize,
+    selector: &BranchSelector,
+    expected: &BTreeMap<String, (Vec<u8>, u64)>,
+) {
+    let mut cursor: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    let mut observed = BTreeMap::new();
+    let mut prev_key: Option<String> = None;
+
+    loop {
+        let page = svc
+            .list_objects_branch(DATASET, prefix, cursor.as_deref(), limit, Some(selector))
+            .unwrap();
+        assert!(page.objects.len() <= limit);
+
+        for obj in &page.objects {
+            assert!(obj.key.starts_with(prefix));
+            if let Some(prev) = &prev_key {
+                assert!(prev < &obj.key, "out-of-order key {prev} -> {}", obj.key);
+            }
+            assert!(seen.insert(obj.key.clone()), "duplicate key {}", obj.key);
+            assert!(
+                expected.contains_key(&obj.key),
+                "unexpected/tombstoned key {}",
+                obj.key
+            );
+            observed.insert(
+                obj.key.clone(),
+                (obj.application_metadata.clone(), obj.size),
+            );
+            prev_key = Some(obj.key.clone());
+        }
+
+        let truncated = page.next_cursor.is_some();
+        let more_remaining = observed.len() < expected.len();
+        assert_eq!(truncated, more_remaining);
+
+        if truncated {
+            assert_eq!(page.objects.len(), limit);
+            assert_eq!(
+                page.next_cursor.as_deref(),
+                page.objects.last().map(|o| o.key.as_str())
+            );
+            cursor = page.next_cursor;
+        } else {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+    }
+
+    assert_eq!(&observed, expected);
+}
+
+#[test]
+fn list_objects_branch_paginates_large_mixed_overlay_and_streams_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("obj-list-merge.img");
+    let (_store, adapter, fo) = open_file_objects(&img, true, Arc::new(MemBlob::default()));
+    let feat = BranchSelector {
+        branch_name: Some("feat/large-list".into()),
+        as_of_ms: None,
+    };
+
+    // Outside prefix to verify prefix isolation.
+    fo.put_object_branch(
+        DATASET,
+        "other/base.txt",
+        &mut Cursor::new(b"other-base"),
+        ObjectCondition::Any,
+        b"other",
+        None,
+    )
+    .unwrap();
+    fo.put_object_branch(
+        DATASET,
+        "other/branch.txt",
+        &mut Cursor::new(b"other-branch"),
+        ObjectCondition::Any,
+        b"other",
+        Some(&feat),
+    )
+    .unwrap();
+
+    // Populate > 300 entries combining base objects, branch overwrites,
+    // branch-only keys, and branch tombstones deleting base keys.
+    let mut expected: BTreeMap<String, (Vec<u8>, u64)> = BTreeMap::new();
+    for i in 0..420usize {
+        let key = format!("mix/k-{i:04}");
+        if i % 3 != 0 {
+            let body = format!("main-body-{i:04}");
+            fo.put_object_branch(
+                DATASET,
+                &key,
+                &mut Cursor::new(body.as_bytes()),
+                ObjectCondition::Any,
+                b"base",
+                None,
+            )
+            .unwrap();
+            expected.insert(key.clone(), (b"base".to_vec(), body.len() as u64));
+        }
+
+        if i % 3 == 0 {
+            let body = format!("branch-only-{i:04}");
+            fo.put_object_branch(
+                DATASET,
+                &key,
+                &mut Cursor::new(body.as_bytes()),
+                ObjectCondition::Any,
+                b"new",
+                Some(&feat),
+            )
+            .unwrap();
+            expected.insert(key, (b"new".to_vec(), body.len() as u64));
+        } else if i % 6 == 1 {
+            let body = format!("branch-overwrite-payload-{i:04}");
+            fo.put_object_branch(
+                DATASET,
+                &key,
+                &mut Cursor::new(body.as_bytes()),
+                ObjectCondition::Any,
+                b"ovr",
+                Some(&feat),
+            )
+            .unwrap();
+            expected.insert(key, (b"ovr".to_vec(), body.len() as u64));
+        } else if i % 6 == 4 {
+            fo.delete_object_branch(DATASET, &key, ObjectCondition::Any, Some(&feat))
+                .unwrap();
+            expected.remove(&key);
+        }
+    }
+
+    // Add tombstones for keys absent from base, including trailing tombstones past live keys.
+    for i in 9000..9012usize {
+        let key = format!("mix/k-{i:04}");
+        fo.delete_object_branch(DATASET, &key, ObjectCondition::Any, Some(&feat))
+            .unwrap();
+    }
+    assert!(expected.len() > 300);
+
+    let metrics = Arc::new(ScanMetrics::default());
+    let counted = BranchedObjectService::new(
+        Arc::new(CountingObjectService {
+            inner: fo.clone() as Arc<dyn ObjectService>,
+            metrics: Arc::clone(&metrics),
+        }),
+        Arc::new(CountingBranchStore {
+            inner: adapter.clone() as Arc<dyn ObjectBranchStore>,
+            metrics: Arc::clone(&metrics),
+            cap_per_scan: None,
+        }),
+    );
+
+    // A single small page must stay O(limit) instead of scanning all 350+ overlay entries.
+    metrics.reset();
+    let first_page = counted
+        .list_objects_branch(DATASET, "mix/", None, 10, Some(&feat))
+        .unwrap();
+    assert_eq!(first_page.objects.len(), 10);
+    assert!(first_page.next_cursor.is_some());
+    assert_eq!(metrics.overlay_calls.load(Ordering::Relaxed), 1);
+    assert!(metrics.overlay_rows.load(Ordering::Relaxed) <= 16);
+    assert!(metrics.base_max_limit.load(Ordering::Relaxed) <= MAX_OBJECT_BATCH);
+
+    // Full pagination parity across small and max-batch page sizes.
+    assert_paginated_parity(&counted, "mix/", 13, &feat, &expected);
+    assert_paginated_parity(&counted, "mix/", MAX_OBJECT_BATCH, &feat, &expected);
+
+    // Even if an ObjectBranchView caps individual scan_prefix calls smaller than page_limit,
+    // pagination must continue seamlessly without premature truncation.
+    let short_capped = BranchedObjectService::new(
+        fo.clone() as Arc<dyn ObjectService>,
+        Arc::new(CountingBranchStore {
+            inner: adapter as Arc<dyn ObjectBranchStore>,
+            metrics: Arc::clone(&metrics),
+            cap_per_scan: Some(7),
+        }),
+    );
+    assert_paginated_parity(&short_capped, "mix/", 13, &feat, &expected);
+
+    // Exact page boundary with trailing tombstones must report truncated = false.
+    let mut edge_expected = BTreeMap::new();
+    for i in 0..10usize {
+        let key = format!("edge/k-{i:02}");
+        fo.put_object_branch(
+            DATASET,
+            &key,
+            &mut Cursor::new(b"v"),
+            ObjectCondition::Any,
+            b"edge",
+            Some(&feat),
+        )
+        .unwrap();
+        edge_expected.insert(key, (b"edge".to_vec(), 1));
+    }
+    for i in 10..15usize {
+        let key = format!("edge/k-{i:02}");
+        fo.put_object_branch(
+            DATASET,
+            &key,
+            &mut Cursor::new(b"base"),
+            ObjectCondition::Any,
+            b"base",
+            None,
+        )
+        .unwrap();
+        fo.delete_object_branch(DATASET, &key, ObjectCondition::Any, Some(&feat))
+            .unwrap();
+    }
+    let exact_page = counted
+        .list_objects_branch(DATASET, "edge/", None, 10, Some(&feat))
+        .unwrap();
+    assert_eq!(exact_page.objects.len(), 10);
+    assert!(exact_page.next_cursor.is_none());
+    assert_paginated_parity(&counted, "edge/", 10, &feat, &edge_expected);
 }

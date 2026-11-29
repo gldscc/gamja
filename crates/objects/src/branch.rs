@@ -7,7 +7,8 @@ use contracts::{
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
 use std::{
-    collections::BTreeMap,
+    cmp::Ordering,
+    collections::VecDeque,
     io::{Read, Write},
     sync::Arc,
 };
@@ -380,6 +381,9 @@ impl BranchedObjectService {
         if limit == 0 || limit > contracts::MAX_OBJECT_BATCH {
             return Err(Error::InvalidArgument("object list limit must be 1..=128"));
         }
+        if prefix.len() > 4096 || prefix.contains('\0') {
+            return Err(Error::InvalidArgument("invalid shared object list bounds"));
+        }
         let view = self.open_branch_view(sel)?;
         let ds_prefix = dataset_obj_prefix(dataset);
         let mut scan_prefix = Vec::with_capacity(ds_prefix.len() + prefix.len());
@@ -390,61 +394,48 @@ impl BranchedObjectService {
             None => None,
         };
 
-        let mut overlay_map = BTreeMap::new();
-        let mut o_cursor = after_key;
-        loop {
-            let overlay_rows =
-                view.scan_prefix(&scan_prefix, o_cursor.as_deref(), MAX_BRANCH_SCAN_PAGE)?;
-            if overlay_rows.is_empty() {
-                break;
-            }
-            let batch_len = overlay_rows.len();
-            for (raw_k, raw_v) in overlay_rows {
-                o_cursor = Some(raw_k.clone());
-                if let Some(key_bytes) = raw_k.strip_prefix(ds_prefix.as_slice())
-                    && let Ok(key_str) = std::str::from_utf8(key_bytes)
-                {
-                    let entry = decode_branch_entry(&raw_v)?;
-                    overlay_map.insert(key_str.to_owned(), entry);
+        let overlay_page_limit = (limit + 1).clamp(16, MAX_BRANCH_SCAN_PAGE);
+        let base_page_limit = (limit + 1).clamp(16, contracts::MAX_OBJECT_BATCH);
+        let mut overlay = OverlayPageCursor::new(
+            view.as_ref(),
+            dataset,
+            &ds_prefix,
+            &scan_prefix,
+            after_key,
+            overlay_page_limit,
+        );
+        let mut base =
+            BasePageCursor::new(self.inner.as_ref(), dataset, prefix, after, base_page_limit);
+
+        let mut objects = Vec::with_capacity(limit + 1);
+        while objects.len() <= limit {
+            let cmp = match (overlay.peek_key()?, base.peek_key()?) {
+                (Some(ok), Some(bk)) => Some(ok.cmp(bk)),
+                (Some(_), None) => Some(Ordering::Less),
+                (None, Some(_)) => Some(Ordering::Greater),
+                (None, None) => None,
+            };
+            match cmp {
+                None => break,
+                Some(Ordering::Less) => {
+                    if let Some((_, Some(info))) = overlay.pop() {
+                        objects.push(info);
+                    }
+                }
+                Some(Ordering::Equal) => {
+                    let _ = base.pop();
+                    if let Some((_, Some(info))) = overlay.pop() {
+                        objects.push(info);
+                    }
+                }
+                Some(Ordering::Greater) => {
+                    if let Some(info) = base.pop() {
+                        objects.push(info);
+                    }
                 }
             }
-            if batch_len < MAX_BRANCH_SCAN_PAGE {
-                break;
-            }
         }
 
-        let mut merged: BTreeMap<String, ObjectInfo> = BTreeMap::new();
-        let mut main_after = after.map(str::to_owned);
-        let fetch_target = limit.saturating_add(overlay_map.len()).min(128).max(limit);
-        loop {
-            let page =
-                self.inner
-                    .list_objects(dataset, prefix, main_after.as_deref(), fetch_target)?;
-            if page.objects.is_empty() {
-                break;
-            }
-            for obj in page.objects {
-                main_after = Some(obj.key.clone());
-                if !overlay_map.contains_key(&obj.key) {
-                    merged.insert(obj.key.clone(), obj);
-                }
-            }
-            if page.next_cursor.is_none() || merged.len() > limit {
-                break;
-            }
-        }
-
-        for (key_str, entry) in overlay_map {
-            if let Some(info) =
-                entry_to_object_info(dataset, &key_str, view.as_of_generation(), &entry)?
-            {
-                merged.insert(key_str, info);
-            } else {
-                merged.remove(&key_str);
-            }
-        }
-
-        let mut objects: Vec<ObjectInfo> = merged.into_values().take(limit + 1).collect();
         let has_more = objects.len() > limit;
         if has_more {
             objects.truncate(limit);
@@ -565,5 +556,123 @@ impl ObjectService for ScopedBranchObjects {
             ObjectCondition::Any,
             Some(&self.selector),
         )
+    }
+}
+
+/// Bounded streaming cursor over `ObjectBranchView::scan_prefix`.
+struct OverlayPageCursor<'a> {
+    view: &'a dyn ObjectBranchView,
+    dataset: DatasetId,
+    ds_prefix: &'a [u8],
+    scan_prefix: &'a [u8],
+    after_key: Option<Vec<u8>>,
+    page_limit: usize,
+    buf: VecDeque<(String, Option<ObjectInfo>)>,
+    exhausted: bool,
+}
+
+impl<'a> OverlayPageCursor<'a> {
+    fn new(
+        view: &'a dyn ObjectBranchView,
+        dataset: DatasetId,
+        ds_prefix: &'a [u8],
+        scan_prefix: &'a [u8],
+        after_key: Option<Vec<u8>>,
+        page_limit: usize,
+    ) -> Self {
+        Self {
+            view,
+            dataset,
+            ds_prefix,
+            scan_prefix,
+            after_key,
+            page_limit,
+            buf: VecDeque::new(),
+            exhausted: false,
+        }
+    }
+
+    fn peek_key(&mut self) -> Result<Option<&str>> {
+        while self.buf.is_empty() && !self.exhausted {
+            let rows = self.view.scan_prefix(
+                self.scan_prefix,
+                self.after_key.as_deref(),
+                self.page_limit,
+            )?;
+            if rows.is_empty() {
+                self.exhausted = true;
+                break;
+            }
+            let as_of_gen = self.view.as_of_generation();
+            for (raw_k, raw_v) in rows {
+                if let Some(key_bytes) = raw_k.strip_prefix(self.ds_prefix)
+                    && let Ok(key_str) = std::str::from_utf8(key_bytes)
+                {
+                    let entry = decode_branch_entry(&raw_v)?;
+                    // Materialize metadata and drop raw_v/inline payloads immediately so only
+                    // O(limit) ObjectInfo records remain buffered.
+                    let info = entry_to_object_info(self.dataset, key_str, as_of_gen, &entry)?;
+                    self.buf.push_back((key_str.to_owned(), info));
+                }
+                self.after_key = Some(raw_k);
+            }
+        }
+        Ok(self.buf.front().map(|(k, _)| k.as_str()))
+    }
+
+    fn pop(&mut self) -> Option<(String, Option<ObjectInfo>)> {
+        self.buf.pop_front()
+    }
+}
+
+/// Bounded streaming cursor over `ObjectService::list_objects`.
+struct BasePageCursor<'a> {
+    inner: &'a dyn ObjectService,
+    dataset: DatasetId,
+    prefix: &'a str,
+    after: Option<String>,
+    page_limit: usize,
+    buf: VecDeque<ObjectInfo>,
+    exhausted: bool,
+}
+
+impl<'a> BasePageCursor<'a> {
+    fn new(
+        inner: &'a dyn ObjectService,
+        dataset: DatasetId,
+        prefix: &'a str,
+        after: Option<&str>,
+        page_limit: usize,
+    ) -> Self {
+        Self {
+            inner,
+            dataset,
+            prefix,
+            after: after.map(str::to_owned),
+            page_limit,
+            buf: VecDeque::new(),
+            exhausted: false,
+        }
+    }
+
+    fn peek_key(&mut self) -> Result<Option<&str>> {
+        if self.buf.is_empty() && !self.exhausted {
+            let page = self.inner.list_objects(
+                self.dataset,
+                self.prefix,
+                self.after.as_deref(),
+                self.page_limit,
+            )?;
+            self.after = page.next_cursor;
+            if self.after.is_none() || page.objects.is_empty() {
+                self.exhausted = true;
+            }
+            self.buf.extend(page.objects);
+        }
+        Ok(self.buf.front().map(|obj| obj.key.as_str()))
+    }
+
+    fn pop(&mut self) -> Option<ObjectInfo> {
+        self.buf.pop_front()
     }
 }
