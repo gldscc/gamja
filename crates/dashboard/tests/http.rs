@@ -313,6 +313,97 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn console_serves_dynamic_split_js_chunks_and_rejects_unknown_assets() -> Result<()> {
+    let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist/assets");
+    let mut split_chunks: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in std::fs::read_dir(&assets_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.ends_with(".js") && name != "console.js" {
+            split_chunks.push((name, std::fs::read(&path)?));
+        }
+    }
+    split_chunks.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        !split_chunks.is_empty(),
+        "expected React.lazy split .js chunks in {}",
+        assets_dir.display()
+    );
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = port.local_addr()?;
+    drop(port);
+    let origin = format!("http://{address}");
+    let ui = Dashboard::new(
+        Arc::new(Fixture(Arc::new(AtomicUsize::new(0)))),
+        Settings {
+            interval: Duration::from_secs(60),
+            history_samples: 120,
+        },
+    )
+    .await?;
+    let mut config = auth::Config::new(&origin)?;
+    config.allow_insecure_loopback = true;
+    config.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
+        "isolated-dashboard-test-password".into(),
+    ));
+    config.console = Some(ui);
+    let authority = auth::Authority::new(Arc::new(Memory::default()), config).await?;
+    let server = authority.serve(address).await?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let entry = client
+        .get(format!("{origin}/console/assets/console.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(entry.status(), 200);
+    assert!(
+        entry.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+
+    for (name, expected_bytes) in &split_chunks {
+        let resp = client
+            .get(format!("{origin}/console/assets/{name}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "chunk {name} should return 200 OK");
+        assert!(
+            resp.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/javascript"),
+            "chunk {name} should have text/javascript content-type"
+        );
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), expected_bytes.as_slice());
+    }
+
+    let unknown = client
+        .get(format!("{origin}/console/assets/unknown.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
 #[test]
 fn telemetry_rejects_nonfinite_metrics_oversized_fields_and_unbounded_history() -> Result<()> {
     let mut s: Snapshot =
