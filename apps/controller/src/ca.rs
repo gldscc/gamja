@@ -134,18 +134,31 @@ pub fn verify_renewal_request(role: PeerRole, node_id: &str, req: &RenewRequest)
     Ok(())
 }
 
+/// Parameters for [`sign_workload_leaf`].
+pub struct WorkloadLeafSpec<'a> {
+    pub serial: u64,
+    pub role: PeerRole,
+    pub node_id: &'a str,
+    pub dns_names: &'a [String],
+    pub ip_addrs: &'a [String],
+    pub pubkey_sec1: &'a [u8],
+    pub now_unix_secs: u64,
+}
+
 /// Sign a 30-day leaf certificate from the persisted Root CA state.
-#[allow(clippy::too_many_arguments)]
 pub fn sign_workload_leaf(
     ca: &CaRootRecord,
-    serial: u64,
-    role: PeerRole,
-    node_id: &str,
-    dns_names: &[String],
-    ip_addrs: &[String],
-    pubkey_sec1: &[u8],
-    now_unix_secs: u64,
+    spec: &WorkloadLeafSpec<'_>,
 ) -> Result<(SignedLeafCert, IssuedCertRecord)> {
+    let WorkloadLeafSpec {
+        serial,
+        role,
+        node_id,
+        dns_names,
+        ip_addrs,
+        pubkey_sec1,
+        now_unix_secs,
+    } = *spec;
     let authority = ca.authority()?;
     let parsed_ips = ip_addrs
         .iter()

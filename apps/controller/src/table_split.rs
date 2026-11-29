@@ -215,18 +215,18 @@ pub(crate) fn execute_split_partition(
     // From this point onward, any failure MUST roll back the source primary range fence!
     source_client.seal_split_range(req.table_id, &source_range.start_key, Some(&split_key))?;
 
-    let commit_result = finish_fenced_split(
+    let commit_result = finish_fenced_split(FencedSplitContext {
         consensus,
         caller,
         now_ms,
-        &current_dir,
+        current_dir: &current_dir,
         part_idx,
-        &source_range,
-        &split_key,
-        &source_client,
-        &target_clients,
+        source_range: &source_range,
+        split_key: &split_key,
+        source_client: &source_client,
+        target_clients: &target_clients,
         target_group,
-    );
+    });
 
     match commit_result {
         Ok(reply) => Ok(reply),
@@ -242,19 +242,34 @@ pub(crate) fn execute_split_partition(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_fenced_split(
-    consensus: &ConsensusEngine,
-    caller: &PeerPrincipal,
+struct FencedSplitContext<'a> {
+    consensus: &'a ConsensusEngine,
+    caller: &'a PeerPrincipal,
     now_ms: u64,
-    current_dir: &PartitionDirectorySnapshot,
+    current_dir: &'a PartitionDirectorySnapshot,
     part_idx: usize,
-    source_range: &PartitionRange,
-    split_key: &[u8],
-    source_client: &TableClient,
-    target_clients: &[TableClient],
+    source_range: &'a PartitionRange,
+    split_key: &'a [u8],
+    source_client: &'a TableClient,
+    target_clients: &'a [TableClient],
     target_group: ReplicaGroupRecord,
+}
+
+fn finish_fenced_split(
+    ctx: FencedSplitContext<'_>,
 ) -> std::result::Result<SplitPartitionReply, ProposeError> {
+    let FencedSplitContext {
+        consensus,
+        caller,
+        now_ms,
+        current_dir,
+        part_idx,
+        source_range,
+        split_key,
+        source_client,
+        target_clients,
+        target_group,
+    } = ctx;
     // 3. Catch up any upper-half delta written before source fence took effect, then seal targets.
     let delta_snapshot = source_client.export_range_snapshot(
         source_range.table_id,

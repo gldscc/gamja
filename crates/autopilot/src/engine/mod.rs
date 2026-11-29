@@ -252,15 +252,15 @@ impl AutopilotEngine {
 
         let outcome = self
             .decision
-            .process_with_coalescer(
-                &alert,
-                &mut self.coalescer,
-                &self.maintenance,
-                self.backend.as_ref(),
-                &mut self.audit,
-                &mut self.cards,
-                &mut self.next_card_seq,
-            )
+            .process_with_coalescer(crate::decision::CoalescedDecisionContext {
+                alert: &alert,
+                coalescer: &mut self.coalescer,
+                maintenance: &self.maintenance,
+                backend: self.backend.as_ref(),
+                audit: &mut self.audit,
+                cards: &mut self.cards,
+                next_card_seq: &mut self.next_card_seq,
+            })
             .await;
 
         match outcome {
@@ -330,16 +330,16 @@ impl AutopilotEngine {
         let review_now_ms = alert.timestamp_ms;
         let mut eval = self
             .decision
-            .evaluate_alert(
-                &alert,
-                &incident_id,
-                None,
-                &self.maintenance,
-                self.backend.as_ref(),
-                &mut self.audit,
-                &mut self.cards,
-                &mut self.next_card_seq,
-            )
+            .evaluate_alert(crate::decision::EvaluateAlertContext {
+                alert: &alert,
+                incident_id: &incident_id,
+                snapshot: None,
+                maintenance: &self.maintenance,
+                backend: self.backend.as_ref(),
+                audit: &mut self.audit,
+                cards: &mut self.cards,
+                next_card_seq: &mut self.next_card_seq,
+            })
             .await;
         self.process_tier2_reviews(&mut eval, review_now_ms).await;
         Ok(eval)
@@ -405,16 +405,16 @@ impl AutopilotEngine {
         );
         let tools = ToolRegistry::tier0_only_definitions();
         let loop_res = self
-            .run_llm_loop(
-                None,
+            .run_llm_loop(runner::LlmLoopRequest {
+                incident_id: None,
                 system_prompt,
-                &user_prompt,
-                &tools,
-                ModelTier::Fast,
-                true,
-                false,
+                user_prompt: &user_prompt,
+                tools: &tools,
+                initial_tier: ModelTier::Fast,
+                readonly_only: true,
+                maintenance_active: false,
                 now_ms,
-            )
+            })
             .await?;
         scrub_report.merge(&loop_res.scrub_report);
 

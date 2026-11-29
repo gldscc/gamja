@@ -9,6 +9,16 @@ use crate::{
     policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard},
 };
 
+struct CardDecisionParams<'a> {
+    card_id: &'a str,
+    decided_by: &'a str,
+    audit_actor: &'a str,
+    reason: &'a str,
+    audit_status: &'a str,
+    audit_detail: Option<String>,
+    now_ms: u64,
+}
+
 impl AutopilotEngine {
     /// Approve a pending Tier-2 [`HumanApprovalCard`], execute it on the backend, and record human audit.
     pub async fn approve_card(
@@ -18,15 +28,15 @@ impl AutopilotEngine {
         now_ms: u64,
     ) -> Result<ApprovedCardExecution, AutopilotError> {
         let audit_actor = AuditLog::human_actor(human_user);
-        self.execute_card_approval(
+        self.execute_card_approval(CardDecisionParams {
             card_id,
-            human_user,
-            &audit_actor,
-            "approved by human operator",
-            "approved_by_human",
-            None,
+            decided_by: human_user,
+            audit_actor: &audit_actor,
+            reason: "approved by human operator",
+            audit_status: "approved_by_human",
+            audit_detail: None,
             now_ms,
-        )
+        })
         .await
     }
 
@@ -45,30 +55,23 @@ impl AutopilotEngine {
             "approved_by_actor"
         };
         let detail = self.build_card_audit_detail(card_id, reason);
-        self.execute_card_approval(
+        self.execute_card_approval(CardDecisionParams {
             card_id,
-            actor,
-            actor,
+            decided_by: actor,
+            audit_actor: actor,
             reason,
-            status_label,
-            Some(detail),
+            audit_status: status_label,
+            audit_detail: Some(detail),
             now_ms,
-        )
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_card_approval(
         &mut self,
-        card_id: &str,
-        decided_by: &str,
-        audit_actor: &str,
-        reason: &str,
-        audit_status: &str,
-        audit_detail: Option<String>,
-        now_ms: u64,
+        params: CardDecisionParams<'_>,
     ) -> Result<ApprovedCardExecution, AutopilotError> {
-        let idx = self.find_pending_card(card_id)?;
+        let idx = self.find_pending_card(params.card_id)?;
         let action = self.cards[idx].action.clone();
         let result = match &action {
             crate::policy::Tier2Action::RestoreWormSnapshot { .. } => {
@@ -80,19 +83,19 @@ impl AutopilotEngine {
 
         let card = &mut self.cards[idx];
         card.status = ApprovalCardStatus::Approved;
-        card.decided_at_ms = Some(now_ms);
-        card.decided_by = Some(decided_by.to_owned());
-        card.decision_reason = Some(reason.to_owned());
+        card.decided_at_ms = Some(params.now_ms);
+        card.decided_by = Some(params.decided_by.to_owned());
+        card.decision_reason = Some(params.reason.to_owned());
         let action_name = card.action_name.clone();
         self.decision
-            .sync_card_status(card_id, ApprovalCardStatus::Approved);
+            .sync_card_status(params.card_id, ApprovalCardStatus::Approved);
 
         self.append_card_audit(
-            now_ms,
-            audit_actor,
+            params.now_ms,
+            params.audit_actor,
             &action_name,
-            audit_status,
-            audit_detail,
+            params.audit_status,
+            params.audit_detail,
         );
 
         Ok(ApprovedCardExecution {
@@ -110,15 +113,15 @@ impl AutopilotEngine {
         now_ms: u64,
     ) -> Result<HumanApprovalCard, AutopilotError> {
         let audit_actor = AuditLog::human_actor(human_user);
-        self.execute_card_rejection(
+        self.execute_card_rejection(CardDecisionParams {
             card_id,
-            human_user,
-            &audit_actor,
+            decided_by: human_user,
+            audit_actor: &audit_actor,
             reason,
-            "rejected_by_human",
-            None,
+            audit_status: "rejected_by_human",
+            audit_detail: None,
             now_ms,
-        )
+        })
     }
 
     /// Reject a pending Tier-2 [`HumanApprovalCard`] under an explicit actor identity
@@ -136,44 +139,37 @@ impl AutopilotEngine {
             "rejected_by_actor"
         };
         let detail = self.build_card_audit_detail(card_id, reason);
-        self.execute_card_rejection(
+        self.execute_card_rejection(CardDecisionParams {
             card_id,
-            actor,
-            actor,
+            decided_by: actor,
+            audit_actor: actor,
             reason,
-            status_label,
-            Some(detail),
+            audit_status: status_label,
+            audit_detail: Some(detail),
             now_ms,
-        )
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_card_rejection(
         &mut self,
-        card_id: &str,
-        decided_by: &str,
-        audit_actor: &str,
-        reason: &str,
-        audit_status: &str,
-        audit_detail: Option<String>,
-        now_ms: u64,
+        params: CardDecisionParams<'_>,
     ) -> Result<HumanApprovalCard, AutopilotError> {
-        let idx = self.find_pending_card(card_id)?;
+        let idx = self.find_pending_card(params.card_id)?;
         let card = &mut self.cards[idx];
         card.status = ApprovalCardStatus::Rejected;
-        card.decided_at_ms = Some(now_ms);
-        card.decided_by = Some(decided_by.to_owned());
-        card.decision_reason = Some(reason.to_owned());
+        card.decided_at_ms = Some(params.now_ms);
+        card.decided_by = Some(params.decided_by.to_owned());
+        card.decision_reason = Some(params.reason.to_owned());
         let action_name = card.action_name.clone();
         self.decision
-            .sync_card_status(card_id, ApprovalCardStatus::Rejected);
+            .sync_card_status(params.card_id, ApprovalCardStatus::Rejected);
 
         self.append_card_audit(
-            now_ms,
-            audit_actor,
+            params.now_ms,
+            params.audit_actor,
             &action_name,
-            audit_status,
-            audit_detail,
+            params.audit_status,
+            params.audit_detail,
         );
 
         Ok(self.cards[idx].clone())

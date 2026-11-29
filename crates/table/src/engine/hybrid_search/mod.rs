@@ -8,8 +8,8 @@ mod fusion;
 use self::{
     branches::{SearchBranch, execute_branch},
     fusion::{
-        DenseBranchHits, FilterStage, build_hybrid_plan_info, materialize_hybrid_response,
-        materialize_multivec_items,
+        DenseBranchHits, FilterStage, HybridResponseContext, build_hybrid_plan_info,
+        materialize_hybrid_response, materialize_multivec_items,
     },
 };
 use crate::engine::TableEngine;
@@ -183,16 +183,16 @@ impl TableEngine {
                 &filter_stage,
                 cand_count,
             );
-            let items = materialize_hybrid_response(
-                self,
-                &snap,
+            let items = materialize_hybrid_response(HybridResponseContext {
+                engine: self,
+                snap: &snap,
                 req,
                 dense_active,
                 sparse_active,
                 dense_hits,
-                &sparse_hits,
-                filter_stage.payload_cache(),
-            )?;
+                sparse_hits: &sparse_hits,
+                p_cache: filter_stage.payload_cache(),
+            })?;
 
             self.record_vector_query(req.table_id);
             Ok(HybridQueryResp {

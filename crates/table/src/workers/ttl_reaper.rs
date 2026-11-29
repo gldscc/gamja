@@ -1,7 +1,7 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        projection::{apply_item_transition, load_row_tx, load_schema_tx},
+        projection::{ItemTransition, apply_item_transition, load_row_tx, load_schema_tx},
         store_io::scan_snapshot_range,
     },
     keys,
@@ -73,14 +73,16 @@ impl<'a> TtlReaper<'a> {
                         if let Some((old_item, old_bytes)) = load_row_tx(tx, table_id, key)? {
                             apply_item_transition(
                                 tx,
-                                &schema,
-                                self.engine.default_partition_id,
-                                key,
-                                Some(&old_item),
-                                old_bytes,
-                                None,
-                                now_ms,
-                                true,
+                                ItemTransition {
+                                    schema: &schema,
+                                    partition_id: self.engine.default_partition_id,
+                                    key,
+                                    old_item: Some(&old_item),
+                                    old_logical_bytes: old_bytes,
+                                    new_item: None,
+                                    timestamp_ms: now_ms,
+                                    emit_cdc: true,
+                                },
                             )?;
                             chunk_reaped += 1;
                         } else {

@@ -115,12 +115,14 @@ pub(super) fn apply_shield_command(
         } => apply_restore_worm_snapshot(
             tx,
             meta,
-            lock_id,
-            target_scope,
-            target_generation,
-            reason,
-            now_ms,
-            audit,
+            RestoreWormSnapshotParams {
+                lock_id,
+                target_scope,
+                target_generation,
+                reason,
+                now_ms,
+                audit,
+            },
         ),
         ControllerCommand::QuarantinePrincipal { record, audit } => {
             apply_quarantine_principal(tx, meta, *record, audit)
@@ -290,17 +292,28 @@ fn apply_delete_worm_snapshot(
     finalize_shield_tx(tx, meta, delta, evt, now_ms, audit)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_restore_worm_snapshot(
-    tx: &kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
+struct RestoreWormSnapshotParams {
     lock_id: String,
     target_scope: String,
     target_generation: u64,
     reason: String,
     now_ms: u64,
     audit: AuditInput,
+}
+
+fn apply_restore_worm_snapshot(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    params: RestoreWormSnapshotParams,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let RestoreWormSnapshotParams {
+        lock_id,
+        target_scope,
+        target_generation,
+        reason,
+        now_ms,
+        audit,
+    } = params;
     if target_scope.trim().is_empty() || reason.trim().is_empty() {
         return Ok(rejected(
             RejectedKind::InvalidArgument,

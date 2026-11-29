@@ -5,8 +5,8 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         codec::decode_row_from_snapshot,
         projection::{
-            apply_item_transition, enforce_split_range_snapshot, enforce_split_range_tx,
-            load_row_tx, load_schema_tx, validate_key_against_schema,
+            ItemTransition, apply_item_transition, enforce_split_range_snapshot,
+            enforce_split_range_tx, load_row_tx, load_schema_tx, validate_key_against_schema,
         },
     },
     expr::{CompiledCondition, CompiledProjection, CompiledUpdate, compute_put_delete_return},
@@ -53,14 +53,16 @@ impl TableEngine {
             }
             apply_item_transition(
                 tx,
-                &schema,
-                self.default_partition_id,
-                &key,
-                old_item.as_ref(),
-                old_bytes,
-                Some(&req.item),
-                now_ms,
-                true,
+                ItemTransition {
+                    schema: &schema,
+                    partition_id: self.default_partition_id,
+                    key: &key,
+                    old_item: old_item.as_ref(),
+                    old_logical_bytes: old_bytes,
+                    new_item: Some(&req.item),
+                    timestamp_ms: now_ms,
+                    emit_cdc: true,
+                },
             )?;
             compute_put_delete_return(req.return_values, old_item.as_ref(), Some(&req.item))
         })?;
@@ -141,14 +143,16 @@ impl TableEngine {
             )?;
             apply_item_transition(
                 tx,
-                &schema,
-                self.default_partition_id,
-                &req.key,
-                old_item.as_ref(),
-                old_bytes,
-                Some(&new_item),
-                now_ms,
-                true,
+                ItemTransition {
+                    schema: &schema,
+                    partition_id: self.default_partition_id,
+                    key: &req.key,
+                    old_item: old_item.as_ref(),
+                    old_logical_bytes: old_bytes,
+                    new_item: Some(&new_item),
+                    timestamp_ms: now_ms,
+                    emit_cdc: true,
+                },
             )?;
             Ok(returned)
         })?;
@@ -192,14 +196,16 @@ impl TableEngine {
             if old_item.is_some() {
                 apply_item_transition(
                     tx,
-                    &schema,
-                    self.default_partition_id,
-                    &req.key,
-                    old_item.as_ref(),
-                    old_bytes,
-                    None,
-                    now_ms,
-                    true,
+                    ItemTransition {
+                        schema: &schema,
+                        partition_id: self.default_partition_id,
+                        key: &req.key,
+                        old_item: old_item.as_ref(),
+                        old_logical_bytes: old_bytes,
+                        new_item: None,
+                        timestamp_ms: now_ms,
+                        emit_cdc: true,
+                    },
                 )?;
             }
             compute_put_delete_return(req.return_values, old_item.as_ref(), None)
@@ -297,28 +303,32 @@ impl TableEngine {
                         BatchWriteOp::Put(item) => {
                             apply_item_transition(
                                 tx,
-                                &schema,
-                                self.default_partition_id,
-                                &key,
-                                old_item.as_ref(),
-                                old_bytes,
-                                Some(item),
-                                now_ms,
-                                true,
+                                ItemTransition {
+                                    schema: &schema,
+                                    partition_id: self.default_partition_id,
+                                    key: &key,
+                                    old_item: old_item.as_ref(),
+                                    old_logical_bytes: old_bytes,
+                                    new_item: Some(item),
+                                    timestamp_ms: now_ms,
+                                    emit_cdc: true,
+                                },
                             )?;
                         }
                         BatchWriteOp::Delete(_) => {
                             if old_item.is_some() {
                                 apply_item_transition(
                                     tx,
-                                    &schema,
-                                    self.default_partition_id,
-                                    &key,
-                                    old_item.as_ref(),
-                                    old_bytes,
-                                    None,
-                                    now_ms,
-                                    true,
+                                    ItemTransition {
+                                        schema: &schema,
+                                        partition_id: self.default_partition_id,
+                                        key: &key,
+                                        old_item: old_item.as_ref(),
+                                        old_logical_bytes: old_bytes,
+                                        new_item: None,
+                                        timestamp_ms: now_ms,
+                                        emit_cdc: true,
+                                    },
                                 )?;
                             }
                         }

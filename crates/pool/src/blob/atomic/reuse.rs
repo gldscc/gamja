@@ -162,7 +162,6 @@ mod tests {
         let grouped_reads = store.telemetry().reads - before;
         assert_eq!(per_chunk, locations.len() as u64);
         assert!(grouped_reads < per_chunk, "{grouped_reads} >= {per_chunk}");
-        eprintln!("raw reuse verification reads: {per_chunk} -> {grouped_reads}");
         assert!(
             grouped
                 .chunks

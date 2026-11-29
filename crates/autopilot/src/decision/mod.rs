@@ -13,8 +13,9 @@ pub use dossier::{
     DossierTimelineEvent, Tier2EvidenceDossier,
 };
 pub use engine::{
-    CoalescedDecisionOutcome, DecisionEngine, DecisionEvalResult, DecisionPrescription,
-    PrescriptionStatus, VerificationCheck, VerificationOutcome,
+    CoalescedDecisionContext, CoalescedDecisionOutcome, DecisionEngine, DecisionEvalResult,
+    DecisionPrescription, EvaluateAlertContext, PrescriptionStatus, VerificationCheck,
+    VerificationOutcome,
 };
 pub use features::ClusterFeatureVector;
 pub use review::{
