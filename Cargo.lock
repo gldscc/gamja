@@ -124,6 +124,7 @@ dependencies = [
  "blake3",
  "contracts",
  "hex",
+ "model",
  "reqwest",
  "serde",
  "serde_json",

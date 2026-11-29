@@ -8,7 +8,7 @@ use contracts::{
     events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES},
     object_meta,
 };
-use model::{DatasetId, ObjectInfo, Result};
+use model::{DatasetId, ObjectInfo, Result, time::unix_now_ms};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -16,7 +16,7 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     sync::{broadcast, mpsc, watch},
@@ -462,13 +462,6 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_owned()
-}
-
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[cfg(test)]

@@ -4,7 +4,6 @@ pub use performance::Window as PerformanceWindow;
 
 use crate::model::Snapshot;
 use ::model::Result;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub trait Provider: Send + Sync + 'static {
     fn snapshot(&self) -> Result<Snapshot>;
@@ -20,10 +19,4 @@ pub trait Provider: Send + Sync + 'static {
     }
 }
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
-}
+pub use ::model::time::unix_now_ms as now_ms;

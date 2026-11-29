@@ -224,6 +224,11 @@ impl MetricsSnapshot {
 /// Non-blocking snapshot provider polled by `:9090` `/readyz` and `/metrics`.
 pub trait MetricsSource: Send + Sync {
     fn snapshot(&self) -> MetricsSnapshot;
+
+    /// Optional extra Prometheus/OpenMetrics lines appended to `/metrics` output.
+    fn extra_openmetrics(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<F> MetricsSource for F

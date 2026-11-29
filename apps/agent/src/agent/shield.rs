@@ -10,7 +10,7 @@ use contracts::{
     events::CloudEvent,
     security_shield::{RANSOMWARE_SUSPECTED_EVENT_TYPE, ShieldStatusReply},
 };
-use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result};
+use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::unix_now_ms};
 use pool::{WormLockStore, blob::NativeBlob, shield::ShieldDetector};
 use std::{
     cell::RefCell,
@@ -19,7 +19,6 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::broadcast;
 
@@ -319,13 +318,6 @@ fn estimate_compressed_bytes(raw_bytes: u64, sample: &[u8]) -> u64 {
     } else {
         (raw_bytes.saturating_mul(65)) / 100
     }
-}
-
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

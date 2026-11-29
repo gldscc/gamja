@@ -6,6 +6,7 @@ pub mod io;
 pub mod lock_order;
 mod object;
 mod publication;
+pub mod time;
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use lock_order::{
     LockDomain, OrderedMutex, OrderedMutexGuard, OrderedRwLock, OrderedRwLockReadGuard,

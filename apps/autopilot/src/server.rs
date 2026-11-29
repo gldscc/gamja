@@ -1,4 +1,4 @@
-//! Hyper HTTP/1.1 API (`:8082`) and OpenMetrics/probes (`:9090`) servers.
+//! Hyper HTTP/1.1 API (`:8082`) and `:9090` OpenMetrics/probes server.
 
 use crate::service::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest, RejectRequest,
@@ -17,14 +17,14 @@ use tokio::{
     sync::{Semaphore, watch},
     task::JoinHandle,
 };
+use transport::MetricsServerHandle;
 
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 const MAX_JSON_BODY: usize = 64 * 1024;
 const MAX_CONNS: usize = 64;
-const MAX_OPS_CONNS: usize = 16;
 
-/// Running HTTP/1.1 server handle for either `:8082` API or `:9090` probes/metrics.
+/// Running HTTP/1.1 server handle for the `:8082` API.
 pub struct AutopilotHttpServer {
     address: SocketAddr,
     stop: watch::Sender<bool>,
@@ -110,66 +110,11 @@ pub async fn start_api_server(
 }
 
 /// Start the `:9090` probes (`/livez`, `/readyz`) and OpenMetrics (`/metrics`) server.
-pub async fn start_ops_server(
+pub fn start_ops_server(
     bind: SocketAddr,
     metrics: Arc<AutopilotMetrics>,
-    drain_timeout: Duration,
-) -> Result<AutopilotHttpServer> {
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-    let address = listener
-        .local_addr()
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-    let (stop, mut stopping) = watch::channel(false);
-    let slots = Arc::new(Semaphore::new(MAX_OPS_CONNS));
-
-    let task = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = stopping.changed() => break,
-                (stream, _) = streaming::net::accept_resilient(&listener), if tasks.len() < MAX_OPS_CONNS => {
-                    let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
-                    let metrics = Arc::clone(&metrics);
-                    let mut conn_stop = stopping.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let svc = service_fn(move |req| {
-                            let metrics = Arc::clone(&metrics);
-                            async move { Ok::<_, Infallible>(handle_ops(req, &metrics)) }
-                        });
-                        let mut builder = hyper::server::conn::http1::Builder::new();
-                        builder
-                            .keep_alive(false)
-                            .max_buf_size(8 * 1024)
-                            .max_headers(32)
-                            .timer(TokioTimer::new())
-                            .header_read_timeout(Duration::from_secs(5));
-                        let conn = builder.serve_connection(TokioIo::new(stream), svc);
-                        tokio::pin!(conn);
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
-                            _ = conn.as_mut() => {}
-                            _ = conn_stop.changed() => {
-                                conn.as_mut().graceful_shutdown();
-                                let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
-                            }
-                        }
-                    });
-                }
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            }
-        }
-        while tasks.join_next().await.is_some() {}
-        Ok(())
-    });
-
-    Ok(AutopilotHttpServer {
-        address,
-        stop,
-        task,
-    })
+) -> Result<MetricsServerHandle> {
+    transport::start_metrics_server(bind, metrics)
 }
 
 struct ApiState {
@@ -259,38 +204,6 @@ impl ApiState {
             }
             _ => Err(Error::NotFound),
         }
-    }
-}
-
-fn handle_ops(req: Request<Incoming>, metrics: &AutopilotMetrics) -> Response<BoxBody> {
-    if !matches!(*req.method(), Method::GET | Method::HEAD) {
-        return boxed_plain(
-            405,
-            "text/plain; charset=utf-8",
-            "method not allowed\n",
-            false,
-        );
-    }
-    let is_head = *req.method() == Method::HEAD;
-    match req.uri().path() {
-        "/livez" => boxed_plain(200, "text/plain; charset=utf-8", "alive\n", is_head),
-        "/readyz" => {
-            if metrics.is_ready() {
-                boxed_plain(200, "text/plain; charset=utf-8", "ready\n", is_head)
-            } else {
-                boxed_plain(503, "text/plain; charset=utf-8", "not ready\n", is_head)
-            }
-        }
-        "/metrics" => {
-            let rendered = metrics.render_openmetrics();
-            boxed_plain(
-                200,
-                "text/plain; version=0.0.4; charset=utf-8",
-                &rendered,
-                is_head,
-            )
-        }
-        _ => boxed_plain(404, "text/plain; charset=utf-8", "not found\n", is_head),
     }
 }
 

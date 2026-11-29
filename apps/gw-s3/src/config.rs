@@ -6,12 +6,10 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::Read,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    time::Duration,
 };
-use transport::{BootstrapConfig, BootstrapMode, pki::DEFAULT_RENEW_BEFORE_SECS};
-use zeroize::Zeroizing;
+use transport::BootstrapConfig;
 
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
 
@@ -23,9 +21,6 @@ fn default_metrics_bind() -> Option<SocketAddr> {
 }
 fn default_work_dir() -> PathBuf {
     std::env::temp_dir().join("gamja-gw-s3-spool")
-}
-fn default_public_origin() -> String {
-    "https://gamja.local".to_owned()
 }
 const fn default_connections() -> usize {
     64
@@ -81,94 +76,11 @@ pub struct StaticCredential {
 }
 
 /// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct BootstrapSettings {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub controller_seeds: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub join_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pki_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token_file: Option<PathBuf>,
-}
+pub type BootstrapSettings = transport::BootstrapSettings;
 
 /// Minimal authority settings so `gamja-gw-s3` can verify STS/OIDC/local-admin credentials
 /// stored in `gamja-agent`'s shared `identity` namespace.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthSettings {
-    #[serde(default = "default_public_origin")]
-    pub public_origin: String,
-    #[serde(default)]
-    pub allow_insecure_loopback: bool,
-    #[serde(default)]
-    pub trusted_proxy_ips: Vec<IpAddr>,
-    #[serde(default)]
-    pub trusted_proxy_cidrs: Vec<String>,
-    #[serde(default)]
-    pub rbac: Option<auth::rbac::Settings>,
-    #[serde(default)]
-    pub mapping_files: Vec<PathBuf>,
-}
-
-impl Default for AuthSettings {
-    fn default() -> Self {
-        Self {
-            public_origin: default_public_origin(),
-            allow_insecure_loopback: false,
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
-            rbac: None,
-            mapping_files: Vec::new(),
-        }
-    }
-}
-
-impl AuthSettings {
-    pub fn build(&self) -> Result<auth::Config> {
-        let mut cfg = auth::Config::new(&self.public_origin)?;
-        cfg.allow_insecure_loopback = self.allow_insecure_loopback;
-        cfg.trusted_proxy_ips = self.trusted_proxy_ips.clone();
-        cfg.trusted_proxy_cidrs = self
-            .trusted_proxy_cidrs
-            .iter()
-            .map(|c| {
-                c.parse()
-                    .map_err(|_| Error::InvalidArgument("invalid trusted proxy CIDR"))
-            })
-            .collect::<Result<_>>()?;
-        cfg.rbac = self
-            .rbac
-            .as_ref()
-            .map(|s| auth::rbac::Policy::new(s.clone()))
-            .transpose()?
-            .map(std::sync::Arc::new);
-        for path in &self.mapping_files {
-            let mut bytes = Vec::new();
-            File::open(path)?
-                .take(60 * 1024 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > 60 * 1024 {
-                return Err(Error::InvalidArgument("identity mapping exceeds 60 KiB"));
-            }
-            let mapping: auth::Mapping = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid identity mapping JSON"))?;
-            cfg.initial_mappings.push(mapping);
-        }
-        cfg.validate()?;
-        Ok(cfg)
-    }
-}
+pub type AuthSettings = auth::OriginAuthFileSettings;
 
 /// Top-level configuration for `gamja-gw-s3`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -378,64 +290,18 @@ impl S3GatewayConfig {
         if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
         {
             let boot = BootstrapConfig::from_env_with(&get)?;
-            self.bootstrap = Some(from_bootstrap_config(boot));
+            self.bootstrap = Some(BootstrapSettings::from(boot));
         }
         Ok(())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        let Some(boot) = &self.bootstrap else {
-            return BootstrapConfig::from_env();
-        };
-        match (!boot.controller_seeds.is_empty(), boot.agent_addr.clone()) {
-            (true, Some(_)) => Err(Error::InvalidArgument(
-                "controller_seeds and agent_addr are mutually exclusive",
-            )),
-            (false, None) => Err(Error::InvalidArgument(
-                "must configure either GAMJA_CONTROLLER or GAMJA_AGENT",
-            )),
-            (true, None) => Ok(BootstrapConfig {
-                mode: BootstrapMode::Cluster {
-                    controller_seeds: boot.controller_seeds.clone(),
-                    join_token: boot.join_token.as_ref().map(|t| Zeroizing::new(t.clone())),
-                    pki_dir: boot
-                        .pki_dir
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(transport::DEFAULT_PKI_DIR)),
-                    node_id: boot
-                        .node_id
-                        .clone()
-                        .unwrap_or_else(|| "gamja-gw-s3".to_owned()),
-                    dns_names: Vec::new(),
-                    ip_addrs: Vec::new(),
-                    renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
-                    discover_wait_ms: 10_000,
-                    background_poll_interval: Duration::from_secs(5),
-                },
-            }),
-            (false, Some(agent_addr)) => {
-                let _ = transport::bootstrap::parse_direct_agent_endpoint(&agent_addr)?;
-                let bearer_token = if let Some(tok) = &boot.agent_token {
-                    Some(Zeroizing::new(tok.clone()))
-                } else if let Some(file) = &boot.agent_token_file {
-                    Some(Zeroizing::new(transport::control::read_token(file)?))
-                } else {
-                    None
-                };
-                Ok(BootstrapConfig {
-                    mode: BootstrapMode::DirectAgent {
-                        agent_addr,
-                        tls_dir: boot.tls_dir.clone(),
-                        bearer_token,
-                    },
-                })
-            }
-        }
+        BootstrapSettings::resolve(self.bootstrap.as_ref(), "gamja-gw-s3")
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.use_identity_authority {
-            self.auth.build()?;
+            self.auth.to_auth_config()?;
         }
         if !self.use_identity_authority && self.static_credentials.is_empty() {
             return Err(Error::InvalidArgument(
@@ -482,41 +348,6 @@ impl S3GatewayConfig {
             let _ = self.build_bootstrap_config()?;
         }
         Ok(())
-    }
-}
-
-fn from_bootstrap_config(boot: BootstrapConfig) -> BootstrapSettings {
-    match boot.mode {
-        BootstrapMode::Cluster {
-            controller_seeds,
-            join_token,
-            pki_dir,
-            node_id,
-            ..
-        } => BootstrapSettings {
-            controller_seeds,
-            join_token: join_token.map(|t| t.to_string()),
-            pki_dir: Some(pki_dir),
-            node_id: Some(node_id),
-            agent_addr: None,
-            tls_dir: None,
-            agent_token: None,
-            agent_token_file: None,
-        },
-        BootstrapMode::DirectAgent {
-            agent_addr,
-            tls_dir,
-            bearer_token,
-        } => BootstrapSettings {
-            controller_seeds: Vec::new(),
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent_addr),
-            tls_dir,
-            agent_token: bearer_token.map(|t| t.to_string()),
-            agent_token_file: None,
-        },
     }
 }
 

@@ -9,7 +9,7 @@ use contracts::table::{
     PrepareTransactReq, TableId, TableKey, TablePort, TableSchema, TransactId, TransactWriteAction,
     TransactWriteReq, TransactWriteResp,
 };
-use model::Result;
+use model::{Result, time::unix_now_ms};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -17,7 +17,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_TOKEN_CACHE: usize = 4096;
@@ -456,12 +455,6 @@ fn request_digest(req: &TransactWriteReq) -> std::result::Result<[u8; 32], Dynam
     let bytes = serde_json::to_vec(req)
         .map_err(|e| DynamoError::validation(format!("invalid transaction payload: {e}")))?;
     Ok(Sha256::digest(&bytes).into())
-}
-
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 pub fn prepare_result_check(res: Result<()>) -> Result<()> {

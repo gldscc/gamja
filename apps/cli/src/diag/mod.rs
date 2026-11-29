@@ -25,7 +25,6 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -444,9 +443,4 @@ fn detect_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
-pub(super) fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+pub(super) use model::time::unix_now_ms;

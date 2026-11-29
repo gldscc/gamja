@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::Read,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -30,9 +30,6 @@ fn default_work_dir() -> PathBuf {
 }
 fn default_region() -> String {
     "us-east-1".to_owned()
-}
-fn default_public_origin() -> String {
-    "https://gamja.local".to_owned()
 }
 const fn default_connections() -> usize {
     64
@@ -85,71 +82,7 @@ pub struct StaticTableCredential {
 }
 
 /// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthSettings {
-    #[serde(default = "default_public_origin")]
-    pub public_origin: String,
-    #[serde(default)]
-    pub allow_insecure_loopback: bool,
-    #[serde(default)]
-    pub trusted_proxy_ips: Vec<IpAddr>,
-    #[serde(default)]
-    pub trusted_proxy_cidrs: Vec<String>,
-    #[serde(default)]
-    pub rbac: Option<auth::rbac::Settings>,
-    #[serde(default)]
-    pub mapping_files: Vec<PathBuf>,
-}
-
-impl Default for AuthSettings {
-    fn default() -> Self {
-        Self {
-            public_origin: default_public_origin(),
-            allow_insecure_loopback: false,
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
-            rbac: None,
-            mapping_files: Vec::new(),
-        }
-    }
-}
-
-impl AuthSettings {
-    pub fn build(&self) -> Result<auth::Config> {
-        let mut cfg = auth::Config::new(&self.public_origin)?;
-        cfg.allow_insecure_loopback = self.allow_insecure_loopback;
-        cfg.trusted_proxy_ips = self.trusted_proxy_ips.clone();
-        cfg.trusted_proxy_cidrs = self
-            .trusted_proxy_cidrs
-            .iter()
-            .map(|c| {
-                c.parse()
-                    .map_err(|_| Error::InvalidArgument("invalid trusted proxy CIDR"))
-            })
-            .collect::<Result<_>>()?;
-        cfg.rbac = self
-            .rbac
-            .as_ref()
-            .map(|s| auth::rbac::Policy::new(s.clone()))
-            .transpose()?
-            .map(std::sync::Arc::new);
-        for path in &self.mapping_files {
-            let mut bytes = Vec::new();
-            File::open(path)?
-                .take(60 * 1024 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > 60 * 1024 {
-                return Err(Error::InvalidArgument("identity mapping exceeds 60 KiB"));
-            }
-            let mapping: auth::Mapping = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid identity mapping JSON"))?;
-            cfg.initial_mappings.push(mapping);
-        }
-        cfg.validate()?;
-        Ok(cfg)
-    }
-}
+pub type AuthSettings = auth::OriginAuthFileSettings;
 
 /// Top-level configuration for `gamja-gw-table`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -362,7 +295,7 @@ impl TableGatewayConfig {
             return Err(Error::InvalidArgument("invalid AWS region"));
         }
         if self.use_identity_authority {
-            self.auth.build()?;
+            self.auth.to_auth_config()?;
         }
         if self.require_sigv4 && !self.use_identity_authority && self.static_credentials.is_empty()
         {

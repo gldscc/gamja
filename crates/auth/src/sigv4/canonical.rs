@@ -4,7 +4,6 @@ use super::{
 };
 use http::HeaderMap;
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) struct ParsedAuth<'a> {
     pub access_key: &'a str,
@@ -379,8 +378,4 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-pub(super) fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
+pub(super) use model::time::unix_now_secs;

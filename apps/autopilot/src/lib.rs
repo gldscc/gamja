@@ -26,7 +26,8 @@ pub use subscriber::EventSubscriberHandle;
 use model::{Error, Result};
 use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use transport::{
-    BootstrapHandle, ControllerClient, GatewayCliSpec, GatewayConfig, GatewayRuntime, bootstrap,
+    BootstrapHandle, ControllerClient, GatewayCliSpec, GatewayConfig, GatewayRuntime,
+    MetricsServerHandle, bootstrap,
 };
 
 const USAGE: &str = "Usage:
@@ -85,7 +86,7 @@ pub struct AutopilotNode {
     metrics_addr: Option<SocketAddr>,
     service: Arc<AutopilotService>,
     api_server: Option<AutopilotHttpServer>,
-    ops_server: Option<AutopilotHttpServer>,
+    ops_server: Option<MetricsServerHandle>,
     subscriber: Option<EventSubscriberHandle>,
     bootstrap: Option<BootstrapHandle>,
 }
@@ -160,8 +161,8 @@ impl AutopilotNode {
         let http_addr = api_server.local_addr();
 
         let (ops_server, metrics_addr) = if let Some(bind) = config.metrics_addr {
-            let srv = start_ops_server(bind, Arc::clone(service.metrics()), drain_timeout).await?;
-            let addr = srv.local_addr();
+            let srv = start_ops_server(bind, Arc::clone(service.metrics()))?;
+            let addr = srv.address();
             (Some(srv), Some(addr))
         } else {
             (None, None)
@@ -205,15 +206,12 @@ impl AutopilotNode {
         {
             first_err = Some(e);
         }
-        if let Some(ops) = self.ops_server.take()
-            && let Err(e) = ops.shutdown().await
-            && first_err.is_none()
-        {
-            first_err = Some(e);
-        }
-        if let Some(boot) = self.bootstrap.take() {
-            let _ = tokio::task::spawn_blocking(move || boot.shutdown()).await;
-        }
+        transport::shutdown_bootstrap_and_metrics_async(
+            self.bootstrap.take(),
+            self.ops_server.take(),
+            &mut first_err,
+        )
+        .await;
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),

@@ -8,6 +8,7 @@ publish = false
 blake3 = "1.8.7"
 contracts = { path = "../contracts" }
 hex = "0.4"
+model = { path = "../model" }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

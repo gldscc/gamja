@@ -12,13 +12,10 @@ use contracts::auto_rag::{
     CreateAutoRagPolicyReq, DEFAULT_AUTO_RAG_CHUNK_OVERLAP, DEFAULT_AUTO_RAG_CHUNK_TOKENS,
     DEFAULT_AUTO_RAG_MAX_OBJECT_BYTES, EmbedEndpointConfig, MAX_AUTO_RAG_ID_BYTES,
 };
-use model::{Error, Result};
+use model::{Error, Result, time::unix_now_ms};
 use serde::Deserialize;
 use serde_json::json;
-use std::{
-    ffi::OsString,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{ffi::OsString, time::Duration};
 use volume::{Snapshot, Store, extent::ExtentRef, tree::MAX_SCAN};
 
 const POLICY_PREFIX: &[u8] = b"\x82rag_policy/";
@@ -369,13 +366,6 @@ fn validate_policy_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 fn policy_key(policy_id: &str) -> Vec<u8> {
     [POLICY_PREFIX, policy_id.as_bytes()].concat()
 }
@@ -432,7 +422,7 @@ fn read_tagged_dlq(snap: &Snapshot, raw: &[u8]) -> Result<AutoRagDlqEntry> {
 }
 
 fn local_upsert_policy(store: &Store, req: CreateAutoRagPolicyReq) -> Result<AutoRagStatusReply> {
-    let policy = req.into_policy(now_ms())?;
+    let policy = req.into_policy(unix_now_ms())?;
     let p_key = policy_key(&policy.policy_id);
     let s_key = stats_key(&policy.policy_id);
     let p_bytes = serde_json::to_vec(&policy).map_err(|e| Error::Backend(Box::new(e)))?;

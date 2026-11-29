@@ -25,7 +25,6 @@ use probe::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
-    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use volume::Store;
 
@@ -36,48 +35,7 @@ const MAX_ORPHAN_DELETE_GRACE_MS: u64 = 86_400_000;
 /// Default grace window before deleting relocated obsolete shards (`5 minutes = 300_000 ms`).
 pub const DEFAULT_ORPHAN_DELETE_GRACE_MS: u64 = 300_000;
 
-/// Injectable monotonic millisecond clock enabling deterministic grace-window and
-/// token-bucket tests without wall-clock sleeps.
-pub trait Clock: Send + Sync {
-    fn now_ms(&self) -> u64;
-}
-
-/// Production monotonic clock anchored to Unix epoch milliseconds at startup.
-///
-/// Advances strictly monotonically via [`Instant::elapsed`] (immune to NTP backward steps)
-/// while remaining comparable to persisted `PendingShardDelete` timestamps and local shard
-/// file modification times across process restarts.
-pub struct SystemClock {
-    base_unix_ms: u64,
-    origin: Instant,
-}
-
-impl SystemClock {
-    pub fn new() -> Self {
-        let base_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        Self {
-            base_unix_ms,
-            origin: Instant::now(),
-        }
-    }
-}
-
-impl Default for SystemClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        let elapsed = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.base_unix_ms.saturating_add(elapsed)
-    }
-}
+pub use model::time::{Clock, SystemClock};
 
 /// Current cluster placement inventory and reachable [`ShardStore`] endpoints for a sweep.
 #[derive(Clone)]
@@ -123,7 +81,7 @@ impl SelfHealer {
     }
 
     pub fn with_system_clock(store: Arc<Store>, policy: ReconcilePolicy) -> Result<Self> {
-        Self::new(store, policy, Arc::new(SystemClock::new()))
+        Self::new(store, policy, Arc::new(SystemClock))
     }
 
     /// Configure the grace window (in milliseconds) before relocated obsolete shards become

@@ -2,7 +2,7 @@
 
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::ops::{IlmAction, IlmPolicy, IlmRule, SnapshotSchedule, TenantQuota};
-use model::{Error, Result};
+use model::{Error, Result, time::unix_now_ms};
 use pool::{
     BackupObjectInput, IncrementalBackupEngine, PitrTarget, backup::DEFAULT_BACKUP_BLOCK_SIZE,
 };
@@ -11,7 +11,6 @@ use std::{
     ffi::OsString,
     fs,
     path::{Component, Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const BACKUP_USAGE: &str = "Usage:
@@ -409,13 +408,6 @@ fn sanitize_relative_path(key: &str) -> Result<PathBuf> {
         return Err(Error::InvalidArgument("empty restored object key"));
     }
     Ok(clean)
-}
-
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[cfg(test)]

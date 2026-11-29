@@ -53,13 +53,6 @@ impl AutopilotMetrics {
     pub fn render_openmetrics(&self) -> String {
         let mut out = String::with_capacity(1024);
         let ready = u8::from(self.is_ready());
-        let llm_enabled = u8::from(self.llm_enabled.load(Ordering::Acquire));
-        let tickets = self.tickets_total.load(Ordering::Relaxed);
-        let coalesced = self.incidents_coalesced_total.load(Ordering::Relaxed);
-        let pending = self.approvals_pending.load(Ordering::Relaxed);
-        let asks = self.ask_total.load(Ordering::Relaxed);
-        let sub_events = self.subscriber_events_total.load(Ordering::Relaxed);
-        let chain_valid = u8::from(self.audit_chain_valid.load(Ordering::Acquire));
 
         let _ = writeln!(
             out,
@@ -67,6 +60,18 @@ impl AutopilotMetrics {
         );
         let _ = writeln!(out, "# TYPE gamja_node_ready gauge");
         let _ = writeln!(out, "gamja_node_ready {ready}");
+        self.append_autopilot_series(&mut out);
+        out
+    }
+
+    fn append_autopilot_series(&self, out: &mut String) {
+        let llm_enabled = u8::from(self.llm_enabled.load(Ordering::Acquire));
+        let tickets = self.tickets_total.load(Ordering::Relaxed);
+        let coalesced = self.incidents_coalesced_total.load(Ordering::Relaxed);
+        let pending = self.approvals_pending.load(Ordering::Relaxed);
+        let asks = self.ask_total.load(Ordering::Relaxed);
+        let sub_events = self.subscriber_events_total.load(Ordering::Relaxed);
+        let chain_valid = u8::from(self.audit_chain_valid.load(Ordering::Acquire));
 
         let _ = writeln!(
             out,
@@ -122,7 +127,21 @@ impl AutopilotMetrics {
         );
         let _ = writeln!(out, "# TYPE gamja_autopilot_audit_chain_valid gauge");
         let _ = writeln!(out, "gamja_autopilot_audit_chain_valid {chain_valid}");
-        out
+    }
+}
+
+impl transport::MetricsSource for AutopilotMetrics {
+    fn snapshot(&self) -> transport::MetricsSnapshot {
+        transport::MetricsSnapshot {
+            ready: self.is_ready(),
+            ..Default::default()
+        }
+    }
+
+    fn extra_openmetrics(&self) -> Option<String> {
+        let mut out = String::with_capacity(1024);
+        self.append_autopilot_series(&mut out);
+        Some(out)
     }
 }
 

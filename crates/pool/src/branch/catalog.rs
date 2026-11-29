@@ -9,12 +9,9 @@ use contracts::branch::{
     AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, BranchStatus,
     CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
 };
-use model::{Error, Result};
+use model::{Error, Result, time::unix_now_ms};
 use serde::{Deserialize, Serialize};
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 use volume::{Snapshot, Store, Transaction};
 
 pub(super) const WRITE_WAIT: Duration = Duration::from_secs(2);
@@ -60,7 +57,7 @@ impl BranchStore {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
-            clock_ms: Arc::new(system_now_ms),
+            clock_ms: Arc::new(unix_now_ms),
         }
     }
 
@@ -522,11 +519,4 @@ fn validate_parent_chain_in_tx(
     Err(Error::InvalidArgument(
         "branch parent chain exceeds maximum nesting depth",
     ))
-}
-
-fn system_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }

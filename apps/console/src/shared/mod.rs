@@ -10,23 +10,8 @@ pub(crate) mod state_store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use model::time::{unix_now_ms as now_ms, unix_now_secs as now_secs};
 use model::{Error, Result};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-pub(crate) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
-}
 
 pub(crate) fn validate_segment(val: &str, msg: &'static str) -> Result<()> {
     if val.is_empty()
