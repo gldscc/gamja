@@ -102,7 +102,7 @@ pub(crate) enum RpcResponseBody {
         pos: usize,
     },
     Stream {
-        rx: std::sync::mpsc::Receiver<Result<Bytes>>,
+        rx: tokio::sync::mpsc::Receiver<Result<Bytes>>,
         current: Bytes,
         pos: usize,
         ended: bool,
@@ -110,12 +110,40 @@ pub(crate) enum RpcResponseBody {
 }
 
 impl RpcResponseBody {
-    pub(crate) fn stream(rx: std::sync::mpsc::Receiver<Result<Bytes>>) -> Self {
+    pub(crate) fn stream(rx: tokio::sync::mpsc::Receiver<Result<Bytes>>) -> Self {
         Self::Stream {
             rx,
             current: Bytes::new(),
             pos: 0,
             ended: false,
+        }
+    }
+}
+
+fn recv_stream_chunk(
+    rx: &mut tokio::sync::mpsc::Receiver<Result<Bytes>>,
+) -> io::Result<Option<Result<Bytes>>> {
+    match tokio::runtime::Handle::try_current() {
+        Err(_) => Ok(rx.blocking_recv()),
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| rx.blocking_recv()))
+        }
+        Ok(_) => {
+            // `blocking_recv` and `block_in_place` panic inside a `CurrentThread` runtime.
+            // Poll briefly when the producer runs on `RPC_RUNTIME`, otherwise return a clean I/O error.
+            for _ in 0..100 {
+                match rx.try_recv() {
+                    Ok(item) => return Ok(Some(item)),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(None),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cannot block on streaming RPC response from a current-thread Tokio runtime",
+            ))
         }
     }
 }
@@ -142,16 +170,16 @@ impl Read for RpcResponseBody {
                 ended,
             } => {
                 while *pos >= current.len() && !*ended {
-                    match rx.recv() {
-                        Ok(Ok(next)) => {
+                    match recv_stream_chunk(rx)? {
+                        Some(Ok(next)) => {
                             *current = next;
                             *pos = 0;
                         }
-                        Ok(Err(err)) => {
+                        Some(Err(err)) => {
                             *ended = true;
                             return Err(io::Error::other(err.to_string()));
                         }
-                        Err(_) => {
+                        None => {
                             *ended = true;
                             return Ok(0);
                         }

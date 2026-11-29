@@ -106,11 +106,18 @@ pub fn tier_for_opcode(op: u8) -> QosTier {
     }
 }
 
+/// Maximum buffered frames per non-critical QoS data tier (`P1`, `P2`) before shedding load.
+/// `P0` frames (`FLAG_CREDIT`, quorum consensus, fencing) bypass this cap so control traffic
+/// is never dropped under data-plane saturation.
+pub const MAX_QOS_DATA_QUEUE_LEN: usize = 4096;
+
 /// Strict 3-tier priority queue (`P0 > P1 > P2`) feeding a multiplexed connection writer.
 pub struct QosScheduler<T> {
     queues: Mutex<[VecDeque<T>; 3]>,
     closed: AtomicBool,
     notify: Notify,
+    p0_notify: Notify,
+    close_notify: Notify,
 }
 
 impl<T> Default for QosScheduler<T> {
@@ -125,6 +132,8 @@ impl<T> QosScheduler<T> {
             queues: Mutex::new([VecDeque::new(), VecDeque::new(), VecDeque::new()]),
             closed: AtomicBool::new(false),
             notify: Notify::new(),
+            p0_notify: Notify::new(),
+            close_notify: Notify::new(),
         }
     }
 
@@ -137,10 +146,32 @@ impl<T> QosScheduler<T> {
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
             }
+            if matches!(tier, QosTier::P1 | QosTier::P2)
+                && queues[tier as usize].len() >= MAX_QOS_DATA_QUEUE_LEN
+            {
+                return Err(Error::ResourceExhausted(format!(
+                    "GJRPC01 {tier:?} send queue exhausted"
+                )));
+            }
             queues[tier as usize].push_back(item);
+        }
+        if tier == QosTier::P0 {
+            self.p0_notify.notify_one();
         }
         self.notify.notify_one();
         Ok(())
+    }
+
+    /// Re-insert an un-coalesced or preempted frame at the front of its tier queue.
+    pub fn push_front(&self, tier: QosTier, item: T) {
+        {
+            let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+            queues[tier as usize].push_front(item);
+        }
+        if tier == QosTier::P0 {
+            self.p0_notify.notify_one();
+        }
+        self.notify.notify_one();
     }
 
     pub fn try_pop(&self) -> Option<T> {
@@ -153,9 +184,20 @@ impl<T> QosScheduler<T> {
         None
     }
 
+    pub fn try_pop_p0(&self) -> Option<T> {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues[QosTier::P0 as usize].pop_front()
+    }
+
+    pub fn p0_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.p0_notify.notified()
+    }
+
     pub async fn pop_async(&self) -> Option<T> {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(item) = self.try_pop() {
                 return Some(item);
             }
@@ -166,9 +208,24 @@ impl<T> QosScheduler<T> {
         }
     }
 
+    pub async fn closed(&self) {
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+            self.p0_notify.notify_waiters();
+            self.close_notify.notify_waiters();
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -284,6 +341,8 @@ impl CreditGate {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.recv_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             match self.try_reserve(bytes) {
                 Ok(lease) => return Ok(lease),
                 Err(Error::ResourceExhausted(_))
@@ -306,26 +365,44 @@ impl CreditGate {
         }
     }
 
+    /// Non-blocking attempt to deduct `bytes` from the peer's advertised send credit window.
+    pub fn try_consume_send_credit(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let charge = bytes.min(self.max_window_bytes);
+        let mut cur = self.send_window_bytes.load(Ordering::Acquire);
+        while cur >= charge {
+            match self.send_window_bytes.compare_exchange_weak(
+                cur,
+                cur - charge,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+
+    pub fn send_credit_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.send_notify.notified()
+    }
+
     /// Consume `bytes` from the peer's advertised send credit window (backpressure when 0).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn consume_send_credit(&self, bytes: usize, timeout: Duration) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
-        let charge = bytes.min(self.max_window_bytes);
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.send_notify.notified();
-            let mut cur = self.send_window_bytes.load(Ordering::Acquire);
-            while cur >= charge {
-                match self.send_window_bytes.compare_exchange_weak(
-                    cur,
-                    cur - charge,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return Ok(()),
-                    Err(actual) => cur = actual,
-                }
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.try_consume_send_credit(bytes) {
+                return Ok(());
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return Err(Error::OutcomeUnknown(
@@ -510,5 +587,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         gate.grant_send_credit(1);
         sender.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn qos_scheduler_bounds_data_queues_and_preserves_p0_and_push_front() {
+        let sched = QosScheduler::new();
+        for i in 0..MAX_QOS_DATA_QUEUE_LEN {
+            sched.push(QosTier::P1, i).unwrap();
+            sched.push(QosTier::P2, i).unwrap();
+        }
+        assert!(matches!(
+            sched.push(QosTier::P1, 9999),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            sched.push(QosTier::P2, 9999),
+            Err(Error::ResourceExhausted(_))
+        ));
+        // P0 must still accept critical control/credit/fence frames even when P1 & P2 are saturated.
+        for i in 0..16 {
+            sched.push(QosTier::P0, i).unwrap();
+        }
+        assert_eq!(sched.try_pop_p0(), Some(0));
+        sched.push_front(QosTier::P0, 42);
+        assert_eq!(sched.try_pop_p0(), Some(42));
+        sched.push_front(QosTier::P1, 777_777);
+        while sched.try_pop_p0().is_some() {}
+        assert_eq!(sched.try_pop(), Some(777_777));
+    }
+
+    #[test]
+    fn credit_gate_try_consume_send_credit_is_nonblocking() {
+        let gate = CreditGate::new(8192, None);
+        assert!(gate.try_consume_send_credit(0));
+        assert!(gate.try_consume_send_credit(4096));
+        assert_eq!(gate.send_window_bytes(), 4096);
+        assert!(!gate.try_consume_send_credit(8192));
+        assert_eq!(gate.send_window_bytes(), 4096);
+        assert!(gate.try_consume_send_credit(4096));
+        assert_eq!(gate.send_window_bytes(), 0);
+        assert!(!gate.try_consume_send_credit(1));
     }
 }

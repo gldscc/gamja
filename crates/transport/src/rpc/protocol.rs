@@ -284,7 +284,7 @@ pub(crate) async fn emit_inline_request<S: FrameEmit>(
 pub(crate) enum ResponseOpen {
     Buffered(RpcResponse),
     Streaming {
-        tx: std::sync::mpsc::SyncSender<Result<Bytes>>,
+        tx: mpsc::Sender<Result<Bytes>>,
         response: RpcResponse,
     },
 }
@@ -310,8 +310,8 @@ pub(crate) fn open_response_stream(
         )));
     }
 
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
-    if !first_body.is_empty() && tx.send(Ok(first_body)).is_err() {
+    let (tx, rx) = mpsc::channel::<Result<Bytes>>(4);
+    if !first_body.is_empty() && tx.try_send(Ok(first_body)).is_err() {
         return Err(Error::OutcomeUnknown("RPC response receiver closed".into()));
     }
     Ok(ResponseOpen::Streaming {
@@ -326,18 +326,18 @@ pub(crate) fn open_response_stream(
 
 /// Forward a subsequent response frame to the streaming [`RpcResponseBody`] channel.
 /// Returns `true` when the stream has terminated (either cleanly on FIN or due to error/close).
-pub(crate) fn forward_response_frame(
-    tx: &std::sync::mpsc::SyncSender<Result<Bytes>>,
+pub(crate) async fn forward_response_frame(
+    tx: &mpsc::Sender<Result<Bytes>>,
     frame_hdr: &FrameHeader,
     data: Bytes,
     expected_stream: u32,
     mismatch_msg: &'static str,
 ) -> bool {
     if !frame_hdr.is_response() || frame_hdr.stream_id != expected_stream {
-        let _ = tx.send(Err(Error::Corruption(mismatch_msg.into())));
+        let _ = tx.send(Err(Error::Corruption(mismatch_msg.into()))).await;
         return true;
     }
-    if !data.is_empty() && tx.send(Ok(data)).is_err() {
+    if !data.is_empty() && tx.send(Ok(data)).await.is_err() {
         return true;
     }
     frame_hdr.is_fin()

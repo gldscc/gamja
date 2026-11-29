@@ -501,12 +501,14 @@ async fn read_quic_response(
                                 data,
                                 expected_stream,
                                 "mismatched GJRPC01 QUIC response frame",
-                            ) {
+                            )
+                            .await
+                            {
                                 return;
                             }
                         }
                         Err(err) => {
-                            let _ = tx.send(Err(err));
+                            let _ = tx.send(Err(err)).await;
                             return;
                         }
                     }
