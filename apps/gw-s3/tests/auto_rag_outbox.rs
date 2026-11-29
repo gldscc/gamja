@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 use bytes::Bytes;
 use contracts::{
     ObjectPublication, ObjectService, StateMutation, StatePage, StateStore, StateValue,

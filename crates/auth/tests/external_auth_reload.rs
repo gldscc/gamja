@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use auth::{
     Authority, Config, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_metadata_xml,
 };

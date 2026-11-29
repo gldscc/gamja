@@ -278,9 +278,11 @@ impl ProxyTransport {
             Ok(Ok(resp)) => resp,
             Ok(Err(_)) if reused => {
                 drop(sender);
+                let Some(retry) = retry_req else {
+                    return Err(HttpProxyFailure::Unavailable("authority proxy error"));
+                };
                 let (mut fresh_sender, fresh_addr) =
                     connect_buffered_tcp(&addrs, effective_connect_timeout).await?;
-                let retry = retry_req.expect("reused connection always clones retry request");
                 let resp = tokio::time::timeout(request_timeout, fresh_sender.send_request(retry))
                     .await
                     .map_err(|_| HttpProxyFailure::Timeout("authority request timed out"))?

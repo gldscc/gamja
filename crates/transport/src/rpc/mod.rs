@@ -52,6 +52,8 @@ where
 {
     let rt = rpc_runtime()?;
     if tokio::runtime::Handle::try_current().is_ok() {
+        // Sync-to-async bridge onto dedicated RPC_RUNTIME when invoked from sync traits.
+        #[allow(clippy::disallowed_methods)]
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         rt.spawn(async move {
             let _ = tx.send(fut.await);
@@ -136,6 +138,8 @@ fn recv_stream_chunk(
                     Ok(item) => return Ok(Some(item)),
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(None),
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        // Brief OS-thread poll when CurrentThread runtime cannot block_in_place.
+                        #[allow(clippy::disallowed_methods)]
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -392,6 +396,8 @@ impl RpcClient {
             }
             RpcRequestBody::Reader(reader) => {
                 let rt = rpc_runtime()?;
+                // Sync `&mut dyn Read` caller-thread bridge into RPC_RUNTIME.
+                #[allow(clippy::disallowed_methods)]
                 let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
                 let (tokio_tx, tokio_rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
                 let qos = qos::tier_for_route(path);
@@ -405,6 +411,8 @@ impl RpcClient {
                     }
                 });
 
+                // Sync completion rendez-vous with RPC_RUNTIME task.
+                #[allow(clippy::disallowed_methods)]
                 let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<RpcResponse>>(1);
                 rt.spawn(async move {
                     let res = match session {

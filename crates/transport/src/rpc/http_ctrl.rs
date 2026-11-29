@@ -308,6 +308,7 @@ async fn connect_tcp_async(origin: &str, host: &str, port: u16) -> Result<TcpStr
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, unix_now_secs};

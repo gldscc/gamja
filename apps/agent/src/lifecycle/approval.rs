@@ -245,8 +245,12 @@ fn checkpoint_loop(
                         if stopping_retries > MAX_STOPPING_CONTENTION_RETRIES {
                             break;
                         }
+                        // Dedicated OS-thread background journal checkpoint backoff.
+                        #[allow(clippy::disallowed_methods)]
                         thread::sleep(Duration::from_millis(1));
                     } else {
+                        // Dedicated OS-thread background journal checkpoint backoff.
+                        #[allow(clippy::disallowed_methods)]
                         thread::sleep(Duration::from_millis(2));
                     }
                     continue;
@@ -254,6 +258,8 @@ fn checkpoint_loop(
                 Err(Error::ResourceExhausted(_))
                     if !stopping && runtime.require_healthy().is_ok() =>
                 {
+                    // Dedicated OS-thread background journal checkpoint backoff.
+                    #[allow(clippy::disallowed_methods)]
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }

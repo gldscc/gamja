@@ -63,6 +63,8 @@ where
     match tokio::runtime::Handle::try_current() {
         Err(_) => rt.block_on(fut),
         Ok(handle) => {
+            // Sync bridge from caller thread to the dedicated embedder Tokio runtime.
+            #[allow(clippy::disallowed_methods)]
             let (tx, rx) = mpsc::sync_channel(1);
             rt.spawn(async move {
                 let _ = tx.send(fut.await);

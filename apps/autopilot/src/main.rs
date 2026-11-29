@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use std::{env, ffi::OsString, process::ExitCode};
 
 fn main() -> ExitCode {

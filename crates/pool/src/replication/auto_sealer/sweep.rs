@@ -245,6 +245,8 @@ impl AutoSealer {
                 }
             };
             if wait_ms > 0 {
+                // Sync auto-sealer rate-limiter sleep inside dedicated pool sweep thread.
+                #[allow(clippy::disallowed_methods)]
                 thread::sleep(Duration::from_millis(wait_ms));
             }
         }

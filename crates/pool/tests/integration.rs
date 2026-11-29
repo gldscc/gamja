@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 #[path = "integration/atomic_overwrite.rs"]
 mod atomic_overwrite;
 #[path = "integration/clone_objects.rs"]

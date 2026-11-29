@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 use contracts::{
     ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
     agent::{

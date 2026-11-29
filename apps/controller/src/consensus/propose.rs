@@ -143,6 +143,8 @@ impl ConsensusEngine {
                 self.leader_redirect("not leader; follow leader_addr"),
             ));
         }
+        // Sync waiter channel for Raft group-commit coalescing on controller OS threads.
+        #[allow(clippy::disallowed_methods)]
         let (tx, rx) = mpsc::sync_channel(1);
         let become_flusher = {
             let mut q = self.propose_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -175,6 +177,8 @@ impl ConsensusEngine {
                 q.pending.len() == 1 && !self.shutdown_signal.is_stopped()
             };
             if should_linger {
+                // Short sync coalesce linger window inside Raft group-commit flusher.
+                #[allow(clippy::disallowed_methods)]
                 thread::sleep(GROUP_COMMIT_COALESCE_WINDOW);
             }
 

@@ -8,5 +8,5 @@ publish = false
 model = { path = "../model" }
 contracts = { path = "../contracts" }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

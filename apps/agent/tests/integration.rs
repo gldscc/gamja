@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 #[path = "integration/asymmetric_replication.rs"]
 mod asymmetric_replication;
 #[path = "integration/auto_rag_runtime.rs"]

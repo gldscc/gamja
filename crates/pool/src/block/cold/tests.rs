@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::super::{NativeBlockShard, Scope};
 use super::{ColdConfig, FRAME_FLAG, ReadFrames, heat::Heat};
 use crate::Pool;

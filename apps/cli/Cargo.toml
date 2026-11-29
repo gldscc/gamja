@@ -31,5 +31,5 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

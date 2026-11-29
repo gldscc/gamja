@@ -845,6 +845,7 @@ async fn resolve_bucket_dataset(state: &BranchProxyState, bucket: &str) -> Resul
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::branch_http::hmac_sha256;

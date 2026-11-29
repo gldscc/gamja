@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 mod backend;
 mod kv_bench;
 mod memory;

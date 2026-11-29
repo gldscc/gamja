@@ -20,5 +20,5 @@ url = "2"
 percent-encoding = "2"
 getrandom = "0.4"
 xmltree = "0.12"
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

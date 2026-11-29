@@ -88,8 +88,7 @@ pub fn start_metrics_server(
                 loop {
                     tokio::select! {
                         _ = &mut stopped => break,
-                        accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                            let (socket, _) = accepted?;
+                        (socket, _) = streaming::net::accept_resilient(&listener), if connections.len() < MAX_CONNECTIONS => {
                             let source = source.clone();
                             let gate = gate.clone();
                             connections.spawn(async move {

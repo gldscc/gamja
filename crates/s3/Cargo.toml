@@ -37,5 +37,5 @@ filesystem = { path = "../filesystem" }
 pool = { path = "../pool" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

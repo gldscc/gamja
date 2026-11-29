@@ -230,6 +230,8 @@ impl Failover {
             if pending.is_empty() {
                 break;
             }
+            // Dedicated OS-thread CSI failover reconciliation backoff loop.
+            #[allow(clippy::disallowed_methods)]
             std::thread::sleep(Duration::from_millis(delay));
             pending.retain(|(worker, namespace, newly_tainted)| {
                 match self.recover_pods(worker, namespace) {

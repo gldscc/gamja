@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 //! End-to-end integration tests for `crates/autopilot` 2-plane architecture.
 
 use autopilot::{

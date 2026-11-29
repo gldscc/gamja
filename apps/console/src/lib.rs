@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Stateless `gamja-console` (`:8080` HTTP + `:9090` probes/metrics).
 //!
 //! Zero local disk storage (`pool`/`volume`/`kv`/`filesystem`/`nfs`/`webdav`/`erasure` excluded).

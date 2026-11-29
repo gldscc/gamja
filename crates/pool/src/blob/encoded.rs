@@ -42,7 +42,12 @@ impl Context {
         if self.codec.is_none() {
             self.codec = Some(compression::Compressor::new()?);
         }
-        self.codec.as_mut().unwrap().encode(raw)
+        let Some(codec) = self.codec.as_mut() else {
+            return Err(Error::InvalidArgument(
+                "compressor missing after initialization",
+            ));
+        };
+        codec.encode(raw)
     }
 }
 

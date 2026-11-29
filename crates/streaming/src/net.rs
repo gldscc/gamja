@@ -30,6 +30,8 @@ pub fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
 /// failures caused by abrupt peer resets, keeping server accept loops alive.
 pub async fn accept_resilient(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
+        // Canonical resilient accept wrapper; all other TCP accept loops must call accept_resilient.
+        #[allow(clippy::disallowed_methods)]
         match listener.accept().await {
             Ok((stream, peer)) => {
                 if stream.set_nodelay(true).is_err() {

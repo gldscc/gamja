@@ -16,5 +16,5 @@ tempfile = "3"
 metadata = { path = "../metadata" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

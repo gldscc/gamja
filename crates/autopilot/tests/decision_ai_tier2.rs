@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 //! Comprehensive tests for PR #43 Wave 1:
 //! Decision AI Tier-2 Ultra-Detailed Evidence Dossier, OpenRouter Auto-Approve,
 //! Safe Fallbacks, Hourly Circuit Breaker, Advisory/ManualOnly modes, and Tier-1 0ms bypass.

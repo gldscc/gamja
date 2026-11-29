@@ -85,7 +85,7 @@ fn generate_dist_assets() {
     }
     code.push_str("        _ => None,\n    }\n}\n");
 
-    let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo");
+    let out_dir = env::var_os("OUT_DIR").unwrap_or_else(|| panic!("OUT_DIR must be set by Cargo"));
     let out_path = Path::new(&out_dir).join("dist_assets.rs");
     fs::write(&out_path, code)
         .unwrap_or_else(|err| panic!("failed to write {}: {err}", out_path.display()));

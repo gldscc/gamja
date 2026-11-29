@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 #[path = "integration/block_import.rs"]
 mod block_import;
 #[path = "integration/multiplex_agent.rs"]

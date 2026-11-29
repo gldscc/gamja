@@ -27,5 +27,5 @@ libc = "0.2.191"
 tempfile = "3"
 volume = { path = ".", features = ["test-fast-sync"] }
 
-[lints.rust]
-unsafe_code = "deny"
+[lints]
+workspace = true

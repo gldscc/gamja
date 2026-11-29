@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Embedded local owner. Coarse calls retain existing service conditions and durability.
 mod block;
 mod objects;

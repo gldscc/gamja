@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use autopilot::{
     AlertEvent, ApprovalCardStatus, AutopilotConfig, AutopilotEngine, BoxFuture, ClusterBackend,
     MaintenanceKind, MaintenanceMarker, PlaybookKind, PrescriptionStatus, TicketOutcome, Tier0Tool,

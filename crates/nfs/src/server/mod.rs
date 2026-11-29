@@ -281,6 +281,8 @@ impl Server {
                     workers.retain(|worker| !worker.is_finished());
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // Dedicated nonblocking OS-thread NFS accept loop backoff.
+                    #[allow(clippy::disallowed_methods)]
                     thread::sleep(Duration::from_millis(10))
                 }
                 Err(error) => return Err(error),

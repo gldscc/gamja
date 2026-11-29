@@ -391,6 +391,8 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     let mut remaining = total;
     while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
         let nap = remaining.min(step);
+        // Dedicated OS-thread TLS bootstrap/rotation backoff loop.
+        #[allow(clippy::disallowed_methods)]
         thread::sleep(nap);
         remaining = remaining.saturating_sub(nap);
     }

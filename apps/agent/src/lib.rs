@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Standalone `gamja-agent` storage owner binary (`:7000` mTLS multiplex + `:9090` probes/metrics).
 //!
 //! Owns local SSD/image `pool::approval::Owner` + `Runtime`, container catalog (`Directory` +

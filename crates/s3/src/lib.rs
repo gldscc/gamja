@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! S3 protocol adapter. Storage state is accessed only through ObjectService.
 
 pub mod authentication;

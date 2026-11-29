@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Storage coordination through service ports, without direct DB or filesystem access.
 //!
 //! Calls are synchronous and blocking. Async adapters must execute them on bounded workers.

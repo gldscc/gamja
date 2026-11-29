@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Typed transactional tables over a shared native COW root.
 mod database;
 mod encoding;

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use contracts::{StateCondition, StateMutation, StatePage, StateStore};
 use dashboard::{Dashboard, Settings, model::Snapshot, provider::Provider};
 use model::{ChunkId, Error, Result};

@@ -252,10 +252,9 @@ impl ResponseBody {
         if let Some(trace) = &token.trace {
             trace.set_status(u32::from(response.status().as_u16()));
             trace.mark(Stage::ReplyReady);
-            response.headers_mut().insert(
-                RESPONSE_ID_HEADER,
-                http::HeaderValue::from_str(&trace.id().to_string()).expect("numeric trace ID"),
-            );
+            if let Ok(value) = http::HeaderValue::from_str(&trace.id().to_string()) {
+                response.headers_mut().insert(RESPONSE_ID_HEADER, value);
+            }
         }
         response.map(|inner| Self::new(inner, token, permit, timing))
     }

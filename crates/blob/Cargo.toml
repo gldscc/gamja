@@ -12,5 +12,5 @@ zstd = { version = "0.14.4", default-features = false, features = ["rust-backend
 [dev-dependencies]
 blake3 = "1.8.7"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

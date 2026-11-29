@@ -6,14 +6,16 @@ use contracts::{controller::LeaderRedirect, replication::ReplicaId};
 use model::Error;
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, mpsc::SyncSender},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
 pub(super) struct PendingProposal {
     pub(super) command: ControllerCommand,
-    pub(super) tx: SyncSender<std::result::Result<ApplyOutcome, ProposeError>>,
+    // Sync reply channel for blocking ConsensusEngine::propose group-commit waiters.
+    #[allow(clippy::disallowed_types)]
+    pub(super) tx: mpsc::SyncSender<std::result::Result<ApplyOutcome, ProposeError>>,
 }
 
 #[derive(Default)]

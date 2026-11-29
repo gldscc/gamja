@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Streaming FastCDC chunking and bounded Zstd/RAW chunk compression codec.
 
 pub mod chunking;
