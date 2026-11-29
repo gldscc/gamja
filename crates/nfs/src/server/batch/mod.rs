@@ -7,6 +7,7 @@ use crate::{
     rpc,
     wire::*,
 };
+use bytes::Bytes;
 use std::{
     io,
     net::{IpAddr, TcpStream},
@@ -107,7 +108,7 @@ impl Counters {
     }
 }
 pub(super) struct Completed {
-    result: io::Result<Vec<Vec<u8>>>,
+    result: io::Result<Vec<Bytes>>,
     first_lease: Box<dyn Send>,
     credits: [Option<contracts::admission::Credit>; MAX_RECORDS - 1],
 }
@@ -125,7 +126,7 @@ impl Completed {
         Ok(())
     }
 
-    pub(super) fn finish(self, first: Vec<u8>, request: Request<'_>) -> io::Result<Vec<Vec<u8>>> {
+    pub(super) fn finish(self, first: Vec<u8>, request: Request<'_>) -> io::Result<Vec<Bytes>> {
         // Release the actual allocation before its charge, and both before sender/freeze readiness.
         drop(first);
         drop(self.first_lease);
@@ -282,7 +283,7 @@ fn prepare(
     peer: IpAddr,
     shared: &Shared,
     credits: &mut [Option<contracts::admission::Credit>; MAX_RECORDS - 1],
-) -> io::Result<Vec<Vec<u8>>> {
+) -> io::Result<Vec<Bytes>> {
     let FirstWrite {
         frame: first,
         parsed: first_write,
@@ -320,12 +321,12 @@ fn prepare(
             .batches
             .first_state_rejections
             .fetch_add(1, Ordering::Relaxed);
-        let reply = rpc::accepted(
+        let reply = Bytes::from(rpc::accepted(
             first_write.xid,
             0,
             &compound::response(error.0, first_write.tag, 0, &[]),
-        );
-        execute.remember(peer, [(first_digest, reply.as_slice())])?;
+        ));
+        execute.remember(peer, [(first_digest, reply.clone())])?;
         return Ok(vec![reply]);
     }
     let handle = match pair::validate(&first_write, shared, &mut state) {
@@ -336,8 +337,8 @@ fn prepare(
                 .batches
                 .first_state_rejections
                 .fetch_add(1, Ordering::Relaxed);
-            let reply = original(first, shared, &mut state);
-            execute.remember(peer, [(first_digest, reply.as_slice())])?;
+            let reply = Bytes::from(original(first, shared, &mut state));
+            execute.remember(peer, [(first_digest, reply.clone())])?;
             shared.batches.fallback.fetch_add(1, Ordering::Relaxed);
             return Ok(vec![reply]);
         }
@@ -574,22 +575,26 @@ fn prepare(
                 Err(WriteGroupError::Rejected { .. }) => Err(NfsError(DELAY)),
                 Err(WriteGroupError::Failed(error)) => Err(*error),
             };
-            replies.push(pair::reply::encode_cached(
+            replies.push(Bytes::from(pair::reply::encode_cached(
                 write, handle, outcome, shared, &mut state, &mut post,
-            ));
+            )));
         }
     } else {
         shared.batches.fallback.fetch_add(1, Ordering::Relaxed);
-        replies.push(original(first, shared, &mut state));
+        replies.push(Bytes::from(original(first, shared, &mut state)));
         for record in &held {
-            replies.push(original(record.frame.body(), shared, &mut state));
+            replies.push(Bytes::from(original(
+                record.frame.body(),
+                shared,
+                &mut state,
+            )));
         }
     }
     execute.remember(
         peer,
         std::iter::once(first_digest)
             .chain(held.iter().map(|r| r.digest))
-            .zip(replies.iter().map(Vec::as_slice)),
+            .zip(replies.iter().cloned()),
     )?;
     drop(parsed);
     drop(writes);

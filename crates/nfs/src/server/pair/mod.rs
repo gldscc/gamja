@@ -4,6 +4,7 @@ pub(super) mod reply;
 pub(super) mod shape;
 use super::{Shared, operations};
 use crate::{state::State, wire::*};
+use bytes::Bytes;
 use std::{
     io,
     net::IpAddr,
@@ -54,8 +55,8 @@ pub(super) fn validate(
     Ok(handle)
 }
 pub(super) enum Attempt {
-    Pair([Vec<u8>; 2]),
-    First(Vec<u8>),
+    Pair([Bytes; 2]),
+    First(Bytes),
 }
 pub(super) fn dispatch(
     first: &[u8],
@@ -95,9 +96,12 @@ pub(super) fn dispatch(
         .ensure_serving()
         .and_then(|_| state.expire_if_due(shared.fs.as_ref()))
     {
-        let response =
-            crate::rpc::accepted(a.xid, 0, &super::compound::response(error.0, a.tag, 0, &[]));
-        execute.remember(peer, [(digests[0], response.as_slice())])?;
+        let response = Bytes::from(crate::rpc::accepted(
+            a.xid,
+            0,
+            &super::compound::response(error.0, a.tag, 0, &[]),
+        ));
+        execute.remember(peer, [(digests[0], response.clone())])?;
         return Ok(Some(Attempt::First(response)));
     }
     let Ok(handle) = validate(a, shared, &mut state) else {
@@ -127,13 +131,22 @@ pub(super) fn dispatch(
         shared.pairs.failed.fetch_add(1, Ordering::Relaxed);
     }
     let responses = [
-        reply::encode(a, handle, result.map(|n| n[0]), shared, &mut state),
-        reply::encode(b, handle, result.map(|n| n[1]), shared, &mut state),
+        Bytes::from(reply::encode(
+            a,
+            handle,
+            result.map(|n| n[0]),
+            shared,
+            &mut state,
+        )),
+        Bytes::from(reply::encode(
+            b,
+            handle,
+            result.map(|n| n[1]),
+            shared,
+            &mut state,
+        )),
     ];
-    execute.remember(
-        peer,
-        digests.into_iter().zip(responses.iter().map(Vec::as_slice)),
-    )?;
+    execute.remember(peer, digests.into_iter().zip(responses.iter().cloned()))?;
     Ok(Some(Attempt::Pair(responses)))
 }
 

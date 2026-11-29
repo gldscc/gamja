@@ -57,6 +57,16 @@ fn helper_error(operation: &str, output: &Output) -> io::Error {
     ))
 }
 
+fn device_ready_backoff(attempt: usize) -> Duration {
+    let millis = match attempt {
+        0 => 2,
+        1 => 5,
+        2 => 10,
+        _ => 20,
+    };
+    Duration::from_millis(millis)
+}
+
 impl Device {
     fn from_output(operation: &str, output: Output) -> io::Result<Self> {
         if !output.status.success() {
@@ -93,13 +103,17 @@ impl Device {
             .output()?;
         let device = Self::from_output("open", output)?;
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut attempt = 0;
         loop {
             match fs::metadata(&device.path) {
                 Ok(metadata) if metadata.file_type().is_block_device() => return Ok(device),
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(20));
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    std::thread::sleep(device_ready_backoff(attempt).min(remaining));
+                    attempt = attempt.saturating_add(1);
                 }
                 Err(error) => return Err(error),
                 Ok(_) => return Err(io::Error::other("kernel Block path is not a block device")),
@@ -213,5 +227,23 @@ pub(super) fn rebind(
         Ok(())
     } else {
         Err(helper_error("rebind", &output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_ready_backoff_progresses_and_clamps() {
+        let actual: Vec<Duration> = (0..5).map(device_ready_backoff).collect();
+        let expected = vec![
+            Duration::from_millis(2),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        ];
+        assert_eq!(actual, expected);
     }
 }
