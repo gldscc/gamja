@@ -330,3 +330,321 @@ fn gjrpc01_qos_p0_preempts_p2_and_p1_wire_frames() -> Result<()> {
     assert_eq!((third_hdr.qos, third_hdr.stream_id), (QosTier::P2, 1));
     Ok(())
 }
+
+#[test]
+fn four_slow_streaming_consumers_do_not_deadlock_rpc_runtime_p0_rpc() -> Result<()> {
+    use crate::rpc::{
+        RpcClient, RpcRequestBody,
+        frame::{FLAG_RESPONSE, ResponseHead},
+    };
+    use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+
+    let srv = thread::spawn(move || {
+        let Ok((mut srv_r, _)) = listener.accept() else {
+            return;
+        };
+        let _ = srv_r.set_nodelay(true);
+        let mut srv_w = srv_r.try_clone().unwrap();
+        let (frame_tx, frame_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let writer_thread = thread::spawn(move || {
+            while let Ok(bytes) = frame_rx.recv() {
+                if srv_w.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+        });
+
+        while !stop_srv.load(Ordering::Acquire) {
+            let mut raw_hdr = [0u8; HEADER_BYTES];
+            if srv_r.read_exact(&mut raw_hdr).is_err() {
+                break;
+            }
+            let Ok(hdr) = FrameHeader::decode(&raw_hdr) else {
+                break;
+            };
+            let mut payload = vec![0u8; hdr.payload_len as usize];
+            if !payload.is_empty() && srv_r.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if hdr.is_credit() {
+                continue;
+            }
+            let Ok((req_head, _)) = RequestHead::decode(&payload) else {
+                break;
+            };
+            if req_head.path == "/v1/objects/read" {
+                let resp_head = ResponseHead {
+                    status: 200,
+                    headers: Vec::new(),
+                }
+                .encode()
+                .unwrap();
+                let mut first = resp_head;
+                first.extend_from_slice(b"chunk-0");
+                let first_hdr = FrameHeader::new(
+                    QosTier::P1,
+                    FLAG_RESPONSE,
+                    hdr.opcode,
+                    hdr.stream_id,
+                    first.len() as u32,
+                    1024,
+                )
+                .unwrap();
+                let mut msg = first_hdr.encode().to_vec();
+                msg.extend_from_slice(&first);
+                let _ = frame_tx.send(msg);
+
+                // Push 16 additional chunks (exceeding channel(4) + client resp_tx(8)) without FIN.
+                for i in 1..=16u8 {
+                    let chunk = vec![i; 128];
+                    let chunk_hdr = FrameHeader::new(
+                        QosTier::P1,
+                        FLAG_RESPONSE,
+                        hdr.opcode,
+                        hdr.stream_id,
+                        chunk.len() as u32,
+                        1024,
+                    )
+                    .unwrap();
+                    let mut msg = chunk_hdr.encode().to_vec();
+                    msg.extend_from_slice(&chunk);
+                    let _ = frame_tx.send(msg);
+                }
+            } else if req_head.path == "/v1/control" {
+                let resp_head = ResponseHead {
+                    status: 200,
+                    headers: Vec::new(),
+                }
+                .encode()
+                .unwrap();
+                let p0_hdr = FrameHeader::new(
+                    QosTier::P0,
+                    FLAG_RESPONSE | FLAG_FIN,
+                    hdr.opcode,
+                    hdr.stream_id,
+                    resp_head.len() as u32,
+                    1024,
+                )
+                .unwrap();
+                let mut msg = p0_hdr.encode().to_vec();
+                msg.extend_from_slice(&resp_head);
+                let _ = frame_tx.send(msg);
+            } else if req_head.path == "/v1/agent/status" {
+                let resp_head = ResponseHead {
+                    status: 200,
+                    headers: Vec::new(),
+                }
+                .encode()
+                .unwrap();
+                let p0_hdr = FrameHeader::new(
+                    QosTier::P0,
+                    FLAG_RESPONSE | FLAG_FIN,
+                    hdr.opcode,
+                    hdr.stream_id,
+                    resp_head.len() as u32,
+                    1024,
+                )
+                .unwrap();
+                let mut msg = p0_hdr.encode().to_vec();
+                msg.extend_from_slice(&resp_head);
+                let _ = frame_tx.send(msg);
+                break;
+            }
+        }
+        drop(frame_tx);
+        let _ = writer_thread.join();
+    });
+
+    let rpc = RpcClient::new(addr, "localhost".to_owned(), None, Duration::from_secs(3));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-gamja-rpc"),
+    );
+
+    // Warm up the persistent multiplexed connection so all 4 slow streams + P0 share one socket.
+    let warmup = rpc.send("/v1/control", &headers, RpcRequestBody::Bytes(b""), Some(0))?;
+    assert_eq!(warmup.status, 200);
+
+    // Open 4 concurrent streaming responses on RPC_RUNTIME and intentionally never read them.
+    let mut slow_handles = Vec::new();
+    for _ in 0..4 {
+        let rpc_c = rpc.clone();
+        let headers_c = headers.clone();
+        slow_handles.push(thread::spawn(move || {
+            rpc_c
+                .send(
+                    "/v1/objects/read",
+                    &headers_c,
+                    RpcRequestBody::Bytes(b""),
+                    Some(0),
+                )
+                .unwrap()
+        }));
+    }
+    let held_responses: Vec<_> = slow_handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+
+    // Give the mock server & reader loop > READER_BACKPRESSURE_TIMEOUT to saturate & isolate all 4 streams.
+    thread::sleep(Duration::from_millis(200));
+
+    let started = std::time::Instant::now();
+    let p0_resp = rpc.send(
+        "/v1/agent/status",
+        &headers,
+        RpcRequestBody::Bytes(b""),
+        Some(0),
+    )?;
+    assert_eq!(p0_resp.status, 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "P0 RPC on 2-thread RPC_RUNTIME must not block behind 4 slow streaming consumers"
+    );
+
+    drop(held_responses);
+    stop.store(true, Ordering::Release);
+    drop(rpc);
+    let _ = srv.join();
+    Ok(())
+}
+
+#[test]
+fn server_rejects_excess_concurrent_streams_and_bounds_discarding_streams() -> Result<()> {
+    use crate::{
+        ControllerHttpResponse,
+        rpc::{
+            frame::ResponseHead,
+            tcp_mux::{MAX_CONCURRENT_STREAMS, MAX_DISCARDING_STREAMS},
+        },
+        start_multiplex, wire,
+    };
+
+    let token = "0123456789abcdef0123456789abcdef";
+    let mut cfg = ServerConfig::loopback(0, token);
+    cfg.request_timeout = Duration::from_secs(5);
+    let server = start_multiplex(
+        cfg,
+        MultiplexServices::default()
+            .with_agent_admin(Arc::new(MockAgent))
+            .with_controller_api(Arc::new(|_| {
+                Box::pin(async { ControllerHttpResponse::json(200, b"{}".to_vec()) })
+            })),
+    )?;
+
+    let mut stream = TcpStream::connect(server.address())?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+
+    let ctrl_head = RequestHead {
+        path: "/v1/ctrl/enroll".to_owned(),
+        declared_len: Some(16),
+        headers: vec![
+            ("content-type".to_owned(), b"application/json".to_vec()),
+            (
+                "authorization".to_owned(),
+                format!("Bearer {token}").into_bytes(),
+            ),
+        ],
+    }
+    .encode()?;
+
+    // 1. Open MAX_CONCURRENT_STREAMS (1024) non-FIN streams awaiting request body.
+    for id in 1..=(MAX_CONCURRENT_STREAMS as u32) {
+        let hdr = FrameHeader::new(
+            QosTier::P1,
+            0,
+            opcode::CONTROL,
+            id,
+            ctrl_head.len() as u32,
+            1024,
+        )?;
+        stream.write_all(&hdr.encode())?;
+        stream.write_all(&ctrl_head)?;
+    }
+
+    // 2. The 1025th stream must be rejected immediately with ResourceExhausted (503).
+    let excess_id = MAX_CONCURRENT_STREAMS as u32 + 1;
+    let excess_hdr = FrameHeader::new(
+        QosTier::P1,
+        FLAG_FIN,
+        opcode::CONTROL,
+        excess_id,
+        ctrl_head.len() as u32,
+        1024,
+    )?;
+    stream.write_all(&excess_hdr.encode())?;
+    stream.write_all(&ctrl_head)?;
+    stream.flush()?;
+
+    loop {
+        let mut raw_hdr = [0u8; HEADER_BYTES];
+        stream.read_exact(&mut raw_hdr)?;
+        let resp_hdr = FrameHeader::decode(&raw_hdr)?;
+        let mut body = vec![0u8; resp_hdr.payload_len as usize];
+        if !body.is_empty() {
+            stream.read_exact(&mut body)?;
+        }
+        if resp_hdr.is_credit() {
+            continue;
+        }
+        assert_eq!(resp_hdr.stream_id, excess_id);
+        let (resp_head, consumed) = ResponseHead::decode(&body)?;
+        assert_eq!(resp_head.status, 503);
+        assert!(matches!(
+            wire::Decoder::response(&body[consumed..]),
+            Err(model::Error::ResourceExhausted(_))
+        ));
+        break;
+    }
+
+    // 3. Flooding > MAX_DISCARDING_STREAMS non-FIN rejected streams terminates the connection cleanly.
+    let mut connection_closed = false;
+    for offset in 0..=(MAX_DISCARDING_STREAMS as u32 + 16) {
+        let id = excess_id + 1 + offset;
+        let hdr = FrameHeader::new(
+            QosTier::P1,
+            0,
+            opcode::CONTROL,
+            id,
+            ctrl_head.len() as u32,
+            1024,
+        )?;
+        if stream.write_all(&hdr.encode()).is_err() || stream.write_all(&ctrl_head).is_err() {
+            connection_closed = true;
+            break;
+        }
+    }
+    if !connection_closed {
+        let mut buf = [0u8; HEADER_BYTES];
+        loop {
+            match stream.read_exact(&mut buf) {
+                Ok(()) => {
+                    let hdr = FrameHeader::decode(&buf)?;
+                    let mut skip = vec![0u8; hdr.payload_len as usize];
+                    if !skip.is_empty() && stream.read_exact(&mut skip).is_err() {
+                        connection_closed = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    connection_closed = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        connection_closed,
+        "server must terminate connection once Discarding entries exceed MAX_DISCARDING_STREAMS"
+    );
+
+    server.shutdown()?;
+    Ok(())
+}
