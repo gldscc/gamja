@@ -685,3 +685,267 @@ fn projected_files_adapter_cow_overlay_isolates_writes_and_checks_preconditions(
     writer.remove(1, "readme.txt").unwrap();
     assert_eq!(writer.lookup(1, "readme.txt"), Err(FilesError::NotFound));
 }
+
+struct ReversedReaddirPort(Arc<MemProjectionPort>);
+
+impl ProjectionPort for ReversedReaddirPort {
+    fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
+        self.0.create_projection(req)
+    }
+
+    fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef> {
+        self.0.get_projection(projection_id)
+    }
+
+    fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
+        self.0.list_projections()
+    }
+
+    fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
+        self.0.delete_projection(req)
+    }
+
+    fn getattr(
+        &self,
+        projection_id: &ProjectionId,
+        inode: u64,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedInode> {
+        self.0.getattr(projection_id, inode, principal, roles)
+    }
+
+    fn lookup(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedInode> {
+        self.0
+            .lookup(projection_id, parent_inode, name, principal, roles)
+    }
+
+    fn readdir(
+        &self,
+        projection_id: &ProjectionId,
+        dir_inode: u64,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<Vec<ProjectedInode>> {
+        let mut entries = self.0.readdir(projection_id, dir_inode, principal, roles)?;
+        entries.reverse();
+        Ok(entries)
+    }
+
+    fn read_range(
+        &self,
+        projection_id: &ProjectionId,
+        inode: u64,
+        offset: u64,
+        length: u64,
+        principal: &str,
+        roles: &[String],
+        output: &mut dyn Write,
+    ) -> Result<u64> {
+        self.0.read_range(
+            projection_id,
+            inode,
+            offset,
+            length,
+            principal,
+            roles,
+            output,
+        )
+    }
+
+    fn write_overlay(
+        &self,
+        projection_id: &ProjectionId,
+        inode: u64,
+        offset: u64,
+        data: &[u8],
+        principal: &str,
+        roles: &[String],
+    ) -> Result<u64> {
+        self.0
+            .write_overlay(projection_id, inode, offset, data, principal, roles)
+    }
+
+    fn create_overlay_file(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        mode: u32,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedInode> {
+        self.0
+            .create_overlay_file(projection_id, parent_inode, name, mode, principal, roles)
+    }
+
+    fn mkdir_overlay(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        mode: u32,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<ProjectedInode> {
+        self.0
+            .mkdir_overlay(projection_id, parent_inode, name, mode, principal, roles)
+    }
+
+    fn unlink_overlay(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<()> {
+        self.0
+            .unlink_overlay(projection_id, parent_inode, name, principal, roles)
+    }
+
+    fn rename_overlay(
+        &self,
+        projection_id: &ProjectionId,
+        source_parent_inode: u64,
+        source_name: &str,
+        target_parent_inode: u64,
+        target_name: &str,
+        principal: &str,
+        roles: &[String],
+    ) -> Result<()> {
+        self.0.rename_overlay(
+            projection_id,
+            source_parent_inode,
+            source_name,
+            target_parent_inode,
+            target_name,
+            principal,
+            roles,
+        )
+    }
+}
+
+#[test]
+fn projected_files_adapter_readdir_and_readdir_names_pagination_over_hundred_entries() {
+    let mem = Arc::new(MemProjectionPort::new());
+    let receipt = mem.insert_chunk(b"x");
+    let total = 155usize;
+    let mut entries = Vec::with_capacity(total);
+    for idx in 0..total {
+        let scrambled = (idx * 73) % total;
+        entries.push(contracts::unified_view::ProjectedSourceObject {
+            logical_path: format!("dataset/item_{scrambled:03}.bin"),
+            size_bytes: 1,
+            chunks: vec![ProjectedChunkSpan::from_receipt(0, 1, &receipt)],
+        });
+    }
+
+    let pid = ProjectionId::parse("large-dir").unwrap();
+    mem.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: pid.clone(),
+        export_path: "/proj/large-dir".into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "models".into(),
+            prefix: "large/".into(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: rbac_scope(),
+        entries,
+    }))
+    .unwrap();
+
+    let port: Arc<dyn ProjectionPort> = Arc::new(ReversedReaddirPort(mem));
+    let adapter = ProjectedFilesAdapter::new(port.clone(), pid.clone(), "alice", vec![]);
+    let dir_inode = adapter.lookup(1, "dataset").unwrap();
+
+    let raw = port.readdir(&pid, dir_inode, "alice", &[]).unwrap();
+    assert_eq!(raw.len(), total);
+
+    let mut expected_by_inode = raw.clone();
+    expected_by_inode.sort_by_key(|node| node.inode);
+    let expected_inode_pairs: Vec<(u64, String)> = expected_by_inode
+        .iter()
+        .map(|node| (node.inode, node.name.clone()))
+        .collect();
+
+    let mut expected_by_name = raw;
+    expected_by_name.sort_by(|a, b| a.name.cmp(&b.name));
+    let expected_name_pairs: Vec<(u64, String)> = expected_by_name
+        .iter()
+        .map(|node| (node.inode, node.name.clone()))
+        .collect();
+
+    assert!(adapter.readdir(dir_inode, 0, 0).is_err());
+    assert!(adapter.readdir_names(dir_inode, None, 0).is_err());
+
+    for limit in [1usize, 17, 64, contracts::files::MAX_DIR_PAGE_LIMIT, 200] {
+        let effective = limit.min(contracts::files::MAX_DIR_PAGE_LIMIT);
+
+        let mut after_cookie = 0u64;
+        let mut seen_by_inode = Vec::new();
+        loop {
+            let page = adapter.readdir(dir_inode, after_cookie, limit).unwrap();
+            let remaining = total - seen_by_inode.len();
+            let expected_len = remaining.min(effective);
+            let expected_eof = remaining <= effective;
+            assert_eq!(page.entries.len(), expected_len);
+            assert_eq!(page.eof, expected_eof);
+            for entry in &page.entries {
+                assert_eq!(entry.cookie, entry.inode);
+                assert!(entry.inode > after_cookie);
+                seen_by_inode.push((entry.inode, entry.name.clone()));
+            }
+            if page.eof {
+                break;
+            }
+            let next_after = page.entries.last().map(|entry| entry.cookie).unwrap();
+            after_cookie = next_after;
+        }
+        assert_eq!(seen_by_inode, expected_inode_pairs);
+
+        let mut after_name: Option<String> = None;
+        let mut seen_by_name = Vec::new();
+        loop {
+            let page = adapter
+                .readdir_names(dir_inode, after_name.as_deref(), limit)
+                .unwrap();
+            let remaining = total - seen_by_name.len();
+            let expected_len = remaining.min(effective);
+            let expected_eof = remaining <= effective;
+            assert_eq!(page.entries.len(), expected_len);
+            assert_eq!(page.eof, expected_eof);
+            for entry in &page.entries {
+                assert_eq!(entry.cookie, entry.inode);
+                if let Some(cursor) = after_name.as_deref() {
+                    assert!(entry.name.as_str() > cursor);
+                }
+                seen_by_name.push((entry.inode, entry.name.clone()));
+            }
+            if page.eof {
+                break;
+            }
+            let next_after = page.entries.last().map(|entry| entry.name.clone());
+            after_name = next_after;
+        }
+        assert_eq!(seen_by_name, expected_name_pairs);
+    }
+
+    let max_inode = expected_inode_pairs.last().unwrap().0;
+    let tail_cookie = adapter.readdir(dir_inode, max_inode, 16).unwrap();
+    assert!(tail_cookie.entries.is_empty());
+    assert!(tail_cookie.eof);
+
+    let tail_name = adapter
+        .readdir_names(dir_inode, Some("item_999.bin"), 16)
+        .unwrap();
+    assert!(tail_name.entries.is_empty());
+    assert!(tail_name.eof);
+}

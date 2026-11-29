@@ -18,9 +18,9 @@ use contracts::replication::{
     ShardStore, StripeManifest,
 };
 use model::{Error, Result, io};
-use placement::replication::plan_erasure_stripe;
+use placement::{ClusterMap, PlacementPolicy};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::DirBuilderExt,
@@ -406,6 +406,49 @@ pub fn read_closed_segment_bytes(snap: &Snapshot, seg: SegmentRef) -> Result<Vec
     Ok(out)
 }
 
+/// Lazily build and reuse a [`ClusterMap`] across repeated stripe-placement checks in a pass.
+pub(super) fn get_or_build_cluster_map<'a>(
+    cached: &'a mut Option<ClusterMap>,
+    cluster: &ClusterSnapshot,
+) -> Option<&'a ClusterMap> {
+    if cluster.targets.is_empty() {
+        return None;
+    }
+    if cached.is_none() {
+        let built = ClusterMap::build(1, cluster.targets.clone(), BTreeMap::new()).ok()?;
+        *cached = Some(built);
+    }
+    cached.as_ref()
+}
+
+/// Check domain sufficiency against a lazily cached [`ClusterMap`] so per-segment loops build
+/// the CRUSH tree at most once per seal pass.
+pub(super) fn has_sufficient_domains_with_map(
+    cached: &mut Option<ClusterMap>,
+    segment: SegmentId,
+    scheme: ErasureScheme,
+    shard_bytes: u64,
+    cluster: &ClusterSnapshot,
+) -> bool {
+    let Some(cluster_map) = get_or_build_cluster_map(cached, cluster) else {
+        return false;
+    };
+    let exclude = BTreeSet::new();
+    match cluster_map.plan_stripe(
+        segment,
+        scheme,
+        shard_bytes,
+        &PlacementPolicy::default(),
+        &exclude,
+    ) {
+        Ok(plan) => plan
+            .placements
+            .iter()
+            .all(|planned| cluster.stores.contains_key(&planned.target.replica)),
+        Err(_) => false,
+    }
+}
+
 /// Check whether `cluster` currently has enough healthy failure-domain-disjoint targets AND
 /// reachable `ShardStore` handles to place a complete stripe for `scheme`.
 pub fn has_sufficient_domains(
@@ -414,17 +457,8 @@ pub fn has_sufficient_domains(
     shard_bytes: u64,
     cluster: &ClusterSnapshot,
 ) -> bool {
-    if cluster.targets.is_empty() {
-        return false;
-    }
-    let exclude = BTreeSet::new();
-    match plan_erasure_stripe(segment, scheme, shard_bytes, &cluster.targets, &exclude) {
-        Ok(plan) => plan
-            .placements
-            .iter()
-            .all(|planned| cluster.stores.contains_key(&planned.target.replica)),
-        Err(_) => false,
-    }
+    let mut cached = None;
+    has_sufficient_domains_with_map(&mut cached, segment, scheme, shard_bytes, cluster)
 }
 
 /// Remove any stray local shard files for `manifest.segment` whose `shard_index` is NOT assigned
@@ -465,5 +499,170 @@ fn ensure_dir(dir: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::replication::{ShardKey, ShardMeta};
+    use placement::{
+        MediaClass, TierRole, default_primary_affinity,
+        replication::{ReplicaTarget, plan_erasure_stripe},
+    };
+    use std::io::Read;
+
+    struct DummyShardStore(ReplicaId);
+
+    impl ShardStore for DummyShardStore {
+        fn replica_id(&self) -> ReplicaId {
+            self.0
+        }
+
+        fn put_shard(&self, _meta: ShardMeta, _input: &mut dyn Read) -> Result<()> {
+            Ok(())
+        }
+
+        fn get_shard(&self, _key: ShardKey, _output: &mut dyn Write) -> Result<ShardMeta> {
+            Err(Error::NotFound)
+        }
+
+        fn get_shard_range(
+            &self,
+            _key: ShardKey,
+            _offset: u64,
+            _length: u64,
+            _output: &mut dyn Write,
+        ) -> Result<ShardMeta> {
+            Err(Error::NotFound)
+        }
+
+        fn head_shard(&self, _key: ShardKey, _verify_checksum: bool) -> Result<ShardMeta> {
+            Err(Error::NotFound)
+        }
+
+        fn delete_shard(&self, _key: ShardKey) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn id_replica(n: u8) -> ReplicaId {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        ReplicaId(b)
+    }
+
+    fn id_segment(n: u8) -> SegmentId {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        SegmentId(b)
+    }
+
+    fn make_target(idx: u8, rack: &str) -> ReplicaTarget {
+        ReplicaTarget {
+            replica: id_replica(idx),
+            pool: format!("{idx:032x}"),
+            node: format!("node-{idx:02}"),
+            zone: None,
+            rack: Some(rack.to_owned()),
+            backing_devices: vec![format!("nvme-{idx:02}")],
+            capacity_bytes: 100 << 30,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: MediaClass::default(),
+            tier_role: TierRole::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: default_primary_affinity(),
+            draining: false,
+            unhealthy: false,
+        }
+    }
+
+    fn make_cluster(node_count: u8, online_count: u8) -> ClusterSnapshot {
+        let targets = (1..=node_count)
+            .map(|idx| make_target(idx, &format!("rack-{idx}")))
+            .collect();
+        let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+        for idx in 1..=online_count {
+            let replica = id_replica(idx);
+            stores.insert(replica, Arc::new(DummyShardStore(replica)));
+        }
+        ClusterSnapshot { targets, stores }
+    }
+
+    #[test]
+    fn lazy_cluster_map_reuses_tree_and_matches_plan_erasure_stripe() -> Result<()> {
+        let cluster = make_cluster(4, 4);
+        let scheme = ErasureScheme::RS_2_1;
+        let shard_bytes = scheme.shard_bytes_for(64 * 1024)?;
+        let exclude = BTreeSet::new();
+        let policy = PlacementPolicy::default();
+
+        let mut cached: Option<ClusterMap> = None;
+        let first_tree_ptr = {
+            let Some(map) = get_or_build_cluster_map(&mut cached, &cluster) else {
+                return Err(Error::InvalidArgument("expected non-empty cluster map"));
+            };
+            Arc::clone(map.tree())
+        };
+
+        for seg_idx in 1..=6u8 {
+            let seg = id_segment(seg_idx);
+            assert!(has_sufficient_domains_with_map(
+                &mut cached,
+                seg,
+                scheme,
+                shard_bytes,
+                &cluster,
+            ));
+            assert!(has_sufficient_domains(seg, scheme, shard_bytes, &cluster));
+
+            let Some(map) = get_or_build_cluster_map(&mut cached, &cluster) else {
+                return Err(Error::InvalidArgument("expected cached cluster map"));
+            };
+            assert!(
+                Arc::ptr_eq(map.tree(), &first_tree_ptr),
+                "ClusterMap tree must be built once and reused across segments"
+            );
+
+            let reused = map.plan_stripe(seg, scheme, shard_bytes, &policy, &exclude)?;
+            let direct = plan_erasure_stripe(seg, scheme, shard_bytes, &cluster.targets, &exclude)?;
+            assert_eq!(reused, direct);
+        }
+
+        // Missing ShardStore handle for one planned target -> matches has_sufficient_domains == false.
+        let partial_stores = make_cluster(3, 2);
+        let mut partial_cache: Option<ClusterMap> = None;
+        let seg = id_segment(10);
+        assert_eq!(
+            has_sufficient_domains_with_map(
+                &mut partial_cache,
+                seg,
+                scheme,
+                shard_bytes,
+                &partial_stores,
+            ),
+            has_sufficient_domains(seg, scheme, shard_bytes, &partial_stores)
+        );
+        assert!(!has_sufficient_domains_with_map(
+            &mut partial_cache,
+            seg,
+            scheme,
+            shard_bytes,
+            &partial_stores,
+        ));
+
+        // Empty targets -> returns None / false cleanly without building a map.
+        let empty = make_cluster(0, 0);
+        let mut empty_cache: Option<ClusterMap> = None;
+        assert!(!has_sufficient_domains_with_map(
+            &mut empty_cache,
+            seg,
+            scheme,
+            shard_bytes,
+            &empty,
+        ));
+        assert!(empty_cache.is_none());
+        Ok(())
     }
 }

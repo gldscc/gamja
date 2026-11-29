@@ -186,3 +186,89 @@ fn canonicalizes_uri_query_and_dates_accurately() {
     );
     assert!(parse_amz_date("20230229T000000Z", "20230229").is_err());
 }
+
+#[test]
+fn parse_amz_date_rejects_multibyte_utf8_without_panic() {
+    // Each 16-byte UTF-8 input places a multi-byte char across byte slice boundaries.
+    for raw in [
+        "20231114\u{00e9}12345Z",
+        "2023111\u{00e9}T12345Z",
+        "20231114T1234\u{00e9}Z",
+        "한글날20231114Z",
+    ] {
+        let err = parse_amz_date(raw, "20231114").unwrap_err();
+        assert_eq!(err.kind, SigV4ErrorKind::InvalidDate);
+    }
+    assert!(parse_amz_date("20231114T221320Z", "2023111\u{00e9}").is_err());
+}
+
+#[test]
+fn normalize_header_value_collapses_whitespace_without_alloc_regression() {
+    assert_eq!(normalize_header_value(""), "");
+    assert_eq!(normalize_header_value("   \t\n  "), "");
+    assert_eq!(normalize_header_value("single"), "single");
+    assert_eq!(
+        normalize_header_value("  alpha   beta\t\tgamma\n delta  "),
+        "alpha beta gamma delta"
+    );
+}
+
+#[test]
+fn build_string_to_sign_matches_canonical_vector_and_multi_value_headers() {
+    let body = b"payload-body";
+    let payload_hash = sha256_hex(body);
+
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "127.0.0.1:8000".parse().unwrap());
+    headers.insert("x-amz-date", AMZ_DATE.parse().unwrap());
+    headers.insert("x-amz-content-sha256", payload_hash.parse().unwrap());
+    headers.append("x-custom", "  first   val  ".parse().unwrap());
+    headers.append("x-custom", "\tsecond\tval ".parse().unwrap());
+
+    let signed_headers = ["X-Custom", "x-amz-date", "Host", "x-amz-content-sha256"];
+    let got = build_string_to_sign(
+        "PUT",
+        "/bucket/my file.txt",
+        "b=2&a=hello%20world&a=1&flag",
+        &headers,
+        &signed_headers,
+        AMZ_DATE,
+        "20231114",
+        "us-east-1",
+        "s3",
+        &payload_hash,
+    )
+    .unwrap();
+
+    let expected_canonical_request = format!(
+        "PUT\n/bucket/my%20file.txt\na=1&a=hello%20world&b=2&flag=\nhost:127.0.0.1:8000\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{AMZ_DATE}\nx-custom:first val,second val\n\nhost;x-amz-content-sha256;x-amz-date;x-custom\n{payload_hash}"
+    );
+    let expected = format!(
+        "{SIGV4_ALGORITHM}\n{AMZ_DATE}\n20231114/us-east-1/s3/aws4_request\n{}",
+        sha256_hex(expected_canonical_request.as_bytes())
+    );
+    assert_eq!(got, expected);
+
+    // Root path + empty query fastpath matches canonical form identically.
+    let root_got = build_string_to_sign(
+        "GET",
+        "/",
+        "",
+        &headers,
+        &["host", "x-amz-date"],
+        AMZ_DATE,
+        "20231114",
+        "us-east-1",
+        "s3",
+        &payload_hash,
+    )
+    .unwrap();
+    let root_canonical = format!(
+        "GET\n/\n\nhost:127.0.0.1:8000\nx-amz-date:{AMZ_DATE}\n\nhost;x-amz-date\n{payload_hash}"
+    );
+    let root_expected = format!(
+        "{SIGV4_ALGORITHM}\n{AMZ_DATE}\n20231114/us-east-1/s3/aws4_request\n{}",
+        sha256_hex(root_canonical.as_bytes())
+    );
+    assert_eq!(root_got, root_expected);
+}

@@ -19,9 +19,9 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[derive(Default)]
 struct Memory(Mutex<BTreeMap<String, Vec<u8>>>);
@@ -95,6 +95,8 @@ struct Idp {
     jwks: Arc<Mutex<Value>>,
     requests: Arc<AtomicUsize>,
     failures: Arc<AtomicUsize>,
+    jwks_delay_ms: Arc<AtomicU64>,
+    jwks_started: Arc<tokio::sync::Notify>,
     flow: Arc<Mutex<Option<(String, String)>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -114,6 +116,10 @@ impl Idp {
         let requests = Arc::new(AtomicUsize::new(0));
         let failures = Arc::new(AtomicUsize::new(0));
         let server_failures = failures.clone();
+        let jwks_delay_ms = Arc::new(AtomicU64::new(0));
+        let server_jwks_delay_ms = jwks_delay_ms.clone();
+        let jwks_started = Arc::new(tokio::sync::Notify::new());
+        let server_jwks_started = jwks_started.clone();
         let flow = Arc::new(Mutex::new(None::<(String, String)>));
         let (server_issuer, server_jwks, server_requests, server_flow, server_key) = (
             issuer.clone(),
@@ -133,6 +139,8 @@ impl Idp {
                     server_key.clone(),
                 );
                 let failures = server_failures.clone();
+                let jwks_delay_ms = server_jwks_delay_ms.clone();
+                let jwks_started = server_jwks_started.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request: Request<Incoming>| {
                         let (issuer, jwks, requests, flow, key) = (
@@ -143,6 +151,8 @@ impl Idp {
                             key.clone(),
                         );
                         let failures = failures.clone();
+                        let jwks_delay_ms = jwks_delay_ms.clone();
+                        let jwks_started = jwks_started.clone();
                         async move {
                             if request.uri().path() == "/jwks"
                                 && failures
@@ -166,6 +176,11 @@ impl Idp {
                                 }
                                 "/jwks" => {
                                     requests.fetch_add(1, Ordering::SeqCst);
+                                    let delay_ms = jwks_delay_ms.load(Ordering::SeqCst);
+                                    if delay_ms > 0 {
+                                        jwks_started.notify_one();
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    }
                                     jwks.lock().unwrap().clone()
                                 }
                                 "/token" => {
@@ -204,6 +219,8 @@ impl Idp {
             jwks,
             requests,
             failures,
+            jwks_delay_ms,
+            jwks_started,
             flow,
             task,
         }
@@ -1373,6 +1390,62 @@ async fn oidc_catalog_rbac_cursor_sealing_and_dynamic_admin_recheck() {
     assert_eq!(inside["objects"].as_array().unwrap().len(), 20);
     assert_eq!(inside["prefixes"], json!([]));
     server.shutdown().await.unwrap();
+    authority.quiesce(Duration::from_secs(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn cached_kid_verifies_promptly_while_unknown_kid_jwks_refresh_sleeps() {
+    let idp = Idp::start().await;
+    *idp.jwks.lock().unwrap() = json!({
+        "keys": [{
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "kid": "kid-known",
+            "alg": "EdDSA",
+            "use": "sig",
+            "x": URL_SAFE_NO_PAD.encode(idp.key.verifying_key().to_bytes()),
+        }]
+    });
+    let mut config = idp.config();
+    config.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(10);
+    let authority = Authority::new(Arc::new(Memory::default()), config)
+        .await
+        .unwrap();
+
+    let known_token = sign(&idp.key, &claims(&idp.issuer), "kid-known");
+    let unknown_token = sign(&idp.key, &claims(&idp.issuer), "kid-unknown");
+
+    // Warm JWKS cache with `kid-known`.
+    let warmed = authority.verify_identity(&known_token).await.unwrap();
+    assert_eq!(warmed.subject, "person-stable");
+    assert_eq!(idp.requests.load(Ordering::SeqCst), 1);
+
+    // Allow cooldown to expire so the unknown `kid` triggers a slow JWKS fetch.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    idp.jwks_delay_ms.store(300, Ordering::SeqCst);
+
+    let unknown_authority = authority.clone();
+    let unknown_task =
+        tokio::spawn(async move { unknown_authority.verify_identity(&unknown_token).await });
+
+    tokio::time::timeout(Duration::from_secs(2), idp.jwks_started.notified())
+        .await
+        .unwrap();
+
+    // While `kid-unknown` is sleeping inside the 300ms JWKS HTTP `.await`,
+    // `kid-known` must read-hit without waiting on the refresh mutex.
+    let started = Instant::now();
+    let identity = authority.verify_identity(&known_token).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(identity.subject, "person-stable");
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "cached kid lookup blocked behind unknown-kid JWKS refresh: {elapsed:?}"
+    );
+
+    let unknown_err = unknown_task.await.unwrap().unwrap_err();
+    assert!(matches!(unknown_err, Error::Unauthorized));
+    assert_eq!(idp.requests.load(Ordering::SeqCst), 2);
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
 }
 
