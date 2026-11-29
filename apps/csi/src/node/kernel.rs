@@ -112,6 +112,8 @@ impl Device {
                     if remaining.is_zero() {
                         return Err(error);
                     }
+                    // Dedicated sync CSI node device-readiness backoff loop.
+                    #[allow(clippy::disallowed_methods)]
                     std::thread::sleep(device_ready_backoff(attempt).min(remaining));
                     attempt = attempt.saturating_add(1);
                 }
