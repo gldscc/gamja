@@ -241,25 +241,40 @@ AssertionConsumerServiceURL=\"{}\">\
         }
 
         let cert_key = xml::parse_x509_pem(&config.idp_certificate_pem)?;
+        if response_el.count_descendants_local("Assertion") != 1 {
+            return Err(Error::Unauthorized);
+        }
         let assertion = response_el
             .find_local("Assertion")
             .ok_or(Error::Unauthorized)?;
-        let signed = if assertion.find_local("Signature").is_some() {
-            xml::verify_signed_element(assertion, &cert_key).is_ok()
-        } else if response_el.find_local("Signature").is_some() {
-            xml::verify_signed_element(&response_el, &cert_key).is_ok()
-        } else {
-            false
-        };
-        if !signed {
+
+        let assertion_sigs = assertion.count_children_local("Signature");
+        let response_sigs = response_el.count_children_local("Signature");
+        if assertion_sigs > 1
+            || response_sigs > 1
+            || response_el.count_descendants_local("Signature") != assertion_sigs + response_sigs
+        {
             return Err(Error::Unauthorized);
         }
+        let (assertion_signed, response_signed) = if assertion_sigs == 1 {
+            xml::verify_signed_element(assertion, &cert_key)?;
+            (true, false)
+        } else if response_sigs == 1 {
+            xml::verify_signed_element(&response_el, &cert_key)?;
+            (false, true)
+        } else {
+            return Err(Error::Unauthorized);
+        };
 
-        let issuer = assertion
-            .find_local("Issuer")
-            .or_else(|| response_el.find_local("Issuer"))
-            .map(|el| el.text().trim().to_owned())
-            .unwrap_or_default();
+        let issuer = match (assertion_signed, response_signed) {
+            (true, false) => assertion.find_local("Issuer"),
+            (_, true) => assertion
+                .find_local("Issuer")
+                .or_else(|| response_el.find_local("Issuer")),
+            (false, false) => return Err(Error::Unauthorized),
+        }
+        .map(|el| el.text().trim().to_owned())
+        .unwrap_or_default();
         if issuer != config.entity_id {
             return Err(Error::Unauthorized);
         }
@@ -299,24 +314,31 @@ AssertionConsumerServiceURL=\"{}\">\
             .map(|el| el.text().trim().to_owned())
             .filter(|s| !s.is_empty())
             .ok_or(Error::Unauthorized)?;
-        if let Some(sc) = subject_el.find_local("SubjectConfirmation")
-            && let Some(scd) = sc.find_local("SubjectConfirmationData")
-        {
-            if let Some(irt) = scd.attr("InResponseTo")
-                && irt != in_response_to
-            {
-                return Err(Error::Unauthorized);
-            }
-            if let Some(recipient) = scd.attr("Recipient")
-                && recipient != self.saml_acs_url()?.as_str()
-            {
-                return Err(Error::Unauthorized);
-            }
-            if let Some(noa_s) = scd.attr("NotOnOrAfter")
-                && now >= parse_saml_iso8601(noa_s)?.saturating_add(skew)
-            {
-                return Err(Error::Unauthorized);
-            }
+
+        let acs_url = self.saml_acs_url()?;
+        if subject_el.count_children_local("SubjectConfirmation") != 1 {
+            return Err(Error::Unauthorized);
+        }
+        let sc = subject_el
+            .find_local("SubjectConfirmation")
+            .ok_or(Error::Unauthorized)?;
+        if sc.count_children_local("SubjectConfirmationData") != 1 {
+            return Err(Error::Unauthorized);
+        }
+        let scd = sc
+            .find_local("SubjectConfirmationData")
+            .ok_or(Error::Unauthorized)?;
+        let irt = scd.attr("InResponseTo").ok_or(Error::Unauthorized)?;
+        if irt != in_response_to {
+            return Err(Error::Unauthorized);
+        }
+        let recipient = scd.attr("Recipient").ok_or(Error::Unauthorized)?;
+        if recipient != acs_url.as_str() {
+            return Err(Error::Unauthorized);
+        }
+        let noa_s = scd.attr("NotOnOrAfter").ok_or(Error::Unauthorized)?;
+        if now >= parse_saml_iso8601(noa_s)?.saturating_add(skew) {
+            return Err(Error::Unauthorized);
         }
 
         let mut attrs: BTreeMap<String, Vec<String>> = BTreeMap::new();

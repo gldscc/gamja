@@ -106,20 +106,32 @@ fn der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8])> {
 
 /// Verify enveloped XMLDSig signature on either an Assertion or an enclosing Response.
 pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) -> Result<()> {
+    if target.local == "Signature" || target.count_descendants_local("Signature") != 1 {
+        return Err(Error::Unauthorized);
+    }
     let signature = target.find_local("Signature").ok_or(Error::Unauthorized)?;
+    if signature.count_descendants_local("SignedInfo") != 1 {
+        return Err(Error::Unauthorized);
+    }
     let signed_info = signature
         .find_local("SignedInfo")
         .ok_or(Error::Unauthorized)?;
+    if signed_info.count_children_local("SignatureMethod") != 1 {
+        return Err(Error::Unauthorized);
+    }
     let sig_method = signed_info
         .find_local("SignatureMethod")
         .and_then(|el| el.attr("Algorithm"))
         .ok_or(Error::Unauthorized)?;
+    if signed_info.count_descendants_local("Reference") != 1 {
+        return Err(Error::Unauthorized);
+    }
     let reference = signed_info
         .find_local("Reference")
         .ok_or(Error::Unauthorized)?;
     let uri = reference.attr("URI").ok_or(Error::Unauthorized)?;
     let target_id = target.attr("ID").ok_or(Error::Unauthorized)?;
-    if uri != format!("#{target_id}") {
+    if target_id.is_empty() || uri != format!("#{target_id}") {
         return Err(Error::Unauthorized);
     }
 
@@ -150,6 +162,11 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
         return Err(Error::Unauthorized);
     }
 
+    if reference.count_children_local("DigestMethod") != 1
+        || reference.count_children_local("DigestValue") != 1
+    {
+        return Err(Error::Unauthorized);
+    }
     let digest_alg = reference
         .find_local("DigestMethod")
         .and_then(|el| el.attr("Algorithm"))
@@ -191,6 +208,9 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
     }
     let c14n_signed_info = canonicalize_exc_c14n(signed_info, false, &si_prefixes);
 
+    if signature.count_children_local("SignatureValue") != 1 {
+        return Err(Error::Unauthorized);
+    }
     let sig_b64: String = signature
         .find_local("SignatureValue")
         .ok_or(Error::Unauthorized)?
@@ -227,4 +247,126 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saml::xml::parse_xml;
+    use ring::{
+        rand::SystemRandom,
+        signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair},
+    };
+
+    fn test_keypair_and_cert() -> (EcdsaKeyPair, CertPublicKey) {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let keypair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                .unwrap();
+        let cert_key = CertPublicKey {
+            alg: PublicKeyAlgorithm::EcdsaP256Sha256,
+            key_bytes: keypair.public_key().as_ref().to_vec(),
+        };
+        (keypair, cert_key)
+    }
+
+    fn sign_assertion_parts(keypair: &EcdsaKeyPair, id: &str) -> (String, String) {
+        let rng = SystemRandom::new();
+        let c14n_assertion = format!(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{id}\"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+        );
+        let digest_b64 = STANDARD.encode(Sha256::digest(c14n_assertion.as_bytes()));
+        let signed_info = format!(
+            "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
+<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod>\
+<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256\"></ds:SignatureMethod>\
+<ds:Reference URI=\"#{id}\">\
+<ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"></ds:Transform><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms>\
+<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>\
+<ds:DigestValue>{digest_b64}</ds:DigestValue>\
+</ds:Reference></ds:SignedInfo>"
+        );
+        let sig_bytes = keypair.sign(&rng, signed_info.as_bytes()).unwrap();
+        let sig_b64 = STANDARD.encode(sig_bytes.as_ref());
+        let signature_xml = format!(
+            "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>"
+        );
+        (signed_info, signature_xml)
+    }
+
+    #[test]
+    fn verify_signed_element_enforces_exact_single_signature_signed_info_and_reference() {
+        let (keypair, cert_key) = test_keypair_and_cert();
+        let (signed_info, signature_xml) = sign_assertion_parts(&keypair, "_a1");
+
+        // Valid single signature, SignedInfo, and Reference.
+        let valid_xml = format!(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}<saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+        );
+        let valid_el = parse_xml(&valid_xml).unwrap();
+        assert!(verify_signed_element(&valid_el, &cert_key).is_ok());
+
+        // Missing signature.
+        let no_sig = parse_xml("<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer></saml:Assertion>").unwrap();
+        assert!(matches!(
+            verify_signed_element(&no_sig, &cert_key),
+            Err(Error::Unauthorized)
+        ));
+
+        // Duplicate direct Signature on target.
+        let two_direct_sigs = parse_xml(&format!(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}{signature_xml}<saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+        ))
+        .unwrap();
+        assert!(matches!(
+            verify_signed_element(&two_direct_sigs, &cert_key),
+            Err(Error::Unauthorized)
+        ));
+
+        // Nested Signature inside child alongside valid direct Signature.
+        let nested_extra_sig = parse_xml(&format!(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}<saml:Subject>{signature_xml}<saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+        ))
+        .unwrap();
+        assert!(matches!(
+            verify_signed_element(&nested_extra_sig, &cert_key),
+            Err(Error::Unauthorized)
+        ));
+
+        // Single Signature that is NOT a direct child of target.
+        let non_direct_sig = parse_xml(&format!(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject>{signature_xml}<saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+        ))
+        .unwrap();
+        assert!(matches!(
+            verify_signed_element(&non_direct_sig, &cert_key),
+            Err(Error::Unauthorized)
+        ));
+
+        // Two SignedInfo elements inside Signature.
+        let two_signed_info = parse_xml(&format!(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{signed_info}{signed_info}<ds:SignatureValue>AAAA</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+        ))
+        .unwrap();
+        assert!(matches!(
+            verify_signed_element(&two_signed_info, &cert_key),
+            Err(Error::Unauthorized)
+        ));
+
+        // Two Reference elements inside SignedInfo.
+        let double_ref_si = signed_info.replacen(
+            "</ds:SignedInfo>",
+            "<ds:Reference URI=\"#_other\"></ds:Reference></ds:SignedInfo>",
+            1,
+        );
+        let two_refs = parse_xml(&format!(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{double_ref_si}<ds:SignatureValue>AAAA</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+        ))
+        .unwrap();
+        assert!(matches!(
+            verify_signed_element(&two_refs, &cert_key),
+            Err(Error::Unauthorized)
+        ));
+    }
 }
