@@ -9,7 +9,10 @@ use crate::{
     DistanceMetric, Error, KmeansConfig, Result,
     kmeans::train_kmeans,
     simd,
-    spfresh::{CentroidDirectory, DirEntry, PostingListId, VectorRecordId, list::PostingList},
+    spfresh::{
+        CentroidDirectory, DirEntry, PostingListId, VectorRecordId,
+        list::{PostingList, PostingListAppendScratch},
+    },
 };
 
 pub(super) struct LireState {
@@ -18,6 +21,7 @@ pub(super) struct LireState {
     pub(super) touched: BTreeSet<PostingListId>,
     pub(super) dirty: BTreeSet<PostingListId>,
     pub(super) moved: BTreeMap<VectorRecordId, (PostingListId, u64)>,
+    pub(super) append_scratch: PostingListAppendScratch,
     pub(super) splits: u64,
     pub(super) merges: u64,
     pub(super) reassigned_vectors: u64,
@@ -31,6 +35,7 @@ impl LireState {
             touched: BTreeSet::new(),
             dirty: BTreeSet::new(),
             moved: BTreeMap::new(),
+            append_scratch: PostingListAppendScratch::default(),
             splits: 0,
             merges: 0,
             reassigned_vectors: 0,
@@ -51,13 +56,7 @@ impl LireState {
         storage: &mut S,
         list_id: PostingListId,
     ) -> Result<&mut PostingList> {
-        match self.lists.entry(list_id) {
-            std::collections::btree_map::Entry::Occupied(e) => Ok(e.into_mut()),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let loaded = storage.load_list(list_id)?;
-                Ok(e.insert(loaded))
-            }
-        }
+        load_list_mut(&mut self.lists, storage, list_id)
     }
 
     pub(super) fn remove_batch_from_list<S: PostingStorage>(
@@ -95,8 +94,8 @@ impl LireState {
         vec: &[f32],
     ) -> Result<()> {
         let (new_count, new_ver) = {
-            let list = self.load_mut(storage, list_id)?;
-            list.append_vector(id, version, pk_hash, vec)?;
+            let list = load_list_mut(&mut self.lists, storage, list_id)?;
+            list.append_vector_with_scratch(id, version, pk_hash, vec, &mut self.append_scratch)?;
             (list.len() as u32, list.version)
         };
         self.sync_dir_entry(list_id, new_count, new_ver);
@@ -252,7 +251,13 @@ impl LireState {
             let new_ver = parent.record_versions[slot].saturating_add(1);
             let pk_hash = parent.pk_hashes[slot];
             let vec = &raw_flat[slot * dim..(slot + 1) * dim];
-            list1.append_vector(rec_id, new_ver, pk_hash, vec)?;
+            list1.append_vector_with_scratch(
+                rec_id,
+                new_ver,
+                pk_hash,
+                vec,
+                &mut self.append_scratch,
+            )?;
             self.moved.insert(rec_id, (id1, new_ver));
         }
         for &slot in &bucket2 {
@@ -260,7 +265,13 @@ impl LireState {
             let new_ver = parent.record_versions[slot].saturating_add(1);
             let pk_hash = parent.pk_hashes[slot];
             let vec = &raw_flat[slot * dim..(slot + 1) * dim];
-            list2.append_vector(rec_id, new_ver, pk_hash, vec)?;
+            list2.append_vector_with_scratch(
+                rec_id,
+                new_ver,
+                pk_hash,
+                vec,
+                &mut self.append_scratch,
+            )?;
             self.moved.insert(rec_id, (id2, new_ver));
         }
 
@@ -313,9 +324,21 @@ impl LireState {
                     if let Some((old_ver, pk_hash, raw_vec)) = removed {
                         let new_ver = old_ver.saturating_add(1);
                         if target == id1 {
-                            list1.append_vector(rec_id, new_ver, pk_hash, &raw_vec)?;
+                            list1.append_vector_with_scratch(
+                                rec_id,
+                                new_ver,
+                                pk_hash,
+                                &raw_vec,
+                                &mut self.append_scratch,
+                            )?;
                         } else {
-                            list2.append_vector(rec_id, new_ver, pk_hash, &raw_vec)?;
+                            list2.append_vector_with_scratch(
+                                rec_id,
+                                new_ver,
+                                pk_hash,
+                                &raw_vec,
+                                &mut self.append_scratch,
+                            )?;
                         }
                         self.moved.insert(rec_id, (target, new_ver));
                         self.reassigned_vectors += 1;
@@ -403,13 +426,19 @@ impl LireState {
         let mut vec_buf = vec![0.0f32; small.dim];
         let mut merged_records = Vec::with_capacity(small.len());
         let (new_count, new_ver) = {
-            let sibling = self.load_mut(storage, sibling_id)?;
+            let sibling = load_list_mut(&mut self.lists, storage, sibling_id)?;
             for slot in 0..small.len() {
                 let rec_id = small.record_ids[slot];
                 let new_ver = small.record_versions[slot].saturating_add(1);
                 let pk_hash = small.pk_hashes[slot];
                 small.extract_raw_f32(slot, &mut vec_buf)?;
-                sibling.append_vector(rec_id, new_ver, pk_hash, &vec_buf)?;
+                sibling.append_vector_with_scratch(
+                    rec_id,
+                    new_ver,
+                    pk_hash,
+                    &vec_buf,
+                    &mut self.append_scratch,
+                )?;
                 merged_records.push((rec_id, new_ver));
             }
             if small.is_empty() {
@@ -470,6 +499,20 @@ impl LireState {
             merges: self.merges,
             reassigned_vectors: self.reassigned_vectors,
         })
+    }
+}
+
+fn load_list_mut<'a, S: PostingStorage>(
+    lists: &'a mut BTreeMap<PostingListId, PostingList>,
+    storage: &mut S,
+    list_id: PostingListId,
+) -> Result<&'a mut PostingList> {
+    match lists.entry(list_id) {
+        std::collections::btree_map::Entry::Occupied(e) => Ok(e.into_mut()),
+        std::collections::btree_map::Entry::Vacant(e) => {
+            let loaded = storage.load_list(list_id)?;
+            Ok(e.insert(loaded))
+        }
     }
 }
 

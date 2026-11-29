@@ -19,7 +19,7 @@ pub use lire::{
     InMemoryPostingStorage, LireOutcome, PostingStorage, VectorDelete, VectorUpsert,
     apply_mutations,
 };
-pub use list::PostingList;
+pub use list::{PostingList, PostingListAppendScratch};
 pub use microbatch::{FusionScheduler, MicroBatchConfig, MicroBatchFusion, MicroBatchStats};
 pub use search::{
     SearchHit, SearchParams, SearchScratch, search_spfresh, search_spfresh_cascade,

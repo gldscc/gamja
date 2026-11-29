@@ -7,6 +7,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Bound,
+    sync::Arc,
 };
 
 use super::{
@@ -81,15 +82,25 @@ impl FieldIndex {
 /// In-memory inverted index over non-PK payload attributes for `u32` document IDs.
 #[derive(Debug, Clone, Default)]
 pub struct PayloadIndex {
-    fields: HashMap<String, FieldIndex>,
+    fields: HashMap<Arc<str>, FieldIndex>,
     live_docs: DocBitset,
-    doc_values: HashMap<u32, Vec<(String, PayloadValue)>>,
+    doc_values: HashMap<u32, Vec<(Arc<str>, PayloadValue)>>,
 }
 
 impl PayloadIndex {
     /// Creates an empty [`PayloadIndex`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn intern_field(&mut self, name: &str, field_type: PayloadFieldType) -> Arc<str> {
+        if let Some((canonical, _)) = self.fields.get_key_value(name) {
+            return Arc::clone(canonical);
+        }
+        let canonical: Arc<str> = Arc::from(name);
+        self.fields
+            .insert(Arc::clone(&canonical), FieldIndex::new(field_type));
+        canonical
     }
 
     /// Registers an indexed payload field of `field_type`.
@@ -102,7 +113,7 @@ impl PayloadIndex {
         if name.is_empty() {
             return Err(Error::InvalidArgument("payload field name cannot be empty"));
         }
-        if let Some(existing) = self.fields.get(&name) {
+        if let Some(existing) = self.fields.get(name.as_str()) {
             if existing.field_type() != field_type {
                 return Err(Error::InvalidArgument(
                     "payload field already defined with different type",
@@ -110,7 +121,8 @@ impl PayloadIndex {
             }
             return Ok(());
         }
-        self.fields.insert(name, FieldIndex::new(field_type));
+        self.fields
+            .insert(Arc::<str>::from(name), FieldIndex::new(field_type));
         Ok(())
     }
 
@@ -128,7 +140,7 @@ impl PayloadIndex {
 
     /// Inserts or replaces all indexed payload attributes for `doc_id`.
     pub fn upsert_doc(&mut self, doc_id: u32, attrs: &[(&str, PayloadValue)]) -> Result<()> {
-        let mut validated = Vec::with_capacity(attrs.len());
+        let mut validated: Vec<(&str, PayloadValue)> = Vec::with_capacity(attrs.len());
         let mut seen_fields: HashMap<&str, PayloadFieldType> = HashMap::with_capacity(attrs.len());
 
         for (field_name, value) in attrs {
@@ -160,20 +172,21 @@ impl PayloadIndex {
                     PayloadValue::TagSet(unique.into_iter().collect())
                 }
             };
-            validated.push(((*field_name).to_string(), clean_val));
+            validated.push((*field_name, clean_val));
         }
 
         self.remove_doc(doc_id);
         self.live_docs.insert(doc_id);
 
-        for (field_name, val) in &validated {
-            let fidx = self
-                .fields
-                .entry(field_name.clone())
-                .or_insert_with(|| FieldIndex::new(val.field_type()));
-            insert_field_posting(fidx, doc_id, val)?;
+        let mut stored_attrs = Vec::with_capacity(validated.len());
+        for (field_name, val) in validated {
+            let canonical = self.intern_field(field_name, val.field_type());
+            if let Some(fidx) = self.fields.get_mut(canonical.as_ref()) {
+                insert_field_posting(fidx, doc_id, &val)?;
+            }
+            stored_attrs.push((canonical, val));
         }
-        self.doc_values.insert(doc_id, validated);
+        self.doc_values.insert(doc_id, stored_attrs);
         Ok(())
     }
 
@@ -184,12 +197,26 @@ impl PayloadIndex {
         }
         if let Some(old_attrs) = self.doc_values.remove(&doc_id) {
             for (field_name, val) in old_attrs {
-                if let Some(fidx) = self.fields.get_mut(&field_name) {
+                if let Some(fidx) = self.fields.get_mut(field_name.as_ref()) {
                     remove_field_posting(fidx, doc_id, &val);
                 }
             }
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn field_key_arc(&self, field: &str) -> Option<&Arc<str>> {
+        self.fields.get_key_value(field).map(|(k, _)| k)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn doc_field_key_arc(&self, doc_id: u32, field: &str) -> Option<&Arc<str>> {
+        self.doc_values
+            .get(&doc_id)?
+            .iter()
+            .find(|(k, _)| k.as_ref() == field)
+            .map(|(k, _)| k)
     }
 
     /// Evaluates `predicate` and returns the matching [`DocIdSet`].
@@ -345,20 +372,27 @@ impl PayloadIndex {
                 "TagContainsAll predicate requires TagSet payload field",
             ));
         };
-        let mut lists: Vec<&Vec<u32>> = Vec::with_capacity(tags.len());
+        let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
         for tag in tags {
             let Some(list) = map.get(tag) else {
                 return Ok(DocIdSet::empty());
             };
-            lists.push(list);
+            lists.push(list.as_slice());
         }
         lists.sort_by_key(|l| l.len());
-        let mut acc = DocIdSet::from_sorted(lists[0].clone());
-        for list in &lists[1..] {
-            acc = acc.intersect(&DocIdSet::from_sorted((*list).clone()));
+        if lists[0].is_empty() {
+            return Ok(DocIdSet::empty());
+        }
+        let mut acc = if lists.len() == 1 {
+            DocIdSet::from_sorted(lists[0].to_vec())
+        } else {
+            DocIdSet::from_sorted(super::intersect_sorted(lists[0], lists[1]))
+        };
+        for list in lists.iter().skip(2) {
             if acc.is_empty() {
                 break;
             }
+            acc = acc.intersect_sorted_slice(list);
         }
         Ok(acc)
     }
@@ -367,7 +401,20 @@ impl PayloadIndex {
         if children.is_empty() {
             return Ok(DocIdSet::from_bitset(self.live_docs.clone()));
         }
-        let mut iter = children.iter();
+        if children.len() == 1 {
+            return self.evaluate(&children[0]);
+        }
+        let mut ordered: Vec<(u8, usize, usize)> = children
+            .iter()
+            .enumerate()
+            .map(|(idx, child)| {
+                let (tier, est) = self.and_child_priority(child);
+                (tier, est, idx)
+            })
+            .collect();
+        ordered.sort_unstable();
+
+        let mut iter = ordered.into_iter().map(|(_, _, idx)| &children[idx]);
         let Some(first) = iter.next() else {
             return Ok(DocIdSet::from_bitset(self.live_docs.clone()));
         };
@@ -376,10 +423,107 @@ impl PayloadIndex {
             if acc.is_empty() {
                 return Ok(DocIdSet::empty());
             }
-            let rhs = self.evaluate(child)?;
-            acc = acc.intersect(&rhs);
+            acc = self.intersect_with_predicate(acc, child)?;
         }
         Ok(acc)
+    }
+
+    fn and_child_priority(&self, pred: &PayloadPredicate) -> (u8, usize) {
+        match pred {
+            PayloadPredicate::Eq { field, value } => (0, self.count_eq(field, value).unwrap_or(0)),
+            PayloadPredicate::BoolEq { field, value } => (
+                0,
+                self.count_eq(field, &PayloadQueryValue::Bool(*value))
+                    .unwrap_or(0),
+            ),
+            PayloadPredicate::TagContainsAll { field, tags } => {
+                let est = if tags.is_empty() {
+                    self.live_docs.len()
+                } else if let Some(FieldIndex::TagSet(map)) = self.fields.get(field.as_str()) {
+                    tags.iter()
+                        .map(|t| map.get(t).map_or(0, Vec::len))
+                        .min()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                (0, est)
+            }
+            PayloadPredicate::In { field, values } => {
+                let est = if let Some(fidx) = self.fields.get(field.as_str()) {
+                    values
+                        .iter()
+                        .map(|v| lookup_eq_slice(fidx, v).map_or(0, |s| s.len()))
+                        .sum()
+                } else {
+                    0
+                };
+                (1, est)
+            }
+            PayloadPredicate::TagContainsAny { field, tags } => {
+                let est = if let Some(FieldIndex::TagSet(map)) = self.fields.get(field.as_str()) {
+                    tags.iter().map(|t| map.get(t).map_or(0, Vec::len)).sum()
+                } else {
+                    0
+                };
+                (1, est)
+            }
+            PayloadPredicate::Range { .. } | PayloadPredicate::And(_) => (2, usize::MAX),
+            PayloadPredicate::Or(_) => (3, usize::MAX),
+        }
+    }
+
+    fn intersect_with_predicate(
+        &self,
+        acc: DocIdSet,
+        child: &PayloadPredicate,
+    ) -> Result<DocIdSet> {
+        match child {
+            PayloadPredicate::Eq { field, value } => {
+                let Some(fidx) = self.fields.get(field.as_str()) else {
+                    return Ok(DocIdSet::empty());
+                };
+                let slice = lookup_eq_slice(fidx, value)?;
+                Ok(acc.intersect_sorted_slice(slice))
+            }
+            PayloadPredicate::BoolEq { field, value } => {
+                let Some(fidx) = self.fields.get(field.as_str()) else {
+                    return Ok(DocIdSet::empty());
+                };
+                let slice = lookup_eq_slice(fidx, &PayloadQueryValue::Bool(*value))?;
+                Ok(acc.intersect_sorted_slice(slice))
+            }
+            PayloadPredicate::TagContainsAll { field, tags } if !tags.is_empty() => {
+                let Some(fidx) = self.fields.get(field.as_str()) else {
+                    return Ok(DocIdSet::empty());
+                };
+                let FieldIndex::TagSet(map) = fidx else {
+                    return Err(Error::InvalidArgument(
+                        "TagContainsAll predicate requires TagSet payload field",
+                    ));
+                };
+                let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
+                for tag in tags {
+                    let Some(list) = map.get(tag) else {
+                        return Ok(DocIdSet::empty());
+                    };
+                    lists.push(list.as_slice());
+                }
+                lists.sort_by_key(|l| l.len());
+                let mut cur = acc;
+                for list in lists {
+                    if cur.is_empty() {
+                        return Ok(DocIdSet::empty());
+                    }
+                    cur = cur.intersect_sorted_slice(list);
+                }
+                Ok(cur)
+            }
+            _ => {
+                let rhs = self.evaluate(child)?;
+                Ok(acc.intersect(&rhs))
+            }
+        }
     }
 
     fn eval_or(&self, children: &[PayloadPredicate]) -> Result<DocIdSet> {

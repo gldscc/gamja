@@ -215,3 +215,210 @@ fn doc_bitset_and_doc_id_set_operations_match() {
     assert!(b.contains(100));
     assert!(!b.contains(101));
 }
+
+#[test]
+fn doc_id_set_intersect_sorted_slice_matches_intersect() {
+    let dense: Vec<u32> = (0..1_000).step_by(2).collect();
+    let sparse = [4u32, 100, 512, 998, 1_500];
+    let disjoint = [1u32, 3, 5, 999];
+
+    let sorted_set = DocIdSet::from_sorted(dense.clone());
+    let bitset_set = DocIdSet::from_bitset(DocBitset::from_sorted_ids(&dense));
+
+    // Galloping path (small.len() * 16 < large.len())
+    assert_eq!(
+        sorted_set.intersect_sorted_slice(&sparse).to_sorted_vec(),
+        vec![4, 100, 512, 998]
+    );
+    assert_eq!(
+        bitset_set.intersect_sorted_slice(&sparse).to_sorted_vec(),
+        vec![4, 100, 512, 998]
+    );
+    assert_eq!(
+        DocIdSet::from_sorted(sparse.to_vec())
+            .intersect_sorted_slice(&dense)
+            .to_sorted_vec(),
+        vec![4, 100, 512, 998]
+    );
+
+    // Two-pointer path & disjoint/empty slices
+    let mid: Vec<u32> = (100..600).step_by(3).collect();
+    let expected_mid: Vec<u32> = mid.iter().copied().filter(|x| x % 2 == 0).collect();
+    assert_eq!(
+        sorted_set.intersect_sorted_slice(&mid).to_sorted_vec(),
+        expected_mid
+    );
+    assert_eq!(
+        bitset_set.intersect_sorted_slice(&mid).to_sorted_vec(),
+        expected_mid
+    );
+    assert!(sorted_set.intersect_sorted_slice(&disjoint).is_empty());
+    assert!(bitset_set.intersect_sorted_slice(&disjoint).is_empty());
+    assert!(sorted_set.intersect_sorted_slice(&[]).is_empty());
+    assert!(DocIdSet::empty().intersect_sorted_slice(&dense).is_empty());
+}
+
+#[test]
+fn eval_tags_all_mixed_eval_and_and_arc_interning() {
+    use std::sync::Arc;
+
+    let mut idx = PayloadIndex::new();
+    idx.define_field("tenant", PayloadFieldType::Keyword)
+        .unwrap();
+    idx.define_field("active", PayloadFieldType::Bool).unwrap();
+    idx.define_field("score", PayloadFieldType::Numeric)
+        .unwrap();
+    idx.define_field("tags", PayloadFieldType::TagSet).unwrap();
+
+    for doc_id in 0..240u32 {
+        let tenant = match doc_id % 12 {
+            0 => "acme",
+            1 | 2 => "beta",
+            _ => "gamma",
+        };
+        let active = doc_id % 2 == 0;
+        let mut tags = vec!["common".to_string()];
+        if doc_id % 3 == 0 {
+            tags.push("fast".to_string());
+        }
+        if doc_id % 4 == 0 {
+            tags.push("verified".to_string());
+        }
+        if doc_id % 5 == 0 {
+            tags.push("prod".to_string());
+        }
+        idx.upsert_doc(
+            doc_id,
+            &[
+                ("tenant", PayloadValue::Keyword(tenant.into())),
+                ("active", PayloadValue::Bool(active)),
+                ("score", PayloadValue::Numeric(doc_id as f64)),
+                ("tags", PayloadValue::TagSet(tags)),
+                // Implicitly defined field (not pre-registered via define_field).
+                (
+                    "region",
+                    PayloadValue::Keyword(if doc_id % 2 == 0 { "us" } else { "eu" }.into()),
+                ),
+            ],
+        )
+        .unwrap();
+    }
+
+    // Verify Arc<str> field name interning shares exact Arc pointers across documents and fields map.
+    for field in ["tenant", "active", "score", "tags", "region"] {
+        let canonical = idx.field_key_arc(field).unwrap();
+        let d0 = idx.doc_field_key_arc(0, field).unwrap();
+        let d1 = idx.doc_field_key_arc(1, field).unwrap();
+        let d239 = idx.doc_field_key_arc(239, field).unwrap();
+        assert!(Arc::ptr_eq(canonical, d0));
+        assert!(Arc::ptr_eq(canonical, d1));
+        assert!(Arc::ptr_eq(canonical, d239));
+    }
+
+    // TagContainsAll across 1, 3, missing, and empty tag lists.
+    let single_tag = PayloadPredicate::TagContainsAll {
+        field: "tags".into(),
+        tags: vec!["prod".into()],
+    };
+    assert_eq!(
+        idx.evaluate(&single_tag).unwrap().to_sorted_vec(),
+        (0..240u32).filter(|d| d % 5 == 0).collect::<Vec<_>>()
+    );
+
+    let three_tags = PayloadPredicate::TagContainsAll {
+        field: "tags".into(),
+        tags: vec![
+            "common".into(),
+            "fast".into(),
+            "verified".into(),
+            "prod".into(),
+        ],
+    };
+    assert_eq!(
+        idx.evaluate(&three_tags).unwrap().to_sorted_vec(),
+        vec![0, 60, 120, 180]
+    );
+
+    let missing_tag = PayloadPredicate::TagContainsAll {
+        field: "tags".into(),
+        tags: vec!["common".into(), "nonexistent".into()],
+    };
+    assert!(idx.evaluate(&missing_tag).unwrap().is_empty());
+
+    let empty_tags = PayloadPredicate::TagContainsAll {
+        field: "tags".into(),
+        tags: vec![],
+    };
+    assert_eq!(idx.evaluate(&empty_tags).unwrap().len(), 240);
+
+    // Mixed And with expensive Or/Range first and selective Eq/BoolEq/TagContainsAll after.
+    let mixed_and = PayloadPredicate::And(vec![
+        PayloadPredicate::Or(vec![
+            PayloadPredicate::Range {
+                field: "score".into(),
+                min: Some(0.0),
+                min_inclusive: true,
+                max: Some(150.0),
+                max_inclusive: true,
+            },
+            PayloadPredicate::In {
+                field: "tenant".into(),
+                values: vec![
+                    PayloadQueryValue::Keyword("acme".into()),
+                    PayloadQueryValue::Keyword("beta".into()),
+                ],
+            },
+        ]),
+        PayloadPredicate::Range {
+            field: "score".into(),
+            min: Some(20.0),
+            min_inclusive: true,
+            max: Some(200.0),
+            max_inclusive: false,
+        },
+        PayloadPredicate::TagContainsAll {
+            field: "tags".into(),
+            tags: vec!["common".into(), "fast".into(), "prod".into()],
+        },
+        PayloadPredicate::BoolEq {
+            field: "active".into(),
+            value: true,
+        },
+        PayloadPredicate::Eq {
+            field: "tenant".into(),
+            value: PayloadQueryValue::Keyword("acme".into()),
+        },
+    ]);
+    // tenant == "acme" => d % 12 == 0; active => even; tags(fast & prod) => d % 15 == 0 => lcm(12,15)=60;
+    // score in [20, 200) => {60, 120, 180}; Or matches (<=150 or tenant in {acme,beta}) => all three!
+    assert_eq!(
+        idx.evaluate(&mixed_and).unwrap().to_sorted_vec(),
+        vec![60, 120, 180]
+    );
+
+    // Early empty-set short-circuit in eval_and when selective Eq matches nothing.
+    let empty_and = PayloadPredicate::And(vec![
+        PayloadPredicate::Or(vec![
+            PayloadPredicate::BoolEq {
+                field: "active".into(),
+                value: true,
+            },
+            PayloadPredicate::BoolEq {
+                field: "active".into(),
+                value: false,
+            },
+        ]),
+        PayloadPredicate::Range {
+            field: "score".into(),
+            min: Some(0.0),
+            min_inclusive: true,
+            max: Some(240.0),
+            max_inclusive: true,
+        },
+        PayloadPredicate::Eq {
+            field: "tenant".into(),
+            value: PayloadQueryValue::Keyword("no-such-tenant".into()),
+        },
+    ]);
+    assert!(idx.evaluate(&empty_and).unwrap().is_empty());
+}
