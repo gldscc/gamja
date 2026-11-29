@@ -6,7 +6,7 @@ use super::{
     review::Tier2AiReview,
     rules::{RuleActionSpec, RuleSet},
     verify::{
-        IssueTier2CardContext, Tier1AndTier2Context, default_compensatory_rollback,
+        IssueTier2CardRequest, TierExecutionRequest, default_compensatory_rollback,
         dispatch_tier1_backend, execute_tier1_and_tier2, format_tier1_action, format_tier2_action,
         issue_tier2_card, tier1_args_json, verify_and_maybe_rollback,
     },
@@ -528,7 +528,7 @@ impl DecisionEngine {
                         .seq;
                     (rec, rb_hint, PrescriptionStatus::SuppressedByMaintenance)
                 } else {
-                    let st = issue_tier2_card(IssueTier2CardContext {
+                    let card_outcome = issue_tier2_card(IssueTier2CardRequest {
                         t2: &t2,
                         rule: &rule,
                         alert,
@@ -541,14 +541,18 @@ impl DecisionEngine {
                         actor: &actor,
                         now_ms,
                         cards,
-                        blocked_cards: &mut blocked_cards,
                         next_card_seq,
-                        approval_card_id: &mut approval_card_id,
-                        dossier_out: &mut dossier,
-                        audit_seq: &mut audit_seq,
                     })
                     .await;
-                    (rec, rb_hint, st)
+                    if let Some(card) = card_outcome.blocked_card {
+                        blocked_cards.push(card);
+                    }
+                    approval_card_id = card_outcome.approval_card_id;
+                    dossier = card_outcome.dossier;
+                    if let Some(seq) = card_outcome.audit_seq {
+                        audit_seq = seq;
+                    }
+                    (rec, rb_hint, card_outcome.status)
                 }
             }
             RuleActionSpec::Tier1AndTier2 {
@@ -556,7 +560,7 @@ impl DecisionEngine {
                 tier2_action,
                 verify_after_exec,
             } => {
-                execute_tier1_and_tier2(Tier1AndTier2Context {
+                let outcome = execute_tier1_and_tier2(TierExecutionRequest {
                     tier1_templates: tier1_actions,
                     tier2_template: tier2_action,
                     verify_after_exec: *verify_after_exec,
@@ -571,16 +575,25 @@ impl DecisionEngine {
                     audit,
                     actor: &actor,
                     now_ms,
-                    executed_tier1: &mut executed_tier1,
                     cards,
-                    blocked_cards: &mut blocked_cards,
                     next_card_seq,
-                    approval_card_id: &mut approval_card_id,
-                    dossier_out: &mut dossier,
-                    verification: &mut verification,
-                    audit_seq: &mut audit_seq,
                 })
-                .await
+                .await;
+                executed_tier1.extend(outcome.executed_tier1);
+                blocked_cards.extend(outcome.blocked_cards);
+                approval_card_id = outcome.approval_card_id;
+                dossier = outcome.dossier;
+                if let Some(ver) = outcome.verification {
+                    verification = Some(ver);
+                }
+                if let Some(seq) = outcome.audit_seq {
+                    audit_seq = seq;
+                }
+                (
+                    outcome.recommended_action,
+                    outcome.rollback_hint,
+                    outcome.status,
+                )
             }
             RuleActionSpec::Advisory { recommendation } => {
                 audit_seq = audit

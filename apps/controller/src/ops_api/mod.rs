@@ -62,7 +62,75 @@ pub(crate) async fn handle_request(
         Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
         None => (req.path.clone(), None),
     };
-    match route_path.as_str() {
+    let path = route_path.as_str();
+    match path {
+        "/v1/ctrl/events/outbox"
+        | "/v1/ctrl/events/replay"
+        | "/v1/events/stream"
+        | "/v1/ctrl/events/stream" => {
+            handle_events_routes(consensus, path, query.as_deref(), req).await
+        }
+        "/v1/ctrl/hooks/list"
+        | "/v1/ctrl/hooks/upsert"
+        | "/v1/ctrl/hooks/delete"
+        | "/v1/ctrl/hooks/dlq/list"
+        | "/v1/ctrl/hooks/dlq/replay"
+        | "/v1/ctrl/hooks/test" => handle_hooks_routes(consensus, path, req).await,
+        "/v1/ctrl/ops/telemetry"
+        | "/v1/ctrl/ops/doctor"
+        | "/v1/ctrl/ops/preflight"
+        | "/v1/ctrl/ops/topology/plan"
+        | "/v1/ctrl/ops/upgrade/plan"
+        | "/v1/ctrl/ops/upgrade/verify"
+        | "/v1/ctrl/ops/runtime-limits" => {
+            handle_ops_diagnostics_routes(consensus, path, req).await
+        }
+        "/v1/ctrl/ops/quotas/upsert"
+        | "/v1/ctrl/ops/quotas/list"
+        | "/v1/ctrl/ops/ilm/upsert"
+        | "/v1/ctrl/ops/ilm/list"
+        | "/v1/ctrl/ops/backups/schedule/upsert"
+        | "/v1/ctrl/ops/backups/schedule/list" => {
+            handle_ops_policy_routes(consensus, path, req).await
+        }
+        "/v1/ctrl/ops/auth/get" | "/v1/ctrl/ops/auth/upsert" | "/v1/ctrl/ops/auth/scim/rotate" => {
+            handle_ops_auth_routes(consensus, path, req).await
+        }
+        p if p.starts_with("/v1/ctrl/ops/autorag/") => {
+            autorag::handle_autorag_request(consensus, p, req).await
+        }
+        p if p.starts_with("/v1/ctrl/ops/branches/") => {
+            branches::handle_branch_request(consensus, p, req).await
+        }
+        p if p.starts_with("/v1/ctrl/ops/projections/") => {
+            projections::handle_projection_request(consensus, p, req).await
+        }
+        p if p.starts_with("/v1/ctrl/ops/shield/") => {
+            shield::handle_shield_request(consensus, p, req).await
+        }
+        _ => error_json(404, "unknown controller ops API path"),
+    }
+}
+
+fn require_readable(
+    consensus: &ConsensusEngine,
+    req: &ControllerHttpRequest,
+    roles: &[PeerRole],
+) -> Result<(), ControllerHttpResponse> {
+    require_roles(req.peer.as_ref(), roles)?;
+    consensus
+        .require_readable_quorum()
+        .map(|_| ())
+        .map_err(propose_error_response)
+}
+
+async fn handle_events_routes(
+    consensus: &Arc<ConsensusEngine>,
+    path: &str,
+    query: Option<&str>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match path {
         "/v1/ctrl/events/outbox" => {
             if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
                 return resp;
@@ -119,20 +187,24 @@ pub(crate) async fn handle_request(
             ok_json_arcs(&records)
         }
         "/v1/events/stream" | "/v1/ctrl/events/stream" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
                 return resp;
             }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
-            }
-            handle_events_sse(consensus, query.as_deref(), &req.body).await
+            handle_events_sse(consensus, query, &req.body).await
         }
+        _ => error_json(404, "unknown controller ops API path"),
+    }
+}
+
+async fn handle_hooks_routes(
+    consensus: &Arc<ConsensusEngine>,
+    path: &str,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match path {
         "/v1/ctrl/hooks/list" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
                 return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
             }
             match consensus.store().list_hooks() {
                 Ok(hooks) => ok_json(&hooks),
@@ -160,11 +232,8 @@ pub(crate) async fn handle_request(
             .await
         }
         "/v1/ctrl/hooks/dlq/list" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
                 return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
             }
             match consensus.store().list_hook_dlq() {
                 Ok(entries) => ok_json_arcs(&entries),
@@ -220,6 +289,16 @@ pub(crate) async fn handle_request(
                 Err(err) => error_response(err),
             }
         }
+        _ => error_json(404, "unknown controller ops API path"),
+    }
+}
+
+async fn handle_ops_diagnostics_routes(
+    consensus: &Arc<ConsensusEngine>,
+    path: &str,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match path {
         "/v1/ctrl/ops/telemetry" => {
             if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
                 return resp;
@@ -237,11 +316,8 @@ pub(crate) async fn handle_request(
             }
         }
         "/v1/ctrl/ops/doctor" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
                 return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
             }
             let consensus = consensus.clone();
             run_blocking(
@@ -254,11 +330,8 @@ pub(crate) async fn handle_request(
             .await
         }
         "/v1/ctrl/ops/preflight" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
                 return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
             }
             let consensus = consensus.clone();
             run_blocking(
@@ -270,78 +343,9 @@ pub(crate) async fn handle_request(
             )
             .await
         }
-        "/v1/ctrl/ops/quotas/upsert" => {
-            let consensus = consensus.clone();
-            dispatch_with_roles(
-                req,
-                OPS_ADMIN_ROLES,
-                "quota upsert worker failed",
-                move |peer, body: TenantQuota| handle_upsert_quota(&consensus, peer, body),
-            )
-            .await
-        }
-        "/v1/ctrl/ops/quotas/list" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
-                return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
-            }
-            match consensus.store().list_tenant_quotas() {
-                Ok(quotas) => ok_json_arcs(&quotas),
-                Err(err) => error_response(err),
-            }
-        }
-        "/v1/ctrl/ops/ilm/upsert" => {
-            let consensus = consensus.clone();
-            dispatch_with_roles(
-                req,
-                OPS_ADMIN_ROLES,
-                "ilm upsert worker failed",
-                move |peer, body: IlmPolicy| handle_upsert_ilm(&consensus, peer, body),
-            )
-            .await
-        }
-        "/v1/ctrl/ops/ilm/list" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
-                return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
-            }
-            match consensus.store().list_ilm_policies() {
-                Ok(policies) => ok_json_arcs(&policies),
-                Err(err) => error_response(err),
-            }
-        }
-        "/v1/ctrl/ops/backups/schedule/upsert" => {
-            let consensus = consensus.clone();
-            dispatch_with_roles(
-                req,
-                OPS_ADMIN_ROLES,
-                "backup schedule upsert worker failed",
-                move |peer, body: SnapshotSchedule| handle_upsert_schedule(&consensus, peer, body),
-            )
-            .await
-        }
-        "/v1/ctrl/ops/backups/schedule/list" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
-                return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
-            }
-            match consensus.store().list_snapshot_schedules() {
-                Ok(schedules) => ok_json_arcs(&schedules),
-                Err(err) => error_response(err),
-            }
-        }
         "/v1/ctrl/ops/topology/plan" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
                 return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
             }
             match ops_ctrl::build_topology_plan(consensus) {
                 Ok(plan) => ok_json(&plan),
@@ -389,12 +393,92 @@ pub(crate) async fn handle_request(
             )
             .await
         }
-        "/v1/ctrl/ops/auth/get" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+        "/v1/ctrl/ops/runtime-limits" => {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
                 return resp;
             }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
+            ok_json(&consensus.store().runtime_limits())
+        }
+        _ => error_json(404, "unknown controller ops API path"),
+    }
+}
+
+async fn handle_ops_policy_routes(
+    consensus: &Arc<ConsensusEngine>,
+    path: &str,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match path {
+        "/v1/ctrl/ops/quotas/upsert" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "quota upsert worker failed",
+                move |peer, body: TenantQuota| handle_upsert_quota(&consensus, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/ops/quotas/list" => {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
+                return resp;
+            }
+            match consensus.store().list_tenant_quotas() {
+                Ok(quotas) => ok_json_arcs(&quotas),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/ilm/upsert" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "ilm upsert worker failed",
+                move |peer, body: IlmPolicy| handle_upsert_ilm(&consensus, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/ops/ilm/list" => {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
+                return resp;
+            }
+            match consensus.store().list_ilm_policies() {
+                Ok(policies) => ok_json_arcs(&policies),
+                Err(err) => error_response(err),
+            }
+        }
+        "/v1/ctrl/ops/backups/schedule/upsert" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_ADMIN_ROLES,
+                "backup schedule upsert worker failed",
+                move |peer, body: SnapshotSchedule| handle_upsert_schedule(&consensus, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/ops/backups/schedule/list" => {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
+                return resp;
+            }
+            match consensus.store().list_snapshot_schedules() {
+                Ok(schedules) => ok_json_arcs(&schedules),
+                Err(err) => error_response(err),
+            }
+        }
+        _ => error_json(404, "unknown controller ops API path"),
+    }
+}
+
+async fn handle_ops_auth_routes(
+    consensus: &Arc<ConsensusEngine>,
+    path: &str,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match path {
+        "/v1/ctrl/ops/auth/get" => {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
+                return resp;
             }
             ok_json(&consensus.store().external_auth_config())
         }
@@ -419,27 +503,6 @@ pub(crate) async fn handle_request(
                 move |peer, _: serde_json::Value| handle_rotate_scim_token(&consensus, peer),
             )
             .await
-        }
-        "/v1/ctrl/ops/runtime-limits" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
-                return resp;
-            }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
-            }
-            ok_json(&consensus.store().runtime_limits())
-        }
-        p if p.starts_with("/v1/ctrl/ops/autorag/") => {
-            autorag::handle_autorag_request(consensus, p, req).await
-        }
-        p if p.starts_with("/v1/ctrl/ops/branches/") => {
-            branches::handle_branch_request(consensus, p, req).await
-        }
-        p if p.starts_with("/v1/ctrl/ops/projections/") => {
-            projections::handle_projection_request(consensus, p, req).await
-        }
-        p if p.starts_with("/v1/ctrl/ops/shield/") => {
-            shield::handle_shield_request(consensus, p, req).await
         }
         _ => error_json(404, "unknown controller ops API path"),
     }

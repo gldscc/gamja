@@ -10,9 +10,10 @@ use crate::{
     store::{AgentRoleUpdate, ControllerCommand},
 };
 use contracts::{
-    agent::{AgentAdmin, NodeState, PromotePeer},
+    agent::{AgentAdmin, NodeState, PromotePeer, PromoteTermRequest},
     controller::{
-        AdminOpKind, AdminOpReply, AdminOpRequest, IssuedJoinToken, PeerRole, ReplicaGroupRecord,
+        AdminOpKind, AdminOpReply, AdminOpRequest, IssuedJoinToken, JoinTokenSpec, PeerRole,
+        ReplicaGroupRecord,
     },
     replication::{ReplicaId, ReplicaRole},
 };
@@ -107,73 +108,128 @@ pub fn execute_admin_op(
 
     // 3. Execute -> 4. Audit
     match req.op {
-        AdminOpKind::IssueJoinToken(spec) => {
-            spec.validate()?;
-            let ca = consensus.store().get_ca_root()?.ok_or_else(|| {
-                ProposeError::NoQuorum("controller Root CA is not initialized".into())
-            })?;
-            let token = JoinToken::generate(ca.ca_sha256_pin)?;
-            let expires_at_ms = meta
-                .now_ms
-                .saturating_add(spec.ttl_secs.saturating_mul(1_000));
-            let record = JoinTokenRecord {
-                token_id: token.token_id,
-                secret_hash: token.secret_hash(),
-                role: spec.role,
-                node_hint: spec.node_hint.clone(),
-                created_by: meta.actor.clone(),
-                created_at_ms: meta.now_ms,
-                expires_at_ms,
-                max_uses: spec.max_uses,
-                used_count: 0,
-                revoked: false,
-            };
-            let summary = record.summary();
-            let audit = meta.audit(
-                "ok",
-                format!("issued join token for role={}", spec.role.as_str()),
-            );
-            let outcome = consensus.propose(ControllerCommand::IssueJoinToken { record, audit })?;
-            let (_, entry) = outcome.into_result()?;
-            let entry = entry.ok_or_else(|| {
-                Error::Corruption("missing audit entry after IssueJoinToken commit".into())
-            })?;
+        AdminOpKind::IssueJoinToken(spec) => handle_issue_join_token(consensus, &meta, spec),
+        AdminOpKind::RevokeJoinToken { token_id } => {
+            handle_revoke_join_token(consensus, &meta, token_id)
+        }
+        AdminOpKind::SetNodeState { .. }
+        | AdminOpKind::TriggerOnlineGc { .. }
+        | AdminOpKind::TriggerReconcile { .. }
+        | AdminOpKind::PlannedStepDown { .. }
+        | AdminOpKind::SealSegment { .. }
+        | AdminOpKind::DeviceOp { .. } => handle_agent_rpc_op(consensus, &meta, req.op),
+        AdminOpKind::PromoteTerm {
+            target_node_id,
+            request,
+        } => handle_promote_term(consensus, &meta, &target_node_id, request),
+        AdminOpKind::AdjustScrubIops {
+            target_node_id,
+            iops_limit,
+        } => handle_adjust_scrub_iops(consensus, &meta, target_node_id, iops_limit),
+        AdminOpKind::SetRebalanceThrottle { target, mbps } => {
+            handle_set_rebalance_throttle(consensus, &meta, target, mbps)
+        }
+        AdminOpKind::DrainRack { rack_id, reason } => {
+            handle_drain_rack(consensus, &meta, rack_id, reason)
+        }
+    }
+}
+
+fn commit_audited_command(
+    consensus: &ConsensusEngine,
+    cmd: ControllerCommand,
+    missing_audit_msg: &'static str,
+    build_payload: impl FnOnce() -> Result<Option<String>>,
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    let outcome = consensus.propose(cmd)?;
+    let (_, entry) = outcome.into_result()?;
+    let entry = entry.ok_or_else(|| Error::Corruption(missing_audit_msg.into()))?;
+    let payload_json = build_payload()?;
+    Ok(AdminOpReply {
+        ok: true,
+        audit_seq: entry.seq,
+        audit_hash: entry.entry_hash,
+        outcome: "ok".into(),
+        detail: entry.detail,
+        payload_json,
+    })
+}
+
+fn encode_payload<T: serde::Serialize>(value: &T) -> Result<Option<String>> {
+    serde_json::to_string(value)
+        .map(Some)
+        .map_err(|e| Error::Backend(Box::new(e)))
+}
+
+fn handle_issue_join_token(
+    consensus: &ConsensusEngine,
+    meta: &AdminOpMeta,
+    spec: JoinTokenSpec,
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    spec.validate()?;
+    let ca = consensus
+        .store()
+        .get_ca_root()?
+        .ok_or_else(|| ProposeError::NoQuorum("controller Root CA is not initialized".into()))?;
+    let token = JoinToken::generate(ca.ca_sha256_pin)?;
+    let expires_at_ms = meta
+        .now_ms
+        .saturating_add(spec.ttl_secs.saturating_mul(1_000));
+    let record = JoinTokenRecord {
+        token_id: token.token_id,
+        secret_hash: token.secret_hash(),
+        role: spec.role,
+        node_hint: spec.node_hint.clone(),
+        created_by: meta.actor.clone(),
+        created_at_ms: meta.now_ms,
+        expires_at_ms,
+        max_uses: spec.max_uses,
+        used_count: 0,
+        revoked: false,
+    };
+    let summary = record.summary();
+    let audit = meta.audit(
+        "ok",
+        format!("issued join token for role={}", spec.role.as_str()),
+    );
+    commit_audited_command(
+        consensus,
+        ControllerCommand::IssueJoinToken { record, audit },
+        "missing audit entry after IssueJoinToken commit",
+        || {
             let issued = IssuedJoinToken {
                 token: token.encode().to_string(),
                 summary,
             };
-            let payload_json =
-                serde_json::to_string(&issued).map_err(|e| Error::Backend(Box::new(e)))?;
-            Ok(AdminOpReply {
-                ok: true,
-                audit_seq: entry.seq,
-                audit_hash: entry.entry_hash,
-                outcome: "ok".into(),
-                detail: entry.detail,
-                payload_json: Some(payload_json),
-            })
-        }
-        AdminOpKind::RevokeJoinToken { token_id } => {
-            let audit = meta.audit("ok", "join token revoked");
-            let outcome =
-                consensus.propose(ControllerCommand::RevokeJoinToken { token_id, audit })?;
-            let (_, entry) = outcome.into_result()?;
-            let entry = entry.ok_or_else(|| {
-                Error::Corruption("missing audit entry after RevokeJoinToken commit".into())
-            })?;
-            Ok(AdminOpReply {
-                ok: true,
-                audit_seq: entry.seq,
-                audit_hash: entry.entry_hash,
-                outcome: "ok".into(),
-                detail: entry.detail,
-                payload_json: None,
-            })
-        }
+            encode_payload(&issued)
+        },
+    )
+}
+
+fn handle_revoke_join_token(
+    consensus: &ConsensusEngine,
+    meta: &AdminOpMeta,
+    token_id: [u8; 16],
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    let audit = meta.audit("ok", "join token revoked");
+    commit_audited_command(
+        consensus,
+        ControllerCommand::RevokeJoinToken { token_id, audit },
+        "missing audit entry after RevokeJoinToken commit",
+        || Ok(None),
+    )
+}
+
+fn handle_agent_rpc_op(
+    consensus: &ConsensusEngine,
+    meta: &AdminOpMeta,
+    op: AdminOpKind,
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    match op {
         AdminOpKind::SetNodeState {
             target_node_id,
             request,
-        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |replica_id, client| {
+        } => dispatch_agent_admin_rpc(consensus, meta, &target_node_id, |replica_id, client| {
             AgentRpcOutcome::from_result(
                 client.set_node_state(request),
                 |state| format!("node state transitioned to {}", state.as_str()),
@@ -183,7 +239,7 @@ pub fn execute_admin_op(
         AdminOpKind::TriggerOnlineGc {
             target_node_id,
             request,
-        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |_, client| {
+        } => dispatch_agent_admin_rpc(consensus, meta, &target_node_id, |_, client| {
             AgentRpcOutcome::from_result(
                 client.trigger_online_gc(request),
                 |report| {
@@ -196,7 +252,7 @@ pub fn execute_admin_op(
             )
         }),
         AdminOpKind::TriggerReconcile { target_node_id } => {
-            dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |_, client| {
+            dispatch_agent_admin_rpc(consensus, meta, &target_node_id, |_, client| {
                 AgentRpcOutcome::from_result(
                     client.trigger_reconcile(),
                     |report| {
@@ -212,7 +268,7 @@ pub fn execute_admin_op(
         AdminOpKind::PlannedStepDown {
             target_node_id,
             request,
-        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |replica_id, client| {
+        } => dispatch_agent_admin_rpc(consensus, meta, &target_node_id, |replica_id, client| {
             AgentRpcOutcome::from_result(
                 client.planned_step_down(request),
                 |reply| {
@@ -224,127 +280,10 @@ pub fn execute_admin_op(
                 |_| Some((replica_id, NodeState::Fenced)),
             )
         }),
-        AdminOpKind::PromoteTerm {
-            target_node_id,
-            mut request,
-        } => {
-            let (target_replica, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
-            let existing_group = consensus.store().find_replica_group(request.group)?;
-            if !request.force_subquorum
-                && request.peers.is_empty()
-                && let Some(ref grp) = existing_group
-            {
-                let agents_by_id: HashMap<ReplicaId, contracts::controller::AgentRecord> =
-                    consensus
-                        .store()
-                        .list_agents()?
-                        .into_iter()
-                        .map(|a| (a.replica_id, a))
-                        .collect();
-                for &member_id in &grp.members {
-                    if member_id == target_replica {
-                        continue;
-                    }
-                    if let Some(rec) = agents_by_id.get(&member_id) {
-                        request.peers.push(PromotePeer {
-                            replica: member_id,
-                            node: rec.node_id.clone(),
-                            rpc_addr: rec.rpc_addr.clone(),
-                        });
-                    }
-                }
-            }
-            let client = build_agent_client(consensus, rpc_addr)?;
-            let (ok, outcome_label, detail, payload_json, group_update, agent_updates) =
-                match client.promote_term(request.clone()) {
-                    Ok(reply) => {
-                        let mut members = existing_group
-                            .as_ref()
-                            .map(|g| g.members.clone())
-                            .unwrap_or_default();
-                        if !members.contains(&reply.leader) {
-                            members.push(reply.leader);
-                        }
-                        for peer in &request.peers {
-                            if !members.contains(&peer.replica) {
-                                members.push(peer.replica);
-                            }
-                        }
-                        members.sort();
-                        let group = ReplicaGroupRecord {
-                            group_id: request.group,
-                            leader_replica: reply.leader,
-                            term: reply.term,
-                            members: members.clone(),
-                            erasure: existing_group.as_ref().and_then(|g| g.erasure),
-                            last_promotion_ms: meta.now_ms,
-                            sub_quorum_fail_closed: false,
-                        };
-                        let mut updates = Vec::with_capacity(members.len());
-                        updates.push(AgentRoleUpdate {
-                            replica_id: reply.leader,
-                            role: ReplicaRole::Primary,
-                            node_state: Some(NodeState::Active),
-                            term: Some(reply.term),
-                            durable_order: Some(reply.durable_order),
-                            heartbeat_ms: Some(meta.now_ms),
-                        });
-                        for member_id in members {
-                            if member_id != reply.leader {
-                                updates.push(AgentRoleUpdate {
-                                    replica_id: member_id,
-                                    role: ReplicaRole::Follower,
-                                    node_state: None,
-                                    term: None,
-                                    durable_order: None,
-                                    heartbeat_ms: None,
-                                });
-                            }
-                        }
-                        (
-                            true,
-                            "ok".to_owned(),
-                            format!(
-                                "promoted leader={} term={} durable_order={}",
-                                reply.leader, reply.term, reply.durable_order
-                            ),
-                            serde_json::to_string(&reply).ok(),
-                            Some(group),
-                            updates,
-                        )
-                    }
-                    Err(err) => (
-                        false,
-                        "failed".to_owned(),
-                        err.to_string(),
-                        None,
-                        None,
-                        Vec::new(),
-                    ),
-                };
-            let audit = meta.audit(outcome_label.clone(), detail.clone());
-            let committed = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-                group_update,
-                agent_updates,
-                audit: Some(audit),
-            })?;
-            let (_, entry) = committed.into_result()?;
-            let entry = entry.ok_or_else(|| {
-                Error::Corruption("missing audit entry after PromoteTerm commit".into())
-            })?;
-            Ok(AdminOpReply {
-                ok,
-                audit_seq: entry.seq,
-                audit_hash: entry.entry_hash,
-                outcome: outcome_label,
-                detail,
-                payload_json,
-            })
-        }
         AdminOpKind::SealSegment {
             target_node_id,
             request,
-        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |_, client| {
+        } => dispatch_agent_admin_rpc(consensus, meta, &target_node_id, |_, client| {
             AgentRpcOutcome::from_result(
                 client.seal_segment(request),
                 |report| format!("sealed segments={}", report.segments_sealed),
@@ -354,121 +293,248 @@ pub fn execute_admin_op(
         AdminOpKind::DeviceOp {
             target_node_id,
             request,
-        } => dispatch_agent_admin_rpc(consensus, &meta, &target_node_id, |_, client| {
+        } => dispatch_agent_admin_rpc(consensus, meta, &target_node_id, |_, client| {
             AgentRpcOutcome::from_result(
                 client.device_op(request),
                 |res| res.detail.clone(),
                 |_| None,
             )
         }),
-        AdminOpKind::AdjustScrubIops {
-            target_node_id,
-            iops_limit,
-        } => {
-            let config = ScrubIopsLimitRecord {
-                target_node_id: target_node_id.clone(),
-                iops_limit,
-                updated_at_ms: meta.now_ms,
-            };
-            let audit = meta.audit(
-                "ok",
-                format!("scrub iops limit set to {iops_limit} for {target_node_id}"),
-            );
-            let outcome = consensus.propose(ControllerCommand::SetScrubIops {
-                config: config.clone(),
-                audit,
-            })?;
-            let (_, entry) = outcome.into_result()?;
-            let entry = entry.ok_or_else(|| {
-                Error::Corruption("missing audit entry after AdjustScrubIops commit".into())
-            })?;
-            let payload_json =
-                serde_json::to_string(&config).map_err(|e| Error::Backend(Box::new(e)))?;
-            Ok(AdminOpReply {
-                ok: true,
-                audit_seq: entry.seq,
-                audit_hash: entry.entry_hash,
-                outcome: "ok".into(),
-                detail: entry.detail,
-                payload_json: Some(payload_json),
-            })
+        _ => Err(ProposeError::Other(Error::InvalidArgument(
+            "unexpected non-RPC admin operation",
+        ))),
+    }
+}
+
+fn populate_promote_peers(
+    consensus: &ConsensusEngine,
+    target_replica: ReplicaId,
+    existing_group: Option<&ReplicaGroupRecord>,
+    request: &mut PromoteTermRequest,
+) -> Result<()> {
+    if request.force_subquorum || !request.peers.is_empty() {
+        return Ok(());
+    }
+    let Some(grp) = existing_group else {
+        return Ok(());
+    };
+    let agents_by_id: HashMap<ReplicaId, contracts::controller::AgentRecord> = consensus
+        .store()
+        .list_agents()?
+        .into_iter()
+        .map(|a| (a.replica_id, a))
+        .collect();
+    for &member_id in &grp.members {
+        if member_id == target_replica {
+            continue;
         }
-        AdminOpKind::SetRebalanceThrottle { target, mbps } => {
-            let config = RebalanceThrottleRecord {
-                target: target.clone(),
-                mbps,
-                updated_at_ms: meta.now_ms,
-            };
-            let audit = meta.audit(
-                "ok",
-                format!("rebalance throttle set to {mbps} MB/s for {target}"),
-            );
-            let outcome = consensus.propose(ControllerCommand::SetRebalanceThrottle {
-                config: config.clone(),
-                audit,
-            })?;
-            let (_, entry) = outcome.into_result()?;
-            let entry = entry.ok_or_else(|| {
-                Error::Corruption("missing audit entry after SetRebalanceThrottle commit".into())
-            })?;
-            let payload_json =
-                serde_json::to_string(&config).map_err(|e| Error::Backend(Box::new(e)))?;
-            Ok(AdminOpReply {
-                ok: true,
-                audit_seq: entry.seq,
-                audit_hash: entry.entry_hash,
-                outcome: "ok".into(),
-                detail: entry.detail,
-                payload_json: Some(payload_json),
-            })
+        if let Some(rec) = agents_by_id.get(&member_id) {
+            request.peers.push(PromotePeer {
+                replica: member_id,
+                node: rec.node_id.clone(),
+                rpc_addr: rec.rpc_addr.clone(),
+            });
         }
-        AdminOpKind::DrainRack { rack_id, reason } => {
-            let agents = consensus.store().list_agents_arc();
-            let matching: Vec<_> = agents.iter().filter(|a| a.rack == rack_id).collect();
-            if matching.is_empty() {
-                return Err(ProposeError::Other(Error::NotFound));
-            }
-            let updates: Vec<(ReplicaId, NodeState)> = matching
-                .iter()
-                .map(|a| (a.replica_id, NodeState::Draining))
-                .collect();
-            let drained_nodes: Vec<String> =
-                matching.into_iter().map(|a| a.node_id.clone()).collect();
-            let trimmed_reason = reason.trim();
-            let detail = if trimmed_reason.is_empty() {
-                format!("drained {} node(s) in rack {rack_id}", drained_nodes.len())
-            } else {
-                format!(
-                    "drained {} node(s) in rack {rack_id}: {trimmed_reason}",
-                    drained_nodes.len()
+    }
+    Ok(())
+}
+
+fn handle_promote_term(
+    consensus: &ConsensusEngine,
+    meta: &AdminOpMeta,
+    target_node_id: &str,
+    mut request: PromoteTermRequest,
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    let (target_replica, rpc_addr) = resolve_agent(consensus, target_node_id)?;
+    let existing_group = consensus.store().find_replica_group(request.group)?;
+    populate_promote_peers(
+        consensus,
+        target_replica,
+        existing_group.as_deref(),
+        &mut request,
+    )?;
+
+    let client = build_agent_client(consensus, rpc_addr)?;
+    let (ok, outcome_label, detail, payload_json, group_update, agent_updates) =
+        match client.promote_term(request.clone()) {
+            Ok(reply) => {
+                let mut members = existing_group
+                    .as_ref()
+                    .map(|g| g.members.clone())
+                    .unwrap_or_default();
+                if !members.contains(&reply.leader) {
+                    members.push(reply.leader);
+                }
+                for peer in &request.peers {
+                    if !members.contains(&peer.replica) {
+                        members.push(peer.replica);
+                    }
+                }
+                members.sort();
+                let group = ReplicaGroupRecord {
+                    group_id: request.group,
+                    leader_replica: reply.leader,
+                    term: reply.term,
+                    members: members.clone(),
+                    erasure: existing_group.as_ref().and_then(|g| g.erasure),
+                    last_promotion_ms: meta.now_ms,
+                    sub_quorum_fail_closed: false,
+                };
+                let mut updates = Vec::with_capacity(members.len());
+                updates.push(AgentRoleUpdate {
+                    replica_id: reply.leader,
+                    role: ReplicaRole::Primary,
+                    node_state: Some(NodeState::Active),
+                    term: Some(reply.term),
+                    durable_order: Some(reply.durable_order),
+                    heartbeat_ms: Some(meta.now_ms),
+                });
+                for member_id in members {
+                    if member_id != reply.leader {
+                        updates.push(AgentRoleUpdate {
+                            replica_id: member_id,
+                            role: ReplicaRole::Follower,
+                            node_state: None,
+                            term: None,
+                            durable_order: None,
+                            heartbeat_ms: None,
+                        });
+                    }
+                }
+                (
+                    true,
+                    "ok".to_owned(),
+                    format!(
+                        "promoted leader={} term={} durable_order={}",
+                        reply.leader, reply.term, reply.durable_order
+                    ),
+                    serde_json::to_string(&reply).ok(),
+                    Some(group),
+                    updates,
                 )
-            };
-            let audit = meta.audit("ok", detail);
-            let outcome = consensus.propose(ControllerCommand::SetAgentsState {
-                updates,
-                audit: Some(audit),
-            })?;
-            let (_, entry) = outcome.into_result()?;
-            let entry = entry.ok_or_else(|| {
-                Error::Corruption("missing audit entry after DrainRack commit".into())
-            })?;
-            let payload_json = serde_json::to_string(&serde_json::json!({
+            }
+            Err(err) => (
+                false,
+                "failed".to_owned(),
+                err.to_string(),
+                None,
+                None,
+                Vec::new(),
+            ),
+        };
+    let audit = meta.audit(outcome_label.clone(), detail.clone());
+    let committed = consensus.propose(ControllerCommand::CommitFailoverUpdate {
+        group_update,
+        agent_updates,
+        audit: Some(audit),
+    })?;
+    let (_, entry) = committed.into_result()?;
+    let entry = entry
+        .ok_or_else(|| Error::Corruption("missing audit entry after PromoteTerm commit".into()))?;
+    Ok(AdminOpReply {
+        ok,
+        audit_seq: entry.seq,
+        audit_hash: entry.entry_hash,
+        outcome: outcome_label,
+        detail,
+        payload_json,
+    })
+}
+
+fn handle_adjust_scrub_iops(
+    consensus: &ConsensusEngine,
+    meta: &AdminOpMeta,
+    target_node_id: String,
+    iops_limit: u32,
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    let config = ScrubIopsLimitRecord {
+        target_node_id: target_node_id.clone(),
+        iops_limit,
+        updated_at_ms: meta.now_ms,
+    };
+    let audit = meta.audit(
+        "ok",
+        format!("scrub iops limit set to {iops_limit} for {target_node_id}"),
+    );
+    commit_audited_command(
+        consensus,
+        ControllerCommand::SetScrubIops {
+            config: config.clone(),
+            audit,
+        },
+        "missing audit entry after AdjustScrubIops commit",
+        || encode_payload(&config),
+    )
+}
+
+fn handle_set_rebalance_throttle(
+    consensus: &ConsensusEngine,
+    meta: &AdminOpMeta,
+    target: String,
+    mbps: u32,
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    let config = RebalanceThrottleRecord {
+        target: target.clone(),
+        mbps,
+        updated_at_ms: meta.now_ms,
+    };
+    let audit = meta.audit(
+        "ok",
+        format!("rebalance throttle set to {mbps} MB/s for {target}"),
+    );
+    commit_audited_command(
+        consensus,
+        ControllerCommand::SetRebalanceThrottle {
+            config: config.clone(),
+            audit,
+        },
+        "missing audit entry after SetRebalanceThrottle commit",
+        || encode_payload(&config),
+    )
+}
+
+fn handle_drain_rack(
+    consensus: &ConsensusEngine,
+    meta: &AdminOpMeta,
+    rack_id: String,
+    reason: String,
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    let agents = consensus.store().list_agents_arc();
+    let matching: Vec<_> = agents.iter().filter(|a| a.rack == rack_id).collect();
+    if matching.is_empty() {
+        return Err(ProposeError::Other(Error::NotFound));
+    }
+    let updates: Vec<(ReplicaId, NodeState)> = matching
+        .iter()
+        .map(|a| (a.replica_id, NodeState::Draining))
+        .collect();
+    let drained_nodes: Vec<String> = matching.into_iter().map(|a| a.node_id.clone()).collect();
+    let trimmed_reason = reason.trim();
+    let detail = if trimmed_reason.is_empty() {
+        format!("drained {} node(s) in rack {rack_id}", drained_nodes.len())
+    } else {
+        format!(
+            "drained {} node(s) in rack {rack_id}: {trimmed_reason}",
+            drained_nodes.len()
+        )
+    };
+    let audit = meta.audit("ok", detail);
+    commit_audited_command(
+        consensus,
+        ControllerCommand::SetAgentsState {
+            updates,
+            audit: Some(audit),
+        },
+        "missing audit entry after DrainRack commit",
+        || {
+            encode_payload(&serde_json::json!({
                 "rack_id": rack_id,
                 "drained_nodes": drained_nodes,
                 "count": drained_nodes.len(),
                 "reason": trimmed_reason,
             }))
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-            Ok(AdminOpReply {
-                ok: true,
-                audit_seq: entry.seq,
-                audit_hash: entry.entry_hash,
-                outcome: "ok".into(),
-                detail: entry.detail,
-                payload_json: Some(payload_json),
-            })
-        }
-    }
+        },
+    )
 }
 
 fn dispatch_agent_admin_rpc(
