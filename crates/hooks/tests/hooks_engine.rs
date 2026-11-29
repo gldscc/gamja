@@ -15,7 +15,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::net::TcpListener;
 
@@ -27,6 +27,18 @@ struct CapturedRequest {
 
 async fn spawn_mock_http_server(
     statuses: Vec<u16>,
+) -> (
+    String,
+    Arc<Mutex<Vec<CapturedRequest>>>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    spawn_mock_http_server_with_delay(statuses, Duration::ZERO).await
+}
+
+async fn spawn_mock_http_server_with_delay(
+    statuses: Vec<u16>,
+    delay: Duration,
 ) -> (
     String,
     Arc<Mutex<Vec<CapturedRequest>>>,
@@ -96,6 +108,10 @@ async fn spawn_mock_http_server(
                     }
                     let body = buf[end..(end + content_len).min(buf.len())].to_vec();
                     cap.lock().unwrap().push(CapturedRequest { headers, body });
+                }
+
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
 
                 let reason = match status {
@@ -208,6 +224,7 @@ async fn dispatch_hmac_presets_and_filter_dedup_via_mock_http() {
         circuit_breaker: CircuitBreakerConfig::default(),
         max_dlq_entries: 16,
         max_delivery_history: 32,
+        max_dedup_entries: 10_000,
     })
     .unwrap();
 
@@ -297,6 +314,7 @@ async fn circuit_breaker_retries_dlq_and_replay() {
         },
         max_dlq_entries: 16,
         max_delivery_history: 32,
+        max_dedup_entries: 10_000,
     })
     .unwrap();
 
@@ -360,4 +378,212 @@ async fn circuit_breaker_retries_dlq_and_replay() {
     assert!(engine.list_dlq().is_empty());
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn dedup_cache_prunes_expired_and_evicts_oldest_at_capacity() {
+    let (url, _captured, _hits, srv) = spawn_mock_http_server(vec![200]).await;
+
+    // Part (a): expired entries are pruned accurately across hooks with different windows.
+    let prune_engine = HookEngine::new(HookDispatcherConfig {
+        max_retries: 0,
+        request_timeout: Duration::from_secs(2),
+        max_dedup_entries: 10,
+        ..HookDispatcherConfig::default()
+    })
+    .unwrap();
+
+    for (id, window_secs) in [("h-short", 5), ("h-long", 60)] {
+        prune_engine
+            .upsert_hook(&HookUpsertRequest {
+                id: id.into(),
+                name: id.into(),
+                preset: HookTargetPreset::Webhook,
+                url: format!("{url}/{id}"),
+                secret: None,
+                enabled: true,
+                dedup_window_secs: window_secs,
+                filter: HookEventFilter::default(),
+            })
+            .unwrap();
+    }
+
+    let evt1 = sample_event("io.gamja.node.slow", "node-1", EventSeverity::Warning);
+    prune_engine.dispatch_event_at(&evt1, 1_000).await.unwrap();
+    assert_eq!(prune_engine.dedup_cache_len(), 2);
+
+    // At t=7_000, h-short's evt1 entry (expires at 6_000) is pruned while h-long's (61_000) stays.
+    let evt2 = sample_event("io.gamja.node.slow", "node-2", EventSeverity::Warning);
+    prune_engine.dispatch_event_at(&evt2, 7_000).await.unwrap();
+    assert_eq!(prune_engine.dedup_cache_len(), 3);
+
+    let recheck = prune_engine.dispatch_event_at(&evt1, 8_000).await.unwrap();
+    assert!(recheck[0].suppressed_dedup); // h-long (alphabetically before h-short) is still active
+    assert!(recheck[0].record.is_none());
+    assert!(!recheck[1].suppressed_dedup); // h-short expired and re-delivered
+    assert_eq!(
+        recheck[1].record.as_ref().unwrap().status,
+        HookDeliveryStatus::Delivered
+    );
+
+    // Part (b): exceeding max_dedup_entries evicts the oldest entry and bounds cache size.
+    let capped_engine = HookEngine::new(HookDispatcherConfig {
+        max_retries: 0,
+        request_timeout: Duration::from_secs(2),
+        max_dedup_entries: 2,
+        ..HookDispatcherConfig::default()
+    })
+    .unwrap();
+
+    capped_engine
+        .upsert_hook(&HookUpsertRequest {
+            id: "capped".into(),
+            name: "capped".into(),
+            preset: HookTargetPreset::Webhook,
+            url: format!("{url}/capped"),
+            secret: None,
+            enabled: true,
+            dedup_window_secs: 60,
+            filter: HookEventFilter::default(),
+        })
+        .unwrap();
+
+    let evt_a = sample_event("io.gamja.node.slow", "node-a", EventSeverity::Warning);
+    let evt_b = sample_event("io.gamja.node.slow", "node-b", EventSeverity::Warning);
+    let evt_c = sample_event("io.gamja.node.slow", "node-c", EventSeverity::Warning);
+
+    capped_engine
+        .dispatch_event_at(&evt_a, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(capped_engine.dedup_cache_len(), 1);
+    capped_engine
+        .dispatch_event_at(&evt_b, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(capped_engine.dedup_cache_len(), 2);
+    // Inserting evt_c must evict evt_a (oldest) and keep length <= 2.
+    capped_engine
+        .dispatch_event_at(&evt_c, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(capped_engine.dedup_cache_len(), 2);
+
+    // evt_b and evt_c are still cached and suppressed.
+    let rep_b = capped_engine
+        .dispatch_event_at(&evt_b, 4_000)
+        .await
+        .unwrap();
+    assert!(rep_b[0].suppressed_dedup);
+    let rep_c = capped_engine
+        .dispatch_event_at(&evt_c, 4_500)
+        .await
+        .unwrap();
+    assert!(rep_c[0].suppressed_dedup);
+
+    // evt_a was evicted so it delivers again without exceeding max_dedup_entries.
+    let rep_a = capped_engine
+        .dispatch_event_at(&evt_a, 5_000)
+        .await
+        .unwrap();
+    assert!(!rep_a[0].suppressed_dedup);
+    assert_eq!(
+        rep_a[0].record.as_ref().unwrap().status,
+        HookDeliveryStatus::Delivered
+    );
+    assert_eq!(capped_engine.dedup_cache_len(), 2);
+
+    // Part (c): max_dedup_entries == 0 never stores entries and never panics.
+    let zero_cap_engine = HookEngine::new(HookDispatcherConfig {
+        max_retries: 0,
+        request_timeout: Duration::from_secs(2),
+        max_dedup_entries: 0,
+        ..HookDispatcherConfig::default()
+    })
+    .unwrap();
+
+    zero_cap_engine
+        .upsert_hook(&HookUpsertRequest {
+            id: "zero".into(),
+            name: "zero".into(),
+            preset: HookTargetPreset::Webhook,
+            url: format!("{url}/zero"),
+            secret: None,
+            enabled: true,
+            dedup_window_secs: 60,
+            filter: HookEventFilter::default(),
+        })
+        .unwrap();
+
+    let r_z1 = zero_cap_engine
+        .dispatch_event_at(&evt_a, 1_000)
+        .await
+        .unwrap();
+    let r_z2 = zero_cap_engine
+        .dispatch_event_at(&evt_a, 1_500)
+        .await
+        .unwrap();
+    assert!(!r_z1[0].suppressed_dedup);
+    assert!(!r_z2[0].suppressed_dedup);
+    assert_eq!(zero_cap_engine.dedup_cache_len(), 0);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn dispatch_event_fans_out_in_parallel_preserving_hook_order() {
+    let (slow_url, _slow_cap, slow_hits, slow_srv) =
+        spawn_mock_http_server_with_delay(vec![200], Duration::from_millis(200)).await;
+    let (fast_url, _fast_cap, fast_hits, fast_srv) = spawn_mock_http_server(vec![200]).await;
+
+    let engine = HookEngine::new(HookDispatcherConfig {
+        max_retries: 0,
+        request_timeout: Duration::from_secs(2),
+        ..HookDispatcherConfig::default()
+    })
+    .unwrap();
+
+    for (id, target_url) in [
+        ("a-slow-1", &slow_url),
+        ("b-slow-2", &slow_url),
+        ("c-fast", &fast_url),
+        ("d-slow-3", &slow_url),
+    ] {
+        engine
+            .upsert_hook(&HookUpsertRequest {
+                id: id.into(),
+                name: id.into(),
+                preset: HookTargetPreset::Webhook,
+                url: format!("{target_url}/{id}"),
+                secret: None,
+                enabled: true,
+                dedup_window_secs: 0,
+                filter: HookEventFilter::default(),
+            })
+            .unwrap();
+    }
+
+    let evt = sample_event("io.gamja.node.degraded", "node-42", EventSeverity::Critical);
+    let started = Instant::now();
+    let reports = engine.dispatch_event_at(&evt, 1_000).await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(reports.len(), 4);
+    let ids: Vec<&str> = reports.iter().map(|r| r.hook_id.as_str()).collect();
+    assert_eq!(ids, vec!["a-slow-1", "b-slow-2", "c-fast", "d-slow-3"]);
+    for report in &reports {
+        assert_eq!(
+            report.record.as_ref().unwrap().status,
+            HookDeliveryStatus::Delivered
+        );
+    }
+    assert_eq!(slow_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "expected parallel fanout under 450ms, took {elapsed:?}"
+    );
+
+    slow_srv.abort();
+    fast_srv.abort();
 }

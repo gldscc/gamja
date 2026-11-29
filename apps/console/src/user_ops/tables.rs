@@ -10,7 +10,6 @@ use crate::{
         list_scoped_tables, put_table_item, query_table_items, update_table_item,
     },
 };
-use contracts::StateStore;
 use model::{Error, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -94,7 +93,7 @@ impl UserOpsService {
         tokio::task::spawn_blocking(move || delete_user_table(ctrl.as_ref(), &name))
             .await
             .map_err(|_| Error::ResourceExhausted("delete table failed".into()))??;
-        self.remove_table_owner(table_name);
+        self.remove_table_owner(table_name)?;
         Ok(serde_json::json!({ "deleted": true, "table_name": table_name }))
     }
 
@@ -166,7 +165,7 @@ impl UserOpsService {
             .map_err(|_| Error::ResourceExhausted("table owner lock poisoned".into()))?
             .table_owners
             .clone();
-        load_state_entries(self.state.as_ref(), "cu/table-owner/", 8, |key, raw| {
+        load_state_entries(self.state.as_deref(), "cu/table-owner/", 8, |key, raw| {
             if let Some(name) = key.strip_prefix("cu/table-owner/")
                 && let Ok(owner) = std::str::from_utf8(raw)
             {
@@ -176,24 +175,29 @@ impl UserOpsService {
         Ok(map)
     }
 
-    fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
+    pub(crate) fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
         if let Some(state) = &self.state {
-            let _ = state.save(&format!("cu/table-owner/{table}"), owner.as_bytes());
+            state.save(&format!("cu/table-owner/{table}"), owner.as_bytes())?;
         }
-        if let Ok(mut guard) = self.fallback.lock() {
-            guard
-                .table_owners
-                .insert(table.to_owned(), owner.to_owned());
-        }
+        let mut guard = self
+            .fallback
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("table owner lock poisoned".into()))?;
+        guard
+            .table_owners
+            .insert(table.to_owned(), owner.to_owned());
         Ok(())
     }
 
-    fn remove_table_owner(&self, table: &str) {
+    pub(crate) fn remove_table_owner(&self, table: &str) -> Result<()> {
         if let Some(state) = &self.state {
-            let _ = state.remove(&format!("cu/table-owner/{table}"));
+            state.remove(&format!("cu/table-owner/{table}"))?;
         }
-        if let Ok(mut guard) = self.fallback.lock() {
-            guard.table_owners.remove(table);
-        }
+        let mut guard = self
+            .fallback
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("table owner lock poisoned".into()))?;
+        guard.table_owners.remove(table);
+        Ok(())
     }
 }

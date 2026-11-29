@@ -4139,7 +4139,10 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
             StateServices::new()
                 .with_namespace("identity", Arc::new(MemState::default()))
                 .with_namespace("web-multipart", web_state.clone())
-                .with_namespace("registry", registry_state),
+                .with_namespace("registry", registry_state)
+                .with_namespace("branches", Arc::new(MemState::default()))
+                .with_namespace("projections", Arc::new(MemState::default()))
+                .with_namespace("autorag", Arc::new(MemState::default())),
         )
         .with_catalog(CatalogServices::new(catalog))
         .with_files(FilesServices::single(files_svc.clone()))
