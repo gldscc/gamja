@@ -111,7 +111,7 @@ fn decode(reply: &[u8]) -> CompoundRes {
     assert!(bytes.is_empty());
     result
 }
-fn run(fixture: &Fixture, bytes: Vec<u8>, input: &mut Incoming) -> Vec<Vec<u8>> {
+fn run(fixture: &Fixture, bytes: Vec<u8>, input: &mut Incoming) -> Vec<bytes::Bytes> {
     let shared = &fixture.server.shared;
     let request = shared.enter().unwrap().unwrap();
     let completed = coordinate(

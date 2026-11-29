@@ -2,6 +2,7 @@ use super::{
     Operation, Shared, Stage, Trace, batch, compound, pair, reads, request_trace, stable_write,
 };
 use crate::{rpc, wire::*};
+use bytes::Bytes;
 use std::{
     io,
     net::{IpAddr, SocketAddr, TcpStream},
@@ -167,7 +168,7 @@ pub(super) fn serve_record(
                 drop(request);
                 response
             } else {
-                dispatch(bytes, shared, false)
+                Bytes::from(dispatch(bytes, shared, false))
             };
             send_record(stream, &response, second_trace.as_ref())
         })?;
@@ -229,7 +230,7 @@ pub(super) fn process(
     peer: IpAddr,
     shared: &Shared,
     trace: Option<&Trace>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Bytes> {
     let digest = *blake3::hash(bytes).as_bytes();
     if let Some(response) = shared.replays.lookup(peer, digest)? {
         return Ok(response);
@@ -243,7 +244,7 @@ fn process_miss(
     digest: [u8; 32],
     shared: &Shared,
     trace: Option<&Trace>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Bytes> {
     if let Some(response) = stable_write::try_execute(bytes, peer, digest, shared, trace)? {
         return Ok(response);
     }
@@ -255,8 +256,8 @@ fn process_miss(
     if let Some(trace) = trace {
         trace.mark_nfs_replay_claim();
     }
-    let response = dispatch(bytes, shared, true);
-    execute.remember(peer, [(digest, response.as_slice())])?;
+    let response = Bytes::from(dispatch(bytes, shared, true));
+    execute.remember(peer, [(digest, response.clone())])?;
     Ok(response)
 }
 

@@ -1,5 +1,6 @@
 //! The bounded completed replay store and its separate new-execution domain.
 use crate::replay_log::ReplayLog;
+use bytes::Bytes;
 use std::{
     io,
     net::IpAddr,
@@ -24,7 +25,7 @@ impl Cache {
         }
     }
 
-    pub fn lookup(&self, peer: IpAddr, digest: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
+    pub fn lookup(&self, peer: IpAddr, digest: [u8; 32]) -> io::Result<Option<Bytes>> {
         Ok(self
             .completed()?
             .entries()
@@ -77,7 +78,7 @@ impl Cache {
 }
 
 impl<Guard> Execution<'_, Guard> {
-    pub fn lookup(&self, peer: IpAddr, digest: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
+    pub fn lookup(&self, peer: IpAddr, digest: [u8; 32]) -> io::Result<Option<Bytes>> {
         self.cache.lookup(peer, digest)
     }
 
@@ -85,10 +86,10 @@ impl<Guard> Execution<'_, Guard> {
         self.cache.contains(peer, digests)
     }
 
-    pub fn remember<'a>(
+    pub fn remember(
         &self,
         peer: IpAddr,
-        replies: impl IntoIterator<Item = ([u8; 32], &'a [u8])>,
+        replies: impl IntoIterator<Item = ([u8; 32], Bytes)>,
     ) -> io::Result<()> {
         let mut completed = self.cache.completed()?;
         for (digest, response) in replies {

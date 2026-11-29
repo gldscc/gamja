@@ -1,6 +1,7 @@
 //! Execute one fully validated WRITE while unrelated inodes can publish independently.
 use super::{Shared, operations, pair, state_io::Pin};
 use crate::{filesystem::routing::INODE_BITS, state::State};
+use bytes::Bytes;
 use model::io::trace::{Stage, Trace};
 use std::{
     io,
@@ -42,7 +43,7 @@ pub(super) fn try_execute(
     digest: [u8; 32],
     shared: &Shared,
     trace: Option<&Trace>,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Option<Bytes>> {
     let Some(write) = pair::shape::parse(bytes, &shared.config) else {
         return Ok(None);
     };
@@ -109,8 +110,10 @@ pub(super) fn try_execute(
         let _held = stage_trace.map(|trace| trace.span(Stage::NfsStateHeld));
         pin.finish(&mut state);
         let result = result.and_then(|written| state.ensure_serving().map(|_| written));
-        pair::reply::encode(&write, handle, result, shared, &mut state)
+        Bytes::from(pair::reply::encode(
+            &write, handle, result, shared, &mut state,
+        ))
     };
-    execute.remember(peer, [(digest, response.as_slice())])?;
+    execute.remember(peer, [(digest, response.clone())])?;
     Ok(Some(response))
 }

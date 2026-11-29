@@ -201,13 +201,18 @@ impl Group {
 
         // Verify per-device closed segments against current bounds, cursors, free bitmap, and
         // on-disk segment header identity before mutating the alternate bank.
+        // Sort by `(device, segment)` so the 1-slot bank-page cache reads each bitmap page at most
+        // once and segment header verification reads sequential on-disk offsets per device.
+        let mut sorted_segments = segments.to_vec();
+        sorted_segments.sort_unstable_by_key(|seg| (seg.device, seg.segment));
+
         let mut per_device: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); self.devices.len()];
         let mut reclaimed_segments = 0u64;
         let mut reclaimed_bytes = 0u64;
         let mut header_page = AlignedPage::zeroed();
         let mut cached_bank_page: Option<(usize, usize, [u8; PAGE_BYTES])> = None;
 
-        for &seg in segments {
+        for &seg in &sorted_segments {
             let Some(dev_idx) = self.devices.iter().position(|d| d.header.id == seg.device) else {
                 continue;
             };
@@ -333,21 +338,33 @@ impl Group {
 mod tests {
     use super::*;
 
-    fn seed_segment(group: &mut Group, seg: u64, generation: u64, fill: u8) -> Result<Address> {
+    fn seed_segment_on(
+        group: &mut Group,
+        dev_idx: usize,
+        seg: u64,
+        generation: u64,
+        fill: u8,
+    ) -> Result<Address> {
         let base = format::DATA_START + seg * SEGMENT_BYTES;
-        let header = format::segment(&group.devices[0].header, seg, generation);
-        group.write_page(0, base, &header)?;
+        let header = format::segment(&group.devices[dev_idx].header, seg, generation);
+        group.write_page(dev_idx, base, &header)?;
         let mut payload = [0u8; PAGE_BYTES];
         payload.fill(fill);
         let payload_offset = base + PAGE_BYTES as u64;
-        group.write_page(0, payload_offset, &payload)?;
-        group.devices[0].tail = group.devices[0].tail.max(base + 2 * PAGE_BYTES as u64);
+        group.write_page(dev_idx, payload_offset, &payload)?;
+        group.devices[dev_idx].tail = group.devices[dev_idx]
+            .tail
+            .max(base + 2 * PAGE_BYTES as u64);
         Ok(Address {
-            device: group.devices[0].header.id,
+            device: group.devices[dev_idx].header.id,
             segment: seg,
             generation,
             offset: PAGE_BYTES as u32,
         })
+    }
+
+    fn seed_segment(group: &mut Group, seg: u64, generation: u64, fill: u8) -> Result<Address> {
+        seed_segment_on(group, 0, seg, generation, fill)
     }
 
     #[test]
@@ -449,6 +466,143 @@ mod tests {
         drop(group);
         let reopened = Group::open(&[path])?;
         assert_eq!(reopened.read_page(keep)?, [6; PAGE_BYTES]);
+        Ok(())
+    }
+
+    #[test]
+    fn online_reclaim_sorts_interleaved_segments_across_devices_and_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path0 = dir.path().join("gc-online-dev0.img");
+        let path1 = dir.path().join("gc-online-dev1.img");
+        let capacity = format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES;
+        let mut group = Group::create_image(&path0, capacity)?;
+        group.join_image(&path1, capacity)?;
+
+        let d0_p0_a = seed_segment_on(&mut group, 0, 0, 2, 0x10)?;
+        let d0_p0_free = seed_segment_on(&mut group, 0, 1, 2, 0x11)?;
+        let d0_p0_b = seed_segment_on(&mut group, 0, 2, 2, 0x12)?;
+        let d0_p1_a = seed_segment_on(&mut group, 0, space::BITS_PER_PAGE, 2, 0x13)?;
+        let d0_p1_b = seed_segment_on(&mut group, 0, space::BITS_PER_PAGE + 1, 2, 0x14)?;
+        let d0_keep = seed_segment_on(&mut group, 0, space::BITS_PER_PAGE + 2, 2, 0x15)?;
+
+        let d1_p0_a = seed_segment_on(&mut group, 1, 0, 2, 0x20)?;
+        let d1_p0_b = seed_segment_on(&mut group, 1, 3, 2, 0x21)?;
+        let d1_p1_a = seed_segment_on(&mut group, 1, space::BITS_PER_PAGE, 2, 0x22)?;
+        let d1_p1_free = seed_segment_on(&mut group, 1, space::BITS_PER_PAGE + 1, 2, 0x23)?;
+        let d1_p1_b = seed_segment_on(&mut group, 1, space::BITS_PER_PAGE + 2, 2, 0x24)?;
+        let d1_keep = seed_segment_on(&mut group, 1, space::BITS_PER_PAGE + 3, 2, 0x25)?;
+        group.commit(None)?;
+
+        // Pre-mark one segment on each device as already free in its active bank.
+        let pre = group.reclaim_closed_segments_online(&[
+            SegmentRef::from_address(d1_p1_free),
+            SegmentRef::from_address(d0_p0_free),
+        ])?;
+        assert_eq!(pre.reclaimed_segments, 2);
+
+        // Deliberately unsorted, interleaved across devices and bitmap pages, with duplicates
+        // and already-free segments included.
+        let refs = [
+            SegmentRef::from_address(d1_p1_b),
+            SegmentRef::from_address(d0_p0_b),
+            SegmentRef::from_address(d1_p0_a),
+            SegmentRef::from_address(d0_p1_a),
+            SegmentRef::from_address(d1_p1_free),
+            SegmentRef::from_address(d0_p0_free),
+            SegmentRef::from_address(d0_p1_b),
+            SegmentRef::from_address(d1_p0_b),
+            SegmentRef::from_address(d0_p0_a),
+            SegmentRef::from_address(d1_p1_a),
+            SegmentRef::from_address(d0_p0_a),
+            SegmentRef::from_address(d1_p1_b),
+        ];
+
+        let reads_before = crate::device::read_syscalls();
+        let stats = group.reclaim_closed_segments_online(&refs)?;
+        let reads_during = crate::device::read_syscalls() - reads_before;
+
+        assert_eq!(stats.reclaimed_segments, 8);
+        assert_eq!(stats.reclaimed_bytes, 8 * SEGMENT_BYTES);
+        assert!(stats.generation > pre.generation);
+        // Sorting by (device, segment) keeps the 1-slot bank-page cache at exactly 4 bank-page
+        // reads (2 pages * 2 devices) + 8 unique non-free segment header reads + 2 * BANK_PAGES
+        // sequential old-bank reads during rewrite.
+        assert_eq!(reads_during, 4 + 8 + 2 * format::BANK_PAGES);
+
+        // Verify active bank bitmaps on disk for both devices and both page ordinals.
+        for (dev_idx, expected_p0, expected_p1, keep_seg_p1) in [
+            (0usize, &[0u64, 1, 2][..], &[0u64, 1][..], 2u64),
+            (1usize, &[0u64, 3][..], &[0u64, 1, 2][..], 3u64),
+        ] {
+            let dev = &group.devices[dev_idx];
+            let mut p0 = [0u8; PAGE_BYTES];
+            let mut p1 = [0u8; PAGE_BYTES];
+            io::read(&dev.physical.file, space::offset(dev.bank, 0)?, &mut p0)?;
+            io::read(&dev.physical.file, space::offset(dev.bank, 1)?, &mut p1)?;
+            let e0 = space::verify(&p0, dev.header.id, dev.bank, 0)?;
+            let e1 = space::verify(&p1, dev.header.id, dev.bank, 1)?;
+            assert_eq!(e0, e1);
+            for &within in expected_p0 {
+                assert!(space::bit(&p0, within));
+            }
+            for &within in expected_p1 {
+                assert!(space::bit(&p1, within));
+            }
+            assert!(!space::bit(&p1, keep_seg_p1));
+        }
+
+        // Re-running with the same list must reclaim nothing (no skipped or double-counted segments).
+        let repeat = group.reclaim_closed_segments_online(&refs)?;
+        assert_eq!(repeat, OnlineReclaimStats::default());
+
+        drop(group);
+        let reopened = Group::open(&[path0, path1])?;
+        assert_eq!(reopened.read_page(d0_keep)?, [0x15; PAGE_BYTES]);
+        assert_eq!(reopened.read_page(d1_keep)?, [0x25; PAGE_BYTES]);
+        for reclaimed in [
+            d0_p0_a, d0_p0_b, d0_p1_a, d0_p1_b, d1_p0_a, d1_p0_b, d1_p1_a, d1_p1_b,
+        ] {
+            assert!(reopened.read_page(reclaimed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn online_reclaim_unsorted_stale_generation_does_not_block_valid_ref() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gc-online-stale-gen.img");
+        let capacity = format::DATA_START + 8 * SEGMENT_BYTES;
+        let mut group = Group::create_image(&path, capacity)?;
+
+        let s0 = seed_segment_on(&mut group, 0, 0, 2, 0x31)?;
+        let s1 = seed_segment_on(&mut group, 0, 1, 2, 0x32)?;
+        group.commit(None)?;
+
+        let valid_s0 = SegmentRef::from_address(s0);
+        let stale_s0 = SegmentRef {
+            generation: valid_s0.generation + 1,
+            ..valid_s0
+        };
+        let valid_s1 = SegmentRef::from_address(s1);
+        let stale_s1 = SegmentRef {
+            generation: valid_s1.generation + 1,
+            ..valid_s1
+        };
+        let unknown_dev = SegmentRef {
+            device: u32::MAX,
+            segment: 0,
+            generation: 2,
+        };
+
+        let stats = group.reclaim_closed_segments_online(&[
+            unknown_dev,
+            valid_s1,
+            stale_s0,
+            stale_s1,
+            valid_s0,
+        ])?;
+        assert_eq!(stats.reclaimed_segments, 2);
+        assert_eq!(stats.reclaimed_bytes, 2 * SEGMENT_BYTES);
         Ok(())
     }
 }
