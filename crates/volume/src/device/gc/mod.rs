@@ -116,10 +116,12 @@ impl Group {
         self.commit(self.root())?;
         self.commit(self.root())?;
         let mut stats = CollectionStats::default();
+        let mut free_pages: Vec<[u8; PAGE_BYTES]> = Vec::with_capacity(format::BANK_PAGES);
         for (i, live_pages) in bank2.iter().enumerate() {
             let bank = 1 - self.devices[i].bank;
             let high = (self.devices[i].tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
             let mut digest = blake3::Hasher::new();
+            free_pages.clear();
             for (page, live) in live_pages.iter().enumerate() {
                 if space::verify(live, self.devices[i].header.id, 2, page)? != epoch {
                     return Err(Error::Corruption("stale GC live bitmap epoch".into()));
@@ -138,7 +140,10 @@ impl Group {
                 }
                 space::seal(&mut free);
                 digest.update(&free);
-                self.write_page(i, space::offset(bank, page)?, &free)?;
+                free_pages.push(free);
+            }
+            if !free_pages.is_empty() {
+                self.write_pages(i, space::offset(bank, 0)?, free_pages.as_flattened())?;
             }
             self.devices[i].bank = bank;
             self.devices[i].bank_digest = *digest.finalize().as_bytes();
@@ -603,6 +608,65 @@ mod tests {
         ])?;
         assert_eq!(stats.reclaimed_segments, 2);
         assert_eq!(stats.reclaimed_bytes, 2 * SEGMENT_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn gc_free_bitmap_write_is_batched_across_all_bank_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gc-free-batch.img");
+        let capacity = format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES;
+        let mut group = Group::create_image(&path, capacity)?;
+
+        let live0 = seed_segment(&mut group, 0, 2, 0x51)?;
+        let dead0 = seed_segment(&mut group, 1, 2, 0x52)?;
+        let live1 = seed_segment(&mut group, space::BITS_PER_PAGE, 2, 0x53)?;
+        let dead1 = seed_segment(&mut group, space::BITS_PER_PAGE + 1, 2, 0x54)?;
+        group.commit(None)?;
+
+        let writes_before = io::write_syscalls();
+        let stats = group.collect_segments(|_, mark| {
+            mark(live0, PAGE_BYTES)?;
+            mark(live1, PAGE_BYTES)
+        })?;
+        let writes_during = io::write_syscalls() - writes_before;
+
+        assert_eq!(stats.retained_segments, 2);
+        assert_eq!(stats.free_segments, space::BITS_PER_PAGE);
+        // Both bank2 and the active free bank must flush in single write_pages batches rather than
+        // issuing BANK_PAGES (33) individual write_page syscalls.
+        assert!(
+            writes_during < format::BANK_PAGES,
+            "expected batched free bitmap write (< {} syscalls), got {writes_during}",
+            format::BANK_PAGES
+        );
+
+        let dev = &group.devices[0];
+        let mut digest = blake3::Hasher::new();
+        let mut first_epoch = None;
+        for page in 0..format::BANK_PAGES {
+            let mut buf = [0u8; PAGE_BYTES];
+            io::read(&dev.physical.file, space::offset(dev.bank, page)?, &mut buf)?;
+            let page_epoch = space::verify(&buf, dev.header.id, dev.bank, page)?;
+            if let Some(expected) = first_epoch {
+                assert_eq!(page_epoch, expected);
+            } else {
+                first_epoch = Some(page_epoch);
+            }
+            if page == 0 || page == 1 {
+                assert!(!space::bit(&buf, 0));
+                assert!(space::bit(&buf, 1));
+            }
+            digest.update(&buf);
+        }
+        assert_eq!(*digest.finalize().as_bytes(), dev.bank_digest);
+
+        drop(group);
+        let reopened = Group::open(&[path])?;
+        assert_eq!(reopened.read_page(live0)?, [0x51; PAGE_BYTES]);
+        assert_eq!(reopened.read_page(live1)?, [0x53; PAGE_BYTES]);
+        assert!(reopened.read_page(dead0).is_err());
+        assert!(reopened.read_page(dead1).is_err());
         Ok(())
     }
 }

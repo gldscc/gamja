@@ -277,10 +277,26 @@ impl DocIdSet {
     /// Computes the set intersection `self ∩ other`.
     pub fn intersect(&self, other: &Self) -> Self {
         match (self, other) {
-            (Self::Sorted(a), Self::Sorted(b)) => Self::Sorted(intersect_sorted(a, b)),
+            (Self::Sorted(a), _) => other.intersect_sorted_slice(a),
+            (_, Self::Sorted(b)) => self.intersect_sorted_slice(b),
             (Self::Bitset(a), Self::Bitset(b)) => Self::Bitset(a.intersect(b)),
-            (Self::Sorted(s), Self::Bitset(b)) | (Self::Bitset(b), Self::Sorted(s)) => {
-                let ids: Vec<u32> = s.iter().copied().filter(|&id| b.contains(id)).collect();
+        }
+    }
+
+    /// Computes the set intersection `self ∩ sorted` directly against a sorted `u32` slice
+    /// without cloning `sorted` into an intermediate `Vec<u32>`.
+    pub fn intersect_sorted_slice(&self, sorted: &[u32]) -> Self {
+        if sorted.is_empty() || self.is_empty() {
+            return Self::empty();
+        }
+        match self {
+            Self::Sorted(a) => Self::Sorted(intersect_sorted(a, sorted)),
+            Self::Bitset(b) => {
+                let ids: Vec<u32> = sorted
+                    .iter()
+                    .copied()
+                    .filter(|&id| b.contains(id))
+                    .collect();
                 Self::Sorted(ids)
             }
         }

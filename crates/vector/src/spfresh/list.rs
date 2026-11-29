@@ -17,6 +17,51 @@ use crate::{
     simd,
 };
 
+/// Reusable scratch buffers for [`PostingList::append_vector_with_scratch`],
+/// avoiding per-vector `RaBitQ4Quantizer` construction and temporary heap allocations.
+#[derive(Debug, Clone, Default)]
+pub struct PostingListAppendScratch {
+    quantizer: Option<RaBitQ4Quantizer>,
+    quantizer_dim: usize,
+    quantizer_seed: u64,
+    residual: Vec<f32>,
+    per_vec_code: Vec<u8>,
+    rotated_scratch: Vec<f32>,
+}
+
+impl PostingListAppendScratch {
+    /// Creates an empty [`PostingListAppendScratch`] buffer set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn rabitq4_parts(
+        &mut self,
+        dim: usize,
+        rotation_seed: u64,
+    ) -> (
+        &RaBitQ4Quantizer,
+        &mut Vec<f32>,
+        &mut Vec<u8>,
+        &mut Vec<f32>,
+    ) {
+        if self.quantizer_dim != dim || self.quantizer_seed != rotation_seed {
+            self.quantizer = None;
+            self.quantizer_dim = dim;
+            self.quantizer_seed = rotation_seed;
+        }
+        let rq = self
+            .quantizer
+            .get_or_insert_with(|| RaBitQ4Quantizer::with_seed(dim, rotation_seed));
+        (
+            rq,
+            &mut self.residual,
+            &mut self.per_vec_code,
+            &mut self.rotated_scratch,
+        )
+    }
+}
+
 /// In-memory and serializable SPFresh posting list storing FastScan32 / standard
 /// quantized codes alongside raw rerank vectors.
 #[derive(Debug, Clone)]
@@ -99,6 +144,20 @@ impl PostingList {
         pk_hash: u64,
         vec: &[f32],
     ) -> Result<()> {
+        let mut scratch = PostingListAppendScratch::default();
+        self.append_vector_with_scratch(id, record_version, pk_hash, vec, &mut scratch)
+    }
+
+    /// Appends a vector record to this posting list, reusing `scratch` buffers to avoid
+    /// per-vector `RaBitQ4Quantizer` construction and temporary heap allocations.
+    pub fn append_vector_with_scratch(
+        &mut self,
+        id: VectorRecordId,
+        record_version: u64,
+        pk_hash: u64,
+        vec: &[f32],
+        scratch: &mut PostingListAppendScratch,
+    ) -> Result<()> {
         if vec.len() != self.dim || self.centroid.len() != self.dim {
             return Err(Error::InvalidArgument(
                 "posting list append vector dimension mismatch",
@@ -108,9 +167,10 @@ impl PostingList {
         let slot = self.record_ids.len();
         match self.quantizer_kind {
             QuantizerKind::RaBitQ4 => {
-                let rq = RaBitQ4Quantizer::with_seed(self.dim, self.rotation_seed);
+                let (rq, residual, per_vec_code, rotated_scratch) =
+                    scratch.rabitq4_parts(self.dim, self.rotation_seed);
                 let padded_dim = rq.padded_dim();
-                let mut residual = vec![0.0f32; self.dim];
+                residual.resize(self.dim, 0.0);
                 for ((r, &x), &c) in residual
                     .iter_mut()
                     .zip(vec.iter())
@@ -119,15 +179,17 @@ impl PostingList {
                     *r = x - c;
                 }
                 let vec_norm_sq = simd::dot_f32(vec, vec);
-                let mut per_vec_code = vec![0u8; rq.code_bytes()];
+                per_vec_code.resize(rq.code_bytes(), 0);
                 let mut meta = [0u8; 16];
-                let mut rotated_scratch = Vec::with_capacity(padded_dim);
+                if rotated_scratch.capacity() < padded_dim {
+                    rotated_scratch.reserve(padded_dim - rotated_scratch.capacity());
+                }
                 rq.encode_with_scratch(
-                    &residual,
+                    residual,
                     vec_norm_sq,
-                    &mut per_vec_code,
+                    per_vec_code,
                     &mut meta,
-                    &mut rotated_scratch,
+                    rotated_scratch,
                 )?;
 
                 let block_idx = slot / FASTSCAN_BLOCK_LANES;
@@ -135,7 +197,7 @@ impl PostingList {
                 if lane == 0 {
                     self.packed_fastscan.push(FastScanBlock32::new(padded_dim)?);
                 }
-                self.packed_fastscan[block_idx].pack_vector(lane, &per_vec_code)?;
+                self.packed_fastscan[block_idx].pack_vector(lane, per_vec_code)?;
                 self.rabitq4_metas.extend_from_slice(&meta);
                 let scale = read_f32_le(&meta, 8);
                 let offset = read_f32_le(&meta, 12);
@@ -143,7 +205,7 @@ impl PostingList {
                 let bin_start = self.rabitq1_codes.len();
                 self.rabitq1_codes.resize(bin_start + bin_stride, 0);
                 pack_binary_sign_code(
-                    &per_vec_code,
+                    per_vec_code,
                     scale,
                     offset,
                     padded_dim,
@@ -645,6 +707,102 @@ mod tests {
                 assert!(list.std_metas.is_empty());
                 assert_list_aligned(&list, &expected);
             }
+        }
+    }
+
+    #[test]
+    fn append_vector_with_scratch_matches_append_vector_byte_for_byte() {
+        let mut scratch = PostingListAppendScratch::new();
+        let configs = [
+            (
+                7usize,
+                0x1111_u64,
+                QuantizerKind::RaBitQ4,
+                RawEncoding::Float32,
+            ),
+            (32, 0x2222_u64, QuantizerKind::RaBitQ4, RawEncoding::Float16),
+            (64, 0x3333_u64, QuantizerKind::RaBitQ4, RawEncoding::Float32),
+            (
+                130,
+                0x4444_u64,
+                QuantizerKind::RaBitQ4,
+                RawEncoding::Float16,
+            ),
+            (
+                32,
+                0x2222_u64,
+                QuantizerKind::Int8Scalar,
+                RawEncoding::Float32,
+            ),
+            (32, 0x2222_u64, QuantizerKind::Float16, RawEncoding::Float16),
+            (32, 0x2222_u64, QuantizerKind::Float32, RawEncoding::Float32),
+        ];
+
+        for (case_idx, &(dim, seed, qkind, raw_enc)) in configs.iter().enumerate() {
+            let mut cfg = SpfreshConfig::new(dim, DistanceMetric::L2, qkind);
+            cfg.raw_encoding = raw_enc;
+            cfg.rotation_seed = seed;
+
+            let centroid: Vec<f32> = (0..dim).map(|d| (d as f32) * 0.03 - 0.5).collect();
+            let mut list_ref = PostingList::new(&cfg, 100 + case_idx as u32, 1, centroid.clone());
+            let mut list_scratch =
+                PostingList::new(&cfg, 100 + case_idx as u32, 1, centroid.clone());
+
+            let count = if qkind == QuantizerKind::RaBitQ4 {
+                40
+            } else {
+                12
+            };
+            for i in 0..count {
+                let id = 5_000 + (case_idx as u64) * 100 + i as u64;
+                let ver = 1 + i as u64;
+                let pk_hash = id.wrapping_mul(0x9E37_79B9);
+                let vec = if i == 0 {
+                    // Zero-residual edge case.
+                    centroid.clone()
+                } else {
+                    (0..dim)
+                        .map(|d| ((i * 11 + d * 5 + case_idx) as f32 % 19.0) * 0.25 - 2.0)
+                        .collect()
+                };
+
+                list_ref.append_vector(id, ver, pk_hash, &vec).unwrap();
+                list_scratch
+                    .append_vector_with_scratch(id, ver, pk_hash, &vec, &mut scratch)
+                    .unwrap();
+            }
+
+            assert_eq!(list_scratch.version, list_ref.version);
+            assert_eq!(list_scratch.record_ids, list_ref.record_ids);
+            assert_eq!(list_scratch.record_versions, list_ref.record_versions);
+            assert_eq!(list_scratch.pk_hashes, list_ref.pk_hashes);
+            assert_eq!(list_scratch.raw_vecs, list_ref.raw_vecs);
+            assert_eq!(list_scratch.rabitq4_metas, list_ref.rabitq4_metas);
+            assert_eq!(list_scratch.rabitq1_codes, list_ref.rabitq1_codes);
+            assert_eq!(list_scratch.std_codes, list_ref.std_codes);
+            assert_eq!(list_scratch.std_metas, list_ref.std_metas);
+            assert_eq!(
+                list_scratch.packed_fastscan.len(),
+                list_ref.packed_fastscan.len()
+            );
+            for (got_blk, ref_blk) in list_scratch
+                .packed_fastscan
+                .iter()
+                .zip(list_ref.packed_fastscan.iter())
+            {
+                assert_eq!(got_blk.as_blocks(), ref_blk.as_blocks());
+            }
+            assert_eq!(list_scratch.encode().unwrap(), list_ref.encode().unwrap());
+
+            // Dimension mismatch fails cleanly without mutating the list.
+            let bad_vec = vec![0.0f32; dim + 1];
+            let prev_len = list_scratch.len();
+            assert!(
+                list_scratch
+                    .append_vector_with_scratch(99_999, 1, 1, &bad_vec, &mut scratch)
+                    .is_err()
+            );
+            assert_eq!(list_scratch.len(), prev_len);
         }
     }
 }
