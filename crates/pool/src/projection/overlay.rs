@@ -156,11 +156,25 @@ fn load_inode_from_view(
     keys::decode_inode(&raw)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Borrowed backend dependencies for writing bytes into a projection overlay.
+#[derive(Clone, Copy)]
+pub(super) struct OverlayWriteContext<'a> {
+    pub(super) store: &'a Arc<Store>,
+    pub(super) blob: &'a dyn BlobPort,
+    pub(super) allocator: &'a dyn OperationAllocator,
+}
+
+/// Source and destination directory/entry coordinates for an overlay rename.
+#[derive(Clone, Copy)]
+pub(super) struct OverlayRename<'a> {
+    pub(super) src_parent: u64,
+    pub(super) src_name: &'a str,
+    pub(super) dst_parent: u64,
+    pub(super) dst_name: &'a str,
+}
+
 pub(super) fn write_file_overlay(
-    store: &Arc<Store>,
-    blob: &dyn BlobPort,
-    allocator: &dyn OperationAllocator,
+    ctx: OverlayWriteContext<'_>,
     record: &ProjectionRef,
     inode_id: u64,
     offset: u64,
@@ -168,7 +182,7 @@ pub(super) fn write_file_overlay(
     now_secs: u64,
 ) -> Result<u64> {
     let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
+    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?;
     let ikey = keys::proj_inode_key(&record.projection_id, inode_id);
     let raw = view.get(&ikey)?.ok_or(Error::NotFound)?;
     let mut inode = keys::decode_inode(&raw)?;
@@ -183,7 +197,7 @@ pub(super) fn write_file_overlay(
         .checked_add(write_len)
         .ok_or(Error::InvalidArgument("projected write offset overflow"))?;
 
-    let receipt = prepare_and_commit_blob(blob, allocator, record, inode_id, data)?;
+    let receipt = prepare_and_commit_blob(ctx.blob, ctx.allocator, record, inode_id, data)?;
     let new_span = ProjectedChunkSpan::from_receipt(offset, write_len, &receipt);
     inode.spans = splice_spans(&inode.spans, new_span)?;
     inode.size_bytes = inode.size_bytes.max(write_end);
@@ -301,16 +315,18 @@ pub(super) fn unlink_entry_overlay(
     view.write_batch(&ops)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn rename_entry_overlay(
     store: &Arc<Store>,
     record: &ProjectionRef,
-    src_parent: u64,
-    src_name: &str,
-    dst_parent: u64,
-    dst_name: &str,
+    rename: OverlayRename<'_>,
     now_secs: u64,
 ) -> Result<()> {
+    let OverlayRename {
+        src_parent,
+        src_name,
+        dst_parent,
+        dst_name,
+    } = rename;
     validate_entry_name(src_name)?;
     validate_entry_name(dst_name)?;
     let branch_id = require_cow_branch(&record.mode)?;

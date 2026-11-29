@@ -12,9 +12,10 @@ use std::{
 use super::{
     CentroidDirectory, PostingListId, VectorRecordId,
     cascade::{
-        ApproxCandidate, CascadeStats, OrderedF32, RerankCandidate, ShortlistEntry,
-        ensure_cos_table, record_latest_approx, rerank_with_early_stopping,
-        scan_rabitq4_list_blocks, stage1_screen_list,
+        ApproxCandidate, CascadeListQuery, CascadeStats, OrderedF32, RerankCandidate,
+        RerankContext, RerankScratch, ShortlistEntry, Stage1Scratch, ensure_cos_table,
+        record_latest_approx, rerank_with_early_stopping, scan_rabitq4_list_blocks,
+        stage1_screen_list,
     },
     list::PostingList,
 };
@@ -121,6 +122,27 @@ where
     Ok((hits, probed))
 }
 
+/// Query specification for SPFresh posting-list retrieval.
+#[derive(Debug, Clone, Copy)]
+pub struct SpfreshSearchCtx<'a> {
+    pub dir: &'a CentroidDirectory,
+    pub query: &'a [f32],
+    pub params: SearchParams,
+    pub candidate_lists: Option<&'a [PostingListId]>,
+}
+
+impl<'a> SpfreshSearchCtx<'a> {
+    /// Creates an unfiltered [`SpfreshSearchCtx`] probing the full directory.
+    pub fn new(dir: &'a CentroidDirectory, query: &'a [f32], params: SearchParams) -> Self {
+        Self {
+            dir,
+            query,
+            params,
+            candidate_lists: None,
+        }
+    }
+}
+
 /// Executes bounded Top-K SPFresh search reading raw rerank vectors directly from the loaded
 /// [`Arc<PostingList>`]s, returning `(hits, probed_list_count, CascadeStats)`.
 pub fn search_spfresh_cascade<F, L>(
@@ -141,10 +163,12 @@ where
         RefCell::new(HashMap::with_capacity(params.nprobe.min(dir.entries.len())));
 
     search_spfresh_with_cascade(
-        dir,
-        query,
-        params,
-        candidate_lists,
+        SpfreshSearchCtx {
+            dir,
+            query,
+            params,
+            candidate_lists,
+        },
         allow_id,
         |list_id| {
             let list = load_list(list_id)?;
@@ -169,12 +193,8 @@ where
 }
 
 /// Executes bounded Top-K SPFresh search with an external batch raw-vector fetcher `rerank_fetch`.
-#[allow(clippy::too_many_arguments)]
 pub fn search_spfresh_with_rerank<F, L, R>(
-    dir: &CentroidDirectory,
-    query: &[f32],
-    params: SearchParams,
-    candidate_lists: Option<&[PostingListId]>,
+    ctx: SpfreshSearchCtx<'_>,
     allow_id: F,
     load_list: L,
     rerank_fetch: R,
@@ -185,27 +205,15 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
-    let (hits, probed, _) = search_spfresh_with_cascade(
-        dir,
-        query,
-        params,
-        candidate_lists,
-        allow_id,
-        load_list,
-        rerank_fetch,
-        scratch,
-    )?;
+    let (hits, probed, _) =
+        search_spfresh_with_cascade(ctx, allow_id, load_list, rerank_fetch, scratch)?;
     Ok((hits, probed))
 }
 
 /// Executes bounded Top-K SPFresh search with an external raw-vector fetcher `rerank_fetch`,
 /// returning `(hits, probed_list_count, CascadeStats)` from the 1-bit -> 4-bit -> early-stop rerank cascade.
-#[allow(clippy::too_many_arguments)]
 pub fn search_spfresh_with_cascade<F, L, R>(
-    dir: &CentroidDirectory,
-    query: &[f32],
-    params: SearchParams,
-    candidate_lists: Option<&[PostingListId]>,
+    ctx: SpfreshSearchCtx<'_>,
     mut allow_id: F,
     mut load_list: L,
     mut rerank_fetch: R,
@@ -216,6 +224,10 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
+    let dir = ctx.dir;
+    let query = ctx.query;
+    let params = ctx.params;
+    let candidate_lists = ctx.candidate_lists;
     dir.config.validate()?;
     let dim = dir.config.dim;
     if query.len() != dim {
@@ -287,18 +299,23 @@ where
                 rq.prepare_query_into(&scratch.query_residual, &mut scratch.prepared)?;
             }
             let centroid_dot_q = simd::dot_f32(query, &list.centroid);
-            let (s1_ran, screened, kept) = stage1_screen_list(
-                &list,
-                &scratch.prepared,
-                dir.config.metric,
+            let list_query = CascadeListQuery {
+                prepared: &scratch.prepared,
+                metric: dir.config.metric,
                 query_norm_sq,
                 centroid_dot_q,
+            };
+            let (s1_ran, screened, kept) = stage1_screen_list(
+                &list,
+                list_query,
                 candidate_cap,
-                &mut allow_id,
                 &scratch.cos_table,
-                &mut scratch.s1_upper_heap,
-                &mut scratch.s1_candidates,
-                &mut scratch.block_masks,
+                &mut allow_id,
+                Stage1Scratch {
+                    s1_upper_heap: &mut scratch.s1_upper_heap,
+                    s1_candidates: &mut scratch.s1_candidates,
+                    block_masks: &mut scratch.block_masks,
+                },
             );
             stats.stage1_screened += screened;
             stats.stage1_kept += kept;
@@ -306,12 +323,8 @@ where
                 &list,
                 list_id,
                 &scratch.block_masks,
-                &scratch.prepared,
-                dir.config.metric,
-                query_norm_sq,
-                centroid_dot_q,
-                !s1_ran,
-                &mut allow_id,
+                list_query,
+                (!s1_ran).then_some(&mut allow_id),
                 &mut scratch.dedup_map,
             );
             scratch.loaded_lists.insert(list_id, list);
@@ -356,25 +369,28 @@ where
     scratch.rerank_vecs.clear();
     scratch.rerank_vecs.reserve(candidate_cap * dim);
 
-    let (hits, evaluated, early_stopped) = rerank_with_early_stopping(
+    let rerank_ctx = RerankContext {
         dir,
         query,
         query_norm_sq,
-        params.k,
+        k: params.k,
         candidate_cap,
-        rabitq4.as_ref(),
-        &scratch.prepared,
-        &scratch.loaded_lists,
-        &mut scratch.dedup_map,
-        &mut scratch.approx_heap,
-        &mut scratch.shortlist,
-        &mut scratch.rerank_targets,
-        &mut scratch.rerank_vecs,
-        &mut scratch.rerank_heap,
-        &mut scratch.query_residual,
-        &mut scratch.temp_prepared,
-        &mut rerank_fetch,
-    )?;
+        rabitq4: rabitq4.as_ref(),
+        shared_prepared: &scratch.prepared,
+        loaded_lists: &scratch.loaded_lists,
+    };
+    let mut rerank_scratch = RerankScratch {
+        dedup_map: &mut scratch.dedup_map,
+        approx_heap: &mut scratch.approx_heap,
+        shortlist: &mut scratch.shortlist,
+        rerank_targets: &mut scratch.rerank_targets,
+        rerank_vecs: &mut scratch.rerank_vecs,
+        rerank_heap: &mut scratch.rerank_heap,
+        query_residual: &mut scratch.query_residual,
+        temp_prepared: &mut scratch.temp_prepared,
+    };
+    let (hits, evaluated, early_stopped) =
+        rerank_with_early_stopping(&rerank_ctx, &mut rerank_scratch, &mut rerank_fetch)?;
     scratch.loaded_lists.clear();
     stats.rerank_evaluated = evaluated;
     stats.rerank_early_stopped = early_stopped;

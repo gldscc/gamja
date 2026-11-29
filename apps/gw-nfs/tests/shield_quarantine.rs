@@ -13,8 +13,8 @@ use contracts::{
     state::RecordVisit,
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectedChunkSpan, ProjectedInode,
-        ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope,
-        ProjectionRef, ProjectionSource,
+        ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort,
+        ProjectionRbacScope, ProjectionRef, ProjectionSource,
     },
 };
 use gamja_gw_nfs::{
@@ -433,13 +433,12 @@ impl ProjectionPort for MemProjectionPort {
         inode: u64,
         offset: u64,
         length: u64,
-        p: &str,
-        r: &[String],
+        actor: ProjectionActor<'_>,
         out: &mut dyn Write,
     ) -> Result<u64> {
         let g = self.0.lock().unwrap();
         let (pref, inodes, _) = g.projections.get(id).ok_or(Error::NotFound)?;
-        pref.rbac.authorize(p, r, false)?;
+        pref.rbac.authorize(actor.principal, actor.roles, false)?;
         let node = inodes.get(&inode).ok_or(Error::NotFound)?;
         let want = length.min(node.size_bytes.saturating_sub(offset));
         if want == 0 {
@@ -458,12 +457,11 @@ impl ProjectionPort for MemProjectionPort {
         inode: u64,
         offset: u64,
         data: &[u8],
-        p: &str,
-        r: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<u64> {
         let mut g = self.0.lock().unwrap();
         let (pref, inodes, _) = g.projections.get(id).ok_or(Error::NotFound)?;
-        pref.rbac.authorize(p, r, true)?;
+        pref.rbac.authorize(actor.principal, actor.roles, true)?;
         let chunk_id = inodes.get(&inode).ok_or(Error::NotFound)?.spans[0].chunk_id;
         let buf = g.chunks.get_mut(&chunk_id).ok_or(Error::NotFound)?;
         let start = offset as usize;
@@ -509,8 +507,7 @@ impl ProjectionPort for MemProjectionPort {
         _s: &str,
         _td: u64,
         _t: &str,
-        _pr: &str,
-        _r: &[String],
+        _actor: ProjectionActor<'_>,
     ) -> Result<()> {
         Ok(())
     }

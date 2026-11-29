@@ -78,7 +78,10 @@ impl Physical {
                 "image capacity must be page-aligned and contain header plus payload",
             ));
         }
-        let mut file = IoFile::new(direct_io::open_device_file(path, true, true, false)?);
+        let mut file = IoFile::new(direct_io::open_device_file(
+            path,
+            direct_io::DirectOpenFlags::create_new(),
+        )?);
         lock(&mut file)?;
         File::set_len(&file, capacity)?;
         Ok(Self {
@@ -113,7 +116,8 @@ impl Physical {
         }
         let block_excl = is_block(&metadata);
         let mut file = IoFile::new(direct_io::open_device_file(
-            path, writable, false, block_excl,
+            path,
+            direct_io::DirectOpenFlags::open_existing(writable, block_excl),
         )?);
         lock(&mut file)?;
         let (image, capacity, logical_sector, physical_sector) = geometry(&file)?;

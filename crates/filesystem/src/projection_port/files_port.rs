@@ -12,7 +12,7 @@ use contracts::{
         FilesExportInfo, FilesPort, FilesResult, MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS,
         PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
-    unified_view::{ProjectedInode, ProjectedInodeKind},
+    unified_view::{ProjectedInode, ProjectedInodeKind, ProjectionActor},
 };
 use std::{
     io::{Cursor, Read, Write},
@@ -208,8 +208,7 @@ impl FilesPort for ProjectedFilesAdapter {
                 source,
                 target_directory,
                 target,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
             )
             .map_err(map_proj_error)
     }
@@ -236,8 +235,7 @@ impl FilesPort for ProjectedFilesAdapter {
                 source,
                 target_directory,
                 target,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
             )
             .map_err(map_proj_error)
     }
@@ -272,8 +270,7 @@ impl FilesPort for ProjectedFilesAdapter {
                             inode,
                             pos,
                             &zeros[..take],
-                            &self.principal,
-                            &self.roles,
+                            ProjectionActor::new(&self.principal, &self.roles),
                         )
                         .map_err(map_proj_error)?;
                     pos = pos
@@ -327,8 +324,7 @@ impl FilesPort for ProjectedFilesAdapter {
                 inode,
                 offset,
                 len,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
                 &mut cursor,
             )
             .map_err(map_proj_error)?;
@@ -374,8 +370,7 @@ impl FilesPort for ProjectedFilesAdapter {
                 inode,
                 offset,
                 length,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
                 output,
             )
             .map_err(map_proj_error)
@@ -390,8 +385,7 @@ impl FilesPort for ProjectedFilesAdapter {
                 inode,
                 offset,
                 input,
-                &self.principal,
-                &self.roles,
+                ProjectionActor::new(&self.principal, &self.roles),
             )
             .map_err(map_proj_error)?;
         Ok(written as usize)
@@ -467,8 +461,7 @@ impl FilesPort for ProjectedFilesAdapter {
                     created.inode,
                     offset,
                     &buf[..n],
-                    &self.principal,
-                    &self.roles,
+                    ProjectionActor::new(&self.principal, &self.roles),
                 )
                 .map_err(map_proj_error)?;
             offset = offset
@@ -534,8 +527,7 @@ impl FilesPort for ProjectedFilesAdapter {
                     op.inode,
                     op.offset,
                     op.data,
-                    &self.principal,
-                    &self.roles,
+                    ProjectionActor::new(&self.principal, &self.roles),
                 )
                 .map_err(|err| WriteGroupError::Failed {
                     error: map_proj_error(err),

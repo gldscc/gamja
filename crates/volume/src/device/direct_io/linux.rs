@@ -94,19 +94,17 @@ fn validate_direct_alignment(file: &File) -> Result<()> {
     }
 }
 
-pub(super) fn open_device_file(
-    path: &Path,
-    writable: bool,
-    create_new: bool,
-    block_excl: bool,
-) -> Result<File> {
+pub(super) fn open_device_file(path: &Path, open_flags: super::DirectOpenFlags) -> Result<File> {
     let mut options = OpenOptions::new();
-    options.read(true).write(writable).create_new(create_new);
+    options
+        .read(true)
+        .write(open_flags.writable)
+        .create_new(open_flags.create_new);
     let mut flags = OFlags::DIRECT;
-    if !create_new {
+    if !open_flags.create_new {
         flags |= OFlags::NONBLOCK;
     }
-    if block_excl {
+    if open_flags.block_excl {
         flags |= OFlags::EXCL;
     }
     options.custom_flags(flags.bits() as i32);

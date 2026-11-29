@@ -33,14 +33,43 @@ pub(crate) fn verify_io_backend() -> Result<()> {
     platform::verify_io_backend()
 }
 
+/// Flags governing how [`open_device_file`] opens a backing file or block device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectOpenFlags {
+    pub writable: bool,
+    pub create_new: bool,
+    pub block_excl: bool,
+}
+
+impl DirectOpenFlags {
+    pub(crate) const fn read_only() -> Self {
+        Self {
+            writable: false,
+            create_new: false,
+            block_excl: false,
+        }
+    }
+
+    pub(crate) const fn create_new() -> Self {
+        Self {
+            writable: true,
+            create_new: true,
+            block_excl: false,
+        }
+    }
+
+    pub(crate) const fn open_existing(writable: bool, block_excl: bool) -> Self {
+        Self {
+            writable,
+            create_new: false,
+            block_excl,
+        }
+    }
+}
+
 #[forbid(unsafe_code)]
-pub(crate) fn open_device_file(
-    path: &Path,
-    writable: bool,
-    create_new: bool,
-    block_excl: bool,
-) -> Result<File> {
-    platform::open_device_file(path, writable, create_new, block_excl)
+pub(crate) fn open_device_file(path: &Path, flags: DirectOpenFlags) -> Result<File> {
+    platform::open_device_file(path, flags)
 }
 
 #[forbid(unsafe_code)]

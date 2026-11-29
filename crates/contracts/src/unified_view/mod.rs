@@ -9,8 +9,8 @@ mod port;
 
 pub use port::{
     CreateProjectionReq, DeleteProjectionReq, MAX_PROJECTION_PATH_BYTES, ProjectedDirPage,
-    ProjectedInode, ProjectedInodeKind, ProjectionPort, ProjectionRef, normalize_relative_path,
-    validate_entry_name, validate_export_path,
+    ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionPort, ProjectionRef,
+    normalize_relative_path, validate_entry_name, validate_export_path,
 };
 
 use crate::branch::BranchId;

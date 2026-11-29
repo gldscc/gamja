@@ -4,7 +4,7 @@
 #[path = "iam_policy.rs"]
 mod iam_policy;
 
-pub use auth::sigv4::sha256_hex;
+pub use auth::sigv4::{SigV4Credentials, SigV4Request, sha256_hex};
 pub use iam_policy::IamPolicy;
 use iam_policy::glob_match;
 
@@ -95,39 +95,27 @@ impl SigV4Verifier {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn verify_and_authorize(
         &self,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &HeaderMap,
-        body: &[u8],
+        request: SigV4Request<'_>,
         action: &str,
         table_name: Option<&str>,
         is_write: bool,
     ) -> Result<AuthIdentity, DynamoError> {
         let now_secs = unix_now_secs();
-        self.verify_and_authorize_at(
-            method, path, query, headers, body, action, table_name, is_write, now_secs,
-        )
-        .await
+        self.verify_and_authorize_at(request, action, table_name, is_write, now_secs)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn verify_and_authorize_at(
         &self,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &HeaderMap,
-        body: &[u8],
+        request: SigV4Request<'_>,
         action: &str,
         table_name: Option<&str>,
         is_write: bool,
         now_secs: u64,
     ) -> Result<AuthIdentity, DynamoError> {
-        if !self.require_sigv4 && !headers.contains_key(http::header::AUTHORIZATION) {
+        if !self.require_sigv4 && !request.headers.contains_key(http::header::AUTHORIZATION) {
             return Ok(AuthIdentity {
                 access_key: "anonymous".to_owned(),
                 principal: "anonymous".to_owned(),
@@ -136,10 +124,10 @@ impl SigV4Verifier {
 
         let validated = self
             .sigv4
-            .parse_and_validate_at(method, path, query, headers, body, now_secs)
+            .parse_and_validate_at(request, now_secs)
             .map_err(map_sigv4_error)?;
 
-        let supplied_token = header_str(headers, "x-amz-security-token")?;
+        let supplied_token = header_str(request.headers, "x-amz-security-token")?;
         let resource = self.resource_arn(table_name);
         let access_key = validated.access_key();
 
@@ -300,12 +288,8 @@ fn map_sigv4_error(err: SigV4Error) -> DynamoError {
 }
 
 /// Sign an HTTP request with AWS SigV4 (used by tests and client helpers).
-#[allow(clippy::too_many_arguments)]
 pub fn sign_v4(
-    access_key: &str,
-    secret_key: &str,
-    region: &str,
-    service: &str,
+    credentials: SigV4Credentials<'_>,
     method: &str,
     path: &str,
     host: &str,
@@ -323,10 +307,7 @@ pub fn sign_v4(
         headers.push(("x-amz-target", t));
     }
     auth::sigv4::sign_v4(
-        access_key,
-        secret_key,
-        region,
-        service,
+        credentials,
         method,
         path,
         "",

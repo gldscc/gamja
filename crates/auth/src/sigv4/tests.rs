@@ -15,10 +15,12 @@ fn signed_headers(
 ) -> HeaderMap {
     let payload_hash = sha256_hex(body);
     let auth = sign_v4(
-        AK,
-        SK,
-        "us-east-1",
-        service,
+        SigV4Credentials {
+            access_key: AK,
+            secret_key: SK,
+            region: "us-east-1",
+            service,
+        },
         method,
         path,
         query,
@@ -51,31 +53,18 @@ fn verifies_parameterized_services_and_rejects_disallowed_service() {
         b"hello",
         AMZ_DATE,
     );
-    let verified = s3_verifier
-        .verify_at(
-            SK,
-            "PUT",
-            "/bucket/my file.txt",
-            "uploadId=abc&partNumber=1",
-            &s3_headers,
-            b"hello",
-            NOW,
-        )
-        .unwrap();
+    let s3_req = SigV4Request {
+        method: "PUT",
+        path: "/bucket/my file.txt",
+        query: "uploadId=abc&partNumber=1",
+        headers: &s3_headers,
+        body: b"hello",
+    };
+    let verified = s3_verifier.verify_at(SK, s3_req, NOW).unwrap();
     assert_eq!(verified.access_key, AK);
     assert_eq!(verified.service, "s3");
 
-    let err = table_verifier
-        .verify_at(
-            SK,
-            "PUT",
-            "/bucket/my file.txt",
-            "uploadId=abc&partNumber=1",
-            &s3_headers,
-            b"hello",
-            NOW,
-        )
-        .unwrap_err();
+    let err = table_verifier.verify_at(SK, s3_req, NOW).unwrap_err();
     assert_eq!(err.kind, SigV4ErrorKind::InvalidScope);
 
     let dynamo_headers = signed_headers(
@@ -90,12 +79,14 @@ fn verifies_parameterized_services_and_rejects_disallowed_service() {
         table_verifier
             .verify_at(
                 SK,
-                "POST",
-                "/",
-                "",
-                &dynamo_headers,
-                br#"{"TableName":"t"}"#,
-                NOW
+                SigV4Request {
+                    method: "POST",
+                    path: "/",
+                    query: "",
+                    headers: &dynamo_headers,
+                    body: br#"{"TableName":"t"}"#,
+                },
+                NOW,
             )
             .is_ok()
     );
@@ -111,12 +102,14 @@ fn verifies_parameterized_services_and_rejects_disallowed_service() {
         table_verifier
             .verify_at(
                 SK,
-                "POST",
-                "/v1/tables/t/vectors/query",
-                "",
-                &vec_headers,
-                b"{}",
-                NOW
+                SigV4Request {
+                    method: "POST",
+                    path: "/v1/tables/t/vectors/query",
+                    query: "",
+                    headers: &vec_headers,
+                    body: b"{}",
+                },
+                NOW,
             )
             .is_ok()
     );
@@ -130,7 +123,17 @@ fn enforces_clock_skew_payload_digest_signed_headers_and_signature() {
 
     // Skew out of bounds
     let skew_err = verifier
-        .verify_at(SK, "POST", "/", "", &headers, body, NOW + 301)
+        .verify_at(
+            SK,
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body,
+            },
+            NOW + 301,
+        )
         .unwrap_err();
     assert_eq!(skew_err.kind, SigV4ErrorKind::ClockSkewExceeded);
 
@@ -138,11 +141,13 @@ fn enforces_clock_skew_payload_digest_signed_headers_and_signature() {
     let body_err = verifier
         .verify_at(
             SK,
-            "POST",
-            "/",
-            "",
-            &headers,
-            br#"{"TableName":"evil"}"#,
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body: br#"{"TableName":"evil"}"#,
+            },
             NOW,
         )
         .unwrap_err();
@@ -150,7 +155,17 @@ fn enforces_clock_skew_payload_digest_signed_headers_and_signature() {
 
     // Wrong secret fails constant-time signature check
     let sig_err = verifier
-        .verify_at("wrong-secret", "POST", "/", "", &headers, body, NOW)
+        .verify_at(
+            "wrong-secret",
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body,
+            },
+            NOW,
+        )
         .unwrap_err();
     assert_eq!(sig_err.kind, SigV4ErrorKind::SignatureMismatch);
 
@@ -166,7 +181,17 @@ fn enforces_clock_skew_payload_digest_signed_headers_and_signature() {
         .unwrap(),
     );
     let hdr_err = verifier
-        .verify_at(SK, "POST", "/", "", &bad_signed, body, NOW)
+        .verify_at(
+            SK,
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &bad_signed,
+                body,
+            },
+            NOW,
+        )
         .unwrap_err();
     assert_eq!(hdr_err.kind, SigV4ErrorKind::MalformedAuthorization);
 }
@@ -227,10 +252,13 @@ fn build_string_to_sign_matches_canonical_vector_and_multi_value_headers() {
 
     let signed_headers = ["X-Custom", "x-amz-date", "Host", "x-amz-content-sha256"];
     let got = build_string_to_sign(
-        "PUT",
-        "/bucket/my file.txt",
-        "b=2&a=hello%20world&a=1&flag",
-        &headers,
+        SigV4Request {
+            method: "PUT",
+            path: "/bucket/my file.txt",
+            query: "b=2&a=hello%20world&a=1&flag",
+            headers: &headers,
+            body,
+        },
         &signed_headers,
         AMZ_DATE,
         "20231114",
@@ -251,10 +279,13 @@ fn build_string_to_sign_matches_canonical_vector_and_multi_value_headers() {
 
     // Root path + empty query fastpath matches canonical form identically.
     let root_got = build_string_to_sign(
-        "GET",
-        "/",
-        "",
-        &headers,
+        SigV4Request {
+            method: "GET",
+            path: "/",
+            query: "",
+            headers: &headers,
+            body: &[],
+        },
         &["host", "x-amz-date"],
         AMZ_DATE,
         "20231114",

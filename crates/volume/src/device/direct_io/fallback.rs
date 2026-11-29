@@ -29,16 +29,15 @@ pub(super) fn verify_io_backend() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn open_device_file(
-    path: &Path,
-    writable: bool,
-    create_new: bool,
-    _block_excl: bool,
-) -> Result<File> {
+pub(super) fn open_device_file(path: &Path, open_flags: super::DirectOpenFlags) -> Result<File> {
+    let _ = open_flags.block_excl;
     let mut options = OpenOptions::new();
-    options.read(true).write(writable).create_new(create_new);
+    options
+        .read(true)
+        .write(open_flags.writable)
+        .create_new(open_flags.create_new);
     #[cfg(unix)]
-    if !create_new {
+    if !open_flags.create_new {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }

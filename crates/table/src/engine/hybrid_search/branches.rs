@@ -12,7 +12,7 @@ use crate::{
         hybrid_cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
         hybrid_codec::convert_payload_predicate,
         sparse_ops::{SparseScoreMode, merge_query_weights, wand_search_lists_with_scratch},
-        vector_search::LoadedSearchList,
+        vector_search::{DenseHybridQuery, LoadedSearchList},
     },
     keys,
 };
@@ -117,44 +117,58 @@ pub(crate) fn execute_branch(
             oversample,
             needs_doc_ids,
         } => {
+            let ctx = BranchExecCtx {
+                engine,
+                snap,
+                table_id,
+            };
             let hits = match filter {
                 FilterStage::Filtered(state) => match &state.constraint {
                     FilterConstraint::ExactIds(matched_ids) => {
                         DenseBranchHits::Mapped(score_dense_prefilter_exact(
-                            engine,
-                            snap,
-                            table_id,
-                            spec,
-                            query,
-                            matched_ids,
-                            &state.cache,
-                            leg_k,
+                            &ctx,
+                            DensePrefilterInput {
+                                vidx: spec,
+                                query,
+                                matched_ids,
+                                p_cache: &state.cache,
+                                cap: leg_k,
+                            },
                             &mut scratch.vec_buf,
                         )?)
                     }
                     FilterConstraint::Bitmap(bitset) => {
                         DenseBranchHits::Mapped(engine.search_dense_doc_ids_for_hybrid(
                             snap,
-                            table_id,
-                            spec,
-                            query,
-                            leg_k,
-                            nprobe,
-                            oversample,
-                            Some(Arc::clone(bitset)),
+                            DenseHybridQuery {
+                                table_id,
+                                vidx: spec,
+                                query,
+                                top_k: leg_k,
+                                nprobe,
+                                oversample,
+                                bitset: Some(Arc::clone(bitset)),
+                            },
                             Some(&state.cache),
                         )?)
                     }
                 },
                 FilterStage::Unfiltered => {
+                    let dense_req = DenseHybridQuery {
+                        table_id,
+                        vidx: spec,
+                        query,
+                        top_k: leg_k,
+                        nprobe,
+                        oversample,
+                        bitset: None,
+                    };
                     if needs_doc_ids {
-                        DenseBranchHits::Mapped(engine.search_dense_doc_ids_for_hybrid(
-                            snap, table_id, spec, query, leg_k, nprobe, oversample, None, None,
-                        )?)
+                        DenseBranchHits::Mapped(
+                            engine.search_dense_doc_ids_for_hybrid(snap, dense_req, None)?,
+                        )
                     } else {
-                        let raw = engine.search_dense_for_hybrid(
-                            snap, table_id, spec, query, leg_k, nprobe, oversample, None,
-                        )?;
+                        let raw = engine.search_dense_for_hybrid(snap, dense_req)?;
                         DenseBranchHits::Unmapped(raw)
                     }
                 }
@@ -166,29 +180,41 @@ pub(crate) fn execute_branch(
             text_query,
             sparse_vector,
             leg_k,
-        } => Ok(BranchOutput::Sparse(run_sparse_branch(
-            engine,
-            snap,
-            table_id,
-            spec,
-            text_query,
-            sparse_vector,
-            leg_k,
-            filter,
-            scratch,
-        )?)),
+        } => {
+            let ctx = BranchExecCtx {
+                engine,
+                snap,
+                table_id,
+            };
+            Ok(BranchOutput::Sparse(run_sparse_branch(
+                &ctx,
+                SparseBranchInput {
+                    spec,
+                    text_query,
+                    sparse_vector,
+                    top_k: leg_k,
+                },
+                filter,
+                scratch,
+            )?))
+        }
         SearchBranch::MultiVectorMaxSim {
             spec,
             query_vectors,
             top_k,
         } => {
-            let (hits, index_len) = run_multivec_branch(
+            let ctx = BranchExecCtx {
                 engine,
                 snap,
                 table_id,
-                spec,
-                query_vectors,
-                top_k,
+            };
+            let (hits, index_len) = run_multivec_branch(
+                &ctx,
+                MultivecBranchInput {
+                    spec,
+                    query_vectors,
+                    top_k,
+                },
                 filter,
                 scratch,
             )?;
@@ -222,55 +248,78 @@ fn plan_payload_filter(
     }))
 }
 
+struct BranchExecCtx<'a> {
+    engine: &'a TableEngine,
+    snap: &'a Snapshot,
+    table_id: TableId,
+}
+
+struct DensePrefilterInput<'a> {
+    vidx: &'a VectorIndexSpec,
+    query: &'a [f32],
+    matched_ids: &'a [u32],
+    p_cache: &'a CachedPayloadIndex,
+    cap: usize,
+}
+
+struct SparseBranchInput<'a> {
+    spec: &'a SparseIndexSpec,
+    text_query: Option<&'a str>,
+    sparse_vector: Option<&'a [(u32, f32)]>,
+    top_k: usize,
+}
+
+struct MultivecBranchInput<'a> {
+    spec: &'a MultiVectorIndexSpec,
+    query_vectors: &'a [Vec<f32>],
+    top_k: usize,
+}
+
 /// Scores pre-filtered `matched_ids` directly from `vec_delta` and SPFresh raw extents,
 /// guaranteeing zero primary row (`row_key`) reads.
-#[allow(clippy::too_many_arguments)]
 fn score_dense_prefilter_exact(
-    engine: &TableEngine,
-    snap: &Snapshot,
-    table_id: TableId,
-    vidx: &VectorIndexSpec,
-    query: &[f32],
-    matched_ids: &[u32],
-    p_cache: &CachedPayloadIndex,
-    cap: usize,
+    ctx: &BranchExecCtx<'_>,
+    input: DensePrefilterInput<'_>,
     vec_buf: &mut Vec<f32>,
 ) -> Result<Vec<(u64, f32)>> {
-    let vidx_id = keys::deterministic_index_id(&vidx.name);
-    let dim = vidx.dimension as usize;
-    let metric = to_vector_metric(vidx.metric);
-    let spfresh_opt = engine.get_or_open_spfresh_index(snap, table_id, vidx_id)?;
-    let check_vec_delta = !engine
-        .vec_delta_tracker(table_id, vidx_id)
-        .is_clean_empty_at(snap.generation());
-    let mut scored: Vec<(u64, f32)> = Vec::with_capacity(matched_ids.len());
+    let vidx_id = keys::deterministic_index_id(&input.vidx.name);
+    let dim = input.vidx.dimension as usize;
+    let metric = to_vector_metric(input.vidx.metric);
+    let spfresh_opt = ctx
+        .engine
+        .get_or_open_spfresh_index(ctx.snap, ctx.table_id, vidx_id)?;
+    let check_vec_delta = !ctx
+        .engine
+        .vec_delta_tracker(ctx.table_id, vidx_id)
+        .is_clean_empty_at(ctx.snap.generation());
+    let mut scored: Vec<(u64, f32)> = Vec::with_capacity(input.matched_ids.len());
     let mut spfresh_pending: Vec<(u64, PostingListId, VectorRecordId)> = if spfresh_opt.is_some() {
-        Vec::with_capacity(matched_ids.len())
+        Vec::with_capacity(input.matched_ids.len())
     } else {
         Vec::new()
     };
 
-    for &doc_id in matched_ids {
-        let key = match p_cache.doc_to_key.get(&doc_id) {
+    for &doc_id in input.matched_ids {
+        let key = match input.p_cache.doc_to_key.get(&doc_id) {
             Some(k) => k.clone(),
-            None => match resolve_doc_key_from_snap(snap, table_id, doc_id)? {
+            None => match resolve_doc_key_from_snap(ctx.snap, ctx.table_id, doc_id)? {
                 Some(k) => k,
                 None => continue,
             },
         };
         if check_vec_delta {
-            let vd_key = keys::vec_delta_key(table_id, vidx_id, &key)?;
-            if let Some(raw_vd) = snap.get(&vd_key)? {
+            let vd_key = keys::vec_delta_key(ctx.table_id, vidx_id, &key)?;
+            if let Some(raw_vd) = ctx.snap.get(&vd_key)? {
                 if decode_vec_delta_into(&raw_vd, dim, vec_buf)? {
-                    scored.push((u64::from(doc_id), metric.distance(query, vec_buf)));
+                    scored.push((u64::from(doc_id), metric.distance(input.query, vec_buf)));
                 }
                 continue;
             }
         }
         if spfresh_opt.is_some() {
             let comp_key = key.encode_composite_key()?;
-            let map_key = keys::spfresh_map_key(table_id, vidx_id, &comp_key)?;
-            if let Some(raw_map) = snap.get(&map_key)? {
+            let map_key = keys::spfresh_map_key(ctx.table_id, vidx_id, &comp_key)?;
+            if let Some(raw_map) = ctx.snap.get(&map_key)? {
                 let entry = SpfreshMapEntry::decode(&raw_map)?;
                 spfresh_pending.push((u64::from(doc_id), entry.list_id, entry.record_id));
             }
@@ -288,7 +337,7 @@ fn score_dense_prefilter_exact(
                 unique_lists.push(list_id);
             }
         }
-        cached.prefetch_hot_entries(snap, table_id, vidx_id, &unique_lists)?;
+        cached.prefetch_hot_entries(ctx.snap, ctx.table_id, vidx_id, &unique_lists)?;
 
         let mut loaded_meta: HashMap<PostingListId, LoadedSearchList> =
             HashMap::with_capacity(unique_lists.len());
@@ -305,10 +354,10 @@ fn score_dense_prefilter_exact(
                 group_end += 1;
             }
             let group = &spfresh_pending[group_start..group_end];
-            let list = engine.load_search_list_meta(
-                snap,
+            let list = ctx.engine.load_search_list_meta(
+                ctx.snap,
                 cached,
-                table_id,
+                ctx.table_id,
                 vidx_id,
                 list_id,
                 &mut loaded_meta,
@@ -325,15 +374,21 @@ fn score_dense_prefilter_exact(
 
         if !targets.is_empty() {
             let mut raw_f32 = vec![0.0f32; targets.len() * dim];
-            engine.fetch_raw_rerank_vectors(snap, cached, &loaded_meta, &targets, &mut raw_f32)?;
+            ctx.engine.fetch_raw_rerank_vectors(
+                ctx.snap,
+                cached,
+                &loaded_meta,
+                &targets,
+                &mut raw_f32,
+            )?;
             for (&doc_u64, vec_slice) in target_doc_ids.iter().zip(raw_f32.chunks_exact(dim)) {
-                scored.push((doc_u64, metric.distance(query, vec_slice)));
+                scored.push((doc_u64, metric.distance(input.query, vec_slice)));
             }
         }
     }
 
     scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    scored.truncate(cap);
+    scored.truncate(input.cap);
     Ok(scored)
 }
 
@@ -398,25 +453,19 @@ fn match_list_group_candidates(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_sparse_branch(
-    engine: &TableEngine,
-    snap: &Snapshot,
-    table_id: TableId,
-    spec: &SparseIndexSpec,
-    text_query: Option<&str>,
-    sparse_vector: Option<&[(u32, f32)]>,
-    top_k: usize,
+    ctx: &BranchExecCtx<'_>,
+    input: SparseBranchInput<'_>,
     filter: &FilterStage,
     scratch: &mut HybridSearchScratch,
 ) -> Result<Vec<(u64, f32)>> {
     scratch.raw_q.clear();
-    if let Some(text) = text_query {
+    if let Some(text) = input.text_query {
         for (tid, qtf) in vector::tokenize_unicode_cjk(text) {
             scratch.raw_q.push((tid, qtf as f32));
         }
     }
-    if let Some(sv) = sparse_vector {
+    if let Some(sv) = input.sparse_vector {
         scratch.raw_q.extend_from_slice(sv);
     }
     let query_terms = merge_query_weights(scratch.raw_q.drain(..))?;
@@ -424,15 +473,19 @@ fn run_sparse_branch(
         return Ok(Vec::new());
     }
 
-    let cached = engine.get_or_open_sparse_index(snap, table_id, spec)?;
+    let cached = ctx
+        .engine
+        .get_or_open_sparse_index(ctx.snap, ctx.table_id, input.spec)?;
     if cached.doc_count == 0 {
         return Ok(Vec::new());
     }
 
-    let sidx_id = keys::deterministic_index_id(&spec.name);
+    let sidx_id = keys::deterministic_index_id(&input.spec.name);
     let mut loaded: Vec<(f32, Arc<PostingList>)> = Vec::with_capacity(query_terms.len());
     for (tid, qw) in query_terms {
-        if let Some(list) = cached.get_or_load_posting_list(engine, snap, table_id, sidx_id, tid)? {
+        if let Some(list) =
+            cached.get_or_load_posting_list(ctx.engine, ctx.snap, ctx.table_id, sidx_id, tid)?
+        {
             loaded.push((qw, list));
         }
     }
@@ -454,26 +507,23 @@ fn run_sparse_branch(
     Ok(wand_search_lists_with_scratch(
         &refs,
         mode,
-        top_k,
+        input.top_k,
         |id| filter.allows_doc_id(id),
         &mut scratch.wand,
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_multivec_branch(
-    engine: &TableEngine,
-    snap: &Snapshot,
-    table_id: TableId,
-    spec: &MultiVectorIndexSpec,
-    query_vectors: &[Vec<f32>],
-    top_k: usize,
+    ctx: &BranchExecCtx<'_>,
+    input: MultivecBranchInput<'_>,
     filter: &FilterStage,
     scratch: &mut HybridSearchScratch,
 ) -> Result<(Vec<(u64, f32)>, usize)> {
-    let mv_cached = engine.get_or_open_multivec_index(snap, table_id, spec)?;
-    let mut q_refs: Vec<&[f32]> = Vec::with_capacity(query_vectors.len());
-    q_refs.extend(query_vectors.iter().map(Vec::as_slice));
+    let mv_cached = ctx
+        .engine
+        .get_or_open_multivec_index(ctx.snap, ctx.table_id, input.spec)?;
+    let mut q_refs: Vec<&[f32]> = Vec::with_capacity(input.query_vectors.len());
+    q_refs.extend(input.query_vectors.iter().map(Vec::as_slice));
     let hits = match filter {
         FilterStage::Filtered(state) => match &state.constraint {
             FilterConstraint::ExactIds(ids) => {
@@ -481,23 +531,24 @@ fn run_multivec_branch(
                 allowed.extend(ids.iter().copied().map(u64::from));
                 mv_cached.index.search_with_scratch(
                     &q_refs,
-                    top_k,
+                    input.top_k,
                     Some(&allowed),
                     &mut scratch.multivec,
                 )?
             }
             FilterConstraint::Bitmap(bitset) => mv_cached.index.search_filtered_with_scratch(
                 &q_refs,
-                top_k,
+                input.top_k,
                 |id| bitset.contains(id as u32),
                 &mut scratch.multivec,
             )?,
         },
-        FilterStage::Unfiltered => {
-            mv_cached
-                .index
-                .search_with_scratch(&q_refs, top_k, None, &mut scratch.multivec)?
-        }
+        FilterStage::Unfiltered => mv_cached.index.search_with_scratch(
+            &q_refs,
+            input.top_k,
+            None,
+            &mut scratch.multivec,
+        )?,
     };
     Ok((hits, mv_cached.index.len()))
 }

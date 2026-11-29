@@ -83,9 +83,9 @@ fn direct_io_submit_batch_linked_ordering_validation_and_aligned_tear_rmw() -> R
     let dir = tempfile::tempdir()?;
     let path_a = dir.path().join("a.bin");
     let path_b = dir.path().join("b.bin");
-    let fa = open_device_file(&path_a, true, true, false)?;
+    let fa = open_device_file(&path_a, DirectOpenFlags::create_new())?;
     fa.set_len(8 * PAGE_BYTES as u64)?;
-    let fb = open_device_file(&path_b, true, true, false)?;
+    let fb = open_device_file(&path_b, DirectOpenFlags::create_new())?;
     fb.set_len(8 * PAGE_BYTES as u64)?;
     let file_a = IoFile::new(fa);
     let file_b = IoFile::new(fb);
@@ -178,7 +178,7 @@ fn direct_io_submit_batch_linked_ordering_validation_and_aligned_tear_rmw() -> R
         Some(io::ErrorKind::InvalidInput)
     );
 
-    let ro_file = IoFile::new(open_device_file(&path_a, false, false, false)?);
+    let ro_file = IoFile::new(open_device_file(&path_a, DirectOpenFlags::read_only())?);
     let marker = AlignedPage::from_array([0xDD; PAGE_BYTES]);
     let mut linked_fail = [
         DirectOp::Write {

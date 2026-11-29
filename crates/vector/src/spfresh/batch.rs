@@ -11,13 +11,14 @@ use std::{
 use super::{
     CentroidDirectory, PostingListId, VectorRecordId,
     cascade::{
-        ApproxCandidate, CascadeStats, OrderedF32, RerankCandidate, ShortlistEntry,
+        ApproxCandidate, CascadeListQuery, CascadeStats, FastScanBlockSlice, OrderedF32,
+        RerankCandidate, RerankContext, RerankScratch, ShortlistEntry, Stage1Scratch,
         ensure_cos_table, record_latest_approx, rerank_with_early_stopping, score_block_lanes,
         stage1_screen_list,
     },
     list::PostingList,
     search::{
-        SearchHit, SearchParams, SearchScratch, search_spfresh_with_cascade,
+        SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_with_cascade,
         select_candidate_centroids,
     },
 };
@@ -117,10 +118,12 @@ where
         let q = &queries[0];
         let mut scratch = SearchScratch::new();
         let res = search_spfresh_with_cascade(
-            dir,
-            q.query,
-            q.params,
-            q.candidate_lists,
+            SpfreshSearchCtx {
+                dir,
+                query: q.query,
+                params: q.params,
+                candidate_lists: q.candidate_lists,
+            },
             |id| q.allow_id.is_none_or(|f| f(id)),
             load_list,
             rerank_fetch,
@@ -243,18 +246,23 @@ where
                 let cap = q_states[qi].candidate_cap;
                 let q_norm_sq = q_states[qi].query_norm_sq;
                 let st = &mut q_states[qi];
+                let list_query = CascadeListQuery {
+                    prepared: &st.prepared,
+                    metric: dir.config.metric,
+                    query_norm_sq: q_norm_sq,
+                    centroid_dot_q: centroid_dots[a_idx],
+                };
                 let (s1_ran, screened, kept) = stage1_screen_list(
                     &list,
-                    &st.prepared,
-                    dir.config.metric,
-                    q_norm_sq,
-                    centroid_dots[a_idx],
+                    list_query,
                     cap,
-                    &mut allow,
                     &cos_table,
-                    &mut st.s1_upper_heap,
-                    &mut s1_candidates,
-                    &mut block_masks_batch[a_idx],
+                    &mut allow,
+                    Stage1Scratch {
+                        s1_upper_heap: &mut st.s1_upper_heap,
+                        s1_candidates: &mut s1_candidates,
+                        block_masks: &mut block_masks_batch[a_idx],
+                    },
                 );
                 s1_ran_flags[a_idx] = s1_ran;
                 st.stats.stage1_screened += screened;
@@ -286,21 +294,23 @@ where
                 for (local_i, &a_idx) in active_for_block.iter().enumerate() {
                     let qi = active_qs[a_idx];
                     let q = &queries[qi];
-                    let check_allow = !s1_ran_flags[a_idx];
                     let mut allow = |id: u64| q.allow_id.is_none_or(|f| f(id));
                     let st = &mut q_states[qi];
                     let scored = score_block_lanes(
                         &list,
-                        *list_id,
-                        start_slot,
-                        block_masks_batch[a_idx][block_idx],
-                        &out_u32_batch[local_i],
-                        &st.prepared,
-                        dir.config.metric,
-                        st.query_norm_sq,
-                        centroid_dots[a_idx],
-                        check_allow,
-                        &mut allow,
+                        FastScanBlockSlice {
+                            list_id: *list_id,
+                            start_slot,
+                            lane_mask: block_masks_batch[a_idx][block_idx],
+                            acc_u32: &out_u32_batch[local_i],
+                        },
+                        CascadeListQuery {
+                            prepared: &st.prepared,
+                            metric: dir.config.metric,
+                            query_norm_sq: st.query_norm_sq,
+                            centroid_dot_q: centroid_dots[a_idx],
+                        },
+                        (!s1_ran_flags[a_idx]).then_some(&mut allow),
                         &mut st.dedup_map,
                     );
                     st.stats.stage2_scored += scored;
@@ -356,25 +366,28 @@ where
             results.push((Vec::new(), st.probed_lists, st.stats));
             continue;
         }
-        let (hits, evaluated, early_stopped) = rerank_with_early_stopping(
+        let rerank_ctx = RerankContext {
             dir,
-            q.query,
-            st.query_norm_sq,
-            q.params.k,
-            st.candidate_cap,
-            rabitq4.as_ref(),
-            &st.prepared,
-            &loaded_lists,
-            &mut st.dedup_map,
-            &mut approx_heap,
-            &mut shortlist,
-            &mut rerank_targets,
-            &mut rerank_vecs,
-            &mut rerank_heap,
-            &mut query_residual,
-            &mut temp_prepared,
-            &mut rerank_fetch,
-        )?;
+            query: q.query,
+            query_norm_sq: st.query_norm_sq,
+            k: q.params.k,
+            candidate_cap: st.candidate_cap,
+            rabitq4: rabitq4.as_ref(),
+            shared_prepared: &st.prepared,
+            loaded_lists: &loaded_lists,
+        };
+        let mut rerank_scratch = RerankScratch {
+            dedup_map: &mut st.dedup_map,
+            approx_heap: &mut approx_heap,
+            shortlist: &mut shortlist,
+            rerank_targets: &mut rerank_targets,
+            rerank_vecs: &mut rerank_vecs,
+            rerank_heap: &mut rerank_heap,
+            query_residual: &mut query_residual,
+            temp_prepared: &mut temp_prepared,
+        };
+        let (hits, evaluated, early_stopped) =
+            rerank_with_early_stopping(&rerank_ctx, &mut rerank_scratch, &mut rerank_fetch)?;
         st.stats.rerank_evaluated = evaluated;
         st.stats.rerank_early_stopped = early_stopped;
         results.push((hits, st.probed_lists, st.stats));

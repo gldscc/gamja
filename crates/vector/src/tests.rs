@@ -15,8 +15,8 @@ use crate::{
     simd,
     spfresh::{
         CentroidDirectory, DIRECTORY_MAGIC, InMemoryPostingStorage, POSTING_MAGIC, PostingList,
-        PostingListId, SpfreshConfig, VectorDelete, VectorRecordId, VectorUpsert, apply_mutations,
-        search_spfresh, search_spfresh_with_rerank,
+        PostingListId, SpfreshConfig, SpfreshSearchCtx, VectorDelete, VectorRecordId, VectorUpsert,
+        apply_mutations, search_spfresh, search_spfresh_with_rerank,
     },
 };
 
@@ -584,14 +584,15 @@ fn spfresh_search_scratch_reuse_and_version_dedup() {
         let query = vec![0.0f32; dim];
         let mut seen_targets = 0usize;
         let (hits, _) = search_spfresh_with_rerank(
-            &dir,
-            &query,
-            SearchParams {
-                k: 5,
-                nprobe: dir.entries.len(),
-                oversample: 2,
-            },
-            None,
+            SpfreshSearchCtx::new(
+                &dir,
+                &query,
+                SearchParams {
+                    k: 5,
+                    nprobe: dir.entries.len(),
+                    oversample: 2,
+                },
+            ),
             |_| true,
             |id| Ok(Arc::clone(&custom_map[&id])),
             |targets, out| {

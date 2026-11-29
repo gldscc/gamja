@@ -12,7 +12,8 @@ use contracts::{
     frames::FrameSink,
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
-        ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRef,
+        ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort,
+        ProjectionRef,
     },
 };
 use model::{Error, Result, time::unix_now_ms};
@@ -291,19 +292,17 @@ impl ProjectionStore {
     }
 
     /// Stream `[offset .. offset + length)` of a projected file into a zero-copy [`FrameSink`].
-    #[allow(clippy::too_many_arguments)]
     pub fn read_range_frames(
         &self,
         projection_id: &ProjectionId,
         inode: u64,
         offset: u64,
         length: u64,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
         sink: &mut dyn FrameSink,
     ) -> Result<u64> {
         let record = self.get_projection(projection_id)?;
-        record.rbac.authorize(principal, roles, false)?;
+        record.rbac.authorize(actor.principal, actor.roles, false)?;
         let node = overlay::load_inode(&self.store, &record, inode)?;
         if node.kind != ProjectedInodeKind::File {
             return Err(Error::InvalidArgument("cannot read directory inode"));
@@ -399,12 +398,11 @@ impl ProjectionPort for ProjectionStore {
         inode: u64,
         offset: u64,
         length: u64,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
         output: &mut dyn Write,
     ) -> Result<u64> {
         let record = self.get_projection(projection_id)?;
-        record.rbac.authorize(principal, roles, false)?;
+        record.rbac.authorize(actor.principal, actor.roles, false)?;
         let node = overlay::load_inode(&self.store, &record, inode)?;
         if node.kind != ProjectedInodeKind::File {
             return Err(Error::InvalidArgument("cannot read directory inode"));
@@ -425,16 +423,17 @@ impl ProjectionPort for ProjectionStore {
         inode: u64,
         offset: u64,
         data: &[u8],
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<u64> {
         let record = self.get_projection(projection_id)?;
-        record.rbac.authorize(principal, roles, true)?;
+        record.rbac.authorize(actor.principal, actor.roles, true)?;
         let _guard = self.lock_overlay()?;
         overlay::write_file_overlay(
-            &self.store,
-            self.blob.as_ref(),
-            self.allocator.as_ref(),
+            overlay::OverlayWriteContext {
+                store: &self.store,
+                blob: self.blob.as_ref(),
+                allocator: self.allocator.as_ref(),
+            },
             &record,
             inode,
             offset,
@@ -510,19 +509,20 @@ impl ProjectionPort for ProjectionStore {
         source_name: &str,
         target_parent_inode: u64,
         target_name: &str,
-        principal: &str,
-        roles: &[String],
+        actor: ProjectionActor<'_>,
     ) -> Result<()> {
         let record = self.get_projection(projection_id)?;
-        record.rbac.authorize(principal, roles, true)?;
+        record.rbac.authorize(actor.principal, actor.roles, true)?;
         let _guard = self.lock_overlay()?;
         overlay::rename_entry_overlay(
             &self.store,
             &record,
-            source_parent_inode,
-            source_name,
-            target_parent_inode,
-            target_name,
+            overlay::OverlayRename {
+                src_parent: source_parent_inode,
+                src_name: source_name,
+                dst_parent: target_parent_inode,
+                dst_name: target_name,
+            },
             self.now_secs(),
         )
     }
