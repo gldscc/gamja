@@ -1,6 +1,7 @@
 use super::*;
 use crate::directory::common::*;
 use std::{
+    collections::VecDeque,
     io::{self, Read},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -47,6 +48,8 @@ struct Frame {
     generation: u64,
     change: u64,
     after: Option<String>,
+    pending: VecDeque<DirectoryEntry>,
+    eof: bool,
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Build privately with bounded DFS state, then replace the collection in one durable root.
@@ -155,6 +158,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     generation: source_attrs.generation,
                     change: source_attrs.change,
                     after: None,
+                    pending: VecDeque::new(),
+                    eof: false,
                 }]
             } else {
                 Vec::new()
@@ -163,16 +168,26 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 if cancel.load(Ordering::Acquire) {
                     return Err(Error::Conflict);
                 }
-                let attrs = self.getattr(frame.source)?;
-                if attrs.generation != frame.generation || attrs.change != frame.change {
-                    return Err(Error::Conflict);
+                if frame.pending.is_empty() {
+                    if frame.eof {
+                        stack.pop();
+                        continue;
+                    }
+                    let attrs = self.getattr(frame.source)?;
+                    if attrs.generation != frame.generation || attrs.change != frame.change {
+                        return Err(Error::Conflict);
+                    }
+                    let page = self.readdir_names(frame.source, frame.after.as_deref(), 64)?;
+                    if let Some(last) = page.entries.last() {
+                        frame.after = Some(last.name.clone());
+                    }
+                    frame.eof = page.eof;
+                    frame.pending.extend(page.entries);
                 }
-                let page = self.readdir_names(frame.source, frame.after.as_deref(), 1)?;
-                let Some(child) = page.entries.into_iter().next() else {
+                let Some(child) = frame.pending.pop_front() else {
                     stack.pop();
                     continue;
                 };
-                frame.after = Some(child.name.clone());
                 let parent = frame.target;
                 let a = self.getattr(child.inode)?;
                 match a.kind {
@@ -221,6 +236,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             generation: a.generation,
                             change: a.change,
                             after: None,
+                            pending: VecDeque::new(),
+                            eof: false,
                         });
                     }
                     Kind::File => {

@@ -1,10 +1,11 @@
 use super::{
-    AutoSealReport, AutoSealer, ThrottleState, has_sufficient_domains,
+    AutoSealReport, AutoSealer, ThrottleState, has_sufficient_domains_with_map,
     reclaim_redundant_local_shards, segment_id_for_ref,
 };
 use crate::replication::{ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest};
 use contracts::replication::{ErasureScheme, SegmentId};
 use model::{Error, Result};
+use placement::ClusterMap;
 use std::{
     collections::BTreeSet,
     fs,
@@ -74,9 +75,16 @@ impl AutoSealer {
         // Phase 3: check failure-domain disjointness BEFORE reading any segment bytes.
         // Cleanly skip with ZERO errors on single-node clusters or when healthy disjoint domains
         // are insufficient for the configured EC scheme!
+        let mut cluster_map: Option<ClusterMap> = None;
         let (_, probe_seg_id, probe_len) = unsealed[0];
         let probe_shard_bytes = scheme.shard_bytes_for(probe_len)?;
-        if !has_sufficient_domains(probe_seg_id, scheme, probe_shard_bytes, cluster) {
+        if !has_sufficient_domains_with_map(
+            &mut cluster_map,
+            probe_seg_id,
+            scheme,
+            probe_shard_bytes,
+            cluster,
+        ) {
             report.skipped_insufficient_domains = unsealed.len() as u64;
             if !dry_run {
                 self.skipped_insufficient_domains_total
@@ -108,7 +116,13 @@ impl AutoSealer {
             }
 
             let shard_bytes = scheme.shard_bytes_for(payload_len)?;
-            if !has_sufficient_domains(seg_id, scheme, shard_bytes, cluster) {
+            if !has_sufficient_domains_with_map(
+                &mut cluster_map,
+                seg_id,
+                scheme,
+                shard_bytes,
+                cluster,
+            ) {
                 report.skipped_insufficient_domains += 1;
                 self.skipped_insufficient_domains_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -184,7 +198,13 @@ impl AutoSealer {
                     report.segments_already_sealed += 1;
                 }
                 Err(Error::ResourceExhausted(_))
-                    if !has_sufficient_domains(seg_id, scheme, shard_bytes, cluster) =>
+                    if !has_sufficient_domains_with_map(
+                        &mut cluster_map,
+                        seg_id,
+                        scheme,
+                        shard_bytes,
+                        cluster,
+                    ) =>
                 {
                     report.skipped_insufficient_domains += 1;
                     self.skipped_insufficient_domains_total

@@ -138,22 +138,25 @@ pub(super) fn build_string_to_sign(
     let mut header_entries: Vec<(String, String)> = Vec::with_capacity(signed_headers.len());
     for h_name in signed_headers {
         let lower = h_name.to_ascii_lowercase();
-        let vals: Vec<String> = headers
-            .get_all(lower.as_str())
-            .iter()
-            .map(|v| {
-                v.to_str().map(normalize_header_value).map_err(|_| {
-                    SigV4Error::new(SigV4ErrorKind::InvalidHeader, "non-ASCII signed header")
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        if vals.is_empty() {
+        let mut joined_val = String::new();
+        let mut found = false;
+        for v in headers.get_all(lower.as_str()) {
+            let s = v.to_str().map_err(|_| {
+                SigV4Error::new(SigV4ErrorKind::InvalidHeader, "non-ASCII signed header")
+            })?;
+            if found {
+                joined_val.push(',');
+            }
+            push_normalized_header_value(s, &mut joined_val);
+            found = true;
+        }
+        if !found {
             return Err(SigV4Error::new(
                 SigV4ErrorKind::MissingSignedHeader,
                 format!("missing signed header '{h_name}'"),
             ));
         }
-        header_entries.push((lower, vals.join(",")));
+        header_entries.push((lower, joined_val));
     }
 
     header_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -166,24 +169,39 @@ pub(super) fn build_string_to_sign(
         }
     }
 
-    let mut canonical_headers = String::new();
-    let mut signed_names = Vec::with_capacity(header_entries.len());
-    for (name, val) in &header_entries {
-        canonical_headers.push_str(name);
-        canonical_headers.push(':');
-        canonical_headers.push_str(val);
-        canonical_headers.push('\n');
-        signed_names.push(name.as_str());
+    let mut hasher = Sha256::new();
+    hasher.update(method.as_bytes());
+    hasher.update(b"\n");
+    if path.is_empty() || path == "/" {
+        hasher.update(b"/");
+    } else {
+        hasher.update(canonical_uri(path).as_bytes());
     }
-    let signed_headers_str = signed_names.join(";");
-    let uri = canonical_uri(path);
-    let qs = canonical_query(query);
-    let canonical_request =
-        format!("{method}\n{uri}\n{qs}\n{canonical_headers}\n{signed_headers_str}\n{payload_hash}");
-    let scope = format!("{date}/{region}/{service}/aws4_request");
+    hasher.update(b"\n");
+    if !query.is_empty() {
+        hasher.update(canonical_query(query).as_bytes());
+    }
+    hasher.update(b"\n");
+    for (name, val) in &header_entries {
+        hasher.update(name.as_bytes());
+        hasher.update(b":");
+        hasher.update(val.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(b"\n");
+    for (idx, (name, _)) in header_entries.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b";");
+        }
+        hasher.update(name.as_bytes());
+    }
+    hasher.update(b"\n");
+    hasher.update(payload_hash.as_bytes());
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    let canonical_hash = hex_encode_lower(&digest);
     Ok(format!(
-        "{SIGV4_ALGORITHM}\n{amz_date}\n{scope}\n{}",
-        sha256_hex(canonical_request.as_bytes())
+        "{SIGV4_ALGORITHM}\n{amz_date}\n{date}/{region}/{service}/aws4_request\n{canonical_hash}"
     ))
 }
 
@@ -226,11 +244,16 @@ pub fn canonical_query(query: &str) -> String {
         })
         .collect();
     pairs.sort();
-    pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
+    let mut out = String::with_capacity(query.len());
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
 }
 
 fn percent_decode_bytes(raw: &str) -> Vec<u8> {
@@ -265,9 +288,22 @@ fn uri_encode_bytes(bytes: &[u8], out: &mut String) {
     }
 }
 
+fn push_normalized_header_value(raw: &str, out: &mut String) {
+    let mut first = true;
+    for part in raw.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(part);
+    }
+}
+
 /// Normalize HTTP header value per AWS SigV4: trim and collapse internal whitespace runs.
 pub fn normalize_header_value(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(raw.len());
+    push_normalized_header_value(raw, &mut out);
+    out
 }
 
 pub(super) fn single_header_str(
@@ -292,7 +328,12 @@ pub(super) fn single_header_str(
 
 /// Parse `YYYYMMDDTHHMMSSZ` and verify its `YYYYMMDD` prefix matches `expected_date`.
 pub fn parse_amz_date(raw: &str, expected_date: &str) -> Result<u64, SigV4Error> {
-    if raw.len() != 16 || !raw.ends_with('Z') || &raw[8..9] != "T" || &raw[..8] != expected_date {
+    if !raw.is_ascii()
+        || raw.len() != 16
+        || !raw.ends_with('Z')
+        || &raw[8..9] != "T"
+        || &raw[..8] != expected_date
+    {
         return Err(SigV4Error::new(
             SigV4ErrorKind::InvalidDate,
             "invalid x-amz-date or credential date scope",

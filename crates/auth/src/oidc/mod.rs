@@ -5,7 +5,10 @@ pub use jsonwebtoken::Algorithm as JwtAlgorithm;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use model::{Error, Result};
 use serde::Deserialize;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+    time::{Duration, Instant},
+};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -118,6 +121,11 @@ struct CachedDiscovery {
     value: Discovery,
     expires: Instant,
 }
+#[derive(Default)]
+struct DiscoveryCache {
+    entry: Option<CachedDiscovery>,
+    epoch: u64,
+}
 pub(crate) struct CachedKey {
     kid: String,
     algorithm: Algorithm,
@@ -129,11 +137,14 @@ struct Keys {
     last_refresh: Option<Instant>,
     failed_at: Option<Instant>,
     bytes: usize,
+    epoch: u64,
 }
 pub(crate) struct Client {
     http: reqwest::Client,
-    discovery: Mutex<Option<CachedDiscovery>>,
-    keys: Mutex<Keys>,
+    discovery: RwLock<DiscoveryCache>,
+    discovery_refresh: Mutex<()>,
+    keys: RwLock<Keys>,
+    keys_refresh: Mutex<()>,
 }
 impl Client {
     pub fn new() -> Result<Self> {
@@ -148,24 +159,34 @@ impl Client {
             .map_err(|e| Error::Backend(Box::new(e)))?;
         Ok(Self {
             http,
-            discovery: Mutex::new(None),
-            keys: Mutex::new(Keys {
+            discovery: RwLock::new(DiscoveryCache::default()),
+            discovery_refresh: Mutex::new(()),
+            keys: RwLock::new(Keys {
                 entries: Vec::new(),
                 expires: Instant::now(),
                 last_refresh: None,
                 failed_at: None,
                 bytes: 0,
+                epoch: 0,
             }),
+            keys_refresh: Mutex::new(()),
         })
     }
     pub(crate) async fn clear_caches(&self) {
-        *self.discovery.lock().await = None;
-        let mut keys = self.keys.lock().await;
-        keys.entries.clear();
-        keys.expires = Instant::now();
-        keys.last_refresh = None;
-        keys.failed_at = None;
-        keys.bytes = 0;
+        {
+            let mut discovery = write_unpoisoned(&self.discovery);
+            discovery.entry = None;
+            discovery.epoch = discovery.epoch.wrapping_add(1);
+        }
+        {
+            let mut keys = write_unpoisoned(&self.keys);
+            keys.entries.clear();
+            keys.expires = Instant::now();
+            keys.last_refresh = None;
+            keys.failed_at = None;
+            keys.bytes = 0;
+            keys.epoch = keys.epoch.wrapping_add(1);
+        }
     }
 
     pub(crate) async fn fetch_bounded_text(
@@ -249,12 +270,24 @@ impl Client {
         config: &OidcConfig,
         allow_http: bool,
     ) -> Result<Discovery> {
-        let mut cache = self.discovery.lock().await;
-        if let Some(cached) = cache.as_ref()
-            && cached.expires > Instant::now()
         {
-            return Ok(cached.value.clone());
+            let cache = read_unpoisoned(&self.discovery);
+            if let Some(cached) = cache.entry.as_ref()
+                && cached.expires > Instant::now()
+            {
+                return Ok(cached.value.clone());
+            }
         }
+        let _refresh = self.discovery_refresh.lock().await;
+        let epoch = {
+            let cache = read_unpoisoned(&self.discovery);
+            if let Some(cached) = cache.entry.as_ref()
+                && cached.expires > Instant::now()
+            {
+                return Ok(cached.value.clone());
+            }
+            cache.epoch
+        };
         let url = format!(
             "{}/.well-known/openid-configuration",
             config.issuer.trim_end_matches('/')
@@ -290,10 +323,15 @@ impl Client {
                 .endpoint(endpoint, allow_http)
                 .map_err(|_| upstream("unapproved OIDC discovery endpoint"))?;
         }
-        *cache = Some(CachedDiscovery {
-            value: value.clone(),
-            expires: Instant::now() + config.cache_ttl,
-        });
+        {
+            let mut cache = write_unpoisoned(&self.discovery);
+            if cache.epoch == epoch {
+                cache.entry = Some(CachedDiscovery {
+                    value: value.clone(),
+                    expires: Instant::now() + config.cache_ttl,
+                });
+            }
+        }
         Ok(value)
     }
     async fn key(
@@ -303,29 +341,42 @@ impl Client {
         kid: &str,
         algorithm: Algorithm,
     ) -> Result<DecodingKey> {
-        let mut cache = self.keys.lock().await;
+        {
+            let cache = read_unpoisoned(&self.keys);
+            if cache.expires > Instant::now()
+                && let Some(key) = cache
+                    .entries
+                    .iter()
+                    .find(|k| k.kid == kid && k.algorithm == algorithm)
+            {
+                return Ok(key.key.clone());
+            }
+        }
+        let _refresh = self.keys_refresh.lock().await;
         let now = Instant::now();
-        if cache.expires > now
-            && let Some(key) = cache
-                .entries
-                .iter()
-                .find(|k| k.kid == kid && k.algorithm == algorithm)
-        {
-            return Ok(key.key.clone());
-        }
-        if cache.failed_at.is_some_and(|time| {
-            time.elapsed() < config.refresh_cooldown.min(Duration::from_secs(1))
-        }) {
-            return Err(upstream("OIDC provider retry backoff"));
-        }
-        if cache
-            .last_refresh
-            .is_some_and(|time| time.elapsed() < config.refresh_cooldown)
-        {
-            return Err(Error::Unauthorized);
-        }
-        let previous = cache.last_refresh;
-        cache.last_refresh = Some(now);
+        let epoch = {
+            let cache = read_unpoisoned(&self.keys);
+            if cache.expires > now
+                && let Some(key) = cache
+                    .entries
+                    .iter()
+                    .find(|k| k.kid == kid && k.algorithm == algorithm)
+            {
+                return Ok(key.key.clone());
+            }
+            if cache.failed_at.is_some_and(|time| {
+                time.elapsed() < config.refresh_cooldown.min(Duration::from_secs(1))
+            }) {
+                return Err(upstream("OIDC provider retry backoff"));
+            }
+            if cache
+                .last_refresh
+                .is_some_and(|time| time.elapsed() < config.refresh_cooldown)
+            {
+                return Err(Error::Unauthorized);
+            }
+            cache.epoch
+        };
         let fetched = async {
             let metadata = self.metadata(config, allow_http).await?;
             let bytes = bounded_document(
@@ -342,28 +393,35 @@ impl Client {
             Ok::<_, Error>((entries, bytes.len()))
         }
         .await;
-        let (entries, length) = match fetched {
-            Ok(value) => {
-                cache.failed_at = None;
-                value
+        match fetched {
+            Ok((entries, length)) => {
+                let result = entries
+                    .iter()
+                    .find(|key| key.kid == kid && key.algorithm == algorithm)
+                    .map(|k| k.key.clone())
+                    .ok_or(Error::Unauthorized);
+                let mut cache = write_unpoisoned(&self.keys);
+                if cache.epoch == epoch {
+                    cache.last_refresh = Some(now);
+                    cache.failed_at = None;
+                    cache.entries = entries;
+                    cache.bytes = length;
+                    cache.expires = Instant::now() + config.cache_ttl;
+                }
+                result
             }
             Err(error) => {
-                if matches!(error, Error::Backend(_) | Error::Io(_)) {
-                    cache.last_refresh = previous;
-                    cache.failed_at = Some(Instant::now());
+                let mut cache = write_unpoisoned(&self.keys);
+                if cache.epoch == epoch {
+                    if matches!(error, Error::Backend(_) | Error::Io(_)) {
+                        cache.failed_at = Some(Instant::now());
+                    } else {
+                        cache.last_refresh = Some(now);
+                    }
                 }
-                return Err(error);
+                Err(error)
             }
-        };
-        cache.entries = entries;
-        cache.bytes = length;
-        cache.expires = Instant::now() + config.cache_ttl;
-        cache
-            .entries
-            .iter()
-            .find(|key| key.kid == kid && key.algorithm == algorithm)
-            .map(|k| k.key.clone())
-            .ok_or(Error::Unauthorized)
+        }
     }
     pub(crate) async fn exchange(
         &self,
@@ -413,6 +471,12 @@ impl Client {
         }
         Ok(tokens.id_token)
     }
+}
+fn read_unpoisoned<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+fn write_unpoisoned<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
 }
 fn component(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
@@ -622,7 +686,7 @@ impl Authority {
         Ok(self.verify_external(token, None).await?.0)
     }
     pub async fn jwks_cache_stats(&self) -> (usize, usize) {
-        let cache = self.oidc_client.keys.lock().await;
+        let cache = read_unpoisoned(&self.oidc_client.keys);
         (cache.entries.len(), cache.bytes)
     }
 }

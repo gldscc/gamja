@@ -19,6 +19,43 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
+impl ProjectedFilesAdapter {
+    fn readdir_page(
+        &self,
+        directory: u64,
+        limit: usize,
+        limit_err: &'static str,
+        keep: impl FnMut(&ProjectedInode) -> bool,
+        mut cmp: impl FnMut(&ProjectedInode, &ProjectedInode) -> std::cmp::Ordering,
+    ) -> FilesResult<DirPage> {
+        if limit == 0 {
+            return Err(FilesError::invalid(limit_err));
+        }
+        let capped = limit.min(MAX_DIR_PAGE_LIMIT);
+        let mut children = self
+            .port
+            .readdir(&self.projection_id, directory, &self.principal, &self.roles)
+            .map_err(map_proj_error)?;
+        children.retain(keep);
+        if children.len() > capped + 1 {
+            children.select_nth_unstable_by(capped, &mut cmp);
+            children.truncate(capped + 1);
+        }
+        children.sort_unstable_by(cmp);
+        let eof = children.len() <= capped;
+        let entries = children
+            .into_iter()
+            .take(capped)
+            .map(|node| DirEntry {
+                cookie: node.inode,
+                name: node.name,
+                inode: node.inode,
+            })
+            .collect();
+        Ok(DirPage { entries, eof })
+    }
+}
+
 impl FilesPort for ProjectedFilesAdapter {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(FilesExportInfo {
@@ -56,30 +93,13 @@ impl FilesPort for ProjectedFilesAdapter {
     }
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        if limit == 0 {
-            return Err(FilesError::invalid("readdir limit must be positive"));
-        }
-        let capped = limit.min(MAX_DIR_PAGE_LIMIT);
-        let mut children = self
-            .port
-            .readdir(&self.projection_id, directory, &self.principal, &self.roles)
-            .map_err(map_proj_error)?;
-        children.sort_unstable_by_key(|node| node.inode);
-        let filtered: Vec<ProjectedInode> = children
-            .into_iter()
-            .filter(|node| node.inode > after_cookie)
-            .collect();
-        let eof = filtered.len() <= capped;
-        let entries = filtered
-            .into_iter()
-            .take(capped)
-            .map(|node| DirEntry {
-                cookie: node.inode,
-                name: node.name,
-                inode: node.inode,
-            })
-            .collect();
-        Ok(DirPage { entries, eof })
+        self.readdir_page(
+            directory,
+            limit,
+            "readdir limit must be positive",
+            |node| node.inode > after_cookie,
+            |a, b| a.inode.cmp(&b.inode),
+        )
     }
 
     fn readdir_names(
@@ -88,30 +108,13 @@ impl FilesPort for ProjectedFilesAdapter {
         after_name: Option<&str>,
         limit: usize,
     ) -> FilesResult<DirPage> {
-        if limit == 0 {
-            return Err(FilesError::invalid("readdir_names limit must be positive"));
-        }
-        let capped = limit.min(MAX_DIR_PAGE_LIMIT);
-        let mut children = self
-            .port
-            .readdir(&self.projection_id, directory, &self.principal, &self.roles)
-            .map_err(map_proj_error)?;
-        children.sort_by(|a, b| a.name.cmp(&b.name));
-        let filtered: Vec<ProjectedInode> = children
-            .into_iter()
-            .filter(|node| after_name.is_none_or(|cursor| node.name.as_str() > cursor))
-            .collect();
-        let eof = filtered.len() <= capped;
-        let entries = filtered
-            .into_iter()
-            .take(capped)
-            .map(|node| DirEntry {
-                cookie: node.inode,
-                name: node.name,
-                inode: node.inode,
-            })
-            .collect();
-        Ok(DirPage { entries, eof })
+        self.readdir_page(
+            directory,
+            limit,
+            "readdir_names limit must be positive",
+            |node| after_name.is_none_or(|cursor| node.name.as_str() > cursor),
+            |a, b| a.name.cmp(&b.name),
+        )
     }
 
     fn create(
