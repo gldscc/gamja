@@ -317,6 +317,7 @@ impl AutopilotEngine {
                     ai_review: None,
                 };
                 self.cards.push(card.clone());
+                self.prune_cards();
                 ctx.blocked_cards.push(card);
                 self.audit.append(
                     ctx.now_ms,

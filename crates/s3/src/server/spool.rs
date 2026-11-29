@@ -69,15 +69,22 @@ impl Quota {
             .map_err(|_| s3s::s3_error!(SlowDown, "Spool quota exhausted"))
     }
     pub fn release(&self, bytes: u64) {
-        self.used.fetch_sub(bytes, Ordering::AcqRel);
+        let _ = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
     }
     pub fn remove(&self, path: &Path) -> S3Result<()> {
         match fs::metadata(path) {
-            Ok(metadata) => {
-                fs::remove_file(path).map_err(internal)?;
-                self.release(metadata.len());
-                Ok(())
-            }
+            Ok(metadata) => match fs::remove_file(path) {
+                Ok(()) => {
+                    self.release(metadata.len());
+                    Ok(())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(internal(error)),
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(internal(error)),
         }
@@ -613,4 +620,81 @@ pub(crate) fn safe_id(id: &str) -> S3Result<()> {
         return Err(s3s::s3_error!(NoSuchUpload));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_release_saturates_at_zero_instead_of_underflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = Quota::open(dir.path(), 1_000).unwrap();
+
+        quota.reserve(100).unwrap();
+        assert_eq!(quota.used.load(Ordering::Acquire), 100);
+
+        quota.release(500);
+        assert_eq!(quota.used.load(Ordering::Acquire), 0);
+
+        // Subsequent reserve up to full limit must succeed instead of failing with SlowDown.
+        quota.reserve(1_000).unwrap();
+        assert_eq!(quota.used.load(Ordering::Acquire), 1_000);
+    }
+
+    #[test]
+    fn quota_remove_handles_missing_and_concurrent_deleted_file_without_double_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = Quota::open(dir.path(), 1_000).unwrap();
+
+        let file_a = dir.path().join("part-a.bin");
+        let file_b = dir.path().join("part-b.bin");
+
+        quota.reserve(200).unwrap();
+        fs::write(&file_a, vec![b'a'; 200]).unwrap();
+
+        quota.reserve(100).unwrap();
+        fs::write(&file_b, vec![b'b'; 100]).unwrap();
+        assert_eq!(quota.used.load(Ordering::Acquire), 300);
+
+        // First remove deletes file A and releases its 200 bytes.
+        quota.remove(&file_a).unwrap();
+        assert_eq!(quota.used.load(Ordering::Acquire), 100);
+
+        // Removing the missing file again must succeed without releasing 200 bytes a second time.
+        quota.remove(&file_a).unwrap();
+        assert_eq!(quota.used.load(Ordering::Acquire), 100);
+
+        // Removing a file already deleted by a concurrent cleanup must return Ok(())
+        // without double-releasing or eroding file B's 100 bytes.
+        let file_c = dir.path().join("part-c.bin");
+        quota.reserve(200).unwrap();
+        fs::write(&file_c, vec![b'c'; 200]).unwrap();
+        assert_eq!(quota.used.load(Ordering::Acquire), 300);
+        fs::remove_file(&file_c).unwrap();
+        quota.release(200);
+        quota.remove(&file_c).unwrap();
+        assert_eq!(quota.used.load(Ordering::Acquire), 100);
+
+        quota.remove(&file_b).unwrap();
+        assert_eq!(quota.used.load(Ordering::Acquire), 0);
+
+        // Concurrent removals of the same file must return Ok(()) without u64::MAX underflow
+        // and leave the full quota reservable afterwards.
+        let race_file = dir.path().join("race.bin");
+        for _ in 0..20 {
+            quota.reserve(200).unwrap();
+            fs::write(&race_file, vec![b'x'; 200]).unwrap();
+
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| quota.remove(&race_file));
+                let second = scope.spawn(|| quota.remove(&race_file));
+                first.join().unwrap().unwrap();
+                second.join().unwrap().unwrap();
+            });
+
+            assert_eq!(quota.used.load(Ordering::Acquire), 0);
+        }
+        quota.reserve(1_000).unwrap();
+    }
 }
