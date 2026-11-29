@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Persistent inode namespace and sparse block mappings, independent of network protocols.
 mod approval;
 mod data;

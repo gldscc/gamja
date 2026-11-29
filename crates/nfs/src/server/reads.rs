@@ -16,12 +16,16 @@ use std::{
 const COMPOUND_STATUS: std::ops::Range<usize> = 24..28;
 
 pub(super) struct Lane {
+    // Dedicated OS-thread worker lane for synchronous FileSystem::read execution.
+    #[allow(clippy::disallowed_types)]
     input: Option<mpsc::SyncSender<Reply>>,
     output: mpsc::Receiver<ReadResult>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Lane {
+    // Sync-only channel bridging the NFS accept thread with the dedicated read worker thread.
+    #[allow(clippy::disallowed_methods)]
     fn start(fs: Arc<dyn FileSystem>) -> io::Result<Self> {
         let (input, jobs) = mpsc::sync_channel::<Reply>(1);
         let (results, output) = mpsc::sync_channel(1);

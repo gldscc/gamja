@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 use auth::{
     Authority, Config, Mapping, OidcConfig,
     http::console::{ConsoleAsset, ConsoleUi},

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Gateway object operations backed by the same persistent inode tree as NFS.
 pub mod branch;
 mod branch_codec;

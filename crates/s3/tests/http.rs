@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "http/admission.rs"]
 mod admission;
 #[path = "http/deadlines.rs"]

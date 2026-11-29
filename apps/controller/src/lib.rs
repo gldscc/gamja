@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `gamja-controller`: embedded 3-node quorum HA authority, ECDSA P-256 CA,
 //! one-time `GAMJA_JOIN_TOKEN` enrollment, dynamic agent discovery, and BLAKE3 immutable audit log.
 //!

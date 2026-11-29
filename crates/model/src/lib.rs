@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Transport-independent identifiers, operation decisions, and errors.
 pub mod binary;
 pub mod cache_padded;

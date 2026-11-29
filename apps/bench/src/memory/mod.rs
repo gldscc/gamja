@@ -114,6 +114,8 @@ impl Sampler {
                         p.fetch_max(bytes, Ordering::Relaxed);
                         n.fetch_add(1, Ordering::Relaxed);
                     }
+                    // Dedicated OS-thread RSS sampler sleep interval.
+                    #[allow(clippy::disallowed_methods)]
                     thread::sleep(Duration::from_millis(interval));
                 }
             })?;

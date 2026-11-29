@@ -401,6 +401,8 @@ fn start_multiplex_internal_opts(
         block_ready,
     });
     let (stop, mut stopped) = oneshot::channel();
+    // Sync readiness handshake from the dedicated gamja-rpc-owner OS thread.
+    #[allow(clippy::disallowed_methods)]
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let thread = thread::Builder::new()
         .name("gamja-rpc-owner".into())

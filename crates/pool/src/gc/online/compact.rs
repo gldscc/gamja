@@ -86,6 +86,8 @@ impl TokenBucket {
                     ));
                 }
                 let before = Instant::now();
+                // Sync online-GC rate-limiter sleep inside dedicated pool compaction thread.
+                #[allow(clippy::disallowed_methods)]
                 thread::sleep(wait);
                 slept = slept.saturating_add(before.elapsed());
             }

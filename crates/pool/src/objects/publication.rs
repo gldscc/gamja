@@ -6,7 +6,7 @@ use std::{
     sync::{
         Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        mpsc::{self, RecvTimeoutError, SyncSender},
+        mpsc::{self, RecvTimeoutError},
     },
     time::Duration,
 };
@@ -33,7 +33,9 @@ struct Waiting {
     key: String,
     metadata: Vec<u8>,
     encoded: EncodedBlob,
-    reply: SyncSender<Publication>,
+    // Sync rendezvous reply channel between concurrent pool PUT threads.
+    #[allow(clippy::disallowed_types)]
+    reply: mpsc::SyncSender<Publication>,
     _memory: MemoryLease,
 }
 
@@ -88,6 +90,8 @@ impl Publications {
             return Publication::Single(encoded);
         };
         let ticket = self.sequence.fetch_add(1, Ordering::Relaxed);
+        // Sync rendezvous channel for paired native object publication on pool threads.
+        #[allow(clippy::disallowed_methods)]
         let (reply, receiver) = mpsc::sync_channel(1);
         *waiting = Some(Waiting {
             ticket,

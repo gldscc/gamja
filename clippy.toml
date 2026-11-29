@@ -1,0 +1,12 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-types = [
+  { path = "std::sync::mpsc::SyncSender", reason = "Use tokio::sync::mpsc in async paths to avoid blocking Tokio worker threads; annotate genuine sync-only bridges with #[allow(clippy::disallowed_types)]." },
+]
+
+disallowed-methods = [
+  { path = "std::sync::mpsc::sync_channel", reason = "Use tokio::sync::mpsc::channel in async paths; annotate genuine sync-only bridges with #[allow(clippy::disallowed_methods)]." },
+  { path = "std::thread::sleep", reason = "Use tokio::time::sleep in async paths; annotate dedicated OS-thread backoff loops with #[allow(clippy::disallowed_methods)]." },
+  { path = "tokio::net::TcpListener::accept", reason = "Use streaming::net::accept_resilient so transient accept/nodelay errors never crash server loops." },
+]

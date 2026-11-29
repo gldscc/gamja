@@ -17,18 +17,27 @@ struct MemoryState(Mutex<BTreeMap<String, Vec<u8>>>);
 
 impl StateStore for MemoryState {
     fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock().unwrap().get(key).cloned().map(Into::into))
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+            .map(Into::into))
     }
     fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(key.into(), value.into());
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.into(), value.into());
         Ok(())
     }
     fn remove(&self, key: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(key);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         Ok(())
     }
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let state = self.0.lock().unwrap();
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut keys: Vec<_> = state
             .keys()
             .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
@@ -44,7 +53,7 @@ impl StateStore for MemoryState {
         Ok(StatePage { keys, next_cursor })
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for c in changes {
             let existing = state.get(&c.key);
             let ok = match c.condition {
@@ -95,7 +104,9 @@ impl Provider for PreviewProvider {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mut bind: SocketAddr = "127.0.0.1:9797".parse().unwrap();
+    let mut bind: SocketAddr = "127.0.0.1:9797"
+        .parse()
+        .map_err(|_| Error::InvalidArgument("invalid default bind address"))?;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--bind") => {

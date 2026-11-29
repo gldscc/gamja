@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use auth::{Authority, Config, SamlConfig, ScimConfig};
 use base64::{
     Engine,

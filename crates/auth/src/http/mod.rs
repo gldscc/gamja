@@ -81,8 +81,7 @@ impl Authority {
             loop {
                 tokio::select! {
                     _ = stopping.changed() => break,
-                    accepted = listener.accept(), if tasks.len() < 32 => {
-                        let (stream, peer) = accepted.map_err(|e| Error::Backend(Box::new(e)))?;
+                    (stream, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < 32 => {
                         let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                         let authority = self.clone();
                         let mut connection_stop=stopping.clone();

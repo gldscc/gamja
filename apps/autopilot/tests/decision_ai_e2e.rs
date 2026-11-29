@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 use autopilot::{
     AutopilotConfig, ClusterBackend, LlmProvider, SecretString, Tier1Action, Tier2Action,
     Tier2ApprovalMode,

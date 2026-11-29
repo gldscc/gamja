@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! External OIDC identities, explicit resource mappings and one recovery-only local admin.
 pub mod cache;
 pub mod external_auth;

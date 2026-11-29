@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Embedded raw volume pool. One owner publishes all logical tables through one COW root.
 pub mod approval;
 pub mod backup;

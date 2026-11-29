@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 use autopilot::{AutopilotConfig, LlmProvider, SecretString};
 use bytes::Bytes;
 use contracts::{

@@ -366,6 +366,8 @@ fn poll_repeat(
     for iter in 0..max_iters {
         step()?;
         if iter + 1 < max_iters {
+            // Synchronous CLI polling interval between repeated ops RPC calls.
+            #[allow(clippy::disallowed_methods)]
             thread::sleep(delay);
         }
     }

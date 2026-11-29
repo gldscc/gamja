@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
 use std::{
     io::{Read, Write},

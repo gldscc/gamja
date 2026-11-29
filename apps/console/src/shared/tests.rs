@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::{
     auth_gate::{
         check_owner_or_admin, ct_eq, eval_effective_rules, glob_match, request_cookie,

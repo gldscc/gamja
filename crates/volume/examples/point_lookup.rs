@@ -32,10 +32,15 @@ impl PageWrite for Pages {
         })
     }
 }
-fn number(name: &str, default: usize, low: usize, high: usize) -> usize {
-    let n = std::env::var(name).map_or(default, |s| s.parse().expect("numeric benchmark setting"));
+fn number(name: &str, default: usize, low: usize, high: usize) -> Result<usize> {
+    let n = match std::env::var(name) {
+        Ok(s) => s
+            .parse()
+            .map_err(|_| volume::Error::InvalidArgument("numeric benchmark setting"))?,
+        Err(_) => default,
+    };
     assert!((low..=high).contains(&n), "benchmark setting outside bound");
-    n
+    Ok(n)
 }
 fn key(index: u64, length: usize) -> Vec<u8> {
     let mut key = vec![0x65; length];
@@ -43,10 +48,10 @@ fn key(index: u64, length: usize) -> Vec<u8> {
     key
 }
 fn main() -> Result<()> {
-    let keys = number("GAMJA_BENCH_INDEX_KEYS", 16384, 1, 65536);
-    let operations = number("GAMJA_BENCH_INDEX_LOOKUPS", 10000, 1000, 100000);
-    let key_bytes = number("GAMJA_BENCH_INDEX_KEY_BYTES", 32, 8, 8192);
-    let value_bytes = number("GAMJA_BENCH_INDEX_VALUE_BYTES", 56, 0, 65536);
+    let keys = number("GAMJA_BENCH_INDEX_KEYS", 16384, 1, 65536)?;
+    let operations = number("GAMJA_BENCH_INDEX_LOOKUPS", 10000, 1000, 100000)?;
+    let key_bytes = number("GAMJA_BENCH_INDEX_KEY_BYTES", 32, 8, 8192)?;
+    let value_bytes = number("GAMJA_BENCH_INDEX_VALUE_BYTES", 56, 0, 65536)?;
     assert!(
         keys * (key_bytes + value_bytes + 128) <= 64 * 1024 * 1024,
         "fixture exceeds64MiB input bound"

@@ -8,8 +8,8 @@ publish = false
 contracts = { path = "../contracts" }
 model = { path = "../model" }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dev-dependencies]
 pool = { path = "../pool" }

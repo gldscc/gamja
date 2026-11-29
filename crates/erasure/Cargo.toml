@@ -8,5 +8,5 @@ publish = false
 blake3 = "1.8.7"
 model = { path = "../model" }
 
-[lints.rust]
-unsafe_code = "deny"
+[lints]
+workspace = true

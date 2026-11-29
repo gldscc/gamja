@@ -35,5 +35,5 @@ ring = "0.17"
 ed25519-dalek = { version = "3", features = ["pkcs8", "alloc"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

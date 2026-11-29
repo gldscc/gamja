@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use gamja_console::{ConsoleConfig, ConsoleNode};
 use model::Result;
 use std::{env, ffi::OsString, process::ExitCode};

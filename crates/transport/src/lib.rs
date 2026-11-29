@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Authenticated, bounded `GJRPC01` QUIC TLS 1.3 + TCP Mux adapters (`:7000`),
 //! `:7443` HTTPS mTLS controller API, and `:9090` zero-dep Prometheus metrics.
 

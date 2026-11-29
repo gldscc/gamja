@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use gamja_csi::{DRIVER, config::ControllerConfig, controller::Controller, csi};
 use std::{
     ffi::OsStr,

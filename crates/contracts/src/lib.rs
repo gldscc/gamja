@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Synchronous local ports; adapters must run blocking implementations off async executors.
 //! Implementations never share DB transactions or filesystem paths across these ports.
 

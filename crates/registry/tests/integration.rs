@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/admission.rs"]
 mod admission;
 #[path = "integration/cloning.rs"]

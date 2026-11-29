@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 #[path = "integration/commit_metrics.rs"]
 mod commit_metrics;
 #[path = "integration/commit_queue.rs"]

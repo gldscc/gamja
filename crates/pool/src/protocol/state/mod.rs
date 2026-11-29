@@ -68,16 +68,16 @@ impl Records {
         if bytes.len() < 42 || bytes[0] != 1 || bytes[1] > 1 {
             return Err(Error::Corruption("invalid protocol record envelope".into()));
         }
-        let length = u64::from_be_bytes(bytes[34..42].try_into().unwrap());
+        let length = read_u64(&bytes[34..42])?;
         if length > MAX_STATE_BYTES as u64 {
             return Err(Error::Corruption("oversized protocol record".into()));
         }
-        Ok(ChunkId(bytes[2..34].try_into().unwrap()))
+        Ok(ChunkId(read_array(&bytes[2..34])?))
     }
     /// A large state pointer is itself authoritative, independently of its private object head.
     pub(crate) fn root_receipt(row: &[u8]) -> Result<Option<PreparedReceipt>> {
         let hash = Self::revision(row)?;
-        let length = u64::from_be_bytes(row[34..42].try_into().unwrap());
+        let length = read_u64(&row[34..42])?;
         if row[1] == 0 {
             if row.len() != 42 + length as usize {
                 return Err(Error::Corruption("invalid inline protocol length".into()));
@@ -88,13 +88,13 @@ impl Records {
             return Err(Error::Corruption("truncated protocol reference".into()));
         }
         let receipt = PreparedReceipt {
-            dataset_id: DatasetId(u64::from_be_bytes(row[42..50].try_into().unwrap())),
-            operation_id: OperationId(u128::from_be_bytes(row[50..66].try_into().unwrap())),
-            content_hash: ChunkId(row[66..98].try_into().unwrap()),
-            logical_bytes: u64::from_be_bytes(row[98..106].try_into().unwrap()),
+            dataset_id: DatasetId(read_u64(&row[42..50])?),
+            operation_id: OperationId(read_u128(&row[50..66])?),
+            content_hash: ChunkId(read_array(&row[66..98])?),
+            logical_bytes: read_u64(&row[98..106])?,
         };
-        let generation = u64::from_be_bytes(row[106..114].try_into().unwrap());
-        let key_len = u16::from_be_bytes(row[114..116].try_into().unwrap()) as usize;
+        let generation = read_u64(&row[106..114])?;
+        let key_len = read_u16(&row[114..116])? as usize;
         if row.len() != 116 + key_len
             || key_len == 0
             || key_len > 512
@@ -110,7 +110,7 @@ impl Records {
     }
     fn load_row(&self, row: volume::Value) -> Result<contracts::StateValue> {
         let hash = Self::revision(&row)?;
-        let length = u64::from_be_bytes(row[34..42].try_into().unwrap()) as usize;
+        let length = read_u64(&row[34..42])? as usize;
         let Some(receipt) = Self::root_receipt(&row)? else {
             if ChunkId::from_bytes(&row[42..]) != hash {
                 return Err(Error::Corruption(
@@ -123,7 +123,7 @@ impl Records {
             return Ok(contracts::StateValue::from_owner(value::InlineOwner(row)));
         };
         let mut record = value::OwnedRecord::allocate(&self.store, length)?;
-        let generation = u64::from_be_bytes(row[106..114].try_into().unwrap());
+        let generation = read_u64(&row[106..114])?;
         let key = std::str::from_utf8(&row[116..])
             .map_err(|_| Error::Corruption("invalid protocol backing key".into()))?
             .to_owned();
@@ -152,6 +152,20 @@ impl Records {
         record.finish()
     }
 }
+fn read_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| Error::Corruption("invalid protocol record slice length".into()))
+}
+fn read_u64(bytes: &[u8]) -> Result<u64> {
+    Ok(u64::from_be_bytes(read_array(bytes)?))
+}
+fn read_u128(bytes: &[u8]) -> Result<u128> {
+    Ok(u128::from_be_bytes(read_array(bytes)?))
+}
+fn read_u16(bytes: &[u8]) -> Result<u16> {
+    Ok(u16::from_be_bytes(read_array(bytes)?))
+}
 impl StateStore for Records {
     fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
         let encoded = self.key(key, false)?;
@@ -160,7 +174,7 @@ impl StateStore for Records {
                 return Ok(None);
             };
             Self::revision(&row)?;
-            let length = u64::from_be_bytes(row[34..42].try_into().unwrap());
+            let length = read_u64(&row[34..42])?;
             if row[1] == 0 && length <= MAX_ATOMIC_STATE_BYTES as u64 {
                 // The complete inline value belongs to one immutable committed snapshot.
                 return self.load_row(row).map(Some);

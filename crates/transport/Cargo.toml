@@ -40,5 +40,5 @@ pool = { path = "../pool" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 tempfile = "3"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

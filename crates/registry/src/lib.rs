@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Embedded OCI Distribution protocol adapter over object/state service contracts.
 pub mod authentication;
 mod blob;

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! NFSv4.0 over TCP. Persistent filesystem identities are provided by the backend.
 #[cfg(test)]
 extern crate self as nfs;

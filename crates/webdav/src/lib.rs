@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! WebDAV protocol over the native file-share port. No host paths or independent file copies.
 mod filesystem;
 mod locking;

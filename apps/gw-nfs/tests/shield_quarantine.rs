@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use bytes::Bytes;
 use contracts::{
     StateMutation, StatePage, StateStore, StateValue,

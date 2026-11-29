@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 use auth::{Authority, Config, SamlConfig, user::registry::Grants};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::{

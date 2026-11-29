@@ -31,5 +31,5 @@ volume = { path = "../volume", features = ["test-fast-sync"] }
 metadata = { path = "../metadata" }
 storage = { path = "../storage" }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

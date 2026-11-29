@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Slim Gamja Operator CLI (`gamja`).
 //!
 //! Monolithic all-in-one server mode (`gamja native serve` / `gamja native block serve` /

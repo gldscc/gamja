@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
 //! Slim `gamja` operator CLI & Full Multi-Process MSA E2E test binary (single integration target).
 
 #[path = "integration/branches.rs"]
