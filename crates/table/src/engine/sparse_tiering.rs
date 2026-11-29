@@ -224,7 +224,7 @@ impl TableEngine {
         sidx_id: u32,
         manifest: &ColdSparseManifest,
         bucket_id: u32,
-    ) -> Result<Arc<BTreeMap<u32, PostingList>>> {
+    ) -> Result<Arc<BTreeMap<u32, Arc<PostingList>>>> {
         let version = manifest.stripe_manifest.manifest_epoch;
         let cache_key = (table_id, sidx_id, bucket_id, version);
         if let Some(hit) = self.cold_sparse_cache.get(&cache_key) {
@@ -245,7 +245,11 @@ impl TableEngine {
             .cold_lrc_range_bytes_total
             .fetch_add(fetched, Ordering::Relaxed);
         let approx = approx_sparse_bucket_mem_bytes(&decoded);
-        let arc = Arc::new(decoded);
+        let wrapped: BTreeMap<u32, Arc<PostingList>> = decoded
+            .into_iter()
+            .map(|(tid, list)| (tid, Arc::new(list)))
+            .collect();
+        let arc = Arc::new(wrapped);
         self.cold_sparse_cache
             .insert(cache_key, Arc::clone(&arc), approx);
         Ok(arc)

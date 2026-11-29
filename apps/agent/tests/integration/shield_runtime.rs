@@ -179,12 +179,18 @@ fn agent_precompressed_burst_zero_fp_and_high_entropy_burst_emits_cloudevent() -
     assert!(node.is_quarantined("user:mallory"));
 
     let err = with_shield_principal("user:mallory", || {
-        node.shield_runtime()
-            .quarantine()
-            .check_write_allowed("user:mallory")
+        node.shield_runtime().check_write_allowed("user:mallory")
     })
     .unwrap_err();
     assert!(matches!(err, Error::Conflict(ref msg) if msg == QUARANTINED_PRINCIPAL_MESSAGE));
+    node.shield_runtime().check_read_allowed("user:mallory")?;
+    node.shield_runtime().quarantine().set_block_reads(true);
+    let read_err = node
+        .shield_runtime()
+        .check_read_allowed("user:mallory")
+        .unwrap_err();
+    assert!(matches!(read_err, Error::Conflict(ref msg) if msg == QUARANTINED_PRINCIPAL_MESSAGE));
+    node.shield_runtime().quarantine().set_block_reads(false);
 
     // Also quarantine the live RPC principal (`agent:data-plane`) and verify ObjectClient write fails closed.
     let q_agent = QuarantinedPrincipal {
@@ -218,9 +224,7 @@ fn agent_precompressed_burst_zero_fp_and_high_entropy_burst_emits_cloudevent() -
     shield_state.remove("quarantine/user:mallory")?;
     assert!(!node.is_quarantined("user:mallory"));
     with_shield_principal("user:mallory", || {
-        node.shield_runtime()
-            .quarantine()
-            .check_write_allowed("user:mallory")
+        node.shield_runtime().check_write_allowed("user:mallory")
     })?;
 
     drop(obj_client);

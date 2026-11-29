@@ -64,9 +64,22 @@ impl AutopilotService {
     fn record_card_windows(&self, engine: &AutopilotEngine) {
         if let Ok(mut windows) = self.card_windows.lock() {
             let now = Instant::now();
+            let now_ms = unix_now_ms();
+            let window_ms = u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
             for card in engine.pending_cards() {
-                windows.entry(card.card_id.clone()).or_insert(now);
+                if now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS {
+                    windows.entry(card.card_id.clone()).or_insert(now);
+                }
             }
+            windows.retain(|_, issued_at| {
+                now.saturating_duration_since(*issued_at).as_millis() <= window_ms
+            });
+        }
+    }
+
+    fn remove_card_window(&self, card_id: &str) {
+        if let Ok(mut windows) = self.card_windows.lock() {
+            windows.remove(card_id);
         }
     }
 
@@ -449,6 +462,7 @@ impl AutopilotService {
             .approve_card(card_id, actor, unix_now_ms())
             .await
             .map_err(map_autopilot_err)?;
+        self.remove_card_window(card_id);
         self.sync_backend_decision_ai_actor(&engine);
         self.sync_after_card_decision(&engine);
         let chain_valid = engine.audit_log().verify_chain().is_ok();
@@ -469,6 +483,7 @@ impl AutopilotService {
         let card = engine
             .reject_card(card_id, actor, reason, unix_now_ms())
             .map_err(map_autopilot_err)?;
+        self.remove_card_window(card_id);
         self.sync_after_card_decision(&engine);
         let chain_valid = engine.audit_log().verify_chain().is_ok();
         Ok(serde_json::json!({
@@ -504,5 +519,106 @@ pub(crate) fn map_autopilot_err(err: AutopilotError) -> Error {
         AutopilotError::Provider(msg) | AutopilotError::Backend(msg) => {
             Error::Backend(Box::new(std::io::Error::other(msg)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn degraded_node_alert(subject: &str) -> AlertEvent {
+        AlertEvent {
+            event_id: format!("evt-{subject}"),
+            cluster: "test-cluster".to_owned(),
+            zone: "zone-a".to_owned(),
+            subject: subject.to_owned(),
+            event_type: "io.gamja.cluster.node_degraded".to_owned(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: unix_now_ms(),
+            summary: format!("Node {subject} degraded"),
+            details: serde_json::json!({ "offline_nodes": 1 }),
+        }
+    }
+
+    #[tokio::test]
+    async fn card_windows_prune_expired_and_remove_decided_cards() {
+        let backend = Arc::new(AutopilotControllerBackend::new(None));
+        let service = AutopilotService::new(AutopilotConfig::default(), backend).unwrap();
+
+        service
+            .ingest_alert(degraded_node_alert("node-01"))
+            .await
+            .unwrap();
+        service
+            .ingest_alert(degraded_node_alert("node-02"))
+            .await
+            .unwrap();
+        service
+            .ingest_alert(degraded_node_alert("node-03"))
+            .await
+            .unwrap();
+
+        let pending_ids: Vec<String> = {
+            let engine = service.engine_lock().await;
+            engine
+                .pending_cards()
+                .iter()
+                .map(|c| c.card_id.clone())
+                .collect()
+        };
+        assert_eq!(pending_ids.len(), 3);
+        assert_eq!(service.card_windows.lock().unwrap().len(), 3);
+
+        service
+            .approve_card(&pending_ids[0], "alice")
+            .await
+            .unwrap();
+        {
+            let windows = service.card_windows.lock().unwrap();
+            assert!(!windows.contains_key(&pending_ids[0]));
+            assert_eq!(windows.len(), 2);
+        }
+
+        service
+            .reject_card(&pending_ids[1], "bob", "false positive")
+            .await
+            .unwrap();
+        {
+            let windows = service.card_windows.lock().unwrap();
+            assert!(!windows.contains_key(&pending_ids[1]));
+            assert_eq!(windows.len(), 1);
+        }
+
+        service.backdate_card_window_for_test(&pending_ids[2], Duration::from_secs(65));
+        service.backdate_card_window_for_test("stale-orphan-card", Duration::from_secs(65));
+        assert_eq!(service.card_windows.lock().unwrap().len(), 2);
+
+        service
+            .ingest_alert(degraded_node_alert("node-04"))
+            .await
+            .unwrap();
+        let card4_id = {
+            let engine = service.engine_lock().await;
+            engine
+                .pending_cards()
+                .last()
+                .expect("expected pending card for node-04")
+                .card_id
+                .clone()
+        };
+        {
+            let windows = service.card_windows.lock().unwrap();
+            assert!(!windows.contains_key(&pending_ids[2]));
+            assert!(!windows.contains_key("stale-orphan-card"));
+            assert!(windows.contains_key(&card4_id));
+            assert_eq!(windows.len(), 1);
+        }
+
+        service
+            .reject_card(&card4_id, "bob", "cleanup")
+            .await
+            .unwrap();
+        assert!(service.card_windows.lock().unwrap().is_empty());
     }
 }

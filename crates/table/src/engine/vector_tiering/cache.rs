@@ -246,9 +246,11 @@ impl ColdPostingCache {
     }
 }
 
+pub(crate) type CachedSparseBucket = Arc<BTreeMap<u32, Arc<SparsePostingList>>>;
+
 /// Bounded S3-FIFO cache for Cold Tier 2 sharded sparse posting buckets.
 pub(crate) struct ColdSparseCache {
-    state: Mutex<S3FifoState<Arc<BTreeMap<u32, SparsePostingList>>>>,
+    state: Mutex<S3FifoState<CachedSparseBucket>>,
 }
 
 impl ColdSparseCache {
@@ -258,16 +260,11 @@ impl ColdSparseCache {
         }
     }
 
-    pub fn get(&self, key: &ColdCacheKey) -> Option<Arc<BTreeMap<u32, SparsePostingList>>> {
+    pub fn get(&self, key: &ColdCacheKey) -> Option<CachedSparseBucket> {
         self.state.lock().get(key)
     }
 
-    pub fn insert(
-        &self,
-        key: ColdCacheKey,
-        bucket: Arc<BTreeMap<u32, SparsePostingList>>,
-        approx_bytes: usize,
-    ) {
+    pub fn insert(&self, key: ColdCacheKey, bucket: CachedSparseBucket, approx_bytes: usize) {
         self.state.lock().insert(key, bucket, approx_bytes);
     }
 

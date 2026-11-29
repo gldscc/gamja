@@ -237,6 +237,28 @@ impl BranchTableStateHandler {
         }
     }
 
+    fn take_staged(&self, stage_key: &str) -> Result<Vec<u8>> {
+        self.staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stage_key)
+            .ok_or(Error::NotFound)
+    }
+
+    fn load_with_executor(
+        &self,
+        key: &str,
+        exec: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Option<StateValue>> {
+        let payload = if let Some(stage_key) = key.strip_prefix("staged:") {
+            let bytes = self.take_staged(stage_key)?;
+            exec(&bytes)?
+        } else {
+            exec(key.as_bytes())?
+        };
+        Ok(Some(StateValue::from(payload)))
+    }
+
     fn execute(&self, raw_json: &[u8]) -> Result<Vec<u8>> {
         let req: BranchTableRpcReq = serde_json::from_slice(raw_json)
             .map_err(|_| Error::InvalidArgument("invalid branch table RPC JSON request"))?;
@@ -302,14 +324,7 @@ impl BranchTableStateHandler {
 
 impl StateStore for BranchTableStateHandler {
     fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        let payload = if let Some(stage_key) = key.strip_prefix("staged:") {
-            let mut guard = self.staged.lock().unwrap_or_else(|e| e.into_inner());
-            let bytes = guard.remove(stage_key).ok_or(Error::NotFound)?;
-            self.execute(&bytes)?
-        } else {
-            self.execute(key.as_bytes())?
-        };
-        Ok(Some(StateValue::from(payload)))
+        self.load_with_executor(key, |bytes| self.execute(bytes))
     }
 
     fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
@@ -349,5 +364,86 @@ impl StateStore for BranchTableStateHandler {
         Err(Error::InvalidArgument(
             "apply is not supported on __gamja_table_branch",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table_runtime::TableRuntimeConfig;
+    use std::{
+        sync::{Barrier, mpsc},
+        time::Duration,
+    };
+
+    fn test_handler() -> Result<(tempfile::TempDir, Arc<BranchTableStateHandler>)> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("branch-handler.img");
+        drop(pool::Pool::create_image(
+            &img,
+            32 << 20,
+            volume::Limits::default(),
+        )?);
+        let rt =
+            pool::approval::Runtime::open(std::slice::from_ref(&img), volume::Limits::default())?;
+        let tbl = TableRuntime::open(
+            rt.pool().raw_store(),
+            rt.clone(),
+            TableRuntimeConfig::default(),
+        )?;
+        Ok((dir, Arc::new(BranchTableStateHandler::new(tbl))))
+    }
+
+    #[test]
+    fn staged_load_releases_mutex_before_execute() -> Result<()> {
+        let (_dir, handler) = test_handler()?;
+        handler.save("__br_stage/slow-1", br#"{"op":"slow"}"#)?;
+
+        let entered = Arc::new(Barrier::new(2));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handler_bg = Arc::clone(&handler);
+        let entered_bg = Arc::clone(&entered);
+
+        let handle = std::thread::spawn(move || {
+            handler_bg.load_with_executor("staged:__br_stage/slow-1", |bytes| {
+                assert_eq!(bytes, br#"{"op":"slow"}"#);
+                entered_bg.wait();
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test thread should release blocked execute");
+                Ok(br#"{"status":"slow-ok"}"#.to_vec())
+            })
+        });
+
+        // Wait until the background thread is inside `exec`, then prove `self.staged` is unlocked
+        // and concurrent `save` / `load` calls make immediate progress without serializing.
+        entered.wait();
+        assert!(
+            handler.staged.try_lock().is_ok(),
+            "self.staged mutex must not be held while execute() runs"
+        );
+
+        handler.save("__br_stage/fast-2", br#"{"op":"fast"}"#)?;
+        let fast_val = handler
+            .load_with_executor("staged:__br_stage/fast-2", |bytes| {
+                assert_eq!(bytes, br#"{"op":"fast"}"#);
+                Ok(br#"{"status":"fast-ok"}"#.to_vec())
+            })?
+            .expect("fast staged load value");
+        assert_eq!(fast_val.as_ref(), br#"{"status":"fast-ok"}"#);
+
+        release_tx.send(()).expect("send release");
+        let slow_val = handle
+            .join()
+            .expect("background load thread")?
+            .expect("slow staged load value");
+        assert_eq!(slow_val.as_ref(), br#"{"status":"slow-ok"}"#);
+
+        // Staged entry was removed before execute(); a subsequent load returns NotFound.
+        assert!(matches!(
+            handler.load("staged:__br_stage/slow-1"),
+            Err(Error::NotFound)
+        ));
+        Ok(())
     }
 }

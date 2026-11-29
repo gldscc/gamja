@@ -10,7 +10,7 @@ use contracts::table::{TableId, TableKey};
 use model::Result;
 use parking_lot::RwLock;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -24,6 +24,10 @@ use volume::{Address, Snapshot, extent::ExtentRef};
 
 const DENSE_RECORD_TO_DOC_LIMIT: usize = 4 * 1024 * 1024;
 const DENSE_RECORD_TO_KEY_LIMIT: usize = 262_144;
+
+/// Maximum number of hot SPFresh posting lists retained per [`CachedSpfreshIndex`].
+/// Bounds resident quantized posting-list memory across large vector indexes via FIFO eviction.
+pub(crate) const MAX_CACHED_LISTS: usize = 1024;
 
 /// Lock-free per-`(table_id, vidx_id)` generation counter for `CachedSpfreshIndex` validation.
 #[derive(Debug)]
@@ -160,6 +164,63 @@ pub(super) struct CachedPostingEntry {
     pub(super) raw_byte_len: u32,
 }
 
+struct BoundedListMap {
+    max_lists: usize,
+    entries: HashMap<PostingListId, CachedPostingEntry>,
+    order: VecDeque<PostingListId>,
+}
+
+impl BoundedListMap {
+    fn with_capacity(max_lists: usize, initial_cap: usize) -> Self {
+        let cap = initial_cap.min(max_lists);
+        Self {
+            max_lists,
+            entries: HashMap::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+        }
+    }
+
+    fn get(&self, list_id: &PostingListId) -> Option<&CachedPostingEntry> {
+        self.entries.get(list_id)
+    }
+
+    fn insert_missing(&mut self, list_id: PostingListId, entry: CachedPostingEntry) {
+        if self.max_lists == 0 || self.entries.contains_key(&list_id) {
+            return;
+        }
+        while self.entries.len() >= self.max_lists {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(list_id);
+        self.entries.insert(list_id, entry);
+    }
+
+    fn get_or_insert(
+        &mut self,
+        list_id: PostingListId,
+        entry: CachedPostingEntry,
+    ) -> CachedPostingEntry {
+        if let Some(existing) = self.entries.get(&list_id) {
+            return existing.clone();
+        }
+        self.insert_missing(list_id, entry.clone());
+        entry
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &CachedPostingEntry> {
+        self.entries.values()
+    }
+}
+
 /// Cached SPFresh `CentroidDirectory`, lazy codes-only `PostingList` cache, optional
 /// `ColdVectorManifest`, `pk_ord -> (lists, vec_ids)` index, dense `record_id` maps,
 /// and per-index `MicroBatchFusion` GEMM coalescer.
@@ -169,7 +230,7 @@ pub(crate) struct CachedSpfreshIndex {
     pub(super) store_generation: u64,
     pub(crate) directory: Arc<CentroidDirectory>,
     pub(super) cold_manifest: Option<Arc<ColdVectorManifest>>,
-    lists: RwLock<HashMap<PostingListId, CachedPostingEntry>>,
+    lists: RwLock<BoundedListMap>,
     pub(super) pk_index: HashMap<Vec<u8>, PkPostingIndex>,
     pub(super) record_to_doc: RecordToDocMap,
     pub(super) record_to_key: RecordToKeyMap,
@@ -250,7 +311,10 @@ impl CachedSpfreshIndex {
             store_generation,
             directory: Arc::new(directory),
             cold_manifest,
-            lists: RwLock::new(HashMap::with_capacity(nlist_hint(&pk_index))),
+            lists: RwLock::new(BoundedListMap::with_capacity(
+                MAX_CACHED_LISTS,
+                nlist_hint(&pk_index),
+            )),
             pk_index,
             record_to_doc,
             record_to_key,
@@ -265,6 +329,29 @@ impl CachedSpfreshIndex {
             && self.store_generation <= snap_gen
     }
 
+    fn collect_missing_hot_lists(&self, list_ids: &[PostingListId]) -> Vec<PostingListId> {
+        let mut missing: Vec<PostingListId> = Vec::new();
+        let mut seen: HashSet<PostingListId> = HashSet::with_capacity(list_ids.len());
+        let guard = self.lists.read();
+        for &list_id in list_ids {
+            if !seen.insert(list_id) {
+                continue;
+            }
+            if guard.get(&list_id).is_some() {
+                continue;
+            }
+            if self
+                .cold_manifest
+                .as_ref()
+                .is_some_and(|m| m.lists.contains_key(&list_id))
+            {
+                continue;
+            }
+            missing.push(list_id);
+        }
+        missing
+    }
+
     /// Prefetches all uncached hot `PostingList` extents in a single `read_physical_ranges_batch` call.
     pub(crate) fn prefetch_hot_entries(
         &self,
@@ -276,25 +363,7 @@ impl CachedSpfreshIndex {
         if list_ids.is_empty() {
             return Ok(());
         }
-        let mut missing: Vec<PostingListId> = Vec::new();
-        {
-            let guard = self.lists.read();
-            for &list_id in list_ids {
-                if guard.contains_key(&list_id) {
-                    continue;
-                }
-                if self
-                    .cold_manifest
-                    .as_ref()
-                    .is_some_and(|m| m.lists.contains_key(&list_id))
-                {
-                    continue;
-                }
-                if !missing.contains(&list_id) {
-                    missing.push(list_id);
-                }
-            }
-        }
+        let missing = self.collect_missing_hot_lists(list_ids);
         if missing.is_empty() {
             return Ok(());
         }
@@ -349,7 +418,7 @@ impl CachedSpfreshIndex {
 
         let mut map = self.lists.write();
         for (list_id, entry) in entries {
-            map.entry(list_id).or_insert(entry);
+            map.insert_missing(list_id, entry);
         }
         Ok(())
     }
@@ -371,7 +440,7 @@ impl CachedSpfreshIndex {
             raw_byte_len: loaded.raw_byte_len,
         };
         let mut map = self.lists.write();
-        Ok(map.entry(list_id).or_insert(entry).clone())
+        Ok(map.get_or_insert(list_id, entry))
     }
 
     #[cfg(test)]
@@ -446,6 +515,121 @@ pub(crate) struct LoadedSearchList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::vector_tiering::ColdListExtent;
+    use contracts::replication::{
+        ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardDigest, ShardPlacement,
+        StripeManifest, StripeState,
+    };
+    use std::{collections::BTreeMap, time::Duration};
+    use vector::{DistanceMetric, QuantizerKind, spfresh::SpfreshConfig};
+    use volume::{Limits, Store, device::Group};
+
+    fn test_spfresh_config() -> SpfreshConfig {
+        SpfreshConfig::new(4, DistanceMetric::Cosine, QuantizerKind::RaBitQ4)
+    }
+
+    fn test_entry(cfg: &SpfreshConfig, list_id: PostingListId) -> CachedPostingEntry {
+        CachedPostingEntry {
+            list: Arc::new(PostingList::new(cfg, list_id, 1, vec![0.0; cfg.dim])),
+            raw_base_addr: None,
+            raw_byte_len: 0,
+        }
+    }
+
+    fn test_cold_manifest(list_ids: &[PostingListId]) -> Arc<ColdVectorManifest> {
+        let segment_id = SegmentId([3u8; 16]);
+        let shards = (0..3u8)
+            .map(|i| ShardPlacement {
+                shard_index: i,
+                replica: ReplicaId([i + 1; 16]),
+                node: format!("node-{i:02}"),
+                digest: ShardDigest::from_bytes(&[i + 1]),
+            })
+            .collect();
+        let lists = list_ids
+            .iter()
+            .map(|&lid| {
+                (
+                    lid,
+                    ColdListExtent {
+                        offset: 0,
+                        byte_len: 1,
+                        digest: [0u8; 32],
+                        raw_offset: 0,
+                        raw_byte_len: 0,
+                        raw_digest: [0u8; 32],
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        Arc::new(ColdVectorManifest {
+            segment_id,
+            stripe_manifest: StripeManifest {
+                version: StripeManifest::VERSION,
+                segment: segment_id,
+                group: ReplicaGroupId([7u8; 16]),
+                manifest_epoch: 1,
+                scheme: ErasureScheme::RS_2_1,
+                segment_bytes: 1,
+                shard_bytes: 1,
+                segment_digest: ShardDigest::from_bytes(&[1u8]),
+                shards,
+                state: StripeState::Sealed,
+                hot_local_released: true,
+            },
+            lists,
+        })
+    }
+
+    fn test_cached_index(
+        max_lists: usize,
+        cold_lists: &[PostingListId],
+    ) -> Result<CachedSpfreshIndex> {
+        let cfg = test_spfresh_config();
+        let dir = CentroidDirectory::new(cfg)?;
+        let cold_manifest = (!cold_lists.is_empty()).then(|| test_cold_manifest(cold_lists));
+        Ok(CachedSpfreshIndex {
+            gen_state: Arc::new(SpfreshIndexGeneration::default()),
+            cached_gen: 1,
+            store_generation: 0,
+            directory: Arc::new(dir),
+            cold_manifest,
+            lists: RwLock::new(BoundedListMap::with_capacity(max_lists, 0)),
+            pk_index: HashMap::new(),
+            record_to_doc: RecordToDocMap::from_pairs(&[]),
+            record_to_key: RecordToKeyMap::from_pairs(Vec::new()),
+            microbatch: Arc::new(MicroBatchFusion::default()),
+            vector_perf: Arc::new(AtomicVectorPerfMetrics::default()),
+        })
+    }
+
+    fn write_hot_list_extents(
+        store: &Store,
+        table_id: TableId,
+        vidx_id: u32,
+        cfg: &SpfreshConfig,
+        list_ids: &[PostingListId],
+    ) -> Result<()> {
+        let mut encoded = Vec::with_capacity(list_ids.len());
+        for &lid in list_ids {
+            let list = PostingList::new(cfg, lid, 1, vec![1.0, 0.0, 0.0, 0.0]);
+            encoded.push((lid, list.encode()?));
+        }
+        store.transaction_wait(Duration::from_secs(5), |tx| {
+            for (lid, bytes) in &encoded {
+                let addr = tx.append_bytes(bytes)?;
+                let ext = ExtentRef {
+                    address: addr,
+                    byte_len: bytes.len() as u32,
+                    flags: 0,
+                };
+                let key = keys::vec_list_extent_key(table_id, vidx_id, *lid)?;
+                tx.put(&key, &ext.encode())?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn record_to_doc_dense_and_overflow_exact() {
@@ -457,5 +641,79 @@ mod tests {
         assert_eq!(map.get(6), None);
         assert_eq!(map.get(sparse_id), Some(999));
         assert_eq!(map.get(sparse_id + 1), None);
+    }
+
+    #[test]
+    fn prefetch_dedup_preserves_order_and_skips_cached_and_cold() -> Result<()> {
+        let cfg = test_spfresh_config();
+        let cached = test_cached_index(8, &[4])?;
+        cached.lists.write().insert_missing(2, test_entry(&cfg, 2));
+
+        let missing = cached.collect_missing_hot_lists(&[5, 2, 5, 3, 4, 3, 1, 5]);
+        assert_eq!(missing, vec![5, 3, 1]);
+
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(
+            Group::create_image(dir.path().join("prefetch-dedup.img"), 32 << 20)?,
+            Limits::default(),
+        )?;
+        let table_id = TableId(31);
+        let vidx_id = 7;
+        write_hot_list_extents(&store, table_id, vidx_id, &cfg, &[1, 3])?;
+        let snap = store.snapshot()?;
+        cached.prefetch_hot_entries(&snap, table_id, vidx_id, &[1, 1, 3, 1, 2, 4])?;
+        assert_eq!(cached.cached_list_count(), 3);
+        assert!(cached.lists.read().get(&1).is_some());
+        assert!(cached.lists.read().get(&2).is_some());
+        assert!(cached.lists.read().get(&3).is_some());
+        assert!(cached.lists.read().get(&4).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_lists_evicts_fifo_at_capacity() -> Result<()> {
+        let cfg = test_spfresh_config();
+        let mut bounded = BoundedListMap::with_capacity(MAX_CACHED_LISTS, 0);
+        let total = MAX_CACHED_LISTS + 8;
+        for lid in 0..total as u32 {
+            bounded.insert_missing(lid, test_entry(&cfg, lid));
+        }
+        assert_eq!(bounded.len(), MAX_CACHED_LISTS);
+        for evicted in 0..8u32 {
+            assert!(bounded.get(&evicted).is_none());
+        }
+        for retained in 8..total as u32 {
+            assert!(bounded.get(&retained).is_some());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(
+            Group::create_image(dir.path().join("bounded-lists.img"), 32 << 20)?,
+            Limits::default(),
+        )?;
+        let table_id = TableId(32);
+        let vidx_id = 9;
+        write_hot_list_extents(&store, table_id, vidx_id, &cfg, &[0, 1, 2, 3])?;
+        let snap = store.snapshot()?;
+
+        let cached = test_cached_index(2, &[])?;
+        cached.prefetch_hot_entries(&snap, table_id, vidx_id, &[0, 1, 0])?;
+        assert_eq!(cached.cached_list_count(), 2);
+        assert!(cached.lists.read().get(&0).is_some());
+        assert!(cached.lists.read().get(&1).is_some());
+
+        let loaded2 = cached.get_or_load_hot_entry(&snap, table_id, vidx_id, 2)?;
+        assert_eq!(loaded2.list.list_id, 2);
+        assert_eq!(cached.cached_list_count(), 2);
+        assert!(cached.lists.read().get(&0).is_none());
+        assert!(cached.lists.read().get(&1).is_some());
+        assert!(cached.lists.read().get(&2).is_some());
+
+        cached.prefetch_hot_entries(&snap, table_id, vidx_id, &[3, 3])?;
+        assert_eq!(cached.cached_list_count(), 2);
+        assert!(cached.lists.read().get(&1).is_none());
+        assert!(cached.lists.read().get(&2).is_some());
+        assert!(cached.lists.read().get(&3).is_some());
+        Ok(())
     }
 }
