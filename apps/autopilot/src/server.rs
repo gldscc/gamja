@@ -66,8 +66,7 @@ pub async fn start_api_server(
         loop {
             tokio::select! {
                 _ = stopping.changed() => break,
-                accepted = listener.accept(), if tasks.len() < MAX_CONNS => {
-                    let (stream, _) = accepted.map_err(|e| Error::Backend(Box::new(e)))?;
+                (stream, _) = streaming::net::accept_resilient(&listener), if tasks.len() < MAX_CONNS => {
                     let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
                     let state = Arc::clone(&state);
                     let mut conn_stop = stopping.clone();
@@ -130,8 +129,7 @@ pub async fn start_ops_server(
         loop {
             tokio::select! {
                 _ = stopping.changed() => break,
-                accepted = listener.accept(), if tasks.len() < MAX_OPS_CONNS => {
-                    let (stream, _) = accepted.map_err(|e| Error::Backend(Box::new(e)))?;
+                (stream, _) = streaming::net::accept_resilient(&listener), if tasks.len() < MAX_OPS_CONNS => {
                     let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
                     let metrics = Arc::clone(&metrics);
                     let mut conn_stop = stopping.clone();

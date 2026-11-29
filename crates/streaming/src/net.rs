@@ -1,0 +1,102 @@
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+
+/// Backoff duration applied after resource-exhaustion or non-transient accept errors.
+pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Classification of a TCP `accept()` failure for resilient server loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptErrorAction {
+    /// Transient per-connection error (e.g. client RST before accept); retry immediately.
+    RetryImmediate,
+    /// Resource-pressure or OS-level error (e.g. `EMFILE`/`ENFILE`); sleep briefly before retrying.
+    Backoff,
+}
+
+/// Classify a TCP `accept()` `std::io::Error` into immediate retry vs short backoff.
+pub fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
+    match err.kind() {
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe
+        | ErrorKind::Interrupted => AcceptErrorAction::RetryImmediate,
+        _ => AcceptErrorAction::Backoff,
+    }
+}
+
+/// Accept a TCP connection without propagating transient socket errors or `TCP_NODELAY`
+/// failures caused by abrupt peer resets, keeping server accept loops alive.
+pub async fn accept_resilient(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                if stream.set_nodelay(true).is_err() {
+                    continue;
+                }
+                return (stream, peer);
+            }
+            Err(err) => match classify_accept_error(&err) {
+                AcceptErrorAction::RetryImmediate => continue,
+                AcceptErrorAction::Backoff => tokio::time::sleep(ACCEPT_BACKOFF).await,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Error;
+
+    #[test]
+    fn classify_accept_error_distinguishes_transient_and_backoff_errors() {
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::Interrupted,
+        ] {
+            assert_eq!(
+                classify_accept_error(&Error::from(kind)),
+                AcceptErrorAction::RetryImmediate
+            );
+        }
+
+        for kind in [
+            ErrorKind::Other,
+            ErrorKind::PermissionDenied,
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+        ] {
+            assert_eq!(
+                classify_accept_error(&Error::from(kind)),
+                AcceptErrorAction::Backoff
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_resilient_sets_nodelay_and_survives_abrupt_client_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let dropped = TcpStream::connect(addr).await.unwrap();
+        drop(dropped);
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let (accepted_first, peer_first) = accept_resilient(&listener).await;
+        assert!(accepted_first.nodelay().unwrap());
+
+        let (accepted_second, peer_second) = if peer_first == client_addr {
+            (accepted_first, peer_first)
+        } else {
+            accept_resilient(&listener).await
+        };
+        assert_eq!(peer_second, client_addr);
+        assert!(accepted_second.nodelay().unwrap());
+    }
+}

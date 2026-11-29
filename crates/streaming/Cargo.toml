@@ -8,7 +8,7 @@ publish = false
 bytes = "1"
 model = { path = "../model" }
 contracts = { path = "../contracts" }
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "net", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["sync", "rt", "macros"] }

@@ -18,6 +18,7 @@ model = { path = "../../crates/model" }
 placement = { path = "../../crates/placement" }
 registry = { path = "../../crates/registry" }
 s3 = { path = "../../crates/s3" }
+streaming = { path = "../../crates/streaming" }
 transport = { path = "../../crates/transport" }
 async-trait = "0.1"
 base64 = "0.22"

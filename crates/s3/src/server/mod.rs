@@ -411,9 +411,7 @@ impl Gateway {
                     }
                 }
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
-                accepted = listener.accept(), if tasks.len()<self.state.config.max_connections => {
-                    let (socket, _) = accepted?;
-                    if socket.set_nodelay(true).is_err(){continue;}
+                (socket, _) = streaming::net::accept_resilient(&listener), if tasks.len() < self.state.config.max_connections => {
                     let Ok(connection) = connections.clone().try_acquire_owned() else { drop(socket); continue; };
                     let service = service.clone();
                     let requests = requests.clone();

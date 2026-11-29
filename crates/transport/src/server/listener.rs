@@ -486,14 +486,9 @@ fn start_multiplex_internal_opts(
                                     ).await;
                                 });
                             }
-                        accepted = listener.accept() => {
+                        (stream, _) = streaming::net::accept_resilient(&listener) => {
                             while tasks.try_join_next().is_some() {}
-                            let (stream, _) = match accepted {
-                                Ok(stream) => stream,
-                                Err(error) => break Err(error.into()),
-                            };
                             let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
-                            if stream.set_nodelay(true).is_err() { continue; }
                             let state = state.clone();
                             let acceptor = shared_tls.as_ref().and_then(|slot| {
                                 slot.read().ok().map(|guard| guard.clone())

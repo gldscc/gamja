@@ -323,39 +323,66 @@ fn json_ok_response(
     resp
 }
 
+const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Serve HTTP/1.1 connections until `stopping` fires, draining active connections cleanly.
 pub async fn serve_http(
     listener: TcpListener,
     app: Arc<GatewayApp>,
     max_connections: usize,
     header_timeout: Duration,
+    stopping: watch::Receiver<bool>,
+) -> Result<()> {
+    serve_http_with_drain_timeout(
+        listener,
+        app,
+        max_connections,
+        header_timeout,
+        DEFAULT_DRAIN_TIMEOUT,
+        stopping,
+    )
+    .await
+}
+
+/// Serve HTTP/1.1 connections until `stopping` fires, bounding shutdown drain by `drain_timeout`.
+pub async fn serve_http_with_drain_timeout(
+    listener: TcpListener,
+    app: Arc<GatewayApp>,
+    max_connections: usize,
+    header_timeout: Duration,
+    drain_timeout: Duration,
     mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    let conn_limit = Arc::new(Semaphore::new(max_connections.max(1)));
+    if *stopping.borrow() {
+        return Ok(());
+    }
+    let max_conns = max_connections.max(1);
+    let conn_limit = Arc::new(Semaphore::new(max_conns));
     let mut conns = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
-            _ = stopping.changed(), if !*stopping.borrow() => break,
-            accept_res = listener.accept() => {
-                let (socket, _) = match accept_res {
-                    Ok(s) => s,
-                    Err(err) => {
-                        if *stopping.borrow() {
-                            break;
-                        }
-                        return Err(Error::Io(err));
-                    }
-                };
+            biased;
+            res = stopping.changed() => {
+                if res.is_err() || *stopping.borrow() {
+                    break;
+                }
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            (stream, _) = streaming::net::accept_resilient(&listener), if conns.len() < max_conns => {
+                if *stopping.borrow() {
+                    drop(stream);
+                    break;
+                }
                 let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                    drop(socket);
+                    drop(stream);
                     continue;
                 };
                 let app_clone = Arc::clone(&app);
                 let mut conn_stop = stopping.clone();
                 conns.spawn(async move {
                     let _permit = permit;
-                    let io = TokioIo::new(socket);
+                    let io = TokioIo::new(stream);
                     let mut builder = http1::Builder::new();
                     builder
                         .keep_alive(true)
@@ -369,9 +396,9 @@ pub async fn serve_http(
                     tokio::pin!(conn);
                     tokio::select! {
                         _ = conn.as_mut() => {}
-                        _ = conn_stop.changed(), if !*conn_stop.borrow() => {
+                        _ = wait_for_stop(&mut conn_stop) => {
                             conn.as_mut().graceful_shutdown();
-                            let _ = conn.await;
+                            let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
                         }
                     }
                 });
@@ -380,6 +407,204 @@ pub async fn serve_http(
         while conns.try_join_next().is_some() {}
     }
 
+    let _ = tokio::time::timeout(drain_timeout, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    conns.abort_all();
     while conns.join_next().await.is_some() {}
     Ok(())
+}
+
+async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
+    if *stop.borrow_and_update() {
+        return;
+    }
+    while stop.changed().await.is_ok() {
+        if *stop.borrow_and_update() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{admission::TableAdmissionController, auth_sigv4::SigV4Verifier};
+    use contracts::table::{
+        CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, TableId, TablePort, TableSchema, VectorSearchPort,
+    };
+    use std::{collections::BTreeMap, time::Instant};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+    use transport::{
+        CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply,
+        ListTablesReply, ListTablesRequest,
+    };
+
+    struct DummyBackend;
+
+    impl TableControlPlane for DummyBackend {
+        fn create_table(
+            &self,
+            _req: &CreateTableRequest,
+        ) -> std::result::Result<CreateTableReply, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn describe_table(
+            &self,
+            _table_name: &str,
+        ) -> std::result::Result<DescribeTableReply, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn list_tables(
+            &self,
+            _req: &ListTablesRequest,
+        ) -> std::result::Result<ListTablesReply, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn delete_table(
+            &self,
+            _table_name: &str,
+        ) -> std::result::Result<DeleteTableReply, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+    }
+
+    impl PartitionExecutor for DummyBackend {
+        fn resolve_schema(
+            &self,
+            _table_name: &str,
+        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn resolve_schema_by_id(
+            &self,
+            _table_id: TableId,
+        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn directory(
+            &self,
+            _table_id: TableId,
+        ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn refresh_directory(
+            &self,
+            _table_id: TableId,
+        ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn route_key(
+            &self,
+            _table_id: TableId,
+            _pk_bytes: &[u8],
+        ) -> std::result::Result<PartitionRange, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn port_for_partition(
+            &self,
+            _table_id: TableId,
+            _partition_id: PartitionId,
+        ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+    }
+
+    impl VectorGatewayBackend for DummyBackend {
+        fn vector_port_for_partition(
+            &self,
+            _table_id: TableId,
+            _partition_id: PartitionId,
+        ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn primary_vector_port(
+            &self,
+        ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+
+        fn compact_vectors_cluster(
+            &self,
+            _req: &CompactVectorsReq,
+        ) -> std::result::Result<CompactVectorsResp, DynamoError> {
+            Err(DynamoError::not_found("unused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_http_shutdown_bounds_stalled_keepalive_client() {
+        let backend = Arc::new(DummyBackend);
+        let adm = Arc::new(TableAdmissionController::new(16, 4 * 1024 * 1024, 0, 0, 5).unwrap());
+        let verifier = Arc::new(
+            SigV4Verifier::new("us-east-1", false, 300, &[], &BTreeMap::new(), None).unwrap(),
+        );
+        let app = GatewayApp::new(
+            Arc::clone(&backend) as _,
+            Arc::clone(&backend) as _,
+            backend,
+            adm,
+            verifier,
+            4096,
+            Duration::from_secs(30),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drain_timeout = Duration::from_millis(150);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let server = tokio::spawn(serve_http_with_drain_timeout(
+            listener,
+            app,
+            4,
+            Duration::from_secs(30),
+            drain_timeout,
+            stop_rx,
+        ));
+
+        let mut stalled = TcpStream::connect(addr).await.unwrap();
+        stalled
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = stalled.read(&mut resp_buf).await.unwrap();
+        assert!(n > 0);
+
+        // Leave an in-flight keep-alive request body incomplete and never close or read again.
+        stalled
+            .write_all(
+                b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1024\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let _ = stop_tx.send(true);
+        let res = tokio::time::timeout(drain_timeout + Duration::from_secs(2), server)
+            .await
+            .expect("server shutdown hung on stalled keep-alive client")
+            .unwrap();
+        assert!(res.is_ok(), "serve_http_with_drain_timeout failed: {res:?}");
+        assert!(started.elapsed() < drain_timeout + Duration::from_secs(2));
+        drop(stalled);
+    }
 }
