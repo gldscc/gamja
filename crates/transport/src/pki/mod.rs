@@ -36,7 +36,6 @@ pub use x509::{
 use model::{Error, Result};
 use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default Root CA validity period (10 years).
 pub const ROOT_CA_TTL_SECS: u64 = 10 * 365 * 86_400;
@@ -77,21 +76,8 @@ pub fn cert_pem_sha256_pin(cert_pem: &[u8]) -> Result<[u8; 32]> {
     Ok(cert_sha256_pin(cert.as_ref()))
 }
 
-/// Current UNIX timestamp in seconds.
-pub fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-/// Current UNIX timestamp in milliseconds.
-pub fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+/// Current UNIX timestamp in seconds and milliseconds.
+pub use model::time::{unix_now_ms, unix_now_secs};
 
 pub(crate) fn encode_hex<const N: usize>(bytes: &[u8; N]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";

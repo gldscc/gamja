@@ -12,10 +12,7 @@ use crate::{
 };
 use contracts::security_shield::{ShieldPolicy, ShieldStatusReply};
 use model::{Error, Result};
-use std::{
-    ffi::OsString,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::ffi::OsString;
 
 use remote::{ShieldTarget, resolve_target};
 
@@ -78,12 +75,7 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
     }
 }
 
-pub(super) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+pub(super) use model::time::unix_now_ms as now_ms;
 
 fn effective_output_format(json_flag: bool, format: OutputFormat) -> OutputFormat {
     if json_flag {

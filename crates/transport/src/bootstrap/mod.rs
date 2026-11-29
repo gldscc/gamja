@@ -5,6 +5,7 @@
 mod config;
 mod pinned_tls;
 mod pki_files;
+mod settings;
 
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,7 @@ pub use pinned_tls::{PinnedCaVerifier, parse_direct_agent_endpoint, pinned_tls_c
 pub(crate) use pinned_tls::{parse_https_origin, pinned_https_post_json, resolve_first_addr};
 use pki_files::load_existing_pki;
 pub use pki_files::{PkiMaterial, write_pki_files_atomic};
+pub use settings::BootstrapSettings;
 
 use crate::{
     AgentEndpoint, AgentPool, AgentPoolConfig,

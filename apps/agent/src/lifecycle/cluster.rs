@@ -187,7 +187,7 @@ impl ReplicationCluster {
             None
         };
 
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let healer = Arc::new(
             SelfHealer::new(store.clone(), config.reconcile.clone(), clock.clone())?
                 .with_orphan_delete_grace_ms(ec.orphan_grace_ms())?,

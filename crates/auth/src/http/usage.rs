@@ -11,10 +11,8 @@ use contracts::usage::{
     MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage, StorageUsageReport, StorageUsageSummary,
     UsageScope, sort_spaces,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use model::time::unix_now_ms;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_BUCKET_SCAN_ITEMS: usize = 2048;
 const MAX_SHARE_SCAN_ITEMS: usize = 2048;
@@ -22,14 +20,6 @@ const MAX_SHARE_SCAN_DIRS: usize = 256;
 const MAX_REGISTRY_IMAGES_PER_REPO: usize = 64;
 const MAX_REGISTRY_REPOS_SCANNED: usize = 1024;
 const PAGE_LIMIT: usize = 64;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
-}
 
 fn all_registry_grants() -> Grants {
     Grants {
@@ -117,7 +107,7 @@ impl Authority {
 
         let report = tokio::task::spawn_blocking(move || -> Result<StorageUsageReport> {
             let _permit = permit;
-            let captured_at_ms = now_ms();
+            let captured_at_ms = unix_now_ms();
 
             let (mut filtered, mut list_truncated) = if let Some(provider) = &usage_provider {
                 let raw = provider.collect_usage(&scope)?;

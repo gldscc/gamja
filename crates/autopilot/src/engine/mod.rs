@@ -19,13 +19,7 @@ use crate::{
 };
 use runner::{build_grounded_native_context, build_native_fallback_answer};
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt,
-    fmt::Write as _,
-    path::Path,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fmt, fmt::Write as _, path::Path, sync::Arc};
 
 /// Errors returned by [`AutopilotEngine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -471,12 +465,7 @@ fn format_prescription_summary(rx: &DecisionPrescription) -> String {
 }
 
 /// Current UNIX timestamp in milliseconds.
-pub fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+pub use model::time::unix_now_ms;
 
 #[cfg(test)]
 mod tests {

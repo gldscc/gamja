@@ -177,6 +177,17 @@ async fn respond(
             Some("/metrics") => {
                 let snap = source.snapshot();
                 let mut rendered = render_prometheus(&snap);
+                if let Some(extra) = source.extra_openmetrics()
+                    && !extra.is_empty()
+                {
+                    if !rendered.ends_with('\n') {
+                        rendered.push('\n');
+                    }
+                    rendered.push_str(&extra);
+                    if !rendered.ends_with('\n') {
+                        rendered.push('\n');
+                    }
+                }
                 if rendered.len() > MAX_METRICS_REPLY_BYTES {
                     // Truncate cleanly at a newline boundary inside the 256 KiB cap.
                     let mut end = MAX_METRICS_REPLY_BYTES;

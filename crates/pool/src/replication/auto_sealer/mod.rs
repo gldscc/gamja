@@ -174,13 +174,7 @@ impl AutoSealer {
         scratch_root: PathBuf,
         config: AutoSealerConfig,
     ) -> Result<Self> {
-        Self::new(
-            store,
-            sealer,
-            scratch_root,
-            config,
-            Arc::new(SystemClock::new()),
-        )
+        Self::new(store, sealer, scratch_root, config, Arc::new(SystemClock))
     }
 
     pub fn config(&self) -> &AutoSealerConfig {

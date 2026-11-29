@@ -6,7 +6,7 @@ use super::{
 };
 use model::{Error, Result};
 use std::path::PathBuf;
-use transport::{BootstrapConfig, BootstrapMode};
+use transport::BootstrapConfig;
 
 impl ConsoleConfig {
     pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
@@ -167,44 +167,9 @@ impl ConsoleConfig {
         if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
         {
             let boot = BootstrapConfig::from_env_with(&get)?;
-            self.bootstrap = Some(from_bootstrap_config(boot));
+            self.bootstrap = Some(BootstrapSettings::from(boot));
         }
         Ok(())
-    }
-}
-
-fn from_bootstrap_config(boot: BootstrapConfig) -> BootstrapSettings {
-    match boot.mode {
-        BootstrapMode::Cluster {
-            controller_seeds,
-            join_token,
-            pki_dir,
-            node_id,
-            ..
-        } => BootstrapSettings {
-            controller_seeds,
-            join_token: join_token.map(|t| t.to_string()),
-            pki_dir: Some(pki_dir),
-            node_id: Some(node_id),
-            agent_addr: None,
-            tls_dir: None,
-            agent_token: None,
-            agent_token_file: None,
-        },
-        BootstrapMode::DirectAgent {
-            agent_addr,
-            tls_dir,
-            bearer_token,
-        } => BootstrapSettings {
-            controller_seeds: Vec::new(),
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent_addr),
-            tls_dir,
-            agent_token: bearer_token.map(|t| t.to_string()),
-            agent_token_file: None,
-        },
     }
 }
 

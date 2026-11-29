@@ -95,7 +95,7 @@ impl S3GatewayNode {
 
         let authority = if config.use_identity_authority && config.static_credentials.is_empty() {
             let identity_state = Arc::new(pool.pooled_state("identity")?);
-            let auth_cfg = config.auth.build()?;
+            let auth_cfg = config.auth.to_auth_config()?;
             Some(auth::Authority::new(identity_state, auth_cfg).await?)
         } else {
             None

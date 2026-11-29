@@ -15,11 +15,11 @@ use contracts::{
         ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRef,
     },
 };
-use model::{Error, Result};
+use model::{Error, Result, time::unix_now_ms};
 use std::{
     io::Write,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use volume::Store;
 
@@ -46,7 +46,7 @@ impl ProjectionStore {
             store,
             blob: blob_port,
             allocator,
-            clock_ms: Arc::new(system_now_ms),
+            clock_ms: Arc::new(unix_now_ms),
             overlay_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -61,7 +61,7 @@ impl ProjectionStore {
             store,
             blob,
             allocator,
-            clock_ms: Arc::new(system_now_ms),
+            clock_ms: Arc::new(unix_now_ms),
             overlay_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -526,10 +526,4 @@ impl ProjectionPort for ProjectionStore {
             self.now_secs(),
         )
     }
-}
-
-fn system_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

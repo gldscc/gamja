@@ -2,12 +2,11 @@
 //! and `_gamja_ops` (`b"\x82ops/{1m,5m,1h}/..."`) rollups without blocking P0/P1 I/O.
 
 use crate::config::AgentConfig;
-use model::Result;
+use model::{Result, time::unix_now_ms};
 use pool::{DownsampleReport, TelemetryRingBuffer, TelemetryRollupStore, TelemetrySample};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use volume::Store;
 
@@ -115,11 +114,4 @@ pub fn resolve_telemetry_state_dir(config: &AgentConfig) -> PathBuf {
         })
         .collect();
     std::env::temp_dir().join(format!("gamja-agent-{safe_node}"))
-}
-
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
