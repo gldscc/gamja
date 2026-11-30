@@ -37,7 +37,7 @@ impl SlotEntry for Installed {
 
 pub struct View {
     pub(super) store: Arc<Store>,
-    slots: SlotWindow<Installed>,
+    slots: SlotWindow<Arc<Installed>>,
 }
 
 impl View {
@@ -80,7 +80,7 @@ impl View {
             reader: payload.checkpoint_reader(),
             batch: Arc::new([edit]),
         };
-        self.slots.insert(&payload, record, installed)
+        self.slots.insert(&payload, record, Arc::new(installed))
     }
 
     /// Enumerate the Files namespaces in the captured visible prefixes.

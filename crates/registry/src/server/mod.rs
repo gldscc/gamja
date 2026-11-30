@@ -10,7 +10,7 @@ use contracts::{ObjectService, StateCondition, StateMutation, StateStore};
 use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use model::{DatasetId, Result as DomainResult};
+use model::{CachePadded, DatasetId, Result as DomainResult};
 use std::{
     fs::{File, OpenOptions},
     path::PathBuf,
@@ -33,9 +33,9 @@ pub(crate) struct State {
     pub memory: Arc<Semaphore>,
     pub used: AtomicU64,
     pub closed: AtomicBool,
-    pub uploads: [Mutex<()>; 64],
-    pub repositories: [Mutex<()>; 64],
-    pub cdc_chunks: [Mutex<()>; 64],
+    pub uploads: [CachePadded<Mutex<()>>; 64],
+    pub repositories: [CachePadded<Mutex<()>>; 64],
+    pub cdc_chunks: [CachePadded<Mutex<()>>; 64],
     pub counter: Mutex<()>,
     pub _lock: File,
 }
@@ -113,9 +113,9 @@ impl Gateway {
                 auth,
                 used: AtomicU64::new(counters.bytes),
                 closed: AtomicBool::new(false),
-                uploads: std::array::from_fn(|_| Mutex::new(())),
-                repositories: std::array::from_fn(|_| Mutex::new(())),
-                cdc_chunks: std::array::from_fn(|_| Mutex::new(())),
+                uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
+                repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
+                cdc_chunks: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
                 counter: Mutex::new(()),
                 _lock: lock,
             }),
@@ -197,4 +197,18 @@ pub(crate) async fn manifest_bytes(body: Incoming, limit: usize) -> Result<Vec<u
                 Error::new(400, "SIZE_INVALID", "incomplete manifest body")
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_shard_locks_are_cache_line_padded() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<Mutex<()>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= model::CACHE_LINE_ALIGN);
+    }
 }

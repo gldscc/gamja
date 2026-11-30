@@ -18,7 +18,7 @@ pub struct FileSystem<M, B> {
     pub(crate) blob: Arc<B>,
     pub(crate) dataset: DatasetId,
     export_identity: [u8; 16],
-    pub(crate) locks: [RwLock<()>; 64],
+    pub(crate) locks: [CachePadded<RwLock<()>>; 64],
     pub(crate) opened: [CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
     pub(crate) opened_count: AtomicUsize,
     pub(crate) namespace: Mutex<()>,
@@ -166,7 +166,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             blob,
             dataset,
             export_identity,
-            locks: std::array::from_fn(|_| RwLock::new(())),
+            locks: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
             opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
             opened_count: AtomicUsize::new(0),
             namespace: Mutex::new(()),
@@ -211,7 +211,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             blob,
             dataset,
             export_identity,
-            locks: std::array::from_fn(|_| RwLock::new(())),
+            locks: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
             opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
             opened_count: AtomicUsize::new(0),
             namespace: Mutex::new(()),
@@ -469,6 +469,10 @@ mod tests {
 
     #[test]
     fn concurrent_multi_inode_open_close_across_all_16_shards() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<RwLock<()>>>(),
+            ::model::CACHE_LINE_ALIGN
+        );
         let dir = tempfile::tempdir().unwrap();
         let fs = Arc::new(setup_fs(dir.path()));
         let mut inodes = Vec::with_capacity(32);

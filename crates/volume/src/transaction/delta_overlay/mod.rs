@@ -355,8 +355,12 @@ impl DeltaOverlayManager {
         self.pending_count.load(Ordering::Acquire) > 0
     }
 
+    pub(crate) fn load(&self) -> arc_swap::Guard<Arc<OverlaySnapshot>> {
+        self.published.load()
+    }
+
     pub(crate) fn snapshot(&self) -> Arc<OverlaySnapshot> {
-        self.published.load_full()
+        Arc::clone(&self.published.load())
     }
 
     pub(super) fn lock_state(

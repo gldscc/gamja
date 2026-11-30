@@ -7,7 +7,7 @@ pub use contracts::shield::{
     PRECOMPRESSED_EXTENSIONS, ShieldDetector, is_precompressed_format, is_ransom_note_key,
     is_ransomware_extension,
 };
-use model::{DatasetId, Result};
+use model::{CachePadded, DatasetId, Result};
 use std::{
     collections::{HashMap, VecDeque},
     io::Read,
@@ -301,7 +301,7 @@ impl WriterShard {
 
 /// 16-shard bounded map recording recent authenticated S3 writers (`(bucket, key) -> principal_id`).
 pub struct RecentWriterTracker {
-    shards: [Mutex<WriterShard>; WRITER_SHARDS],
+    shards: [CachePadded<Mutex<WriterShard>>; WRITER_SHARDS],
 }
 
 impl Default for RecentWriterTracker {
@@ -313,7 +313,7 @@ impl Default for RecentWriterTracker {
 impl RecentWriterTracker {
     pub fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(WriterShard::default())),
+            shards: std::array::from_fn(|_| CachePadded::new(Mutex::new(WriterShard::default()))),
         }
     }
 
@@ -451,6 +451,10 @@ mod tests {
 
     #[test]
     fn recent_writer_tracker_distributes_across_all_16_shards() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<Mutex<WriterShard>>>(),
+            model::CACHE_LINE_ALIGN
+        );
         let tracker = RecentWriterTracker::new();
         let mut keys_per_shard: [Option<String>; WRITER_SHARDS] = std::array::from_fn(|_| None);
         let mut found = 0usize;

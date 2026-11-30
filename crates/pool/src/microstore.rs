@@ -14,6 +14,7 @@ use placement::MediaClass;
 use std::{
     collections::BTreeSet,
     fs,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -107,6 +108,18 @@ pub struct MicroStoreShard {
     pub pool: Arc<Pool>,
 }
 
+/// Borrowed guard exposing the currently mounted [`MicroStoreShard`] slice without incrementing `Arc` refcounts.
+struct ShardSliceGuard(arc_swap::Guard<Arc<Vec<Arc<MicroStoreShard>>>>);
+
+impl Deref for ShardSliceGuard {
+    type Target = [Arc<MicroStoreShard>];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice()
+    }
+}
+
 /// Consistent BLAKE3 router across physical-disk-backed [`MicroStoreShard`] instances with
 /// live hot-disk addition.
 pub struct MicroStoreRouter {
@@ -169,9 +182,9 @@ impl MicroStoreRouter {
         &self.config
     }
 
-    /// Snapshot of all currently mounted [`MicroStoreShard`]s.
-    pub fn shards(&self) -> Arc<Vec<Arc<MicroStoreShard>>> {
-        self.shards.load_full()
+    /// Borrow the currently mounted [`MicroStoreShard`] slice via wait-free `ArcSwap::load()`.
+    pub fn shards(&self) -> impl Deref<Target = [Arc<MicroStoreShard>]> + '_ {
+        ShardSliceGuard(self.shards.load())
     }
 
     /// Deterministically route an arbitrary byte `key` via BLAKE3 rendezvous hashing.
@@ -217,7 +230,7 @@ impl MicroStoreRouter {
         self.lock_disks()?.insert(disk_id);
 
         // Swap the live Arc<Vec<...>> atomically after all disk I/O has completed.
-        let current = self.shards.load_full();
+        let current = self.shards.load();
         let mut updated = Vec::with_capacity(current.len() + new_shards.len());
         updated.extend(current.iter().cloned());
         updated.extend(new_shards);
