@@ -127,6 +127,31 @@ fn load_config_arg<C: GatewayConfig>(args: &[OsString], usage: &'static str) -> 
     }
 }
 
+const IO_WORKER_THREADS_ENV: &str = "GAMJA_IO_WORKER_THREADS";
+const DEFAULT_IO_WORKER_MIN: usize = 2;
+const DEFAULT_IO_WORKER_MAX: usize = 16;
+const ENV_IO_WORKER_MAX: usize = 64;
+
+/// Compute the CPU-aware default Tokio multi-thread I/O worker count.
+///
+/// Defaults to `std::thread::available_parallelism().clamp(2, 16)` (falling back to `2` when
+/// unavailable) and honors a valid `GAMJA_IO_WORKER_THREADS` override (`>= 1`, clamped to `1..=64`).
+pub fn default_io_worker_threads() -> usize {
+    resolve_io_worker_threads(std::env::var(IO_WORKER_THREADS_ENV).ok().as_deref())
+}
+
+fn resolve_io_worker_threads(env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(parsed) = raw.parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed.clamp(1, ENV_IO_WORKER_MAX);
+    }
+    std::thread::available_parallelism()
+        .map_or(DEFAULT_IO_WORKER_MIN, |n| n.get())
+        .clamp(DEFAULT_IO_WORKER_MIN, DEFAULT_IO_WORKER_MAX)
+}
+
 /// Tokio runtime configuration for async stateless gateways.
 #[derive(Clone, Copy, Debug)]
 pub enum GatewayRuntime {
@@ -136,12 +161,13 @@ pub enum GatewayRuntime {
     },
     MultiThread {
         worker_threads: usize,
+        max_blocking_workers: Option<usize>,
         shutdown_timeout: Duration,
     },
 }
 
 impl GatewayRuntime {
-    /// Current-thread Tokio runtime matching `gamja-gw-{s3,registry,webdav}`.
+    /// Current-thread Tokio runtime matching single-threaded legacy gateways.
     pub const fn current_thread(max_blocking_workers: Option<usize>) -> Self {
         Self::CurrentThread {
             max_blocking_workers,
@@ -153,8 +179,26 @@ impl GatewayRuntime {
     pub const fn multi_thread(worker_threads: usize) -> Self {
         Self::MultiThread {
             worker_threads,
+            max_blocking_workers: None,
             shutdown_timeout: Duration::from_secs(10),
         }
+    }
+
+    /// Multi-thread Tokio runtime with explicit I/O worker and blocking-pool limits.
+    pub const fn multi_thread_with_blocking(
+        worker_threads: usize,
+        max_blocking_workers: Option<usize>,
+    ) -> Self {
+        Self::MultiThread {
+            worker_threads,
+            max_blocking_workers,
+            shutdown_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// CPU-aware multi-thread Tokio runtime using [`default_io_worker_threads`].
+    pub fn auto_multi_thread(max_blocking_workers: Option<usize>) -> Self {
+        Self::multi_thread_with_blocking(default_io_worker_threads(), max_blocking_workers)
     }
 
     /// Override runtime shutdown drain timeout.
@@ -189,13 +233,20 @@ impl GatewayRuntime {
             } => {
                 let mut b = tokio::runtime::Builder::new_current_thread();
                 if let Some(workers) = max_blocking_workers {
-                    b.max_blocking_threads(workers);
+                    b.max_blocking_threads(workers.max(1));
                 }
                 b
             }
-            Self::MultiThread { worker_threads, .. } => {
+            Self::MultiThread {
+                worker_threads,
+                max_blocking_workers,
+                ..
+            } => {
                 let mut b = tokio::runtime::Builder::new_multi_thread();
-                b.worker_threads(worker_threads);
+                b.worker_threads(worker_threads.max(1));
+                if let Some(workers) = max_blocking_workers {
+                    b.max_blocking_threads(workers.max(1));
+                }
                 b
             }
         };
@@ -456,5 +507,79 @@ mod tests {
         )
         .expect("serve ok");
         assert!(ran.get());
+    }
+
+    #[test]
+    fn default_io_worker_threads_parses_env_and_clamps() {
+        let cpu_default = std::thread::available_parallelism()
+            .map_or(DEFAULT_IO_WORKER_MIN, |n| n.get())
+            .clamp(DEFAULT_IO_WORKER_MIN, DEFAULT_IO_WORKER_MAX);
+        assert_eq!(resolve_io_worker_threads(None), cpu_default);
+        assert!((DEFAULT_IO_WORKER_MIN..=DEFAULT_IO_WORKER_MAX).contains(&cpu_default));
+
+        assert_eq!(resolve_io_worker_threads(Some("1")), 1);
+        assert_eq!(resolve_io_worker_threads(Some(" 6 ")), 6);
+        assert_eq!(resolve_io_worker_threads(Some("16")), 16);
+        assert_eq!(resolve_io_worker_threads(Some("64")), 64);
+        assert_eq!(resolve_io_worker_threads(Some("256")), ENV_IO_WORKER_MAX);
+
+        assert_eq!(resolve_io_worker_threads(Some("0")), cpu_default);
+        assert_eq!(resolve_io_worker_threads(Some("-4")), cpu_default);
+        assert_eq!(resolve_io_worker_threads(Some("not-a-number")), cpu_default);
+        assert_eq!(resolve_io_worker_threads(Some("")), cpu_default);
+        assert_eq!(resolve_io_worker_threads(Some("   ")), cpu_default);
+
+        let effective = default_io_worker_threads();
+        assert!((1..=ENV_IO_WORKER_MAX).contains(&effective));
+    }
+
+    #[test]
+    fn gateway_runtime_builds_cpu_aware_multithread_and_executes_concurrently() {
+        let auto_rt = GatewayRuntime::auto_multi_thread(Some(4))
+            .build()
+            .expect("auto multi_thread runtime");
+        assert_eq!(
+            auto_rt.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        );
+        assert!(auto_rt.metrics().num_workers() >= 1);
+        let sum: usize = auto_rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for idx in 1..=8usize {
+                set.spawn(async move { idx });
+            }
+            let mut total = 0usize;
+            while let Some(res) = set.join_next().await {
+                total += res.expect("task joined");
+            }
+            total
+        });
+        assert_eq!(sum, 36);
+
+        let custom_rt = GatewayRuntime::multi_thread_with_blocking(3, Some(6))
+            .build()
+            .expect("custom multi_thread_with_blocking runtime");
+        assert_eq!(
+            custom_rt.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        );
+        assert_eq!(custom_rt.metrics().num_workers(), 3);
+
+        let legacy_rt = GatewayRuntime::multi_thread(2)
+            .build()
+            .expect("multi_thread runtime");
+        assert_eq!(
+            legacy_rt.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        );
+        assert_eq!(legacy_rt.metrics().num_workers(), 2);
+
+        let current_rt = GatewayRuntime::current_thread(Some(2))
+            .build()
+            .expect("current_thread runtime");
+        assert_eq!(
+            current_rt.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
     }
 }

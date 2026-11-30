@@ -112,6 +112,8 @@ pub struct S3GatewayConfig {
     pub read_workers: usize,
     #[serde(default = "default_workers")]
     pub max_blocking_workers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_worker_threads: Option<usize>,
     #[serde(default = "default_stream_bytes")]
     pub stream_buffer_bytes: usize,
     #[serde(default = "default_stream_count")]
@@ -148,6 +150,7 @@ impl Default for S3GatewayConfig {
             storage_workers: default_workers(),
             read_workers: default_workers(),
             max_blocking_workers: default_workers(),
+            io_worker_threads: None,
             stream_buffer_bytes: default_stream_bytes(),
             stream_buffer_count: default_stream_count(),
             max_object_bytes: default_object_bytes(),
@@ -318,6 +321,7 @@ impl S3GatewayConfig {
             || self.read_workers > 64
             || self.max_blocking_workers == 0
             || self.max_blocking_workers > 64
+            || self.io_worker_threads.is_some_and(|w| w == 0 || w > 64)
             || !(4096..=256 * 1024).contains(&self.stream_buffer_bytes)
             || !(1..=8).contains(&self.stream_buffer_count)
             || self.max_object_bytes == 0
@@ -362,5 +366,37 @@ fn parse_bool(raw: &str) -> Result<bool> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(Error::InvalidArgument("invalid boolean env value")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_worker_threads_is_backward_compatible_and_validated() {
+        let legacy: S3GatewayConfig = toml::from_str("").expect("empty legacy TOML");
+        assert!(legacy.io_worker_threads.is_none());
+        legacy.validate().expect("default S3 config validates");
+
+        let from_json: S3GatewayConfig = serde_json::from_str("{}").expect("empty JSON");
+        assert!(from_json.io_worker_threads.is_none());
+
+        let with_override: S3GatewayConfig =
+            toml::from_str("io_worker_threads = 6\n").expect("TOML with io_worker_threads");
+        assert_eq!(with_override.io_worker_threads, Some(6));
+        with_override.validate().expect("override validates");
+
+        let json_override: S3GatewayConfig =
+            serde_json::from_str(r#"{"io_worker_threads": 4}"#).expect("JSON with override");
+        assert_eq!(json_override.io_worker_threads, Some(4));
+
+        for invalid in [0, 65] {
+            let bad = S3GatewayConfig {
+                io_worker_threads: Some(invalid),
+                ..S3GatewayConfig::default()
+            };
+            assert!(bad.validate().is_err());
+        }
     }
 }

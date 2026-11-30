@@ -72,6 +72,8 @@ pub struct WebdavGatewayConfig {
     pub max_file_bytes: u64,
     #[serde(default = "default_workers")]
     pub max_blocking_workers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_worker_threads: Option<usize>,
     #[serde(default = "default_drain_secs")]
     pub drain_timeout_seconds: u64,
     #[serde(default = "default_agent_wait_secs")]
@@ -96,6 +98,7 @@ impl Default for WebdavGatewayConfig {
             read_only: false,
             max_file_bytes: default_max_file_bytes(),
             max_blocking_workers: default_workers(),
+            io_worker_threads: None,
             drain_timeout_seconds: default_drain_secs(),
             agent_wait_seconds: default_agent_wait_secs(),
             auth: AuthSettings::default(),
@@ -230,6 +233,7 @@ impl WebdavGatewayConfig {
             || self.max_file_bytes > i64::MAX as u64
             || self.max_blocking_workers == 0
             || self.max_blocking_workers > 64
+            || self.io_worker_threads.is_some_and(|w| w == 0 || w > 64)
             || !(5..=600).contains(&self.drain_timeout_seconds)
         {
             return Err(Error::InvalidArgument(
@@ -266,5 +270,37 @@ fn parse_bool(raw: &str) -> Result<bool> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(Error::InvalidArgument("invalid boolean env value")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_worker_threads_is_backward_compatible_and_validated() {
+        let legacy: WebdavGatewayConfig = toml::from_str("").expect("empty legacy TOML");
+        assert!(legacy.io_worker_threads.is_none());
+        legacy.validate().expect("default webdav config validates");
+
+        let from_json: WebdavGatewayConfig = serde_json::from_str("{}").expect("empty JSON");
+        assert!(from_json.io_worker_threads.is_none());
+
+        let with_override: WebdavGatewayConfig =
+            toml::from_str("io_worker_threads = 6\n").expect("TOML with io_worker_threads");
+        assert_eq!(with_override.io_worker_threads, Some(6));
+        with_override.validate().expect("override validates");
+
+        let json_override: WebdavGatewayConfig =
+            serde_json::from_str(r#"{"io_worker_threads": 4}"#).expect("JSON with override");
+        assert_eq!(json_override.io_worker_threads, Some(4));
+
+        for invalid in [0, 65] {
+            let bad = WebdavGatewayConfig {
+                io_worker_threads: Some(invalid),
+                ..WebdavGatewayConfig::default()
+            };
+            assert!(bad.validate().is_err());
+        }
     }
 }

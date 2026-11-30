@@ -114,6 +114,8 @@ pub struct TableGatewayConfig {
     pub max_active_requests: usize,
     #[serde(default = "default_blocking_workers")]
     pub max_blocking_workers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_worker_threads: Option<usize>,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
     #[serde(default = "default_timeout_secs")]
@@ -150,6 +152,7 @@ impl Default for TableGatewayConfig {
             max_connections: default_connections(),
             max_active_requests: default_active_requests(),
             max_blocking_workers: default_blocking_workers(),
+            io_worker_threads: None,
             max_body_bytes: default_max_body_bytes(),
             request_timeout_seconds: default_timeout_secs(),
             drain_timeout_seconds: default_drain_secs(),
@@ -309,6 +312,7 @@ impl TableGatewayConfig {
             || self.max_active_requests > 256
             || self.max_blocking_workers == 0
             || self.max_blocking_workers > 128
+            || self.io_worker_threads.is_some_and(|w| w == 0 || w > 64)
             || !(4096..=64 * 1024 * 1024).contains(&self.max_body_bytes)
             || self.request_timeout_seconds == 0
             || !(5..=600).contains(&self.drain_timeout_seconds)
@@ -355,5 +359,37 @@ fn parse_bool(raw: &str) -> Result<bool> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(Error::InvalidArgument("invalid boolean env value")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_worker_threads_is_backward_compatible_and_validated() {
+        let legacy: TableGatewayConfig = toml::from_str("").expect("empty legacy TOML");
+        assert!(legacy.io_worker_threads.is_none());
+        legacy.validate().expect("default table config validates");
+
+        let from_json: TableGatewayConfig = serde_json::from_str("{}").expect("empty JSON");
+        assert!(from_json.io_worker_threads.is_none());
+
+        let with_override: TableGatewayConfig =
+            toml::from_str("io_worker_threads = 6\n").expect("TOML with io_worker_threads");
+        assert_eq!(with_override.io_worker_threads, Some(6));
+        with_override.validate().expect("override validates");
+
+        let json_override: TableGatewayConfig =
+            serde_json::from_str(r#"{"io_worker_threads": 4}"#).expect("JSON with override");
+        assert_eq!(json_override.io_worker_threads, Some(4));
+
+        for invalid in [0, 65] {
+            let bad = TableGatewayConfig {
+                io_worker_threads: Some(invalid),
+                ..TableGatewayConfig::default()
+            };
+            assert!(bad.validate().is_err());
+        }
     }
 }

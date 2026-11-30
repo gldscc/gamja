@@ -47,8 +47,17 @@ pub fn run(args: &[OsString]) -> Result<()> {
     transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
 }
 
+fn runtime_for_config(config: &WebdavGatewayConfig) -> GatewayRuntime {
+    match config.io_worker_threads {
+        Some(workers) => {
+            GatewayRuntime::multi_thread_with_blocking(workers, Some(config.max_blocking_workers))
+        }
+        None => GatewayRuntime::auto_multi_thread(Some(config.max_blocking_workers)),
+    }
+}
+
 fn serve_blocking(config: WebdavGatewayConfig) -> Result<()> {
-    let runtime = GatewayRuntime::current_thread(Some(config.max_blocking_workers));
+    let runtime = runtime_for_config(&config);
     transport::run_async_gateway(
         runtime,
         || async move {
@@ -62,4 +71,32 @@ fn serve_blocking(config: WebdavGatewayConfig) -> Result<()> {
         },
         WebdavGatewayNode::shutdown,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_for_config_selects_multithread() {
+        let mut cfg = WebdavGatewayConfig::default();
+        assert!(matches!(
+            runtime_for_config(&cfg),
+            GatewayRuntime::MultiThread {
+                worker_threads,
+                max_blocking_workers: Some(_),
+                ..
+            } if worker_threads >= 1
+        ));
+
+        cfg.io_worker_threads = Some(5);
+        assert!(matches!(
+            runtime_for_config(&cfg),
+            GatewayRuntime::MultiThread {
+                worker_threads: 5,
+                max_blocking_workers: Some(_),
+                ..
+            }
+        ));
+    }
 }

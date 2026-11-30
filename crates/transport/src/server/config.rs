@@ -23,6 +23,9 @@ pub struct ServerConfig {
     pub allow_console_admin: bool,
     pub max_connections: usize,
     pub max_workers: usize,
+    /// Optional Tokio multi-thread I/O worker count for accept, TLS/QUIC, and mux loops.
+    /// Defaults to `crate::gateway::default_io_worker_threads().min(16)` when `None`.
+    pub io_worker_threads: Option<usize>,
     pub max_stream_bytes: u64,
     pub request_timeout: Duration,
     pub node_credits: Option<Arc<contracts::admission::Credits>>,
@@ -64,6 +67,7 @@ impl ServerConfig {
             allow_console_admin: false,
             max_connections: 16,
             max_workers: 4,
+            io_worker_threads: None,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
             node_credits: None,
@@ -83,6 +87,7 @@ impl ServerConfig {
             allow_console_admin: false,
             max_connections: 64,
             max_workers: 8,
+            io_worker_threads: None,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
             node_credits: None,
@@ -150,6 +155,7 @@ impl ServerConfig {
             || self.max_connections > 1024
             || self.max_workers == 0
             || self.max_workers > 64
+            || self.io_worker_threads.is_some_and(|n| n == 0 || n > 64)
             || self.request_timeout.is_zero()
             || self.max_stream_bytes == 0
             || self.max_stream_bytes > u64::MAX - wire::MAX_MESSAGE as u64
@@ -229,4 +235,33 @@ pub(crate) type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 pub(crate) struct PeerConnection {
     pub(crate) fingerprint: [u8; 16],
     pub(crate) principal: PeerPrincipal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_config_io_worker_threads_defaults_and_validation() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let loopback = ServerConfig::loopback(0, token);
+        assert!(loopback.io_worker_threads.is_none());
+
+        let mtls = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 7000)));
+        assert!(mtls.io_worker_threads.is_none());
+
+        let services = MultiplexServices::default();
+        assert!(loopback.validate(&services, false).is_ok());
+
+        for valid in [Some(1), Some(8), Some(64)] {
+            let mut cfg = ServerConfig::loopback(0, token);
+            cfg.io_worker_threads = valid;
+            assert!(cfg.validate(&services, false).is_ok());
+        }
+        for invalid in [Some(0), Some(65)] {
+            let mut cfg = ServerConfig::loopback(0, token);
+            cfg.io_worker_threads = invalid;
+            assert!(cfg.validate(&services, false).is_err());
+        }
+    }
 }
