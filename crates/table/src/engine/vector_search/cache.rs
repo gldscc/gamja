@@ -7,7 +7,7 @@ use crate::{
     keys,
 };
 use contracts::table::{TableId, TableKey};
-use model::Result;
+use model::{CachePadded, Result};
 use parking_lot::RwLock;
 use std::{
     collections::{HashMap, HashSet},
@@ -269,6 +269,120 @@ impl BoundedListMap {
     fn values(&self) -> impl Iterator<Item = &CachedPostingEntry> {
         self.slots.iter().map(|slot| &slot.entry)
     }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.index.clear();
+        self.hand = 0;
+    }
+}
+
+const LIST_CACHE_SHARDS: usize = 16;
+
+#[inline]
+fn list_shard_index(list_id: PostingListId, mask: usize) -> usize {
+    let mixed = list_id ^ (list_id >> 8) ^ (list_id >> 16);
+    (mixed as usize) & mask
+}
+
+struct ShardedBoundedListMap {
+    shards: [CachePadded<RwLock<BoundedListMap>>; LIST_CACHE_SHARDS],
+    shard_mask: usize,
+}
+
+impl ShardedBoundedListMap {
+    fn with_capacity(max_lists: usize, initial_cap: usize) -> Self {
+        let use_multi = max_lists >= LIST_CACHE_SHARDS;
+        let shard_mask = if use_multi { LIST_CACHE_SHARDS - 1 } else { 0 };
+        let shards = if max_lists == 0 {
+            std::array::from_fn(|_| {
+                CachePadded::new(RwLock::new(BoundedListMap::with_capacity(0, 0)))
+            })
+        } else if use_multi {
+            let base = max_lists / LIST_CACHE_SHARDS;
+            let rem = max_lists % LIST_CACHE_SHARDS;
+            let per_shard_init = initial_cap.div_ceil(LIST_CACHE_SHARDS);
+            std::array::from_fn(|idx| {
+                let cap = base + usize::from(idx < rem);
+                CachePadded::new(RwLock::new(BoundedListMap::with_capacity(
+                    cap,
+                    per_shard_init.min(cap),
+                )))
+            })
+        } else {
+            std::array::from_fn(|idx| {
+                let cap = if idx == 0 { max_lists } else { 0 };
+                let init = if idx == 0 { initial_cap } else { 0 };
+                CachePadded::new(RwLock::new(BoundedListMap::with_capacity(cap, init)))
+            })
+        };
+        Self { shards, shard_mask }
+    }
+
+    #[inline]
+    fn shard(&self, list_id: PostingListId) -> &RwLock<BoundedListMap> {
+        &self.shards[list_shard_index(list_id, self.shard_mask)]
+    }
+
+    #[inline]
+    fn get(&self, list_id: PostingListId) -> Option<CachedPostingEntry> {
+        self.shard(list_id).read().get(&list_id).cloned()
+    }
+
+    fn get_or_insert(
+        &self,
+        list_id: PostingListId,
+        entry: CachedPostingEntry,
+    ) -> CachedPostingEntry {
+        self.shard(list_id).write().get_or_insert(list_id, entry)
+    }
+
+    fn insert_missing_batch(&self, mut entries: Vec<(PostingListId, CachedPostingEntry)>) {
+        let mask = self.shard_mask;
+        entries.sort_unstable_by_key(|(list_id, _)| list_shard_index(*list_id, mask));
+        let mut iter = entries.into_iter().peekable();
+        while let Some((first_id, first_entry)) = iter.next() {
+            let shard_idx = list_shard_index(first_id, mask);
+            let mut map = self.shards[shard_idx].write();
+            map.insert_missing(first_id, first_entry);
+            while iter
+                .peek()
+                .is_some_and(|(next_id, _)| list_shard_index(*next_id, mask) == shard_idx)
+            {
+                if let Some((next_id, next_entry)) = iter.next() {
+                    map.insert_missing(next_id, next_entry);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        for idx in 0..=self.shard_mask {
+            self.shards[idx].write().clear();
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        (0..=self.shard_mask)
+            .map(|idx| self.shards[idx].read().len())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn raw_vecs_bytes(&self) -> usize {
+        (0..=self.shard_mask)
+            .map(|idx| {
+                self.shards[idx]
+                    .read()
+                    .values()
+                    .map(|e| e.list.raw_vecs.capacity())
+                    .sum::<usize>()
+            })
+            .sum()
+    }
 }
 
 /// Forward lockstep cursor joining `\x82tbl/<tid>/meta/doc_map/<comp_key>` sequentially
@@ -366,7 +480,7 @@ pub(crate) struct CachedSpfreshIndex {
     pub(super) store_generation: u64,
     pub(crate) directory: Arc<CentroidDirectory>,
     pub(super) cold_manifest: Option<Arc<ColdVectorManifest>>,
-    lists: RwLock<BoundedListMap>,
+    lists: ShardedBoundedListMap,
     pub(super) pk_index: HashMap<Vec<u8>, PkPostingIndex>,
     pub(super) record_to_doc: RecordToDocMap,
     pub(super) record_to_key: RecordToKeyMap,
@@ -450,10 +564,7 @@ impl CachedSpfreshIndex {
             store_generation,
             directory: Arc::new(directory),
             cold_manifest,
-            lists: RwLock::new(BoundedListMap::with_capacity(
-                MAX_CACHED_LISTS,
-                nlist_hint(&pk_index),
-            )),
+            lists: ShardedBoundedListMap::with_capacity(MAX_CACHED_LISTS, nlist_hint(&pk_index)),
             pk_index,
             record_to_doc,
             record_to_key,
@@ -471,12 +582,11 @@ impl CachedSpfreshIndex {
     fn collect_missing_hot_lists(&self, list_ids: &[PostingListId]) -> Vec<PostingListId> {
         let mut missing: Vec<PostingListId> = Vec::new();
         let mut seen: HashSet<PostingListId> = HashSet::with_capacity(list_ids.len());
-        let guard = self.lists.read();
         for &list_id in list_ids {
             if !seen.insert(list_id) {
                 continue;
             }
-            if guard.get(&list_id).is_some() {
+            if self.lists.shard(list_id).read().get(&list_id).is_some() {
                 continue;
             }
             if self
@@ -555,10 +665,7 @@ impl CachedSpfreshIndex {
             ));
         }
 
-        let mut map = self.lists.write();
-        for (list_id, entry) in entries {
-            map.insert_missing(list_id, entry);
-        }
+        self.lists.insert_missing_batch(entries);
         Ok(())
     }
 
@@ -569,8 +676,8 @@ impl CachedSpfreshIndex {
         vidx_id: u32,
         list_id: PostingListId,
     ) -> Result<CachedPostingEntry> {
-        if let Some(cached) = self.lists.read().get(&list_id) {
-            return Ok(cached.clone());
+        if let Some(cached) = self.lists.get(list_id) {
+            return Ok(cached);
         }
         let loaded = store_io::load_posting_list_codes_only(snap, table_id, vidx_id, list_id)?;
         let entry = CachedPostingEntry {
@@ -578,22 +685,17 @@ impl CachedSpfreshIndex {
             raw_base_addr: loaded.raw_base_addr,
             raw_byte_len: loaded.raw_byte_len,
         };
-        let mut map = self.lists.write();
-        Ok(map.get_or_insert(list_id, entry))
+        Ok(self.lists.get_or_insert(list_id, entry))
     }
 
     #[cfg(test)]
     pub(crate) fn cached_list_count(&self) -> usize {
-        self.lists.read().len()
+        self.lists.len()
     }
 
     #[cfg(test)]
     pub(crate) fn cached_raw_vecs_bytes(&self) -> usize {
-        self.lists
-            .read()
-            .values()
-            .map(|e| e.list.raw_vecs.capacity())
-            .sum()
+        self.lists.raw_vecs_bytes()
     }
 }
 
@@ -733,7 +835,7 @@ mod tests {
             store_generation: 0,
             directory: Arc::new(dir),
             cold_manifest,
-            lists: RwLock::new(BoundedListMap::with_capacity(max_lists, 0)),
+            lists: ShardedBoundedListMap::with_capacity(max_lists, 0),
             pk_index: HashMap::new(),
             record_to_doc: RecordToDocMap::from_pairs(&[]),
             record_to_key: RecordToKeyMap::from_pairs(Vec::new()),
@@ -786,7 +888,11 @@ mod tests {
     fn prefetch_dedup_preserves_order_and_skips_cached_and_cold() -> Result<()> {
         let cfg = test_spfresh_config();
         let cached = test_cached_index(8, &[4])?;
-        cached.lists.write().insert_missing(2, test_entry(&cfg, 2));
+        cached
+            .lists
+            .shard(2)
+            .write()
+            .insert_missing(2, test_entry(&cfg, 2));
 
         let missing = cached.collect_missing_hot_lists(&[5, 2, 5, 3, 4, 3, 1, 5]);
         assert_eq!(missing, vec![5, 3, 1]);
@@ -802,10 +908,10 @@ mod tests {
         let snap = store.snapshot()?;
         cached.prefetch_hot_entries(&snap, table_id, vidx_id, &[1, 1, 3, 1, 2, 4])?;
         assert_eq!(cached.cached_list_count(), 3);
-        assert!(cached.lists.read().get(&1).is_some());
-        assert!(cached.lists.read().get(&2).is_some());
-        assert!(cached.lists.read().get(&3).is_some());
-        assert!(cached.lists.read().get(&4).is_none());
+        assert!(cached.lists.get(1).is_some());
+        assert!(cached.lists.get(2).is_some());
+        assert!(cached.lists.get(3).is_some());
+        assert!(cached.lists.get(4).is_none());
         Ok(())
     }
 
@@ -838,21 +944,21 @@ mod tests {
         let cached = test_cached_index(2, &[])?;
         cached.prefetch_hot_entries(&snap, table_id, vidx_id, &[0, 1, 0])?;
         assert_eq!(cached.cached_list_count(), 2);
-        assert!(cached.lists.read().get(&0).is_some());
-        assert!(cached.lists.read().get(&1).is_some());
+        assert!(cached.lists.get(0).is_some());
+        assert!(cached.lists.get(1).is_some());
 
         let loaded2 = cached.get_or_load_hot_entry(&snap, table_id, vidx_id, 2)?;
         assert_eq!(loaded2.list.list_id, 2);
         assert_eq!(cached.cached_list_count(), 2);
-        assert!(cached.lists.read().get(&0).is_none());
-        assert!(cached.lists.read().get(&1).is_some());
-        assert!(cached.lists.read().get(&2).is_some());
+        assert!(cached.lists.get(0).is_none());
+        assert!(cached.lists.get(1).is_some());
+        assert!(cached.lists.get(2).is_some());
 
         cached.prefetch_hot_entries(&snap, table_id, vidx_id, &[3, 3])?;
         assert_eq!(cached.cached_list_count(), 2);
-        assert!(cached.lists.read().get(&1).is_none());
-        assert!(cached.lists.read().get(&2).is_some());
-        assert!(cached.lists.read().get(&3).is_some());
+        assert!(cached.lists.get(1).is_none());
+        assert!(cached.lists.get(2).is_some());
+        assert!(cached.lists.get(3).is_some());
         Ok(())
     }
 
@@ -861,21 +967,18 @@ mod tests {
         let cfg = test_spfresh_config();
         let cached = test_cached_index(3, &[])?;
         {
-            let mut map = cached.lists.write();
+            let mut map = cached.lists.shard(10).write();
             map.insert_missing(10, test_entry(&cfg, 10));
             map.insert_missing(20, test_entry(&cfg, 20));
             map.insert_missing(30, test_entry(&cfg, 30));
         }
 
         // Hit list 10 under a shared read lock (zero write-lock upgrade).
-        {
-            let guard = cached.lists.read();
-            assert!(guard.get(&10).is_some());
-        }
+        assert!(cached.lists.get(10).is_some());
 
         // Insert cold lists 40 and 50: CLOCK must skip hot list 10 and evict cold lists 20, 30.
         {
-            let mut map = cached.lists.write();
+            let mut map = cached.lists.shard(40).write();
             map.insert_missing(40, test_entry(&cfg, 40));
             assert!(map.contains_key(&10));
             assert!(!map.contains_key(&20));
@@ -888,13 +991,51 @@ mod tests {
         }
 
         // Keep 10 hot via another read hit while churning through more cold lists.
-        assert!(cached.lists.read().get(&10).is_some());
+        assert!(cached.lists.get(10).is_some());
         {
-            let mut map = cached.lists.write();
+            let mut map = cached.lists.shard(60).write();
             map.insert_missing(60, test_entry(&cfg, 60));
             assert!(map.contains_key(&10));
             assert!(!map.contains_key(&40));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sharded_lists_distribute_across_16_padded_shards_and_clear() -> Result<()> {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<RwLock<BoundedListMap>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        let cfg = test_spfresh_config();
+        let cached = test_cached_index(MAX_CACHED_LISTS, &[])?;
+        assert_eq!(cached.lists.shard_mask, LIST_CACHE_SHARDS - 1);
+
+        let batch: Vec<_> = (0..(MAX_CACHED_LISTS + 128) as u32)
+            .map(|lid| (lid, test_entry(&cfg, lid)))
+            .collect();
+        cached.lists.insert_missing_batch(batch);
+        assert_eq!(cached.cached_list_count(), MAX_CACHED_LISTS);
+        for shard in &cached.lists.shards {
+            assert_eq!(shard.read().len(), MAX_CACHED_LISTS / LIST_CACHE_SHARDS);
+        }
+
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let c = &cached;
+                let cfg_ref = &cfg;
+                s.spawn(move || {
+                    for i in 0..64u32 {
+                        let lid = MAX_CACHED_LISTS as u32 + t * 64 + i;
+                        let _ = c.lists.get_or_insert(lid, test_entry(cfg_ref, lid));
+                        assert!(c.lists.get(lid).is_some());
+                    }
+                });
+            }
+        });
+        assert_eq!(cached.cached_list_count(), MAX_CACHED_LISTS);
+        cached.lists.clear();
+        assert_eq!(cached.cached_list_count(), 0);
         Ok(())
     }
 

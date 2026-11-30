@@ -2,19 +2,19 @@
 
 use crate::{
     error::{CancellationReason, DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    gateway::gateway_backend::is_partition_retryable_error,
+    gateway::gateway_backend::{ShardedClockCache, is_partition_retryable_error},
 };
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PartitionDirectorySnapshot, PartitionId, PartitionRange,
     PrepareTransactReq, TableId, TableKey, TablePort, TableSchema, TransactId, TransactWriteAction,
     TransactWriteReq, TransactWriteResp,
 };
-use model::{ClockCache, Result, RwLockExt, time::unix_now_ms};
+use model::{Result, time::unix_now_ms};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -65,7 +65,7 @@ struct CachedTokenOutcome {
 pub struct TransactCoordinator {
     executor: Arc<dyn PartitionExecutor>,
     next_seq: AtomicU64,
-    token_cache: RwLock<ClockCache<String, CachedTokenOutcome>>,
+    token_cache: ShardedClockCache<String, CachedTokenOutcome>,
 }
 
 struct ResolvedAction {
@@ -97,7 +97,7 @@ impl TransactCoordinator {
         Self {
             executor,
             next_seq: AtomicU64::new(1),
-            token_cache: RwLock::new(ClockCache::new(MAX_TOKEN_CACHE)),
+            token_cache: ShardedClockCache::new(MAX_TOKEN_CACHE),
         }
     }
 
@@ -109,17 +109,16 @@ impl TransactCoordinator {
             .map_err(|e| DynamoError::validation(e.to_string()))?;
 
         let req_digest = request_digest(req)?;
-        if let Some(token) = &req.client_request_token {
-            let guard = self.token_cache.read_or_recover();
-            if let Some(cached) = guard.get(token.as_str()) {
-                if cached.digest != req_digest {
-                    return Err(DynamoError::new(
-                        DynamoErrorCode::IdempotentParameterMismatchException,
-                        "ClientRequestToken reused with different transaction payload",
-                    ));
-                }
-                return Ok(cached.resp);
+        if let Some(token) = &req.client_request_token
+            && let Some(cached) = self.token_cache.get(token.as_str())
+        {
+            if cached.digest != req_digest {
+                return Err(DynamoError::new(
+                    DynamoErrorCode::IdempotentParameterMismatchException,
+                    "ClientRequestToken reused with different transaction payload",
+                ));
             }
+            return Ok(cached.resp);
         }
 
         let resp = match self.execute_once(req) {
@@ -135,8 +134,7 @@ impl TransactCoordinator {
         };
 
         if let Some(token) = &req.client_request_token {
-            let mut guard = self.token_cache.write_or_recover();
-            guard.insert(
+            self.token_cache.insert(
                 token.clone(),
                 CachedTokenOutcome {
                     digest: req_digest,
@@ -949,7 +947,7 @@ mod tests {
         assert_eq!(prep_probe.peak(), 3);
         assert_eq!(commit_probe.peak(), 3);
 
-        // Concurrent parallel read hits against RwLock<ClockCache> return identical cached response.
+        // Concurrent parallel read hits against 16-shard CachePadded<RwLock<ClockCache>> return identical cached response.
         let hits = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -964,6 +962,7 @@ mod tests {
             }
         });
         assert_eq!(hits.load(Ordering::Relaxed), 4);
+        assert_eq!(coord.token_cache.total_capacity(), MAX_TOKEN_CACHE);
     }
 
     #[test]

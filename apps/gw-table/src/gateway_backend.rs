@@ -11,8 +11,13 @@ use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
     PartitionId, PartitionRange, TableId, TableName, TablePort, TableSchema, VectorSearchPort,
 };
-use model::{ClockCache, Error};
-use std::sync::{Arc, RwLock};
+use model::{CachePadded, ClockCache, Error};
+use std::{
+    borrow::Borrow,
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+};
 use transport::{
     AgentPool, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
     DeleteTableRequest, DescribeTableReply, DescribeTableRequest, DirectoryFetcher,
@@ -21,6 +26,106 @@ use transport::{
 
 /// Default bounded cache capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
+const CLOCK_CACHE_SHARDS: usize = 16;
+
+/// 16-shard cache-line-padded bounded CLOCK cache for concurrent read-mostly lookups.
+pub(crate) struct ShardedClockCache<K, V> {
+    shard_mask: usize,
+    shards: [CachePadded<RwLock<ClockCache<K, V>>>; CLOCK_CACHE_SHARDS],
+}
+
+impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let use_multi = cap >= CLOCK_CACHE_SHARDS;
+        let shard_mask = if use_multi { CLOCK_CACHE_SHARDS - 1 } else { 0 };
+        let shards = if use_multi {
+            let base = cap / CLOCK_CACHE_SHARDS;
+            let rem = cap % CLOCK_CACHE_SHARDS;
+            std::array::from_fn(|idx| {
+                CachePadded::new(RwLock::new(ClockCache::new(base + usize::from(idx < rem))))
+            })
+        } else {
+            std::array::from_fn(|idx| {
+                let shard_cap = if idx == 0 { cap } else { 1 };
+                CachePadded::new(RwLock::new(ClockCache::new(shard_cap)))
+            })
+        };
+        Self { shard_mask, shards }
+    }
+
+    #[inline]
+    fn shard_index<Q: Hash + ?Sized>(&self, key: &Q) -> usize {
+        if self.shard_mask == 0 {
+            return 0;
+        }
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let h = hasher.finish();
+        ((h ^ (h >> 32)) as usize) & self.shard_mask
+    }
+
+    #[inline]
+    fn read_shard<Q: Hash + ?Sized>(&self, key: &Q) -> RwLockReadGuard<'_, ClockCache<K, V>> {
+        self.shards[self.shard_index(key)]
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    fn write_shard<Q: Hash + ?Sized>(&self, key: &Q) -> RwLockWriteGuard<'_, ClockCache<K, V>> {
+        self.shards[self.shard_index(key)]
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        (0..=self.shard_mask)
+            .map(|idx| {
+                self.shards[idx]
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len()
+            })
+            .sum()
+    }
+
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        V: Clone,
+    {
+        self.read_shard(key).get(key).cloned()
+    }
+
+    pub(crate) fn insert(&self, key: K, value: V) -> Option<V>
+    where
+        K: Clone,
+    {
+        self.write_shard(&key).insert(key, value)
+    }
+
+    pub(crate) fn remove<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.write_shard(key).remove(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_capacity(&self) -> usize {
+        (0..=self.shard_mask)
+            .map(|idx| {
+                self.shards[idx]
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .capacity()
+            })
+            .sum()
+    }
+}
 
 pub(crate) fn is_partition_retryable_error(error: &Error) -> bool {
     if is_partition_moved_error(error) {
@@ -43,8 +148,8 @@ pub struct LiveTableBackend {
     pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
-    schemas_by_name: RwLock<ClockCache<Arc<str>, Arc<TableSchema>>>,
-    schemas_by_id: RwLock<ClockCache<TableId, Arc<TableSchema>>>,
+    schemas_by_name: ShardedClockCache<Arc<str>, Arc<TableSchema>>,
+    schemas_by_id: ShardedClockCache<TableId, Arc<TableSchema>>,
 }
 
 impl LiveTableBackend {
@@ -67,8 +172,8 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
-            schemas_by_name: RwLock::new(ClockCache::new(cap)),
-            schemas_by_id: RwLock::new(ClockCache::new(cap)),
+            schemas_by_name: ShardedClockCache::new(cap),
+            schemas_by_id: ShardedClockCache::new(cap),
         }
     }
 
@@ -86,7 +191,7 @@ impl LiveTableBackend {
     }
 
     pub fn schema_cache_len(&self) -> usize {
-        self.schemas_by_id.read().map_or(0, |g| g.len())
+        self.schemas_by_id.len()
     }
 
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
@@ -103,28 +208,17 @@ impl LiveTableBackend {
 
     fn cache_schema(&self, schema: TableSchema) -> Arc<TableSchema> {
         let arc = Arc::new(schema);
-        if let Ok(mut g) = self.schemas_by_name.write() {
-            g.insert(Arc::from(arc.name.as_str()), Arc::clone(&arc));
-        }
-        if let Ok(mut g) = self.schemas_by_id.write() {
-            g.insert(arc.id, Arc::clone(&arc));
-        }
+        self.schemas_by_name
+            .insert(Arc::from(arc.name.as_str()), Arc::clone(&arc));
+        self.schemas_by_id.insert(arc.id, Arc::clone(&arc));
         let _ = self.pooled.put_cached_schema((*arc).clone());
         arc
     }
 
     fn invalidate_schema_name(&self, name: &str) {
-        let mut removed_id = None;
-        if let Ok(mut g) = self.schemas_by_name.write()
-            && let Some(s) = g.remove(name)
-        {
-            removed_id = Some(s.id);
-        }
-        if let Some(id) = removed_id {
-            if let Ok(mut g) = self.schemas_by_id.write() {
-                g.remove(&id);
-            }
-            self.pooled.invalidate_table(id);
+        if let Some(removed) = self.schemas_by_name.remove(name) {
+            self.schemas_by_id.remove(&removed.id);
+            self.pooled.invalidate_table(removed.id);
         }
     }
 
@@ -211,10 +305,8 @@ impl PartitionExecutor for LiveTableBackend {
         table_name: &str,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
         TableName::validate_str(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
-        if let Ok(g) = self.schemas_by_name.read()
-            && let Some(cached) = g.get(table_name)
-        {
-            return Ok(Arc::clone(cached));
+        if let Some(cached) = self.schemas_by_name.get(table_name) {
+            return Ok(cached);
         }
         if let Some(ctrl) = &self.controller {
             let desc = ctrl
@@ -236,10 +328,8 @@ impl PartitionExecutor for LiveTableBackend {
         &self,
         table_id: TableId,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-        if let Ok(g) = self.schemas_by_id.read()
-            && let Some(cached) = g.get(&table_id)
-        {
-            return Ok(Arc::clone(cached));
+        if let Some(cached) = self.schemas_by_id.get(&table_id) {
+            return Ok(cached);
         }
         if let Some(ctrl) = &self.controller {
             let desc = ctrl
@@ -348,5 +438,103 @@ impl VectorGatewayBackend for LiveTableBackend {
 
     fn branch_vector_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod sharded_clock_tests {
+    use super::*;
+    use contracts::table::{AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput};
+    use std::sync::Barrier;
+
+    fn sample_schema(id: u64) -> TableSchema {
+        TableSchema {
+            id: TableId(id),
+            name: format!("tbl-{id}"),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn sharded_clock_cache_distributes_across_16_padded_shards_and_bounds_capacity() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<RwLock<ClockCache<TableId, Arc<TableSchema>>>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        let by_name: ShardedClockCache<Arc<str>, Arc<TableSchema>> = ShardedClockCache::new(64);
+        let by_id: ShardedClockCache<TableId, Arc<TableSchema>> = ShardedClockCache::new(64);
+        assert_eq!(by_name.shard_mask, CLOCK_CACHE_SHARDS - 1);
+        assert_eq!(by_id.shard_mask, CLOCK_CACHE_SHARDS - 1);
+        assert_eq!(by_name.total_capacity(), 64);
+        assert_eq!(by_id.total_capacity(), 64);
+
+        let barrier = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                let n_ref = &by_name;
+                let i_ref = &by_id;
+                let bar = &barrier;
+                scope.spawn(move || {
+                    bar.wait();
+                    for j in 0..128u64 {
+                        let id = t * 128 + j;
+                        let schema = Arc::new(sample_schema(id));
+                        n_ref.insert(Arc::from(schema.name.as_str()), Arc::clone(&schema));
+                        i_ref.insert(schema.id, schema);
+                        if let Some(got) = n_ref.get(format!("tbl-{id}").as_str()) {
+                            assert_eq!(got.id, TableId(id));
+                        }
+                        if let Some(got) = i_ref.get(&TableId(id)) {
+                            assert_eq!(got.name, format!("tbl-{id}"));
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(by_name.len(), 64);
+        assert_eq!(by_id.len(), 64);
+        for idx in 0..CLOCK_CACHE_SHARDS {
+            assert_eq!(
+                by_name.shards[idx]
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+                4
+            );
+            assert_eq!(
+                by_id.shards[idx]
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+                4
+            );
+        }
+
+        // Removing all inserted entries drains every shard cleanly.
+        for id in 0..1024u64 {
+            let name = format!("tbl-{id}");
+            if let Some(removed) = by_name.remove(name.as_str()) {
+                assert_eq!(removed.id, TableId(id));
+            }
+            let _ = by_id.remove(&TableId(id));
+        }
+        assert_eq!(by_name.len(), 0);
+        assert_eq!(by_id.len(), 0);
     }
 }

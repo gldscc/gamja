@@ -34,6 +34,7 @@ use crate::{
     keys,
     workers::{GsiApplier, SpfreshMaintainer},
 };
+use arc_swap::{ArcSwap, Guard};
 use contracts::table::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
@@ -45,8 +46,9 @@ use contracts::table::{
     VectorQueryResp, VectorSearchPort, decode_table_schema, encode_table_schema,
 };
 use model::{CachePadded, Error, Result, ShardedCounter};
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, MutexGuard};
 use std::{
+    borrow::Borrow,
     collections::BTreeMap,
     sync::{
         Arc,
@@ -60,6 +62,114 @@ pub use bridge::{
     DurabilityBridge, NoopDurabilityBridge, StagedMutation, WriteContext, WriteOpKind,
 };
 
+/// Wait-free `ArcSwap<BTreeMap>` registry with serialized Copy-on-Write updates.
+pub(crate) struct CowMap<K, V> {
+    map: ArcSwap<BTreeMap<K, V>>,
+    write_lock: Mutex<()>,
+}
+
+impl<K: Ord + Clone, V: Clone> CowMap<K, V> {
+    pub(crate) fn new() -> Self {
+        Self {
+            map: ArcSwap::from_pointee(BTreeMap::new()),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn load(&self) -> Guard<Arc<BTreeMap<K, V>>> {
+        self.map.load()
+    }
+
+    pub(crate) fn insert(&self, key: K, value: V) {
+        let _guard = self.write_lock.lock();
+        let mut next = (**self.map.load()).clone();
+        next.insert(key, value);
+        self.map.store(Arc::new(next));
+    }
+
+    pub(crate) fn get_or_insert_with(&self, key: K, create: impl FnOnce() -> V) -> V {
+        if let Some(existing) = self.map.load().get(&key) {
+            return existing.clone();
+        }
+        let _guard = self.write_lock.lock();
+        let current = self.map.load();
+        if let Some(existing) = current.get(&key) {
+            return existing.clone();
+        }
+        let value = create();
+        let mut next = (**current).clone();
+        next.insert(key, value.clone());
+        self.map.store(Arc::new(next));
+        value
+    }
+
+    pub(crate) fn insert_unless(
+        &self,
+        key: K,
+        value: V,
+        keep_existing: impl FnOnce(&V) -> bool,
+    ) -> V {
+        let _guard = self.write_lock.lock();
+        let current = self.map.load();
+        if let Some(existing) = current.get(&key)
+            && keep_existing(existing)
+        {
+            return existing.clone();
+        }
+        let mut next = (**current).clone();
+        next.insert(key, value.clone());
+        self.map.store(Arc::new(next));
+        value
+    }
+
+    pub(crate) fn update_if(
+        &self,
+        should_update: impl FnOnce(&BTreeMap<K, V>) -> bool,
+        mutate: impl FnOnce(&mut BTreeMap<K, V>),
+    ) -> bool {
+        let _guard = self.write_lock.lock();
+        let current = self.map.load();
+        if !should_update(&current) {
+            return false;
+        }
+        let mut next = (**current).clone();
+        mutate(&mut next);
+        self.map.store(Arc::new(next));
+        true
+    }
+
+    pub(crate) fn remove(&self, key: &K) -> bool {
+        self.remove_if(key, |_| true)
+    }
+
+    pub(crate) fn remove_if<Q: Ord + ?Sized>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        let _guard = self.write_lock.lock();
+        let current = self.map.load();
+        if !current.get(key).is_some_and(pred) {
+            return false;
+        }
+        let mut next = (**current).clone();
+        next.remove(key);
+        self.map.store(Arc::new(next));
+        true
+    }
+
+    pub(crate) fn retain(&self, keep: impl Fn(&K, &V) -> bool) {
+        let _guard = self.write_lock.lock();
+        let current = self.map.load();
+        if current.iter().all(|(k, v)| keep(k, v)) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.retain(|k, v| keep(k, v));
+        self.map.store(Arc::new(next));
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AtomicTableOps {
     pub read_ops: ShardedCounter,
@@ -68,11 +178,11 @@ pub(crate) struct AtomicTableOps {
 }
 
 pub(crate) type SpfreshIndexCache =
-    Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::CachedSpfreshIndex>>>>;
+    Arc<CowMap<(TableId, u32), Arc<vector_search::CachedSpfreshIndex>>>;
 pub(crate) type SpfreshGenMap =
-    Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::SpfreshIndexGeneration>>>>;
+    Arc<CowMap<(TableId, u32), Arc<vector_search::SpfreshIndexGeneration>>>;
 pub(crate) type VecDeltaTrackerMap =
-    Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::VecDeltaTracker>>>>;
+    Arc<CowMap<(TableId, u32), Arc<vector_search::VecDeltaTracker>>>;
 
 pub(crate) const WRITE_LOCK_SHARDS: usize = 64;
 pub(crate) type WriteLockShards = [CachePadded<Mutex<()>>; WRITE_LOCK_SHARDS];
@@ -100,14 +210,14 @@ pub struct TableEngine {
     pub(crate) write_locks: Arc<WriteLockShards>,
     pub(crate) ddl_lock: Arc<Mutex<()>>,
     pub(crate) vector_maint_lock: Arc<Mutex<()>>,
-    schemas: Arc<RwLock<BTreeMap<TableId, CachedTableSchema>>>,
+    schemas: Arc<CowMap<TableId, CachedTableSchema>>,
     schema_ddl_epoch: Arc<AtomicU64>,
     schema_ddl_gen: Arc<AtomicU64>,
     schema_known_gen: Arc<AtomicU64>,
     #[cfg(test)]
     schema_snap_lookups: Arc<AtomicU64>,
-    names: Arc<RwLock<BTreeMap<String, TableId>>>,
-    ops: Arc<RwLock<BTreeMap<TableId, Arc<AtomicTableOps>>>>,
+    names: Arc<CowMap<String, TableId>>,
+    ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
     pub(crate) spfresh_indexes: SpfreshIndexCache,
     pub(crate) spfresh_gens: SpfreshGenMap,
     pub(crate) vec_delta_trackers: VecDeltaTrackerMap,
@@ -137,20 +247,20 @@ impl TableEngine {
             write_locks: Arc::new(std::array::from_fn(|_| CachePadded::new(Mutex::new(())))),
             ddl_lock: Arc::new(Mutex::new(())),
             vector_maint_lock: Arc::new(Mutex::new(())),
-            schemas: Arc::new(RwLock::new(BTreeMap::new())),
+            schemas: Arc::new(CowMap::new()),
             schema_ddl_epoch: Arc::new(AtomicU64::new(0)),
             schema_ddl_gen: Arc::new(AtomicU64::new(0)),
             schema_known_gen: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             schema_snap_lookups: Arc::new(AtomicU64::new(0)),
-            names: Arc::new(RwLock::new(BTreeMap::new())),
-            ops: Arc::new(RwLock::new(BTreeMap::new())),
-            spfresh_indexes: Arc::new(RwLock::new(BTreeMap::new())),
-            spfresh_gens: Arc::new(RwLock::new(BTreeMap::new())),
-            vec_delta_trackers: Arc::new(RwLock::new(BTreeMap::new())),
-            payload_indexes: Arc::new(RwLock::new(BTreeMap::new())),
-            sparse_indexes: Arc::new(RwLock::new(BTreeMap::new())),
-            multivec_indexes: Arc::new(RwLock::new(BTreeMap::new())),
+            names: Arc::new(CowMap::new()),
+            ops: Arc::new(CowMap::new()),
+            spfresh_indexes: Arc::new(CowMap::new()),
+            spfresh_gens: Arc::new(CowMap::new()),
+            vec_delta_trackers: Arc::new(CowMap::new()),
+            payload_indexes: Arc::new(CowMap::new()),
+            sparse_indexes: Arc::new(CowMap::new()),
+            multivec_indexes: Arc::new(CowMap::new()),
             cold_tier: None,
             cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),
             cold_sparse_cache: Arc::new(ColdSparseCache::new(DEFAULT_COLD_CACHE_BYTES)),
@@ -185,7 +295,7 @@ impl TableEngine {
     /// active per-index `MicroBatchFusion` counters.
     pub fn vector_perf_metrics(&self) -> VectorPerfMetricsSnapshot {
         let mut snap = self.vector_perf.snapshot();
-        for cached in self.spfresh_indexes.read().values() {
+        for cached in self.spfresh_indexes.load().values() {
             let ms = cached.microbatch.stats();
             snap.microbatch_fused_batches_total = snap
                 .microbatch_fused_batches_total
@@ -303,7 +413,7 @@ impl TableEngine {
                 .schema_ddl_epoch
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            self.schemas.write().insert(
+            self.schemas.insert(
                 schema.id,
                 CachedTableSchema {
                     schema: arc,
@@ -311,7 +421,7 @@ impl TableEngine {
                     ddl_epoch,
                 },
             );
-            self.names.write().insert(schema.name.clone(), schema.id);
+            self.names.insert(schema.name.clone(), schema.id);
             commit_gen
         };
         self.bridge.after_commit(&ctx, commit_gen)?;
@@ -397,7 +507,7 @@ impl TableEngine {
                     // Bump DDL epoch and clear cached schema before committing deletion so
                     // concurrent readers cannot re-populate a stale cache entry across commit.
                     self.schema_ddl_epoch.fetch_add(1, Ordering::AcqRel);
-                    self.schemas.write().remove(&table_id);
+                    self.schemas.remove(&table_id);
                 }
                 self.commit_write_tx_locked(table_id, &ctx, wtx)?;
                 if is_final_batch {
@@ -406,8 +516,8 @@ impl TableEngine {
                     self.schema_known_gen
                         .fetch_max(commit_gen, Ordering::AcqRel);
                     self.schema_ddl_epoch.fetch_add(1, Ordering::AcqRel);
-                    self.schemas.write().remove(&table_id);
-                    self.names.write().remove(&schema.name);
+                    self.schemas.remove(&table_id);
+                    self.names.remove(&schema.name);
                     break;
                 }
             }
@@ -416,35 +526,33 @@ impl TableEngine {
         }
 
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        self.ops.write().remove(&table_id);
-        self.spfresh_indexes
-            .write()
-            .retain(|&(tid, _), _| tid != table_id);
-        {
-            let mut gens = self.spfresh_gens.write();
-            for (&(tid, _), state) in gens.iter() {
-                if tid == table_id {
-                    state.bump();
+        self.ops.remove(&table_id);
+        self.spfresh_indexes.retain(|&(tid, _), _| tid != table_id);
+        self.spfresh_gens.update_if(
+            |gens| gens.keys().any(|&(tid, _)| tid == table_id),
+            |gens| {
+                for (&(tid, _), state) in gens.iter() {
+                    if tid == table_id {
+                        state.bump();
+                    }
                 }
-            }
-            gens.retain(|&(tid, _), _| tid != table_id);
-        }
-        {
-            let mut trackers = self.vec_delta_trackers.write();
-            for (&(tid, _), tracker) in trackers.iter() {
-                if tid == table_id {
-                    tracker.reset_unknown();
+                gens.retain(|&(tid, _), _| tid != table_id);
+            },
+        );
+        self.vec_delta_trackers.update_if(
+            |trackers| trackers.keys().any(|&(tid, _)| tid == table_id),
+            |trackers| {
+                for (&(tid, _), tracker) in trackers.iter() {
+                    if tid == table_id {
+                        tracker.reset_unknown();
+                    }
                 }
-            }
-            trackers.retain(|&(tid, _), _| tid != table_id);
-        }
-        self.payload_indexes.write().remove(&table_id);
-        self.sparse_indexes
-            .write()
-            .retain(|&(tid, _), _| tid != table_id);
-        self.multivec_indexes
-            .write()
-            .retain(|&(tid, _), _| tid != table_id);
+                trackers.retain(|&(tid, _), _| tid != table_id);
+            },
+        );
+        self.payload_indexes.remove(&table_id);
+        self.sparse_indexes.retain(|&(tid, _), _| tid != table_id);
+        self.multivec_indexes.retain(|&(tid, _), _| tid != table_id);
         self.cold_cache.invalidate_table(table_id);
         self.cold_sparse_cache.invalidate_table(table_id);
         Ok(())
@@ -487,14 +595,20 @@ impl TableEngine {
         let snap_gen = snap.generation();
         let ddl_epoch = self.schema_ddl_epoch.load(Ordering::Acquire);
         let known_gen = self.schema_known_gen.load(Ordering::Acquire);
-        let cached = self.schemas.read().get(&table_id).cloned();
-        if let Some(ref entry) = cached
-            && entry.ddl_epoch == ddl_epoch
-            && snap_gen >= entry.verified_snap_gen
-            && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
-        {
-            return Ok(Arc::clone(&entry.schema));
-        }
+        let cached = {
+            let schemas = self.schemas.load();
+            if let Some(entry) = schemas.get(&table_id) {
+                if entry.ddl_epoch == ddl_epoch
+                    && snap_gen >= entry.verified_snap_gen
+                    && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
+                {
+                    return Ok(Arc::clone(&entry.schema));
+                }
+                Some(entry.clone())
+            } else {
+                None
+            }
+        };
 
         let schema_key = keys::meta_key(table_id, b"schema")?;
         #[cfg(test)]
@@ -505,8 +619,10 @@ impl TableEngine {
             if let Some(entry) = cached
                 && snap_gen >= entry.verified_snap_gen
             {
-                self.schemas.write().remove(&table_id);
-                self.names.write().remove(&entry.schema.name);
+                self.schemas
+                    .remove_if(&table_id, |cur| cur.verified_snap_gen <= snap_gen);
+                self.names
+                    .remove_if(&entry.schema.name, |&cur_id| cur_id == table_id);
             }
             return Err(Error::NotFound);
         };
@@ -515,23 +631,31 @@ impl TableEngine {
         let is_live_epoch = self.schema_ddl_epoch.load(Ordering::Acquire) == ddl_epoch
             && snap_gen >= self.schema_ddl_gen.load(Ordering::Acquire);
         if is_live_epoch {
-            let mut schemas = self.schemas.write();
-            let should_insert = match schemas.get(&table_id) {
-                Some(existing) if existing.ddl_epoch == ddl_epoch => {
-                    snap_gen >= existing.verified_snap_gen
-                }
-                _ => true,
-            };
-            if should_insert {
-                schemas.insert(
-                    table_id,
-                    CachedTableSchema {
-                        schema: Arc::clone(&schema),
-                        verified_snap_gen: snap_gen,
-                        ddl_epoch,
-                    },
-                );
-                self.names.write().insert(schema.name.clone(), table_id);
+            let inserted = self.schemas.update_if(
+                |schemas| {
+                    if self.schema_ddl_epoch.load(Ordering::Acquire) != ddl_epoch {
+                        return false;
+                    }
+                    match schemas.get(&table_id) {
+                        Some(existing) if existing.ddl_epoch == ddl_epoch => {
+                            snap_gen >= existing.verified_snap_gen
+                        }
+                        _ => true,
+                    }
+                },
+                |schemas| {
+                    schemas.insert(
+                        table_id,
+                        CachedTableSchema {
+                            schema: Arc::clone(&schema),
+                            verified_snap_gen: snap_gen,
+                            ddl_epoch,
+                        },
+                    );
+                },
+            );
+            if inserted && self.schema_ddl_epoch.load(Ordering::Acquire) == ddl_epoch {
+                self.names.insert(schema.name.clone(), table_id);
             }
         }
         Ok(schema)
@@ -539,12 +663,12 @@ impl TableEngine {
 
     /// Looks up a table schema by validated `TableName`.
     pub fn get_table_schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
-        let cached_id = self.names.read().get(name.as_str()).copied();
+        let cached_id = self.names.load().get(name.as_str()).copied();
         if let Some(id) = cached_id {
             match self.get_table_schema(id) {
                 Ok(schema) if schema.name == name.as_str() => return Ok(schema),
                 Ok(_) | Err(Error::NotFound) => {
-                    self.names.write().remove(name.as_str());
+                    self.names.remove_if(name.as_str(), |&cur_id| cur_id == id);
                 }
                 Err(err) => return Err(err),
             }
@@ -573,13 +697,8 @@ impl TableEngine {
     }
 
     pub(crate) fn ops_counter(&self, table_id: TableId) -> Arc<AtomicTableOps> {
-        if let Some(existing) = self.ops.read().get(&table_id) {
-            return existing.clone();
-        }
-        let mut map = self.ops.write();
-        map.entry(table_id)
-            .or_insert_with(|| Arc::new(AtomicTableOps::default()))
-            .clone()
+        self.ops
+            .get_or_insert_with(table_id, || Arc::new(AtomicTableOps::default()))
     }
 
     pub(crate) fn record_read(&self, table_id: TableId) {
@@ -599,14 +718,10 @@ impl TableEngine {
         table_id: TableId,
         vidx_id: u32,
     ) -> Arc<vector_search::SpfreshIndexGeneration> {
-        if let Some(existing) = self.spfresh_gens.read().get(&(table_id, vidx_id)) {
-            return Arc::clone(existing);
-        }
-        let mut map = self.spfresh_gens.write();
-        Arc::clone(
-            map.entry((table_id, vidx_id))
-                .or_insert_with(|| Arc::new(vector_search::SpfreshIndexGeneration::default())),
-        )
+        self.spfresh_gens
+            .get_or_insert_with((table_id, vidx_id), || {
+                Arc::new(vector_search::SpfreshIndexGeneration::default())
+            })
     }
 
     pub(crate) fn vec_delta_tracker(
@@ -614,20 +729,16 @@ impl TableEngine {
         table_id: TableId,
         vidx_id: u32,
     ) -> Arc<vector_search::VecDeltaTracker> {
-        if let Some(existing) = self.vec_delta_trackers.read().get(&(table_id, vidx_id)) {
-            return Arc::clone(existing);
-        }
-        let mut map = self.vec_delta_trackers.write();
-        Arc::clone(
-            map.entry((table_id, vidx_id))
-                .or_insert_with(|| Arc::new(vector_search::VecDeltaTracker::new())),
-        )
+        self.vec_delta_trackers
+            .get_or_insert_with((table_id, vidx_id), || {
+                Arc::new(vector_search::VecDeltaTracker::new())
+            })
     }
 
     pub(crate) fn invalidate_spfresh_index(&self, table_id: TableId, vidx_id: u32) {
         let store_gen = self.store.generation().unwrap_or(0);
         self.spfresh_gen_state(table_id, vidx_id).bump_at(store_gen);
-        self.spfresh_indexes.write().remove(&(table_id, vidx_id));
+        self.spfresh_indexes.remove(&(table_id, vidx_id));
         self.cold_cache.invalidate_index(table_id, vidx_id);
     }
 }
@@ -1225,6 +1336,110 @@ mod ops_counter_tests {
         assert_eq!(snap.read_ops_total, threads as u64 * per_thread);
         assert_eq!(snap.write_ops_total, threads as u64 * (per_thread / 2));
         assert_eq!(snap.vector_queries_total, threads as u64 * (per_thread / 5));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cow_registry_tests {
+    use super::*;
+    use contracts::table::{AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput};
+    use std::sync::Barrier;
+    use volume::{Limits, device::Group};
+
+    fn dummy_schema(id: TableId, name: &str) -> TableSchema {
+        TableSchema {
+            id,
+            name: name.into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1000,
+        }
+    }
+
+    #[test]
+    fn cow_registries_preserve_lazy_identity_and_waitfree_read_consistency() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("cow-registries.img");
+        let store = Arc::new(Store::new(
+            Group::create_image(&img, 32 << 20)?,
+            Limits::default(),
+        )?);
+        let engine = TableEngine::new(Arc::clone(&store));
+
+        // Seed 4 tables so DDL reads and writes overlap with lazy registry mutations.
+        for i in 1..=4u64 {
+            engine.create_table(&dummy_schema(TableId(i), &format!("seed-{i}")))?;
+        }
+
+        let threads = 8usize;
+        let barrier = Barrier::new(threads);
+        std::thread::scope(|scope| {
+            for tidx in 0..threads {
+                let eng = engine.clone();
+                let bar = &barrier;
+                scope.spawn(move || -> Result<()> {
+                    bar.wait();
+                    // Concurrent lazy initialization across shared and distinct table/index keys.
+                    for i in 1..=8u64 {
+                        let ops = eng.ops_counter(TableId(i));
+                        ops.read_ops.inc();
+                        let gen_state = eng.spfresh_gen_state(TableId(i), 1);
+                        assert!(gen_state.epoch.load(Ordering::Acquire) >= 1);
+                        let tracker = eng.vec_delta_tracker(TableId(i), 1);
+                        let _ = tracker.snapshot_state();
+                    }
+                    // Concurrent wait-free schema/name lookups alongside DDL create/delete.
+                    let dyn_tid = TableId(100 + tidx as u64);
+                    let dyn_name = TableName::parse(&format!("dyn-{tidx}"))?;
+                    eng.create_table(&dummy_schema(dyn_tid, dyn_name.as_str()))?;
+                    for seed in 1..=4u64 {
+                        let s = eng.get_table_schema(TableId(seed))?;
+                        assert_eq!(s.id, TableId(seed));
+                    }
+                    let got = eng.get_table_schema_by_name(&dyn_name)?;
+                    assert_eq!(got.id, dyn_tid);
+                    eng.delete_table(dyn_tid)?;
+                    assert!(matches!(
+                        eng.get_table_schema(dyn_tid),
+                        Err(Error::NotFound)
+                    ));
+                    Ok(())
+                });
+            }
+        });
+
+        // All 8 concurrent lazy registrations survive without CoW lost updates,
+        // and all threads observed the exact same `Arc<AtomicTableOps>` instance.
+        let ops_map = engine.ops.load();
+        let gens_map = engine.spfresh_gens.load();
+        let trackers_map = engine.vec_delta_trackers.load();
+        for i in 1..=8u64 {
+            let ops = ops_map.get(&TableId(i)).expect("ops entry preserved");
+            assert_eq!(ops.read_ops.get(), threads as u64);
+            assert!(gens_map.contains_key(&(TableId(i), 1)));
+            assert!(trackers_map.contains_key(&(TableId(i), 1)));
+        }
+        // Deleted dynamic tables were cleaned out of registries.
+        for tidx in 0..threads {
+            let dyn_tid = TableId(100 + tidx as u64);
+            assert!(!engine.schemas.load().contains_key(&dyn_tid));
+            assert!(!engine.names.load().contains_key(&format!("dyn-{tidx}")));
+            assert!(!ops_map.contains_key(&dyn_tid));
+        }
         Ok(())
     }
 }

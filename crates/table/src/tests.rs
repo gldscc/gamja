@@ -1146,7 +1146,7 @@ fn pk_pruned_rabitq4_recall_matches_unfiltered_and_caches_segments() -> Result<(
 
         SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
         let vidx_id = keys::deterministic_index_id("vec-idx");
-        assert!(engine.spfresh_indexes.read().is_empty());
+        assert!(engine.spfresh_indexes.load().is_empty());
 
         let vec_metric = crate::engine::codec::to_vector_metric(metric);
         let mut total_hits = 0usize;
@@ -1197,7 +1197,7 @@ fn pk_pruned_rabitq4_recall_matches_unfiltered_and_caches_segments() -> Result<(
             recall >= 0.90,
             "PK-pruned RaBitQ4 {metric:?} recall={recall:.3} expected >= 0.90"
         );
-        assert!(engine.spfresh_indexes.read().contains_key(&(tid, vidx_id)));
+        assert!(engine.spfresh_indexes.load().contains_key(&(tid, vidx_id)));
 
         // Compaction invalidates cached index and advances global_version cleanly
         engine.put_item(&PutItemReq {
@@ -1215,7 +1215,7 @@ fn pk_pruned_rabitq4_recall_matches_unfiltered_and_caches_segments() -> Result<(
             return_values: ReturnValues::None,
         })?;
         SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
-        assert!(!engine.spfresh_indexes.read().contains_key(&(tid, vidx_id)));
+        assert!(!engine.spfresh_indexes.load().contains_key(&(tid, vidx_id)));
     }
     Ok(())
 }
@@ -1480,7 +1480,7 @@ fn spfresh_lire_split_merge_lazy_load_and_ttl_propagation() -> Result<()> {
     assert_eq!(q_res.hits.len(), 5);
     assert_eq!(q_res.probed_lists, 1);
     {
-        let cache = engine.spfresh_indexes.read();
+        let cache = engine.spfresh_indexes.load();
         let cached = cache.get(&(tid, vidx_id)).expect("cached spfresh index");
         assert_eq!(cached.cached_list_count(), 1);
     }
@@ -1853,7 +1853,7 @@ fn one_hop_extent_rerank_zero_vec_list_keys_and_cold_lrc_range_tiering() -> Resu
         1
     );
     {
-        let cache = engine.spfresh_indexes.read();
+        let cache = engine.spfresh_indexes.load();
         let cached = cache.get(&(tid, vidx_id)).expect("cached spfresh index");
         assert_eq!(cached.cached_raw_vecs_bytes(), 0);
     }

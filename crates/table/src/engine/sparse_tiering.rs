@@ -250,7 +250,7 @@ impl TableEngine {
     }
 
     pub(crate) fn invalidate_sparse_index(&self, table_id: TableId, sidx_id: u32) {
-        self.sparse_indexes.write().remove(&(table_id, sidx_id));
+        self.sparse_indexes.remove(&(table_id, sidx_id));
         self.cold_sparse_cache.invalidate_index(table_id, sidx_id);
     }
 }
