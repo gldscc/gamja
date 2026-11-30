@@ -1,28 +1,25 @@
 //! Snapshot-relative projection of acknowledged S3 versions.
 use super::{Pool, describe, entry};
-use crate::blob::{NativeBlob, journal::Frame};
+use crate::{
+    approval::slot_window::{
+        LANES, SlotEntry, SlotWindow, lane_of, record_lane_reader, resolve_lane_cuts,
+    },
+    blob::{NativeBlob, journal::Frame},
+};
 use contracts::shard::{ReadBody, ReadReply};
 use model::{
     DatasetId, Error, MAX_APPLICATION_METADATA_BYTES, ObjectInfo, ObjectPage, ObjectReference,
     Result,
 };
-use std::{
-    cmp::Ordering,
-    io::Write,
-    ops::Range,
-    sync::{Arc, Mutex},
-};
+use std::{cmp::Ordering, io::Write, ops::Range, sync::Arc};
 use volume::{
     Address, Snapshot, Store,
     budget::MemoryLease,
     journal::{
-        Record, SLOTS,
+        Record,
         approval::{Checkpoint, Decision, LaneCheckpoint, Payload},
     },
 };
-
-const LANES: usize = 2;
-const WINDOW: usize = LANES * SLOTS as usize;
 
 struct Installed {
     incarnation: [u8; 16],
@@ -35,25 +32,25 @@ struct Installed {
     _memory: MemoryLease,
 }
 
+impl SlotEntry for Installed {
+    fn incarnation(&self) -> [u8; 16] {
+        self.incarnation
+    }
+
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+}
+
 pub struct View {
     store: Arc<Store>,
-    slots: Mutex<Vec<Option<Arc<Installed>>>>,
-    _memory: MemoryLease,
+    slots: SlotWindow<Arc<Installed>>,
 }
 
 impl View {
     pub fn new(store: Arc<Store>) -> Result<Self> {
-        let memory = store.reserve_memory(WINDOW * size_of::<Option<Arc<Installed>>>())?;
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(WINDOW).map_err(|_| {
-            Error::ResourceExhausted("S3 approval projection allocation failed".into())
-        })?;
-        slots.resize_with(WINDOW, || None);
-        Ok(Self {
-            store,
-            slots: Mutex::new(slots),
-            _memory: memory,
-        })
+        let slots = SlotWindow::new(store.clone(), "S3 approval projection")?;
+        Ok(Self { store, slots })
     }
 
     pub(super) fn belongs_to(&self, pool: &Pool) -> bool {
@@ -66,11 +63,7 @@ impl View {
         record: &Record,
         decision: Decision<'_>,
     ) -> Result<()> {
-        if !payload.belongs_to(&self.store) {
-            return Err(entry::corrupt(
-                "S3 projection received proof from another Store",
-            ));
-        }
+        self.slots.check_payload(&payload)?;
         let (entry, description) = describe(&self.store, &payload, record, &decision)?;
         let bytes = (record.payload_bytes() - entry.body_offset()) as usize;
         let stored = if bytes != 0 {
@@ -88,60 +81,54 @@ impl View {
             stored,
             _memory: description.memory,
         });
-        let slot = payload.lane() * SLOTS as usize + ((record.sequence() - 1) % SLOTS) as usize;
-        let mut slots = self.slots.lock().map_err(|_| poisoned())?;
-        *slots
-            .get_mut(slot)
-            .ok_or_else(|| entry::corrupt("S3 proof lane is outside the projection"))? = Some(row);
-        Ok(())
+        self.slots.insert(&payload, record, row)
     }
 
     pub fn retire(&self, checkpoint: &Checkpoint) -> Result<()> {
-        if !checkpoint.belongs_to(&self.store) {
-            return Err(entry::corrupt("S3 checkpoint belongs to another Store"));
-        }
-        let mut slots = self.slots.lock().map_err(|_| poisoned())?;
-        for (slot, row) in slots.iter_mut().enumerate() {
-            if row.as_ref().is_some_and(|row| {
-                checkpoint.includes(slot / SLOTS as usize, row.incarnation, row.sequence)
-            }) {
-                *row = None;
-            }
-        }
-        Ok(())
+        self.slots.retire(checkpoint)
     }
 
     pub fn has_pending_key(&self, dataset: DatasetId, key: &str) -> Result<bool> {
-        let slots = self.slots.lock().map_err(|_| poisoned())?;
-        Ok(slots
-            .iter()
-            .flatten()
-            .any(|row| row.object.dataset_id == dataset && row.object.key == key))
+        self.slots
+            .any(|row| row.object.dataset_id == dataset && row.object.key == key)
     }
 
     pub fn is_pending_reference(&self, object: &ObjectInfo) -> Result<bool> {
-        let (snapshot, row) = {
-            let slots = self.slots.lock().map_err(|_| poisoned())?;
-            let row = slots
-                .iter()
-                .flatten()
-                .find(|row| {
-                    row.object.dataset_id == object.dataset_id
-                        && row.object.reference == object.reference
-                })
-                .cloned();
-            let snapshot = match &row {
-                Some(_) => Some(self.store.snapshot()?),
-                None => None,
-            };
-            (snapshot, row)
-        };
+        let (snapshot, row) = self.slots.read_slots(
+            || (None, None),
+            |slots| {
+                let row = slots
+                    .iter()
+                    .flatten()
+                    .find(|row| {
+                        row.object.dataset_id == object.dataset_id
+                            && row.object.reference == object.reference
+                    })
+                    .cloned();
+                let snapshot = match &row {
+                    Some(_) => Some(self.store.snapshot()?),
+                    None => None,
+                };
+                Ok((snapshot, row))
+            },
+        )?;
         let Some(row) = row else {
             return Ok(false);
         };
         let snapshot = snapshot
             .ok_or_else(|| Error::Corruption("snapshot missing for pending reference".into()))?;
         Ok(row.sequence > row.reader.sequence(&self.store, &snapshot)?)
+    }
+
+    fn filter_pending(
+        &self,
+        snapshot: &Snapshot,
+        selected: Option<Arc<Installed>>,
+    ) -> Result<Option<Arc<Installed>>> {
+        match selected {
+            Some(row) if row.sequence <= row.reader.sequence(&self.store, snapshot)? => Ok(None),
+            other => Ok(other),
+        }
     }
 
     fn capture(
@@ -153,22 +140,18 @@ impl View {
         if !self.belongs_to(pool) {
             return Err(Error::Conflict("S3 view belongs to another Store".into()));
         }
-        let (snapshot, mut selected) = {
-            let slots = self.slots.lock().map_err(|_| poisoned())?;
-            let snapshot = self.store.snapshot()?;
-            let selected = slots
-                .iter()
-                .flatten()
-                .filter(|row| row.object.dataset_id == dataset && row.object.key == key)
-                .max_by_key(|row| row.order)
-                .cloned();
-            (snapshot, selected)
-        };
-        if let Some(row) = &selected
-            && row.sequence <= row.reader.sequence(&self.store, &snapshot)?
-        {
-            selected = None;
-        }
+        let (snapshot, selected) = self.slots.snapshot_and_read(
+            || None,
+            |slots| {
+                Ok(slots
+                    .iter()
+                    .flatten()
+                    .filter(|row| row.object.dataset_id == dataset && row.object.key == key)
+                    .max_by_key(|row| row.order)
+                    .cloned())
+            },
+        )?;
+        let selected = self.filter_pending(&snapshot, selected)?;
         Ok((snapshot, selected))
     }
 
@@ -248,24 +231,20 @@ impl View {
             .checked_add(length)
             .filter(|&end| end <= object.size)
             .ok_or(Error::InvalidArgument("read range exceeds object"))?;
-        let (snapshot, mut selected) = {
-            let slots = self.slots.lock().map_err(|_| poisoned())?;
-            let snapshot = self.store.snapshot()?;
-            let selected = slots
-                .iter()
-                .flatten()
-                .find(|row| {
-                    row.object.dataset_id == object.dataset_id
-                        && row.object.reference == object.reference
-                })
-                .cloned();
-            (snapshot, selected)
-        };
-        if let Some(row) = &selected
-            && row.sequence <= row.reader.sequence(&self.store, &snapshot)?
-        {
-            selected = None;
-        }
+        let (snapshot, selected) = self.slots.snapshot_and_read(
+            || None,
+            |slots| {
+                Ok(slots
+                    .iter()
+                    .flatten()
+                    .find(|row| {
+                        row.object.dataset_id == object.dataset_id
+                            && row.object.reference == object.reference
+                    })
+                    .cloned())
+            },
+        )?;
+        let selected = self.filter_pending(&snapshot, selected)?;
         if let Some(row) = selected {
             return read_installed(&self.store, &row, &snapshot, offset..end, output);
         }
@@ -284,24 +263,24 @@ impl View {
         if !self.belongs_to(pool) {
             return Err(Error::Conflict("S3 view belongs to another Store".into()));
         }
-        let (snapshot, mut candidates, _memory) = {
-            let slots = self.slots.lock().map_err(|_| poisoned())?;
-            let snapshot = self.store.snapshot()?;
-            let matching = || {
-                slots.iter().enumerate().filter_map(|(slot, row)| {
-                    row.as_ref()
-                        .filter(|row| {
-                            row.object.dataset_id == dataset
-                                && row.object.key.starts_with(prefix)
-                                && after.is_none_or(|cursor| row.object.key.as_str() > cursor)
-                        })
-                        .map(|row| (slot / SLOTS as usize, row))
-                })
-            };
-            let count = matching().count();
-            if count == 0 {
-                (snapshot, Vec::new(), None)
-            } else {
+        let (snapshot, (mut candidates, _memory)) = self.slots.snapshot_and_read(
+            || (Vec::new(), None),
+            |slots| {
+                let matching = || {
+                    slots.iter().enumerate().filter_map(|(slot, row)| {
+                        row.as_ref()
+                            .filter(|row| {
+                                row.object.dataset_id == dataset
+                                    && row.object.key.starts_with(prefix)
+                                    && after.is_none_or(|cursor| row.object.key.as_str() > cursor)
+                            })
+                            .map(|row| (lane_of(slot), row))
+                    })
+                };
+                let count = matching().count();
+                if count == 0 {
+                    return Ok((Vec::new(), None));
+                }
                 let memory = self
                     .store
                     .reserve_memory(count * size_of::<(usize, Arc<Installed>)>() + 128)?;
@@ -312,9 +291,9 @@ impl View {
                 for (lane, row) in matching() {
                     candidates.push((lane, row.clone()));
                 }
-                (snapshot, candidates, Some(memory))
-            }
-        };
+                Ok((candidates, Some(memory)))
+            },
+        )?;
         let cow_page = pool
             .metadata
             .list_objects_at(&snapshot, dataset, prefix, after, limit)?;
@@ -323,17 +302,9 @@ impl View {
         }
         let mut readers = [None; LANES];
         for &(lane, ref row) in &candidates {
-            if readers[lane].is_some_and(|reader| reader != row.reader) {
-                return Err(entry::corrupt("S3 lane checkpoint reader mismatch"));
-            }
-            readers[lane] = Some(row.reader);
+            record_lane_reader(&mut readers, lane, row.reader, "S3")?;
         }
-        let mut cuts = [0u64; LANES];
-        for (cut, reader) in cuts.iter_mut().zip(readers) {
-            if let Some(reader) = reader {
-                *cut = reader.sequence(&self.store, &snapshot)?;
-            }
-        }
+        let cuts = resolve_lane_cuts(&self.store, &snapshot, readers)?;
         candidates.retain(|(lane, row)| row.sequence > cuts[*lane]);
         if candidates.is_empty() {
             return Ok(cow_page);
@@ -459,8 +430,4 @@ fn read_installed(
         },
         output,
     )
-}
-
-fn poisoned() -> Error {
-    Error::OutcomeUnknown("S3 approval projection is fenced".into())
 }

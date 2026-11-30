@@ -9,23 +9,20 @@ use super::{
     },
     store::list_manifests_in_snapshot,
 };
+use crate::approval::slot_window::{
+    LANES, SlotEntry, SlotWindow, lane_of, record_lane_reader, resolve_lane_cuts,
+};
 use contracts::replication::{SegmentId, StripeManifest};
 use model::{Error, Result};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, sync::Arc};
 use volume::{
     Store, Transaction,
     budget::{MemoryLease, WriteCost},
     journal::{
-        Record, SLOTS,
+        Record,
         approval::{Checkpoint, Decision, LaneCheckpoint, Payload},
     },
 };
-
-const LANES: usize = 2;
-const WINDOW: usize = LANES * SLOTS as usize;
 
 pub(crate) fn matches_manifest_decision(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(MANIFEST_MUTATION_MAGIC)
@@ -67,23 +64,28 @@ struct InstalledManifest {
     _memory: MemoryLease,
 }
 
-struct ManifestSlots {
-    slots: Vec<Option<Arc<InstalledManifest>>>,
-    _memory: MemoryLease,
+impl SlotEntry for InstalledManifest {
+    fn incarnation(&self) -> [u8; 16] {
+        self.incarnation
+    }
+
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
 }
 
 /// Lazy-allocated approval read overlay for uncheckpointed `b"RPL1"` `StripeManifest`
 /// decisions. Single-node pools that never commit replicated manifests allocate zero bytes.
 pub struct ManifestView {
     store: Arc<Store>,
-    slots: Mutex<Option<ManifestSlots>>,
+    slots: SlotWindow<Arc<InstalledManifest>>,
 }
 
 impl ManifestView {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
+            slots: SlotWindow::lazy(store.clone(), "stripe manifest projection"),
             store,
-            slots: Mutex::new(None),
         }
     }
 
@@ -172,11 +174,7 @@ impl ManifestView {
         record: &Record,
         decision: Decision<'_>,
     ) -> Result<()> {
-        if !payload.belongs_to(&self.store) {
-            return Err(Error::Corruption(
-                "stripe manifest projection received proof from another Store".into(),
-            ));
-        }
+        self.slots.check_payload(&payload)?;
         let decoded = decode_manifest_record(&self.store, &payload, record, &decision)?;
         let row = Arc::new(InstalledManifest {
             incarnation: payload.incarnation(),
@@ -187,71 +185,26 @@ impl ManifestView {
             manifest: decoded.manifest,
             _memory: decoded.memory,
         });
-        let slot = payload.lane() * SLOTS as usize + ((record.sequence() - 1) % SLOTS) as usize;
-        let mut guard = self.slots.lock().map_err(|_| poisoned())?;
-        let table = match guard.as_mut() {
-            Some(table) => table,
-            None => {
-                let table_mem = self
-                    .store
-                    .reserve_memory(WINDOW * size_of::<Option<Arc<InstalledManifest>>>())?;
-                let mut slots = Vec::new();
-                slots.try_reserve_exact(WINDOW).map_err(|_| {
-                    Error::ResourceExhausted("manifest projection allocation failed".into())
-                })?;
-                slots.resize_with(WINDOW, || None);
-                guard.insert(ManifestSlots {
-                    slots,
-                    _memory: table_mem,
-                })
-            }
-        };
-        *table.slots.get_mut(slot).ok_or_else(|| {
-            Error::Corruption("stripe manifest lane outside projection window".into())
-        })? = Some(row);
-        Ok(())
+        self.slots.insert(&payload, record, row)
     }
 
     pub fn retire(&self, cut: &Checkpoint) -> Result<()> {
-        if !cut.belongs_to(&self.store) {
-            return Err(Error::Conflict(
-                "manifest checkpoint belongs to another Store".into(),
-            ));
-        }
-        let mut guard = self.slots.lock().map_err(|_| poisoned())?;
-        let Some(table) = guard.as_mut() else {
-            return Ok(());
-        };
-        for (slot, row) in table.slots.iter_mut().enumerate() {
-            if row.as_ref().is_some_and(|installed| {
-                cut.includes(
-                    slot / SLOTS as usize,
-                    installed.incarnation,
-                    installed.sequence,
-                )
-            }) {
-                *row = None;
-            }
-        }
-        Ok(())
+        self.slots.retire(cut)
     }
 
     pub fn get(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
         segment.validate()?;
-        let (snapshot, mut selected) = {
-            let guard = self.slots.lock().map_err(|_| poisoned())?;
-            let snapshot = self.store.snapshot()?;
-            let selected = guard.as_ref().and_then(|table| {
-                table
-                    .slots
+        let (snapshot, mut selected) = self.slots.snapshot_and_read(
+            || None,
+            |slots| {
+                Ok(slots
                     .iter()
                     .flatten()
                     .filter(|row| row.segment == segment)
                     .max_by_key(|row| row.order)
-                    .cloned()
-            });
-            (snapshot, selected)
-        };
+                    .cloned())
+            },
+        )?;
         if let Some(row) = &selected
             && row.sequence <= row.reader.sequence(&self.store, &snapshot)?
         {
@@ -323,32 +276,23 @@ impl ManifestView {
     }
 
     fn capture_pending(&self) -> Result<(volume::Snapshot, Vec<Arc<InstalledManifest>>)> {
-        let (snapshot, mut candidates) = {
-            let guard = self.slots.lock().map_err(|_| poisoned())?;
-            let snapshot = self.store.snapshot()?;
+        let (snapshot, mut candidates) = self.slots.snapshot_and_read(Vec::new, |slots| {
             let mut candidates = Vec::new();
-            if let Some(table) = guard.as_ref() {
-                for (slot, row) in table.slots.iter().enumerate() {
-                    if let Some(installed) = row.as_ref() {
-                        candidates.push((slot / SLOTS as usize, installed.clone()));
-                    }
+            for (slot, row) in slots.iter().enumerate() {
+                if let Some(installed) = row.as_ref() {
+                    candidates.push((lane_of(slot), installed.clone()));
                 }
             }
-            (snapshot, candidates)
-        };
+            Ok(candidates)
+        })?;
         if candidates.is_empty() {
             return Ok((snapshot, Vec::new()));
         }
         let mut readers = [None; LANES];
         for &(lane, ref row) in &candidates {
-            readers[lane] = Some(row.reader);
+            record_lane_reader(&mut readers, lane, row.reader, "stripe manifest")?;
         }
-        let mut cuts = [0u64; LANES];
-        for (cut, reader) in cuts.iter_mut().zip(readers) {
-            if let Some(reader) = reader {
-                *cut = reader.sequence(&self.store, &snapshot)?;
-            }
-        }
+        let cuts = resolve_lane_cuts(&self.store, &snapshot, readers)?;
         candidates.retain(|(lane, row)| row.sequence > cuts[*lane]);
         candidates.sort_by_key(|(_, row)| row.order);
         let mut latest = BTreeMap::<SegmentId, Arc<InstalledManifest>>::new();
@@ -466,8 +410,4 @@ fn decode_manifest_record(
         raw,
         memory,
     })
-}
-
-fn poisoned() -> Error {
-    Error::OutcomeUnknown("stripe manifest projection is fenced".into())
 }
