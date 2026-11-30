@@ -9,6 +9,7 @@ mod control_ops;
 pub mod control_shield;
 mod control_tables;
 pub mod gateway;
+pub mod gateway_defaults;
 pub mod metrics;
 pub mod pki;
 pub mod replication;
@@ -43,6 +44,14 @@ pub use gateway::{
     capture_error, remaining_drain, run_async_gateway, run_async_gateway_with_exit,
     run_daemon_main, run_gateway_cli, run_sync_gateway, shutdown_bootstrap_and_metrics,
     shutdown_bootstrap_and_metrics_async, start_gateway_metrics, wait_shutdown_signal,
+};
+pub use gateway_defaults::{
+    DEFAULT_CONFIG_BYTES, DEFAULT_METRICS_PORT, EnvReader, default_agent_wait_secs,
+    default_connections, default_drain_secs, default_metrics_bind, default_nfs_host,
+    default_nfs_port, default_public_origin, default_spool_bytes, default_stream_bytes,
+    default_stream_count, default_timeout_secs, default_true, default_workers, loopback_addr,
+    parse_bool_env, read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
+    validate_distinct_metrics_port,
 };
 pub use metrics::{
     MAX_METRICS_REPLY_BYTES, MetricsServerHandle, MetricsSnapshot, MetricsSource,

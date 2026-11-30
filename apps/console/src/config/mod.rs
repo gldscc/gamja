@@ -14,10 +14,12 @@ pub use types::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
-    io::Read,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+};
+use transport::{
+    DEFAULT_CONFIG_BYTES, read_bounded_utf8_config, resolve_relative_path,
+    validate_distinct_metrics_port,
 };
 use types::{
     default_agent_wait_secs, default_bind, default_drain_secs, default_history_samples,
@@ -25,8 +27,6 @@ use types::{
     default_max_upload_sessions, default_metrics_bind, default_nfs_host, default_nfs_port,
     default_public_origin, default_upload_ttl_secs, default_upload_work_dir,
 };
-
-const MAX_CONFIG_BYTES: usize = 128 * 1024;
 
 /// Top-level configuration for stateless `gamja-console`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -127,27 +127,18 @@ impl Default for ConsoleConfig {
 
 impl ConsoleConfig {
     pub fn read(path: &Path) -> Result<Self> {
-        let mut raw = Vec::new();
-        File::open(path)?
-            .take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_CONFIG_BYTES {
-            return Err(Error::InvalidArgument(
-                "gamja-console config exceeds 128 KiB",
-            ));
-        }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| Error::InvalidArgument("gamja-console config must be UTF-8"))?;
-        let mut cfg: Self = toml::from_str(text)
+        let text = read_bounded_utf8_config(
+            path,
+            DEFAULT_CONFIG_BYTES,
+            "gamja-console config exceeds 128 KiB",
+            "gamja-console config must be UTF-8",
+        )?;
+        let mut cfg: Self = toml::from_str(&text)
             .map_err(|_| Error::InvalidArgument("invalid gamja-console TOML config"))?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
-        if !cfg.upload_work_directory.is_absolute() {
-            cfg.upload_work_directory = base.join(&cfg.upload_work_directory);
-        }
+        resolve_relative_path(base, &mut cfg.upload_work_directory);
         for mapping in &mut cfg.auth.mapping_files {
-            if !mapping.is_absolute() {
-                *mapping = base.join(&*mapping);
-            }
+            resolve_relative_path(base, mapping);
         }
         cfg.apply_env_with(|k| std::env::var(k).ok())?;
         cfg.validate()?;
@@ -188,18 +179,11 @@ impl ConsoleConfig {
                 "invalid gamja-console resource or sampling bounds",
             ));
         }
-        if let Some(metrics) = self.metrics_bind
-            && metrics.port() != 0
-            && self.bind.port() != 0
-            && metrics.port() == self.bind.port()
-            && (metrics.ip() == self.bind.ip()
-                || metrics.ip().is_unspecified()
-                || self.bind.ip().is_unspecified())
-        {
-            return Err(Error::InvalidArgument(
-                "console bind and metrics_bind cannot share a port",
-            ));
-        }
+        validate_distinct_metrics_port(
+            self.bind,
+            self.metrics_bind,
+            "console bind and metrics_bind cannot share a port",
+        )?;
         if self.bootstrap.is_some() {
             let _ = self.build_bootstrap_config()?;
         }

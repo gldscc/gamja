@@ -92,12 +92,24 @@ pub fn extract_global_flags(args: &[OsString]) -> Result<(GlobalFlags, Vec<OsStr
         }
     }
     if flags.output.is_none()
-        && let Ok(raw) = std::env::var("GAMJA_OUTPUT")
-        && !raw.trim().is_empty()
+        && let Some(raw) = env_non_empty("GAMJA_OUTPUT")
     {
         flags.output = Some(OutputFormat::parse(&raw)?);
     }
     Ok((flags, rest))
+}
+
+/// Read a trimmed non-empty environment variable value.
+pub fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Serialize `value` as pretty-printed JSON, mapping serialization errors to [`Error::Backend`].
+pub fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string_pretty(value).map_err(|e| Error::Backend(Box::new(e)))
 }
 
 pub fn print_output<T: Serialize>(format: OutputFormat, value: &T) -> Result<()> {
@@ -121,9 +133,7 @@ pub fn print_json_bytes(format: OutputFormat, raw: &[u8], invalid_msg: &'static 
 
 pub fn render_value(format: OutputFormat, value: &Value) -> Result<String> {
     match format {
-        OutputFormat::Json => {
-            serde_json::to_string_pretty(value).map_err(|e| Error::Backend(Box::new(e)))
-        }
+        OutputFormat::Json => to_pretty_json(value),
         OutputFormat::Yaml => Ok(render_yaml(value)),
         OutputFormat::Table => Ok(render_table(value)),
     }

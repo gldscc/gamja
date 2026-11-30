@@ -3,13 +3,13 @@
 use crate::{
     ArgCursor,
     http_client::{console_login, http_post_json, http_request, origin_of},
+    output::env_non_empty,
 };
 use model::{Error, Result};
 use pool::{blob::NativeBlob, branch::BranchStore, projection::ProjectionStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    env,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -396,11 +396,4 @@ pub(crate) fn encode_query_component(raw: &str) -> String {
         }
     }
     out
-}
-
-fn env_non_empty(key: &str) -> Option<String> {
-    env::var(key)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
 }

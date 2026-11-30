@@ -1,10 +1,9 @@
-use super::helpers::default_true;
 use crate::block::ColdSettings;
 use model::{Error, Result};
 use placement::{MediaClass, TierRole};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-use transport::pki::DEFAULT_RENEW_BEFORE_SECS;
+use transport::{default_true, pki::DEFAULT_RENEW_BEFORE_SECS};
 use zeroize::Zeroizing;
 
 const fn default_small_threshold() -> usize {

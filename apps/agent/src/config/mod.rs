@@ -17,36 +17,26 @@ pub use zero_knob::{
 };
 
 use contracts::replication::ReplicaId;
-use helpers::{
-    MAX_CONFIG_BYTES, default_true, read_pem_file, read_token_file, resolve, valid_domain_id,
-};
+use helpers::{MAX_CONFIG_BYTES, read_pem_file, read_token_file, resolve, valid_domain_id};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::Read,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
-use transport::{BootstrapConfig, BootstrapMode};
+use transport::{
+    BootstrapConfig, BootstrapMode, default_drain_secs, default_metrics_bind, default_true,
+    default_workers, loopback_addr, read_bounded_utf8_config, validate_distinct_metrics_port,
+};
 use zeroize::Zeroizing;
 
 pub(super) fn default_node_id() -> String {
     "gamja-agent".to_owned()
 }
-pub(super) fn default_rpc_bind() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 7000))
-}
-pub(super) fn default_metrics_bind() -> Option<SocketAddr> {
-    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9090)))
-}
-pub(super) const fn default_workers() -> usize {
-    4
-}
-pub(super) const fn default_drain_secs() -> u64 {
-    30
+pub(super) const fn default_rpc_bind() -> SocketAddr {
+    loopback_addr(7000)
 }
 pub(super) const fn default_heartbeat_ms() -> u64 {
     5_000
@@ -121,16 +111,13 @@ pub struct AgentConfig {
 impl AgentConfig {
     /// Load TOML config from `path`, resolve relative paths, apply env overrides, and validate.
     pub fn read(path: &Path) -> Result<Self> {
-        let mut raw = Vec::new();
-        File::open(path)?
-            .take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_CONFIG_BYTES {
-            return Err(Error::InvalidArgument("agent config exceeds 256 KiB"));
-        }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| Error::InvalidArgument("agent config must be valid UTF-8"))?;
-        let mut cfg: Self = toml::from_str(text)
+        let text = read_bounded_utf8_config(
+            path,
+            MAX_CONFIG_BYTES,
+            "agent config exceeds 256 KiB",
+            "agent config must be valid UTF-8",
+        )?;
+        let mut cfg: Self = toml::from_str(&text)
             .map_err(|_| Error::InvalidArgument("invalid gamja-agent TOML configuration"))?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         cfg.resolve_paths(base);
@@ -322,18 +309,11 @@ impl AgentConfig {
         if let Some(repl) = &self.replication {
             repl.validate(&self.node_id, &self.rack, self.has_tls(), &self.devices)?;
         }
-        if let Some(metrics_bind) = self.metrics_bind
-            && metrics_bind.port() != 0
-            && self.rpc_bind.port() != 0
-            && metrics_bind.port() == self.rpc_bind.port()
-            && (metrics_bind.ip() == self.rpc_bind.ip()
-                || metrics_bind.ip().is_unspecified()
-                || self.rpc_bind.ip().is_unspecified())
-        {
-            return Err(Error::InvalidArgument(
-                "rpc_bind and metrics_bind cannot share a port",
-            ));
-        }
+        validate_distinct_metrics_port(
+            self.rpc_bind,
+            self.metrics_bind,
+            "rpc_bind and metrics_bind cannot share a port",
+        )?;
         if self.join_candidates.len() > 32
             || self.join_candidates.iter().collect::<BTreeSet<_>>().len()
                 != self.join_candidates.len()

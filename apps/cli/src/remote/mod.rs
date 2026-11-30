@@ -12,7 +12,7 @@ use crate::{
     ArgCursor,
     context::ContextsFile,
     decode_hex, encode_hex,
-    output::{OutputFormat, print_json_str, print_output},
+    output::{OutputFormat, env_non_empty, print_json_str, print_output},
     read_tls_dir, text,
 };
 use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
@@ -24,7 +24,6 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
-    env,
     ffi::OsString,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -225,13 +224,6 @@ impl ConnectionFlags {
             AgentClient::with_config(ClientConfig::new(addr, tok))
         }
     }
-}
-
-fn env_non_empty(key: &str) -> Option<String> {
-    env::var(key)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
 }
 
 pub fn run(command: &str, args: &[OsString]) -> Result<()> {

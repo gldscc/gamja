@@ -4,62 +4,34 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::Read,
-    net::{Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
-use transport::BootstrapConfig;
+use transport::{
+    BootstrapConfig, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_connections,
+    default_drain_secs, default_metrics_bind, default_spool_bytes, default_stream_bytes,
+    default_stream_count, default_timeout_secs, default_true, default_workers, loopback_addr,
+    read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
+    validate_distinct_metrics_port,
+};
 
-const MAX_CONFIG_BYTES: usize = 128 * 1024;
-
-fn default_bind() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 9000))
-}
-fn default_metrics_bind() -> Option<SocketAddr> {
-    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9090)))
+const fn default_bind() -> SocketAddr {
+    loopback_addr(9000)
 }
 fn default_work_dir() -> PathBuf {
     std::env::temp_dir().join("gamja-gw-s3-spool")
 }
-const fn default_connections() -> usize {
-    64
-}
 const fn default_active_requests() -> usize {
     16
 }
-const fn default_workers() -> usize {
-    4
-}
-const fn default_stream_bytes() -> usize {
-    64 * 1024
-}
-const fn default_stream_count() -> usize {
-    2
-}
 const fn default_object_bytes() -> u64 {
     5 * 1024 * 1024 * 1024
-}
-const fn default_spool_bytes() -> u64 {
-    16 * 1024 * 1024 * 1024
-}
-const fn default_timeout_secs() -> u64 {
-    30
-}
-const fn default_drain_secs() -> u64 {
-    30
 }
 const fn default_multipart_uploads() -> usize {
     1024
 }
 const fn default_multipart_ttl_secs() -> u64 {
     3600
-}
-const fn default_agent_wait_secs() -> u64 {
-    30
-}
-const fn default_true() -> bool {
-    true
 }
 
 /// Optional static SigV4 credential for direct/dev setups (in addition to `auth::Authority`).
@@ -166,21 +138,16 @@ impl Default for S3GatewayConfig {
 
 impl S3GatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
-        let mut raw = Vec::new();
-        File::open(path)?
-            .take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_CONFIG_BYTES {
-            return Err(Error::InvalidArgument("gamja-gw-s3 config exceeds 128 KiB"));
-        }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| Error::InvalidArgument("gamja-gw-s3 config must be UTF-8"))?;
-        let mut cfg: Self = toml::from_str(text)
+        let text = read_bounded_utf8_config(
+            path,
+            DEFAULT_CONFIG_BYTES,
+            "gamja-gw-s3 config exceeds 128 KiB",
+            "gamja-gw-s3 config must be UTF-8",
+        )?;
+        let mut cfg: Self = toml::from_str(&text)
             .map_err(|_| Error::InvalidArgument("invalid gamja-gw-s3 TOML config"))?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
-        if !cfg.work_directory.is_absolute() {
-            cfg.work_directory = base.join(&cfg.work_directory);
-        }
+        resolve_relative_path(base, &mut cfg.work_directory);
         cfg.apply_env_with(|k| std::env::var(k).ok())?;
         cfg.validate()?;
         Ok(cfg)
@@ -198,89 +165,40 @@ impl S3GatewayConfig {
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        if let Some(v) = non_empty(&get, "GAMJA_S3_BIND") {
-            self.bind = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_S3_BIND"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_METRICS_BIND") {
-            if matches!(v.as_str(), "off" | "none" | "disabled") {
-                self.metrics_bind = None;
-            } else {
-                self.metrics_bind = Some(
-                    v.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND"))?,
-                );
-            }
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_S3_WORK_DIR") {
-            self.work_directory = PathBuf::from(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_PUBLIC_ORIGIN") {
-            self.auth.public_origin = v;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_ALLOW_INSECURE_LOOPBACK") {
-            self.auth.allow_insecure_loopback = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_IPS") {
-            self.auth.trusted_proxy_ips = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    s.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS"))
-                })
-                .collect::<Result<_>>()?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_CIDRS") {
-            self.auth.trusted_proxy_cidrs = v
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_S3_MAX_CONNECTIONS") {
-            self.max_connections = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_S3_MAX_CONNECTIONS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_S3_BUCKETS") {
-            for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let (name, ds) = entry.split_once('=').ok_or(Error::InvalidArgument(
-                    "GAMJA_S3_BUCKETS entries must be <name>=<dataset_id>",
-                ))?;
-                let id = ds
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| Error::InvalidArgument("invalid bucket dataset id"))?;
-                self.buckets.insert(name.trim().to_owned(), id);
-            }
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_DRAIN_TIMEOUT_SECS") {
-            self.drain_timeout_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_DRAIN_TIMEOUT_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_AGENT_WAIT_SECS") {
-            self.agent_wait_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT_WAIT_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_S3_USE_IDENTITY") {
-            self.use_identity_authority = parse_bool(&v)?;
-        }
+        let env = EnvReader::new(get);
+        env.set_parsed("GAMJA_S3_BIND", &mut self.bind, "invalid GAMJA_S3_BIND")?;
+        env.set_metrics_bind(&mut self.metrics_bind)?;
+        env.set_path("GAMJA_S3_WORK_DIR", &mut self.work_directory);
+        env.apply_origin_security_env(
+            &["GAMJA_PUBLIC_ORIGIN"],
+            &mut self.auth.public_origin,
+            &mut self.auth.allow_insecure_loopback,
+            &mut self.auth.trusted_proxy_ips,
+            &mut self.auth.trusted_proxy_cidrs,
+        )?;
+        env.set_parsed(
+            "GAMJA_S3_MAX_CONNECTIONS",
+            &mut self.max_connections,
+            "invalid GAMJA_S3_MAX_CONNECTIONS",
+        )?;
+        env.insert_u64_map(
+            "GAMJA_S3_BUCKETS",
+            &mut self.buckets,
+            "GAMJA_S3_BUCKETS entries must be <name>=<dataset_id>",
+            "invalid bucket dataset id",
+        )?;
+        env.apply_drain_and_agent_wait(
+            &mut self.drain_timeout_seconds,
+            &mut self.agent_wait_seconds,
+        )?;
+        env.set_bool("GAMJA_S3_USE_IDENTITY", &mut self.use_identity_authority)?;
         if let (Some(ak), Some(sk)) = (
-            non_empty(&get, "GAMJA_S3_ACCESS_KEY"),
-            non_empty(&get, "GAMJA_S3_SECRET_KEY"),
+            env.get("GAMJA_S3_ACCESS_KEY"),
+            env.get("GAMJA_S3_SECRET_KEY"),
         ) {
-            let buckets = non_empty(&get, "GAMJA_S3_STATIC_BUCKETS")
-                .map(|b| {
-                    b.split(',')
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
+            let buckets = env
+                .get("GAMJA_S3_STATIC_BUCKETS")
+                .map(|b| split_csv_entries(&b))
                 .unwrap_or_default();
             self.static_credentials.push(StaticCredential {
                 access_key: ak,
@@ -290,12 +208,7 @@ impl S3GatewayConfig {
                 write: true,
             });
         }
-        if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
-        {
-            let boot = BootstrapConfig::from_env_with(&get)?;
-            self.bootstrap = Some(BootstrapSettings::from(boot));
-        }
-        Ok(())
+        env.apply_bootstrap_settings(&mut self.bootstrap)
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
@@ -336,36 +249,15 @@ impl S3GatewayConfig {
                 "invalid gamja-gw-s3 resource limits",
             ));
         }
-        if let Some(metrics) = self.metrics_bind
-            && metrics.port() != 0
-            && self.bind.port() != 0
-            && metrics.port() == self.bind.port()
-            && (metrics.ip() == self.bind.ip()
-                || metrics.ip().is_unspecified()
-                || self.bind.ip().is_unspecified())
-        {
-            return Err(Error::InvalidArgument(
-                "S3 bind and metrics_bind cannot share a port",
-            ));
-        }
+        validate_distinct_metrics_port(
+            self.bind,
+            self.metrics_bind,
+            "S3 bind and metrics_bind cannot share a port",
+        )?;
         if self.bootstrap.is_some() {
             let _ = self.build_bootstrap_config()?;
         }
         Ok(())
-    }
-}
-
-fn non_empty(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-fn parse_bool(raw: &str) -> Result<bool> {
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(Error::InvalidArgument("invalid boolean env value")),
     }
 }
 
