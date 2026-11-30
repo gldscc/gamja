@@ -1,6 +1,6 @@
 //! Resource policies and external-claim mappings, not a local users/groups/roles directory.
 use crate::identity::Identity;
-use model::{Error, Result};
+use model::{Error, Result, pattern::glob_match};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -140,8 +140,8 @@ impl Policy {
             if s.action
                 .slice()
                 .iter()
-                .any(|a| glob(&a.to_ascii_lowercase(), &action.to_ascii_lowercase()))
-                && s.resource.slice().iter().any(|r| glob(r, resource))
+                .any(|a| glob_match(&a.to_ascii_lowercase(), &action.to_ascii_lowercase()))
+                && s.resource.slice().iter().any(|r| glob_match(r, resource))
             {
                 if s.effect == Effect::Deny {
                     return false;
@@ -166,7 +166,7 @@ impl Policy {
                 && s.action
                     .slice()
                     .iter()
-                    .any(|a| glob(&a.to_ascii_lowercase(), "s3:getobject"))
+                    .any(|a| glob_match(&a.to_ascii_lowercase(), "s3:getobject"))
                 && s.resource.slice().iter().any(|r| {
                     if !r.is_empty() && r.bytes().all(|b| b == b'*') {
                         return true;
@@ -181,35 +181,6 @@ impl Policy {
                 })
         })
     }
-}
-fn glob(pattern: &str, text: &str) -> bool {
-    let (mut p, mut t, mut star, mut checkpoint) = (0, 0, None, 0);
-    while let Some(tc) = text[t..].chars().next() {
-        let pc = pattern[p..].chars().next();
-        if let Some(ch) = pc
-            && (ch == '?' || ch == tc)
-        {
-            p += ch.len_utf8();
-            t += tc.len_utf8();
-        } else if pc == Some('*') {
-            star = Some(p);
-            p += 1;
-            checkpoint = t;
-        } else if let Some(position) = star {
-            let Some(skip) = text[checkpoint..].chars().next() else {
-                return false;
-            };
-            checkpoint += skip.len_utf8();
-            t = checkpoint;
-            p = position + 1;
-        } else {
-            return false;
-        }
-    }
-    while pattern[p..].starts_with('*') {
-        p += 1;
-    }
-    p == pattern.len()
 }
 
 #[cfg(test)]

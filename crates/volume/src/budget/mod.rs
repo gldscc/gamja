@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use model::CachePadded;
+use model::{CachePadded, MutexExt};
 
 use crate::{Error, PAGE_BYTES, Result};
 
@@ -260,11 +260,7 @@ impl Budget {
     }
 
     pub(crate) fn register_reclaimer(&self, reclaimer: Weak<dyn Reclaimer>) {
-        let mut reclaimers = self
-            .state
-            .reclaimers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut reclaimers = self.state.reclaimers.lock_or_recover();
         reclaimers.retain(|existing| existing.strong_count() > 0);
         reclaimers.push(reclaimer);
     }
@@ -399,11 +395,7 @@ impl Budget {
     }
 
     fn reserve_slow_general(&self, bytes: usize) -> Result<Lease> {
-        let _reclaim_guard = self
-            .state
-            .reclaim_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _reclaim_guard = self.state.reclaim_lock.lock_or_recover();
         let mut round = 0usize;
         let mut reclaim_stalled = false;
         loop {
@@ -461,11 +453,7 @@ impl Budget {
 
     fn reclaim_cache(&self, deficit_bytes: usize) -> usize {
         let active: Vec<Arc<dyn Reclaimer>> = {
-            let mut reclaimers = self
-                .state
-                .reclaimers
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut reclaimers = self.state.reclaimers.lock_or_recover();
             let mut live = Vec::with_capacity(reclaimers.len());
             reclaimers.retain(|weak| match weak.upgrade() {
                 Some(reclaimer) => {

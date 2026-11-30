@@ -7,7 +7,7 @@ use crate::{
         DeviceOpRequest, MAX_AGENT_REASON_BYTES, NodeStateRequest, OnlineGcRequest,
         PromoteTermRequest, SealSegmentRequest, StepDownRequest,
     },
-    replication::{ReplicaGroupId, ReplicaId, encode_hex, valid_domain_id},
+    replication::{ReplicaGroupId, ReplicaId, valid_domain_id},
 };
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -237,7 +237,7 @@ impl AdminOpKind {
                 .node_hint
                 .clone()
                 .unwrap_or_else(|| format!("role:{}", spec.role.as_str())),
-            Self::RevokeJoinToken { token_id } => encode_hex(token_id),
+            Self::RevokeJoinToken { token_id } => model::hex::encode(token_id),
             Self::SetNodeState { target_node_id, .. }
             | Self::TriggerOnlineGc { target_node_id, .. }
             | Self::TriggerReconcile { target_node_id }

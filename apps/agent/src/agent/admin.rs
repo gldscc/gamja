@@ -10,7 +10,7 @@ use contracts::{
     },
     replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
 };
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -49,11 +49,11 @@ pub struct AgentAdminService {
 
 impl AgentAdminService {
     pub(super) fn set_rpc_addr(&self, addr: String) {
-        *self.rpc_addr.write().unwrap_or_else(|e| e.into_inner()) = addr;
+        *self.rpc_addr.write_or_recover() = addr;
     }
 
     pub(super) fn set_metrics_addr(&self, addr: Option<String>) {
-        *self.metrics_addr.write().unwrap_or_else(|e| e.into_inner()) = addr;
+        *self.metrics_addr.write_or_recover() = addr;
     }
 
     pub(super) fn node_id(&self) -> &str {
@@ -65,11 +65,11 @@ impl AgentAdminService {
     }
 
     pub fn current_node_state(&self) -> NodeState {
-        *self.node_state.read().unwrap_or_else(|e| e.into_inner())
+        *self.node_state.read_or_recover()
     }
 
     pub fn set_state_local(&self, state: NodeState) {
-        *self.node_state.write().unwrap_or_else(|e| e.into_inner()) = state;
+        *self.node_state.write_or_recover() = state;
         self.wake_heartbeat();
     }
 
@@ -77,7 +77,7 @@ impl AgentAdminService {
         if self.store.is_fenced() && desired != NodeState::Fenced {
             return;
         }
-        let mut guard = self.node_state.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.node_state.write_or_recover();
         if *guard != desired {
             *guard = desired;
         }
@@ -241,16 +241,8 @@ impl AgentAdminService {
                 write_waiters: activity.write_waiters,
                 draining: activity.draining || node_state == NodeState::Draining,
             },
-            rpc_addr: self
-                .rpc_addr
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            metrics_addr: self
-                .metrics_addr
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            rpc_addr: self.rpc_addr.read_or_recover().clone(),
+            metrics_addr: self.metrics_addr.read_or_recover().clone(),
             in_flight_maintenance: self.maintenance.snapshot(),
         };
         let io = IoTelemetryCounters {
@@ -327,7 +319,7 @@ impl AgentAdmin for AgentAdminService {
             .ok_or(Error::InvalidArgument("replication is not configured"))?;
         let reply = repl.promote_term(request)?;
         if !self.store.is_fenced() && self.current_node_state() == NodeState::Fenced {
-            *self.node_state.write().unwrap_or_else(|e| e.into_inner()) = NodeState::Active;
+            *self.node_state.write_or_recover() = NodeState::Active;
         }
         self.wake_heartbeat();
         Ok(reply)

@@ -1,8 +1,12 @@
 use super::{
     SIGV4_ALGORITHM, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD,
-    crypto::{constant_time_eq_32, hex_decode_32, hex_encode_lower, hex_nibble, sha256_hex},
+    crypto::{hex_decode_32, sha256_hex},
 };
 use http::HeaderMap;
+use model::{
+    crypto::ct_eq_32,
+    hex::{encode as hex_encode_lower, nibble as hex_nibble},
+};
 use sha2::{Digest, Sha256};
 
 pub(super) struct ParsedAuth<'a> {
@@ -109,7 +113,7 @@ pub(super) fn verify_payload_hash(headers: &HeaderMap, body: &[u8]) -> Result<St
                 )
             })?;
             let actual: [u8; 32] = Sha256::digest(body).into();
-            if !constant_time_eq_32(&supplied_bytes, &actual) {
+            if !ct_eq_32(&supplied_bytes, &actual) {
                 return Err(SigV4Error::new(
                     SigV4ErrorKind::PayloadDigestMismatch,
                     "x-amz-content-sha256 payload digest mismatch",

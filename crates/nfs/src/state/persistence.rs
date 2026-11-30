@@ -60,7 +60,7 @@ impl Persistence {
         Self {
             backend: Backend::Native {
                 store,
-                prefix: format!("nfs/v1/{}/", hex(&export)),
+                prefix: format!("nfs/v1/{}/", model::hex::encode(&export)),
             },
             revision: RefCell::new(None),
         }
@@ -76,7 +76,10 @@ impl Persistence {
             (Backend::Native { store, prefix }, Some(raw)) if raw.starts_with(b"GAMJAP01") => {
                 let (digest, length) = pointer(raw)?;
                 let bytes = store
-                    .load(&format!("{prefix}recovery-values/{}", hex(&digest)))
+                    .load(&format!(
+                        "{prefix}recovery-values/{}",
+                        model::hex::encode(&digest)
+                    ))
                     .map_err(error)?
                     .ok_or(NfsError(SERVERFAULT))?;
                 if bytes.len() != length || blake3::hash(&bytes).as_bytes() != &digest {
@@ -109,7 +112,7 @@ impl Persistence {
             Backend::Native { store, prefix } => {
                 let raw = if bytes.len() > MAX_ATOMIC_STATE_BYTES {
                     let digest = *blake3::hash(bytes).as_bytes();
-                    let key = format!("{prefix}recovery-values/{}", hex(&digest));
+                    let key = format!("{prefix}recovery-values/{}", model::hex::encode(&digest));
                     if let Some(existing) = store.load(&key).map_err(error)? {
                         if existing != bytes {
                             return Err(NfsError(SERVERFAULT));
@@ -155,23 +158,25 @@ impl Persistence {
             }
             return Ok(());
         }
+        let key_suffix = model::hex::encode(&id);
         match &self.backend {
             Backend::File { path, .. } => {
-                write_file(&path.join(format!("handoff-{}", hex(&id))), bytes)
+                write_file(&path.join(format!("handoff-{key_suffix}")), bytes)
             }
             Backend::Native { store, prefix } => store
-                .save(&format!("{prefix}handoff/{}", hex(&id)), bytes)
+                .save(&format!("{prefix}handoff/{key_suffix}"), bytes)
                 .map_err(error),
         }
     }
     pub fn load_handoff(&self, id: [u8; 16]) -> Result<Option<StateValue>> {
+        let key_suffix = model::hex::encode(&id);
         match &self.backend {
             Backend::File { path, .. } => {
-                read_file(&path.join(format!("handoff-{}", hex(&id))), MAX_STATE_BYTES)
+                read_file(&path.join(format!("handoff-{key_suffix}")), MAX_STATE_BYTES)
             }
             Backend::Native { store, prefix } => {
                 let result = store
-                    .load(&format!("{prefix}handoff/{}", hex(&id)))
+                    .load(&format!("{prefix}handoff/{key_suffix}"))
                     .map_err(error)?;
                 if result
                     .as_ref()
@@ -184,9 +189,10 @@ impl Persistence {
         }
     }
     pub fn remove_handoff(&self, id: [u8; 16]) -> Result<()> {
+        let key_suffix = model::hex::encode(&id);
         match &self.backend {
             Backend::File { path, .. } => {
-                let file = path.join(format!("handoff-{}", hex(&id)));
+                let file = path.join(format!("handoff-{key_suffix}"));
                 match fs::remove_file(&file) {
                     Ok(()) => sync_parent(&file),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -194,7 +200,7 @@ impl Persistence {
                 }
             }
             Backend::Native { store, prefix } => store
-                .remove(&format!("{prefix}handoff/{}", hex(&id)))
+                .remove(&format!("{prefix}handoff/{key_suffix}"))
                 .map_err(error),
         }
     }
@@ -239,7 +245,7 @@ fn read_file(path: &Path, max: usize) -> Result<Option<StateValue>> {
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|_| NfsError(SERVERFAULT))?;
-    let temp = path.with_extension(format!("{}.tmp", hex(&nonce)));
+    let temp = path.with_extension(format!("{}.tmp", model::hex::encode(&nonce)));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -262,9 +268,6 @@ fn sync_parent(path: &Path) -> Result<()> {
     )?
     .sync_all()?;
     Ok(())
-}
-pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 pub(super) fn error(error: model::Error) -> NfsError {
     NfsError(match error {

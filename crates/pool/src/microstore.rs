@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::Pool;
-use model::{CachePadded, DatasetId, Error, Result};
+use model::{CachePadded, DatasetId, Error, Result, RwLockExt};
 use placement::MediaClass;
 use std::{
     collections::BTreeSet,
@@ -170,7 +170,7 @@ impl MicroStoreRouter {
 
     /// Snapshot of all currently mounted [`MicroStoreShard`]s.
     pub fn shards(&self) -> Arc<Vec<Arc<MicroStoreShard>>> {
-        Arc::clone(&self.shards.read().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(&self.shards.read_or_recover())
     }
 
     /// Deterministically route an arbitrary byte `key` via BLAKE3 rendezvous hashing.
@@ -217,7 +217,7 @@ impl MicroStoreRouter {
 
         // Swap the live Arc<Vec<...>> atomically after all disk I/O has completed.
         {
-            let mut guard = self.shards.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.shards.write_or_recover();
             let updated = Arc::make_mut(&mut guard);
             updated.reserve(new_shards.len());
             updated.extend(new_shards);
@@ -229,7 +229,7 @@ impl MicroStoreRouter {
     }
 
     fn route_with_domain(&self, domain: &[u8], key: &[u8]) -> Arc<MicroStoreShard> {
-        let shards = self.shards.read().unwrap_or_else(|e| e.into_inner());
+        let shards = self.shards.read_or_recover();
         debug_assert!(!shards.is_empty());
         if shards.len() == 1 {
             return Arc::clone(&shards[0]);

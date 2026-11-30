@@ -1,6 +1,9 @@
 //! Per-request watchdogs include body/backpressure and transport flush, never connection age.
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use model::io::trace::{RESPONSE_ID_HEADER, Stage, Trace};
+use model::{
+    MutexExt,
+    io::trace::{RESPONSE_ID_HEADER, Stage, Trace},
+};
 use s3s::Body;
 use std::{
     collections::VecDeque,
@@ -62,7 +65,7 @@ impl Deadlines {
         }
     }
     pub(super) fn begin(&self, trace: Option<Arc<Trace>>) -> Arc<Token> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_or_recover();
         let now = Instant::now();
         state.served = true;
         // HTTP/1 has one service future; retain its preceding unflushed response too.
@@ -88,7 +91,7 @@ impl Deadlines {
         token
     }
     fn flushed(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_or_recover();
         while state
             .tokens
             .front()
@@ -109,16 +112,13 @@ impl Deadlines {
     }
     #[cfg(test)]
     pub(super) fn is_closed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+        self.state.lock_or_recover().closed
     }
     pub(super) fn is_retiring(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retiring
+        self.state.lock_or_recover().retiring
     }
     pub(super) fn retire(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_or_recover();
         if state.retiring {
             return;
         }
@@ -132,7 +132,7 @@ impl Deadlines {
         let mut changed = self.changed.subscribe();
         loop {
             {
-                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = self.state.lock_or_recover();
                 // A pressure notification never discards a connection's first request or active body.
                 if state.closed || state.retiring && state.served && state.tokens.is_empty() {
                     return;
@@ -144,7 +144,7 @@ impl Deadlines {
         }
     }
     fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_or_recover();
         state.closed = true;
         for token in state.tokens.drain(..) {
             token.release(false);
@@ -166,16 +166,15 @@ impl Deadlines {
 }
 impl Token {
     pub(super) fn hold_io(&self, io: Arc<super::request::RequestIo>) {
-        *self.io.lock().unwrap_or_else(|e| e.into_inner()) = Some(io);
+        *self.io.lock_or_recover() = Some(io);
     }
 
     fn release(&self, flushed: bool) {
         if flushed && let Some(trace) = &self.trace {
             trace.mark(Stage::ReplySent);
         }
-        self.io.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((permit, timing)) = self.permit.lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
+        self.io.lock_or_recover().take();
+        if let Some((permit, timing)) = self.permit.lock_or_recover().take() {
             drop(permit);
             if let Some(timing) = timing {
                 eprintln!(
@@ -265,8 +264,7 @@ impl ResponseBody {
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
         timing: Option<SlotTiming>,
     ) -> Self {
-        *token.permit.lock().unwrap_or_else(|e| e.into_inner()) =
-            permit.map(|permit| (permit, timing));
+        *token.permit.lock_or_recover() = permit.map(|permit| (permit, timing));
         Self {
             inner: Box::pin(inner),
             token,

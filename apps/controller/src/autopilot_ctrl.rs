@@ -22,7 +22,7 @@ use contracts::{
         ErasurePolicy, ErasureScheme, ReplicaId, quorum_size, resolve_auto_erasure_scheme,
     },
 };
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
@@ -71,7 +71,7 @@ impl EventRing {
         if event.validate().is_err() {
             return;
         }
-        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.events.lock_or_recover();
         guard.push_back(event);
         while guard.len() > MAX_EVENT_RING {
             guard.pop_front();
@@ -79,12 +79,7 @@ impl EventRing {
     }
 
     pub fn list(&self) -> Vec<CloudEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect()
+        self.events.lock_or_recover().iter().cloned().collect()
     }
 }
 

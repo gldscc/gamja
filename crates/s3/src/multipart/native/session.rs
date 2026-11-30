@@ -7,6 +7,7 @@ use crate::{
     object::{ObjectMeta, now, reject_unsupported_headers, validate_metadata},
     server::spool::random_id,
 };
+use model::MutexExt;
 
 pub(crate) async fn create(
     gateway: &Gateway,
@@ -145,11 +146,7 @@ pub(crate) async fn abort(
 pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<usize> {
     let mut remaining = limit.clamp(1, 128);
     let mut removed = 0;
-    let (pending_after, gc_after, ttl_after) = state
-        .native_cursors
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
+    let (pending_after, gc_after, ttl_after) = state.native_cursors.lock_or_recover().clone();
     let pending = native(state)?
         .records
         .list("q/", pending_after.as_deref(), remaining.min(64))
@@ -169,11 +166,7 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
         };
         quota::recover_intent(state, key)?;
     }
-    state
-        .native_cursors
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .0 = pending.next_cursor;
+    state.native_cursors.lock_or_recover().0 = pending.next_cursor;
     if remaining == 0 {
         return Ok(removed);
     }
@@ -197,11 +190,7 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
             removed += 1;
         }
     }
-    state
-        .native_cursors
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .1 = jobs.next_cursor;
+    state.native_cursors.lock_or_recover().1 = jobs.next_cursor;
     if remaining == 0 {
         return Ok(removed);
     }
@@ -269,11 +258,7 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
             removed += 1;
         }
     }
-    state
-        .native_cursors
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .2 = if future || expired.next_cursor.is_none() {
+    state.native_cursors.lock_or_recover().2 = if future || expired.next_cursor.is_none() {
         None
     } else {
         last

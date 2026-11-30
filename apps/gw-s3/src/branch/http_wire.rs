@@ -756,11 +756,7 @@ pub(crate) fn verify_sigv4_headers(
     let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
     let actual_sig = hmac_sha256(&k_signing, sts.as_bytes())?;
 
-    let mut diff = 0u8;
-    for (a, b) in actual_sig.iter().zip(fields.expected_sig.iter()) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
+    if !model::crypto::ct_eq_32(&actual_sig, &fields.expected_sig) {
         return Err(Error::Unauthorized);
     }
     Ok((

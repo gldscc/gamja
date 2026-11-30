@@ -1,8 +1,7 @@
 //! Tier 2 Erasure Coding contracts for immutable sealed 64 MiB segments.
 
 use super::{
-    MAX_SEGMENT_BYTES, MAX_SHARDS_PER_STRIPE, ReplicaGroupId, ReplicaId, SegmentId, decode_hex,
-    encode_hex, valid_domain_id,
+    MAX_SEGMENT_BYTES, MAX_SHARDS_PER_STRIPE, ReplicaGroupId, ReplicaId, SegmentId, valid_domain_id,
 };
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -326,11 +325,14 @@ impl ShardDigest {
     }
 
     pub fn to_hex(self) -> String {
-        encode_hex(&self.0.0)
+        model::hex::encode(&self.0.0)
     }
 
     pub fn from_hex(input: &str) -> Result<Self> {
-        let bytes = decode_hex::<32>(input, "shard BLAKE3 digest must be 64 lowercase hex digits")?;
+        let bytes = model::hex::decode_array_lower::<32>(
+            input,
+            "shard BLAKE3 digest must be 64 lowercase hex digits",
+        )?;
         Ok(Self(ChunkId(bytes)))
     }
 }

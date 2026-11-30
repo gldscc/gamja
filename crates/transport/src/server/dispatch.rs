@@ -11,7 +11,7 @@ use hyper::{
     HeaderMap, Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use model::{Error, io::Class};
+use model::{Error, MutexExt, io::Class};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -77,7 +77,7 @@ pub(super) async fn serve_http_connection(
     let peer = peer.map(Arc::new);
     let deadline = Mutex::new(tokio::time::Instant::now() + timeout);
     let service = service_fn(|request: Request<Incoming>| {
-        *deadline.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now() + timeout;
+        *deadline.lock_or_recover() = tokio::time::Instant::now() + timeout;
         let peer = peer.clone();
         let state = state.clone();
         async move {
@@ -107,11 +107,11 @@ pub(super) async fn serve_http_connection(
     let connection = builder.serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
     loop {
-        let expires = *deadline.lock().unwrap_or_else(|e| e.into_inner());
+        let expires = *deadline.lock_or_recover();
         if tokio::time::timeout_at(expires, &mut connection)
             .await
             .is_ok()
-            || *deadline.lock().unwrap_or_else(|e| e.into_inner()) <= expires
+            || *deadline.lock_or_recover() <= expires
         {
             return;
         }

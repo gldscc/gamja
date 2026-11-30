@@ -9,6 +9,7 @@ use contracts::{
     },
     replication::ReplicaId,
 };
+use model::RwLockExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::RwLock,
@@ -101,7 +102,7 @@ impl TreeSyncState {
         live_ids.dedup();
 
         let pos = compute_tree_position(&live_ids, &self.self_node_id);
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write_or_recover();
         if let Some(ep) = epoch_num {
             if ep < guard.last_epoch {
                 return guard.position.clone();
@@ -125,26 +126,18 @@ impl TreeSyncState {
     }
 
     pub fn position(&self) -> Option<TreePosition> {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .position
-            .clone()
+        self.inner.read_or_recover().position.clone()
     }
 
     pub fn live_node_count(&self) -> usize {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .sorted_live_nodes
-            .len()
+        self.inner.read_or_recover().sorted_live_nodes.len()
     }
 
     /// Select upstream heartbeat destination:
     /// - `N <= 32` or depth-1 root -> `DirectController` (0ms overhead).
     /// - `N > 32` -> `TreeParent`, or `FallbackParent` in 1 tick when primary parent failed.
     pub fn select_heartbeat_target(&self) -> HeartbeatTarget {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read_or_recover();
         if guard.sorted_live_nodes.len() <= TREE_FANOUT {
             return HeartbeatTarget::DirectController;
         }
@@ -176,12 +169,12 @@ impl TreeSyncState {
 
     /// Mark an upstream parent unreachable so the very next tick bypasses to `fallback_parent_node_id`.
     pub fn mark_parent_failed(&self, parent_node_id: &str) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write_or_recover();
         guard.failed_parents.insert(parent_node_id.to_owned());
     }
 
     pub fn clear_parent_failure(&self, parent_node_id: &str) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write_or_recover();
         guard.failed_parents.remove(parent_node_id);
     }
 
@@ -192,7 +185,7 @@ impl TreeSyncState {
         state: NodeState,
         observed_at_ms: u64,
     ) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write_or_recover();
         guard.child_liveness.insert(
             child_node_id.to_owned(),
             ChildLiveness {
@@ -208,7 +201,7 @@ impl TreeSyncState {
         now_ms: u64,
         grace_ms: u64,
     ) -> AggregatedLivenessReport {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read_or_recover();
         let mut report = AggregatedLivenessReport {
             reporter_node_id: self.self_node_id.clone(),
             reported_at_ms: now_ms,
@@ -236,7 +229,7 @@ impl TreeSyncState {
 
     /// Downstream child `(node_id, rpc_addr)` targets for downward `ClusterMapEpoch` propagation.
     pub fn downward_children_targets(&self) -> Vec<(String, String)> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read_or_recover();
         let Some(pos) = &guard.position else {
             return Vec::new();
         };

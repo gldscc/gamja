@@ -352,11 +352,7 @@ fn create_unique_scratch_file(dir: &Path) -> Result<(File, PathBuf)> {
     for _ in 0..16 {
         let mut random = [0u8; 12];
         getrandom::fill(&mut random).map_err(|error| Error::Backend(Box::new(error)))?;
-        let mut hex = String::with_capacity(24);
-        for byte in random {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-        }
+        let hex = model::hex::encode(&random);
         let path = dir.join(format!("gamja-online-gc-mark-{hex}.tmp"));
         match OpenOptions::new()
             .read(true)

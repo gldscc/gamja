@@ -188,7 +188,7 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
     let c14n_target = canonicalize_exc_c14n(target, true, &inclusive_prefixes);
     let actual_digest = Sha256::digest(c14n_target.as_bytes());
     if expected_digest.len() != actual_digest.len()
-        || !constant_time_eq(&expected_digest, actual_digest.as_slice())
+        || !model::crypto::ct_eq(&expected_digest, actual_digest.as_slice())
     {
         return Err(Error::Unauthorized);
     }
@@ -236,17 +236,6 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
     pub_key
         .verify(c14n_signed_info.as_bytes(), &sig_bytes)
         .map_err(|_| Error::Unauthorized)
-}
-
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[cfg(test)]

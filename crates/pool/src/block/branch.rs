@@ -5,7 +5,7 @@ use super::{
     NativeBlockShard, cold,
     format::{Scope, Status, load},
 };
-use crate::branch::{BranchOverlayView, BranchStore, keys};
+use crate::branch::{BranchOverlayView, BranchStore};
 use contracts::{
     block::{SECTOR_BYTES, VolumeId, checked_end},
     branch::{
@@ -52,7 +52,7 @@ pub fn clone_volume_cow_branch(
     let branch_ref = branch_store.create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
         parent_branch: None,
-        scope: BranchScope::Volume(keys::encode_hex(&source_volume.0)),
+        scope: BranchScope::Volume(model::hex::encode(&source_volume.0)),
         as_of,
     })?;
     let overlay = BranchOverlayView::open(Arc::clone(&store), &branch_id, as_of)?;
@@ -218,7 +218,7 @@ impl BlockBranchVolume {
         branch_store.diff_branches(&DiffBranchReq {
             source_branch: self.branch_id.clone(),
             target_branch: target_branch.cloned().unwrap_or_else(BranchId::main),
-            prefix_hex: Some(keys::encode_hex(scope.key())),
+            prefix_hex: Some(model::hex::encode(scope.key())),
             limit: None,
         })
     }

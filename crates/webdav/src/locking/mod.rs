@@ -325,7 +325,7 @@ impl DavLockSystem for Locks {
                     getrandom::fill(&mut bytes).map_err(|e| Error::Backend(Box::new(e)))?;
                     bytes[6] = (bytes[6] & 0x0f) | 0x40;
                     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-                    let h = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                    let h = model::hex::encode(&bytes);
                     let id = format!(
                         "{}-{}-{}-{}-{}",
                         &h[..8],

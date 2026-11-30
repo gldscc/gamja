@@ -22,7 +22,7 @@ use contracts::{
 };
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use hmac::{Hmac, Mac};
-use model::{DatasetId, ObjectCondition};
+use model::{DatasetId, MutexExt, ObjectCondition};
 use nfs_v4::{
     ArgOp, CompoundArgs, CompoundRes, CreateMode4, LockOwner4, LockType4, Locker4, OpenClaim4,
     OpenFlag4, OpenOwner4, ResOpData, Stateid4,
@@ -177,9 +177,7 @@ pub(crate) fn reserve_loopback_addrs(count: usize) -> Vec<SocketAddr> {
         count <= PORT_POOL_SPAN as usize,
         "requested {count} ports exceeding pool span {PORT_POOL_SPAN}"
     );
-    let _in_proc_guard = PORT_ALLOC_MUTEX
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _in_proc_guard = PORT_ALLOC_MUTEX.lock_or_recover();
     let lock_dir = if Path::new("/tmp").is_dir() {
         PathBuf::from("/tmp")
     } else {

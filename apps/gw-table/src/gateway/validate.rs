@@ -3,7 +3,6 @@
 use crate::error::DynamoError;
 use bytes::Bytes;
 use http::{HeaderMap, Method};
-use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use serde_json::Value;
 use std::sync::Arc;
@@ -43,10 +42,8 @@ pub(super) async fn collect_limited_body(
     body: Incoming,
     max_body_bytes: usize,
 ) -> Result<Bytes, DynamoError> {
-    Limited::new(body, max_body_bytes)
-        .collect()
+    streaming::http::collect_limited_body(body, max_body_bytes)
         .await
-        .map(|collected| collected.to_bytes())
         .map_err(|_| {
             DynamoError::validation("request body exceeds max_body_bytes or stream failed")
         })

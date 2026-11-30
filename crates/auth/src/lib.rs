@@ -21,7 +21,7 @@ pub mod webdav;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -222,7 +222,7 @@ impl Authority {
             .await?
         {
             let policy = Arc::new(rbac::Policy::new(settings)?);
-            *this.rbac_runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(policy);
+            *this.rbac_runtime.write_or_recover() = Some(policy);
         }
         if let Some(password) = password {
             this.bootstrap_admin(password).await?;
@@ -275,7 +275,7 @@ impl Authority {
     }
     pub(crate) fn verify_signature(&self, domain: &str, message: &[u8], tag: &[u8]) -> bool {
         let expected = self.signature(domain, message);
-        saml::xml::constant_time_eq(&expected, tag)
+        model::crypto::ct_eq(&expected, tag)
     }
     pub(crate) async fn load(
         &self,
@@ -304,10 +304,7 @@ impl Authority {
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
     pub(crate) fn active_rbac(&self) -> Option<Arc<rbac::Policy>> {
-        self.rbac_runtime
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.rbac_runtime.read_or_recover().clone()
     }
 
     /// Quarantine a principal in the wait-free `ArcSwap` quarantine set.

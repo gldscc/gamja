@@ -19,6 +19,7 @@ mod replay;
 pub use pair::PairStats;
 
 use crate::{filesystem::FileSystem, replay_log::ReplayLog, state::State};
+use model::MutexExt;
 pub(super) use model::io::trace::{self as request_trace, Operation, Stage, Trace};
 use std::{
     collections::BTreeMap,
@@ -88,7 +89,7 @@ impl Shared {
 }
 impl Drop for Request<'_> {
     fn drop(&mut self) {
-        let mut admission = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let mut admission = self.0.admission.lock_or_recover();
         admission.active -= 1;
         // Freeze waits only for the last admitted compound after pausing, under this mutex.
         if admission.paused && admission.active == 0 {
@@ -383,11 +384,7 @@ impl RunningServer {
         Ok(())
     }
     pub fn is_paused(&self) -> bool {
-        self.shared
-            .admission
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .paused
+        self.shared.admission.lock_or_recover().paused
     }
     pub fn shutdown(mut self) -> io::Result<()> {
         self.stop();

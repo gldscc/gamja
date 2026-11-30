@@ -120,34 +120,4 @@ impl IamPolicy {
     }
 }
 
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let (mut p, mut t, mut star, mut checkpoint) = (0, 0, None, 0);
-    while let Some(tc) = text[t..].chars().next() {
-        match pattern[p..].chars().next() {
-            Some(pc) if pc == '?' || pc == tc => {
-                p += pc.len_utf8();
-                t += tc.len_utf8();
-            }
-            Some('*') => {
-                star = Some(p);
-                p += 1;
-                checkpoint = t;
-            }
-            _ => {
-                let Some(pos) = star else {
-                    return false;
-                };
-                let Some(ch) = text[checkpoint..].chars().next() else {
-                    return false;
-                };
-                checkpoint += ch.len_utf8();
-                t = checkpoint;
-                p = pos + 1;
-            }
-        }
-    }
-    while pattern[p..].starts_with('*') {
-        p += 1;
-    }
-    p == pattern.len()
-}
+pub(crate) use model::pattern::glob_match;

@@ -4,7 +4,7 @@
 use super::frame::{CREDIT_UNIT_BYTES, QosTier, opcode};
 use crate::server::MemoryReserve;
 use crate::wire::{self, agent as agent_wire};
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use std::{
     collections::VecDeque,
     sync::{
@@ -142,7 +142,7 @@ impl<T> QosScheduler<T> {
             return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
         }
         {
-            let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queues = self.queues.lock_or_recover();
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
             }
@@ -165,7 +165,7 @@ impl<T> QosScheduler<T> {
     /// Re-insert an un-coalesced or preempted frame at the front of its tier queue.
     pub fn push_front(&self, tier: QosTier, item: T) {
         {
-            let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queues = self.queues.lock_or_recover();
             queues[tier as usize].push_front(item);
         }
         if tier == QosTier::P0 {
@@ -175,7 +175,7 @@ impl<T> QosScheduler<T> {
     }
 
     pub fn try_pop(&self) -> Option<T> {
-        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queues = self.queues.lock_or_recover();
         for q in queues.iter_mut() {
             if let Some(item) = q.pop_front() {
                 return Some(item);
@@ -185,7 +185,7 @@ impl<T> QosScheduler<T> {
     }
 
     pub fn try_pop_p0(&self) -> Option<T> {
-        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queues = self.queues.lock_or_recover();
         queues[QosTier::P0 as usize].pop_front()
     }
 

@@ -33,14 +33,7 @@ pub(crate) struct ConsoleErrorMapper;
 
 impl ConsoleErrorMapper {
     pub(crate) fn status_code(err: &Error) -> StatusCode {
-        match err {
-            Error::Unauthorized => StatusCode::UNAUTHORIZED,
-            Error::NotFound => StatusCode::NOT_FOUND,
-            Error::InvalidArgument(_) => StatusCode::BAD_REQUEST,
-            Error::Conflict(_) => StatusCode::CONFLICT,
-            Error::ResourceExhausted(_) => StatusCode::TOO_MANY_REQUESTS,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
-        }
+        StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
     }
 
     pub(crate) fn to_response(err: &Error) -> Response<BoxBody> {

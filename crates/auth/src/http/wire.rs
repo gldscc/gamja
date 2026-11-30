@@ -1,6 +1,6 @@
 use super::console;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::{Request, Response, body::Incoming};
 use model::{Error, Result};
 
@@ -23,10 +23,8 @@ pub(super) fn request_cookie(request: &Request<Incoming>, name: &str) -> Option<
     found
 }
 pub(super) async fn body(request: Request<Incoming>) -> Result<Bytes> {
-    Limited::new(request.into_body(), 64 * 1024)
-        .collect()
+    streaming::http::collect_limited_body(request.into_body(), 64 * 1024)
         .await
-        .map(|body| body.to_bytes())
         .map_err(|_| Error::InvalidArgument("body exceeds64KiB or incomplete"))
 }
 pub(super) async fn body_json<T: serde::de::DeserializeOwned>(

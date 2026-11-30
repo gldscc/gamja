@@ -6,7 +6,7 @@ use crate::{
 use contracts::{ObjectCloning, ObjectPublication, ObjectService};
 use hyper::header::HeaderValue;
 use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
+    DatasetId, Error, MutexExt, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
 };
 use std::{
     io::{Read, Write},
@@ -105,12 +105,12 @@ impl ObjectClient {
                 }
                 _ => Err(Error::Corruption("invalid object clone info tag".into())),
             })?;
-        *self.clone_caps.lock().unwrap_or_else(|e| e.into_inner()) = Some(caps);
+        *self.clone_caps.lock_or_recover() = Some(caps);
         Ok(caps)
     }
 
     fn cached_or_probe_cloning(&self) -> Option<CloneCapabilities> {
-        if let Some(cached) = *self.clone_caps.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(cached) = *self.clone_caps.lock_or_recover() {
             return cached;
         }
         self.probe_cloning().ok().flatten()

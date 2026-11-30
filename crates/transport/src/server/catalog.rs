@@ -9,7 +9,7 @@ use crate::{
 };
 use contracts::containers::{Directory, UploadActivity};
 use hyper::Response;
-use model::{Error, Result, io::Class};
+use model::{Error, MutexExt, Result, io::Class};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -44,13 +44,13 @@ impl Default for LeaseTable {
 impl LeaseTable {
     pub(crate) fn prune_expired(&self) {
         let now = Instant::now();
-        let mut table = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.leases.lock_or_recover();
         table.retain(|_, lease| lease.expires_at > now);
     }
 
     fn insert(&self, guard: Box<dyn Send + Sync>, ttl: Duration) -> Result<u64> {
         let now = Instant::now();
-        let mut table = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.leases.lock_or_recover();
         table.retain(|_, lease| lease.expires_at > now);
         if table.len() >= MAX_ACTIVE_LEASES {
             return Err(Error::ResourceExhausted(
@@ -70,7 +70,7 @@ impl LeaseTable {
 
     fn release(&self, lease_id: u64) {
         let now = Instant::now();
-        let mut table = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.leases.lock_or_recover();
         table.retain(|&id, lease| id != lease_id && lease.expires_at > now);
     }
 }

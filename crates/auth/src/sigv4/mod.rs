@@ -6,11 +6,13 @@ mod crypto;
 mod tests;
 
 pub use canonical::{canonical_query, canonical_uri, normalize_header_value, parse_amz_date};
-pub use crypto::{hex_decode_32, hex_encode_lower, sha256_hex};
+pub use crypto::{hex_decode_32, sha256_hex};
+pub use model::hex::encode as hex_encode_lower;
 
 use canonical::{build_string_to_sign, parse_authorization, unix_now_secs, verify_payload_hash};
-use crypto::{constant_time_eq_32, hmac_sha256};
+use crypto::hmac_sha256;
 use http::HeaderMap;
+use model::crypto::ct_eq_32;
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -267,7 +269,7 @@ impl ValidatedRequest<'_> {
     pub fn verify_signature(&self, secret_key: &str) -> Result<(), SigV4Error> {
         let k_signing = derive_signing_key(secret_key, self.date, self.region, self.service);
         let calculated = hmac_sha256(&*k_signing, self.string_to_sign.as_bytes());
-        if !constant_time_eq_32(&calculated, &self.signature) {
+        if !ct_eq_32(&calculated, &self.signature) {
             return Err(SigV4Error::new(
                 SigV4ErrorKind::SignatureMismatch,
                 "The request signature we calculated does not match the signature you provided.",
@@ -320,7 +322,7 @@ pub fn sign_v4(
         sha256_hex(canonical_request.as_bytes())
     );
     let k_signing = derive_signing_key(secret_key, date, region, service);
-    let signature = hex_encode_lower(&hmac_sha256(&*k_signing, string_to_sign.as_bytes()));
+    let signature = model::hex::encode(&hmac_sha256(&*k_signing, string_to_sign.as_bytes()));
     format!(
         "{SIGV4_ALGORITHM} Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     )

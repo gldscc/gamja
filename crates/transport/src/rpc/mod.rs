@@ -18,7 +18,7 @@ use self::{
 use crate::tls::ClientTlsConfig;
 use bytes::Bytes;
 use hyper::HeaderMap;
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use std::{
     future::Future,
     io::{self, Read},
@@ -258,11 +258,7 @@ impl RpcClient {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_quic_active(&self) -> bool {
         matches!(
-            self.inner
-                .session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref(),
+            self.inner.session.lock_or_recover().as_ref(),
             Some(ActiveSession::Quic { .. })
         )
     }
@@ -270,18 +266,14 @@ impl RpcClient {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_tcp_mux_active(&self) -> bool {
         matches!(
-            self.inner
-                .session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref(),
+            self.inner.session.lock_or_recover().as_ref(),
             Some(ActiveSession::TcpMux(_))
         )
     }
 
     fn get_or_connect(&self) -> Result<ActiveSession> {
         {
-            let mut guard = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.session.lock_or_recover();
             if let Some(session) = guard.as_ref() {
                 if !session.is_closed() {
                     return Ok(session.clone());
@@ -332,7 +324,7 @@ impl RpcClient {
             }
         })?;
 
-        let mut guard = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.session.lock_or_recover();
         if let Some(existing) = guard.as_ref()
             && !existing.is_closed()
         {
@@ -474,7 +466,7 @@ impl RpcClient {
     }
 
     fn clear_if_closed(&self) {
-        let mut guard = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.session.lock_or_recover();
         if guard.as_ref().is_some_and(ActiveSession::is_closed) {
             *guard = None;
         }

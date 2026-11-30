@@ -9,7 +9,7 @@ use crate::{
     records::{self, Kind},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -139,7 +139,7 @@ impl Authority {
             value: Some(encoded),
         }])
         .await?;
-        *self.rbac_runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(policy);
+        *self.rbac_runtime.write_or_recover() = Some(policy);
         Ok(revision)
     }
     pub(crate) async fn create_session(&self, principal: Principal) -> Result<ConsoleSession> {

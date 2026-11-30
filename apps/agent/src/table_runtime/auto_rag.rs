@@ -15,7 +15,7 @@ use contracts::{
     state::RecordVisit,
     table::{TableId, TableSchema},
 };
-use model::{DatasetId, Error, Result, io};
+use model::{DatasetId, Error, Result, RwLockExt, io};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -164,20 +164,12 @@ impl AutoRagRuntime {
     }
 
     fn zero_egress_worker(&self) -> AutoRagWorker {
-        let cdc = self
-            .fastcdc
-            .read()
-            .map(|g| *g)
-            .unwrap_or_else(|e| *e.into_inner());
+        let cdc = *self.fastcdc.read_or_recover();
         AutoRagWorker::zero_egress(self.engine.clone()).with_fastcdc_params(cdc)
     }
 
     fn worker_for_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagWorker> {
-        let cdc = self
-            .fastcdc
-            .read()
-            .map(|g| *g)
-            .unwrap_or_else(|e| *e.into_inner());
+        let cdc = *self.fastcdc.read_or_recover();
         let embedder: Arc<dyn ChunkEmbedder> = match &policy.dense_embed {
             Some(cfg) => Arc::new(HttpChunkEmbedder::new(cfg)?),
             None => Arc::new(table::auto_rag::NoopEmbedder),

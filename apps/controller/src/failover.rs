@@ -336,7 +336,7 @@ pub fn execute_force_recover(
         req.actor.clone()
     };
     let req_bytes = serde_json::to_vec(&req).map_err(|e| Error::Backend(Box::new(e)))?;
-    let confirmation_digest = hex_encode(&ChunkId::from_bytes(&req_bytes).0);
+    let confirmation_digest = model::hex::encode(&ChunkId::from_bytes(&req_bytes).0);
 
     let reply = match target_client.promote_term(PromoteTermRequest {
         group: req.group_id,
@@ -508,14 +508,4 @@ fn probe_manual_recover_peers(
         }
     }
     (probed, unreachable_or_fenced)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }

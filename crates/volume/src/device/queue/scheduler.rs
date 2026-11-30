@@ -7,7 +7,10 @@ use super::trace::{
     journal_phase_probe_enabled, journal_phase_slow_ns, record_request_device,
 };
 use crate::{Error, Result};
-use model::io::{self as owner, Class};
+use model::{
+    LockExt, MutexExt,
+    io::{self as owner, Class},
+};
 use std::{
     collections::HashMap,
     fs::File,
@@ -242,10 +245,7 @@ impl DeviceQueue {
     }
 
     pub(super) fn for_domain(domain: IoDomain) -> Arc<Self> {
-        let mut domains = DOMAINS
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut domains = DOMAINS.get_or_init(Default::default).lock_or_recover();
         if let Some(queue) = domains.get(&domain).and_then(Weak::upgrade) {
             return queue;
         }
@@ -327,7 +327,7 @@ impl DeviceQueue {
             })
             .flatten()
             .map(|trace| (trace, owner::trace::monotonic_ns()));
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_or_recover();
         let blocked_by_durable = op.flush() && state.flushes != 0;
         let mut wakeups: u64 = 0;
         if state.waiters != 0 || !state.can_start(class, op, limits) {
@@ -335,7 +335,7 @@ impl DeviceQueue {
             state.waiters += 1;
             while state.turn(limits) != Some(lane) {
                 state.peak_waiters = state.peak_waiters.max(state.waiters);
-                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = self.changed.wait(state).recover();
                 wakeups = wakeups.saturating_add(1);
             }
             state.waiting[lane] -= 1;
@@ -420,7 +420,7 @@ impl DeviceQueue {
 
     pub(super) fn stats(&self) -> Option<DeviceIoStats> {
         let limits = self.limits.get()?;
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock_or_recover();
         let mut snapshot = DeviceIoStats {
             domain: self.domain,
             max_inflight: limits.depth,
@@ -474,7 +474,7 @@ impl Drop for Submit<'_> {
         {
             record_request_device(&trace, self.op, self.wait, elapsed);
         }
-        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.queue.state.lock_or_recover();
         state.inflight -= 1;
         state.bytes -= self.bytes;
         state.backgrounds -= usize::from(self.class == Class::Background);

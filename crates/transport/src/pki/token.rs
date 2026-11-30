@@ -1,6 +1,9 @@
-use super::{JOIN_TOKEN_PREFIX, decode_hex, encode_hex};
+use super::JOIN_TOKEN_PREFIX;
 use constant_time_eq::constant_time_eq_32;
-use model::{Error, Result};
+use model::{
+    Error, Result,
+    hex::{decode_array_lower, encode},
+};
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -21,8 +24,8 @@ impl Drop for JoinToken {
 impl fmt::Debug for JoinToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JoinToken")
-            .field("token_id", &encode_hex(&self.token_id))
-            .field("ca_sha256_pin", &encode_hex(&self.ca_sha256_pin))
+            .field("token_id", &encode(&self.token_id))
+            .field("ca_sha256_pin", &encode(&self.ca_sha256_pin))
             .field("secret", &"<redacted>")
             .finish()
     }
@@ -49,9 +52,9 @@ impl JoinToken {
     pub fn encode(&self) -> Zeroizing<String> {
         Zeroizing::new(format!(
             "{JOIN_TOKEN_PREFIX}.{}.{}.{}",
-            encode_hex(&self.token_id),
-            encode_hex(&self.secret),
-            encode_hex(&self.ca_sha256_pin),
+            encode(&self.token_id),
+            encode(&self.secret),
+            encode(&self.ca_sha256_pin),
         ))
     }
 
@@ -79,9 +82,11 @@ impl JoinToken {
                 "join token has unexpected trailing fields",
             ));
         }
-        let token_id = decode_hex::<16>(id_hex, "join token_id must be 32 lowercase hex digits")?;
-        let secret = decode_hex::<16>(secret_hex, "join secret must be 32 lowercase hex digits")?;
-        let ca_sha256_pin = decode_hex::<32>(
+        let token_id =
+            decode_array_lower::<16>(id_hex, "join token_id must be 32 lowercase hex digits")?;
+        let secret =
+            decode_array_lower::<16>(secret_hex, "join secret must be 32 lowercase hex digits")?;
+        let ca_sha256_pin = decode_array_lower::<32>(
             pin_hex,
             "join ca_sha256_pin must be 64 lowercase hex digits",
         )?;

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::roots::RootReason;
 use contracts::{ObjectService, security_shield::WormLockRecord};
-use model::{DatasetId, Error, ObjectCondition, PreparedReceipt, Result};
+use model::{DatasetId, Error, MutexExt, ObjectCondition, PreparedReceipt, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -98,8 +98,7 @@ impl WormLockStore {
         let snap = Arc::new(self.store.snapshot()?);
         let gen_num = snap.generation();
         self.pinned_snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .insert(gen_num, snap);
         Ok(gen_num)
     }
@@ -108,8 +107,7 @@ impl WormLockStore {
     pub fn pin_baseline_snapshot(&self, snapshot: Arc<Snapshot>) -> u64 {
         let gen_num = snapshot.generation();
         self.pinned_snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .insert(gen_num, snapshot);
         gen_num
     }
@@ -204,8 +202,7 @@ impl WormLockStore {
         let mut receipts = req.pinned_receipts.clone();
         let baseline = self
             .pinned_snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .remove(&record.base_generation);
         if receipts.is_empty()
             && let Some(snap) = baseline
@@ -317,8 +314,7 @@ impl WormLockStore {
             .any(|other| other.base_generation == record.base_generation)
         {
             self.pinned_snapshots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .remove(&record.base_generation);
         }
 

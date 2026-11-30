@@ -3,6 +3,7 @@ pub(crate) mod path;
 use super::*;
 use auth::user::storage::{Binding, Node};
 use hyper::{Request, body::Incoming};
+use model::MutexExt;
 use std::sync::atomic::AtomicBool;
 pub(crate) struct Scope {
     pub state: Arc<State>,
@@ -26,16 +27,10 @@ pub(crate) struct Scope {
 }
 impl Scope {
     pub fn published_node(&self) -> Option<Node> {
-        self.published
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.published.lock_or_recover().clone()
     }
     pub fn set_published(&self, node: Node) {
-        *self
-            .published
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(node);
+        *self.published.lock_or_recover() = Some(node);
     }
     pub fn allowed(&self, path: &str, action: &str) -> bool {
         self.auth.permissions.allows(&self.share, path, action)

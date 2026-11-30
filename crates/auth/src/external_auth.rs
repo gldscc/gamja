@@ -8,7 +8,7 @@ use crate::{
     scim::ScimConfig,
 };
 use contracts::ops::OidcDiscoveryTestResp;
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use std::sync::Arc;
 
 /// Snapshot of live external authentication providers held by [`Authority`].
@@ -46,20 +46,14 @@ impl ExternalAuthState {
 impl Authority {
     /// Return a wait-free clone of the current external auth configuration.
     pub fn active_external_auth(&self) -> Arc<ExternalAuthState> {
-        self.external_auth
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.external_auth.read_or_recover().clone()
     }
 
     /// Validate and atomically swap live OIDC/SAML/SCIM configuration without restarting.
     pub async fn reload_external_auth(&self, next: ExternalAuthState) -> Result<()> {
         next.validate(self.config.allow_insecure_loopback)?;
         self.oidc_client.clear_caches().await;
-        *self
-            .external_auth
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        *self.external_auth.write_or_recover() = Arc::new(next);
         Ok(())
     }
 

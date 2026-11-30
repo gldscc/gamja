@@ -10,7 +10,9 @@ use contracts::{
     events::CloudEvent,
     security_shield::{RANSOMWARE_SUSPECTED_EVENT_TYPE, ShieldStatusReply},
 };
-use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::unix_now_ms};
+use model::{
+    DatasetId, Error, MutexExt, ObjectInfo, ObjectReference, Result, RwLockExt, time::unix_now_ms,
+};
 use pool::{WormLockStore, blob::NativeBlob, shield::ShieldDetector};
 use std::{
     cell::RefCell,
@@ -124,10 +126,7 @@ impl AgentShieldRuntime {
     }
 
     pub fn attach_event_sink(&self, sink: Arc<dyn ShieldEventSink>) {
-        *self
-            .external_sink
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(sink);
+        *self.external_sink.write_or_recover() = Some(sink);
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CloudEvent> {
@@ -135,12 +134,7 @@ impl AgentShieldRuntime {
     }
 
     pub fn recent_events(&self) -> Vec<CloudEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect()
+        self.events.lock_or_recover().iter().cloned().collect()
     }
 
     pub fn record_external_event(&self, event: CloudEvent) -> Result<()> {
@@ -231,20 +225,14 @@ impl AgentShieldRuntime {
 
     fn publish_event(&self, event: CloudEvent) {
         {
-            let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.events.lock_or_recover();
             if guard.len() >= MAX_RECENT_SHIELD_EVENTS {
                 guard.pop_front();
             }
             guard.push_back(event.clone());
         }
         let _ = self.broadcast_tx.send(event.clone());
-        if let Some(sink) = self
-            .external_sink
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .cloned()
-        {
+        if let Some(sink) = self.external_sink.read_or_recover().as_ref().cloned() {
             let _ = sink.emit(&event);
         }
     }

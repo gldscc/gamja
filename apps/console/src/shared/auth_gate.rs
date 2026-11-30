@@ -24,16 +24,7 @@ pub(crate) fn request_cookie(headers: &HeaderMap, name: &str) -> Option<String> 
     found
 }
 
-pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+pub(crate) use model::crypto::ct_eq;
 
 pub(crate) fn is_mutation_method(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD)
@@ -123,32 +114,4 @@ pub(crate) fn rules_can_attempt(rules: &[EffectiveRule], resource: &str, action:
     allow
 }
 
-pub(crate) fn glob_match(pattern: &str, value: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let p = pattern.as_bytes();
-    let s = value.as_bytes();
-    let (mut pi, mut si) = (0usize, 0usize);
-    let (mut star, mut retry) = (None, 0usize);
-    while si < s.len() {
-        if pi < p.len() && p[pi] == s[si] {
-            pi += 1;
-            si += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            pi += 1;
-            retry = si;
-        } else if let Some(st) = star {
-            pi = st + 1;
-            retry += 1;
-            si = retry;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
+pub(crate) use model::pattern::glob_star_match as glob_match;

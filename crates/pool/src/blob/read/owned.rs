@@ -1,6 +1,7 @@
 //! Two bounded chunk loans share one read reservation and snapshot until the final frame clone.
 use super::*;
 use bytes::Bytes;
+use model::{LockExt, MutexExt};
 use std::sync::{Arc, Condvar, Mutex};
 
 const LOANS: usize = 2;
@@ -36,12 +37,9 @@ impl Scope {
         &self.snapshot
     }
     pub fn acquire(self: &Arc<Self>) -> Loan {
-        let mut state = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.buffers.lock_or_recover();
         while state.available == 0 {
-            state = self
-                .available
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
+            state = self.available.wait(state).recover();
         }
         state.available -= 1;
         let live = self.counters.live.fetch_add(1, Ordering::Relaxed) + 1;
@@ -52,7 +50,7 @@ impl Scope {
         }
     }
     fn close(&self) {
-        let mut state = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.buffers.lock_or_recover();
         state.closed = true;
         state.free.clear();
     }
@@ -74,7 +72,7 @@ impl AsRef<[u8]> for Loan {
 }
 impl Drop for Loan {
     fn drop(&mut self) {
-        let mut state = self.scope.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.scope.buffers.lock_or_recover();
         let bytes = std::mem::take(&mut self.bytes);
         if !state.closed {
             state.free.push(bytes);

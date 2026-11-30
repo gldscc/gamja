@@ -61,7 +61,7 @@ pub(crate) fn execute_tier1_blocking(
                     "node_id": node_id,
                     "iops_limit": iops_limit,
                     "audit_seq": reply.audit_seq,
-                    "audit_hash": encode_hex32(&reply.audit_hash),
+                    "audit_hash": model::hex::encode(&reply.audit_hash),
                     "detail": reply.detail,
                 }));
             }
@@ -96,7 +96,7 @@ pub(crate) fn execute_tier1_blocking(
                     "target": target,
                     "mbps": mbps,
                     "audit_seq": reply.audit_seq,
-                    "audit_hash": encode_hex32(&reply.audit_hash),
+                    "audit_hash": model::hex::encode(&reply.audit_hash),
                     "detail": reply.detail,
                 }));
             }
@@ -141,7 +141,7 @@ pub(crate) fn execute_tier1_blocking(
                     "standby_replica_id": standby_replica_id,
                     "target_node_id": target_node_id,
                     "audit_seq": reply.audit_seq,
-                    "audit_hash": encode_hex32(&reply.audit_hash),
+                    "audit_hash": model::hex::encode(&reply.audit_hash),
                     "detail": reply.detail,
                 }));
             }
@@ -200,7 +200,7 @@ pub(crate) fn execute_tier2_blocking(
                     "node_id": node_id,
                     "actor": actor,
                     "audit_seq": reply.audit_seq,
-                    "audit_hash": encode_hex32(&reply.audit_hash),
+                    "audit_hash": model::hex::encode(&reply.audit_hash),
                     "detail": reply.detail,
                 }));
             }
@@ -245,7 +245,7 @@ pub(crate) fn execute_tier2_blocking(
                     "reason": reason,
                     "actor": actor,
                     "audit_seq": reply.audit_seq,
-                    "audit_hash": encode_hex32(&reply.audit_hash),
+                    "audit_hash": model::hex::encode(&reply.audit_hash),
                     "detail": reply.detail,
                 }));
             }
@@ -279,7 +279,7 @@ pub(crate) fn execute_tier2_blocking(
                     "reason": reason,
                     "actor": actor,
                     "audit_seq": reply.audit_seq,
-                    "audit_hash": encode_hex32(&reply.audit_hash),
+                    "audit_hash": model::hex::encode(&reply.audit_hash),
                     "detail": reply.detail,
                 }));
             }
@@ -464,13 +464,4 @@ fn parse_erasure_policy(raw: &str) -> ErasurePolicy {
         "lrc_12_2_2" | "lrc(12,2,2)" => ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2),
         _ => ErasurePolicy::Auto,
     }
-}
-
-fn encode_hex32(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }

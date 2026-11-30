@@ -1,5 +1,5 @@
 use crate::Gateway;
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use s3s::S3Result;
 use std::{sync::atomic::Ordering, time::Duration};
 use tokio::sync::OwnedSemaphorePermit;
@@ -34,26 +34,12 @@ impl Gateway {
         tokio::time::timeout(timeout, async {
             loop {
                 let changed = self.state.web_jobs.changed.notified();
-                if self
-                    .state
-                    .web_jobs
-                    .active
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_empty()
-                {
+                if self.state.web_jobs.active.lock_or_recover().is_empty() {
                     break;
                 }
                 changed.await;
             }
-            let handles = std::mem::take(
-                &mut *self
-                    .state
-                    .web_jobs
-                    .handles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+            let handles = std::mem::take(&mut *self.state.web_jobs.handles.lock_or_recover());
             for task in handles {
                 task.await.map_err(|_| {
                     Error::ResourceExhausted("upload completion task failed".into())

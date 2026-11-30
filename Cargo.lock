@@ -1318,6 +1318,7 @@ dependencies = [
  "contracts",
  "hex",
  "hmac 0.12.1",
+ "model",
  "reqwest",
  "serde",
  "serde_json",
@@ -3148,6 +3149,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "contracts",
+ "http-body-util",
  "model",
  "tokio",
 ]
@@ -3824,6 +3826,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
+ "streaming",
  "tokio",
  "url",
  "xmltree",

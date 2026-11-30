@@ -9,7 +9,7 @@ use contracts::{
         ReadFenceRequest, ReplicaId, ReplicateReply, ReplicatedBatch,
     },
 };
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use std::{sync::Arc, time::Instant};
 
 impl ConsensusEngine {
@@ -22,7 +22,7 @@ impl ConsensusEngine {
         if req.group != self.config.group_id {
             return Err(Error::InvalidArgument("vote request group mismatch"));
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock_or_recover();
         let mut meta = self.store.raft_meta();
 
         if req.term.0 < meta.current_term {
@@ -85,7 +85,7 @@ impl ConsensusEngine {
         }
 
         let current_term = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             let mut meta = self.store.raft_meta();
             if req.term.0 < meta.current_term {
                 let (durable_order, _) = self.store.last_log_cursor();
@@ -120,10 +120,7 @@ impl ConsensusEngine {
             let meta = self.store.raft_meta();
             let _ = self.revision_tx.send(meta.revision);
             if self.store.get_ca_root()?.is_some() {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .ca_initialized = true;
+                self.state.lock_or_recover().ca_initialized = true;
             }
         }
 
@@ -149,7 +146,7 @@ impl QuorumReplica for ConsensusEngine {
                 .iter()
                 .find(|p| p.replica_id == batch.leader)
                 .map(|p| Arc::from(p.addr.as_str()));
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             if term.0 >= st.current_term {
                 st.current_term = term.0;
                 st.role = ConsensusRole::Follower;

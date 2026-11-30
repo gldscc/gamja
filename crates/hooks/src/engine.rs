@@ -544,33 +544,7 @@ impl HookEngine {
 }
 
 /// Glob wildcard matching (`*` matches zero or more characters) with zero heap allocations.
-pub fn wildcard_match(pattern: &str, value: &str) -> bool {
-    let p = pattern.as_bytes();
-    let v = value.as_bytes();
-    let (mut pi, mut vi) = (0usize, 0usize);
-    let (mut star_pi, mut star_vi) = (None, 0usize);
-
-    while vi < v.len() {
-        if pi < p.len() && p[pi] == v[vi] {
-            pi += 1;
-            vi += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            star_vi = vi;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_vi += 1;
-            vi = star_vi;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
+pub use model::pattern::glob_star_match as wildcard_match;
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()

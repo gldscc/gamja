@@ -1,6 +1,6 @@
 use crate::Config;
 use bytes::Bytes;
-use model::{Error, Result};
+use model::{Error, LockExt, MutexExt, Result};
 use std::{
     io,
     sync::{Arc, Condvar, Mutex},
@@ -66,7 +66,7 @@ impl Pool {
         }))
     }
     pub fn retain(&self, lease: Box<dyn Send>) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_or_recover();
         if state.lifetime.is_some() || state.producer_done {
             return Err(Error::InvalidArgument(
                 "stream lifetime already attached or finished",
@@ -77,7 +77,7 @@ impl Pool {
     }
     pub fn producer_done(&self) {
         let lease = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock_or_recover();
             state.producer_done = true;
             state.completed_lifetime()
         };
@@ -91,7 +91,7 @@ impl Pool {
         self.count
     }
     pub fn acquire(self: &Arc<Self>) -> io::Result<Buffer> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock_or_recover();
         loop {
             if state.closed {
                 return Err(io::Error::new(
@@ -107,14 +107,11 @@ impl Pool {
                     pool: self.clone(),
                 });
             }
-            state = self
-                .available
-                .wait(state)
-                .unwrap_or_else(|error| error.into_inner());
+            state = self.available.wait(state).recover();
         }
     }
     pub fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock_or_recover();
         state.closed = true;
         state.free.clear();
         self.available.notify_all();
@@ -162,11 +159,7 @@ impl AsRef<[u8]> for Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         let lease = {
-            let mut state = self
-                .pool
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut state = self.pool.state.lock_or_recover();
             let data = self.data.take();
             if !state.closed {
                 state.free.push(data);

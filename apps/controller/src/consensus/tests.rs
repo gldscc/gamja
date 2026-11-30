@@ -11,6 +11,7 @@ use contracts::{
     controller::{ConsensusHeartbeat, VoteRequest},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
+use model::MutexExt;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
@@ -74,7 +75,7 @@ fn step_down_to_term_fails_closed_when_persist_term_and_vote_fails() {
         "step_down_to_term must return Err when persist_term_and_vote fails"
     );
 
-    let st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
+    let st = engine.state.lock_or_recover();
     assert_eq!(st.role, ConsensusRole::Follower);
     assert_eq!(st.leader_id, None);
     assert!(st.leader_addr.is_none());
@@ -93,7 +94,7 @@ fn step_down_to_term_fails_closed_when_persist_term_and_vote_fails() {
         .step_down_to_term(5, Some(peer_id), Some(Arc::clone(&peer_addr)))
         .expect("step_down_to_term recovers once persistence succeeds");
 
-    let st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
+    let st = engine.state.lock_or_recover();
     assert_eq!(st.role, ConsensusRole::Follower);
     assert_eq!(st.leader_id, Some(peer_id));
     assert_eq!(st.leader_addr.as_deref(), Some(peer_addr.as_ref()));
@@ -118,7 +119,7 @@ fn handle_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
     });
     assert!(vote_res.is_err());
     {
-        let st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = engine.state.lock_or_recover();
         assert_eq!(st.role, ConsensusRole::Follower);
         assert_eq!(st.leader_id, None);
         assert_eq!(st.current_term, 1);
@@ -126,7 +127,7 @@ fn handle_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
 
     // Restore leader state and verify handle_heartbeat also demotes fail-closed without advancing term.
     {
-        let mut st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = engine.state.lock_or_recover();
         st.role = ConsensusRole::Leader;
         st.leader_id = Some(engine.config().replica_id);
     }
@@ -139,7 +140,7 @@ fn handle_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
     });
     assert!(hb_res.is_err());
     {
-        let st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = engine.state.lock_or_recover();
         assert_eq!(st.role, ConsensusRole::Follower);
         assert_eq!(st.leader_id, None);
         assert_eq!(st.current_term, 1);

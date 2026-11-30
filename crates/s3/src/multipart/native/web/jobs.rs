@@ -1,5 +1,6 @@
 //! Durable completion queue. One background lane leaves foreground metadata workers available.
 use super::*;
+use model::MutexExt;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 #[derive(Default)]
@@ -14,11 +15,7 @@ struct Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        self.jobs
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
+        self.jobs.active.lock_or_recover().remove(&self.id);
         self.jobs.changed.notify_one();
     }
 }
@@ -87,13 +84,7 @@ impl Uploads {
     pub async fn kick(&self) -> S3Result<()> {
         let g = self.gateway()?;
         if g.state.closing.load(std::sync::atomic::Ordering::Acquire)
-            || !g
-                .state
-                .web_jobs
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
+            || !g.state.web_jobs.active.lock_or_recover().is_empty()
         {
             return Ok(());
         }
@@ -131,12 +122,7 @@ impl Uploads {
             })
             .await?;
         if let Some((id, target, checksum)) = next {
-            let mut active = g
-                .state
-                .web_jobs
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut active = g.state.web_jobs.active.lock_or_recover();
             if g.state.closing.load(std::sync::atomic::Ordering::Acquire) || !active.is_empty() {
                 return Ok(());
             }
@@ -170,12 +156,7 @@ impl Uploads {
                     .await;
                 // Shutdown leaves the durable request for the next owner if metadata admission closed.
             });
-            let mut handles = g
-                .state
-                .web_jobs
-                .handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut handles = g.state.web_jobs.handles.lock_or_recover();
             handles.retain(|h| !h.is_finished());
             handles.push(handle);
         }

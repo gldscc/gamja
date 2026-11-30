@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 contracts = { path = "../contracts" }
 model = { path = "../model" }
-streaming = { path = "../streaming" }
+streaming = { path = "../streaming", features = ["http"] }
 async-trait = "0.1"
 bytes = "1"
 getrandom = "0.4"
