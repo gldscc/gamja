@@ -61,27 +61,23 @@ pub(crate) async fn put(
         );
     }
     let etag = hex::encode(spool.md5);
-    let mut checksums = HashMap::from([
-        (
-            "crc32".to_owned(),
-            base64::engine::general_purpose::STANDARD.encode(spool.crc32.to_be_bytes()),
-        ),
-        (
-            "md5".to_owned(),
-            base64::engine::general_purpose::STANDARD.encode(spool.md5),
-        ),
-        (
-            "sha256".to_owned(),
-            base64::engine::general_purpose::STANDARD.encode(spool.sha256),
-        ),
-    ]);
-    if let Some(value) = &spool.crc32c {
+    let checksum_crc32 =
+        base64::engine::general_purpose::STANDARD.encode(spool.crc32.to_be_bytes());
+    let checksum_md5 = base64::engine::general_purpose::STANDARD.encode(spool.md5);
+    let checksum_sha256 = base64::engine::general_purpose::STANDARD.encode(spool.sha256);
+    let checksum_crc32c = spool.crc32c.clone();
+    let checksum_crc64nvme = spool.crc64nvme.clone();
+    let extra = usize::from(checksum_crc32c.is_some()) + usize::from(checksum_crc64nvme.is_some());
+    let mut checksums = HashMap::with_capacity(3 + extra);
+    checksums.insert("crc32".to_owned(), checksum_crc32.clone());
+    checksums.insert("md5".to_owned(), checksum_md5.clone());
+    checksums.insert("sha256".to_owned(), checksum_sha256.clone());
+    if let Some(value) = &checksum_crc32c {
         checksums.insert("crc32c".to_owned(), value.clone());
     }
-    if let Some(value) = &spool.crc64nvme {
+    if let Some(value) = &checksum_crc64nvme {
         checksums.insert("crc64nvme".to_owned(), value.clone());
     }
-    let output_checksums = checksums.clone();
     gateway
         .put_spool(
             dataset,
@@ -104,11 +100,11 @@ pub(crate) async fn put(
         .await?;
     Ok(S3Response::new(PutObjectOutput {
         e_tag: Some(ETag::Strong(etag)),
-        checksum_crc32: output_checksums.get("crc32").cloned(),
-        checksum_crc32c: output_checksums.get("crc32c").cloned(),
-        checksum_crc64nvme: output_checksums.get("crc64nvme").cloned(),
-        checksum_md5: output_checksums.get("md5").cloned(),
-        checksum_sha256: output_checksums.get("sha256").cloned(),
+        checksum_crc32: Some(checksum_crc32),
+        checksum_crc32c,
+        checksum_crc64nvme,
+        checksum_md5: Some(checksum_md5),
+        checksum_sha256: Some(checksum_sha256),
         ..Default::default()
     }))
 }

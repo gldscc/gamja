@@ -2,7 +2,7 @@
 
 use super::{
     AgentClient, AgentPool, CatalogClient, FilesClient, ObjectClient, StateClient,
-    catalog::RemoteCatalogLease,
+    catalog::{RemoteCatalogLease, SharedDatasetLease},
     pool::{CachedClient, resolve_cached},
 };
 use contracts::{
@@ -466,6 +466,10 @@ impl PooledCatalogClient {
     pub fn enter_with_ttl(&self, dataset: DatasetId, ttl_ms: u32) -> Result<RemoteCatalogLease> {
         self.current()?.enter_with_ttl(dataset, ttl_ms)
     }
+
+    pub fn enter_shared(&self, dataset: DatasetId) -> Result<SharedDatasetLease> {
+        self.current()?.enter_shared(dataset)
+    }
 }
 
 impl Directory for PooledCatalogClient {
@@ -482,7 +486,7 @@ impl Directory for PooledCatalogClient {
     }
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        self.current()?.enter(dataset)
+        Ok(Box::new(self.current()?.enter_shared(dataset)?))
     }
 
     fn bucket(&self, name: &str) -> Result<DatasetId> {
