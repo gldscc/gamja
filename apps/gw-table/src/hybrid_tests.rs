@@ -367,18 +367,19 @@ impl PartitionExecutor for MockHybridCluster {
     fn directory(
         &self,
         id: TableId,
-    ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
         self.dirs
             .lock()
             .unwrap()
             .get(&id)
             .cloned()
+            .map(Arc::new)
             .ok_or_else(|| DynamoError::not_found("dir not found"))
     }
     fn refresh_directory(
         &self,
         id: TableId,
-    ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
         self.directory(id)
     }
     fn route_key(

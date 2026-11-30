@@ -1,5 +1,5 @@
 //! Live cluster backend wiring `ControllerClient` + `AgentPool` + `PooledTableClient`
-//! with an explicit O(1) bounded on-demand LRU cache for table schemas and directories.
+//! with an explicit O(1) bounded on-demand CLOCK cache for table schemas and directories.
 
 use crate::{
     coordinator_2pc::PartitionExecutor,
@@ -11,168 +11,16 @@ use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
     PartitionId, PartitionRange, TableId, TableName, TablePort, TableSchema, VectorSearchPort,
 };
-use model::Error;
-use std::{
-    borrow::Borrow,
-    collections::HashMap,
-    hash::Hash,
-    sync::{Arc, Mutex},
-};
+use model::{ClockCache, Error};
+use std::sync::{Arc, RwLock};
 use transport::{
     AgentPool, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
     DeleteTableRequest, DescribeTableReply, DescribeTableRequest, DirectoryFetcher,
     ListTablesReply, ListTablesRequest, PooledTableClient, is_partition_moved_error,
 };
 
-/// Default bounded LRU capacity for on-demand table directories and schemas.
+/// Default bounded cache capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
-
-struct LruNode<K, V> {
-    key: K,
-    value: V,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-struct BoundedLru<K, V> {
-    capacity: usize,
-    index: HashMap<K, usize>,
-    nodes: Vec<Option<LruNode<K, V>>>,
-    free: Vec<usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-}
-
-impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
-    fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self {
-            capacity: cap,
-            index: HashMap::with_capacity(cap.min(256)),
-            nodes: Vec::new(),
-            free: Vec::new(),
-            head: None,
-            tail: None,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    fn get<Q>(&mut self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
-    {
-        let idx = *self.index.get(key)?;
-        self.move_to_front(idx);
-        self.nodes[idx].as_ref().map(|n| &n.value)
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        if let Some(&idx) = self.index.get(&key) {
-            if let Some(node) = self.nodes[idx].as_mut() {
-                node.value = value;
-            }
-            self.move_to_front(idx);
-            return;
-        }
-        if self.index.len() >= self.capacity {
-            self.evict_lru();
-        }
-        let idx = if let Some(slot) = self.free.pop() {
-            slot
-        } else {
-            self.nodes.push(None);
-            self.nodes.len() - 1
-        };
-        self.nodes[idx] = Some(LruNode {
-            key: key.clone(),
-            value,
-            prev: None,
-            next: self.head,
-        });
-        if let Some(old_head) = self.head {
-            if let Some(node) = self.nodes[old_head].as_mut() {
-                node.prev = Some(idx);
-            }
-        } else {
-            self.tail = Some(idx);
-        }
-        self.head = Some(idx);
-        self.index.insert(key, idx);
-    }
-
-    fn remove<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
-    {
-        let idx = self.index.remove(key)?;
-        self.unlink(idx);
-        let node = self.nodes[idx].take();
-        self.free.push(idx);
-        node.map(|n| n.value)
-    }
-
-    fn evict_lru(&mut self) {
-        let Some(tail_idx) = self.tail else {
-            return;
-        };
-        self.unlink(tail_idx);
-        if let Some(node) = self.nodes[tail_idx].take() {
-            self.index.remove(&node.key);
-        }
-        self.free.push(tail_idx);
-    }
-
-    fn move_to_front(&mut self, idx: usize) {
-        if self.head == Some(idx) {
-            return;
-        }
-        self.unlink(idx);
-        if let Some(node) = self.nodes[idx].as_mut() {
-            node.prev = None;
-            node.next = self.head;
-        }
-        if let Some(old_head) = self.head {
-            if let Some(node) = self.nodes[old_head].as_mut() {
-                node.prev = Some(idx);
-            }
-        } else {
-            self.tail = Some(idx);
-        }
-        self.head = Some(idx);
-    }
-
-    fn unlink(&mut self, idx: usize) {
-        let (prev, next) = match self.nodes[idx].as_ref() {
-            Some(node) => (node.prev, node.next),
-            None => return,
-        };
-        match prev {
-            Some(p) => {
-                if let Some(p_node) = self.nodes[p].as_mut() {
-                    p_node.next = next;
-                }
-            }
-            None => self.head = next,
-        }
-        match next {
-            Some(n) => {
-                if let Some(n_node) = self.nodes[n].as_mut() {
-                    n_node.prev = prev;
-                }
-            }
-            None => self.tail = prev,
-        }
-        if let Some(node) = self.nodes[idx].as_mut() {
-            node.prev = None;
-            node.next = None;
-        }
-    }
-}
 
 pub(crate) fn is_partition_retryable_error(error: &Error) -> bool {
     if is_partition_moved_error(error) {
@@ -190,13 +38,13 @@ pub(crate) fn is_partition_retryable_error(error: &Error) -> bool {
 }
 
 /// Live cluster backend wiring `ControllerClient` + `AgentPool` + `PooledTableClient`
-/// with bounded on-demand LRU directory and schema caching.
+/// with bounded on-demand CLOCK directory and schema caching.
 pub struct LiveTableBackend {
     pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
-    schemas_by_name: Mutex<BoundedLru<Arc<str>, Arc<TableSchema>>>,
-    schemas_by_id: Mutex<BoundedLru<TableId, Arc<TableSchema>>>,
+    schemas_by_name: RwLock<ClockCache<Arc<str>, Arc<TableSchema>>>,
+    schemas_by_id: RwLock<ClockCache<TableId, Arc<TableSchema>>>,
 }
 
 impl LiveTableBackend {
@@ -219,8 +67,8 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
-            schemas_by_name: Mutex::new(BoundedLru::new(cap)),
-            schemas_by_id: Mutex::new(BoundedLru::new(cap)),
+            schemas_by_name: RwLock::new(ClockCache::new(cap)),
+            schemas_by_id: RwLock::new(ClockCache::new(cap)),
         }
     }
 
@@ -238,7 +86,7 @@ impl LiveTableBackend {
     }
 
     pub fn schema_cache_len(&self) -> usize {
-        self.schemas_by_id.lock().map_or(0, |g| g.len())
+        self.schemas_by_id.read().map_or(0, |g| g.len())
     }
 
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
@@ -255,10 +103,10 @@ impl LiveTableBackend {
 
     fn cache_schema(&self, schema: TableSchema) -> Arc<TableSchema> {
         let arc = Arc::new(schema);
-        if let Ok(mut g) = self.schemas_by_name.lock() {
+        if let Ok(mut g) = self.schemas_by_name.write() {
             g.insert(Arc::from(arc.name.as_str()), Arc::clone(&arc));
         }
-        if let Ok(mut g) = self.schemas_by_id.lock() {
+        if let Ok(mut g) = self.schemas_by_id.write() {
             g.insert(arc.id, Arc::clone(&arc));
         }
         let _ = self.pooled.put_cached_schema((*arc).clone());
@@ -267,13 +115,13 @@ impl LiveTableBackend {
 
     fn invalidate_schema_name(&self, name: &str) {
         let mut removed_id = None;
-        if let Ok(mut g) = self.schemas_by_name.lock()
+        if let Ok(mut g) = self.schemas_by_name.write()
             && let Some(s) = g.remove(name)
         {
             removed_id = Some(s.id);
         }
         if let Some(id) = removed_id {
-            if let Ok(mut g) = self.schemas_by_id.lock() {
+            if let Ok(mut g) = self.schemas_by_id.write() {
                 g.remove(&id);
             }
             self.pooled.invalidate_table(id);
@@ -292,8 +140,9 @@ impl LiveTableBackend {
         let fresh = self.refresh_directory(table_id)?;
         fresh
             .partitions
-            .into_iter()
+            .iter()
             .find(|p| p.id == partition_id)
+            .cloned()
             .ok_or_else(|| {
                 DynamoError::not_found(format!(
                     "partition {partition_id} not found for table {table_id}"
@@ -362,7 +211,7 @@ impl PartitionExecutor for LiveTableBackend {
         table_name: &str,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
         TableName::validate_str(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
-        if let Ok(mut g) = self.schemas_by_name.lock()
+        if let Ok(g) = self.schemas_by_name.read()
             && let Some(cached) = g.get(table_name)
         {
             return Ok(Arc::clone(cached));
@@ -387,7 +236,7 @@ impl PartitionExecutor for LiveTableBackend {
         &self,
         table_id: TableId,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-        if let Ok(mut g) = self.schemas_by_id.lock()
+        if let Ok(g) = self.schemas_by_id.read()
             && let Some(cached) = g.get(&table_id)
         {
             return Ok(Arc::clone(cached));
@@ -409,9 +258,9 @@ impl PartitionExecutor for LiveTableBackend {
     fn directory(
         &self,
         table_id: TableId,
-    ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
         if let Some(cached) = self.pooled.cached_directory(table_id) {
-            return Ok((*cached).clone());
+            return Ok(cached);
         }
         self.refresh_directory(table_id)
     }
@@ -419,12 +268,10 @@ impl PartitionExecutor for LiveTableBackend {
     fn refresh_directory(
         &self,
         table_id: TableId,
-    ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
-        let dir = self
-            .pooled
+    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+        self.pooled
             .refresh_directory(table_id)
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok((*dir).clone())
+            .map_err(DynamoErrorMapper::from_model_error)
     }
 
     fn route_key(

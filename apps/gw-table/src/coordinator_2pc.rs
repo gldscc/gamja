@@ -34,11 +34,11 @@ pub trait PartitionExecutor: Send + Sync {
     fn directory(
         &self,
         table_id: TableId,
-    ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError>;
+    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError>;
     fn refresh_directory(
         &self,
         table_id: TableId,
-    ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError>;
+    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError>;
     fn route_key(
         &self,
         table_id: TableId,

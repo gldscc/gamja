@@ -451,8 +451,8 @@ impl PartitionExecutor for BranchAwareMockBackend {
     fn resolve_schema_by_id(&self, _id: TableId) -> Result<Arc<TableSchema>, DynamoError> {
         Ok(Arc::new(branch_test_schema()))
     }
-    fn directory(&self, id: TableId) -> Result<PartitionDirectorySnapshot, DynamoError> {
-        Ok(PartitionDirectorySnapshot {
+    fn directory(&self, id: TableId) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+        Ok(Arc::new(PartitionDirectorySnapshot {
             table_id: id,
             epoch: 1,
             partitions: vec![PartitionRange {
@@ -463,9 +463,12 @@ impl PartitionExecutor for BranchAwareMockBackend {
                 group_id: contracts::replication::ReplicaGroupId([1; 16]),
                 epoch: 1,
             }],
-        })
+        }))
     }
-    fn refresh_directory(&self, id: TableId) -> Result<PartitionDirectorySnapshot, DynamoError> {
+    fn refresh_directory(
+        &self,
+        id: TableId,
+    ) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
         self.directory(id)
     }
     fn route_key(&self, id: TableId, _pk: &[u8]) -> Result<PartitionRange, DynamoError> {

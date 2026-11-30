@@ -323,14 +323,17 @@ mod tests {
             Err(DynamoError::not_found("unused in scan tests"))
         }
 
-        fn directory(&self, _table_id: TableId) -> Result<PartitionDirectorySnapshot, DynamoError> {
+        fn directory(
+            &self,
+            _table_id: TableId,
+        ) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
             Err(DynamoError::not_found("unused in scan tests"))
         }
 
         fn refresh_directory(
             &self,
             _table_id: TableId,
-        ) -> Result<PartitionDirectorySnapshot, DynamoError> {
+        ) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
             Err(DynamoError::not_found("unused in scan tests"))
         }
 
