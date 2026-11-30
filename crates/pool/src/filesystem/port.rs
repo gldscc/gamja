@@ -1,9 +1,8 @@
 #[cfg(test)]
 mod tests {
     use contracts::files::{
-        EntryCondition, FileKind, FileProperty, FileSetAttributes, FilesError, FilesPort,
-        PropertyChange, TreeEditKind, TreeEditRequest, TreeEntrySpec, WriteGroupError, WriteOp,
-        WritePrecondition,
+        EntryCondition, FileKind, FileProperty, FileSetAttributes, FilesError, PropertyChange,
+        TreeEditKind, TreeEditRequest, TreeEntrySpec, WriteGroupError, WriteOp, WritePrecondition,
     };
     use model::DatasetId;
     use std::{io::Cursor, sync::atomic::AtomicBool};

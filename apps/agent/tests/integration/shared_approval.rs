@@ -7,7 +7,7 @@ use contracts::{
     agent::AgentAdmin,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     containers::{Create, Directory, Kind as ContainerKind},
-    files::{FileKind, FileSetAttributes, FilesPort},
+    files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort},
     routing::{OwnerEpoch, ShardId},
 };
 use gamja_agent::{

@@ -218,7 +218,10 @@ async fn stat_source(
             let epoch = if n.as_ref().is_some_and(|n| n.kind == "directory")
                 && matches!(method_copy.as_str(), "COPY" | "MOVE")
             {
-                Some(files.tree_epoch(&s)?)
+                let collections = files.as_collection().ok_or(Error::InvalidArgument(
+                    "collection transactions unsupported",
+                ))?;
+                Some(collections.tree_epoch(&s)?)
             } else {
                 None
             };

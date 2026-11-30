@@ -16,7 +16,7 @@ use crate::config::AgentConfig;
 use contracts::{
     ObjectService, StateCondition, StateMutation, StateStore,
     containers::{Container, Kind, UploadActivity},
-    files::{FilesError, FilesPort},
+    files::{FilesError, FilesMetaPort, FilesPort},
 };
 use model::{DatasetId, Error, MutexExt, Result, RwLockExt};
 use state::{

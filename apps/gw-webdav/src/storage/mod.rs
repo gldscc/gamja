@@ -4,7 +4,8 @@
 mod io;
 
 use auth::user::storage::{
-    Binding, Collection, Directory as ListingDir, MoveOutcome, Node, Reader, Share, Storage,
+    Binding, Collection, CollectionStorage, Directory as ListingDir, MoveOutcome, Node,
+    PropertyStorage, Reader, Share, Storage,
 };
 use contracts::{
     FileProperty,
@@ -107,7 +108,7 @@ impl RemoteFilesStorage {
     }
 }
 
-impl Storage for RemoteFilesStorage {
+impl CollectionStorage for RemoteFilesStorage {
     fn tree_epoch(&self, share: &str) -> Result<u64> {
         self.with_share(share, |a, _, _| {
             a.files.tree_epoch().map_err(map_files_error)
@@ -197,7 +198,9 @@ impl Storage for RemoteFilesStorage {
             })
         })
     }
+}
 
+impl PropertyStorage for RemoteFilesStorage {
     fn properties(&self, share: &str, path: &str) -> Result<Vec<FileProperty>> {
         self.with_share(share, |a, _, _| {
             let inode = a.resolve(path)?;
@@ -243,6 +246,16 @@ impl Storage for RemoteFilesStorage {
                 .map_err(map_files_error)?;
             Ok(to_node(name, next))
         })
+    }
+}
+
+impl Storage for RemoteFilesStorage {
+    fn as_collection(&self) -> Option<&dyn CollectionStorage> {
+        Some(self)
+    }
+
+    fn as_properties(&self) -> Option<&dyn PropertyStorage> {
+        Some(self)
     }
 
     fn bind(&self, share: &str) -> Result<Binding> {

@@ -8,7 +8,7 @@ use super::{
 use contracts::{
     StateCondition, StateMutation,
     containers::{Container, Create, Directory, Kind},
-    files::{FilesError, FilesPort},
+    files::{FilesError, FilesMetaPort},
 };
 use model::{DatasetId, Error, MutexExt, Result, RwLockExt};
 use std::sync::atomic::Ordering;

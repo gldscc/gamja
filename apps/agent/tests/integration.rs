@@ -27,7 +27,7 @@ use contracts::{
     ObjectService, StateStore,
     agent::{AgentAdmin, DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcRequest},
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
-    files::{FileKind, FileSetAttributes, FilesPort},
+    files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort},
 };
 use gamja_agent::{
     AgentConfig, AgentNode,

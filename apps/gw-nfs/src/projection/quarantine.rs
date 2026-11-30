@@ -6,8 +6,8 @@ use contracts::{
     FileProperty,
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-        FilesExportInfo, FilesPort, FilesResult, PropertyChange, TreeEditRequest, WriteGroupError,
-        WriteOp, WriteSlice,
+        FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult, FilesTreePort,
+        PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
 };
 use std::{
@@ -42,7 +42,7 @@ impl<F> QuarantineFilesDecorator<F> {
     }
 }
 
-impl<F: FilesPort> FilesPort for QuarantineFilesDecorator<F> {
+impl<F: FilesMetaPort> FilesMetaPort for QuarantineFilesDecorator<F> {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         self.inner.export_info()
     }
@@ -142,11 +142,6 @@ impl<F: FilesPort> FilesPort for QuarantineFilesDecorator<F> {
         self.inner.setattr(inode, attributes)
     }
 
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.ensure_not_quarantined(true)?;
-        self.inner.commit(inode, offset, count)
-    }
-
     fn readlink(&self, inode: u64) -> FilesResult<String> {
         self.ensure_not_quarantined(false)?;
         self.inner.readlink(inode)
@@ -164,6 +159,13 @@ impl<F: FilesPort> FilesPort for QuarantineFilesDecorator<F> {
 
     fn close(&self, inode: u64) -> FilesResult<()> {
         self.inner.close(inode)
+    }
+}
+
+impl<F: FilesIoPort> FilesIoPort for QuarantineFilesDecorator<F> {
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+        self.ensure_not_quarantined(true)?;
+        self.inner.commit(inode, offset, count)
     }
 
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
@@ -255,7 +257,9 @@ impl<F: FilesPort> FilesPort for QuarantineFilesDecorator<F> {
             .map_err(|error| WriteGroupError::Failed { error })?;
         self.inner.write_group_slices(ops)
     }
+}
 
+impl<F: FilesPropertyPort> FilesPropertyPort for QuarantineFilesDecorator<F> {
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
         self.ensure_not_quarantined(false)?;
         self.inner.properties_get(inode)
@@ -273,6 +277,18 @@ impl<F: FilesPort> FilesPort for QuarantineFilesDecorator<F> {
             .properties_patch(parent, name, condition, changes)
     }
 
+    fn metadata_for_version(
+        &self,
+        inode: u64,
+        generation: u64,
+        change: u64,
+    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+        self.ensure_not_quarantined(false)?;
+        self.inner.metadata_for_version(inode, generation, change)
+    }
+}
+
+impl<F: FilesTreePort> FilesTreePort for QuarantineFilesDecorator<F> {
     fn tree_epoch(&self) -> FilesResult<u64> {
         self.ensure_not_quarantined(false)?;
         self.inner.tree_epoch()
@@ -285,16 +301,6 @@ impl<F: FilesPort> FilesPort for QuarantineFilesDecorator<F> {
     ) -> FilesResult<FileAttributes> {
         self.ensure_not_quarantined(true)?;
         self.inner.tree_edit(request, cancel)
-    }
-
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        self.ensure_not_quarantined(false)?;
-        self.inner.metadata_for_version(inode, generation, change)
     }
 }
 

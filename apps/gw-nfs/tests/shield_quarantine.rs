@@ -6,8 +6,8 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-        FileTime, FilesError, FilesExportInfo, FilesPort, FilesResult, PropertyChange,
-        TreeEditRequest, WriteGroupError, WriteOp,
+        FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
+        FilesResult, FilesTreePort, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
     },
     security_shield::QuarantinedPrincipal,
     state::RecordVisit,
@@ -53,7 +53,7 @@ impl MemFiles {
     }
 }
 
-impl FilesPort for MemFiles {
+impl FilesMetaPort for MemFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(self.info)
     }
@@ -130,9 +130,6 @@ impl FilesPort for MemFiles {
     fn setattr(&self, _inode: u64, _a: &FileSetAttributes) -> FilesResult<()> {
         Err(FilesError::ReadOnly)
     }
-    fn commit(&self, _inode: u64, _off: u64, _cnt: u32) -> FilesResult<()> {
-        Ok(())
-    }
     fn readlink(&self, _inode: u64) -> FilesResult<String> {
         Err(FilesError::invalid("n/a"))
     }
@@ -143,6 +140,12 @@ impl FilesPort for MemFiles {
         Ok(())
     }
     fn close(&self, _inode: u64) -> FilesResult<()> {
+        Ok(())
+    }
+}
+
+impl FilesIoPort for MemFiles {
+    fn commit(&self, _inode: u64, _off: u64, _cnt: u32) -> FilesResult<()> {
         Ok(())
     }
     fn read(&self, _inode: u64, _off: u64, _out: &mut [u8]) -> FilesResult<usize> {
@@ -187,6 +190,9 @@ impl FilesPort for MemFiles {
             error: FilesError::ReadOnly,
         })
     }
+}
+
+impl FilesPropertyPort for MemFiles {
     fn properties_get(&self, _inode: u64) -> FilesResult<Vec<FileProperty>> {
         Ok(Vec::new())
     }
@@ -199,6 +205,17 @@ impl FilesPort for MemFiles {
     ) -> FilesResult<FileAttributes> {
         Err(FilesError::ReadOnly)
     }
+    fn metadata_for_version(
+        &self,
+        _i: u64,
+        _g: u64,
+        _c: u64,
+    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+        Ok((None, Vec::new()))
+    }
+}
+
+impl FilesTreePort for MemFiles {
     fn tree_epoch(&self) -> FilesResult<u64> {
         Ok(1)
     }
@@ -208,14 +225,6 @@ impl FilesPort for MemFiles {
         _c: &std::sync::atomic::AtomicBool,
     ) -> FilesResult<FileAttributes> {
         Err(FilesError::ReadOnly)
-    }
-    fn metadata_for_version(
-        &self,
-        _i: u64,
-        _g: u64,
-        _c: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        Ok((None, Vec::new()))
     }
 }
 

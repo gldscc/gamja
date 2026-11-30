@@ -1,8 +1,8 @@
 //! Pure domain contracts for remote and local filesystem operations (`FilesPort`).
 //!
-//! Transport- and storage-agnostic POD types and trait shared by `gamja-agent`
-//! (backed locally by `pool::Files`), `transport::FilesClient`, `crates/nfs`,
-//! `crates/webdav`, and `gamja-console`.
+//! Transport- and storage-agnostic POD types and segregated sub-ports shared by
+//! `gamja-agent` (backed locally by `pool::Files`), `transport::FilesClient`,
+//! `crates/nfs`, `crates/webdav`, and `gamja-console`.
 
 mod error;
 mod types;
@@ -20,11 +20,8 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-/// Synchronous filesystem port shared across local `pool::Files` and remote `/v1/files*` RPC.
-///
-/// All mutating calls must be durable before returning `Ok`. No DB transactions or host
-/// filesystem paths cross this boundary.
-pub trait FilesPort: Send + Sync {
+/// POSIX namespace, directory traversal, attribute, and handle-lifecycle sub-port.
+pub trait FilesMetaPort: Send + Sync {
     fn export_info(&self) -> FilesResult<FilesExportInfo>;
     fn getattr(&self, inode: u64) -> FilesResult<FileAttributes>;
     fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64>;
@@ -70,11 +67,15 @@ pub trait FilesPort: Send + Sync {
         target_condition: EntryCondition,
     ) -> FilesResult<()>;
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()>;
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()>;
     fn readlink(&self, inode: u64) -> FilesResult<String>;
     fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()>;
     fn open(&self, inode: u64) -> FilesResult<()>;
     fn close(&self, inode: u64) -> FilesResult<()>;
+}
+
+/// Byte-stream, range, conditional replacement, commit, and batched write sub-port.
+pub trait FilesIoPort: Send + Sync {
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()>;
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize>;
     fn read_version(
         &self,
@@ -136,7 +137,7 @@ pub trait FilesPort: Send + Sync {
     ) -> FilesResult<FileAttributes>;
     /// Atomic FILE_SYNC4 multi-write batch with per-inode precondition verification.
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError>;
-    /// Borrowed zero-copy variant of [`FilesPort::write_group`].
+    /// Borrowed zero-copy variant of [`FilesIoPort::write_group`].
     fn write_group_slices(
         &self,
         ops: &[WriteSlice<'_>],
@@ -152,6 +153,10 @@ pub trait FilesPort: Send + Sync {
             .collect();
         self.write_group(&owned)
     }
+}
+
+/// Extended properties and versioned application-metadata sub-port.
+pub trait FilesPropertyPort: Send + Sync {
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>>;
     fn properties_patch(
         &self,
@@ -159,12 +164,6 @@ pub trait FilesPort: Send + Sync {
         name: &str,
         condition: EntryCondition,
         changes: &[PropertyChange],
-    ) -> FilesResult<FileAttributes>;
-    fn tree_epoch(&self) -> FilesResult<u64>;
-    fn tree_edit(
-        &self,
-        request: &TreeEditRequest,
-        cancel: &AtomicBool,
     ) -> FilesResult<FileAttributes>;
     fn metadata_for_version(
         &self,
@@ -174,7 +173,26 @@ pub trait FilesPort: Send + Sync {
     ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)>;
 }
 
-impl<T: FilesPort + ?Sized> FilesPort for Arc<T> {
+/// Directory-tree epoch and atomic collection-edit transaction sub-port.
+pub trait FilesTreePort: Send + Sync {
+    fn tree_epoch(&self) -> FilesResult<u64>;
+    fn tree_edit(
+        &self,
+        request: &TreeEditRequest,
+        cancel: &AtomicBool,
+    ) -> FilesResult<FileAttributes>;
+}
+
+/// Synchronous filesystem port shared across local `pool::Files` and remote `/v1/files*` RPC.
+///
+/// Composes [`FilesMetaPort`], [`FilesIoPort`], [`FilesPropertyPort`], and [`FilesTreePort`] via a
+/// blanket implementation. All mutating calls must be durable before returning `Ok`. No DB
+/// transactions or host filesystem paths cross this boundary.
+pub trait FilesPort: FilesMetaPort + FilesIoPort + FilesPropertyPort + FilesTreePort {}
+
+impl<T: FilesMetaPort + FilesIoPort + FilesPropertyPort + FilesTreePort + ?Sized> FilesPort for T {}
+
+impl<T: FilesMetaPort + ?Sized> FilesMetaPort for Arc<T> {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         (**self).export_info()
     }
@@ -249,9 +267,6 @@ impl<T: FilesPort + ?Sized> FilesPort for Arc<T> {
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
         (**self).setattr(inode, attributes)
     }
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        (**self).commit(inode, offset, count)
-    }
     fn readlink(&self, inode: u64) -> FilesResult<String> {
         (**self).readlink(inode)
     }
@@ -263,6 +278,12 @@ impl<T: FilesPort + ?Sized> FilesPort for Arc<T> {
     }
     fn close(&self, inode: u64) -> FilesResult<()> {
         (**self).close(inode)
+    }
+}
+
+impl<T: FilesIoPort + ?Sized> FilesIoPort for Arc<T> {
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+        (**self).commit(inode, offset, count)
     }
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
         (**self).read(inode, offset, output)
@@ -327,6 +348,9 @@ impl<T: FilesPort + ?Sized> FilesPort for Arc<T> {
     ) -> std::result::Result<Vec<usize>, WriteGroupError> {
         (**self).write_group_slices(ops)
     }
+}
+
+impl<T: FilesPropertyPort + ?Sized> FilesPropertyPort for Arc<T> {
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
         (**self).properties_get(inode)
     }
@@ -339,6 +363,17 @@ impl<T: FilesPort + ?Sized> FilesPort for Arc<T> {
     ) -> FilesResult<FileAttributes> {
         (**self).properties_patch(parent, name, condition, changes)
     }
+    fn metadata_for_version(
+        &self,
+        inode: u64,
+        generation: u64,
+        change: u64,
+    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+        (**self).metadata_for_version(inode, generation, change)
+    }
+}
+
+impl<T: FilesTreePort + ?Sized> FilesTreePort for Arc<T> {
     fn tree_epoch(&self) -> FilesResult<u64> {
         (**self).tree_epoch()
     }
@@ -348,14 +383,6 @@ impl<T: FilesPort + ?Sized> FilesPort for Arc<T> {
         cancel: &AtomicBool,
     ) -> FilesResult<FileAttributes> {
         (**self).tree_edit(request, cancel)
-    }
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        (**self).metadata_for_version(inode, generation, change)
     }
 }
 

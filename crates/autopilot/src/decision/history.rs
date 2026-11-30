@@ -1,0 +1,181 @@
+//! Bounded in-memory prescription history and approval-card synchronization.
+
+use super::{
+    features::ClusterFeatureVector,
+    review::Tier2AiReview,
+    types::{DecisionEvalResult, DecisionPrescription, PrescriptionStatus, VerificationOutcome},
+};
+use crate::{
+    audit::AuditLog,
+    coalescer::{AlertEvent, MaintenanceKind},
+    playbooks::EvidenceBundle,
+    policy::{ActionTier, ApprovalCardStatus},
+    scrubber::scrub_outbound,
+};
+
+const MAX_RETAINED_PRESCRIPTIONS: usize = 512;
+
+pub(super) struct MaintenanceSuppressionArgs<'a> {
+    pub incident_id: &'a str,
+    pub marker_id: &'a str,
+    pub kind: MaintenanceKind,
+    pub now_ms: u64,
+    pub features: ClusterFeatureVector,
+    pub audit: &'a mut AuditLog,
+}
+
+pub(super) struct DefaultAdvisoryArgs<'a> {
+    pub prescription_id: String,
+    pub incident_id: &'a str,
+    pub alert: &'a AlertEvent,
+    pub now_ms: u64,
+    pub actor: &'a str,
+    pub audit: &'a mut AuditLog,
+    pub features: ClusterFeatureVector,
+    pub evidence: Option<EvidenceBundle>,
+    pub maintenance_marker_id: Option<String>,
+}
+
+/// Bounded ring-like history of recent [`DecisionPrescription`] records.
+pub(super) struct PrescriptionHistory {
+    prescriptions: Vec<DecisionPrescription>,
+    next_prescription_seq: u64,
+}
+
+impl PrescriptionHistory {
+    pub(super) fn new() -> Self {
+        Self {
+            prescriptions: Vec::new(),
+            next_prescription_seq: 1,
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[DecisionPrescription] {
+        &self.prescriptions
+    }
+
+    pub(super) fn clone_list(&self) -> Vec<DecisionPrescription> {
+        self.prescriptions.clone()
+    }
+
+    pub(super) fn allocate_id(&mut self) -> String {
+        let id = format!("rx-{:06}", self.next_prescription_seq);
+        self.next_prescription_seq += 1;
+        id
+    }
+
+    pub(super) fn push(&mut self, prescription: DecisionPrescription) {
+        if self.prescriptions.len() >= MAX_RETAINED_PRESCRIPTIONS {
+            let drain_count = self.prescriptions.len() - MAX_RETAINED_PRESCRIPTIONS + 1;
+            self.prescriptions.drain(0..drain_count);
+        }
+        self.prescriptions.push(prescription);
+    }
+
+    pub(super) fn sync_card_status(&mut self, card_id: &str, status: ApprovalCardStatus) {
+        let new_status = match status {
+            ApprovalCardStatus::Pending => PrescriptionStatus::PendingApproval,
+            ApprovalCardStatus::Approved => PrescriptionStatus::Approved,
+            ApprovalCardStatus::Rejected => PrescriptionStatus::Rejected,
+        };
+        for rx in &mut self.prescriptions {
+            if rx.approval_card_id.as_deref() == Some(card_id) {
+                rx.status = new_status;
+            }
+        }
+    }
+
+    pub(super) fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
+        for rx in &mut self.prescriptions {
+            if rx.approval_card_id.as_deref() == Some(card_id) {
+                rx.ai_review = Some(review.clone());
+            }
+        }
+    }
+
+    pub(super) fn record_maintenance_suppression(
+        &mut self,
+        args: MaintenanceSuppressionArgs<'_>,
+    ) -> DecisionPrescription {
+        let rx_id = self.allocate_id();
+        let audit_seq = args
+            .audit
+            .append(
+                args.now_ms,
+                "autopilot:maintenance_guard",
+                ActionTier::Tier0ReadOnly,
+                format!("suppress_ticket:{}:{}", args.incident_id, args.marker_id),
+                "suppressed_maintenance",
+            )
+            .seq;
+        let prescription = DecisionPrescription {
+            prescription_id: rx_id,
+            incident_id: args.incident_id.to_owned(),
+            rule_id: "maintenance-conflict-guard".to_owned(),
+            title: "Suppressed during active maintenance window".to_owned(),
+            root_cause: format!(
+                "Active {:?} maintenance marker '{}'",
+                args.kind, args.marker_id
+            ),
+            confidence_pct: 100,
+            tier: ActionTier::Tier0ReadOnly,
+            recommended_action: "Defer remediation until maintenance window clears".to_owned(),
+            rollback_hint: "No mutation executed".to_owned(),
+            status: PrescriptionStatus::SuppressedByMaintenance,
+            approval_card_id: None,
+            verification: Some(VerificationOutcome::NotRequired),
+            audit_seq,
+            created_at_ms: args.now_ms,
+            features: args.features,
+            dossier: None,
+            ai_review: None,
+        };
+        self.push(prescription.clone());
+        prescription
+    }
+
+    pub(super) fn record_default_advisory(
+        &mut self,
+        args: DefaultAdvisoryArgs<'_>,
+    ) -> DecisionEvalResult {
+        let audit_seq = args
+            .audit
+            .append(
+                args.now_ms,
+                args.actor,
+                ActionTier::Tier0ReadOnly,
+                format!("prescription:{}:default-advisory", args.prescription_id),
+                "advisory_recorded",
+            )
+            .seq;
+        let prescription = DecisionPrescription {
+            prescription_id: args.prescription_id,
+            incident_id: args.incident_id.to_owned(),
+            rule_id: "builtin-default-advisory".to_owned(),
+            title: "No automated remediation rule matched".to_owned(),
+            root_cause: scrub_outbound(&args.alert.summary).sanitized,
+            confidence_pct: 50,
+            tier: ActionTier::Tier0ReadOnly,
+            recommended_action: "Monitor telemetry and inspect Tier-0 diagnostics via Pilot"
+                .to_owned(),
+            rollback_hint: "Read-only advisory; no cluster mutation executed".to_owned(),
+            status: PrescriptionStatus::Advisory,
+            approval_card_id: None,
+            verification: Some(VerificationOutcome::NotRequired),
+            audit_seq,
+            created_at_ms: args.now_ms,
+            features: args.features,
+            dossier: None,
+            ai_review: None,
+        };
+        self.push(prescription.clone());
+        DecisionEvalResult {
+            prescription,
+            executed_tier1: Vec::new(),
+            blocked_cards: Vec::new(),
+            evidence: args.evidence,
+            suppressed_by_maintenance: false,
+            maintenance_marker_id: args.maintenance_marker_id,
+        }
+    }
+}
