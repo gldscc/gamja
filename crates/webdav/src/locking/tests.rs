@@ -525,3 +525,32 @@ async fn scan_lazy_prune_respects_bound_cas_and_handles_cleanup_errors() {
     assert_eq!(underflow_safe.len(), 2);
     gateway.quiesce(Duration::from_secs(3)).await.unwrap();
 }
+
+#[test]
+fn covers_preserves_root_and_exact_segment_prefix_semantics() {
+    // Share root ("") covers itself always and descendants only when deep=true.
+    assert!(covers("", "", false));
+    assert!(covers("", "", true));
+    assert!(!covers("", "a", false));
+    assert!(covers("", "a", true));
+    assert!(covers("", "a/b/c", true));
+
+    // Exact match holds regardless of depth.
+    assert!(covers("dir", "dir", false));
+    assert!(covers("dir", "dir", true));
+    assert!(covers("dir/sub", "dir/sub", false));
+
+    // Nested descendants match only when deep=true.
+    assert!(!covers("dir", "dir/file", false));
+    assert!(covers("dir", "dir/file", true));
+    assert!(covers("dir", "dir/sub/file", true));
+    assert!(covers("dir/sub", "dir/sub/file", true));
+
+    // Sibling paths sharing a string prefix must not match.
+    assert!(!covers("dir", "dir2", true));
+    assert!(!covers("dir", "dir2/file", true));
+    assert!(!covers("dir/sub", "dir/sub2", true));
+    assert!(!covers("dir/sub", "dir/sub2/file", true));
+    assert!(!covers("dir/sub", "dir", true));
+    assert!(!covers("dir", "", true));
+}
