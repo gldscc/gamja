@@ -3,13 +3,12 @@
 use super::{
     RpcResponse,
     frame::{
-        CREDIT_UNIT_BYTES, DEFAULT_WINDOW_BYTES, FLAG_FIN, FrameHeader, HEADER_BYTES, QosTier,
-        STREAM_CHUNK_BYTES,
+        CREDIT_UNIT_BYTES, DEFAULT_WINDOW_BYTES, FLAG_FIN, FrameHeader, QosTier, STREAM_CHUNK_BYTES,
     },
     protocol::{
-        FrameEmit, FrameParts, ResponseOpen, decode_inbound_request, emit_inline_request,
-        forward_response_frame, next_upload_first_frame, open_response_stream,
-        stream_response_frames,
+        FrameEmit, FrameParts, FrameReadErrorMessages, InlineRequest, ResponseOpen,
+        decode_inbound_request, emit_inline_request, forward_response_frame,
+        next_upload_first_frame, open_response_stream, read_frame_with_buf, stream_response_frames,
     },
     qos::{CreditGate, tier_for_request},
 };
@@ -209,25 +208,19 @@ fn extract_quic_peer(
     }
 }
 
+const QUIC_FRAME_ERRORS: FrameReadErrorMessages = FrameReadErrorMessages {
+    header_timeout: "GJRPC01 QUIC frame header timed out",
+    header_eof: "GJRPC01 QUIC stream interrupted",
+    body_timeout: "GJRPC01 QUIC frame body timed out",
+    body_eof: "GJRPC01 QUIC body interrupted",
+};
+
 async fn read_quic_frame(
     recv: &mut quinn::RecvStream,
+    buf: &mut BytesMut,
     timeout: Duration,
 ) -> Result<(FrameHeader, Bytes)> {
-    let mut raw_hdr = [0u8; HEADER_BYTES];
-    tokio::time::timeout(timeout, recv.read_exact(&mut raw_hdr))
-        .await
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC frame header timed out".into()))?
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC stream interrupted".into()))?;
-    let hdr = FrameHeader::decode(&raw_hdr)?;
-    if hdr.payload_len == 0 {
-        return Ok((hdr, Bytes::new()));
-    }
-    let mut buf = BytesMut::zeroed(hdr.payload_len as usize);
-    tokio::time::timeout(timeout, recv.read_exact(&mut buf))
-        .await
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC frame body timed out".into()))?
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 QUIC body interrupted".into()))?;
-    Ok((hdr, buf.freeze()))
+    read_frame_with_buf(recv, buf, timeout, &QUIC_FRAME_ERRORS).await
 }
 
 impl FrameEmit for quinn::SendStream {
@@ -275,7 +268,9 @@ async fn serve_quic_stream(
     credit_gate: Arc<CreditGate>,
 ) {
     let timeout = state.config.request_timeout;
-    let Ok((first_hdr, first_payload)) = read_quic_frame(&mut recv, timeout).await else {
+    let mut read_buf = BytesMut::new();
+    let Ok((first_hdr, first_payload)) = read_quic_frame(&mut recv, &mut read_buf, timeout).await
+    else {
         return;
     };
     if first_hdr.is_response() || first_hdr.is_credit() {
@@ -308,7 +303,7 @@ async fn serve_quic_stream(
                 return;
             }
             loop {
-                match read_quic_frame(&mut recv, timeout).await {
+                match read_quic_frame(&mut recv, &mut read_buf, timeout).await {
                     Ok((hdr, payload)) => {
                         if hdr.is_credit() {
                             continue;
@@ -440,12 +435,14 @@ pub(crate) async fn execute_unary_or_stream(
         let body = inline_body.unwrap_or_default();
         emit_inline_request(
             &mut send,
-            qos,
-            opcode,
-            stream_id,
+            InlineRequest {
+                qos,
+                opcode,
+                stream_id,
+                head_bytes,
+                body,
+            },
             || window,
-            head_bytes,
-            body,
         )
         .await?;
         let _ = send.finish();
@@ -478,8 +475,9 @@ async fn read_quic_response(
     expected_stream: u32,
     timeout: Duration,
 ) -> Result<RpcResponse> {
+    let mut read_buf = BytesMut::new();
     let (hdr, payload) = loop {
-        let (h, p) = read_quic_frame(&mut recv, timeout).await?;
+        let (h, p) = read_quic_frame(&mut recv, &mut read_buf, timeout).await?;
         if h.is_credit() {
             continue;
         }
@@ -490,7 +488,7 @@ async fn read_quic_response(
         ResponseOpen::Streaming { tx, response } => {
             tokio::spawn(async move {
                 loop {
-                    match read_quic_frame(&mut recv, timeout).await {
+                    match read_quic_frame(&mut recv, &mut read_buf, timeout).await {
                         Ok((frame_hdr, data)) => {
                             if frame_hdr.is_credit() {
                                 continue;

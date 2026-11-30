@@ -9,12 +9,79 @@ use super::{
     qos::{CreditGate, tier_for_opcode},
 };
 use crate::server::ResponseBody;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, Response};
 use model::{Error, Result};
-use std::sync::atomic::{AtomicU32, Ordering};
-use tokio::sync::mpsc;
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::mpsc,
+};
+
+use super::frame::HEADER_BYTES;
+
+/// Maximum `BytesMut` capacity retained per connection/stream reader between frames (512 KiB).
+pub(crate) const RETAINED_READ_BUF_CAP: usize = 512 * 1024;
+
+/// Transport-specific timeout/EOF error messages for [`read_frame_with_buf`].
+pub(crate) struct FrameReadErrorMessages {
+    pub(crate) header_timeout: &'static str,
+    pub(crate) header_eof: &'static str,
+    pub(crate) body_timeout: &'static str,
+    pub(crate) body_eof: &'static str,
+}
+
+/// Read a single `GJRPC01` wire frame using a caller-owned reusable `BytesMut` buffer,
+/// avoiding per-frame `BytesMut::zeroed` initialization and heap reallocations.
+pub(crate) async fn read_frame_with_buf<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    timeout: Duration,
+    msgs: &FrameReadErrorMessages,
+) -> Result<(FrameHeader, Bytes)> {
+    let mut raw_hdr = [0u8; HEADER_BYTES];
+    tokio::time::timeout(timeout, reader.read_exact(&mut raw_hdr))
+        .await
+        .map_err(|_| Error::OutcomeUnknown(msgs.header_timeout.into()))?
+        .map_err(|_| Error::OutcomeUnknown(msgs.header_eof.into()))?;
+    let hdr = FrameHeader::decode(&raw_hdr)?;
+    let payload_len = hdr.payload_len as usize;
+    if payload_len == 0 {
+        return Ok((hdr, Bytes::new()));
+    }
+    buf.clear();
+    buf.reserve(payload_len);
+    if buf.capacity() > RETAINED_READ_BUF_CAP && payload_len <= RETAINED_READ_BUF_CAP {
+        *buf = BytesMut::with_capacity(payload_len);
+    }
+    tokio::time::timeout(timeout, async {
+        while buf.len() < payload_len {
+            let remaining = (payload_len - buf.len()) as u64;
+            // Cap read_buf to `remaining` so pipelined bytes from subsequent frames stay in `reader`.
+            let n = (&mut *reader).take(remaining).read_buf(buf).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading GJRPC01 frame body",
+                ));
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| Error::OutcomeUnknown(msgs.body_timeout.into()))?
+    .map_err(|_| Error::OutcomeUnknown(msgs.body_eof.into()))?;
+
+    let payload = buf.split_to(payload_len).freeze();
+    if payload_len > RETAINED_READ_BUF_CAP || buf.capacity() > RETAINED_READ_BUF_CAP {
+        *buf = BytesMut::new();
+    }
+    Ok((hdr, payload))
+}
 
 /// Async sink for emitting zero-copy `GJRPC01` [`FrameParts`] across QUIC or TCP Mux.
 pub(crate) trait FrameEmit {
@@ -98,6 +165,13 @@ pub(crate) async fn stream_response_frames<S: FrameEmit>(
     let mut body = response.into_body();
     let mut head_pending: Option<Bytes> = Some(head_bytes);
     let mut pending: Option<(Bytes, Bytes)> = None;
+    let target = ResponseStreamTarget {
+        qos,
+        base_flags,
+        opcode: req_hdr.opcode,
+        stream_id: req_hdr.stream_id,
+        credit_gate,
+    };
 
     while let Some(Ok(frame)) = body.frame().await {
         let Ok(data) = frame.into_data() else {
@@ -107,18 +181,7 @@ pub(crate) async fn stream_response_frames<S: FrameEmit>(
             continue;
         }
         if let Some((prev_head, prev_body)) = pending.take() {
-            emit_response_pair(
-                sink,
-                qos,
-                base_flags,
-                req_hdr.opcode,
-                req_hdr.stream_id,
-                credit_gate,
-                prev_head,
-                prev_body,
-                false,
-            )
-            .await?;
+            emit_response_pair(sink, &target, prev_head, prev_body, false).await?;
         }
         let prefix = head_pending.take().unwrap_or_default();
         pending = Some((prefix, data));
@@ -127,32 +190,31 @@ pub(crate) async fn stream_response_frames<S: FrameEmit>(
     let (final_head, final_body) = pending
         .or_else(|| head_pending.map(|h| (h, Bytes::new())))
         .unwrap_or_default();
-    emit_response_pair(
-        sink,
-        qos,
-        base_flags,
-        req_hdr.opcode,
-        req_hdr.stream_id,
-        credit_gate,
-        final_head,
-        final_body,
-        true,
-    )
-    .await
+    emit_response_pair(sink, &target, final_head, final_body, true).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn emit_response_pair<S: FrameEmit>(
-    sink: &mut S,
+struct ResponseStreamTarget<'a> {
     qos: QosTier,
     base_flags: u8,
     opcode: u8,
     stream_id: u32,
-    credit_gate: &CreditGate,
+    credit_gate: &'a CreditGate,
+}
+
+async fn emit_response_pair<S: FrameEmit>(
+    sink: &mut S,
+    target: &ResponseStreamTarget<'_>,
     head: Bytes,
     body: Bytes,
     is_final: bool,
 ) -> Result<()> {
+    let ResponseStreamTarget {
+        qos,
+        base_flags,
+        opcode,
+        stream_id,
+        credit_gate,
+    } = *target;
     let total_len = head.len() + body.len();
     if total_len <= MAX_FRAME_BODY {
         let flags = base_flags | if is_final { FLAG_FIN } else { 0 };
@@ -247,17 +309,28 @@ pub(crate) async fn next_upload_first_frame(
     }
 }
 
+/// Parameters for emitting an inline `GJRPC01` request across one or more zero-copy frames.
+pub(crate) struct InlineRequest {
+    pub(crate) qos: QosTier,
+    pub(crate) opcode: u8,
+    pub(crate) stream_id: u32,
+    pub(crate) head_bytes: Bytes,
+    pub(crate) body: Bytes,
+}
+
 /// Emit an inline request (`head_bytes` + `body`) as zero-copy [`FrameParts`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn emit_inline_request<S: FrameEmit>(
     sink: &mut S,
-    qos: QosTier,
-    opcode: u8,
-    stream_id: u32,
+    req: InlineRequest,
     window: impl Fn() -> u16,
-    head_bytes: Bytes,
-    body: Bytes,
 ) -> Result<()> {
+    let InlineRequest {
+        qos,
+        opcode,
+        stream_id,
+        head_bytes,
+        body,
+    } = req;
     let total = head_bytes.len() + body.len();
     if total <= MAX_FRAME_BODY {
         let hdr = FrameHeader::new(qos, FLAG_FIN, opcode, stream_id, total as u32, window())?;
@@ -341,4 +414,194 @@ pub(crate) async fn forward_response_frame(
         return true;
     }
     frame_hdr.is_fin()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::frame::opcode;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn read_frame_with_buf_reuses_and_shrinks_without_corrupting_pipelined_frames() {
+        let (mut client_w, mut server_r) = tokio::io::duplex(2 * 1024 * 1024);
+        let small_a = Bytes::from(vec![0x11u8; 128]);
+        let large = Bytes::from(
+            (0..(RETAINED_READ_BUF_CAP + 4096))
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let small_b = Bytes::from(vec![0x33u8; 256]);
+
+        let frames = [
+            (
+                FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::CONTROL, 1, 0, 64).unwrap(),
+                Bytes::new(),
+            ),
+            (
+                FrameHeader::new(
+                    QosTier::P1,
+                    FLAG_FIN,
+                    opcode::OBJECTS_READ,
+                    2,
+                    small_a.len() as u32,
+                    64,
+                )
+                .unwrap(),
+                small_a.clone(),
+            ),
+            (
+                FrameHeader::new(
+                    QosTier::P1,
+                    FLAG_FIN,
+                    opcode::OBJECTS_WRITE,
+                    3,
+                    large.len() as u32,
+                    64,
+                )
+                .unwrap(),
+                large.clone(),
+            ),
+            (
+                FrameHeader::new(
+                    QosTier::P0,
+                    FLAG_FIN,
+                    opcode::AGENT_STATUS,
+                    4,
+                    small_b.len() as u32,
+                    64,
+                )
+                .unwrap(),
+                small_b.clone(),
+            ),
+        ];
+
+        let writer = tokio::spawn(async move {
+            for (hdr, body) in &frames {
+                client_w.write_all(&hdr.encode()).await.unwrap();
+                if !body.is_empty() {
+                    client_w.write_all(body).await.unwrap();
+                }
+            }
+            client_w.flush().await.unwrap();
+        });
+
+        let msgs = FrameReadErrorMessages {
+            header_timeout: "hdr timeout",
+            header_eof: "hdr eof",
+            body_timeout: "body timeout",
+            body_eof: "body eof",
+        };
+        let mut buf = BytesMut::new();
+        let timeout = Duration::from_secs(5);
+
+        let (h0, p0) = read_frame_with_buf(&mut server_r, &mut buf, timeout, &msgs)
+            .await
+            .unwrap();
+        assert_eq!(h0.stream_id, 1);
+        assert!(p0.is_empty());
+
+        let (h1, p1) = read_frame_with_buf(&mut server_r, &mut buf, timeout, &msgs)
+            .await
+            .unwrap();
+        assert_eq!(h1.stream_id, 2);
+        assert_eq!(p1, small_a);
+
+        let (h2, p2) = read_frame_with_buf(&mut server_r, &mut buf, timeout, &msgs)
+            .await
+            .unwrap();
+        assert_eq!(h2.stream_id, 3);
+        assert_eq!(p2, large);
+        assert!(
+            buf.capacity() <= RETAINED_READ_BUF_CAP,
+            "oversized read buffer must shrink below RETAINED_READ_BUF_CAP"
+        );
+
+        let (h3, p3) = read_frame_with_buf(&mut server_r, &mut buf, timeout, &msgs)
+            .await
+            .unwrap();
+        assert_eq!(h3.stream_id, 4);
+        assert_eq!(p3, small_b);
+        assert!(buf.capacity() <= RETAINED_READ_BUF_CAP);
+
+        writer.await.unwrap();
+    }
+
+    struct VecSink(Vec<FrameParts>);
+
+    impl FrameEmit for VecSink {
+        async fn emit(&mut self, parts: FrameParts) -> Result<()> {
+            self.0.push(parts);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn emit_inline_request_handles_empty_single_and_multi_frame() {
+        // 0-byte inline body
+        let mut sink = VecSink(Vec::new());
+        emit_inline_request(
+            &mut sink,
+            InlineRequest {
+                qos: QosTier::P1,
+                opcode: opcode::CONTROL,
+                stream_id: 10,
+                head_bytes: Bytes::from_static(b"head"),
+                body: Bytes::new(),
+            },
+            || 64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.0.len(), 1);
+        assert!(sink.0[0].header.is_fin());
+        assert_eq!(sink.0[0].head, Bytes::from_static(b"head"));
+        assert!(sink.0[0].body.is_empty());
+
+        // Single-frame inline body
+        let mut sink = VecSink(Vec::new());
+        let body = Bytes::from(vec![0x5Au8; 1024]);
+        emit_inline_request(
+            &mut sink,
+            InlineRequest {
+                qos: QosTier::P1,
+                opcode: opcode::OBJECTS_WRITE,
+                stream_id: 11,
+                head_bytes: Bytes::from_static(b"head"),
+                body: body.clone(),
+            },
+            || 64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.0.len(), 1);
+        assert!(sink.0[0].header.is_fin());
+        assert_eq!(sink.0[0].body, body);
+
+        // Multi-frame overflow (> MAX_FRAME_BODY)
+        let mut sink = VecSink(Vec::new());
+        let big = Bytes::from(vec![0x7Cu8; MAX_FRAME_BODY + 128]);
+        emit_inline_request(
+            &mut sink,
+            InlineRequest {
+                qos: QosTier::P1,
+                opcode: opcode::OBJECTS_WRITE,
+                stream_id: 12,
+                head_bytes: Bytes::from_static(b"head"),
+                body: big.clone(),
+            },
+            || 64,
+        )
+        .await
+        .unwrap();
+        assert!(sink.0.len() > 2);
+        assert!(!sink.0[0].header.is_fin());
+        assert!(sink.0.last().unwrap().header.is_fin());
+        let mut reassembled = Vec::new();
+        for part in &sink.0[1..] {
+            reassembled.extend_from_slice(&part.head);
+            reassembled.extend_from_slice(&part.body);
+        }
+        assert_eq!(reassembled, big.as_ref());
+    }
 }

@@ -9,7 +9,7 @@ pub mod quic;
 pub mod tcp_mux;
 
 use self::{
-    frame::{RequestHead, STREAM_CHUNK_BYTES},
+    frame::{QosTier, RequestHead, STREAM_CHUNK_BYTES},
     protocol::alloc_stream_id,
     qos::{opcode_for_route, tier_for_request},
     quic::QuicConnectFailure,
@@ -73,6 +73,8 @@ where
 
 pub(crate) enum RpcRequestBody<'a> {
     Bytes(&'a [u8]),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Owned(Bytes),
     Reader(&'a mut dyn Read),
 }
 
@@ -353,128 +355,163 @@ impl RpcClient {
         let session = self.get_or_connect()?;
         let head_bytes = RequestHead::encode_parts(path, declared_len, headers)?;
         let opcode = opcode_for_route(path);
-        let timeout = self.inner.timeout;
 
         match body {
             RpcRequestBody::Bytes(slice) => {
                 let qos = tier_for_request(path, slice);
                 let inline = Bytes::copy_from_slice(slice);
-                let res = block_on_rpc(async move {
-                    match session {
-                        ActiveSession::Quic {
-                            conn,
-                            next_stream_id,
-                            ..
-                        } => {
-                            let sid = alloc_stream_id(&next_stream_id);
-                            quic::execute_unary_or_stream(
-                                conn,
-                                quic::QuicCallSpec {
-                                    stream_id: sid,
-                                    opcode,
-                                    qos,
-                                    head_bytes,
-                                    timeout,
-                                },
-                                None,
-                                Some(inline),
-                            )
-                            .await
-                        }
-                        ActiveSession::TcpMux(mux) => {
-                            mux.execute(opcode, qos, head_bytes, None, Some(inline), timeout)
-                                .await
-                        }
-                    }
-                });
-                if let Err(Error::OutcomeUnknown(_)) = &res {
-                    self.clear_if_closed();
-                }
-                res
+                self.send_inline(session, opcode, qos, head_bytes, inline)
+            }
+            RpcRequestBody::Owned(inline) => {
+                let qos = tier_for_request(path, &inline);
+                self.send_inline(session, opcode, qos, head_bytes, inline)
             }
             RpcRequestBody::Reader(reader) => {
-                let rt = rpc_runtime()?;
-                // Sync `&mut dyn Read` caller-thread bridge into RPC_RUNTIME.
-                #[allow(clippy::disallowed_methods)]
-                let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
-                let (tokio_tx, tokio_rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
                 let qos = qos::tier_for_route(path);
-
-                // Bridge synchronous `&mut dyn Read` from caller thread into `rpc_runtime`.
-                rt.spawn_blocking(move || {
-                    while let Ok(item) = std_rx.recv() {
-                        if tokio_tx.blocking_send(item).is_err() {
-                            return;
-                        }
-                    }
-                });
-
-                // Sync completion rendez-vous with RPC_RUNTIME task.
-                #[allow(clippy::disallowed_methods)]
-                let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<RpcResponse>>(1);
-                rt.spawn(async move {
-                    let res = match session {
-                        ActiveSession::Quic {
-                            conn,
-                            next_stream_id,
-                            ..
-                        } => {
-                            let sid = alloc_stream_id(&next_stream_id);
-                            quic::execute_unary_or_stream(
-                                conn,
-                                quic::QuicCallSpec {
-                                    stream_id: sid,
-                                    opcode,
-                                    qos,
-                                    head_bytes,
-                                    timeout,
-                                },
-                                Some(tokio_rx),
-                                None,
-                            )
-                            .await
-                        }
-                        ActiveSession::TcpMux(mux) => {
-                            mux.execute(opcode, qos, head_bytes, Some(tokio_rx), None, timeout)
-                                .await
-                        }
-                    };
-                    let _ = done_tx.send(res);
-                });
-
-                // Feed 64 KiB chunks synchronously without buffering the whole upload in memory.
-                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if std_tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = std_tx.send(Err(Error::Io(err)));
-                            break;
-                        }
-                    }
-                }
-                drop(std_tx);
-
-                let res = done_rx.recv().map_err(|_| {
-                    Error::OutcomeUnknown("GJRPC01 upload task terminated unexpectedly".into())
-                })?;
-                if let Err(Error::OutcomeUnknown(_)) = &res {
-                    self.clear_if_closed();
-                }
-                res
+                self.send_reader(session, opcode, qos, head_bytes, reader)
             }
         }
+    }
+
+    fn send_inline(
+        &self,
+        session: ActiveSession,
+        opcode: u8,
+        qos: QosTier,
+        head_bytes: Bytes,
+        inline: Bytes,
+    ) -> Result<RpcResponse> {
+        let timeout = self.inner.timeout;
+        let res = block_on_rpc(async move {
+            match session {
+                ActiveSession::Quic {
+                    conn,
+                    next_stream_id,
+                    ..
+                } => {
+                    let sid = alloc_stream_id(&next_stream_id);
+                    quic::execute_unary_or_stream(
+                        conn,
+                        quic::QuicCallSpec {
+                            stream_id: sid,
+                            opcode,
+                            qos,
+                            head_bytes,
+                            timeout,
+                        },
+                        None,
+                        Some(inline),
+                    )
+                    .await
+                }
+                ActiveSession::TcpMux(mux) => {
+                    mux.execute(opcode, qos, head_bytes, None, Some(inline), timeout)
+                        .await
+                }
+            }
+        });
+        if let Err(Error::OutcomeUnknown(_)) = &res {
+            self.clear_if_closed();
+        }
+        res
+    }
+
+    fn send_reader(
+        &self,
+        session: ActiveSession,
+        opcode: u8,
+        qos: QosTier,
+        head_bytes: Bytes,
+        reader: &mut dyn Read,
+    ) -> Result<RpcResponse> {
+        let rt = rpc_runtime()?;
+        let timeout = self.inner.timeout;
+        let (tokio_tx, tokio_rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
+
+        // Sync completion rendez-vous with RPC_RUNTIME task.
+        #[allow(clippy::disallowed_methods)]
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<RpcResponse>>(1);
+        rt.spawn(async move {
+            let res = match session {
+                ActiveSession::Quic {
+                    conn,
+                    next_stream_id,
+                    ..
+                } => {
+                    let sid = alloc_stream_id(&next_stream_id);
+                    quic::execute_unary_or_stream(
+                        conn,
+                        quic::QuicCallSpec {
+                            stream_id: sid,
+                            opcode,
+                            qos,
+                            head_bytes,
+                            timeout,
+                        },
+                        Some(tokio_rx),
+                        None,
+                    )
+                    .await
+                }
+                ActiveSession::TcpMux(mux) => {
+                    mux.execute(opcode, qos, head_bytes, Some(tokio_rx), None, timeout)
+                        .await
+                }
+            };
+            let _ = done_tx.send(res);
+        });
+
+        // Outside Tokio we can pump directly via blocking_send without spawning a bridge task.
+        if tokio::runtime::Handle::try_current().is_err() {
+            pump_reader_chunks(reader, |item| tokio_tx.blocking_send(item).is_ok());
+            drop(tokio_tx);
+        } else {
+            // Sync `&mut dyn Read` caller-thread bridge into RPC_RUNTIME when inside Tokio.
+            #[allow(clippy::disallowed_methods)]
+            let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
+            rt.spawn_blocking(move || {
+                while let Ok(item) = std_rx.recv() {
+                    if tokio_tx.blocking_send(item).is_err() {
+                        return;
+                    }
+                }
+            });
+            pump_reader_chunks(reader, |item| std_tx.send(item).is_ok());
+            drop(std_tx);
+        }
+
+        let res = done_rx.recv().map_err(|_| {
+            Error::OutcomeUnknown("GJRPC01 upload task terminated unexpectedly".into())
+        })?;
+        if let Err(Error::OutcomeUnknown(_)) = &res {
+            self.clear_if_closed();
+        }
+        res
     }
 
     fn clear_if_closed(&self) {
         let mut guard = self.inner.session.lock_or_recover();
         if guard.as_ref().is_some_and(ActiveSession::is_closed) {
             *guard = None;
+        }
+    }
+}
+
+fn pump_reader_chunks(reader: &mut dyn Read, mut send_chunk: impl FnMut(Result<Bytes>) -> bool) {
+    // Feed 64 KiB chunks synchronously without buffering the whole upload in memory.
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !send_chunk(Ok(Bytes::copy_from_slice(&buf[..n]))) {
+                    break;
+                }
+            }
+            Err(err) => {
+                let _ = send_chunk(Err(Error::Io(err)));
+                break;
+            }
         }
     }
 }
@@ -495,6 +532,279 @@ mod tests {
         assert_eq!(rt.metrics().num_workers(), expected);
         let value = block_on_rpc(async { Ok(42usize) })?;
         assert_eq!(value, 42);
+        Ok(())
+    }
+
+    struct ChunkedReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn spawn_echo_tcp_mux_server() -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use self::frame::{
+            FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, QosTier, ResponseHead,
+        };
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = stop.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mut conn = loop {
+                if stop_c.load(Ordering::Acquire) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        break stream;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        #[allow(clippy::disallowed_methods)]
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
+
+            let mut pending: std::collections::HashMap<u32, Vec<u8>> =
+                std::collections::HashMap::new();
+            while !stop_c.load(Ordering::Acquire) {
+                let mut raw_hdr = [0u8; HEADER_BYTES];
+                match conn.read_exact(&mut raw_hdr) {
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+                let hdr = FrameHeader::decode(&raw_hdr).unwrap();
+                let mut payload = vec![0u8; hdr.payload_len as usize];
+                if !payload.is_empty() && conn.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if hdr.is_credit() {
+                    continue;
+                }
+                if let Some(acc) = pending.get_mut(&hdr.stream_id) {
+                    acc.extend_from_slice(&payload);
+                } else {
+                    let (_, consumed) = RequestHead::decode(&payload).unwrap();
+                    pending.insert(hdr.stream_id, payload.split_off(consumed));
+                }
+                if hdr.is_fin() {
+                    let body = pending.remove(&hdr.stream_id).unwrap_or_default();
+                    let resp_head = ResponseHead {
+                        status: 200,
+                        headers: Vec::new(),
+                    }
+                    .encode()
+                    .unwrap();
+                    // Reply in two frames when body is large to exercise streaming responses too.
+                    if body.len() > STREAM_CHUNK_BYTES {
+                        let split = body.len() / 2;
+                        let mut first = resp_head;
+                        first.extend_from_slice(&body[..split]);
+                        let first_hdr = FrameHeader::new(
+                            QosTier::P1,
+                            FLAG_RESPONSE,
+                            hdr.opcode,
+                            hdr.stream_id,
+                            first.len() as u32,
+                            1024,
+                        )
+                        .unwrap();
+                        if conn.write_all(&first_hdr.encode()).is_err()
+                            || conn.write_all(&first).is_err()
+                        {
+                            break;
+                        }
+                        let rest = &body[split..];
+                        let rest_hdr = FrameHeader::new(
+                            QosTier::P1,
+                            FLAG_RESPONSE | FLAG_FIN,
+                            hdr.opcode,
+                            hdr.stream_id,
+                            rest.len() as u32,
+                            1024,
+                        )
+                        .unwrap();
+                        if conn.write_all(&rest_hdr.encode()).is_err()
+                            || conn.write_all(rest).is_err()
+                            || conn.flush().is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        let mut out = resp_head;
+                        out.extend_from_slice(&body);
+                        let resp_hdr = FrameHeader::new(
+                            QosTier::P1,
+                            FLAG_RESPONSE | FLAG_FIN,
+                            hdr.opcode,
+                            hdr.stream_id,
+                            out.len() as u32,
+                            1024,
+                        )
+                        .unwrap();
+                        if conn.write_all(&resp_hdr.encode()).is_err()
+                            || conn.write_all(&out).is_err()
+                            || conn.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (addr, stop, handle)
+    }
+
+    fn read_response_all(resp: RpcResponse) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut body = resp.into_reader();
+        body.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn test_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/x-gamja-rpc"),
+        );
+        headers
+    }
+
+    #[test]
+    fn rpc_owned_and_reader_roundtrip_across_sync_and_async_contexts() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (addr, stop, srv_handle) = spawn_echo_tcp_mux_server();
+        let rpc = RpcClient::new(addr, "localhost".to_owned(), None, Duration::from_secs(5));
+        let headers = test_headers();
+
+        let sizes = [
+            0usize,
+            1024,
+            STREAM_CHUNK_BYTES,
+            STREAM_CHUNK_BYTES * 3 + 17,
+        ];
+        for &len in &sizes {
+            let expected: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+
+            // 1. Owned(Bytes) path
+            let owned_resp = rpc.send(
+                "/v1/objects/write",
+                &headers,
+                RpcRequestBody::Owned(Bytes::from(expected.clone())),
+                Some(len as u64),
+            )?;
+            assert_eq!(owned_resp.status, 200);
+            assert_eq!(read_response_all(owned_resp), expected);
+
+            // 2. Sync caller context (outside Tokio -> direct blocking_send path)
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let mut sync_reader = ChunkedReader {
+                data: expected.clone(),
+                pos: 0,
+                step: 7777,
+            };
+            let sync_resp = rpc.send(
+                "/v1/objects/write",
+                &headers,
+                RpcRequestBody::Reader(&mut sync_reader),
+                Some(len as u64),
+            )?;
+            assert_eq!(sync_resp.status, 200);
+            assert_eq!(read_response_all(sync_resp), expected);
+        }
+
+        // 3. Multi-thread Tokio caller context (inside Tokio -> safe bridge fallback)
+        let mt_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        mt_rt.block_on(async {
+            for len in [0usize, STREAM_CHUNK_BYTES, STREAM_CHUNK_BYTES * 2 + 19] {
+                let expected: Vec<u8> = (0..len).map(|i| ((i * 7) % 251) as u8).collect();
+                let mut reader = ChunkedReader {
+                    data: expected.clone(),
+                    pos: 0,
+                    step: 4099,
+                };
+                let resp = rpc
+                    .send(
+                        "/v1/objects/write",
+                        &headers,
+                        RpcRequestBody::Reader(&mut reader),
+                        Some(len as u64),
+                    )
+                    .unwrap();
+                assert_eq!(resp.status, 200);
+                assert_eq!(read_response_all(resp), expected);
+            }
+        });
+
+        // 4. Current-thread Tokio caller context (inside Tokio -> safe bridge fallback)
+        let ct_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        ct_rt.block_on(async {
+            for len in [0usize, STREAM_CHUNK_BYTES + 13] {
+                let expected: Vec<u8> = (0..len).map(|i| ((i * 11) % 251) as u8).collect();
+                let mut reader = ChunkedReader {
+                    data: expected.clone(),
+                    pos: 0,
+                    step: 5003,
+                };
+                let resp = rpc
+                    .send(
+                        "/v1/objects/write",
+                        &headers,
+                        RpcRequestBody::Reader(&mut reader),
+                        Some(len as u64),
+                    )
+                    .unwrap();
+                assert_eq!(resp.status, 200);
+                assert_eq!(read_response_all(resp), expected);
+            }
+        });
+
+        stop.store(true, Ordering::Release);
+        drop(rpc);
+        let _ = srv_handle.join();
         Ok(())
     }
 }
