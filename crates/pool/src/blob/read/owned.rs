@@ -43,7 +43,7 @@ impl Scope {
         }
         state.available -= 1;
         let live = self.counters.live.fetch_add(1, Ordering::Relaxed) + 1;
-        self.counters.peak.fetch_max(live, Ordering::Relaxed);
+        self.counters.peak.observe(live as u64);
         Loan {
             bytes: state.free.pop().unwrap_or_default(),
             scope: self.clone(),

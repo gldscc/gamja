@@ -1,5 +1,5 @@
 use super::{ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, format, owned, range_end};
-use model::{Error, PreparedReceipt, Result};
+use model::{AtomicPeak, Error, PreparedReceipt, Result};
 use std::{
     borrow::Borrow,
     sync::{
@@ -24,7 +24,7 @@ pub(in crate::blob) struct FrameCounters {
     pub(super) chunks: AtomicU64,
     pub(super) logical_bytes: AtomicU64,
     pub(super) live: AtomicUsize,
-    pub(super) peak: AtomicUsize,
+    pub(super) peak: AtomicPeak,
 }
 
 impl NativeBlob {
@@ -35,7 +35,7 @@ impl NativeBlob {
             chunks: c.chunks.load(Ordering::Relaxed),
             logical_bytes: c.logical_bytes.load(Ordering::Relaxed),
             live_chunk_loans: c.live.load(Ordering::Relaxed),
-            peak_chunk_loans: c.peak.load(Ordering::Relaxed),
+            peak_chunk_loans: usize::try_from(c.peak.load()).unwrap_or(usize::MAX),
         }
     }
 

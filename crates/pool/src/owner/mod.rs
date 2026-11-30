@@ -1,10 +1,10 @@
 use crate::blob::NativeBlob;
 use metadata::MetadataStore;
-use model::{DatasetId, Error, Result};
+use model::{DatasetId, Error, Result, RwLockExt};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 use volume::{Limits, Store, device::Group};
@@ -41,9 +41,9 @@ pub struct Pool {
     default_user_objects: Arc<dyn contracts::ObjectService>,
     zero_threshold_user_objects: Arc<dyn contracts::ObjectService>,
     protocol_service: Arc<dyn contracts::ObjectService>,
-    files: Mutex<BTreeMap<DatasetId, Weak<Files>>>,
+    files: RwLock<BTreeMap<DatasetId, Weak<Files>>>,
     files_approval: Mutex<Option<FilesApprovalFactory>>,
-    records: Mutex<BTreeMap<String, Weak<crate::protocol::Records>>>,
+    records: RwLock<BTreeMap<String, Weak<crate::protocol::Records>>>,
     explicit_approval_dir: Option<PathBuf>,
 }
 
@@ -237,9 +237,9 @@ impl Pool {
             default_user_objects,
             zero_threshold_user_objects,
             protocol_service,
-            files: Mutex::new(BTreeMap::new()),
+            files: RwLock::new(BTreeMap::new()),
             files_approval: Mutex::new(None),
-            records: Mutex::new(BTreeMap::new()),
+            records: RwLock::new(BTreeMap::new()),
             explicit_approval_dir,
         }
     }
@@ -369,10 +369,15 @@ impl Pool {
     }
 
     pub fn protocol_records(&self, scope: &str) -> Result<Arc<dyn contracts::StateStore>> {
-        let mut registry = self
+        if let Some(records) = self
             .records
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("protocol registry is poisoned".into()))?;
+            .read_or_recover()
+            .get(scope)
+            .and_then(Weak::upgrade)
+        {
+            return Ok(records);
+        }
+        let mut registry = self.records.write_or_recover();
         if let Some(records) = registry.get(scope).and_then(Weak::upgrade) {
             return Ok(records);
         }
@@ -487,14 +492,13 @@ impl Pool {
             ));
         }
         self.check_files_move(dataset)?;
+        if let Some(existing) = self
+            .files
+            .read_or_recover()
+            .get(&dataset)
+            .and_then(Weak::upgrade)
         {
-            let files = self
-                .files
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("filesystem registry is poisoned".into()))?;
-            if let Some(existing) = files.get(&dataset).and_then(Weak::upgrade) {
-                return Ok(existing);
-            }
+            return Ok(existing);
         }
         let approval_factory = self
             .files_approval
@@ -504,10 +508,7 @@ impl Pool {
             })?
             .as_ref()
             .map(Arc::clone);
-        let mut files = self
-            .files
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("filesystem registry is poisoned".into()))?;
+        let mut files = self.files.write_or_recover();
         if let Some(existing) = files.get(&dataset).and_then(Weak::upgrade) {
             return Ok(existing);
         }
@@ -581,13 +582,59 @@ impl Pool {
     pub(crate) fn filesystem_for_checkpoint(&self, dataset: DatasetId) -> Result<Arc<Files>> {
         let cached = self
             .files
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("filesystem registry is poisoned".into()))?
+            .read_or_recover()
             .get(&dataset)
             .and_then(Weak::upgrade);
         match cached {
             Some(files) => Ok(files),
             None => self.filesystem(dataset, false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn concurrent_filesystem_and_protocol_records_reads_share_cached_instances() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = Arc::new(Pool::create_image(
+            dir.path().join("owner.img"),
+            64 << 20,
+            Limits::default(),
+        )?);
+        let ds = DatasetId(11);
+        let initial_files = pool.filesystem(ds, true)?;
+        let initial_records = pool.protocol_records("nfs")?;
+
+        let barrier = std::sync::Barrier::new(8);
+        thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let pool = Arc::clone(&pool);
+                let initial_files = Arc::clone(&initial_files);
+                let initial_records = Arc::clone(&initial_records);
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    barrier.wait();
+                    for _ in 0..16 {
+                        let fs = pool.filesystem(ds, false)?;
+                        assert!(Arc::ptr_eq(&fs, &initial_files));
+                        let cp = pool.filesystem_for_checkpoint(ds)?;
+                        assert!(Arc::ptr_eq(&cp, &initial_files));
+                        let rec = pool.protocol_records("nfs")?;
+                        assert!(Arc::ptr_eq(&rec, &initial_records));
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().expect("owner concurrent read worker panicked")?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 }

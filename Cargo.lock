@@ -2170,6 +2170,7 @@ dependencies = [
 name = "pool"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "blake3",
  "blob",
  "bytes",

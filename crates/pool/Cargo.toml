@@ -16,6 +16,7 @@ metadata = { path = "../metadata" }
 filesystem = { path = "../filesystem" }
 storage = { path = "../storage" }
 objects = { path = "../objects" }
+arc-swap = "1.9.5"
 blake3 = "1.8.7"
 bytes = "1"
 getrandom = "0.4"
