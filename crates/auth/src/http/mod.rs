@@ -251,7 +251,7 @@ impl Authority {
         }
         if method == http::Method::POST && path == "/console/api/placement/preview" {
             self.require_admin(&cookie, Some(&csrf)).await?;
-            if self.active_rbac().is_some()
+            if self.has_rbac()
                 && !self.session_access(&cookie, Some(&csrf)).await?.resource(
                     "system",
                     "get",
@@ -283,7 +283,7 @@ impl Authority {
             if bytes.len() > 4096 {
                 return Err(Error::InvalidArgument("management request exceeds4KiB"));
             }
-            if self.active_rbac().is_some() {
+            if self.has_rbac() {
                 let access = self.session_access(&cookie, Some(&csrf)).await?;
                 let request: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|_| Error::InvalidArgument("invalid operation request"))?;
@@ -336,7 +336,7 @@ impl Authority {
             if bytes.len() > 16 * 1024 {
                 return Err(Error::InvalidArgument("admin op request exceeds 16 KiB"));
             }
-            if self.active_rbac().is_some() {
+            if self.has_rbac() {
                 let parsed: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|_| Error::InvalidArgument("invalid admin op request JSON"))?;
                 let op = &parsed["op"];

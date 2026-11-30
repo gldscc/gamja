@@ -4,14 +4,18 @@ mod discovery;
 mod keys;
 mod verify;
 
+use arc_swap::ArcSwap;
 use contracts::ops::{MAX_WORKLOAD_OIDC_ISSUERS, WorkloadOidcIssuerConfig};
 use discovery::DiscoveryCache;
 pub use jsonwebtoken::Algorithm as JwtAlgorithm;
 use jsonwebtoken::{Algorithm, DecodingKey};
-use model::{Error, Result, RwLockExt};
+use model::{Error, MutexExt, Result};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::RwLock,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -433,6 +437,7 @@ impl KeyKind {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CachedKey {
     kid: String,
     kind: KeyKind,
@@ -462,6 +467,7 @@ impl CachedKey {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct IssuerKeys {
     pub(super) jwks_uri: String,
     pub(super) via_override: bool,
@@ -482,40 +488,183 @@ impl IssuerKeys {
     }
 }
 
+pub(super) fn evict_oldest_if_full<V>(
+    map: &mut BTreeMap<String, Arc<V>>,
+    issuer: &str,
+    now: Instant,
+    expires: impl Fn(&V) -> Instant,
+    seq: impl Fn(&V) -> u64,
+) {
+    if map.contains_key(issuer) || map.len() < MAX_CACHED_ISSUERS {
+        return;
+    }
+    map.retain(|_, v| expires(v) > now);
+    while map.len() >= MAX_CACHED_ISSUERS {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| seq(v))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+pub(super) fn jwks_source_matches(cached: &IssuerKeys, spec: &IssuerSpec<'_>) -> bool {
+    match spec.jwks_uri_override {
+        Some(override_uri) => cached.via_override && cached.jwks_uri == override_uri,
+        None => !cached.via_override,
+    }
+}
+
+pub(super) enum KeyLookup {
+    Hit(DecodingKey),
+    Fetch { epoch: u64 },
+}
+
 #[derive(Default)]
 pub(super) struct KeyCache {
-    pub(super) issuers: BTreeMap<String, IssuerKeys>,
-    pub(super) epoch: u64,
-    next_seq: u64,
+    issuers: ArcSwap<BTreeMap<String, Arc<IssuerKeys>>>,
+    epoch: AtomicU64,
+    write: StdMutex<u64>,
 }
 
 impl KeyCache {
-    pub(super) fn clear(&mut self) {
-        self.issuers.clear();
-        self.epoch = self.epoch.wrapping_add(1);
+    pub(super) fn clear(&self) {
+        let _guard = self.write.lock_or_recover();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.issuers.store(Arc::new(BTreeMap::new()));
     }
 
-    pub(super) fn next_sequence(&mut self) -> u64 {
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.next_seq
+    pub(super) fn get(
+        &self,
+        spec: &IssuerSpec<'_>,
+        kid: &str,
+        algorithm: Algorithm,
+        now: Instant,
+    ) -> Option<DecodingKey> {
+        let issuers = self.issuers.load();
+        let cached = issuers.get(spec.issuer)?;
+        if jwks_source_matches(cached, spec) && cached.expires > now {
+            cached.find(kid, algorithm)
+        } else {
+            None
+        }
     }
 
-    pub(super) fn evict_if_full(&mut self, issuer: &str, now: Instant) {
-        if self.issuers.contains_key(issuer) || self.issuers.len() < MAX_CACHED_ISSUERS {
+    pub(super) fn check_under_refresh_lock(
+        &self,
+        spec: &IssuerSpec<'_>,
+        kid: &str,
+        algorithm: Algorithm,
+        now: Instant,
+    ) -> Result<KeyLookup> {
+        let issuers = self.issuers.load();
+        if let Some(cached) = issuers.get(spec.issuer)
+            && jwks_source_matches(cached, spec)
+        {
+            if cached.expires > now
+                && let Some(key) = cached.find(kid, algorithm)
+            {
+                return Ok(KeyLookup::Hit(key));
+            }
+            if cached.failed_at.is_some_and(|time| {
+                time.elapsed() < spec.refresh_cooldown.min(Duration::from_secs(1))
+            }) {
+                return Err(Error::Backend(Box::new(std::io::Error::other(
+                    "OIDC provider retry backoff",
+                ))));
+            }
+            if cached
+                .last_refresh
+                .is_some_and(|time| time.elapsed() < spec.refresh_cooldown)
+            {
+                return Err(Error::Unauthorized);
+            }
+        }
+        Ok(KeyLookup::Fetch {
+            epoch: self.epoch.load(Ordering::Acquire),
+        })
+    }
+
+    pub(super) fn insert_success(
+        &self,
+        expected_epoch: u64,
+        issuer: &str,
+        mut entry: IssuerKeys,
+        now: Instant,
+    ) {
+        let mut next_seq = self.write.lock_or_recover();
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return;
         }
-        self.issuers.retain(|_, v| v.expires > now);
-        while self.issuers.len() >= MAX_CACHED_ISSUERS {
-            let Some(oldest) = self
-                .issuers
-                .iter()
-                .min_by_key(|(_, v)| v.seq)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.issuers.remove(&oldest);
+        let mut map = (**self.issuers.load()).clone();
+        evict_oldest_if_full(&mut map, issuer, now, |v| v.expires, |v| v.seq);
+        *next_seq = next_seq.wrapping_add(1);
+        entry.seq = *next_seq;
+        map.insert(issuer.to_owned(), Arc::new(entry));
+        self.issuers.store(Arc::new(map));
+    }
+
+    pub(super) fn record_failure(
+        &self,
+        expected_epoch: u64,
+        spec: &IssuerSpec<'_>,
+        is_upstream: bool,
+        now: Instant,
+    ) {
+        let mut next_seq = self.write.lock_or_recover();
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
         }
+        let mut map = (**self.issuers.load()).clone();
+        if let Some(existing) = map
+            .get(spec.issuer)
+            .filter(|c| jwks_source_matches(c, spec))
+        {
+            let mut updated = (**existing).clone();
+            if is_upstream {
+                updated.failed_at = Some(Instant::now());
+            } else {
+                updated.last_refresh = Some(now);
+            }
+            map.insert(spec.issuer.to_owned(), Arc::new(updated));
+        } else {
+            evict_oldest_if_full(&mut map, spec.issuer, now, |v| v.expires, |v| v.seq);
+            *next_seq = next_seq.wrapping_add(1);
+            map.insert(
+                spec.issuer.to_owned(),
+                Arc::new(IssuerKeys {
+                    jwks_uri: spec.jwks_uri_override.unwrap_or_default().to_owned(),
+                    via_override: spec.jwks_uri_override.is_some(),
+                    entries: Vec::new(),
+                    expires: now,
+                    last_refresh: (!is_upstream).then_some(now),
+                    failed_at: is_upstream.then_some(Instant::now()),
+                    bytes: 0,
+                    seq: *next_seq,
+                }),
+            );
+        }
+        self.issuers.store(Arc::new(map));
+    }
+
+    pub(super) fn stats(&self) -> (usize, usize) {
+        let issuers = self.issuers.load();
+        let keys = issuers.values().map(|k| k.entries.len()).sum();
+        let bytes = issuers.values().map(|k| k.bytes).sum();
+        (keys, bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.issuers.load().len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_key(&self, issuer: &str) -> bool {
+        self.issuers.load().contains_key(issuer)
     }
 }
 
@@ -530,9 +679,9 @@ pub(super) fn issuer_slot(issuer: &str) -> usize {
 
 pub(crate) struct Client {
     http: reqwest::Client,
-    discovery: RwLock<DiscoveryCache>,
+    discovery: DiscoveryCache,
     discovery_refresh: [Mutex<()>; MAX_CACHED_ISSUERS],
-    keys: RwLock<KeyCache>,
+    keys: KeyCache,
     keys_refresh: [Mutex<()>; MAX_CACHED_ISSUERS],
 }
 
@@ -549,21 +698,15 @@ impl Client {
             .map_err(|e| Error::Backend(Box::new(e)))?;
         Ok(Self {
             http,
-            discovery: RwLock::new(DiscoveryCache::default()),
+            discovery: DiscoveryCache::default(),
             discovery_refresh: std::array::from_fn(|_| Mutex::new(())),
-            keys: RwLock::new(KeyCache::default()),
+            keys: KeyCache::default(),
             keys_refresh: std::array::from_fn(|_| Mutex::new(())),
         })
     }
 
     pub(crate) async fn clear_caches(&self) {
-        {
-            let mut discovery = self.discovery.write_or_recover();
-            discovery.clear();
-        }
-        {
-            let mut keys = self.keys.write_or_recover();
-            keys.clear();
-        }
+        self.discovery.clear();
+        self.keys.clear();
     }
 }

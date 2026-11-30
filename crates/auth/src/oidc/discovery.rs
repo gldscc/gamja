@@ -1,10 +1,17 @@
-use super::{Client, IssuerKeys, IssuerSpec, MAX_CACHED_ISSUERS, OidcConfig, issuer_slot, keys};
+use super::{
+    Client, IssuerKeys, IssuerSpec, KeyLookup, OidcConfig, evict_oldest_if_full, issuer_slot, keys,
+};
+use arc_swap::ArcSwap;
 use jsonwebtoken::{Algorithm, DecodingKey};
-use model::{Error, Result, RwLockExt};
+use model::{Error, MutexExt, Result};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
 
 #[derive(Clone, Deserialize)]
@@ -29,6 +36,7 @@ pub(crate) struct InteractiveDiscovery {
     pub(crate) jwks_uri: String,
 }
 
+#[derive(Clone)]
 struct CachedDiscovery {
     value: Discovery,
     expires: Instant,
@@ -37,41 +45,72 @@ struct CachedDiscovery {
 
 #[derive(Default)]
 pub(super) struct DiscoveryCache {
-    entries: BTreeMap<String, CachedDiscovery>,
-    epoch: u64,
-    next_seq: u64,
+    entries: ArcSwap<BTreeMap<String, Arc<CachedDiscovery>>>,
+    epoch: AtomicU64,
+    write: StdMutex<u64>,
 }
 
 impl DiscoveryCache {
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.epoch = self.epoch.wrapping_add(1);
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
-    fn insert_bounded(&mut self, issuer: String, value: Discovery, expires: Instant, now: Instant) {
-        if !self.entries.contains_key(&issuer) && self.entries.len() >= MAX_CACHED_ISSUERS {
-            self.entries.retain(|_, v| v.expires > now);
-            while self.entries.len() >= MAX_CACHED_ISSUERS {
-                let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, v)| v.seq)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                self.entries.remove(&oldest);
-            }
+    pub(super) fn clear(&self) {
+        let _guard = self.write.lock_or_recover();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.entries.store(Arc::new(BTreeMap::new()));
+    }
+
+    pub(super) fn get(
+        &self,
+        issuer: &str,
+        now: Instant,
+        require_pkce: bool,
+    ) -> Result<Option<Discovery>> {
+        let entries = self.entries.load();
+        if let Some(cached) = entries.get(issuer)
+            && cached.expires > now
+        {
+            validate_discovery_pkce(&cached.value, require_pkce)?;
+            return Ok(Some(cached.value.clone()));
         }
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.entries.insert(
+        Ok(None)
+    }
+
+    pub(super) fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        issuer: String,
+        value: Discovery,
+        expires: Instant,
+        now: Instant,
+    ) {
+        let mut next_seq = self.write.lock_or_recover();
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        let mut map = (**self.entries.load()).clone();
+        evict_oldest_if_full(&mut map, &issuer, now, |v| v.expires, |v| v.seq);
+        *next_seq = next_seq.wrapping_add(1);
+        map.insert(
             issuer,
-            CachedDiscovery {
+            Arc::new(CachedDiscovery {
                 value,
                 expires,
-                seq: self.next_seq,
-            },
+                seq: *next_seq,
+            }),
         );
+        self.entries.store(Arc::new(map));
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.load().len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_key(&self, issuer: &str) -> bool {
+        self.entries.load().contains_key(issuer)
     }
 }
 
@@ -86,13 +125,6 @@ fn validate_discovery_pkce(doc: &Discovery, require_pkce: bool) -> Result<()> {
         return Err(upstream("OIDC discovery identity/endpoints invalid"));
     }
     Ok(())
-}
-
-fn jwks_source_matches(cached: &IssuerKeys, spec: &IssuerSpec<'_>) -> bool {
-    match spec.jwks_uri_override {
-        Some(override_uri) => cached.via_override && cached.jwks_uri == override_uri,
-        None => !cached.via_override,
-    }
 }
 
 impl Client {
@@ -181,29 +213,20 @@ impl Client {
         allow_http: bool,
         require_pkce: bool,
     ) -> Result<Discovery> {
+        if let Some(cached) = self
+            .discovery
+            .get(spec.issuer, Instant::now(), require_pkce)?
         {
-            let cache = self.discovery.read_or_recover();
-            if let Some(cached) = cache.entries.get(spec.issuer)
-                && cached.expires > Instant::now()
-            {
-                validate_discovery_pkce(&cached.value, require_pkce)?;
-                return Ok(cached.value.clone());
-            }
+            return Ok(cached);
         }
         let _refresh = self.discovery_refresh[issuer_slot(spec.issuer)]
             .lock()
             .await;
         let now = Instant::now();
-        let epoch = {
-            let cache = self.discovery.read_or_recover();
-            if let Some(cached) = cache.entries.get(spec.issuer)
-                && cached.expires > now
-            {
-                validate_discovery_pkce(&cached.value, require_pkce)?;
-                return Ok(cached.value.clone());
-            }
-            cache.epoch
-        };
+        if let Some(cached) = self.discovery.get(spec.issuer, now, require_pkce)? {
+            return Ok(cached);
+        }
+        let epoch = self.discovery.epoch();
         let url = format!(
             "{}/.well-known/openid-configuration",
             spec.issuer.trim_end_matches('/')
@@ -235,17 +258,13 @@ impl Client {
             spec.endpoint(endpoint, allow_http, false)
                 .map_err(|_| upstream("unapproved OIDC discovery endpoint"))?;
         }
-        {
-            let mut cache = self.discovery.write_or_recover();
-            if cache.epoch == epoch {
-                cache.insert_bounded(
-                    spec.issuer.to_owned(),
-                    value.clone(),
-                    Instant::now() + spec.cache_ttl,
-                    now,
-                );
-            }
-        }
+        self.discovery.insert_if_epoch(
+            epoch,
+            spec.issuer.to_owned(),
+            value.clone(),
+            Instant::now() + spec.cache_ttl,
+            now,
+        );
         Ok(value)
     }
 
@@ -280,41 +299,17 @@ impl Client {
         kid: &str,
         algorithm: Algorithm,
     ) -> Result<DecodingKey> {
-        {
-            let cache = self.keys.read_or_recover();
-            if let Some(cached) = cache.issuers.get(spec.issuer)
-                && jwks_source_matches(cached, spec)
-                && cached.expires > Instant::now()
-                && let Some(key) = cached.find(kid, algorithm)
-            {
-                return Ok(key);
-            }
+        if let Some(key) = self.keys.get(spec, kid, algorithm, Instant::now()) {
+            return Ok(key);
         }
         let _refresh = self.keys_refresh[issuer_slot(spec.issuer)].lock().await;
         let now = Instant::now();
-        let epoch = {
-            let cache = self.keys.read_or_recover();
-            if let Some(cached) = cache.issuers.get(spec.issuer)
-                && jwks_source_matches(cached, spec)
-            {
-                if cached.expires > now
-                    && let Some(key) = cached.find(kid, algorithm)
-                {
-                    return Ok(key);
-                }
-                if cached.failed_at.is_some_and(|time| {
-                    time.elapsed() < spec.refresh_cooldown.min(Duration::from_secs(1))
-                }) {
-                    return Err(upstream("OIDC provider retry backoff"));
-                }
-                if cached
-                    .last_refresh
-                    .is_some_and(|time| time.elapsed() < spec.refresh_cooldown)
-                {
-                    return Err(Error::Unauthorized);
-                }
-            }
-            cache.epoch
+        let epoch = match self
+            .keys
+            .check_under_refresh_lock(spec, kid, algorithm, now)?
+        {
+            KeyLookup::Hit(key) => return Ok(key),
+            KeyLookup::Fetch { epoch } => epoch,
         };
         let fetched = async {
             let (jwks_url, via_override) = if let Some(override_uri) = spec.jwks_uri_override {
@@ -351,58 +346,26 @@ impl Client {
                     .find(|key| key.matches(kid, algorithm))
                     .map(|k| k.key.clone())
                     .ok_or(Error::Unauthorized);
-                let mut cache = self.keys.write_or_recover();
-                if cache.epoch == epoch {
-                    cache.evict_if_full(spec.issuer, now);
-                    let seq = cache.next_sequence();
-                    cache.issuers.insert(
-                        spec.issuer.to_owned(),
-                        IssuerKeys {
-                            jwks_uri,
-                            via_override,
-                            entries,
-                            expires: Instant::now() + spec.cache_ttl,
-                            last_refresh: Some(now),
-                            failed_at: None,
-                            bytes: length,
-                            seq,
-                        },
-                    );
-                }
+                self.keys.insert_success(
+                    epoch,
+                    spec.issuer,
+                    IssuerKeys {
+                        jwks_uri,
+                        via_override,
+                        entries,
+                        expires: Instant::now() + spec.cache_ttl,
+                        last_refresh: Some(now),
+                        failed_at: None,
+                        bytes: length,
+                        seq: 0,
+                    },
+                    now,
+                );
                 result
             }
             Err(error) => {
-                let mut cache = self.keys.write_or_recover();
-                if cache.epoch == epoch {
-                    let is_upstream = matches!(error, Error::Backend(_) | Error::Io(_));
-                    let existing_matches = cache
-                        .issuers
-                        .get(spec.issuer)
-                        .is_some_and(|c| jwks_source_matches(c, spec));
-                    if existing_matches && let Some(entry) = cache.issuers.get_mut(spec.issuer) {
-                        if is_upstream {
-                            entry.failed_at = Some(Instant::now());
-                        } else {
-                            entry.last_refresh = Some(now);
-                        }
-                    } else {
-                        cache.evict_if_full(spec.issuer, now);
-                        let seq = cache.next_sequence();
-                        cache.issuers.insert(
-                            spec.issuer.to_owned(),
-                            IssuerKeys {
-                                jwks_uri: spec.jwks_uri_override.unwrap_or_default().to_owned(),
-                                via_override: spec.jwks_uri_override.is_some(),
-                                entries: Vec::new(),
-                                expires: now,
-                                last_refresh: (!is_upstream).then_some(now),
-                                failed_at: is_upstream.then_some(Instant::now()),
-                                bytes: 0,
-                                seq,
-                            },
-                        );
-                    }
-                }
+                let is_upstream = matches!(error, Error::Backend(_) | Error::Io(_));
+                self.keys.record_failure(epoch, spec, is_upstream, now);
                 Err(error)
             }
         }
@@ -510,17 +473,20 @@ async fn bounded(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oidc::KeyCache;
+    use crate::oidc::{KeyCache, MAX_CACHED_ISSUERS};
+    use std::time::Duration;
 
     #[test]
     fn discovery_and_key_caches_evict_oldest_beyond_17_issuers() {
         let now = Instant::now();
         let future = now + Duration::from_secs(300);
 
-        let mut dcache = DiscoveryCache::default();
+        let dcache = DiscoveryCache::default();
+        let epoch = dcache.epoch();
         for idx in 0..20 {
             let issuer = format!("https://issuer-{idx}.example.com");
-            dcache.insert_bounded(
+            dcache.insert_if_epoch(
+                epoch,
                 issuer.clone(),
                 Discovery {
                     issuer: issuer.clone(),
@@ -533,19 +499,21 @@ mod tests {
                 now,
             );
         }
-        assert_eq!(dcache.entries.len(), MAX_CACHED_ISSUERS);
-        assert!(!dcache.entries.contains_key("https://issuer-0.example.com"));
-        assert!(!dcache.entries.contains_key("https://issuer-1.example.com"));
-        assert!(!dcache.entries.contains_key("https://issuer-2.example.com"));
-        assert!(dcache.entries.contains_key("https://issuer-19.example.com"));
+        assert_eq!(dcache.len(), MAX_CACHED_ISSUERS);
+        assert!(!dcache.contains_key("https://issuer-0.example.com"));
+        assert!(!dcache.contains_key("https://issuer-1.example.com"));
+        assert!(!dcache.contains_key("https://issuer-2.example.com"));
+        assert!(dcache.contains_key("https://issuer-19.example.com"));
+        dcache.clear();
+        assert_eq!(dcache.len(), 0);
+        assert_ne!(dcache.epoch(), epoch);
 
-        let mut kcache = KeyCache::default();
+        let kcache = KeyCache::default();
         for idx in 0..20 {
             let issuer = format!("https://issuer-{idx}.example.com");
-            kcache.evict_if_full(&issuer, now);
-            let seq = kcache.next_sequence();
-            kcache.issuers.insert(
-                issuer.clone(),
+            kcache.insert_success(
+                0,
+                &issuer,
                 IssuerKeys {
                     jwks_uri: format!("{issuer}/jwks"),
                     via_override: false,
@@ -554,12 +522,213 @@ mod tests {
                     last_refresh: Some(now),
                     failed_at: None,
                     bytes: 128,
-                    seq,
+                    seq: 0,
                 },
+                now,
             );
         }
-        assert_eq!(kcache.issuers.len(), MAX_CACHED_ISSUERS);
-        assert!(!kcache.issuers.contains_key("https://issuer-0.example.com"));
-        assert!(kcache.issuers.contains_key("https://issuer-19.example.com"));
+        assert_eq!(kcache.len(), MAX_CACHED_ISSUERS);
+        assert!(!kcache.contains_key("https://issuer-0.example.com"));
+        assert!(kcache.contains_key("https://issuer-19.example.com"));
+        kcache.clear();
+        assert_eq!(kcache.len(), 0);
+    }
+
+    #[test]
+    fn oidc_arcswap_caches_waitfree_concurrent_reads_clear_and_epoch_guard() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dcache = Arc::new(DiscoveryCache::default());
+        let kcache = Arc::new(KeyCache::default());
+        let now = Instant::now();
+        let future = now + Duration::from_secs(300);
+        let test_key = DecodingKey::from_secret(b"not-used-as-rsa-only-for-cache-slot").unwrap();
+
+        // Epoch rollback prevention across clear().
+        let stale_d_epoch = dcache.epoch();
+        let stale_k_epoch = match kcache
+            .check_under_refresh_lock(
+                &IssuerSpec {
+                    issuer: "https://stale.example.com",
+                    approved_endpoint_origins: &[],
+                    jwks_uri_override: None,
+                    cache_ttl: Duration::from_secs(60),
+                    refresh_cooldown: Duration::from_secs(30),
+                },
+                "kid-1",
+                Algorithm::RS256,
+                now,
+            )
+            .unwrap()
+        {
+            KeyLookup::Fetch { epoch } => epoch,
+            KeyLookup::Hit(_) => panic!("expected cache miss"),
+        };
+
+        dcache.clear();
+        kcache.clear();
+
+        dcache.insert_if_epoch(
+            stale_d_epoch,
+            "https://stale.example.com".to_owned(),
+            Discovery {
+                issuer: "https://stale.example.com".to_owned(),
+                authorization_endpoint: None,
+                token_endpoint: None,
+                jwks_uri: "https://stale.example.com/jwks".to_owned(),
+                code_challenge_methods_supported: None,
+            },
+            future,
+            now,
+        );
+        kcache.insert_success(
+            stale_k_epoch,
+            "https://stale.example.com",
+            IssuerKeys {
+                jwks_uri: "https://stale.example.com/jwks".to_owned(),
+                via_override: false,
+                entries: vec![crate::oidc::CachedKey::new(
+                    "kid-1".to_owned(),
+                    crate::oidc::KeyKind::Rsa,
+                    Some(Algorithm::RS256),
+                    test_key.clone(),
+                )],
+                expires: future,
+                last_refresh: Some(now),
+                failed_at: None,
+                bytes: 64,
+                seq: 0,
+            },
+            now,
+        );
+        assert_eq!(dcache.len(), 0);
+        assert_eq!(kcache.len(), 0);
+
+        // Concurrent wait-free reads across all 17 issuer slots while updates occur.
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers_started = Arc::new(AtomicUsize::new(0));
+        let issuers: Vec<String> = (0..MAX_CACHED_ISSUERS)
+            .map(|i| format!("https://workload-{i}.example.com"))
+            .collect();
+        let d_epoch = dcache.epoch();
+        for issuer in &issuers {
+            dcache.insert_if_epoch(
+                d_epoch,
+                issuer.clone(),
+                Discovery {
+                    issuer: issuer.clone(),
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                    jwks_uri: format!("{issuer}/jwks"),
+                    code_challenge_methods_supported: None,
+                },
+                future,
+                now,
+            );
+            let k_epoch = match kcache
+                .check_under_refresh_lock(
+                    &IssuerSpec {
+                        issuer,
+                        approved_endpoint_origins: &[],
+                        jwks_uri_override: None,
+                        cache_ttl: Duration::from_secs(60),
+                        refresh_cooldown: Duration::from_secs(30),
+                    },
+                    "kid-1",
+                    Algorithm::RS256,
+                    now,
+                )
+                .unwrap()
+            {
+                KeyLookup::Fetch { epoch } => epoch,
+                KeyLookup::Hit(_) => panic!("unexpected hit"),
+            };
+            kcache.insert_success(
+                k_epoch,
+                issuer,
+                IssuerKeys {
+                    jwks_uri: format!("{issuer}/jwks"),
+                    via_override: false,
+                    entries: vec![crate::oidc::CachedKey::new(
+                        "kid-1".to_owned(),
+                        crate::oidc::KeyKind::Rsa,
+                        Some(Algorithm::RS256),
+                        test_key.clone(),
+                    )],
+                    expires: future,
+                    last_refresh: Some(now),
+                    failed_at: None,
+                    bytes: 128,
+                    seq: 0,
+                },
+                now,
+            );
+        }
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let d_ref = &dcache;
+                let k_ref = &kcache;
+                let issuers_ref = &issuers;
+                let stop_ref = &stop;
+                let started_ref = &readers_started;
+                scope.spawn(move || {
+                    started_ref.fetch_add(1, Ordering::AcqRel);
+                    let mut reads = 0usize;
+                    while reads < 32 || !stop_ref.load(Ordering::Acquire) {
+                        let issuer = &issuers_ref[reads % issuers_ref.len()];
+                        let doc = d_ref
+                            .get(issuer, Instant::now(), false)
+                            .unwrap()
+                            .expect("cached discovery");
+                        assert_eq!(doc.issuer, *issuer);
+                        let hit = k_ref.get(
+                            &IssuerSpec {
+                                issuer,
+                                approved_endpoint_origins: &[],
+                                jwks_uri_override: None,
+                                cache_ttl: Duration::from_secs(60),
+                                refresh_cooldown: Duration::from_secs(30),
+                            },
+                            "kid-1",
+                            Algorithm::RS256,
+                            Instant::now(),
+                        );
+                        assert!(hit.is_some());
+                        assert_eq!(k_ref.stats().0, MAX_CACHED_ISSUERS);
+                        reads += 1;
+                    }
+                });
+            }
+            while readers_started.load(Ordering::Acquire) < 4 {
+                std::thread::yield_now();
+            }
+            for round in 0..8 {
+                let issuer = &issuers[round % issuers.len()];
+                let e = dcache.epoch();
+                dcache.insert_if_epoch(
+                    e,
+                    issuer.clone(),
+                    Discovery {
+                        issuer: issuer.clone(),
+                        authorization_endpoint: None,
+                        token_endpoint: None,
+                        jwks_uri: format!("{issuer}/jwks?v={round}"),
+                        code_challenge_methods_supported: None,
+                    },
+                    Instant::now() + Duration::from_secs(300),
+                    Instant::now(),
+                );
+                assert!(dcache.len() <= MAX_CACHED_ISSUERS);
+                assert!(kcache.len() <= MAX_CACHED_ISSUERS);
+            }
+            stop.store(true, Ordering::Release);
+        });
+
+        dcache.clear();
+        kcache.clear();
+        assert_eq!(dcache.len(), 0);
+        assert_eq!(kcache.len(), 0);
+        assert_eq!(kcache.stats(), (0, 0));
     }
 }

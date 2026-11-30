@@ -81,10 +81,7 @@ impl Authority {
     }
     pub(crate) async fn save_mapping_inner(&self, mapping: Mapping, initial: bool) -> Result<()> {
         mapping.validate()?;
-        if !self
-            .active_external_auth()
-            .has_configured_oidc_issuer(&mapping.issuer)
-        {
+        if !self.with_external_auth(|ext| ext.has_configured_oidc_issuer(&mapping.issuer)) {
             return Err(Error::InvalidArgument(
                 "mapping issuer must match configured OIDC issuer",
             ));
@@ -308,7 +305,7 @@ impl Authority {
             )
             .await?;
         let (identity, _) = self.verify_external(&token, Some(&flow.nonce)).await?;
-        if self.active_rbac().is_some() {
+        if self.has_rbac() {
             return self
                 .create_session(Principal::External {
                     identity,

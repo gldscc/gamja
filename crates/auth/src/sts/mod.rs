@@ -11,7 +11,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use model::{Error, Result, RwLockExt};
+use model::{CachePadded, Error, Result, RwLockExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -37,9 +37,20 @@ pub struct SigningCredential {
 }
 /// Default TTL for cached verified STS signing sessions.
 const STS_SESSION_CACHE_TTL: Duration = Duration::from_secs(5);
+const STS_SESSION_CACHE_SHARDS: usize = 16;
+const MIN_STS_SHARD_CAPACITY: usize = 4;
 const MIN_STS_SESSION_CACHE_CAPACITY: usize = 64;
 const MAX_STS_SESSION_CACHE_CAPACITY: usize = 4096;
 const DEFAULT_ACCOUNT_ID: &str = "000000000000";
+
+fn sts_shard_index(access: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in access.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((hash ^ (hash >> 16)) as usize) & (STS_SESSION_CACHE_SHARDS - 1)
+}
 
 pub(crate) struct CachedServiceAccountInput {
     pub(crate) access_key: String,
@@ -98,36 +109,94 @@ struct StsCacheEntry {
     seq: u64,
 }
 
-struct StsCacheState {
+struct StsCacheShard {
     entries: HashMap<String, StsCacheEntry>,
     order: VecDeque<(String, u64)>,
     next_seq: u64,
+    capacity: usize,
 }
 
-/// Bounded short-TTL cache of verified STS credentials and pre-compiled policies.
+impl StsCacheShard {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, access: &str, session: Arc<CachedSigningSession>, ttl: Duration) {
+        if !self.entries.contains_key(access) && self.entries.len() >= self.capacity {
+            self.entries
+                .retain(|_, entry| entry.session.cached_at.elapsed() < ttl);
+        }
+        while !self.entries.contains_key(access) && self.entries.len() >= self.capacity {
+            let Some((old_key, old_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_key)
+                .is_some_and(|entry| entry.seq == old_seq)
+            {
+                self.entries.remove(&old_key);
+            }
+        }
+        if self.order.len() > self.capacity.saturating_mul(2) {
+            self.order
+                .retain(|(k, seq)| self.entries.get(k).is_some_and(|entry| entry.seq == *seq));
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries
+            .insert(access.to_owned(), StsCacheEntry { session, seq });
+        self.order.push_back((access.to_owned(), seq));
+    }
+
+    fn remove(&mut self, access: &str) {
+        self.entries.remove(access);
+        if self.entries.is_empty() {
+            self.order.clear();
+        }
+    }
+
+    fn retain_other_roles(&mut self, role_arn: &str) {
+        self.entries
+            .retain(|_, entry| entry.session.role_arn != role_arn);
+        if self.entries.is_empty() {
+            self.order.clear();
+        }
+    }
+}
+
+/// Bounded 16-shard short-TTL cache of verified STS credentials and pre-compiled policies.
 pub(crate) struct StsSessionCache {
     ttl_ms: AtomicU64,
-    capacity: usize,
     epoch: AtomicU64,
-    state: RwLock<StsCacheState>,
+    shards: [CachePadded<RwLock<StsCacheShard>>; STS_SESSION_CACHE_SHARDS],
 }
 
 impl StsSessionCache {
     pub(crate) fn new(max_credentials: u64) -> Self {
-        let capacity = (max_credentials as usize).clamp(
+        let total_capacity = (max_credentials as usize).clamp(
             MIN_STS_SESSION_CACHE_CAPACITY,
             MAX_STS_SESSION_CACHE_CAPACITY,
         );
+        let base = total_capacity / STS_SESSION_CACHE_SHARDS;
+        let rem = total_capacity % STS_SESSION_CACHE_SHARDS;
         Self {
             ttl_ms: AtomicU64::new(STS_SESSION_CACHE_TTL.as_millis() as u64),
-            capacity,
             epoch: AtomicU64::new(0),
-            state: RwLock::new(StsCacheState {
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-                next_seq: 0,
+            shards: std::array::from_fn(|idx| {
+                let shard_cap = (base + usize::from(idx < rem)).max(MIN_STS_SHARD_CAPACITY);
+                CachePadded::new(RwLock::new(StsCacheShard::new(shard_cap)))
             }),
         }
+    }
+
+    fn shard(&self, access: &str) -> &CachePadded<RwLock<StsCacheShard>> {
+        &self.shards[sts_shard_index(access)]
     }
 
     fn ttl(&self) -> Duration {
@@ -142,7 +211,18 @@ impl StsSessionCache {
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.state.read_or_recover().entries.len()
+        self.shards
+            .iter()
+            .map(|shard| shard.read_or_recover().entries.len())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read_or_recover().capacity)
+            .sum()
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -151,9 +231,10 @@ impl StsSessionCache {
 
     pub(crate) fn get(&self, access: &str) -> Option<Arc<CachedSigningSession>> {
         let ttl = self.ttl();
+        let shard_lock = self.shard(access);
         let expired = {
-            let state = self.state.read_or_recover();
-            match state.entries.get(access) {
+            let shard = shard_lock.read_or_recover();
+            match shard.entries.get(access) {
                 Some(entry) if entry.session.cached_at.elapsed() < ttl => {
                     return Some(Arc::clone(&entry.session));
                 }
@@ -162,11 +243,11 @@ impl StsSessionCache {
             }
         };
         if expired {
-            let mut state = self.state.write_or_recover();
-            if let Some(entry) = state.entries.get(access)
+            let mut shard = shard_lock.write_or_recover();
+            if let Some(entry) = shard.entries.get(access)
                 && entry.session.cached_at.elapsed() >= ttl
             {
-                state.entries.remove(access);
+                shard.remove(access);
             }
         }
         None
@@ -182,46 +263,23 @@ impl StsSessionCache {
             return;
         }
         let ttl = self.ttl();
-        let mut state = self.state.write_or_recover();
+        let mut shard = self.shard(access).write_or_recover();
         if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return;
         }
-        if state.entries.len() >= self.capacity {
-            state
-                .entries
-                .retain(|_, entry| entry.session.cached_at.elapsed() < ttl);
-        }
-        while state.entries.len() >= self.capacity {
-            let Some((old_key, old_seq)) = state.order.pop_front() else {
-                break;
-            };
-            if state
-                .entries
-                .get(&old_key)
-                .is_some_and(|entry| entry.seq == old_seq)
-            {
-                state.entries.remove(&old_key);
-            }
-        }
-        let seq = state.next_seq;
-        state.next_seq = state.next_seq.wrapping_add(1);
-        state
-            .entries
-            .insert(access.to_owned(), StsCacheEntry { session, seq });
-        state.order.push_back((access.to_owned(), seq));
+        shard.insert(access, session, ttl);
     }
 
     pub(crate) fn invalidate_access(&self, access: &str) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.state.write_or_recover().entries.remove(access);
+        self.shard(access).write_or_recover().remove(access);
     }
 
     pub(crate) fn invalidate_role(&self, role_arn: &str) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.state
-            .write_or_recover()
-            .entries
-            .retain(|_, entry| entry.session.role_arn != role_arn);
+        for shard in &self.shards {
+            shard.write_or_recover().retain_other_roles(role_arn);
+        }
     }
 }
 
@@ -702,9 +760,11 @@ impl Authority {
             && session_policy
                 .as_ref()
                 .is_none_or(|sp| sp.allows(action, resource))
-            && self.active_rbac().as_ref().is_none_or(|p| {
-                p.bind(&issued.identity)
-                    .service_action(action, resource, true)
+            && self.with_rbac(|rbac| {
+                rbac.is_none_or(|p| {
+                    p.bind(&issued.identity)
+                        .service_action(action, resource, true)
+                })
             }))
     }
     pub async fn revoke(&self, cookie: &str, csrf: &str, access: &str) -> Result<()> {
@@ -980,5 +1040,125 @@ mod tests {
         }
         assert!(auth.sts_cache.len() <= MAX_STS_SESSION_CACHE_CAPACITY);
         Ok(())
+    }
+
+    fn dummy_cached_session(access: &str, role_arn: &str) -> Arc<CachedSigningSession> {
+        let policy = Arc::new(
+            Policy::parse(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
+            )
+            .unwrap(),
+        );
+        Arc::new(CachedSigningSession {
+            secret_key: format!("secret-{access}"),
+            session_token: Some(format!("tok-{access}")),
+            expires_at: None,
+            principal: format!("p:{access}"),
+            policy,
+            session_policy: None,
+            identity: None,
+            chain_depth: 0,
+            role_arn: role_arn.to_owned(),
+            account_id: DEFAULT_ACCOUNT_ID.to_owned(),
+            user_id: access.to_owned(),
+            session_name: None,
+            cached_at: Instant::now(),
+        })
+    }
+
+    #[test]
+    fn sharded_sts_cache_concurrent_hits_invalidation_epoch_and_padding() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<RwLock<StsCacheShard>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(
+            std::mem::size_of::<CachePadded<RwLock<StsCacheShard>>>() >= model::CACHE_LINE_ALIGN
+        );
+
+        let min_cache = StsSessionCache::new(1);
+        assert_eq!(min_cache.capacity(), MIN_STS_SESSION_CACHE_CAPACITY);
+        assert!(
+            min_cache
+                .shards
+                .iter()
+                .all(|s| s.read_or_recover().capacity >= MIN_STS_SHARD_CAPACITY)
+        );
+
+        let cache = Arc::new(StsSessionCache::new(100));
+        assert_eq!(cache.capacity(), 100);
+
+        let role_a = "arn:aws:iam::123456789012:role/a";
+        let role_b = "arn:aws:iam::123456789012:role/b";
+        let mut keys_a = Vec::new();
+        let mut keys_b = Vec::new();
+        let mut shard_hits = [false; STS_SESSION_CACHE_SHARDS];
+        for i in 0..32u8 {
+            let ak = format!("GJAS{i:032X}");
+            shard_hits[sts_shard_index(&ak)] = true;
+            let role = if i % 2 == 0 { role_a } else { role_b };
+            let epoch = cache.epoch();
+            cache.insert_if_epoch(&ak, dummy_cached_session(&ak, role), epoch);
+            if i % 2 == 0 {
+                keys_a.push(ak);
+            } else {
+                keys_b.push(ak);
+            }
+        }
+        assert!(shard_hits.iter().filter(|&&hit| hit).count() >= 8);
+        assert_eq!(cache.len(), 32);
+
+        // Concurrent multi-thread hits across all 16 shards.
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let cache_ref = &cache;
+                let ka = &keys_a;
+                let kb = &keys_b;
+                scope.spawn(move || {
+                    for iter in 0..64 {
+                        let ak = if (t + iter) % 2 == 0 {
+                            &ka[iter % ka.len()]
+                        } else {
+                            &kb[iter % kb.len()]
+                        };
+                        let hit = cache_ref.get(ak).expect("cached STS session");
+                        assert_eq!(hit.user_id, *ak);
+                    }
+                });
+            }
+        });
+
+        // Epoch rollback guard: stale epoch insert after invalidate_access is ignored.
+        let stale_epoch = cache.epoch();
+        let target_ak = &keys_a[0];
+        cache.invalidate_access(target_ak);
+        assert!(cache.get(target_ak).is_none());
+        cache.insert_if_epoch(
+            target_ak,
+            dummy_cached_session(target_ak, role_a),
+            stale_epoch,
+        );
+        assert!(cache.get(target_ak).is_none());
+        assert_eq!(cache.len(), 31);
+
+        // Single-key invalidate_access leaves other entries untouched; invalidate_role clears only role_a.
+        let survivor_b = &keys_b[0];
+        assert!(cache.get(survivor_b).is_some());
+        cache.invalidate_role(role_a);
+        for ak in &keys_a {
+            assert!(cache.get(ak).is_none());
+        }
+        for ak in &keys_b {
+            assert!(cache.get(ak).is_some());
+        }
+        assert_eq!(cache.len(), keys_b.len());
+
+        // Eviction respects per-shard and total capacity bounds.
+        for i in 0..250u16 {
+            let ak = format!("GJSA{i:032X}");
+            let epoch = cache.epoch();
+            cache.insert_if_epoch(&ak, dummy_cached_session(&ak, role_b), epoch);
+        }
+        assert!(cache.len() <= cache.capacity());
     }
 }

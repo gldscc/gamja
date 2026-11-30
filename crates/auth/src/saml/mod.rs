@@ -100,9 +100,10 @@ impl Authority {
     }
 
     pub fn saml_metadata(&self) -> Result<String> {
-        let ext = self.active_external_auth();
-        let config = ext.saml.as_ref().ok_or(Error::NotFound)?;
-        let sp_id = config.resolved_sp_entity_id(&self.config.public_origin);
+        let sp_id = self.with_external_auth(|ext| {
+            let config = ext.saml.as_ref().ok_or(Error::NotFound)?;
+            Ok::<_, Error>(config.resolved_sp_entity_id(&self.config.public_origin))
+        })?;
         let acs = self.saml_acs_url()?;
         Ok(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -335,7 +336,10 @@ AssertionConsumerServiceURL=\"{}\">\
             .and_then(|v| v.first().cloned());
 
         let mut claims = BTreeMap::new();
-        if let Some(policy) = self.active_rbac() {
+        let has_rbac = self.with_rbac(|rbac| {
+            let Some(policy) = rbac else {
+                return false;
+            };
             for scope in policy.scopes() {
                 if matches!(scope.as_str(), "groups" | "roles" | "sub") {
                     continue;
@@ -348,7 +352,8 @@ AssertionConsumerServiceURL=\"{}\">\
                     claims.insert(scope.clone(), vec![em.clone()]);
                 }
             }
-        }
+            true
+        });
         if let Some((claim, _)) = &ext.admin_claim
             && !matches!(claim.as_str(), "groups" | "roles" | "sub")
             && !claims.contains_key(claim)
@@ -370,10 +375,10 @@ AssertionConsumerServiceURL=\"{}\">\
         identity.validate()?;
         let admin_match =
             crate::external_auth::matches_admin_claim(&identity, ext.admin_claim.as_ref());
-        if self.active_rbac().is_none() && !admin_match {
+        if !has_rbac && !admin_match {
             return Err(Error::Unauthorized);
         }
-        let role_arn = if self.active_rbac().is_some() {
+        let role_arn = if has_rbac {
             "saml:rbac".into()
         } else {
             "saml:admin_claim".into()

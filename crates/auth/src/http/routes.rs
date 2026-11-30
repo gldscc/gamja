@@ -61,12 +61,12 @@ impl Authority {
             ("GET", "/auth/rbac") => {
                 self.require_resource(ctx.cookie, None, "rbac", "get", "policy")
                     .await?;
-                match self.active_rbac() {
+                self.with_rbac(|rbac| match rbac {
                     Some(p) => json(
                         &serde_json::json!({"configured":true,"revision":p.revision(),"settings":p.settings()}),
                     ),
                     None => json(&serde_json::json!({"configured":false})),
-                }
+                })
             }
             ("POST", "/auth/rbac") => {
                 let settings: crate::rbac::Settings = body_json(request).await?;

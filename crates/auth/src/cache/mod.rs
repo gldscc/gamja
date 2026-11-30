@@ -17,10 +17,10 @@ pub(crate) struct Attempts {
     window: Duration,
 }
 impl Attempts {
-    pub fn new() -> Self {
+    pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
-            capacity: 1024,
+            capacity: capacity.max(1),
             limit: 5,
             window: Duration::from_secs(60),
         }
