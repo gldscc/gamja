@@ -114,6 +114,9 @@ data:
     scopes = {{ .Values.auth.oidc.scopes | toJson }}
     approved_endpoint_origins = {{ .Values.auth.oidc.approvedEndpointOrigins | toJson }}
     {{- end }}
+    {{- if .Values.auth.workloadOidcIssuers }}
+    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
+    {{- end }}
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-console" $fullname)) | nindent 4 }}
   {{- end }}
@@ -177,6 +180,9 @@ data:
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
     {{- if .Values.auth.mappingFiles }}
     mapping_files = [{{ range $i, $f := .Values.auth.mappingFiles }}{{ if $i }}, {{ end }}{{ printf "/etc/gamja/mappings/%s" $f | quote }}{{ end }}]
+    {{- end }}
+    {{- if .Values.auth.workloadOidcIssuers }}
+    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
     {{- end }}
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-s3" $fullname)) | nindent 4 }}
@@ -313,6 +319,9 @@ data:
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
     {{- if .Values.auth.mappingFiles }}
     mapping_files = [{{ range $i, $f := .Values.auth.mappingFiles }}{{ if $i }}, {{ end }}{{ printf "/etc/gamja/mappings/%s" $f | quote }}{{ end }}]
+    {{- end }}
+    {{- if .Values.auth.workloadOidcIssuers }}
+    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
     {{- end }}
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-table" $fullname)) | nindent 4 }}

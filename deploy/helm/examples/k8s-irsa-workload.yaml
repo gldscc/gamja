@@ -1,0 +1,93 @@
+# Standard Kubernetes Projected ServiceAccount Token (IRSA) Workload Example for Gamja
+#
+# Prerequisites:
+# 1. Configure `auth.workloadOidcIssuers` in the Gamja Helm chart (or via Console Admin API)
+#    with your Kubernetes cluster OIDC issuer URL and `audiences: ["gamja-sts"]`.
+# 2. Create an IAM role mapping (`POST /auth/mapping` or `mappingFiles`) trusting:
+#      issuer:    <cluster-oidc-issuer-url>
+#      subjects_any: ["system:serviceaccount:prod-apps:gamja-workload"]
+#      policy_json:  <least-privilege s3:*/dynamodb:*/gamjavector:* policy>
+#
+# Security defaults:
+# - `automountServiceAccountToken: false` prevents mounting the default Kubernetes API token.
+# - The projected token is scoped strictly to `audience: gamja-sts` with a 1-hour TTL
+#   (`expirationSeconds: 3600`) and mounted read-only at `/var/run/secrets/gamja.io/serviceaccount/token`.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gamja-workload
+  namespace: prod-apps
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gamja-irsa-worker
+  namespace: prod-apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gamja-irsa-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gamja-irsa-worker
+    spec:
+      serviceAccountName: gamja-workload
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: public.ecr.aws/aws-cli/aws-cli:2.22.0
+          command: ["sh", "-c"]
+          args:
+            - |
+              aws sts get-caller-identity --endpoint-url "${AWS_ENDPOINT_URL_STS}" &&
+              aws s3 ls s3://prod/ --endpoint-url "${AWS_ENDPOINT_URL_S3}"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: AWS_ROLE_ARN
+              value: "arn:aws:iam::123456789012:role/k8s-prod-worker"
+            - name: AWS_WEB_IDENTITY_TOKEN_FILE
+              value: "/var/run/secrets/gamja.io/serviceaccount/token"
+            - name: AWS_ROLE_SESSION_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: AWS_REGION
+              value: "us-east-1"
+            - name: AWS_ENDPOINT_URL_STS
+              value: "https://gamja.example.invalid"
+            - name: AWS_ENDPOINT_URL_S3
+              value: "https://s3.gamja.example.invalid"
+            - name: AWS_ENDPOINT_URL_DYNAMODB
+              value: "https://table.gamja.example.invalid"
+          volumeMounts:
+            - name: gamja-sts-token
+              mountPath: /var/run/secrets/gamja.io/serviceaccount
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: gamja-sts-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: gamja-sts
+                  expirationSeconds: 3600
+                  path: token
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

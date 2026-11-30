@@ -128,6 +128,26 @@ tls_dir = "/etc/gamja/tls"
 {{- end }}
 {{- end -}}
 
+{{- define "gamja.workloadOidcIssuersToml" -}}
+{{- range .Values.auth.workloadOidcIssuers }}
+{{- $enabled := true }}
+{{- if hasKey . "enabled" }}{{- $enabled = .enabled }}{{- end }}
+{{- $audiences := list "gamja-sts" }}
+{{- if hasKey . "audiences" }}{{- $audiences = .audiences }}{{- end }}
+{{- $algs := list "RS256" "ES256" "EdDSA" }}
+{{- if and (hasKey . "allowedAlgorithms") (not (empty .allowedAlgorithms)) }}{{- $algs = .allowedAlgorithms }}{{- end }}
+[[auth.workload_oidc_issuers]]
+name = {{ .name | trim | quote }}
+issuer_url = {{ .issuerUrl | trim | quote }}
+audiences = {{ $audiences | toJson }}
+allowed_algorithms = {{ $algs | toJson }}
+{{- if .jwksUriOverride }}
+jwks_uri_override = {{ .jwksUriOverride | trim | quote }}
+{{- end }}
+enabled = {{ $enabled }}
+{{- end }}
+{{- end -}}
+
 {{- define "gamja.validate" -}}
 {{- $agentReplicas := int .Values.agent.replicaCount -}}
 {{- if not (or (eq $agentReplicas 1) (eq $agentReplicas 3)) }}{{ fail "agent.replicaCount must be 1 or 3" }}{{ end -}}
@@ -223,5 +243,26 @@ tls_dir = "/etc/gamja/tls"
   {{- if hasKey $seen .name }}{{ fail (printf "duplicate secret environment variable: %s" .name) }}{{ end -}}
   {{- if or (and (hasSuffix "_FILE" .name) (hasKey $seen (trimSuffix "_FILE" .name))) (hasKey $seen (printf "%s_FILE" .name)) }}{{ fail "raw secret value and _FILE sources are mutually exclusive" }}{{ end -}}
   {{- $_ := set $seen .name true -}}
+{{- end -}}
+{{- $wlNames := dict -}}
+{{- $wlUrls := dict -}}
+{{- if gt (len .Values.auth.workloadOidcIssuers) 16 }}{{ fail "auth.workloadOidcIssuers cannot exceed 16 issuers" }}{{ end -}}
+{{- range .Values.auth.workloadOidcIssuers -}}
+  {{- $wName := .name | trim -}}
+  {{- $wUrl := .issuerUrl | trim -}}
+  {{- if or (empty $wName) (gt (len $wName) 64) }}{{ fail "auth.workloadOidcIssuers[].name must be 1..64 non-blank characters" }}{{ end -}}
+  {{- if hasKey $wlNames (lower $wName) }}{{ fail (printf "duplicate auth.workloadOidcIssuers[].name: %s" $wName) }}{{ end -}}
+  {{- $_ := set $wlNames (lower $wName) true -}}
+  {{- if or (not (hasPrefix "https://" $wUrl)) (gt (len $wUrl) 2048) }}{{ fail (printf "auth.workloadOidcIssuers[].issuerUrl must be an https:// URL: %s" $wUrl) }}{{ end -}}
+  {{- if hasKey $wlUrls $wUrl }}{{ fail (printf "duplicate auth.workloadOidcIssuers[].issuerUrl: %s" $wUrl) }}{{ end -}}
+  {{- $_ := set $wlUrls $wUrl true -}}
+  {{- $wEnabled := true -}}
+  {{- if hasKey . "enabled" }}{{- $wEnabled = .enabled }}{{- end -}}
+  {{- $wAuds := list "gamja-sts" -}}
+  {{- if hasKey . "audiences" }}{{- $wAuds = .audiences }}{{- end -}}
+  {{- if and $wEnabled (empty $wAuds) }}{{ fail (printf "enabled auth.workloadOidcIssuers[%s] requires at least one audience" $wName) }}{{ end -}}
+  {{- range $wAuds -}}
+    {{- if empty (trim .) }}{{ fail "auth.workloadOidcIssuers[].audiences entries must be non-empty" }}{{ end -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}

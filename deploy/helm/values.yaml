@@ -143,6 +143,9 @@ auth:
     approvedEndpointOrigins: []
   mappingConfigMap: ""
   mappingFiles: [] # JSON filenames in the existing ConfigMap; policies are default-deny.
+  # Federated Workload OIDC / Kubernetes ServiceAccount issuers for STS AssumeRoleWithWebIdentity.
+  # Entry: {name, issuerUrl, audiences: ["gamja-sts"], allowedAlgorithms: ["RS256", "ES256", "EdDSA"], jwksUriOverride: "", enabled: true}
+  workloadOidcIssuers: []
 
 # Stateless Operations Console & IAM/STS (`gamja-console`, :8080 HTTP + :9090 probes/metrics)
 console:

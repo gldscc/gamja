@@ -39,3 +39,9 @@ Build all 11 per-component container images with:
 ```sh
 mise run build docker
 ```
+
+## Kubernetes Projected SA Token IRSA Standard
+
+- **Control/Gateway config (`deploy/helm`)**: Configure `auth.workloadOidcIssuers` in `deploy/helm/values.yaml` (validated by `deploy/helm/values.schema.json` and rendered to `[[auth.workload_oidc_issuers]]` in `console.toml`, `gw-s3.toml`, and `gw-table.toml`) or hot-reload at runtime via `PUT /console/api/admin/auth/config`.
+- **Workload Pod standard**: See [`helm/examples/k8s-irsa-workload.yaml`](helm/examples/k8s-irsa-workload.yaml) — disable default token automounting (`automountServiceAccountToken: false`), project a `serviceAccountToken` (`audience: gamja-sts`, `expirationSeconds: 3600`, `path: token`), and set `AWS_ROLE_ARN` + `AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/gamja.io/serviceaccount/token`.
+- **Managed Service Accounts**: For non-OIDC automation or CI clients, create scoped `GJSA...` keys via `/auth/service-accounts` (`POST`/`GET`/`PATCH`/`DELETE`), enforced identically across `gamja-gw-s3` and `gamja-gw-table` with real-time quarantine and revocation.
