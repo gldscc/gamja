@@ -494,14 +494,14 @@ mod tests {
         fn directory(
             &self,
             _table_id: TableId,
-        ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
             Err(DynamoError::not_found("unused"))
         }
 
         fn refresh_directory(
             &self,
             _table_id: TableId,
-        ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
             Err(DynamoError::not_found("unused"))
         }
 

@@ -533,19 +533,20 @@ impl PartitionExecutor for MockCluster {
     fn directory(
         &self,
         table_id: TableId,
-    ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
         self.dirs
             .lock()
             .unwrap()
             .get(&table_id)
             .cloned()
+            .map(Arc::new)
             .ok_or_else(|| DynamoError::not_found("directory not found"))
     }
 
     fn refresh_directory(
         &self,
         table_id: TableId,
-    ) -> std::result::Result<PartitionDirectorySnapshot, DynamoError> {
+    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
         self.directory(table_id)
     }
 

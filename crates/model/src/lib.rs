@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Transport-independent identifiers, operation decisions, and errors.
 pub mod binary;
+pub mod cache;
 pub mod cache_padded;
 pub mod crypto;
 pub mod encoding;
@@ -12,6 +13,7 @@ pub mod pattern;
 mod publication;
 pub mod sync;
 pub mod time;
+pub use cache::ClockCache;
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use lock_order::{
     LockDomain, OrderedMutex, OrderedMutexGuard, OrderedRwLock, OrderedRwLockReadGuard,
