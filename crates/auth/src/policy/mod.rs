@@ -21,6 +21,10 @@ pub struct Mapping {
     pub console_admin: bool,
     pub enabled: bool,
     pub policy_json: String,
+    #[serde(default)]
+    pub trusted_principals: Vec<String>,
+    #[serde(default)]
+    pub external_id: Option<String>,
 }
 impl Mapping {
     pub fn validate(&self) -> Result<()> {
@@ -37,6 +41,15 @@ impl Mapping {
                 .any(|v| v.is_empty() || v.len() > 256)
             || !crate::identity::valid_claims(&self.groups_any)
             || !crate::identity::valid_claims(&self.roles_any)
+            || self.trusted_principals.len() > 64
+            || self
+                .trusted_principals
+                .iter()
+                .any(|v| v.is_empty() || v.len() > 256 || v.chars().any(char::is_control))
+            || self
+                .external_id
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > 1224 || v.chars().any(char::is_control))
         {
             return Err(Error::InvalidArgument(
                 "invalid external permission mapping",
@@ -52,7 +65,37 @@ impl Mapping {
                 || identity.groups.iter().any(|g| self.groups_any.contains(g))
                 || identity.roles.iter().any(|r| self.roles_any.contains(r)))
     }
+
+    /// Returns `true` when `trusted_principals` is empty (delegating trust to caller IAM/RBAC)
+    /// or matches at least one non-empty caller identifier via `*` wildcard matching.
+    pub fn trusts_principal(&self, candidates: &[&str]) -> bool {
+        if self.trusted_principals.is_empty() {
+            return true;
+        }
+        self.trusted_principals.iter().any(|pattern| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|candidate| !candidate.is_empty())
+                .any(|candidate| model::pattern::glob_star_match(pattern, candidate))
+        })
+    }
+
+    /// Constant-time `ExternalId` verification when `self.external_id` is configured.
+    pub fn verify_external_id(&self, supplied: Option<&str>) -> bool {
+        match (&self.external_id, supplied) {
+            (None, _) => true,
+            (Some(expected), Some(actual)) => ct_eq(expected, actual),
+            (Some(_), None) => false,
+        }
+    }
 }
+
+/// Constant-time string comparison helper for STS trust secrets such as `ExternalId`.
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    model::crypto::ct_str_eq(a, b)
+}
+
 pub(crate) fn valid_role(role: &str) -> bool {
     role.len() <= 256
         && role.starts_with("arn:aws:iam::")
@@ -64,8 +107,15 @@ pub(crate) fn valid_role(role: &str) -> bool {
 pub struct Policy(CompiledIamPolicy);
 
 impl Policy {
+    /// Parse a mapping policy supporting multi-service IAM actions and resources.
     pub fn parse(json: &str) -> Result<Self> {
-        CompiledIamPolicy::from_json(json, PolicyLimits::AUTH, PolicyScope::S3).map(Self)
+        CompiledIamPolicy::from_json(json, PolicyLimits::AUTH, PolicyScope::MultiService).map(Self)
+    }
+
+    /// Parse an inline STS session policy bounded by `PolicyLimits::SESSION` (2048 B).
+    pub fn parse_session_policy(json: &str) -> Result<Self> {
+        CompiledIamPolicy::from_json(json, PolicyLimits::SESSION, PolicyScope::MultiService)
+            .map(Self)
     }
 
     pub fn allows(&self, action: &str, resource: &str) -> bool {
@@ -119,5 +169,68 @@ mod tests {
         )
         .unwrap();
         assert!(!with_deny.covers_bucket_objects("shared"));
+    }
+
+    #[test]
+    fn multi_service_session_policy_and_mapping_trust_helpers() {
+        let mapping_policy = Policy::parse(
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetObject","dynamodb:PutItem","gamjavector:QueryVectors","sts:AssumeRole"],"Resource":"*"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(mapping_policy.allows(
+            "dynamodb:PutItem",
+            "arn:aws:dynamodb:us-east-1:000000000000:table/orders"
+        ));
+        assert!(mapping_policy.allows(
+            "gamjavector:QueryVectors",
+            "arn:aws:gamjavector:us-east-1:0:index/docs"
+        ));
+        assert!(mapping_policy.allows("sts:AssumeRole", "arn:aws:iam::123456789012:role/next"));
+
+        let session = Policy::parse_session_policy(
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:aws:dynamodb:*:*:table/orders"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(session.allows(
+            "dynamodb:GetItem",
+            "arn:aws:dynamodb:us-east-1:000000000000:table/orders"
+        ));
+        assert!(!session.allows(
+            "dynamodb:PutItem",
+            "arn:aws:dynamodb:us-east-1:000000000000:table/orders"
+        ));
+
+        let oversized = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/{}"}}]}}"#,
+            "a".repeat(2048)
+        );
+        assert!(Policy::parse_session_policy(&oversized).is_err());
+
+        let legacy_json = r#"{
+            "role_arn": "arn:aws:iam::123456789012:role/reader",
+            "issuer": "https://idp.example.test",
+            "enabled": true,
+            "policy_json": "{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"*\"}]}"
+        }"#;
+        let mut mapping: Mapping = serde_json::from_str(legacy_json).unwrap();
+        assert!(mapping.trusted_principals.is_empty());
+        assert!(mapping.external_id.is_none());
+        assert!(mapping.trusts_principal(&["oidc:any"]));
+        assert!(mapping.verify_external_id(None));
+
+        mapping.trusted_principals = vec!["arn:aws:iam::123456789012:role/source-*".into()];
+        mapping.external_id = Some("tenant-secret-42".into());
+        mapping.validate().unwrap();
+        assert!(mapping.trusts_principal(&["arn:aws:iam::123456789012:role/source-a"]));
+        assert!(!mapping.trusts_principal(&["arn:aws:iam::123456789012:role/other"]));
+        assert!(mapping.verify_external_id(Some("tenant-secret-42")));
+        assert!(!mapping.verify_external_id(Some("tenant-secret-43")));
+        assert!(!mapping.verify_external_id(None));
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
     }
 }

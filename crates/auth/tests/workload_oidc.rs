@@ -447,6 +447,8 @@ async fn primary_sso_and_k8s_workload_sa_verify_simultaneously_with_claim_normal
         console_admin: false,
         enabled: true,
         policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::payments/*"}]}"#.into(),
+        trusted_principals: Vec::new(),
+        external_id: None,
     }];
 
     let authority = Authority::new(Arc::new(Memory::default()), cfg).await?;
