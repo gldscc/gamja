@@ -7,6 +7,7 @@ use contracts::{
     controller::AgentRecord,
     replication::ReplicaId,
 };
+use model::RwLockExt;
 use std::{
     collections::BTreeMap,
     sync::RwLock,
@@ -53,7 +54,7 @@ impl LivenessLeaseTable {
     /// Reset volatile leases and start the `leader_grace_window` (`2 * heartbeat_interval`)
     /// when this controller assumes leadership.
     pub fn on_become_leader(&self, now_ms: u64) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write_or_recover();
         guard.leases.clear();
         guard.by_node.clear();
         guard.leader_elected_at = Some(Instant::now());
@@ -62,7 +63,7 @@ impl LivenessLeaseTable {
 
     /// Clear volatile leader state when stepping down to Follower/Candidate.
     pub fn on_step_down(&self) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write_or_recover();
         guard.leases.clear();
         guard.by_node.clear();
         guard.leader_elected_at = None;
@@ -74,16 +75,13 @@ impl LivenessLeaseTable {
     }
 
     pub fn leader_elected_at_ms(&self) -> u64 {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .leader_elected_at_ms
+        self.inner.read_or_recover().leader_elected_at_ms
     }
 
     /// Returns `true` while newly elected leader is inside `2 * heartbeat_interval`
     /// accepting re-heartbeats to rebuild `LivenessLeaseTable` with 0 false failovers.
     pub fn in_leader_grace_window(&self) -> bool {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read_or_recover();
         guard.leader_elected_at.is_some_and(|elected| {
             elected.elapsed() < Duration::from_millis(self.leader_grace_window_ms)
         })
@@ -99,7 +97,7 @@ impl LivenessLeaseTable {
         last_status: Option<AgentStatus>,
         reported_degraded: bool,
     ) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write_or_recover();
         guard.by_node.insert(node_id.to_owned(), replica_id);
         guard.leases.insert(
             replica_id,
@@ -116,7 +114,7 @@ impl LivenessLeaseTable {
 
     /// Refresh volatile liveness for a node reported alive via upward tree aggregation.
     pub fn record_alive(&self, replica_id: ReplicaId, node_id: &str, now_ms: u64) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write_or_recover();
         guard.by_node.insert(node_id.to_owned(), replica_id);
         let entry = guard
             .leases
@@ -134,17 +132,12 @@ impl LivenessLeaseTable {
     }
 
     pub fn lease_count(&self) -> usize {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .leases
-            .len()
+        self.inner.read_or_recover().leases.len()
     }
 
     pub fn get_lease(&self, replica_id: ReplicaId) -> Option<VolatileAgentLease> {
         self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .leases
             .get(&replica_id)
             .cloned()
@@ -158,7 +151,7 @@ impl LivenessLeaseTable {
         replica_id: ReplicaId,
         durable_last_heartbeat_ms: u64,
     ) -> u64 {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read_or_recover();
         let volatile = guard
             .leases
             .get(&replica_id)
@@ -170,7 +163,7 @@ impl LivenessLeaseTable {
 
     /// Merge volatile RAM heartbeat timestamps & status onto durable `AgentRecord`s.
     pub fn merge_agents(&self, mut agents: Vec<AgentRecord>) -> Vec<AgentRecord> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read_or_recover();
         if guard.leases.is_empty() {
             return agents;
         }
@@ -184,7 +177,7 @@ impl LivenessLeaseTable {
 
     /// Merge volatile RAM heartbeat timestamp & status onto a single durable `AgentRecord`.
     pub fn merge_agent(&self, mut agent: AgentRecord) -> AgentRecord {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read_or_recover();
         if let Some(lease) = guard.leases.get(&agent.replica_id) {
             apply_lease_to_record(&mut agent, lease);
         }

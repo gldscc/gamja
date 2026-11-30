@@ -298,37 +298,7 @@ impl Access {
         }
     }
 }
-// Ordered literal searches give linear input traversal, with no regex/backtracking state growth.
-fn glob(pattern: &str, text: &str) -> bool {
-    if !pattern.contains('*') {
-        return pattern == text;
-    }
-    let mut parts = pattern.split('*').peekable();
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    let mut rest = if pattern.starts_with('*') {
-        text
-    } else {
-        let Some(rest) = text.strip_prefix(first) else {
-            return false;
-        };
-        rest
-    };
-    while let Some(part) = parts.next() {
-        if parts.peek().is_none() {
-            return pattern.ends_with('*') || rest.ends_with(part);
-        }
-        if part.is_empty() {
-            continue;
-        }
-        let Some(at) = rest.find(part) else {
-            return false;
-        };
-        rest = &rest[at + part.len()..];
-    }
-    true
-}
+use model::pattern::glob_star_match as glob;
 
 pub fn operation(
     name: &str,

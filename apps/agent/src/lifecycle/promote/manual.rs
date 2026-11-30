@@ -4,7 +4,7 @@ use contracts::{
     agent::{PromotePeer, PromoteTermReply, PromoteTermRequest, StepDownReply, StepDownRequest},
     replication::{AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest},
 };
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use pool::replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
@@ -48,12 +48,7 @@ impl ReplicationCluster {
             .lock()
             .map_err(|_| Error::OutcomeUnknown("promote_term lock poisoned".into()))?;
 
-        let existing_peers = self
-            .role_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .peers
-            .clone();
+        let existing_peers = self.role_state.read_or_recover().peers.clone();
         let quorum_endpoints = self.resolve_promote_peers(&req, &existing_peers)?;
 
         // 1. Pull missing log entries from surviving peers BEFORE advancing local term.
@@ -121,7 +116,7 @@ impl ReplicationCluster {
         self.applier.attach_coordinator(&coord);
         let prev_rt_coord = self.runtime.replace_quorum(coord.clone());
         let prev_role_coord = {
-            let mut guard = self.role_state.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.role_state.write_or_recover();
             guard.role = ReplicationRole::Primary;
             let mut next_peers: Vec<PeerEndpoint> = guard
                 .peers
@@ -159,7 +154,7 @@ impl ReplicationCluster {
                 .cloned()
                 .collect());
         }
-        let tls_guard = self.tls.read().unwrap_or_else(|e| e.into_inner());
+        let tls_guard = self.tls.read_or_recover();
         let tls_tuple = tls_guard
             .as_ref()
             .map(|t| (t.ca.as_slice(), t.cert.as_slice(), t.key.as_slice()));

@@ -13,7 +13,7 @@ use crate::{
     gc::mark::{self, OnlineMarks},
 };
 use contracts::agent::{OnlineGcReport, OnlineGcRequest};
-use model::{Error, Result, io};
+use model::{Error, MutexExt, Result, io};
 use std::{
     collections::BTreeSet,
     sync::{
@@ -108,7 +108,7 @@ impl OnlineGcEngine {
 
     /// Live telemetry snapshot (never blocks on an active GC run or writer lock).
     pub fn snapshot(&self) -> OnlineGcSnapshot {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock_or_recover();
         OnlineGcSnapshot {
             adaptive_threshold_tier: state.adaptive_threshold_tier,
             disk_usage_pct: state.disk_usage_pct,
@@ -517,15 +517,12 @@ impl OnlineGcEngine {
                 expired_this_run,
             ),
         };
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_report = Some(report.clone());
+        self.state.lock_or_recover().last_report = Some(report.clone());
         Ok(report)
     }
 
     fn update_pressure_state(&self, disk_usage_pct: u8, tier: AdaptiveThresholdTier) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_or_recover();
         state.disk_usage_pct = disk_usage_pct;
         state.adaptive_threshold_tier = tier;
     }

@@ -42,11 +42,8 @@ impl Authority {
                     ));
                 }
                 let status = match error {
-                    Error::Unauthorized => 401,
-                    Error::NotFound => 404,
-                    Error::InvalidArgument(_) => 400,
-                    Error::ResourceExhausted(_) => 503,
-                    _ => 503,
+                    Error::Conflict(_) | Error::ResourceExhausted(_) => 503,
+                    _ => error.http_status(),
                 };
                 let mut r = text(status, "WebDAV request denied");
                 if status == 401 {

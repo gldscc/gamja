@@ -9,7 +9,7 @@ use contracts::table::{
     PrepareTransactReq, TableId, TableKey, TablePort, TableSchema, TransactId, TransactWriteAction,
     TransactWriteReq, TransactWriteResp,
 };
-use model::{Result, time::unix_now_ms};
+use model::{MutexExt, Result, time::unix_now_ms};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -127,7 +127,7 @@ impl TransactCoordinator {
 
         let req_digest = request_digest(req)?;
         if let Some(token) = &req.client_request_token {
-            let guard = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.token_cache.lock_or_recover();
             if let Some(cached) = guard.get(token) {
                 if cached.digest != req_digest {
                     return Err(DynamoError::new(
@@ -152,7 +152,7 @@ impl TransactCoordinator {
         };
 
         if let Some(token) = &req.client_request_token {
-            let mut guard = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.token_cache.lock_or_recover();
             guard.insert(
                 token.clone(),
                 CachedTokenOutcome {

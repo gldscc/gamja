@@ -52,7 +52,7 @@ pub fn write_pki_files_atomic(
 fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let mut rand = [0u8; 8];
     let _ = getrandom::fill(&mut rand);
-    let suffix = crate::pki::encode_hex(&rand);
+    let suffix = model::hex::encode(&rand);
     let tmp = path.with_extension(format!("tmp.{suffix}"));
 
     let mut opts = OpenOptions::new();

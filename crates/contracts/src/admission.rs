@@ -1,7 +1,7 @@
 //! Node-local credits. This gate bounds requests and their buffer footprint without
 //! allocating buffers or changing the underlying Store's actual memory budget.
 use model::{
-    Error, Result,
+    Error, LockExt, MutexExt, Result,
     io::{
         Class,
         trace::{Span, Stage, Trace},
@@ -119,7 +119,7 @@ impl Credits {
         deadline: Instant,
     ) -> Result<Credit> {
         let now = Instant::now();
-        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut usage = self.usage.lock_or_recover();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -130,10 +130,7 @@ impl Credits {
                 return Ok(self.lease(class, requests, bytes));
             }
             usage.synchronous_waiters += 1;
-            (usage, _) = self
-                .changed
-                .wait_timeout(usage, remaining)
-                .unwrap_or_else(|e| e.into_inner());
+            (usage, _) = self.changed.wait_timeout(usage, remaining).recover();
             usage.synchronous_waiters -= 1;
         }
     }
@@ -167,7 +164,7 @@ impl Credits {
         let mut released = None::<tokio::sync::watch::Receiver<()>>;
         loop {
             {
-                let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+                let mut usage = self.usage.lock_or_recover();
                 if tokio::time::Instant::now() >= deadline {
                     account(&mut usage, class, now, false)?;
                 }
@@ -199,7 +196,7 @@ impl Credits {
 
     fn take(&self, class: Class, requests: usize, bytes: usize) -> Result<()> {
         let now = Instant::now();
-        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut usage = self.usage.lock_or_recover();
         let granted = self.grant(&mut usage, class, requests, bytes);
         account(&mut usage, class, now, granted)
     }
@@ -211,7 +208,7 @@ impl Credits {
         maximum: usize,
         bytes_per_request: usize,
     ) -> Option<(usize, Credit)> {
-        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut usage = self.usage.lock_or_recover();
         let (requests, bytes) = self.available(&usage, class);
         let count = maximum
             .min(requests)
@@ -226,7 +223,7 @@ impl Credits {
 
     /// A queued frame can reuse the current connection's serial execution slot.
     pub fn try_reserve_bytes(self: &Arc<Self>, class: Class, bytes: usize) -> Option<Credit> {
-        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut usage = self.usage.lock_or_recover();
         self.grant(&mut usage, class, 0, bytes)
             .then(|| self.lease(class, 0, bytes))
     }
@@ -270,7 +267,7 @@ impl Credits {
     }
 
     pub fn stats(&self) -> CreditStats {
-        let usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let usage = self.usage.lock_or_recover();
         CreditStats {
             max_requests: self.requests,
             max_bytes: self.bytes,
@@ -324,7 +321,7 @@ impl Credit {
 
 impl Drop for Credit {
     fn drop(&mut self) {
-        let mut usage = self.owner.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut usage = self.owner.usage.lock_or_recover();
         usage.requests -= self.requests;
         usage.bytes -= self.bytes;
         let row = &mut usage.classes[self.class as usize];

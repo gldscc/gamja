@@ -164,37 +164,7 @@ pub(crate) fn read_tls_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     ))
 }
 
-pub(crate) fn decode_hex<const N: usize>(input: &str, err: &'static str) -> Result<[u8; N]> {
-    let hex = input.trim();
-    if hex.len() != N * 2 || !hex.is_ascii() {
-        return Err(Error::InvalidArgument(err));
-    }
-    let mut out = [0u8; N];
-    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let hi = hex_nibble(chunk[0]).ok_or(Error::InvalidArgument(err))?;
-        let lo = hex_nibble(chunk[1]).ok_or(Error::InvalidArgument(err))?;
-        out[idx] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
+pub(crate) use model::hex::{decode_array as decode_hex, encode as encode_hex};
 
 pub fn run_args(args: &[OsString]) -> Result<()> {
     let (global, positional) = extract_global_flags(args)?;

@@ -5,7 +5,7 @@ use contracts::{
     admission::{Credit, Credits},
     table::{ProvisionedThroughput, TableId},
 };
-use model::io::Class;
+use model::{MutexExt, io::Class};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -139,7 +139,7 @@ impl TableAdmissionController {
         if rcu == 0 || rcu_cost <= 0.0 {
             return Ok(());
         }
-        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.buckets.lock_or_recover();
         let bucket = guard
             .entry(table_id)
             .or_insert_with(|| TableBucket::new(rcu, wcu, self.burst_seconds, now));
@@ -165,7 +165,7 @@ impl TableAdmissionController {
         if wcu == 0 || wcu_cost <= 0.0 {
             return Ok(());
         }
-        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.buckets.lock_or_recover();
         let bucket = guard
             .entry(table_id)
             .or_insert_with(|| TableBucket::new(rcu, wcu, self.burst_seconds, now));
@@ -180,7 +180,7 @@ impl TableAdmissionController {
     }
 
     pub fn invalidate(&self, table_id: TableId) {
-        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.buckets.lock_or_recover();
         guard.remove(&table_id);
     }
 }

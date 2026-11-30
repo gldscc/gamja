@@ -17,7 +17,7 @@ use contracts::replication::{
     BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, SegmentId, ShardKey, ShardMeta,
     ShardPlacement, ShardStore, StripeHealth, StripeManifest, StripeState,
 };
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
 use probe::{
     HealBuffer, can_spend_tokens, count_cluster_nodes, probe_stripe, refill_tokens, spend_tokens,
@@ -105,11 +105,7 @@ impl SelfHealer {
     }
 
     pub fn last_report(&self) -> Option<ReconcileReport> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_report
-            .clone()
+        self.state.lock_or_recover().last_report.clone()
     }
 
     /// Inspect one stripe's current shard health without modifying any state.

@@ -7,7 +7,7 @@ use crate::service::{
 use autopilot::SecretString;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use model::{Error, Result};
@@ -218,17 +218,7 @@ fn authorize_bearer(req: &Request<Incoming>, expected: &str) -> bool {
     let Some(token) = raw.strip_prefix("Bearer ") else {
         return false;
     };
-    constant_time_str_eq(token.trim(), expected)
-}
-
-fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut diff = ab.len() ^ bb.len();
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= usize::from(x ^ y);
-    }
-    diff == 0
+    model::crypto::ct_str_eq(token.trim(), expected)
 }
 
 fn resolve_actor(body_actor: Option<String>, header_actor: Option<String>) -> String {
@@ -242,10 +232,8 @@ fn resolve_actor(body_actor: Option<String>, header_actor: Option<String>) -> St
 }
 
 async fn read_json_body(req: Request<Incoming>) -> Result<Bytes> {
-    Limited::new(req.into_body(), MAX_JSON_BODY)
-        .collect()
+    streaming::http::collect_limited_body(req.into_body(), MAX_JSON_BODY)
         .await
-        .map(|b| b.to_bytes())
         .map_err(|_| Error::InvalidArgument("body exceeds 64 KiB or incomplete"))
 }
 
@@ -322,14 +310,7 @@ fn boxed_plain(
 }
 
 fn map_error_response(err: &Error) -> Response<BoxBody> {
-    let status = match err {
-        Error::Unauthorized => 401,
-        Error::NotFound => 404,
-        Error::InvalidArgument(_) => 400,
-        Error::Conflict(_) => 409,
-        Error::ResourceExhausted(_) => 429,
-        _ => 503,
-    };
+    let status = err.http_status();
     let msg = if status == 503 {
         "service unavailable"
     } else {

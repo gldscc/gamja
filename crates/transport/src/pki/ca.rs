@@ -1,6 +1,6 @@
 use super::{
     CERT_CLOCK_SKEW_SECS, P256_UNCOMPRESSED_PUBKEY_LEN, PeerRole, ROOT_CA_TTL_SECS,
-    cert_sha256_pin, encode_hex, validate_cluster_id, validate_node_id,
+    cert_sha256_pin, validate_cluster_id, validate_node_id,
     x509::{
         OID_EXT_AKI, OID_EXT_BASIC_CONSTRAINTS, OID_EXT_EKU, OID_EXT_KEY_USAGE, OID_EXT_SAN,
         OID_EXT_SKI, OID_KP_CLIENT_AUTH, OID_KP_SERVER_AUTH, der_bit_string, der_octet_string,
@@ -38,7 +38,7 @@ impl fmt::Debug for CaRootMaterial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CaRootMaterial")
             .field("cluster_id", &self.cluster_id)
-            .field("sha256_pin", &encode_hex(&self.sha256_pin))
+            .field("sha256_pin", &model::hex::encode(&self.sha256_pin))
             .finish_non_exhaustive()
     }
 }

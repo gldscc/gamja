@@ -11,7 +11,7 @@ use crate::rpc::{
     qos::{CreditGate, QosScheduler},
 };
 use bytes::Bytes;
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use rustls::pki_types::ServerName;
 use std::{
     collections::HashMap,
@@ -65,8 +65,7 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.inner
             .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .remove(&self.stream_id);
     }
 }
@@ -84,7 +83,7 @@ fn fail_all_in_flight(inner: &TcpMuxInner, reason: &str) {
     inner.closed.store(true, Ordering::Release);
     inner.sched.close();
     let drained: Vec<_> = {
-        let mut map = inner.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = inner.in_flight.lock_or_recover();
         map.drain().map(|(_, entry)| entry).collect()
     };
     for entry in drained {
@@ -184,8 +183,7 @@ impl TcpMuxClient {
                         let is_fin = hdr.is_fin();
                         let stream_id = hdr.stream_id;
                         let entry = {
-                            let mut map =
-                                r_inner.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut map = r_inner.in_flight.lock_or_recover();
                             if is_fin {
                                 map.remove(&stream_id)
                             } else {
@@ -214,11 +212,7 @@ impl TcpMuxClient {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_flight_len(&self) -> usize {
-        self.inner
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.inner.in_flight.lock_or_recover().len()
     }
 
     pub(crate) async fn execute(
@@ -234,11 +228,7 @@ impl TcpMuxClient {
         let (resp_tx, mut resp_rx) = mpsc::channel(8);
         let isolated = Arc::new(AtomicU8::new(ISOLATED_NONE));
         {
-            let mut map = self
-                .inner
-                .in_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.inner.in_flight.lock_or_recover();
             if self.is_closed() {
                 return Err(Error::OutcomeUnknown(
                     "RPC TCP mux connection closed".into(),
@@ -463,11 +453,7 @@ async fn deliver_client_frame(
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Closed(_)) => {
             if !is_fin {
-                inner
-                    .in_flight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&stream_id);
+                inner.in_flight.lock_or_recover().remove(&stream_id);
             }
         }
         Err(mpsc::error::TrySendError::Full(item)) => {
@@ -476,11 +462,7 @@ async fn deliver_client_frame(
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     if !is_fin {
-                        inner
-                            .in_flight
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&stream_id);
+                        inner.in_flight.lock_or_recover().remove(&stream_id);
                     }
                 }
                 Err(_) => {
@@ -488,11 +470,7 @@ async fn deliver_client_frame(
                         .isolated
                         .store(ISOLATED_BACKPRESSURE, Ordering::Release);
                     if !is_fin {
-                        inner
-                            .in_flight
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&stream_id);
+                        inner.in_flight.lock_or_recover().remove(&stream_id);
                     }
                 }
             }

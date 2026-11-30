@@ -7,6 +7,7 @@ use contracts::{
     },
     unified_view::{ProjectedDirPage, ProjectionActor},
 };
+use model::MutexExt;
 use std::collections::{HashMap, VecDeque};
 
 const MAX_COOKIE_CACHE_ENTRIES: usize = 16_384;
@@ -40,14 +41,11 @@ impl CookieCursorCache {
 
 impl ProjectionFilesPort {
     fn cached_cursor_name(&self, directory: u64, cookie: u64) -> Option<String> {
-        self.cursor_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(directory, cookie)
+        self.cursor_cache.lock_or_recover().get(directory, cookie)
     }
 
     fn record_cursor_entries(&self, directory: u64, entries: &[DirEntry]) {
-        let mut cache = self.cursor_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cursor_cache.lock_or_recover();
         for entry in entries {
             cache.insert(directory, entry.cookie, entry.name.clone());
         }

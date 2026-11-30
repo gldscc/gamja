@@ -4,7 +4,7 @@
 //! interruptible `Condvar` (and async `Notify`) waits, deterministic LIFO teardown,
 //! idempotent `shutdown()` / `Drop`, and panic/error observability.
 
-use model::{Error, Result};
+use model::{Error, LockExt, MutexExt, Result};
 use std::{
     sync::{
         Arc, Condvar, Mutex, Once,
@@ -86,7 +86,7 @@ impl ShutdownSignal {
     pub fn notify_shutdown(&self) {
         self.inner.stop.store(true, Ordering::Release);
         {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.lock_or_recover();
             state.stopped = true;
         }
         self.inner.cvar.notify_all();
@@ -96,7 +96,7 @@ impl ShutdownSignal {
     /// Wake a sleeping worker early without requesting shutdown.
     pub fn wake(&self) {
         {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.lock_or_recover();
             state.woken = true;
         }
         self.inner.cvar.notify_all();
@@ -111,7 +111,7 @@ impl ShutdownSignal {
             return WaitOutcome::Shutdown;
         }
         let deadline = Instant::now() + timeout;
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.state.lock_or_recover();
         loop {
             if guard.stopped || self.is_stopped() {
                 return WaitOutcome::Shutdown;
@@ -125,11 +125,7 @@ impl ShutdownSignal {
                 return WaitOutcome::TimedOut;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let (next_guard, wait_res) = self
-                .inner
-                .cvar
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|e| e.into_inner());
+            let (next_guard, wait_res) = self.inner.cvar.wait_timeout(guard, remaining).recover();
             guard = next_guard;
             if guard.stopped || self.is_stopped() {
                 return WaitOutcome::Shutdown;
@@ -343,7 +339,7 @@ impl SupervisedWorker {
     /// already been joined return `Ok(())`.
     pub fn shutdown(&self) -> Result<()> {
         self.notify_shutdown();
-        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let handle = self.handle.lock_or_recover().take();
         let Some(handle) = handle else {
             return Ok(());
         };
@@ -384,10 +380,7 @@ impl TaskSupervisor {
 
     /// Register an already-spawned [`SupervisedWorker`] under this supervisor.
     pub fn register(&self, worker: SupervisedWorker) {
-        self.workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(worker);
+        self.workers.lock_or_recover().push(worker);
     }
 
     /// Spawn and register a named closure worker, returning its [`ShutdownSignal`].
@@ -442,7 +435,7 @@ impl TaskSupervisor {
 
     /// Number of currently registered workers not yet drained by [`Self::shutdown`].
     pub fn len(&self) -> usize {
-        self.workers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.workers.lock_or_recover().len()
     }
 
     /// Returns `true` when no workers are awaiting shutdown.
@@ -453,15 +446,14 @@ impl TaskSupervisor {
     /// Returns `true` if any registered worker has returned an error or panicked.
     pub fn has_failed(&self) -> bool {
         self.workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .iter()
             .any(SupervisedWorker::has_failed)
     }
 
     /// Signal cooperative shutdown to all registered workers without joining yet.
     pub fn notify_shutdown(&self) {
-        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let workers = self.workers.lock_or_recover();
         for worker in workers.iter().rev() {
             worker.notify_shutdown();
         }
@@ -473,7 +465,7 @@ impl TaskSupervisor {
     /// returning the first observed error. Safe and idempotent to call multiple times.
     pub fn shutdown(&self) -> Result<()> {
         let mut workers = {
-            let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.workers.lock_or_recover();
             std::mem::take(&mut *guard)
         };
         let mut failure = None;

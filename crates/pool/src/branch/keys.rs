@@ -3,7 +3,6 @@
 
 use contracts::branch::BranchId;
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
-use std::fmt::Write as _;
 
 /// Catalog metadata key prefix: `\x82branch/<branch_id>`.
 pub const BRANCH_PREFIX: &[u8] = b"\x82branch/";
@@ -275,36 +274,4 @@ pub fn decode_receipt_payload(bytes: &[u8]) -> Result<Option<(PreparedReceipt, &
         },
         &rest[64..],
     )))
-}
-
-/// Encode bytes as lowercase hex string.
-pub fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-/// Decode even-length hex string into raw bytes.
-pub fn decode_hex(hex: &str) -> Result<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return Err(Error::InvalidArgument("hex string must have even length"));
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for &[hi_byte, lo_byte] in hex.as_bytes().as_chunks::<2>().0 {
-        let hi = hex_nibble(hi_byte)?;
-        let lo = hex_nibble(lo_byte)?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-const fn hex_nibble(b: u8) -> Result<u8> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(Error::InvalidArgument("invalid hex digit")),
-    }
 }

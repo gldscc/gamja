@@ -3,10 +3,10 @@ mod keys;
 use crate::{Authority, identity::Identity};
 pub use jsonwebtoken::Algorithm as JwtAlgorithm;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use serde::Deserialize;
 use std::{
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::RwLock,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -174,12 +174,12 @@ impl Client {
     }
     pub(crate) async fn clear_caches(&self) {
         {
-            let mut discovery = write_unpoisoned(&self.discovery);
+            let mut discovery = self.discovery.write_or_recover();
             discovery.entry = None;
             discovery.epoch = discovery.epoch.wrapping_add(1);
         }
         {
-            let mut keys = write_unpoisoned(&self.keys);
+            let mut keys = self.keys.write_or_recover();
             keys.entries.clear();
             keys.expires = Instant::now();
             keys.last_refresh = None;
@@ -271,7 +271,7 @@ impl Client {
         allow_http: bool,
     ) -> Result<Discovery> {
         {
-            let cache = read_unpoisoned(&self.discovery);
+            let cache = self.discovery.read_or_recover();
             if let Some(cached) = cache.entry.as_ref()
                 && cached.expires > Instant::now()
             {
@@ -280,7 +280,7 @@ impl Client {
         }
         let _refresh = self.discovery_refresh.lock().await;
         let epoch = {
-            let cache = read_unpoisoned(&self.discovery);
+            let cache = self.discovery.read_or_recover();
             if let Some(cached) = cache.entry.as_ref()
                 && cached.expires > Instant::now()
             {
@@ -324,7 +324,7 @@ impl Client {
                 .map_err(|_| upstream("unapproved OIDC discovery endpoint"))?;
         }
         {
-            let mut cache = write_unpoisoned(&self.discovery);
+            let mut cache = self.discovery.write_or_recover();
             if cache.epoch == epoch {
                 cache.entry = Some(CachedDiscovery {
                     value: value.clone(),
@@ -342,7 +342,7 @@ impl Client {
         algorithm: Algorithm,
     ) -> Result<DecodingKey> {
         {
-            let cache = read_unpoisoned(&self.keys);
+            let cache = self.keys.read_or_recover();
             if cache.expires > Instant::now()
                 && let Some(key) = cache
                     .entries
@@ -355,7 +355,7 @@ impl Client {
         let _refresh = self.keys_refresh.lock().await;
         let now = Instant::now();
         let epoch = {
-            let cache = read_unpoisoned(&self.keys);
+            let cache = self.keys.read_or_recover();
             if cache.expires > now
                 && let Some(key) = cache
                     .entries
@@ -400,7 +400,7 @@ impl Client {
                     .find(|key| key.kid == kid && key.algorithm == algorithm)
                     .map(|k| k.key.clone())
                     .ok_or(Error::Unauthorized);
-                let mut cache = write_unpoisoned(&self.keys);
+                let mut cache = self.keys.write_or_recover();
                 if cache.epoch == epoch {
                     cache.last_refresh = Some(now);
                     cache.failed_at = None;
@@ -411,7 +411,7 @@ impl Client {
                 result
             }
             Err(error) => {
-                let mut cache = write_unpoisoned(&self.keys);
+                let mut cache = self.keys.write_or_recover();
                 if cache.epoch == epoch {
                     if matches!(error, Error::Backend(_) | Error::Io(_)) {
                         cache.failed_at = Some(Instant::now());
@@ -471,12 +471,6 @@ impl Client {
         }
         Ok(tokens.id_token)
     }
-}
-fn read_unpoisoned<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(|e| e.into_inner())
-}
-fn write_unpoisoned<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|e| e.into_inner())
 }
 fn component(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
@@ -686,7 +680,7 @@ impl Authority {
         Ok(self.verify_external(token, None).await?.0)
     }
     pub async fn jwks_cache_stats(&self) -> (usize, usize) {
-        let cache = read_unpoisoned(&self.oidc_client.keys);
+        let cache = self.oidc_client.keys.read_or_recover();
         (cache.entries.len(), cache.bytes)
     }
 }

@@ -4,7 +4,7 @@
 use contracts::replication::{
     ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
 };
-use model::Result;
+use model::{MutexExt, Result};
 use placement::replication::ReplicaTarget;
 use pool::replication::{ErasureReader, ManifestStore, SealRequest, SegmentSealer};
 use std::{
@@ -24,7 +24,7 @@ pub struct InMemoryManifestStore {
 
 impl InMemoryManifestStore {
     fn lock_manifests(&self) -> MutexGuard<'_, BTreeMap<SegmentId, StripeManifest>> {
-        self.manifests.lock().unwrap_or_else(|e| e.into_inner())
+        self.manifests.lock_or_recover()
     }
 }
 

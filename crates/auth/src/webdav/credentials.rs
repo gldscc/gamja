@@ -23,11 +23,7 @@ impl Authority {
         {
             return Err(Error::Unauthorized);
         }
-        let hash = self
-            .signature("dav-credential", password.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let hash = model::hex::encode(&self.signature("dav-credential", password.as_bytes()));
         Ok(format!("auth/v1/davcredential/{hash}"))
     }
     pub(crate) async fn issue_dav_credential(

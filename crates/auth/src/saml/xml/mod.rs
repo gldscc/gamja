@@ -4,7 +4,7 @@ mod c14n;
 mod dsig;
 
 pub(crate) use c14n::{escape_xml_attr, escape_xml_text};
-pub(crate) use dsig::{constant_time_eq, parse_x509_pem, verify_signed_element};
+pub(crate) use dsig::{parse_x509_pem, verify_signed_element};
 
 use model::{Error, Result};
 use std::collections::BTreeMap;

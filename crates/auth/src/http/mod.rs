@@ -159,14 +159,7 @@ impl Authority {
                 if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
                     return text(403, contracts::QUARANTINED_PRINCIPAL_MESSAGE);
                 }
-                let status = match error {
-                    Error::Unauthorized => 401,
-                    Error::NotFound => 404,
-                    Error::InvalidArgument(_) => 400,
-                    Error::Conflict(_) => 409,
-                    Error::ResourceExhausted(_) => 429,
-                    _ => 503,
-                };
+                let status = error.http_status();
                 text(
                     status,
                     if status == 503 {

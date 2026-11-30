@@ -16,7 +16,7 @@ use contracts::{
         VectorQueryResp,
     },
 };
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use pool::branch::BranchStore;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -239,8 +239,7 @@ impl BranchTableStateHandler {
 
     fn take_staged(&self, stage_key: &str) -> Result<Vec<u8>> {
         self.staged
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .remove(stage_key)
             .ok_or(Error::NotFound)
     }
@@ -335,7 +334,7 @@ impl StateStore for BranchTableStateHandler {
         if !key.starts_with(BRANCH_STAGING_PREFIX) {
             return Err(Error::InvalidArgument("unsupported branch state save key"));
         }
-        let mut guard = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.staged.lock_or_recover();
         if guard.len() >= MAX_STAGED_REQUESTS
             && let Some(oldest) = guard.keys().next().cloned()
         {
@@ -346,10 +345,7 @@ impl StateStore for BranchTableStateHandler {
     }
 
     fn remove(&self, key: &str) -> Result<()> {
-        self.staged
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        self.staged.lock_or_recover().remove(key);
         Ok(())
     }
 

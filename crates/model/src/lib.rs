@@ -2,10 +2,14 @@
 //! Transport-independent identifiers, operation decisions, and errors.
 pub mod binary;
 pub mod cache_padded;
+pub mod crypto;
+pub mod hex;
 pub mod io;
 pub mod lock_order;
 mod object;
+pub mod pattern;
 mod publication;
+pub mod sync;
 pub mod time;
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use lock_order::{
@@ -14,6 +18,7 @@ pub use lock_order::{
 };
 pub use object::*;
 pub use publication::*;
+pub use sync::{LockExt, MutexExt, RwLockExt};
 
 use std::{error::Error as StdError, fmt, io as std_io};
 
@@ -108,6 +113,22 @@ impl Error {
     pub fn is_segment_reserve_exhausted(&self) -> bool {
         matches!(self, Self::ResourceExhausted(message) if message == Self::SEGMENT_RESERVE_MESSAGE)
     }
+
+    /// Standard HTTP status code for this domain error.
+    ///
+    /// Protocol-specific gateways (e.g. S3, DynamoDB, OCI Registry, WebDAV, STS,
+    /// internal controller/RPC) may override individual variants where required
+    /// by their wire specification.
+    pub const fn http_status(&self) -> u16 {
+        match self {
+            Self::Unauthorized => 401,
+            Self::InvalidArgument(_) => 400,
+            Self::NotFound => 404,
+            Self::Conflict(_) => 409,
+            Self::ResourceExhausted(_) => 429,
+            Self::Corruption(_) | Self::OutcomeUnknown(_) | Self::Io(_) | Self::Backend(_) => 503,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -161,5 +182,21 @@ mod tests {
         assert!(request.validate().is_err());
         request.key.clear();
         assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn error_http_status_maps_all_variants() {
+        assert_eq!(Error::Unauthorized.http_status(), 401);
+        assert_eq!(Error::InvalidArgument("bad").http_status(), 400);
+        assert_eq!(Error::NotFound.http_status(), 404);
+        assert_eq!(Error::Conflict("dup".into()).http_status(), 409);
+        assert_eq!(Error::ResourceExhausted("busy".into()).http_status(), 429);
+        assert_eq!(Error::Corruption("bad crc".into()).http_status(), 503);
+        assert_eq!(Error::OutcomeUnknown("uncertain".into()).http_status(), 503);
+        assert_eq!(Error::Io(std_io::Error::other("io")).http_status(), 503);
+        assert_eq!(
+            Error::Backend(Box::new(std_io::Error::other("backend"))).http_status(),
+            503
+        );
     }
 }

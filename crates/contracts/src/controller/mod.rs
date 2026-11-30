@@ -33,7 +33,7 @@ pub use topology::{
 };
 pub use tree::{TREE_FANOUT, TreePosition, compute_tree_position};
 
-use crate::replication::{decode_hex, encode_hex, valid_domain_id};
+use crate::replication::valid_domain_id;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
@@ -185,39 +185,41 @@ pub fn validate_cluster_id(cluster_id: &str) -> Result<()> {
 }
 
 pub(crate) mod hex16_serde {
-    use super::{decode_hex, encode_hex};
+    use model::hex::{decode_array_lower, encode};
     use serde::{Deserialize, Deserializer, Serializer, de};
 
     pub fn serialize<S: Serializer>(
         value: &[u8; 16],
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&encode_hex(value))
+        serializer.serialize_str(&encode(value))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<[u8; 16], D::Error> {
         let text = String::deserialize(deserializer)?;
-        decode_hex::<16>(&text, "expected 32 lowercase hex digits").map_err(de::Error::custom)
+        decode_array_lower::<16>(&text, "expected 32 lowercase hex digits")
+            .map_err(de::Error::custom)
     }
 }
 
 pub(crate) mod hex32_serde {
-    use super::{decode_hex, encode_hex};
+    use model::hex::{decode_array_lower, encode};
     use serde::{Deserialize, Deserializer, Serializer, de};
 
     pub fn serialize<S: Serializer>(
         value: &[u8; 32],
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&encode_hex(value))
+        serializer.serialize_str(&encode(value))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<[u8; 32], D::Error> {
         let text = String::deserialize(deserializer)?;
-        decode_hex::<32>(&text, "expected 64 lowercase hex digits").map_err(de::Error::custom)
+        decode_array_lower::<32>(&text, "expected 64 lowercase hex digits")
+            .map_err(de::Error::custom)
     }
 }

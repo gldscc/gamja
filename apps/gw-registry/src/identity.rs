@@ -168,7 +168,7 @@ fn permitted(role: &RegistryRole, repository: Option<&str>, action: Action) -> b
         Action::Catalog => role.catalog,
         Action::Pull | Action::Push | Action::Delete => repository.is_some_and(|repo| {
             role.repositories.iter().any(|grant| {
-                glob(&grant.repository, repo)
+                model::pattern::glob_match(&grant.repository, repo)
                     && match action {
                         Action::Pull => grant.pull,
                         Action::Push => grant.push,
@@ -178,31 +178,6 @@ fn permitted(role: &RegistryRole, repository: Option<&str>, action: Action) -> b
             })
         }),
     }
-}
-
-fn glob(pattern: &str, value: &str) -> bool {
-    let (p, v) = (pattern.as_bytes(), value.as_bytes());
-    let (mut i, mut j, mut star, mut retry) = (0, 0, None, 0);
-    while j < v.len() {
-        if i < p.len() && (p[i] == b'?' || p[i] == v[j]) {
-            i += 1;
-            j += 1;
-        } else if i < p.len() && p[i] == b'*' {
-            star = Some(i);
-            i += 1;
-            retry = j;
-        } else if let Some(s) = star {
-            retry += 1;
-            j = retry;
-            i = s + 1;
-        } else {
-            return false;
-        }
-    }
-    while i < p.len() && p[i] == b'*' {
-        i += 1;
-    }
-    i == p.len()
 }
 
 #[async_trait::async_trait]

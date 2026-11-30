@@ -1,5 +1,5 @@
 use super::*;
-use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
     io,
@@ -130,11 +130,9 @@ pub(super) async fn validated(
         };
         Ok(Request::from_parts(parts, checked.boxed_unsync()))
     } else {
-        let bytes = Limited::new(body, 64 * 1024)
-            .collect()
+        let bytes = streaming::http::collect_limited_body(body, 64 * 1024)
             .await
-            .map_err(|_| Error::InvalidArgument("DAV control body exceeds64KiB"))?
-            .to_bytes();
+            .map_err(|_| Error::InvalidArgument("DAV control body exceeds64KiB"))?;
         if bytes
             .windows(9)
             .any(|v| v.eq_ignore_ascii_case(b"<!DOCTYPE"))

@@ -28,7 +28,7 @@ use contracts::{
     controller::{AgentRecord, DiscoverRequest, MAX_DISCOVER_WAIT_MS, ReplicaGroupRecord},
     replication::ReplicaRole,
 };
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     sync::{
@@ -82,9 +82,7 @@ impl BootstrapHandle {
     }
 
     pub fn pki(&self) -> Option<PkiMaterial> {
-        self.pki
-            .as_ref()
-            .map(|lock| lock.read().unwrap_or_else(|e| e.into_inner()).clone())
+        self.pki.as_ref().map(|lock| lock.read_or_recover().clone())
     }
 
     /// Force an immediate discovery poll against `gamja-controller` and update `AgentPool`.
@@ -322,7 +320,7 @@ pub fn bootstrap(
                     .spawn(move || {
                         while !stop.load(Ordering::Relaxed) {
                             let needs_renew = {
-                                let guard = pki.read().unwrap_or_else(|e| e.into_inner());
+                                let guard = pki.read_or_recover();
                                 let now = unix_now_secs();
                                 guard.expires_at_secs.saturating_sub(now) <= renew_before_secs
                             };
@@ -360,11 +358,7 @@ fn renew_and_reload(
     on_tls_reload: Option<&TlsReloadCallback>,
 ) -> Result<PkiMaterial> {
     let (reply, keypair) = controller.renew(dns_names.to_vec(), ip_addrs.to_vec())?;
-    let pki_dir = pki_slot
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .pki_dir
-        .clone();
+    let pki_dir = pki_slot.read_or_recover().pki_dir.clone();
     write_pki_files_atomic(
         &pki_dir,
         reply.ca_cert_pem.as_bytes(),
@@ -383,7 +377,7 @@ fn renew_and_reload(
     if let Some(callback) = on_tls_reload {
         callback(&next.cert_pem, &next.key_pem, &next.ca_pem)?;
     }
-    let mut guard = pki_slot.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = pki_slot.write_or_recover();
     *guard = next.clone();
     Ok(next)
 }

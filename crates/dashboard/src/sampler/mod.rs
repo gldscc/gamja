@@ -1,5 +1,5 @@
 use crate::{model::Sample, provider::Provider};
-use ::model::{Error, Result};
+use ::model::{Error, MutexExt, Result};
 use auth::http::console::{ConsoleAsset, ConsoleUi};
 use std::{
     future::Future,
@@ -102,8 +102,7 @@ impl Dashboard {
             .map_err(|_| Error::ResourceExhausted("dashboard sampler failed".into()))??;
         let mut jobs: Vec<_> = self
             .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .records
             .iter()
             .cloned()
@@ -201,11 +200,7 @@ impl ConsoleUi for Dashboard {
                     return Err(Error::InvalidArgument("volume confirmation does not match"));
                 }
             }
-            let job = self
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .start(request.command.name())?;
+            let job = self.jobs.lock_or_recover().start(request.command.name())?;
             let shutdown = matches!(
                 request.command,
                 crate::management::Command::Drain
@@ -227,9 +222,7 @@ impl ConsoleUi for Dashboard {
                         "management worker panicked; verify storage state".into(),
                     ))
                 });
-                jobs.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .finish(id, result);
+                jobs.lock_or_recover().finish(id, result);
             }));
             if shutdown {
                 if let Some(task) = slot.as_mut() {
@@ -239,8 +232,7 @@ impl ConsoleUi for Dashboard {
                 slot.take();
                 let current = self
                     .jobs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_or_recover()
                     .records
                     .front()
                     .cloned()

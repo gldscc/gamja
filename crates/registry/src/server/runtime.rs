@@ -128,7 +128,7 @@ impl Gateway {
         if self.state.closed.load(Ordering::Acquire) {
             return Error::busy().response();
         }
-        *lifetime.lock().unwrap_or_else(|e| e.into_inner()) = Some(permit);
+        *model::MutexExt::lock_or_recover(&*lifetime) = Some(permit);
         match tokio::time::timeout_at(deadline, router::route(self, request, peer)).await {
             Ok(Ok(reply)) => wire::hold(reply, lifetime),
             Ok(Err(error)) => wire::hold(error.response(), lifetime),

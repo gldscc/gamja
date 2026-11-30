@@ -10,7 +10,7 @@ use contracts::{
         ReplicationStatus, ShardStore,
     },
 };
-use model::{Error, Result};
+use model::{Error, MutexExt, Result, RwLockExt};
 use pool::{
     approval::{Owner, Runtime},
     replication::{
@@ -307,7 +307,7 @@ impl ReplicationCluster {
 
     pub(super) fn demote_to_follower_on_higher_term(&self, higher_term: AuthorityTerm) {
         let detached = {
-            let mut guard = self.role_state.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.role_state.write_or_recover();
             let should_demote = guard.role == ReplicationRole::Primary
                 && guard
                     .coordinator
@@ -333,7 +333,7 @@ impl ReplicationCluster {
 
     pub(super) fn reconcile_deposed(&self) {
         let deposed_term = {
-            let guard = self.role_state.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.role_state.read_or_recover();
             guard
                 .coordinator
                 .as_ref()
@@ -355,10 +355,7 @@ impl ReplicationCluster {
 
     pub fn role(&self) -> ReplicationRole {
         self.reconcile_deposed();
-        self.role_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .role
+        self.role_state.read_or_recover().role
     }
 
     pub fn sweep_interval(&self) -> Option<Duration> {
@@ -396,12 +393,7 @@ impl ReplicationCluster {
         if self.role() != ReplicationRole::Follower {
             return Ok(());
         }
-        let peers = self
-            .role_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .peers
-            .clone();
+        let peers = self.role_state.read_or_recover().peers.clone();
         let initial_order = self.applier.applied_order();
         let mut pruned_conflict: Option<Error> = None;
         for peer in peers.iter().filter(|peer| peer.config.quorum) {
@@ -442,7 +434,7 @@ impl ReplicationCluster {
         let last_reconcile = self.healer.last_report();
         let applied_order = self.applier.applied_order();
         let (role, coordinator, peers_snapshot) = {
-            let guard = self.role_state.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.role_state.read_or_recover();
             (guard.role, guard.coordinator.clone(), guard.peers.clone())
         };
         let (term, committed_order, fenced, peers) = if let Some(coord) = &coordinator {
@@ -497,20 +489,12 @@ impl ReplicationCluster {
     }
 
     pub fn shutdown_coordinator(&self) {
-        let active = self
-            .role_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .coordinator
-            .take();
+        let active = self.role_state.write_or_recover().coordinator.take();
         if let Some(coord) = active {
             coord.shutdown();
         }
         let retired = {
-            let mut guard = self
-                .retired_coordinators
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.retired_coordinators.lock_or_recover();
             std::mem::take(&mut *guard)
         };
         for coord in retired {
@@ -521,7 +505,7 @@ impl ReplicationCluster {
     pub(super) fn require_active_primary(&self) -> Result<Arc<QuorumCoordinator>> {
         self.reconcile_deposed();
         let coord = {
-            let guard = self.role_state.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.role_state.read_or_recover();
             if guard.role != ReplicationRole::Primary {
                 return Err(Error::Conflict(
                     "operation requires an active primary replication role".into(),

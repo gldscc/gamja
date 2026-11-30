@@ -9,7 +9,7 @@ use contracts::{
     unified_view::{ProjectionId, ProjectionPort},
 };
 use files_port::{ProjectionFilesPort, map_proj_error};
-use model::{Error, Result as ModelResult};
+use model::{Error, MutexExt, Result as ModelResult};
 use nfs::{
     Attributes, DirectoryEntry, DirectoryPage, FileSystem, Kind, PreparedWriteBatch, SetAttributes,
     filesystem::routing::{DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress},
@@ -97,7 +97,7 @@ impl ProjectionExportsState {
     }
 
     fn export_for_id(&self, id: &ProjectionId) -> NfsResult<(ShardId, Arc<RemoteExport>)> {
-        let mut table = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.slots.lock_or_recover();
         if let Some((shard, export)) = table.by_id.get(id) {
             return Ok((*shard, Arc::clone(export)));
         }
@@ -121,7 +121,7 @@ impl ProjectionExportsState {
     }
 
     fn export_for_shard(&self, shard: ShardId) -> NfsResult<Arc<RemoteExport>> {
-        let table = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let table = self.slots.lock_or_recover();
         let id = table.by_shard.get(&shard).ok_or(NfsError(STALE))?;
         table
             .by_id

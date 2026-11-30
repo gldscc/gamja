@@ -83,11 +83,11 @@ macro_rules! define_hex_id {
             }
 
             pub fn to_hex(self) -> String {
-                encode_hex(&self.0)
+                model::hex::encode(&self.0)
             }
 
             pub fn from_hex(input: &str) -> Result<Self> {
-                let bytes = decode_hex::<16>(input, $err)?;
+                let bytes = model::hex::decode_array_lower::<16>(input, $err)?;
                 let id = Self(bytes);
                 id.validate()?;
                 Ok(id)
@@ -177,39 +177,6 @@ impl fmt::Display for AuthorityTerm {
     }
 }
 
-pub(crate) fn encode_hex<const N: usize>(bytes: &[u8; N]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(N * 2);
-    for &byte in bytes {
-        out.push(LUT[(byte >> 4) as usize] as char);
-        out.push(LUT[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub(crate) fn decode_hex<const N: usize>(input: &str, err: &'static str) -> Result<[u8; N]> {
-    let raw = input.as_bytes();
-    if raw.len() != N * 2 {
-        return Err(Error::InvalidArgument(err));
-    }
-    let mut out = [0u8; N];
-    let (pairs, _) = raw.as_chunks::<2>();
-    for (slot, pair) in out.iter_mut().zip(pairs) {
-        let hi = nibble(pair[0], err)?;
-        let lo = nibble(pair[1], err)?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn nibble(byte: u8, err: &'static str) -> Result<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(Error::InvalidArgument(err)),
-    }
-}
-
 pub(crate) fn valid_domain_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -219,23 +186,26 @@ pub(crate) fn valid_domain_id(id: &str) -> bool {
 }
 
 pub(crate) mod chunk_id_hex {
-    use super::{decode_hex, encode_hex};
-    use model::ChunkId;
+    use model::{
+        ChunkId,
+        hex::{decode_array_lower, encode},
+    };
     use serde::{Deserialize, Deserializer, Serializer, de};
 
     pub fn serialize<S: Serializer>(
         value: &ChunkId,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&encode_hex(&value.0))
+        serializer.serialize_str(&encode(&value.0))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<ChunkId, D::Error> {
         let text = String::deserialize(deserializer)?;
-        let bytes = decode_hex::<32>(&text, "BLAKE3 digest must be 64 lowercase hex digits")
-            .map_err(de::Error::custom)?;
+        let bytes =
+            decode_array_lower::<32>(&text, "BLAKE3 digest must be 64 lowercase hex digits")
+                .map_err(de::Error::custom)?;
         Ok(ChunkId(bytes))
     }
 }

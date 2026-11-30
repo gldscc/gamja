@@ -1,6 +1,7 @@
 //! Bounded MD5 batching across independent upload streams.
 mod lanes;
 
+use model::MutexExt;
 use std::{
     array::from_fn,
     collections::VecDeque,
@@ -67,7 +68,7 @@ impl Drop for Registered<'_> {
     fn drop(&mut self) {
         let Some(ticket) = self.ticket else { return };
         let canceled = {
-            let mut waiting = self.queue.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waiting = self.queue.waiting.lock_or_recover();
             waiting
                 .iter()
                 .position(|job| job.ticket == ticket)
@@ -79,7 +80,7 @@ impl Drop for Registered<'_> {
 
 impl Registered<'_> {
     fn take_batch(&self, take_solo: bool) -> Option<[Option<Waiting>; LANES]> {
-        let mut waiting = self.queue.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = self.queue.waiting.lock_or_recover();
         if !take_solo
             && waiting.len() == 1
             && waiting
@@ -126,7 +127,7 @@ impl Queue {
     }
 
     fn register(&self, input: Input) -> Result<Registered<'_>, Input> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = self.waiting.lock_or_recover();
         if waiting.len() == LANES {
             return Err(input);
         }

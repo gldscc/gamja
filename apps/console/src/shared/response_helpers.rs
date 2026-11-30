@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -18,10 +18,8 @@ pub(crate) fn unreachable_infallible() -> Infallible {
 }
 
 pub(crate) async fn read_json_body(req: Request<Incoming>) -> Result<Bytes> {
-    Limited::new(req.into_body(), MAX_JSON_BODY)
-        .collect()
+    streaming::http::collect_limited_body(req.into_body(), MAX_JSON_BODY)
         .await
-        .map(|b| b.to_bytes())
         .map_err(|_| Error::InvalidArgument("body exceeds 64 KiB or incomplete"))
 }
 

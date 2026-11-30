@@ -43,14 +43,7 @@ pub fn parse_hex16(raw: &str) -> Result<[u8; 16]> {
     Ok(out)
 }
 
-pub fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
+pub use model::hex::encode as encode_hex;
 
 pub fn derive_replica_id(pool_id: [u8; 16], node_id: &str) -> ReplicaId {
     let mut hasher = blake3::Hasher::new();

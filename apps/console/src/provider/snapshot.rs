@@ -9,7 +9,7 @@ use dashboard::{
     model::*,
     provider::{PerformanceWindow, now_ms},
 };
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 
 const MAX_SNAPSHOT_USAGE_BYTES: usize = 18 * 1024;
 
@@ -98,11 +98,7 @@ impl ClusterProvider {
             history: Vec::new(),
             history_hour: Vec::new(),
             history_six_hours: Vec::new(),
-            analysis: self
-                .analysis
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            analysis: self.analysis.lock_or_recover().clone(),
             management,
             candidates: Vec::new(),
             candidate_states: Vec::new(),

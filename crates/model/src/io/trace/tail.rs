@@ -1,4 +1,5 @@
 use super::{Class, Record};
+use crate::{LockExt, MutexExt};
 use std::{
     collections::VecDeque,
     io::{self, Write},
@@ -112,22 +113,16 @@ impl Recorder {
     }
 
     fn write_one(&self, write: impl FnOnce(&Capture)) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock_or_recover();
         let capture = loop {
             if let Some(capture) = state.queued.take() {
                 break capture;
             }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(|error| error.into_inner());
+            state = self.ready.wait(state).recover();
         };
         drop(state);
         write(&capture);
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .recycle(capture);
+        self.state.lock_or_recover().recycle(capture);
     }
 }
 

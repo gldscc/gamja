@@ -14,7 +14,7 @@ use contracts::{
     controller::TreePosition,
     replication::{ErasureScheme, ReplicaId, SegmentId, StripeManifest},
 };
-use model::{Error, Result};
+use model::{Error, MutexExt, Result, RwLockExt};
 use pool::{
     BitRotScrubber, DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, ScrubReport,
 };
@@ -302,11 +302,7 @@ impl AgentNode {
     }
 
     pub fn microstore_router(&self) -> Option<Arc<MicroStoreRouter>> {
-        self.data
-            .microstore
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.data.microstore.read_or_recover().clone()
     }
 
     pub fn microstore_shard_for_key(&self, key: &[u8]) -> Option<Arc<MicroStoreShard>> {
@@ -325,11 +321,7 @@ impl AgentNode {
         if let Some(router) = self.microstore_router() {
             return router.add_disk(disk);
         }
-        let mut guard = self
-            .data
-            .microstore
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.data.microstore.write_or_recover();
         if let Some(router) = guard.as_ref() {
             return router.add_disk(disk);
         }
@@ -408,12 +400,7 @@ impl AgentNode {
         capture(&mut failure, self.runtime.workers.shutdown());
 
         // Stop :7000 multiplexed RPC server so no new operations enter the Pool.
-        let server = self
-            .runtime
-            .server_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let server = self.runtime.server_slot.lock_or_recover().take();
         if let Some(server) = server {
             capture(&mut failure, server.shutdown());
         }
@@ -433,13 +420,7 @@ impl AgentNode {
         drop(self.data.root_files.take());
         drop(self.data.catalog.take());
 
-        if let Some(router) = self
-            .data
-            .microstore
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(router) = self.data.microstore.write_or_recover().take() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             for shard in router.shards().iter() {
                 let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));

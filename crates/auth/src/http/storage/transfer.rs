@@ -10,17 +10,7 @@ fn denied(error: Error) -> Reply {
     if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
         return boxed(text(403, contracts::QUARANTINED_PRINCIPAL_MESSAGE));
     }
-    boxed(text(
-        match error {
-            Error::Unauthorized => 401,
-            Error::NotFound => 404,
-            Error::InvalidArgument(_) => 400,
-            Error::Conflict(_) => 409,
-            Error::ResourceExhausted(_) => 429,
-            _ => 503,
-        },
-        "file request denied",
-    ))
+    boxed(text(error.http_status(), "file request denied"))
 }
 pub(super) fn spawn_sync<T: Send + 'static>(
     job: impl FnOnce() -> Result<T> + Send + 'static,

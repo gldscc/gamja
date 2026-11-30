@@ -44,7 +44,7 @@ impl Authority {
         if let Some(static_tok) = &scim.static_bearer_token {
             let a = self.signature("scim-static", token.as_bytes());
             let b = self.signature("scim-static", static_tok.as_bytes());
-            if crate::saml::xml::constant_time_eq(&a, &b) {
+            if model::crypto::ct_eq(&a, &b) {
                 return Ok(());
             }
         }
@@ -53,7 +53,7 @@ impl Authority {
         for key in page.keys {
             if let Some((record, _)) = self.json::<ScimTokenRecord>(key).await?
                 && !record.revoked
-                && crate::saml::xml::constant_time_eq(record.hash.as_bytes(), candidate.as_bytes())
+                && model::crypto::ct_eq(record.hash.as_bytes(), candidate.as_bytes())
             {
                 return Ok(());
             }

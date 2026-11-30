@@ -185,28 +185,16 @@ pub(crate) fn shard(value: &str) -> usize {
     use sha2::Digest;
     usize::from(sha2::Sha256::digest(value.as_bytes())[0]) % 64
 }
-pub(crate) async fn manifest_bytes(mut body: Incoming, limit: usize) -> Result<Vec<u8>> {
-    use hyper::body::Body as _;
-    let upper = body.size_hint().upper();
-    if upper.is_some_and(|size| size > limit as u64) {
-        return Err(Error::new(413, "SIZE_INVALID", "manifest too large"));
-    }
-    let allowed = upper.map_or(limit, |size| size as usize);
-    let capacity = upper.map_or(limit.min(65536), |size| size as usize);
-    let mut bytes = Vec::with_capacity(capacity);
-    while let Some(frame) = body.frame().await {
-        let frame =
-            frame.map_err(|_| Error::new(400, "SIZE_INVALID", "incomplete manifest body"))?;
-        if let Ok(data) = frame.into_data() {
-            if bytes
-                .len()
-                .checked_add(data.len())
-                .is_none_or(|size| size > allowed)
-            {
-                return Err(Error::new(413, "SIZE_INVALID", "manifest too large"));
+pub(crate) async fn manifest_bytes(body: Incoming, limit: usize) -> Result<Vec<u8>> {
+    streaming::http::collect_limited_body(body, limit)
+        .await
+        .map(|bytes| bytes.to_vec())
+        .map_err(|err| match err {
+            streaming::http::BodyReadError::TooLarge => {
+                Error::new(413, "SIZE_INVALID", "manifest too large")
             }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    Ok(bytes)
+            streaming::http::BodyReadError::StreamFailed => {
+                Error::new(400, "SIZE_INVALID", "incomplete manifest body")
+            }
+        })
 }

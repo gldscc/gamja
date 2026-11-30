@@ -11,7 +11,7 @@ use hyper::{
     header::CONTENT_LENGTH,
 };
 use hyper_util::rt::TokioIo;
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use rustls::pki_types::ServerName;
 use std::{
     collections::BTreeMap,
@@ -225,12 +225,12 @@ impl HttpCtrlClient {
     }
 
     fn pop_idle(&self, origin: &str) -> Option<http1::SendRequest<Full<Bytes>>> {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.pool.lock_or_recover();
         guard.get_mut(origin).and_then(Vec::pop)
     }
 
     fn checkin(&self, origin: &str, sender: http1::SendRequest<Full<Bytes>>) {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.pool.lock_or_recover();
         let entry = guard.entry(origin.to_owned()).or_default();
         if entry.len() < MAX_IDLE_PER_ORIGIN {
             entry.push(sender);
@@ -427,10 +427,7 @@ mod tests {
                                     .await
                                     .map_err(std::io::Error::other)?
                                     .to_bytes();
-                                captured
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .push(body_bytes.to_vec());
+                                captured.lock_or_recover().push(body_bytes.to_vec());
                                 let reply = if conn_id == 1 {
                                     Bytes::from_static(b"pong")
                                 } else {
@@ -476,7 +473,7 @@ mod tests {
         assert_eq!(r2.status, 200);
         assert_eq!(r2.body, b"pong-fresh");
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
-        let bodies = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let bodies = captured.lock_or_recover().clone();
         assert_eq!(bodies, vec![b"req-1".to_vec(), b"req-2".to_vec()]);
         Ok(())
     }

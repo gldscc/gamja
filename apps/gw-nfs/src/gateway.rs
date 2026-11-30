@@ -7,7 +7,7 @@ use crate::{
     shield::{QuarantineSet, sync_quarantine_from_agent},
 };
 use contracts::{files::FilesPort, security_shield::QuarantinedPrincipal};
-use model::{DatasetId, Error, Result};
+use model::{DatasetId, Error, LockExt, MutexExt, Result};
 use nfs::remote::RemoteMountRouter;
 use std::{
     net::SocketAddr,
@@ -121,14 +121,14 @@ impl NfsGatewayNode {
             .spawn(move || {
                 loop {
                     let _ = sync_quarantine_from_agent(&pool, &sync_q_bg);
-                    let guard = sync_stop_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = sync_stop_bg.0.lock_or_recover();
                     if *guard {
                         break;
                     }
                     let (guard, _) = sync_stop_bg
                         .1
                         .wait_timeout(guard, Duration::from_secs(2))
-                        .unwrap_or_else(|e| e.into_inner());
+                        .recover();
                     if *guard {
                         break;
                     }
@@ -208,7 +208,7 @@ impl NfsGatewayNode {
             metrics.set_ready(false);
         }
         {
-            let mut guard = self.sync_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.sync_stop.0.lock_or_recover();
             *guard = true;
             self.sync_stop.1.notify_all();
         }

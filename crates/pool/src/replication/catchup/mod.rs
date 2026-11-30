@@ -12,7 +12,7 @@ use contracts::replication::{
     AuthorityTerm, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, MAX_REPLICATED_BATCH_PAYLOAD_BYTES,
     ReplicatedBatch,
 };
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, MutexExt, Result};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
@@ -148,29 +148,20 @@ impl CatchupLog {
     }
 
     pub fn earliest_retained_order(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .earliest_retained_order
+        self.inner.lock_or_recover().earliest_retained_order
     }
 
     pub fn last_order(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_order
+        self.inner.lock_or_recover().last_order
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .total_bytes
+        self.inner.lock_or_recover().total_bytes
     }
 
     /// Look up the recorded `batch_digest` for an exact `[first_order..=last_order]` batch.
     pub fn lookup_digest(&self, first_order: u64, last_order: u64) -> Option<ChunkId> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.lock_or_recover();
         for seg in guard.segments.iter().rev() {
             if last_order < seg.first_order || first_order > seg.last_order {
                 continue;

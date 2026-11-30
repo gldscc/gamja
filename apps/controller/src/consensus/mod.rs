@@ -23,7 +23,7 @@ use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
     replication::{AuthorityTerm, ReplicaId},
 };
-use model::Result;
+use model::{MutexExt, Result};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -148,7 +148,7 @@ impl ConsensusEngine {
         if self.config.peers.is_empty() {
             return Ok(());
         }
-        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.worker.lock_or_recover();
         if slot.is_some() {
             return Ok(());
         }
@@ -167,7 +167,7 @@ impl ConsensusEngine {
 
     pub fn shutdown(&self) {
         self.shutdown_signal.notify_shutdown();
-        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(worker) = self.worker.lock_or_recover().take() {
             let _ = worker.shutdown();
         }
     }
@@ -201,7 +201,7 @@ impl ConsensusEngine {
     }
 
     pub fn role(&self) -> ConsensusRole {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).role
+        self.state.lock_or_recover().role
     }
 
     pub fn is_leader(&self) -> bool {
@@ -213,7 +213,7 @@ impl ConsensusEngine {
         if self.config.peers.is_empty() {
             return true;
         }
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock_or_recover();
         let lease_window = Duration::from_millis(self.config.election_timeout_max_ms);
         match st.role {
             ConsensusRole::Leader => st.last_quorum_ack.elapsed() <= lease_window,
@@ -225,7 +225,7 @@ impl ConsensusEngine {
     }
 
     pub fn leader_redirect(&self, message: &str) -> LeaderRedirect {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock_or_recover();
         LeaderRedirect {
             leader_id: st.leader_id,
             leader_addr: st.leader_addr.as_deref().map(str::to_owned),
@@ -236,7 +236,7 @@ impl ConsensusEngine {
 
     /// Return current status of all controller replicas (self + peers) for `ClusterSnapshot`.
     pub fn controller_statuses(&self) -> Vec<ControllerPeerStatus> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock_or_recover();
         let (self_order, _) = self.store.last_log_cursor();
         let mut out = Vec::with_capacity(1 + self.config.peers.len());
         out.push(ControllerPeerStatus {
@@ -282,7 +282,7 @@ impl ConsensusEngine {
         leader_id: Option<ReplicaId>,
         leader_addr: Option<Arc<str>>,
     ) -> Result<()> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock_or_recover();
         if higher_term > st.current_term {
             if let Err(err) = self.store.persist_term_and_vote(higher_term, None) {
                 self.demote_locked(st, None, None);
@@ -295,7 +295,7 @@ impl ConsensusEngine {
     }
 
     pub(super) fn step_down_quorum_lost(&self) {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock_or_recover();
         self.demote_locked(st, None, None);
     }
 }

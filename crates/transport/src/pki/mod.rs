@@ -78,36 +78,3 @@ pub fn cert_pem_sha256_pin(cert_pem: &[u8]) -> Result<[u8; 32]> {
 
 /// Current UNIX timestamp in seconds and milliseconds.
 pub use model::time::{unix_now_ms, unix_now_secs};
-
-pub(crate) fn encode_hex<const N: usize>(bytes: &[u8; N]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(N * 2);
-    for &byte in bytes {
-        out.push(LUT[(byte >> 4) as usize] as char);
-        out.push(LUT[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub(crate) fn decode_hex<const N: usize>(input: &str, err: &'static str) -> Result<[u8; N]> {
-    let raw = input.as_bytes();
-    if raw.len() != N * 2 {
-        return Err(Error::InvalidArgument(err));
-    }
-    let mut out = [0u8; N];
-    let (pairs, _) = raw.as_chunks::<2>();
-    for (slot, pair) in out.iter_mut().zip(pairs) {
-        let hi = nibble(pair[0], err)?;
-        let lo = nibble(pair[1], err)?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn nibble(byte: u8, err: &'static str) -> Result<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(Error::InvalidArgument(err)),
-    }
-}

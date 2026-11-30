@@ -14,7 +14,7 @@ use contracts::{
     files::FilesPort,
     routing::ShardId,
 };
-use model::DatasetId;
+use model::{DatasetId, MutexExt};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -97,7 +97,7 @@ impl RemoteMountRouter {
         }
         let port = (self.open_files)(dataset).map_err(map_model_error)?;
         let export = Arc::new(RemoteExport::new(port)?);
-        let _write = self.exports_write.lock().unwrap_or_else(|e| e.into_inner());
+        let _write = self.exports_write.lock_or_recover();
         let current = self.exports.load_full();
         if let Some(existing) = current.get(&dataset.0) {
             return Ok(existing.clone());

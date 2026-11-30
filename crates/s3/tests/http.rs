@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use ::hex;
 use bytes::Bytes;
 use contracts::ObjectService;
 use hmac::{Hmac, KeyInit, Mac};

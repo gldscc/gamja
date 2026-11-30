@@ -18,7 +18,7 @@ use contracts::{
     containers::{Container, Kind, UploadActivity},
     files::{FilesError, FilesPort},
 };
-use model::{DatasetId, Error, Result};
+use model::{DatasetId, Error, MutexExt, Result, RwLockExt};
 use state::{
     ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
     capacity_error, container_key, decode, encode, map_fs, map_port, put_state,
@@ -106,8 +106,7 @@ impl Catalog {
         if let Some(f) = root_nfs_files {
             f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
             this.files
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .insert(f.dataset_id().0, FileEntry::new(f)?);
         }
         for (name, dataset) in &config.buckets {
@@ -169,8 +168,7 @@ impl Catalog {
                         continue;
                     }
                     this.active
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .read_or_recover()
                         .validate_insert(&record.container)?;
                     if record.phase == "creating" {
                         if is_follower {
@@ -190,7 +188,7 @@ impl Catalog {
                         this.filesystem(&record.container)?;
                     }
                     let route = this.cached_route(&record.container)?;
-                    let mut active = this.active.write().unwrap_or_else(|e| e.into_inner());
+                    let mut active = this.active.write_or_recover();
                     if active.len() >= MAX_ACTIVE * 2 {
                         return Err(Error::ResourceExhausted(
                             "active container limit exceeded".into(),
@@ -235,8 +233,7 @@ impl Catalog {
             {
                 let root_files = self
                     .files
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_or_recover()
                     .get(&dataset)
                     .map(|entry| entry.files.clone())
                     .ok_or(Error::NotFound)?;
@@ -274,7 +271,7 @@ impl Catalog {
         dataset: DatasetId,
         create: bool,
     ) -> Result<Arc<pool::Files>> {
-        let mut cache = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.files.lock_or_recover();
         if let Some(entry) = cache.get(&dataset.0) {
             return Ok(entry.files.clone());
         }
@@ -293,7 +290,7 @@ impl Catalog {
     /// Resolve a `DatasetId` into a `FilesPort` for `/v1/files*` RPCs.
     pub fn files_port(&self, dataset: DatasetId) -> Result<Arc<dyn FilesPort>> {
         let active_share = {
-            let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+            let active = self.active.read_or_recover();
             active
                 .datasets
                 .get(&dataset.0)
@@ -311,8 +308,7 @@ impl Catalog {
             return Ok(None);
         }
         self.files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .get(&c.dataset)
             .map(|entry| Some(entry.objects.clone()))
             .ok_or_else(|| Error::Corruption("active share filesystem route missing".into()))
@@ -323,7 +319,7 @@ impl Catalog {
         dataset: DatasetId,
     ) -> Result<(AdmissionLease, Option<Arc<dyn ObjectService>>)> {
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
-        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let active = self.active.read_or_recover();
         let entry = active.datasets.get(&dataset.0).ok_or(Error::NotFound)?;
         Ok((lease, entry.route.clone()))
     }
@@ -333,19 +329,11 @@ impl Catalog {
     }
 
     pub fn reserved(&self, name: &str) -> bool {
-        self.active
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .reserved(name)
+        self.active.read_or_recover().reserved(name)
     }
 
     pub fn suspend_reclamation(&self) {
-        for entry in self
-            .files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-        {
+        for entry in self.files.lock_or_recover().values() {
             entry.files.suspend_reclamation();
         }
     }

@@ -4,8 +4,13 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+default = []
+http = ["dep:http-body-util"]
+
 [dependencies]
 bytes = "1"
+http-body-util = { version = "0.1", optional = true }
 model = { path = "../model" }
 contracts = { path = "../contracts" }
 tokio = { version = "1", features = ["sync", "net", "time"] }

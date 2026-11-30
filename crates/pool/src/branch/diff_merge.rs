@@ -35,7 +35,7 @@ pub(super) fn diff_branches(
     let prefix_bytes = req
         .prefix_hex
         .as_deref()
-        .map(keys::decode_hex)
+        .map(model::hex::decode_vec)
         .transpose()?
         .unwrap_or_default();
     let limit = req.limit.unwrap_or(MAX_BRANCH_DIFF_LIMIT);
@@ -98,7 +98,7 @@ fn classify_diff(
     src_val: Option<&Option<Vec<u8>>>,
     dst_val: Option<&Option<Vec<u8>>>,
 ) -> Result<Option<BranchDiffEntry>> {
-    let key_hex = keys::encode_hex(user_key);
+    let key_hex = model::hex::encode(user_key);
     let entry = match (src_val, dst_val) {
         (Some(Some(s)), Some(Some(t))) => {
             if s == t {
@@ -377,7 +377,7 @@ fn detect_conflicts_in_tx(
                 let cur_target = tx.get(uk)?;
                 if cur_target.as_deref() != src_val.as_deref() {
                     conflicts.push(MergeConflict {
-                        key_hex: keys::encode_hex(uk),
+                        key_hex: model::hex::encode(uk),
                         source_kind,
                         source_size,
                         target_size: cur_target.map(|v| v.len() as u64),
@@ -394,7 +394,7 @@ fn detect_conflicts_in_tx(
                 };
                 if target_val != src_val.as_deref() {
                     conflicts.push(MergeConflict {
-                        key_hex: keys::encode_hex(uk),
+                        key_hex: model::hex::encode(uk),
                         source_kind,
                         source_size,
                         target_size: target_val.map(|v| v.len() as u64),

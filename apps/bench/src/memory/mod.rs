@@ -1,4 +1,5 @@
 //! RSS measurements include this benchmark's verifier, capped samples and sampler overhead.
+use model::MutexExt;
 use serde::Serialize;
 use std::{
     sync::{
@@ -15,7 +16,7 @@ static SAMPLE_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// A sampling child must exit before closing/reopening an exclusively locked local image.
 pub fn without_sampling<T>(operation: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "macos")]
-    let _sampling = SAMPLE_PROCESS.lock().unwrap_or_else(|p| p.into_inner());
+    let _sampling = SAMPLE_PROCESS.lock_or_recover();
     operation()
 }
 
@@ -39,7 +40,7 @@ pub fn current() -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
-        let _sampling = SAMPLE_PROCESS.lock().unwrap_or_else(|p| p.into_inner());
+        let _sampling = SAMPLE_PROCESS.lock_or_recover();
         let output = std::process::Command::new("ps")
             .args(["-o", "rss=", "-p", &std::process::id().to_string()])
             .output()

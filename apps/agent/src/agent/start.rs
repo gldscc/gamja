@@ -30,7 +30,7 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId},
     routing::ShardId,
 };
-use model::{DatasetId, Error, Result};
+use model::{DatasetId, Error, MutexExt, Result};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -486,7 +486,7 @@ fn init_replication_and_shield(
         .transpose()?;
     if let Some(repl) = &replication {
         repl.set_maintenance_tracker(storage.maintenance.clone());
-        *storage.repl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(repl.clone());
+        *storage.repl_slot.lock_or_recover() = Some(repl.clone());
         services = services
             .with_quorum(repl.quorum_service())
             .with_shards(repl.shard_service());
@@ -580,7 +580,7 @@ fn build_state_services(
         if ns == SHIELD_STATE_NS {
             return Ok(shield_state.clone());
         }
-        let mut cache = state_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = state_cache.lock_or_recover();
         if let Some(existing) = cache.get(ns) {
             return Ok(existing.clone());
         }
@@ -645,10 +645,7 @@ fn start_rpc_and_metrics(
         .clone()
         .unwrap_or_else(|| rpc_addr.to_string());
     repl_shield.admin.set_rpc_addr(advertised);
-    *storage
-        .server_slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(server);
+    *storage.server_slot.lock_or_recover() = Some(server);
 
     let metrics = if let Some(metrics_bind) = config.metrics_bind {
         let admin_for_metrics = repl_shield.admin.clone();

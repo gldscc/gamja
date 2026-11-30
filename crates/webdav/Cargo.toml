@@ -7,6 +7,7 @@ publish = false
 auth = { path = "../auth" }
 contracts = { path = "../contracts" }
 model = { path = "../model" }
+streaming = { path = "../streaming", features = ["http"] }
 dav-server = { version = "=0.12.0", default-features = false, features = ["proppatch"] }
 bytes = "1"
 http = "1"

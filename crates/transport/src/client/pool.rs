@@ -19,7 +19,7 @@ use contracts::{
     controller::ReplicaGroupRecord,
     replication::{ReplicaGroupId, ReplicaId},
 };
-use model::{DatasetId, Error, Result};
+use model::{DatasetId, Error, Result, RwLockExt};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -251,29 +251,16 @@ impl AgentPool {
     }
 
     pub fn revision(&self) -> u64 {
-        self.inner
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .revision
+        self.inner.state.read_or_recover().revision
     }
 
     /// Monotonic generation bumped on every endpoint set change or live mTLS reload.
     pub fn generation(&self) -> u64 {
-        self.inner
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .generation
+        self.inner.state.read_or_recover().generation
     }
 
     pub fn endpoints(&self) -> Vec<AgentEndpoint> {
-        self.inner
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .endpoints
-            .clone()
+        self.inner.state.read_or_recover().endpoints.clone()
     }
 
     /// Wait up to `timeout` for at least one agent endpoint to become available.

@@ -2,6 +2,8 @@
 //! Bounded synchronous producers with asynchronous or synchronous consumers.
 //! Payload buffers are recycled only after the last Bytes clone/slice is dropped.
 mod frame;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod net;
 mod pool;
 mod reader;

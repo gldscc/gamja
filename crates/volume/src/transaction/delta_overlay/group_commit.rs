@@ -1,5 +1,6 @@
 //! Epoch-coalescing group commit pipeline for `OverlayWal`.
 
+use model::MutexExt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::Ordering};
 
 use super::OverlayOp;
@@ -88,18 +89,12 @@ impl EpochSignal {
             Ok(()) => Ok(()),
             Err(err) => Err(EpochError::from_error(err)),
         };
-        let mut guard = match self.outcome.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.outcome.lock_or_recover();
         *guard = Some(encoded);
     }
 
     fn try_get(&self) -> Option<Result<()>> {
-        let guard = match self.outcome.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let guard = self.outcome.lock_or_recover();
         guard.as_ref().map(|r| match r {
             Ok(()) => Ok(()),
             Err(err) => Err(err.to_error()),
@@ -270,19 +265,13 @@ impl Drop for LeaderGuard<'_> {
         if let Some(sig) = self.signal.take() {
             self.inner.fenced.store(true, Ordering::Release);
             sig.set_result(&Err(fenced()));
-            let mut queue = match self.committer.queue.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut queue = self.committer.queue.lock_or_recover();
             queue.leader_active = false;
             self.committer.leader_cv.notify_all();
             self.committer.space_cv.notify_all();
         } else if std::thread::panicking() {
             self.inner.fenced.store(true, Ordering::Release);
-            let mut queue = match self.committer.queue.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut queue = self.committer.queue.lock_or_recover();
             queue.leader_active = false;
             self.committer.leader_cv.notify_all();
             self.committer.space_cv.notify_all();

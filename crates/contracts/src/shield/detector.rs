@@ -2,7 +2,7 @@
 //! Zero-ms lock-free ransomware burst detector consuming existing FastCDC/Zstd ratios.
 
 use super::types::{RansomwareAlertPayload, ShieldPolicy};
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use std::sync::{
     RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -166,10 +166,7 @@ impl ShieldDetector {
 
     /// Snapshot the current [`ShieldPolicy`].
     pub fn policy(&self) -> ShieldPolicy {
-        self.policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.policy.read_or_recover().clone()
     }
 
     /// Atomically update the active [`ShieldPolicy`].
@@ -188,7 +185,7 @@ impl ShieldDetector {
         self.window_secs
             .store(policy.window_secs, Ordering::Release);
         self.window_ms.store(window_ms, Ordering::Release);
-        *self.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+        *self.policy.write_or_recover() = policy;
         self.has_exemptions.store(has_exemptions, Ordering::Release);
         Ok(())
     }
@@ -200,10 +197,7 @@ impl ShieldDetector {
         if !self.has_exemptions.load(Ordering::Acquire) {
             return false;
         }
-        self.policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_exempt(principal, bucket)
+        self.policy.read_or_recover().is_exempt(principal, bucket)
     }
 
     /// Update the latest known clean pre-infection store generation.

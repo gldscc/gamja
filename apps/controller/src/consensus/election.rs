@@ -8,6 +8,7 @@ use contracts::{
     controller::{ConsensusHeartbeat, VoteRequest},
     replication::AuthorityTerm,
 };
+use model::MutexExt;
 use std::{
     sync::Arc,
     thread,
@@ -27,7 +28,7 @@ impl ConsensusEngine {
 
         while !signal.is_stopped() {
             let (role, election_due, term) = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.state.lock_or_recover();
                 (
                     st.role,
                     Instant::now() >= st.election_deadline,
@@ -43,7 +44,7 @@ impl ConsensusEngine {
                     }
                     // Step down if majority hasn't confirmed within election_timeout_min.
                     let lease_expired = {
-                        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let st = self.state.lock_or_recover();
                         st.role == ConsensusRole::Leader
                             && st.last_quorum_ack.elapsed()
                                 > Duration::from_millis(self.config.election_timeout_min_ms)
@@ -68,7 +69,7 @@ impl ConsensusEngine {
 
     fn run_election(&self, signal: &ShutdownSignal) {
         let (vote_req, new_term) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             let next_term = st.current_term.saturating_add(1);
             let Ok(meta) = self
                 .store
@@ -157,7 +158,7 @@ impl ConsensusEngine {
         }
 
         // Split vote or unreachable peers: pick quick retry backoff if another peer is alive.
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock_or_recover();
         if st.role == ConsensusRole::Candidate && st.current_term == new_term {
             let retry = if any_responded {
                 random_duration_ms(150, 450)
@@ -170,7 +171,7 @@ impl ConsensusEngine {
 
     fn promote_to_leader(&self, term: u64) {
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             if st.role != ConsensusRole::Candidate || st.current_term != term {
                 return;
             }
@@ -244,7 +245,7 @@ impl ConsensusEngine {
                     }
                     acks += 1;
                     {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = self.state.lock_or_recover();
                         st.peer_progress.insert(
                             peer.replica_id,
                             PeerProgress {
@@ -258,7 +259,7 @@ impl ConsensusEngine {
                     }
                 }
                 Ok((peer, Err(_))) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock_or_recover();
                     if let Some(p) = st.peer_progress.get_mut(&peer.replica_id) {
                         p.reachable = false;
                     }
@@ -268,7 +269,7 @@ impl ConsensusEngine {
         }
 
         if acks >= quorum {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             if st.role == ConsensusRole::Leader && st.current_term == term.0 {
                 st.last_quorum_ack = Instant::now();
             }

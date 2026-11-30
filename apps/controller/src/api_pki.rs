@@ -14,6 +14,7 @@ use contracts::controller::{
     AuditListReply, AuditListRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec,
     RenewReply, RenewRequest, RevokeJoinTokenRequest,
 };
+use model::MutexExt;
 use transport::{
     ControllerHttpResponse,
     control::{Owner, Placement},
@@ -27,7 +28,7 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    let _sign_guard = state.ca_sign_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _sign_guard = state.ca_sign_lock.lock_or_recover();
     let now_secs = unix_now_secs();
     let now_ms = now_secs.saturating_mul(1_000);
 
@@ -107,7 +108,7 @@ pub(crate) fn handle_renew(
     if let Err(err) = ca::verify_renewal_request(peer.role, &peer.node_id, &req) {
         return error_response(err);
     }
-    let _sign_guard = state.ca_sign_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _sign_guard = state.ca_sign_lock.lock_or_recover();
     let now_secs = unix_now_secs();
     let now_ms = now_secs.saturating_mul(1_000);
 

@@ -3,10 +3,10 @@
 use super::response_helpers::{BoxBody, boxed_text, unreachable_infallible};
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, client::conn::http1::SendRequest};
 use hyper_util::rt::TokioIo;
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
@@ -56,7 +56,7 @@ fn response_requests_close<B>(resp: &Response<B>) -> bool {
 }
 
 fn checkout_pooled_conn(addrs: &[SocketAddr]) -> Option<(SendRequest<Full<Bytes>>, SocketAddr)> {
-    let mut pool = http1_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = http1_pool().lock_or_recover();
     let now = Instant::now();
     for &addr in addrs {
         let mut remove_entry = false;
@@ -92,7 +92,7 @@ fn checkin_pooled_conn(addr: SocketAddr, sender: SendRequest<Full<Bytes>>) {
     if sender.is_closed() || !sender.is_ready() {
         return;
     }
-    let mut pool = http1_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = http1_pool().lock_or_recover();
     let now = Instant::now();
     if !pool.contains_key(&addr) && pool.len() >= MAX_POOL_TARGETS {
         pool.retain(|_, q| {
@@ -304,12 +304,11 @@ impl ProxyTransport {
             .unwrap_or_else(|| HeaderValue::from_static("application/json; charset=utf-8"));
         let collected = tokio::time::timeout(
             request_timeout,
-            Limited::new(resp.into_body(), max_reply_bytes).collect(),
+            streaming::http::collect_limited_body(resp.into_body(), max_reply_bytes),
         )
         .await
         .map_err(|_| HttpProxyFailure::Timeout("upstream response timed out"))?
-        .map_err(|_| HttpProxyFailure::BodyTooLarge("upstream reply exceeds size limit"))?
-        .to_bytes();
+        .map_err(|_| HttpProxyFailure::BodyTooLarge("upstream reply exceeds size limit"))?;
 
         if !close_requested {
             if !sender.is_closed() && !sender.is_ready() {

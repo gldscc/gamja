@@ -4,7 +4,6 @@ use model::{Error, ObjectInfo, Result, validate_application_metadata};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt::Write as _,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -104,10 +103,7 @@ pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
     }
     let mut tag = [0u8; 16];
     getrandom::fill(&mut tag).map_err(|error| Error::Backend(Box::new(error)))?;
-    let mut hex = String::with_capacity(32);
-    for byte in tag {
-        let _ = write!(hex, "{byte:02x}");
-    }
+    let hex = model::hex::encode(&tag);
     let modified = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
