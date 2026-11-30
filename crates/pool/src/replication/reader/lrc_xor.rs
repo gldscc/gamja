@@ -1,8 +1,19 @@
-use super::{ErasureReader, ReaderScratch, ReportTracker, VerifiedShardBuffer};
-use contracts::replication::{STRIPE_CHUNK_BYTES, ShardDigest, ShardKey, StripeManifest};
+use super::{
+    ErasureReader, PeerFetchStatus, ReaderScratch, ReportTracker, VerifiedShardBuffer,
+    acquire_repair_window, fetch_peer_range,
+};
+use contracts::replication::{ReplicaId, ShardDigest, ShardKey, ShardStore, StripeManifest};
 use erasure::LocalReconstructionCode;
 use model::{ChunkId, Error, Result};
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write, sync::Arc};
+
+struct LrcPeerWindow<'a> {
+    manifest: &'a StripeManifest,
+    peers: &'a [usize],
+    stores: &'a BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
+    offset: u64,
+    window_len: usize,
+}
 
 impl<'a> ErasureReader<'a> {
     pub(super) fn try_lrc_local_repair(
@@ -15,11 +26,10 @@ impl<'a> ErasureReader<'a> {
         scratch: &mut ReaderScratch,
     ) -> Result<Option<VerifiedShardBuffer>> {
         let shard_bytes = manifest.shard_bytes;
-        let _mem = self
-            .store
-            .reserve_memory((peers.len() + 1) * STRIPE_CHUNK_BYTES)?;
+        let (window_bytes, _mem) =
+            acquire_repair_window(&self.store, peers.len() + 1, shard_bytes)?;
         let stores = self.stores.as_map();
-        let (peer_bufs, dst_chunk) = scratch.split_for_repair(peers.len());
+        let (peer_bufs, dst_chunk) = scratch.split_for_repair(peers.len(), window_bytes);
         let mut peer_hashers: Vec<blake3::Hasher> =
             (0..peers.len()).map(|_| blake3::Hasher::new()).collect();
         let mut target_hasher = blake3::Hasher::new();
@@ -27,41 +37,27 @@ impl<'a> ErasureReader<'a> {
 
         let mut offset = 0u64;
         while offset < shard_bytes {
-            let chunk_len = (shard_bytes - offset).min(STRIPE_CHUNK_BYTES as u64) as usize;
-            for (slot, &peer_idx) in peers.iter().enumerate() {
-                let placement = &manifest.shards[peer_idx];
-                let Some(client) = stores.get(&placement.replica) else {
-                    tracker.mark_missing(peer_idx as u8);
-                    return Ok(None);
-                };
-                peer_bufs[slot].clear();
-                let key = ShardKey {
-                    segment: manifest.segment,
-                    shard_index: peer_idx as u8,
-                };
-                match client.get_shard_range(key, offset, chunk_len as u64, &mut peer_bufs[slot]) {
-                    Ok(meta)
-                        if meta.len == shard_bytes
-                            && meta.digest == placement.digest
-                            && peer_bufs[slot].len() == chunk_len =>
-                    {
-                        peer_hashers[slot].update(&peer_bufs[slot]);
-                    }
-                    Ok(_) | Err(Error::Corruption(_)) => {
-                        tracker.mark_corrupt(peer_idx as u8);
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        tracker.mark_missing(peer_idx as u8);
-                        return Ok(None);
-                    }
-                }
+            let window_len = (shard_bytes - offset).min(window_bytes as u64) as usize;
+            let fetched_all = fetch_lrc_peer_window(
+                LrcPeerWindow {
+                    manifest,
+                    peers,
+                    stores,
+                    offset,
+                    window_len,
+                },
+                peer_bufs,
+                &mut peer_hashers,
+                tracker,
+            )?;
+            if !fetched_all {
+                return Ok(None);
             }
 
-            lrc.reconstruct_local(target_idx, peer_bufs, &mut dst_chunk[..chunk_len])?;
-            target_hasher.update(&dst_chunk[..chunk_len]);
-            sink.write_all(&dst_chunk[..chunk_len])?;
-            offset += chunk_len as u64;
+            lrc.reconstruct_local(target_idx, peer_bufs, &mut dst_chunk[..window_len])?;
+            target_hasher.update(&dst_chunk[..window_len]);
+            sink.write_all(&dst_chunk[..window_len])?;
+            offset += window_len as u64;
         }
 
         // Verify BLAKE3 of EVERY local peer BEFORE trusting reconstructed bytes.
@@ -83,4 +79,113 @@ impl<'a> ErasureReader<'a> {
         }
         Ok(Some(sink))
     }
+}
+
+fn fetch_lrc_peer_window(
+    ctx: LrcPeerWindow<'_>,
+    peer_bufs: &mut [Vec<u8>],
+    peer_hashers: &mut [blake3::Hasher],
+    tracker: &mut ReportTracker,
+) -> Result<bool> {
+    if ctx.peers.len() <= 1 {
+        for ((&peer_idx, buf), hasher) in ctx
+            .peers
+            .iter()
+            .zip(peer_bufs.iter_mut())
+            .zip(peer_hashers.iter_mut())
+        {
+            let placement = &ctx.manifest.shards[peer_idx];
+            let client = ctx.stores.get(&placement.replica).map(Arc::as_ref);
+            let key = ShardKey {
+                segment: ctx.manifest.segment,
+                shard_index: peer_idx as u8,
+            };
+            match fetch_peer_range(
+                client,
+                key,
+                ctx.offset,
+                ctx.window_len,
+                ctx.manifest.shard_bytes,
+                placement.digest,
+                buf,
+            ) {
+                PeerFetchStatus::Ok => {
+                    hasher.update(buf);
+                }
+                PeerFetchStatus::Corrupt => {
+                    tracker.mark_corrupt(peer_idx as u8);
+                    return Ok(false);
+                }
+                PeerFetchStatus::Missing => {
+                    tracker.mark_missing(peer_idx as u8);
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    let outcomes: Vec<(usize, Result<PeerFetchStatus>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ctx.peers.len());
+        for ((&peer_idx, buf), hasher) in ctx
+            .peers
+            .iter()
+            .zip(peer_bufs.iter_mut())
+            .zip(peer_hashers.iter_mut())
+        {
+            let placement = &ctx.manifest.shards[peer_idx];
+            let client = ctx.stores.get(&placement.replica).map(Arc::as_ref);
+            let key = ShardKey {
+                segment: ctx.manifest.segment,
+                shard_index: peer_idx as u8,
+            };
+            let shard_bytes = ctx.manifest.shard_bytes;
+            let expected_digest = placement.digest;
+            let offset = ctx.offset;
+            let window_len = ctx.window_len;
+            handles.push((
+                peer_idx,
+                scope.spawn(move || {
+                    let status = fetch_peer_range(
+                        client,
+                        key,
+                        offset,
+                        window_len,
+                        shard_bytes,
+                        expected_digest,
+                        buf,
+                    );
+                    if matches!(status, PeerFetchStatus::Ok) {
+                        hasher.update(buf);
+                    }
+                    status
+                }),
+            ));
+        }
+        handles
+            .into_iter()
+            .map(|(peer_idx, handle)| {
+                let res = handle.join().map_err(|_| {
+                    Error::OutcomeUnknown("Tier 2 LRC peer fetch worker panicked".into())
+                });
+                (peer_idx, res)
+            })
+            .collect()
+    });
+
+    let mut any_failed = false;
+    for (peer_idx, outcome) in outcomes {
+        match outcome? {
+            PeerFetchStatus::Ok => {}
+            PeerFetchStatus::Corrupt => {
+                tracker.mark_corrupt(peer_idx as u8);
+                any_failed = true;
+            }
+            PeerFetchStatus::Missing => {
+                tracker.mark_missing(peer_idx as u8);
+                any_failed = true;
+            }
+        }
+    }
+    Ok(!any_failed)
 }
