@@ -648,3 +648,139 @@ fn server_rejects_excess_concurrent_streams_and_bounds_discarding_streams() -> R
     server.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn quic_mtls_streaming_upload_and_owned_body_boundary_integrity() -> Result<()> {
+    use crate::{
+        rpc::{RpcClient, RpcRequestBody, frame::STREAM_CHUNK_BYTES},
+        wire,
+    };
+    use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+    use model::{DatasetId, OperationId};
+
+    let now = unix_now_secs();
+    let (ca_mat, ca) = CaAuthority::generate("gjrpc01-stream-test-cluster", now)?;
+    let srv_kp = generate_keypair_and_pop(|_| Vec::new())?;
+    let dns_localhost = vec!["localhost".to_owned()];
+    let ip_loopback = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let srv_cert = ca.sign_leaf(&LeafCertSpec {
+        serial: 1,
+        role: PeerRole::Agent,
+        node_id: "agent-stream-1",
+        pubkey_sec1: &srv_kp.pubkey_sec1,
+        dns_names: &dns_localhost,
+        ip_addrs: &ip_loopback,
+        ttl_secs: 3600,
+        now_unix_secs: now,
+    })?;
+    let cli_kp = generate_keypair_and_pop(|_| Vec::new())?;
+    let cli_cert = ca.sign_leaf(&LeafCertSpec {
+        serial: 2,
+        role: PeerRole::Controller,
+        node_id: "ctrl-stream-1",
+        pubkey_sec1: &cli_kp.pubkey_sec1,
+        dns_names: &[],
+        ip_addrs: &[],
+        ttl_secs: 3600,
+        now_unix_secs: now,
+    })?;
+
+    let parent = tempfile::tempdir()?;
+    let pool = pool::Pool::create_image(
+        parent.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )?;
+    let backend = pool.blob();
+
+    let mut srv_cfg = ServerConfig::mtls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    srv_cfg.request_timeout = Duration::from_secs(5);
+    let server = start_multiplex_tls(
+        srv_cfg,
+        MultiplexServices::default()
+            .with_agent_admin(Arc::new(MockAgent))
+            .with_blob(backend),
+        srv_cert.cert_pem.as_bytes(),
+        srv_kp.key_pem.as_bytes(),
+        ca_mat.cert_pem.as_bytes(),
+    )?;
+
+    let tls_cfg = crate::tls::client(
+        ca_mat.cert_pem.as_bytes(),
+        cli_cert.cert_pem.as_bytes(),
+        cli_kp.key_pem.as_bytes(),
+    )?;
+    let rpc = RpcClient::new(
+        server.address(),
+        "127.0.0.1".to_owned(),
+        Some(tls_cfg),
+        Duration::from_secs(5),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-gamja-rpc"),
+    );
+
+    // 1. Owned(Bytes) over QUIC mTLS (single-frame dispatch via work::message_class).
+    let status_req = wire::Encoder::request(wire::agent::CMD_STATUS).finish()?;
+    let owned_resp = rpc.send(
+        "/v1/agent/status",
+        &headers,
+        RpcRequestBody::Owned(bytes::Bytes::from(status_req.clone())),
+        Some(status_req.len() as u64),
+    )?;
+    assert_eq!(owned_resp.status, 200);
+    assert!(rpc.is_quic_active());
+
+    // 2. Streaming uploads & downloads over QUIC: 0-byte, exact 64 KiB, and >256 KiB multi-chunk.
+    for (op_id, len) in [
+        (1u128, 0usize),
+        (2, STREAM_CHUNK_BYTES),
+        (3, STREAM_CHUNK_BYTES * 4 + 333),
+    ] {
+        let mut prefix = wire::Encoder::request(wire::PREPARE);
+        prefix.dataset(DatasetId(7));
+        prefix.operation(OperationId(op_id));
+        let prefix_bytes = prefix.finish()?;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 13) % 251) as u8).collect();
+        let mut chained = std::io::Read::chain(prefix_bytes.as_slice(), payload.as_slice());
+
+        let prep_resp = rpc.send(
+            "/v1/blob/prepare",
+            &headers,
+            RpcRequestBody::Reader(&mut chained),
+            None,
+        )?;
+        assert_eq!(prep_resp.status, 200);
+        let mut resp_bytes = Vec::new();
+        prep_resp.into_reader().read_to_end(&mut resp_bytes)?;
+        let mut dec = wire::Decoder::response(&resp_bytes)?;
+        let receipt = dec.receipt()?;
+        dec.finish()?;
+        assert_eq!(receipt.logical_bytes, len as u64);
+
+        let mut range_req = wire::Encoder::request(wire::RANGE);
+        range_req.receipt(&receipt);
+        range_req.u64(0);
+        range_req.u64(receipt.logical_bytes);
+        let range_bytes = range_req.finish()?;
+        let read_resp = rpc.send(
+            "/v1/blob/read",
+            &headers,
+            RpcRequestBody::Owned(bytes::Bytes::from(range_bytes.clone())),
+            Some(range_bytes.len() as u64),
+        )?;
+        assert_eq!(read_resp.status, 200);
+        let mut downloaded = Vec::new();
+        wire::stream::decode(
+            &mut read_resp.into_reader(),
+            receipt.logical_bytes,
+            &mut downloaded,
+        )?;
+        assert_eq!(downloaded, payload);
+    }
+
+    server.shutdown()?;
+    Ok(())
+}

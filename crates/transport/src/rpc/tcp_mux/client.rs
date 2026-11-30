@@ -5,12 +5,12 @@ use crate::rpc::{
     RpcResponse,
     frame::{DEFAULT_WINDOW_BYTES, FLAG_ERROR, FLAG_FIN, FrameHeader, QosTier, STREAM_CHUNK_BYTES},
     protocol::{
-        FrameParts, ResponseOpen, alloc_stream_id, emit_inline_request, forward_response_frame,
-        next_upload_first_frame, open_response_stream,
+        FrameParts, InlineRequest, ResponseOpen, alloc_stream_id, emit_inline_request,
+        forward_response_frame, next_upload_first_frame, open_response_stream,
     },
     qos::{CreditGate, QosScheduler},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use model::{Error, MutexExt, Result};
 use rustls::pki_types::ServerName;
 use std::{
@@ -164,13 +164,14 @@ impl TcpMuxClient {
         let r_inner = inner.clone();
         let idle_timeout = timeout.max(Duration::from_secs(30));
         tokio::spawn(async move {
+            let mut read_buf = BytesMut::new();
             loop {
                 if r_inner.closed.load(Ordering::Acquire) {
                     break;
                 }
                 let frame = tokio::select! {
                     _ = r_inner.sched.closed() => break,
-                    res = read_frame(&mut reader, idle_timeout) => res,
+                    res = read_frame(&mut reader, &mut read_buf, idle_timeout) => res,
                 };
                 match frame {
                     Ok((hdr, payload)) => {
@@ -396,12 +397,14 @@ impl TcpMuxClient {
         let mut sched = &*self.inner.sched;
         emit_inline_request(
             &mut sched,
-            qos,
-            opcode,
-            stream_id,
+            InlineRequest {
+                qos,
+                opcode,
+                stream_id,
+                head_bytes,
+                body,
+            },
             || self.inner.credit_gate.window_units(),
-            head_bytes,
-            body,
         )
         .await?;
         Ok(None)
@@ -519,7 +522,8 @@ mod tests {
 
         // 1. Streaming response dropped early -> InFlightGuard cleans up in_flight immediately.
         let srv_task = tokio::spawn(async move {
-            let (req_hdr, _) = read_frame(&mut srv_r, Duration::from_secs(2))
+            let mut read_buf = BytesMut::new();
+            let (req_hdr, _) = read_frame(&mut srv_r, &mut read_buf, Duration::from_secs(2))
                 .await
                 .unwrap();
             let resp_head = ResponseHead {
@@ -542,7 +546,7 @@ mod tests {
             write_wire_frame(&mut srv_w, hdr, &first).await;
 
             // 2. Second request returns corrupt non-FIN ResponseHead -> open_response_stream fails.
-            let (req_hdr2, _) = read_frame(&mut srv_r, Duration::from_secs(2))
+            let (req_hdr2, _) = read_frame(&mut srv_r, &mut read_buf, Duration::from_secs(2))
                 .await
                 .unwrap();
             let bad_payload = b"bad";
@@ -711,7 +715,8 @@ mod tests {
         up_tx.send(Ok(Bytes::from(vec![1u8; 64]))).await.unwrap();
 
         let srv_task = tokio::spawn(async move {
-            let (req_hdr, _) = read_frame(&mut srv_r, Duration::from_secs(2))
+            let mut read_buf = BytesMut::new();
+            let (req_hdr, _) = read_frame(&mut srv_r, &mut read_buf, Duration::from_secs(2))
                 .await
                 .unwrap();
             let resp_head = ResponseHead {
@@ -774,10 +779,11 @@ mod tests {
         .unwrap();
 
         let srv_task = tokio::spawn(async move {
+            let mut read_buf = BytesMut::new();
             // Read 4 streaming requests and flood each beyond (4 + 8) frames without FIN.
             let mut slow_streams = Vec::new();
             for _ in 0..4 {
-                let (req_hdr, _) = read_frame(&mut srv_r, Duration::from_secs(2))
+                let (req_hdr, _) = read_frame(&mut srv_r, &mut read_buf, Duration::from_secs(2))
                     .await
                     .unwrap();
                 let resp_head = ResponseHead {
@@ -820,7 +826,7 @@ mod tests {
 
             // Handle subsequent P0 request on the same multiplexed connection.
             let p0_req = loop {
-                let (hdr, _) = read_frame(&mut srv_r, Duration::from_secs(2))
+                let (hdr, _) = read_frame(&mut srv_r, &mut read_buf, Duration::from_secs(2))
                     .await
                     .unwrap();
                 if hdr.is_credit() {

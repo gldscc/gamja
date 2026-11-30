@@ -11,7 +11,10 @@ pub(crate) use client::TcpMuxClient;
 
 use super::{
     frame::{DEFAULT_WINDOW_BYTES, FrameHeader, HEADER_BYTES, QosTier},
-    protocol::{FrameEmit, FrameParts, decode_inbound_request, stream_response_frames},
+    protocol::{
+        FrameEmit, FrameParts, FrameReadErrorMessages, decode_inbound_request, read_frame_with_buf,
+        stream_response_frames,
+    },
     qos::{CreditGate, QosScheduler},
 };
 use crate::server::{PeerConnection, ServerState, dispatch, limits::InboundBody};
@@ -20,7 +23,7 @@ use hyper::Response;
 use model::{Error, Result};
 use std::{collections::HashMap, io::IoSlice, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
 };
 
@@ -33,25 +36,19 @@ pub(crate) const READER_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(5
 /// while still bounding per-stream memory and isolating genuinely stalled consumers.
 const SERVER_STREAM_CHANNEL_CAPACITY: usize = 128;
 
+const TCP_FRAME_ERRORS: FrameReadErrorMessages = FrameReadErrorMessages {
+    header_timeout: "GJRPC01 TCP frame header timed out",
+    header_eof: "GJRPC01 TCP connection closed",
+    body_timeout: "GJRPC01 TCP frame body timed out",
+    body_eof: "GJRPC01 TCP body interrupted",
+};
+
 pub(super) async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
+    buf: &mut BytesMut,
     timeout: Duration,
 ) -> Result<(FrameHeader, Bytes)> {
-    let mut raw_hdr = [0u8; HEADER_BYTES];
-    tokio::time::timeout(timeout, reader.read_exact(&mut raw_hdr))
-        .await
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 TCP frame header timed out".into()))?
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 TCP connection closed".into()))?;
-    let hdr = FrameHeader::decode(&raw_hdr)?;
-    if hdr.payload_len == 0 {
-        return Ok((hdr, Bytes::new()));
-    }
-    let mut buf = BytesMut::zeroed(hdr.payload_len as usize);
-    tokio::time::timeout(timeout, reader.read_exact(&mut buf))
-        .await
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 TCP frame body timed out".into()))?
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 TCP body interrupted".into()))?;
-    Ok((hdr, buf.freeze()))
+    read_frame_with_buf(reader, buf, timeout, &TCP_FRAME_ERRORS).await
 }
 
 async fn write_all_vectored<W: AsyncWrite + Unpin>(
@@ -341,6 +338,7 @@ async fn serve_connection_inner<R: AsyncRead + Unpin>(
     let peer = peer.map(Arc::new);
     let mut active_streams = ServerStreams::new();
     let mut request_tasks = tokio::task::JoinSet::new();
+    let mut read_buf = BytesMut::new();
 
     loop {
         let mut reaped = false;
@@ -355,7 +353,7 @@ async fn serve_connection_inner<R: AsyncRead + Unpin>(
         }
         let frame = tokio::select! {
             _ = sched.closed() => break,
-            res = read_frame(&mut reader, timeout) => match res {
+            res = read_frame(&mut reader, &mut read_buf, timeout) => match res {
                 Ok(frame) => frame,
                 Err(_) => break,
             }
@@ -607,12 +605,13 @@ mod tests {
             )
             .unwrap();
 
-        let (hdr1, _) = read_frame(&mut wire_r, Duration::from_millis(100))
+        let mut read_buf = BytesMut::new();
+        let (hdr1, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(100))
             .await
             .expect("FLAG_CREDIT must preempt stalled P1/P2 within 100ms");
         assert!(hdr1.is_credit());
 
-        let (hdr2, _) = read_frame(&mut wire_r, Duration::from_millis(100))
+        let (hdr2, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(100))
             .await
             .expect("QUORUM_FENCE must preempt stalled P1/P2 within 100ms");
         assert_eq!(hdr2.opcode, opcode::QUORUM_FENCE);
@@ -621,10 +620,10 @@ mod tests {
 
         // Replenishing send credit unblocks the deferred P1 then P2 frames in strict QoS order.
         gate.grant_send_credit(2);
-        let (hdr3, _) = read_frame(&mut wire_r, Duration::from_millis(200))
+        let (hdr3, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(200))
             .await
             .unwrap();
-        let (hdr4, _) = read_frame(&mut wire_r, Duration::from_millis(200))
+        let (hdr4, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(200))
             .await
             .unwrap();
         assert_eq!((hdr3.qos, hdr3.stream_id), (QosTier::P1, 2));
@@ -665,13 +664,14 @@ mod tests {
             Duration::from_secs(30),
         ));
 
-        let (hdr1, _) = read_frame(&mut wire_r, Duration::from_millis(100))
+        let mut read_buf = BytesMut::new();
+        let (hdr1, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(100))
             .await
             .expect("P0 in batch[0] must flush immediately instead of blocking on P1 credit");
         assert_eq!(hdr1.stream_id, 7);
 
         gate.grant_send_credit(1);
-        let (hdr2, _) = read_frame(&mut wire_r, Duration::from_millis(200))
+        let (hdr2, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(200))
             .await
             .unwrap();
         assert_eq!(hdr2.stream_id, 8);
