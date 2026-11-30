@@ -50,10 +50,11 @@ pub(super) async fn connect_tls(
 pub(super) fn fail_all_in_flight(inner: &TcpMuxInner, reason: &str) {
     inner.closed.store(true, Ordering::Release);
     inner.sched.close();
-    let drained: Vec<_> = {
-        let mut map = inner.in_flight.lock_or_recover();
-        map.drain().map(|(_, entry)| entry).collect()
-    };
+    let mut drained = Vec::new();
+    for shard in &inner.in_flight {
+        let mut map = shard.lock_or_recover();
+        drained.extend(map.drain().map(|(_, entry)| entry));
+    }
     for entry in drained {
         entry
             .isolated
@@ -89,7 +90,7 @@ pub(super) async fn run_reader<R: AsyncRead + Unpin>(
                 let is_fin = hdr.is_fin();
                 let stream_id = hdr.stream_id;
                 let entry = {
-                    let mut map = inner.in_flight.lock_or_recover();
+                    let mut map = inner.shard_for(stream_id).lock_or_recover();
                     if is_fin {
                         map.remove(&stream_id)
                     } else {
@@ -108,6 +109,16 @@ pub(super) async fn run_reader<R: AsyncRead + Unpin>(
     }
 }
 
+#[inline]
+fn remove_if_non_fin(inner: &TcpMuxInner, stream_id: u32, is_fin: bool) {
+    if !is_fin {
+        inner
+            .shard_for(stream_id)
+            .lock_or_recover()
+            .remove(&stream_id);
+    }
+}
+
 async fn deliver_client_frame(
     inner: &TcpMuxInner,
     stream_id: u32,
@@ -120,9 +131,7 @@ async fn deliver_client_frame(
         Ok(()) => {}
         Err(mpsc_err) => match mpsc_err {
             tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                if !is_fin {
-                    inner.in_flight.lock_or_recover().remove(&stream_id);
-                }
+                remove_if_non_fin(inner, stream_id, is_fin);
             }
             tokio::sync::mpsc::error::TrySendError::Full(item) => {
                 let sent =
@@ -130,17 +139,13 @@ async fn deliver_client_frame(
                 match sent {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) => {
-                        if !is_fin {
-                            inner.in_flight.lock_or_recover().remove(&stream_id);
-                        }
+                        remove_if_non_fin(inner, stream_id, is_fin);
                     }
                     Err(_) => {
                         entry
                             .isolated
                             .store(ISOLATED_BACKPRESSURE, Ordering::Release);
-                        if !is_fin {
-                            inner.in_flight.lock_or_recover().remove(&stream_id);
-                        }
+                        remove_if_non_fin(inner, stream_id, is_fin);
                     }
                 }
             }

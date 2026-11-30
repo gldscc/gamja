@@ -11,7 +11,7 @@ use crate::rpc::{
     qos::{CreditGate, QosScheduler},
 };
 use bytes::Bytes;
-use model::{MutexExt, Result};
+use model::{CachePadded, MutexExt, Result};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -30,20 +30,28 @@ const ISOLATED_NONE: u8 = 0;
 const ISOLATED_BACKPRESSURE: u8 = 1;
 const ISOLATED_WRITER_CLOSED: u8 = 2;
 
+const IN_FLIGHT_SHARDS: usize = 16;
+const IN_FLIGHT_SHARD_MASK: usize = IN_FLIGHT_SHARDS - 1;
+
 #[derive(Clone)]
 struct InFlightEntry {
     tx: mpsc::Sender<Result<(FrameHeader, Bytes)>>,
     isolated: Arc<AtomicU8>,
 }
 
-type InFlightMap = Mutex<HashMap<u32, InFlightEntry>>;
-
 struct TcpMuxInner {
     next_stream_id: AtomicU32,
     sched: Arc<QosScheduler<FrameParts>>,
     credit_gate: Arc<CreditGate>,
-    in_flight: InFlightMap,
+    in_flight: [CachePadded<Mutex<HashMap<u32, InFlightEntry>>>; IN_FLIGHT_SHARDS],
     closed: AtomicBool,
+}
+
+impl TcpMuxInner {
+    #[inline]
+    fn shard_for(&self, stream_id: u32) -> &Mutex<HashMap<u32, InFlightEntry>> {
+        &self.in_flight[(stream_id as usize) & IN_FLIGHT_SHARD_MASK]
+    }
 }
 
 /// Client-side persistent multiplexed `GJRPC01` TCP (or TCP mTLS) connection.
@@ -78,7 +86,7 @@ impl TcpMuxClient {
             next_stream_id: AtomicU32::new(1),
             sched: sched.clone(),
             credit_gate: credit_gate.clone(),
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
             closed: AtomicBool::new(false),
         });
 
@@ -102,7 +110,11 @@ impl TcpMuxClient {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_flight_len(&self) -> usize {
-        self.inner.in_flight.lock_or_recover().len()
+        self.inner
+            .in_flight
+            .iter()
+            .map(|shard| shard.lock_or_recover().len())
+            .sum()
     }
 
     pub(crate) async fn execute(
@@ -535,5 +547,137 @@ mod tests {
 
         drop(held_responses);
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_flight_shards_distribute_concurrent_streams_and_drain_on_close() {
+        const STREAMS: usize = 32;
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let client = TcpMuxClient::spawn_parts(client_io, Duration::from_secs(5));
+
+        let head = RequestHead {
+            path: "/v1/agent/status".to_owned(),
+            declared_len: Some(0),
+            headers: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+
+        // Phase 1: Concurrent requests distributed across all 16 shards complete cleanly.
+        let srv_task = tokio::spawn(async move {
+            let mut read_buf = BytesMut::new();
+            let mut reqs = Vec::with_capacity(STREAMS);
+            for _ in 0..STREAMS {
+                let (req_hdr, _) = read_frame(&mut srv_r, &mut read_buf, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                reqs.push(req_hdr);
+            }
+            for req_hdr in reqs {
+                let resp_head = ResponseHead {
+                    status: 200,
+                    headers: Vec::new(),
+                }
+                .encode()
+                .unwrap();
+                let resp_hdr = FrameHeader::new(
+                    QosTier::P0,
+                    FLAG_RESPONSE | FLAG_FIN,
+                    req_hdr.opcode,
+                    req_hdr.stream_id,
+                    resp_head.len() as u32,
+                    64,
+                )
+                .unwrap();
+                write_wire_frame(&mut srv_w, resp_hdr, &resp_head).await;
+            }
+            (srv_r, srv_w)
+        });
+
+        let mut handles = Vec::with_capacity(STREAMS);
+        for _ in 0..STREAMS {
+            let c = client.clone();
+            let h = Bytes::from(head.clone());
+            handles.push(tokio::spawn(async move {
+                c.execute(
+                    opcode::AGENT_STATUS,
+                    QosTier::P0,
+                    h,
+                    None,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await
+            }));
+        }
+
+        for handle in handles {
+            let resp = handle.await.unwrap().unwrap();
+            assert_eq!(resp.status, 200);
+        }
+        assert_eq!(client.in_flight_len(), 0);
+        let (mut srv_r, srv_w) = srv_task.await.unwrap();
+
+        // Phase 2: Open 32 in-flight requests spanning all 16 shards, then close connection.
+        let (seen_all_tx, seen_all_rx) = tokio::sync::oneshot::channel::<()>();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_drain_task = tokio::spawn(async move {
+            let mut read_buf = BytesMut::new();
+            let mut seen_shards = [false; IN_FLIGHT_SHARDS];
+            for _ in 0..STREAMS {
+                let (req_hdr, _) = read_frame(&mut srv_r, &mut read_buf, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                seen_shards[(req_hdr.stream_id as usize) & IN_FLIGHT_SHARD_MASK] = true;
+            }
+            assert!(
+                seen_shards.iter().all(|&seen| seen),
+                "32 consecutive stream_ids must hit all 16 in-flight shards"
+            );
+            let _ = seen_all_tx.send(());
+            let _ = close_rx.await;
+            // Drop both halves to simulate abrupt peer/connection close.
+            drop(srv_r);
+            drop(srv_w);
+        });
+
+        let mut pending = Vec::with_capacity(STREAMS);
+        for _ in 0..STREAMS {
+            let c = client.clone();
+            let h = Bytes::from(head.clone());
+            pending.push(tokio::spawn(async move {
+                c.execute(
+                    opcode::AGENT_STATUS,
+                    QosTier::P0,
+                    h,
+                    None,
+                    None,
+                    Duration::from_secs(10),
+                )
+                .await
+            }));
+        }
+
+        seen_all_rx.await.unwrap();
+        assert_eq!(client.in_flight_len(), STREAMS);
+        for shard in &client.inner.in_flight {
+            assert!(!shard.lock_or_recover().is_empty());
+        }
+        let _ = close_tx.send(());
+        srv_drain_task.await.unwrap();
+
+        for handle in pending {
+            let res = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("connection close must drain all 16 in-flight shards promptly")
+                .unwrap();
+            assert!(matches!(res, Err(Error::OutcomeUnknown(_))));
+        }
+        assert_eq!(client.in_flight_len(), 0);
+        for shard in &client.inner.in_flight {
+            assert!(shard.lock_or_recover().is_empty());
+        }
     }
 }

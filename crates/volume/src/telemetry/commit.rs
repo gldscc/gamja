@@ -1,5 +1,6 @@
 //! Fixed cumulative commit diagnostics, not per-request traces or independent latency samples.
 use crate::Result;
+use model::AtomicPeak;
 use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant},
@@ -74,7 +75,7 @@ struct Timing {
     count: AtomicU64,
     errors: AtomicU64,
     total_ns: AtomicU64,
-    max_ns: AtomicU64,
+    max_ns: AtomicPeak,
     histogram: [AtomicU64; 64],
 }
 impl Default for Timing {
@@ -83,7 +84,7 @@ impl Default for Timing {
             count: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             total_ns: AtomicU64::new(0),
-            max_ns: AtomicU64::new(0),
+            max_ns: AtomicPeak::new(0),
             histogram: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -97,7 +98,7 @@ impl Timing {
             self.errors.fetch_add(1, Relaxed);
         }
         self.total_ns.fetch_add(ns, Relaxed);
-        self.max_ns.fetch_max(ns, Relaxed);
+        self.max_ns.observe(ns);
         self.histogram[bucket].fetch_add(1, Relaxed);
     }
     fn counters(&self) -> TimingCounters {
@@ -105,7 +106,7 @@ impl Timing {
             count: self.count.load(Relaxed),
             errors: self.errors.load(Relaxed),
             total_ns: self.total_ns.load(Relaxed),
-            max_ns: self.max_ns.load(Relaxed),
+            max_ns: self.max_ns.load(),
             histogram: std::array::from_fn(|i| self.histogram[i].load(Relaxed)),
         }
     }
@@ -204,5 +205,35 @@ mod tests {
         assert_eq!(counters.io.all_flush_calls, 1);
         assert_eq!(counters.io.flush_errors, 1);
         assert_eq!(std::mem::size_of::<CommitMetrics>(), 5504);
+    }
+
+    #[test]
+    fn atomic_peak_max_ns_concurrent_observations() {
+        const THREADS: u64 = 16;
+        const ITERS: u64 = 1_000;
+
+        let metrics = CommitMetrics::default();
+        std::thread::scope(|scope| {
+            for tid in 0..THREADS {
+                let metrics = &metrics;
+                scope.spawn(move || {
+                    for step in 0..ITERS {
+                        let ns = if step % 25 == 0 {
+                            (tid + 1) * 10_000 + step
+                        } else {
+                            step % 500
+                        };
+                        metrics.observe(Stage::PayloadFlush, Duration::from_nanos(ns), false);
+                    }
+                });
+            }
+        });
+
+        let counters = metrics.counters();
+        assert_eq!(counters.payload_flush.count, THREADS * ITERS);
+        assert_eq!(
+            counters.payload_flush.max_ns,
+            THREADS * 10_000 + (ITERS - 25)
+        );
     }
 }
