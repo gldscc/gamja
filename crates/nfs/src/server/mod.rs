@@ -2,6 +2,7 @@
 mod batch;
 mod compound;
 mod config;
+mod metadata_fast;
 mod stable_write;
 mod state_io;
 mod worker;
@@ -35,12 +36,107 @@ use std::{
 
 #[derive(Default)]
 struct Admission {
-    paused: bool,
-    active: usize,
+    paused: AtomicBool,
+    active: AtomicUsize,
+    quiesce: Mutex<()>,
+    quiescent: Condvar,
 }
+
+impl Admission {
+    fn enter(&self) -> bool {
+        if self.paused.load(Ordering::Acquire) {
+            return false;
+        }
+        // SeqCst pairs with freeze()'s store(paused=true) + load(active) to prevent StoreLoad reordering.
+        self.active.fetch_add(1, Ordering::SeqCst);
+        if self.paused.load(Ordering::SeqCst) {
+            self.leave();
+            return false;
+        }
+        true
+    }
+
+    fn leave(&self) {
+        // SeqCst ensures freeze() either sees active == 0 or we observe paused == true.
+        let previous = self.active.fetch_sub(1, Ordering::SeqCst);
+        if previous == 1 && self.paused.load(Ordering::SeqCst) {
+            let _guard = self.quiesce.lock_or_recover();
+            self.quiescent.notify_all();
+        }
+    }
+
+    fn freeze(&self, deadline: Instant) -> io::Result<()> {
+        let mut guard = self
+            .quiesce
+            .lock()
+            .map_err(|_| io::Error::other("NFS admission poisoned"))?;
+        self.paused.store(true, Ordering::SeqCst);
+        while self.active.load(Ordering::SeqCst) != 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "NFS commands did not drain",
+                ));
+            }
+            let (next, wait) = self
+                .quiescent
+                .wait_timeout(guard, remaining)
+                .map_err(|_| io::Error::other("NFS admission poisoned"))?;
+            guard = next;
+            if wait.timed_out() && self.active.load(Ordering::SeqCst) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "NFS commands did not drain",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn lock(&self) -> io::Result<AdmissionGuard<'_>> {
+        let paused = self.paused.load(Ordering::SeqCst);
+        Ok(AdmissionGuard {
+            admission: self,
+            initial_paused: paused,
+            paused,
+            active: self.active.load(Ordering::SeqCst),
+        })
+    }
+}
+
+#[cfg(test)]
+struct AdmissionGuard<'a> {
+    admission: &'a Admission,
+    initial_paused: bool,
+    pub(super) paused: bool,
+    pub(super) active: usize,
+}
+
+#[cfg(test)]
+impl Drop for AdmissionGuard<'_> {
+    fn drop(&mut self) {
+        if self.paused != self.initial_paused {
+            self.admission.paused.store(self.paused, Ordering::SeqCst);
+        }
+    }
+}
+
 struct Shared {
     fs: Arc<dyn FileSystem>,
     config: Config,
+    handle_secret: [u8; 32],
+    grace_cleared: AtomicBool,
+    fenced: AtomicBool,
     state: Mutex<State>,
     stop: AtomicBool,
     active: AtomicUsize,
@@ -48,8 +144,7 @@ struct Shared {
     connections: Mutex<BTreeMap<u64, TcpStream>>,
     replays: replay::Cache,
     stable_writes: stable_write::Inodes,
-    admission: Mutex<Admission>,
-    quiescent: Condvar,
+    admission: Admission,
     administration: Mutex<()>,
     pairs: pair::Counters,
     batches: batch::Counters,
@@ -58,15 +153,16 @@ struct Shared {
 struct Request<'a>(&'a Shared);
 impl Shared {
     fn enter(&self) -> io::Result<Option<Request<'_>>> {
-        let mut admission = self
-            .admission
-            .lock()
-            .map_err(|_| io::Error::other("NFS admission poisoned"))?;
-        if admission.paused {
-            return Ok(None);
+        Ok(self.admission.enter().then(|| Request(self)))
+    }
+
+    fn sync_state_flags(&self, state: &State) {
+        if state.ensure_serving().is_err() {
+            self.fenced.store(true, Ordering::Release);
         }
-        admission.active += 1;
-        Ok(Some(Request(self)))
+        if !state.grace() && !self.grace_cleared.load(Ordering::Relaxed) {
+            self.grace_cleared.store(true, Ordering::Release);
+        }
     }
 
     fn extra_record_credits(&self, count: usize) -> Option<Option<contracts::admission::Credit>> {
@@ -89,12 +185,7 @@ impl Shared {
 }
 impl Drop for Request<'_> {
     fn drop(&mut self) {
-        let mut admission = self.0.admission.lock_or_recover();
-        admission.active -= 1;
-        // Freeze waits only for the last admitted compound after pausing, under this mutex.
-        if admission.paused && admission.active == 0 {
-            self.0.quiescent.notify_all();
-        }
+        self.0.admission.leave();
     }
 }
 impl Drop for Shared {
@@ -184,11 +275,16 @@ impl Server {
             (state, ReplayLog::new(config.max_replay_bytes))
         };
         let replays = replay::Cache::new(replays);
+        let handle_secret = state.secret;
+        let grace_cleared = AtomicBool::new(!state.grace());
         Ok(Self {
             listener,
             shared: Arc::new(Shared {
                 fs: filesystem,
                 config,
+                handle_secret,
+                grace_cleared,
+                fenced: AtomicBool::new(false),
                 state: Mutex::new(state),
                 stop: AtomicBool::new(false),
                 active: AtomicUsize::new(0),
@@ -196,8 +292,7 @@ impl Server {
                 connections: Mutex::new(BTreeMap::new()),
                 replays,
                 stable_writes: stable_write::Inodes::default(),
-                admission: Mutex::new(Admission::default()),
-                quiescent: Condvar::new(),
+                admission: Admission::default(),
                 administration: Mutex::new(()),
                 pairs: pair::Counters::default(),
                 batches: batch::Counters::default(),
@@ -228,9 +323,12 @@ impl Server {
             if maintenance.elapsed() >= Duration::from_secs(1) {
                 if let Some(_request) = self.shared.enter()?
                     && let Ok(mut state) = self.shared.state.try_lock()
-                    && state.ensure_serving().is_ok()
                 {
-                    let _ = state.expire_if_due(self.shared.fs.as_ref());
+                    self.shared.sync_state_flags(&state);
+                    if state.ensure_serving().is_ok() {
+                        let _ = state.expire_if_due(self.shared.fs.as_ref());
+                        self.shared.sync_state_flags(&state);
+                    }
                 }
                 maintenance = Instant::now();
             }
@@ -317,34 +415,7 @@ impl RunningServer {
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "handoff timeout overflow")
         })?;
-        let mut gate = self
-            .shared
-            .admission
-            .lock()
-            .map_err(|_| io::Error::other("NFS admission poisoned"))?;
-        gate.paused = true;
-        while gate.active != 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "NFS commands did not drain",
-                ));
-            }
-            let (next, wait) = self
-                .shared
-                .quiescent
-                .wait_timeout(gate, remaining)
-                .map_err(|_| io::Error::other("NFS admission poisoned"))?;
-            gate = next;
-            if wait.timed_out() && gate.active != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "NFS commands did not drain",
-                ));
-            }
-        }
-        drop(gate);
+        self.shared.admission.freeze(deadline)?;
         let mut state = self
             .shared
             .state
@@ -376,15 +447,11 @@ impl RunningServer {
             .lock()
             .map_err(|_| io::Error::other("NFS state poisoned"))?;
         state.cancel_handoff().map_err(io::Error::other)?;
-        self.shared
-            .admission
-            .lock()
-            .map_err(|_| io::Error::other("NFS admission poisoned"))?
-            .paused = false;
+        self.shared.admission.resume();
         Ok(())
     }
     pub fn is_paused(&self) -> bool {
-        self.shared.admission.lock_or_recover().paused
+        self.shared.admission.is_paused()
     }
     pub fn shutdown(mut self) -> io::Result<()> {
         self.stop();
@@ -426,5 +493,71 @@ fn persistence(
     } else {
         crate::state::persistence::Persistence::files(&config.state_directory)
             .map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pair::tests::Fixture;
+    use std::{
+        sync::{Arc, Barrier, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn atomic_admission_freeze_drains_inflight_and_blocks_entrants_until_resume() {
+        let fixture = Fixture::new(true);
+        let running = fixture.server.start().unwrap();
+        let shared = running.shared.clone();
+
+        let entered = Arc::new(Barrier::new(5));
+        let release = Arc::new(Barrier::new(5));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let shared = shared.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            workers.push(thread::spawn(move || {
+                let request = shared.enter().unwrap().unwrap();
+                entered.wait();
+                release.wait();
+                drop(request);
+            }));
+        }
+        entered.wait();
+        assert_eq!(shared.admission.lock().unwrap().active, 4);
+
+        let err = running.freeze(Duration::from_millis(15)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(running.is_paused());
+        assert!(shared.enter().unwrap().is_none());
+        assert_eq!(shared.admission.lock().unwrap().active, 4);
+
+        let (tx, rx) = mpsc::channel();
+        let freezer = thread::spawn({
+            let shared = shared.clone();
+            move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                tx.send(shared.admission.freeze(deadline)).unwrap();
+            }
+        });
+        release.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        freezer.join().unwrap();
+        assert_eq!(shared.admission.lock().unwrap().active, 0);
+        assert!(shared.enter().unwrap().is_none());
+
+        let token = running.freeze(Duration::from_secs(2)).unwrap();
+        assert!(running.export_handoff(&token).is_ok());
+        running.resume().unwrap();
+        assert!(!running.is_paused());
+        let admitted = shared.enter().unwrap();
+        assert!(admitted.is_some());
+        drop(admitted);
+        running.shutdown().unwrap();
     }
 }
