@@ -1,6 +1,7 @@
 use super::{
     AUDIT_LOG, CA_ROOT_KEY, CA_STATE, ISSUED_CERTS, JOIN_TOKENS, MAX_RECORDS,
-    commands::{ApplyOutcome, RaftMeta, RejectedKind},
+    apply_autopilot::apply_gc_expired_state,
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     decode_guard, encode,
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
 };
@@ -245,4 +246,37 @@ fn record_issued_cert_in_tx(
         },
         delta,
     ))
+}
+
+pub(super) fn apply_pki_command(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: ControllerCommand,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    match cmd {
+        ControllerCommand::InitCa { root } => apply_init_ca(tx, meta, root),
+        ControllerCommand::IssueJoinToken { record, audit } => {
+            apply_issue_join_token(tx, meta, record, audit)
+        }
+        ControllerCommand::RevokeJoinToken { token_id, audit } => {
+            apply_revoke_join_token(tx, meta, token_id, audit)
+        }
+        ControllerCommand::EnrollCert {
+            token_id,
+            now_ms,
+            cert_record,
+            audit,
+        } => apply_enroll_cert(tx, meta, token_id, now_ms, cert_record, audit),
+        ControllerCommand::RenewCert { cert_record, audit } => {
+            apply_renew_cert(tx, meta, cert_record, audit)
+        }
+        ControllerCommand::GcExpiredState { now_ms } => apply_gc_expired_state(tx, meta, now_ms),
+        _ => Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: "unexpected non-pki command".into(),
+            },
+            SnapshotDelta::default(),
+        )),
+    }
 }

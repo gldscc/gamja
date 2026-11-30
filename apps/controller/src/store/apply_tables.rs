@@ -1,6 +1,6 @@
 use super::{
     AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES, REPLICA_GROUPS, TABLE_CATALOG,
-    commands::{ApplyOutcome, RaftMeta, RejectedKind},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     decode_guard, encode,
     snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
@@ -332,5 +332,42 @@ fn invalid_arg(message: impl Into<String>) -> ApplyOutcome {
     ApplyOutcome::Rejected {
         kind: RejectedKind::InvalidArgument,
         message: message.into(),
+    }
+}
+
+pub(super) fn apply_tables_command(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: ControllerCommand,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    match cmd {
+        ControllerCommand::CreateTable {
+            schema,
+            directory,
+            replica_groups,
+            audit,
+        } => apply_create_table(tx, meta, *schema, directory, replica_groups, audit),
+        ControllerCommand::DeleteTable { table_name, audit } => {
+            apply_delete_table(tx, meta, table_name, audit)
+        }
+        ControllerCommand::FlipPartitionDirectory {
+            table_id,
+            expected_epoch,
+            directory,
+            replica_groups,
+            audit,
+        } => apply_flip_partition_directory(
+            tx,
+            meta,
+            table_id,
+            expected_epoch,
+            directory,
+            replica_groups,
+            audit,
+        ),
+        _ => Ok((
+            invalid_arg("unexpected non-tables command"),
+            SnapshotDelta::default(),
+        )),
     }
 }

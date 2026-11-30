@@ -1,15 +1,13 @@
 use super::{
     AUDIT_LOG, OPS_STATE,
     apply_ops::append_outbox_event_in_tx,
-    commands::{ApplyOutcome, RaftMeta, RejectedKind},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind, validate_autorag_id},
     decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use contracts::{
-    auto_rag::{
-        AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, CreateAutoRagPolicyReq, MAX_AUTO_RAG_ID_BYTES,
-    },
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, CreateAutoRagPolicyReq},
     events::{CloudEvent, EventSeverity},
 };
 use model::Result;
@@ -53,17 +51,7 @@ fn rejected(kind: RejectedKind, message: impl Into<String>) -> (ApplyOutcome, Sn
 }
 
 fn validate_policy_id_arg(policy_id: &str) -> std::result::Result<(), &'static str> {
-    if policy_id.is_empty()
-        || policy_id.len() > MAX_AUTO_RAG_ID_BYTES
-        || policy_id == "."
-        || policy_id == ".."
-        || !policy_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err("invalid Auto-RAG policy_id");
-    }
-    Ok(())
+    validate_autorag_id(policy_id)
 }
 
 pub(super) fn apply_upsert_autorag_policy(
@@ -411,4 +399,35 @@ pub(super) fn apply_replay_autorag_dlq(
         },
         delta,
     ))
+}
+
+pub(super) fn apply_autorag_command(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: ControllerCommand,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    match cmd {
+        ControllerCommand::UpsertAutoRagPolicy { req, now_ms, audit } => {
+            apply_upsert_autorag_policy(tx, meta, req, now_ms, audit)
+        }
+        ControllerCommand::DeleteAutoRagPolicy { policy_id, audit } => {
+            apply_delete_autorag_policy(tx, meta, policy_id, audit)
+        }
+        ControllerCommand::RecordAutoRagStatus {
+            stats,
+            upsert_dlq,
+            audit,
+        } => apply_record_autorag_status(tx, meta, stats, upsert_dlq, audit),
+        ControllerCommand::ReplayAutoRagDlq {
+            policy_id,
+            entry_id,
+            limit,
+            now_ms,
+            audit,
+        } => apply_replay_autorag_dlq(tx, meta, policy_id, entry_id, limit, now_ms, audit),
+        _ => Ok(rejected(
+            RejectedKind::InvalidArgument,
+            "unexpected non-autorag command",
+        )),
+    }
 }

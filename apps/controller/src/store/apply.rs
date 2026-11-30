@@ -2,31 +2,19 @@ use super::{
     COMMAND_MUTATION_TAG, StoreInner,
     apply_agents::{apply_commit_failover_update, apply_upsert_agent},
     apply_autopilot::{
-        apply_admin_audit_and_state, apply_advance_cluster_epoch, apply_gc_expired_state,
-        apply_record_promotion_audit, apply_set_agents_state, apply_upsert_placement_policy,
+        apply_admin_audit_and_state, apply_advance_cluster_epoch, apply_record_promotion_audit,
+        apply_set_agents_state, apply_upsert_placement_policy,
     },
-    apply_autorag::{
-        apply_delete_autorag_policy, apply_record_autorag_status, apply_replay_autorag_dlq,
-        apply_upsert_autorag_policy,
-    },
-    apply_branches::{apply_create_branch, apply_delete_branch, apply_merge_branch},
+    apply_autorag::apply_autorag_command,
+    apply_branches::apply_branches_command,
     apply_cluster::{apply_create_placement, apply_register_owner, apply_upsert_replica_group},
-    apply_ops::{
-        apply_delete_hook, apply_record_outbox_event, apply_remove_hook_dlq,
-        apply_rotate_scim_token, apply_set_rebalance_throttle, apply_set_scrub_iops,
-        apply_update_feature_gate, apply_upsert_external_auth, apply_upsert_hook,
-        apply_upsert_hook_dlq, apply_upsert_ilm_policy, apply_upsert_snapshot_schedule,
-        apply_upsert_tenant_quota,
-    },
-    apply_pki::{
-        apply_enroll_cert, apply_init_ca, apply_issue_join_token, apply_renew_cert,
-        apply_revoke_join_token,
-    },
-    apply_projections::{apply_create_projection, apply_delete_projection},
+    apply_ops::apply_ops_command,
+    apply_pki::apply_pki_command,
+    apply_projections::apply_projections_command,
     apply_shield::apply_shield_command,
-    apply_tables::{apply_create_table, apply_delete_table, apply_flip_partition_directory},
+    apply_tables::apply_tables_command,
     catchup::batch_entry_term,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
+    commands::{ApplyOutcome, CommandDomain, ControllerCommand, RaftMeta, RejectedKind},
     save_raft_meta,
     snapshot::{ControllerReadSnapshot, SnapshotDelta},
 };
@@ -91,6 +79,34 @@ fn apply_command_in_tx(
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    // Batch sub-commands carry independent outcomes, so validate only leaf commands upfront.
+    if !matches!(cmd, ControllerCommand::Batch { .. })
+        && let Err((kind, message)) = cmd.validate_payload()
+    {
+        return Ok((
+            ApplyOutcome::Rejected { kind, message },
+            SnapshotDelta::default(),
+        ));
+    }
+
+    match cmd.domain() {
+        CommandDomain::Control => apply_control_command(tx, meta, cmd),
+        CommandDomain::Pki => apply_pki_command(tx, meta, cmd),
+        CommandDomain::Topology => apply_topology_command(tx, meta, cmd),
+        CommandDomain::Tables => apply_tables_command(tx, meta, cmd),
+        CommandDomain::Ops => apply_ops_command(tx, meta, cmd),
+        CommandDomain::Branches => apply_branches_command(tx, meta, cmd),
+        CommandDomain::Projections => apply_projections_command(tx, meta, cmd),
+        CommandDomain::AutoRag => apply_autorag_command(tx, meta, cmd),
+        CommandDomain::Shield => apply_shield_command(tx, meta, cmd),
+    }
+}
+
+fn apply_control_command(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: ControllerCommand,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
     match cmd {
         ControllerCommand::Noop => Ok((
             ApplyOutcome::Ok {
@@ -99,22 +115,32 @@ fn apply_command_in_tx(
             },
             SnapshotDelta::default(),
         )),
-        ControllerCommand::InitCa { root } => apply_init_ca(tx, meta, root),
-        ControllerCommand::IssueJoinToken { record, audit } => {
-            apply_issue_join_token(tx, meta, record, audit)
+        ControllerCommand::Batch { commands: cmds } => {
+            let mut outcomes = Vec::with_capacity(cmds.len());
+            let mut combined_delta = SnapshotDelta::default();
+            for sub in cmds {
+                let (outcome, sub_delta) = apply_command_in_tx(tx, meta, sub)?;
+                outcomes.push(outcome);
+                combined_delta.merge(sub_delta);
+            }
+            Ok((ApplyOutcome::Batch(outcomes), combined_delta))
         }
-        ControllerCommand::RevokeJoinToken { token_id, audit } => {
-            apply_revoke_join_token(tx, meta, token_id, audit)
-        }
-        ControllerCommand::EnrollCert {
-            token_id,
-            now_ms,
-            cert_record,
-            audit,
-        } => apply_enroll_cert(tx, meta, token_id, now_ms, cert_record, audit),
-        ControllerCommand::RenewCert { cert_record, audit } => {
-            apply_renew_cert(tx, meta, cert_record, audit)
-        }
+        _ => Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: "unexpected non-control command".into(),
+            },
+            SnapshotDelta::default(),
+        )),
+    }
+}
+
+fn apply_topology_command(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: ControllerCommand,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    match cmd {
         ControllerCommand::UpsertAgent { record } => apply_upsert_agent(tx, meta, record),
         ControllerCommand::UpsertReplicaGroup { record } => {
             apply_upsert_replica_group(tx, meta, record)
@@ -135,40 +161,6 @@ fn apply_command_in_tx(
             agent_updates,
             audit,
         } => apply_commit_failover_update(tx, meta, group_update, agent_updates, audit),
-        ControllerCommand::CreateTable {
-            schema,
-            directory,
-            replica_groups,
-            audit,
-        } => apply_create_table(tx, meta, *schema, directory, replica_groups, audit),
-        ControllerCommand::DeleteTable { table_name, audit } => {
-            apply_delete_table(tx, meta, table_name, audit)
-        }
-        ControllerCommand::FlipPartitionDirectory {
-            table_id,
-            expected_epoch,
-            directory,
-            replica_groups,
-            audit,
-        } => apply_flip_partition_directory(
-            tx,
-            meta,
-            table_id,
-            expected_epoch,
-            directory,
-            replica_groups,
-            audit,
-        ),
-        ControllerCommand::Batch { commands: cmds } => {
-            let mut outcomes = Vec::with_capacity(cmds.len());
-            let mut combined_delta = SnapshotDelta::default();
-            for sub in cmds {
-                let (outcome, sub_delta) = apply_command_in_tx(tx, meta, sub)?;
-                outcomes.push(outcome);
-                combined_delta.merge(sub_delta);
-            }
-            Ok((ApplyOutcome::Batch(outcomes), combined_delta))
-        }
         ControllerCommand::AdvanceClusterEpoch {
             failed_agents,
             reason,
@@ -188,80 +180,12 @@ fn apply_command_in_tx(
         ControllerCommand::SetAgentsState { updates, audit } => {
             apply_set_agents_state(tx, meta, updates, audit)
         }
-        ControllerCommand::GcExpiredState { now_ms } => apply_gc_expired_state(tx, meta, now_ms),
-        ControllerCommand::RecordOutboxEvent {
-            event,
-            created_at_ms,
-        } => apply_record_outbox_event(tx, meta, event, created_at_ms),
-        ControllerCommand::UpsertHook { hook, audit } => apply_upsert_hook(tx, meta, hook, audit),
-        ControllerCommand::DeleteHook { hook_id, audit } => {
-            apply_delete_hook(tx, meta, hook_id, audit)
-        }
-        ControllerCommand::UpsertHookDlq { entry } => apply_upsert_hook_dlq(tx, meta, entry),
-        ControllerCommand::RemoveHookDlq { entry_id } => apply_remove_hook_dlq(tx, meta, entry_id),
-        ControllerCommand::UpsertTenantQuota { quota, audit } => {
-            apply_upsert_tenant_quota(tx, meta, quota, audit)
-        }
-        ControllerCommand::UpsertIlmPolicy { policy, audit } => {
-            apply_upsert_ilm_policy(tx, meta, policy, audit)
-        }
-        ControllerCommand::UpsertSnapshotSchedule { schedule, audit } => {
-            apply_upsert_snapshot_schedule(tx, meta, schedule, audit)
-        }
-        ControllerCommand::UpdateFeatureGate { gate, audit } => {
-            apply_update_feature_gate(tx, meta, gate, audit)
-        }
-        ControllerCommand::UpsertExternalAuth { config, audit } => {
-            apply_upsert_external_auth(tx, meta, config, audit)
-        }
-        ControllerCommand::RotateScimToken {
-            token_hash,
-            token_masked,
-            updated_at_ms,
-            audit,
-        } => apply_rotate_scim_token(tx, meta, token_hash, token_masked, updated_at_ms, audit),
-        ControllerCommand::CreateBranch { req, now_ms, audit } => {
-            apply_create_branch(tx, meta, req, now_ms, audit)
-        }
-        ControllerCommand::MergeBranch { req, now_ms, audit } => {
-            apply_merge_branch(tx, meta, req, now_ms, audit)
-        }
-        ControllerCommand::DeleteBranch { req, audit } => apply_delete_branch(tx, meta, req, audit),
-        ControllerCommand::CreateProjection { req, now_ms, audit } => {
-            apply_create_projection(tx, meta, req, now_ms, audit)
-        }
-        ControllerCommand::DeleteProjection { req, audit } => {
-            apply_delete_projection(tx, meta, req, audit)
-        }
-        ControllerCommand::UpsertAutoRagPolicy { req, now_ms, audit } => {
-            apply_upsert_autorag_policy(tx, meta, req, now_ms, audit)
-        }
-        ControllerCommand::DeleteAutoRagPolicy { policy_id, audit } => {
-            apply_delete_autorag_policy(tx, meta, policy_id, audit)
-        }
-        ControllerCommand::RecordAutoRagStatus {
-            stats,
-            upsert_dlq,
-            audit,
-        } => apply_record_autorag_status(tx, meta, stats, upsert_dlq, audit),
-        ControllerCommand::ReplayAutoRagDlq {
-            policy_id,
-            entry_id,
-            limit,
-            now_ms,
-            audit,
-        } => apply_replay_autorag_dlq(tx, meta, policy_id, entry_id, limit, now_ms, audit),
-        cmd @ (ControllerCommand::UpsertShieldPolicy { .. }
-        | ControllerCommand::SealWormSnapshot { .. }
-        | ControllerCommand::DeleteWormSnapshot { .. }
-        | ControllerCommand::RestoreWormSnapshot { .. }
-        | ControllerCommand::QuarantinePrincipal { .. }
-        | ControllerCommand::UnquarantinePrincipal { .. }) => apply_shield_command(tx, meta, cmd),
-        ControllerCommand::SetScrubIops { config, audit } => {
-            apply_set_scrub_iops(tx, meta, config, audit)
-        }
-        ControllerCommand::SetRebalanceThrottle { config, audit } => {
-            apply_set_rebalance_throttle(tx, meta, config, audit)
-        }
+        _ => Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: "unexpected non-topology command".into(),
+            },
+            SnapshotDelta::default(),
+        )),
     }
 }
