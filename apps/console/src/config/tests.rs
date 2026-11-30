@@ -59,3 +59,46 @@ fn parses_and_validates_standalone_autopilot_proxy_config() {
         assert!(bad.validate().is_err(), "expected invalid URL: {bad_url}");
     }
 }
+
+#[test]
+fn parses_and_validates_workload_oidc_issuers_from_toml() {
+    let toml_cfg = r#"
+allow_insecure_loopback = true
+public_origin = "http://127.0.0.1:8080"
+
+[[auth.workload_oidc_issuers]]
+name = "k8s-prod"
+issuer_url = "https://kubernetes.default.svc.cluster.local"
+audiences = ["gamja-sts"]
+allowed_algorithms = ["RS256", "ES256", "EdDSA"]
+jwks_uri_override = "https://10.96.0.1:443/openid/v1/jwks"
+enabled = true
+"#;
+    let cfg: ConsoleConfig = toml::from_str(toml_cfg).unwrap();
+    assert_eq!(cfg.auth.workload_oidc_issuers.len(), 1);
+    assert_eq!(cfg.auth.workload_oidc_issuers[0].name, "k8s-prod");
+    let auth_cfg = cfg.build_auth_config().unwrap();
+    assert_eq!(auth_cfg.workload_oidc.len(), 1);
+    assert_eq!(
+        auth_cfg.workload_oidc[0].audiences,
+        vec!["gamja-sts".to_owned()]
+    );
+    assert_eq!(
+        auth_cfg.workload_oidc[0].jwks_uri_override.as_deref(),
+        Some("https://10.96.0.1:443/openid/v1/jwks")
+    );
+
+    let bad_toml = r#"
+allow_insecure_loopback = false
+public_origin = "https://console.example.com"
+trusted_proxy_cidrs = ["10.0.0.0/8"]
+
+[[auth.workload_oidc_issuers]]
+name = "insecure-k8s"
+issuer_url = "http://kubernetes.default.svc.cluster.local"
+audiences = ["gamja-sts"]
+enabled = true
+"#;
+    let bad_cfg: ConsoleConfig = toml::from_str(bad_toml).unwrap();
+    assert!(bad_cfg.validate().is_err());
+}

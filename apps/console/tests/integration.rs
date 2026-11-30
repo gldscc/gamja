@@ -2743,45 +2743,100 @@ mod rs256_test_helper {
         rem[32] = rem[32].wrapping_sub(borrow as u64);
     }
 
-    fn mul_mod(a: &[u64; 32], b: &[u64; 32], m: &[u64; 32]) -> [u64; 32] {
-        let mut prod = [0u64; 64];
-        for i in 0..32 {
-            let mut carry = 0u128;
+    fn mont_mul(a: &[u64; 32], b: &[u64; 32], m: &[u64; 32], n0_inv: u64) -> [u64; 32] {
+        let mut t = [0u64; 34];
+        for &ai in a {
+            let mut c = 0u128;
             for j in 0..32 {
-                let cur = u128::from(a[i]) * u128::from(b[j]) + u128::from(prod[i + j]) + carry;
-                prod[i + j] = cur as u64;
-                carry = cur >> 64;
+                let sum = u128::from(t[j]) + u128::from(ai) * u128::from(b[j]) + c;
+                t[j] = sum as u64;
+                c = sum >> 64;
             }
-            prod[i + 32] = carry as u64;
+            let sum = u128::from(t[32]) + c;
+            t[32] = sum as u64;
+            t[33] = (sum >> 64) as u64;
+
+            let k = t[0].wrapping_mul(n0_inv);
+            let mut c = (u128::from(t[0]) + u128::from(k) * u128::from(m[0])) >> 64;
+            for j in 1..32 {
+                let sum = u128::from(t[j]) + u128::from(k) * u128::from(m[j]) + c;
+                t[j - 1] = sum as u64;
+                c = sum >> 64;
+            }
+            let sum = u128::from(t[32]) + c;
+            t[31] = sum as u64;
+            t[32] = t[33] + (sum >> 64) as u64;
+            t[33] = 0;
         }
-        let mut rem = [0u64; 33];
-        for bit in (0..4096).rev() {
-            let mut carry = (prod[bit / 64] >> (bit % 64)) & 1;
-            for r in &mut rem {
-                let next = (*r >> 63) & 1;
-                *r = (*r << 1) | carry;
-                carry = next;
-            }
-            if cmp_mod(&rem, m) != Ordering::Less {
-                sub_mod_in_place(&mut rem, m);
-            }
+        let mut rem: [u64; 33] = t[..33].try_into().unwrap();
+        if cmp_mod(&rem, m) != Ordering::Less {
+            sub_mod_in_place(&mut rem, m);
         }
         rem[..32].try_into().unwrap()
     }
 
-    fn pow_mod(base: &[u64; 32], exp: &[u64; 32], m: &[u64; 32]) -> [u64; 32] {
-        let mut acc = [0u64; 32];
-        acc[0] = 1;
-        let mut cur = *base;
-        for limb in exp {
+    struct RsaParams {
+        n: [u64; 32],
+        d: [u64; 32],
+        r_mod_n: [u64; 32],
+        r2_mod_n: [u64; 32],
+        n0_inv: u64,
+    }
+
+    fn rsa_params() -> &'static RsaParams {
+        static PARAMS: std::sync::OnceLock<RsaParams> = std::sync::OnceLock::new();
+        PARAMS.get_or_init(|| {
+            let n = from_hex_2048(N_HEX);
+            let d = from_hex_2048(D_HEX);
+            let mut inv = 1u64;
+            for _ in 0..6 {
+                inv = inv.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(inv)));
+            }
+            let n0_inv = inv.wrapping_neg();
+
+            let mut rem = [0u64; 33];
+            rem[0] = 1;
+            let mut r_mod_n = [0u64; 32];
+            for step in 0..4096 {
+                let mut carry = 0u64;
+                for r in &mut rem {
+                    let next = (*r >> 63) & 1;
+                    *r = (*r << 1) | carry;
+                    carry = next;
+                }
+                if cmp_mod(&rem, &n) != Ordering::Less {
+                    sub_mod_in_place(&mut rem, &n);
+                }
+                if step == 2047 {
+                    r_mod_n.copy_from_slice(&rem[..32]);
+                }
+            }
+            let r2_mod_n: [u64; 32] = rem[..32].try_into().unwrap();
+            RsaParams {
+                n,
+                d,
+                r_mod_n,
+                r2_mod_n,
+                n0_inv,
+            }
+        })
+    }
+
+    fn pow_mod_rsa(base: &[u64; 32]) -> [u64; 32] {
+        let p = rsa_params();
+        let mut acc = p.r_mod_n;
+        let mut cur = mont_mul(base, &p.r2_mod_n, &p.n, p.n0_inv);
+        for limb in &p.d {
             for bit in 0..64 {
                 if (limb >> bit) & 1 == 1 {
-                    acc = mul_mod(&acc, &cur, m);
+                    acc = mont_mul(&acc, &cur, &p.n, p.n0_inv);
                 }
-                cur = mul_mod(&cur, &cur, m);
+                cur = mont_mul(&cur, &cur, &p.n, p.n0_inv);
             }
         }
-        acc
+        let mut one = [0u64; 32];
+        one[0] = 1;
+        mont_mul(&acc, &one, &p.n, p.n0_inv)
     }
 
     pub fn sign_rs256_jwt(claims: &serde_json::Value, kid: &str) -> String {
@@ -2804,9 +2859,7 @@ mod rs256_test_helper {
         em[t_start..t_start + DIGEST_INFO_PREFIX.len()].copy_from_slice(&DIGEST_INFO_PREFIX);
         em[t_start + DIGEST_INFO_PREFIX.len()..].copy_from_slice(&digest);
 
-        let n = from_hex_2048(N_HEX);
-        let d = from_hex_2048(D_HEX);
-        let sig_limbs = pow_mod(&from_be_2048(&em), &d, &n);
+        let sig_limbs = pow_mod_rsa(&from_be_2048(&em));
         let sig = to_be_2048(&sig_limbs);
         format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig))
     }
@@ -4525,7 +4578,11 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
                             admin_claim: up.oidc.admin_claim.clone(),
                             admin_value: up.oidc.admin_value.clone(),
                         },
-                        workload_oidc_issuers: Vec::new(),
+                        workload_oidc_issuers: up
+                            .workload_oidc_issuers
+                            .iter()
+                            .map(contracts::ops::WorkloadOidcIssuerConfig::normalized)
+                            .collect(),
                         updated_at_ms: 1_700_000_000_000,
                         ..Default::default()
                     };
@@ -6352,6 +6409,494 @@ p, role:team-b, tables, *, team_b_*, allow
     assert_eq!(unblocked_sts.status(), 200);
 
     idp_handle.abort();
+    node.shutdown().await?;
+    agent_srv.shutdown()?;
+    ctrl_srv.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn console_workload_oidc_k8s_sa_irsa_and_managed_service_account_e2e() -> Result<()> {
+    use bytes::Bytes;
+    use contracts::controller::{
+        AgentRecord, DiscoverReply, DiscoverRequest, PeerRole, ReplicaGroupRecord,
+    };
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole};
+    use http_body_util::Full;
+    use hyper::{Response, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::net::IpAddr;
+    use transport::{
+        ControllerHandler, ControllerHttpResponse,
+        pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, unix_now_secs},
+        start_controller_tls, start_multiplex_tls,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ca_mat, ca) = CaAuthority::generate("irsa-ca", unix_now_secs())?;
+    let ca_pem = ca_mat.cert_pem.into_bytes();
+    let mut serial = 200u64;
+    let mut sign_leaf = |role: PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = generate_keypair_and_pop(|_| b"irsa-pop".to_vec())?;
+        serial += 1;
+        let dns = ["localhost".to_owned()];
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let signed = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: unix_now_secs(),
+            ttl_secs: 3600,
+        })?;
+        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    };
+    let (ctrl_cert, ctrl_key) = sign_leaf(PeerRole::Controller, "ctrl-irsa")?;
+    let (agent_cert, agent_key) = sign_leaf(PeerRole::Agent, "agent-irsa")?;
+    let (console_cert, console_key) = sign_leaf(PeerRole::Console, "console-irsa")?;
+    let pki_dir = dir.path().join("pki");
+    std::fs::create_dir_all(&pki_dir)?;
+    std::fs::write(pki_dir.join("ca.crt"), &ca_pem)?;
+    std::fs::write(pki_dir.join("tls.crt"), &console_cert)?;
+    std::fs::write(pki_dir.join("tls.key"), &console_key)?;
+
+    let mut agent_cfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
+    agent_cfg.allow_console_admin = true;
+    let agent_services = MultiplexServices::default()
+        .with_objects(ObjectServices::scoped().with_scope("user", Arc::new(MemObjects::default())))
+        .with_state(
+            StateServices::new()
+                .with_namespace("identity", Arc::new(MemState::default()))
+                .with_namespace("web-multipart", Arc::new(MemState::default())),
+        )
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
+        .with_agent_admin(Arc::new(MockAgent::new("127.0.0.1:7000".into())));
+    let agent_srv =
+        start_multiplex_tls(agent_cfg, agent_services, &agent_cert, &agent_key, &ca_pem)?;
+    let agent_addr = agent_srv.address();
+
+    let auth_cfg_store = Arc::new(Mutex::new(contracts::ops::ExternalAuthConfig::default()));
+    let auth_c = auth_cfg_store.clone();
+    let rep1 = ReplicaId([2; 16]);
+    let group1 = ReplicaGroupId([2; 16]);
+    let agents_list = vec![AgentRecord {
+        replica_id: rep1,
+        pool_id: "pool-irsa".into(),
+        node_id: "agent-irsa".into(),
+        rack: "rack-1".into(),
+        rpc_addr: agent_addr.to_string(),
+        metrics_addr: None,
+        role: ReplicaRole::Primary,
+        node_state: contracts::agent::NodeState::Active,
+        last_heartbeat_ms: 1,
+        last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: Default::default(),
+        primary_affinity: None,
+    }];
+    let groups_list = vec![ReplicaGroupRecord {
+        group_id: group1,
+        leader_replica: rep1,
+        term: AuthorityTerm(1),
+        members: vec![rep1],
+        erasure: None,
+        last_promotion_ms: 1,
+        sub_quorum_fail_closed: false,
+    }];
+
+    let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        let agents = agents_list.clone();
+        let groups = groups_list.clone();
+        let auth_cfg = auth_c.clone();
+        Box::pin(async move {
+            match req.path.as_str() {
+                "/v1/ctrl/discover" => {
+                    let _parsed: DiscoverRequest = serde_json::from_slice(&req.body).unwrap();
+                    ControllerHttpResponse::json(
+                        200,
+                        serde_json::to_vec(&DiscoverReply {
+                            revision: 1,
+                            leader_id: rep1,
+                            leader_addr: "https://127.0.0.1:7443".into(),
+                            controller_seeds: vec![],
+                            agents,
+                            replica_groups: groups,
+                        })
+                        .unwrap(),
+                    )
+                }
+                "/v1/ctrl/cluster/snapshot" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&contracts::controller::ClusterSnapshot {
+                        cluster_id: "irsa-cluster".into(),
+                        revision: 1,
+                        term: AuthorityTerm(1),
+                        committed_order: 1,
+                        applied_order: 1,
+                        leader_id: rep1,
+                        leader_addr: "https://127.0.0.1:7443".into(),
+                        quorum_size: 1,
+                        controllers: Vec::new(),
+                        agents,
+                        replica_groups: groups,
+                        ca_sha256_pin: [0u8; 32],
+                        active_join_tokens: 0,
+                        issued_certs_count: 3,
+                        audit_head_seq: 1,
+                        audit_head_hash: [0u8; 32],
+                        captured_at_ms: 1_700_000_000_000,
+                    })
+                    .unwrap(),
+                ),
+                "/v1/ctrl/ops/auth/get" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&*auth_cfg.lock().unwrap()).unwrap(),
+                ),
+                "/v1/ctrl/ops/auth/upsert" => {
+                    let up: contracts::ops::ExternalAuthUpsertReq =
+                        serde_json::from_slice(&req.body).unwrap();
+                    let cfg = contracts::ops::ExternalAuthConfig {
+                        oidc: contracts::ops::OidcExternalAuthConfig {
+                            enabled: up.oidc.enabled,
+                            preset: up.oidc.preset,
+                            issuer_url: up.oidc.issuer_url.clone(),
+                            client_id: up.oidc.client_id.clone(),
+                            client_secret_masked: up
+                                .oidc
+                                .client_secret
+                                .as_ref()
+                                .map(|_| "****".to_owned()),
+                            admin_claim: up.oidc.admin_claim.clone(),
+                            admin_value: up.oidc.admin_value.clone(),
+                        },
+                        workload_oidc_issuers: up
+                            .workload_oidc_issuers
+                            .iter()
+                            .map(contracts::ops::WorkloadOidcIssuerConfig::normalized)
+                            .collect(),
+                        updated_at_ms: 1_700_000_000_123,
+                        ..Default::default()
+                    };
+                    *auth_cfg.lock().unwrap() = cfg.clone();
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&cfg).unwrap())
+                }
+                "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&contracts::security_shield::ShieldStatusReply {
+                        policy: contracts::security_shield::ShieldPolicy::default(),
+                        active_worm_locks: Vec::new(),
+                        quarantined_principals: Vec::new(),
+                        suspected_alerts_total: 0,
+                    })
+                    .unwrap(),
+                ),
+                other => ControllerHttpResponse::json(
+                    404,
+                    format!("{{\"error\":\"{other}\"}}").into_bytes(),
+                ),
+            }
+        })
+    });
+    let ctrl_srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))),
+        MultiplexServices::default().with_controller_api(ctrl_handler),
+        &ctrl_cert,
+        &ctrl_key,
+        &ca_pem,
+    )?;
+
+    // Start mock Kubernetes OIDC discovery/JWKS endpoint (no authorization_endpoint/token_endpoint).
+    let k8s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_issuer = format!("http://{}", k8s_listener.local_addr().unwrap());
+    let k8s_iss_clone = k8s_issuer.clone();
+    let k8s_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = k8s_listener.accept().await else {
+                break;
+            };
+            let iss = k8s_iss_clone.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let iss = iss.clone();
+                    async move {
+                        let (status, body) = match req.uri().path() {
+                            "/.well-known/openid-configuration" => (
+                                200,
+                                serde_json::json!({
+                                    "issuer": iss,
+                                    "jwks_uri": format!("{iss}/openid/v1/jwks"),
+                                    "response_types_supported": ["id_token"],
+                                    "subject_types_supported": ["public"],
+                                    "id_token_signing_alg_values_supported": ["RS256"]
+                                })
+                                .to_string(),
+                            ),
+                            "/openid/v1/jwks" => (
+                                200,
+                                serde_json::json!({
+                                    "keys": [{
+                                        "kty": "RSA",
+                                        "kid": "k8s-sa-key-1",
+                                        "alg": "RS256",
+                                        "use": "sig",
+                                        "n": rs256_test_helper::N_B64,
+                                        "e": rs256_test_helper::E_B64
+                                    }]
+                                })
+                                .to_string(),
+                            ),
+                            _ => (404, "{}".to_owned()),
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let bind: SocketAddr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let origin = format!("http://{bind}");
+    let policy_csv = "\
+g, k8s_namespace:prod-apps, role:k8s-worker
+p, role:k8s-worker, objects, *, *, allow
+p, role:k8s-worker, tables, *, *, allow
+p, role:k8s-worker, credentials, create, *, allow
+"
+    .to_owned();
+
+    let cfg = ConsoleConfig {
+        bind,
+        metrics_bind: None,
+        public_origin: origin.clone(),
+        allow_insecure_loopback: true,
+        upload_work_directory: dir.path().join("uploads"),
+        interval_seconds: 1,
+        allow_direct_admin: true,
+        auth: AuthSettings {
+            bootstrap_admin_password: Some("irsa-admin-password-123".into()),
+            rbac: Some(auth::rbac::Settings {
+                scopes: vec![
+                    "groups".into(),
+                    "k8s_namespace".into(),
+                    "k8s_service_account".into(),
+                ],
+                default_role: None,
+                policy_csv,
+            }),
+            ..Default::default()
+        },
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: vec![format!("https://{}", ctrl_srv.address())],
+            join_token: None,
+            pki_dir: Some(pki_dir),
+            node_id: Some("console-irsa".into()),
+            agent_addr: None,
+            tls_dir: None,
+            agent_token: None,
+            agent_token_file: None,
+        }),
+        ..Default::default()
+    };
+
+    let node = ConsoleNode::start(cfg).await.expect("ConsoleNode::start");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let login = client
+        .post(format!("{origin}/auth/local/login"))
+        .header("Origin", &origin)
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "irsa-admin-password-123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let admin_cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_sess: serde_json::Value = login.json().await.unwrap();
+    let admin_csrf = admin_sess["csrf_token"].as_str().unwrap().to_owned();
+
+    // 1. Hot-reload workload OIDC issuer via Console Admin API (with primary OIDC disabled).
+    let put_cfg = client
+        .put(format!("{origin}/console/api/admin/auth/config"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "workload_oidc_issuers": [{
+                "name": "k8s-prod",
+                "issuer_url": k8s_issuer,
+                "audiences": ["gamja-sts"],
+                "allowed_algorithms": ["RS256"],
+                "enabled": true
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_cfg.status(), 200);
+    let put_json: serde_json::Value = put_cfg.json().await.unwrap();
+    assert_eq!(put_json["workload_oidc_issuers"][0]["name"], "k8s-prod");
+    assert_eq!(
+        put_json["workload_oidc_issuers"][0]["audiences"],
+        serde_json::json!(["gamja-sts"])
+    );
+
+    let get_cfg = client
+        .get(format!("{origin}/console/api/admin/auth/config"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_cfg.status(), 200);
+    let get_json: serde_json::Value = get_cfg.json().await.unwrap();
+    assert_eq!(
+        get_json["workload_oidc_issuers"][0]["issuer_url"],
+        k8s_issuer
+    );
+
+    // 2. Register IAM role mapping for the K8s workload issuer & call /sts AssumeRoleWithWebIdentity.
+    let role_arn = "arn:aws:iam::123456789012:role/k8s-irsa-worker";
+    let map_resp = client
+        .post(format!("{origin}/auth/mapping"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "role_arn": role_arn,
+            "issuer": k8s_issuer,
+            "subjects_any": ["system:serviceaccount:prod-apps:worker"],
+            "groups_any": [],
+            "roles_any": [],
+            "allow_any_authenticated": false,
+            "console_admin": false,
+            "enabled": true,
+            "policy_json": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:*\",\"dynamodb:*\"],\"Resource\":\"*\"}]}"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(map_resp.status(), 204);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let k8s_jwt = rs256_test_helper::sign_rs256_jwt(
+        &serde_json::json!({
+            "iss": k8s_issuer,
+            "sub": "system:serviceaccount:prod-apps:worker",
+            "aud": ["gamja-sts"],
+            "iat": now.saturating_sub(5),
+            "nbf": now.saturating_sub(5),
+            "exp": now + 3600,
+            "kubernetes.io": {
+                "namespace": "prod-apps",
+                "serviceaccount": { "name": "worker", "uid": "sa-uid-1" },
+                "pod": { "name": "worker-0", "uid": "pod-uid-1" }
+            }
+        }),
+        "k8s-sa-key-1",
+    );
+    let session_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod-bucket/*"}]}"#;
+    let sts_resp = client
+        .post(format!("{origin}/sts"))
+        .form(&[
+            ("Action", "AssumeRoleWithWebIdentity"),
+            ("Version", "2011-06-15"),
+            ("RoleArn", role_arn),
+            ("RoleSessionName", "k8s-pod-session"),
+            ("DurationSeconds", "900"),
+            ("WebIdentityToken", &k8s_jwt),
+            ("Policy", session_policy),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sts_resp.status(), 200);
+    let sts_xml = sts_resp.text().await.unwrap();
+    assert!(sts_xml.contains("<AccessKeyId>GJAS"));
+    assert!(sts_xml.contains("<SessionToken>"));
+
+    // 3. Managed Service Account (GJSA...) CRUD proxy check through ConsoleNode.
+    let create_sa = client
+        .post(format!("{origin}/auth/service-accounts"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({
+            "name": "ci-pipeline",
+            "description": "CI workload key",
+            "policy_json": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::prod-bucket/*\"}]}"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_sa.status(), 201);
+    let sa_json: serde_json::Value = create_sa.json().await.unwrap();
+    let sa_key = sa_json["access_key"].as_str().unwrap().to_owned();
+    assert!(sa_key.starts_with("GJSA"));
+
+    let list_sa = client
+        .get(format!("{origin}/auth/service-accounts"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_sa.status(), 200);
+
+    let patch_sa = client
+        .patch(format!("{origin}/auth/service-accounts/{sa_key}"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&serde_json::json!({ "disabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_sa.status(), 200);
+    assert_eq!(
+        patch_sa.json::<serde_json::Value>().await.unwrap()["disabled"],
+        true
+    );
+
+    let del_sa = client
+        .delete(format!("{origin}/auth/service-accounts/{sa_key}"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &origin)
+        .header("X-CSRF-Token", &admin_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_sa.status(), 204);
+
+    k8s_handle.abort();
     node.shutdown().await?;
     agent_srv.shutdown()?;
     ctrl_srv.shutdown()?;

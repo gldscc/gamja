@@ -42,3 +42,31 @@ helm upgrade --install gamja ./deploy/helm -n storage --create-namespace \
 helm upgrade gamja ./deploy/helm -n storage --reset-values \
   -f deploy/helm/profiles/filesystem.yaml -f site.yaml
 ```
+
+## 4. Kubernetes Projected ServiceAccount Token IRSA & Workload OIDC
+
+Gamja supports AWS IRSA-compatible `AssumeRoleWithWebIdentity` for Kubernetes workloads using `projected.sources[].serviceAccountToken` (up to 16 federated issuers alongside primary interactive SSO), as well as long-lived Managed Service Accounts (`GJSA...` via `/auth/service-accounts`).
+
+Configure trusted cluster OIDC issuers in `auth.workloadOidcIssuers` (rendered into `console.toml`, `gw-s3.toml`, and `gw-table.toml` as `[[auth.workload_oidc_issuers]]`):
+
+```yaml
+auth:
+  workloadOidcIssuers:
+    - name: k8s-prod
+      issuerUrl: https://kubernetes.default.svc.cluster.local
+      audiences:
+        - gamja-sts
+      allowedAlgorithms:
+        - RS256
+        - ES256
+        - EdDSA
+      # Optional: override JWKS URI when the issuer URL is not directly reachable from Gamja Pods.
+      jwksUriOverride: ""
+      enabled: true
+```
+
+Standard Kubernetes workload Pod/Deployment configuration (see [`examples/k8s-irsa-workload.yaml`](examples/k8s-irsa-workload.yaml)):
+
+- Set `automountServiceAccountToken: false` on the Pod/ServiceAccount and mount a dedicated `projected.sources[].serviceAccountToken` volume with `audience: gamja-sts`, `expirationSeconds: 3600`, and `path: token`.
+- Set `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/gamja.io/serviceaccount/token` on the workload container.
+- Bind `k8s_namespace`, `k8s_service_account`, and `k8s_pod` claims in RBAC or match `system:serviceaccount:<ns>:<sa>` in `/auth/mapping` (`AssumeRoleWithWebIdentity` -> `GJAS...` temporary credentials, optional `Policy` narrowing and single-hop `AssumeRole`).

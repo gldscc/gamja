@@ -199,6 +199,31 @@
           "type": "array",
           "maxItems": 64,
           "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+\\.json$" }
+        },
+        "workloadOidcIssuers": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "issuerUrl"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "issuerUrl": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^https://[^ ]+$" },
+              "audiences": {
+                "type": "array",
+                "maxItems": 16,
+                "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+              },
+              "allowedAlgorithms": {
+                "type": "array",
+                "maxItems": 6,
+                "items": { "enum": ["RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA"] }
+              },
+              "jwksUriOverride": { "type": "string", "maxLength": 2048, "pattern": "^$|^https://[^ ]+$" },
+              "enabled": { "type": "boolean" }
+            }
+          }
         }
       }
     },
