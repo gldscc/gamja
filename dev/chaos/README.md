@@ -1,7 +1,7 @@
 # Deterministic Chaos & Fault-Injection Harness (`dev/chaos`)
 
 Reproducible fault-injection scenarios and runner harness for PR #29 (`events-hooks-telemetry-autopilot-chaos`).
-All scenarios declare explicit resource bounds, deterministic fault parameters, recovery SLOs, and strict **RPO = 0** verification checks aligned with [AGENTS.md](../../AGENTS.md) and [.config/checks/README.md](../../.config/checks/README.md).
+All scenarios declare explicit resource bounds, deterministic fault parameters, recovery SLOs, and strict **RPO = 0** verification checks aligned with [AGENTS.md](../../AGENTS.md) and [dev/checks/README.md](../checks/README.md).
 
 ## Files
 
@@ -24,7 +24,7 @@ All scenarios declare explicit resource bounds, deterministic fault parameters, 
 
 ## Resource Limits & Execution Modes
 
-`run_chaos.sh` supports two bounded profiles defined in [scenarios.json](scenarios.json) and aligned with [dev/benchmarks/environment.example](../benchmarks/environment.example) and [.config/nextest.toml](../../.config/nextest.toml):
+`run_chaos.sh` supports two bounded profiles defined in [scenarios.json](scenarios.json) and aligned with [dev/benchmarks/environment.example](../benchmarks/environment.example) and [dev/nextest.toml](../nextest.toml):
 
 | Mode | Flag | `GAMJA_TEST_FAST_SYNC` | Nextest Profile | Envelope Bounds | Intended Use |
 | --- | --- | --- | --- | --- | --- |

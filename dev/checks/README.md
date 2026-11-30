@@ -1,0 +1,126 @@
+# Development and Verification
+
+The root `.mise.toml` manages tool versions and 12 core tasks. From the repository root, run `mise install` to install Rust, Python, Helm, Docker Compose, and `cargo-nextest`. Helm checks also require system Ruby with its standard YAML library, and Docker image builds require the Docker CLI and a running daemon.
+
+## Unified 3-Verb Command Grammar (`build` · `test` · `check`)
+
+All local workflows use **three top-level verbs (`build`, `test`, `check`) paired with consistent target scopes (`affected`, `changed`, `<component|crate>`, `all`)**, with `dev/checks/run.sh` handling component and gate dispatch (run `bash dev/checks/run.sh --help` for full usage).
+
+### Build (`build`)
+
+| Command | Behavior |
+| --- | --- |
+| `mise run build` (default: `bins`) | Build all 11 MSA binaries (10 core binaries + optional `gamja-autopilot`; equivalent to `mise run build bins`) |
+| `mise run build affected` | Build modified crates and their transitive reverse dependents |
+| `mise run build changed` | Build only directly modified crates (`--changed-only`) |
+| `mise run build web` | Build the dashboard React/Vite frontend bundle (`crates/dashboard/ui/dist`) |
+| `mise run build <component\|crate>` | Build an individual MSA alias (such as `agent`, `autopilot`, `gw-s3`) or any workspace crate (such as `volume`, `pool`) |
+| `mise run build all` | Build the entire Rust workspace (`cargo build --locked --workspace`) |
+| `mise run build docker [component]` | Build all 11 per-component MSA Docker images into the current Docker daemon (or a single image when an alias is given) |
+
+### Test (`test`)
+
+| Command | Behavior |
+| --- | --- |
+| `mise run test` (default: `affected`) | **Dev inner loop**: test modified crates and transitive reverse dependents with `GAMJA_TEST_FAST_SYNC=1` |
+| `mise run test changed` | **Fastest edit loop**: test only directly modified crates with `GAMJA_TEST_FAST_SYNC=1` (`--changed-only`) |
+| `mise run test web` | Run the dashboard frontend Vitest unit and component suite |
+| `mise run test <component\|crate>` | Test an MSA alias (such as `agent`, `autopilot`, `gw-s3`, `cli`) or any workspace crate (such as `volume`, `pool`, `s3`) under `--profile fast` (running `cli`/`gamja` builds all 11 MSA binaries first) |
+| `mise run test:e2e` (`mise run test e2e`) | Run the multi-process 11-binary MSA E2E suite (`--profile e2e`; builds binaries automatically) |
+| `mise run test:fast` (`mise run test fast`) | **Gate 1 (Full Fast)**: run all standard workspace tests in parallel with `GAMJA_TEST_FAST_SYNC=1` and `--profile fast` |
+| `mise run test:durability` (`mise run test durability`) | **Gate 2 (Durability)**: run crash, `SIGKILL`, flush-barrier, recovery, and MSA E2E suites with real OS sync (`GAMJA_TEST_FAST_SYNC=0`) |
+| `mise run test:heavy` (`mise run test heavy`) | **Gate 3 (Heavy Soak)**: run `#[ignore = "heavy: ..."]` long-duration and high-load stress tests with real OS sync (`GAMJA_TEST_FAST_SYNC=0`) |
+| `mise run test all` | Run `test:fast` followed by `test:durability` sequentially (excluding `#[ignore]` heavy tests) |
+
+### Check (`check`)
+
+| Command | Behavior |
+| --- | --- |
+| `mise run check` (default: `affected`) | `cargo fmt --all --check` + `cargo clippy --all-targets -- -D warnings` on affected crates |
+| `mise run check changed` | `cargo fmt --all --check` + `clippy -D warnings` on directly modified crates only |
+| `mise run check <component\|crate>` | Run `clippy --all-targets -- -D warnings` on an individual MSA alias or workspace crate |
+| `mise run check:fmt` (`mise run check fmt`) | Check Rust workspace formatting (`cargo fmt --all --check`) |
+| `mise run check:lint` (`mise run check lint`) | Verify 11-binary MSA Cargo DAG isolation (`dev/checks/dag.sh`) + full-workspace `clippy --all-targets -- -D warnings` |
+| `mise run check:web` (`mise run check web`) | Run dashboard frontend TypeScript (`tsc`), Vitest suite, and Vite production build |
+| `mise run check:deploy` (`mise run check deploy [docker\|helm]`) | Build all 11 MSA binaries, render Helm charts (`deploy/controller`, `deploy/helm`, `charts/csi`) and 2-Zone Docker Compose profiles (including `compose.autopilot.yaml`), and validate configs with real `check-config` binaries |
+| `mise run check:all` (`mise run check all`) | Run `check:fmt` -> `check:lint` -> `check:deploy` sequentially |
+
+### MSA Short Aliases (`<component>`)
+
+The `<component|crate>` argument in `build`, `test`, and `check` accepts both the 11 MSA short aliases below and any workspace crate name (`volume`, `pool`, `s3`, `nfs`, `transport`, etc.).
+
+| Alias | Cargo Package | Role |
+| --- | --- | --- |
+| `controller` | `gamja-controller` | Quorum HA · built-in CA · audit log |
+| `agent` | `gamja-agent` | Storage owner · replication · online GC |
+| `console` | `gamja-console` | Stateless UI · guarded admin · optional Autopilot proxy |
+| `autopilot` | `gamja-autopilot` | Optional standalone AI Ops service (sole `GAMJA_AI_API_KEY` holder) |
+| `gw-s3` | `gamja-gw-s3` | S3 protocol gateway |
+| `gw-nfs` | `gamja-gw-nfs` | NFSv4 protocol gateway |
+| `gw-registry` | `gamja-gw-registry` | OCI Registry gateway |
+| `gw-webdav` | `gamja-gw-webdav` | WebDAV gateway |
+| `gw-table` | `gamja-gw-table` | DynamoDB-compatible Table & Vector gateway |
+| `csi` | `gamja-csi` | Block CSI Controller & Node |
+| `cli` | `gamja` | Slim operator CLI · multi-process MSA E2E |
+
+## Component-Based Development Loop (`dev/checks/affected.py`)
+
+`dev/checks/affected.py` (pure Python 3 standard library) combines `git diff --name-only <base>...HEAD`, staged/unstaged changes, untracked files, and `cargo metadata --no-deps --format-version=1` to select only affected crates, exposing four verbs: `build`, `test`, `lint`, and `list`.
+
+```sh
+# Inspect affected crates
+python3 dev/checks/affected.py list
+
+# Test / check modified crates + transitive reverse dependents (default dev loop)
+mise run test
+mise run check
+
+# Fast test / check for directly edited crates only
+mise run test changed
+mise run check changed
+```
+
+- When root `Cargo.toml`, `Cargo.lock`, or `dev/nextest.toml` changes, it safely falls back to `--workspace` unless `--changed-only` is passed.
+- When only documentation or deployment files change and 0 Rust crates are affected, it exits cleanly (`exit 0`).
+- To focus on a specific binary or crate, run `mise run test <component|crate>` (for example, `mise run test agent` or `mise run test volume`).
+
+## 3-Gate Workspace and CI Verification (`dev/nextest.toml`)
+
+Nextest profiles (`e2e`, `fast`, `durability`, `heavy`) map 1:1 to `mise run test:<gate>` (passed via `--config-file dev/nextest.toml`).
+
+| Gate | Command / Profile | `GAMJA_TEST_FAST_SYNC` | Scope & When to Run |
+| --- | --- | --- | --- |
+| **MSA E2E** | `mise run test:e2e` (`--profile e2e`) | `1` (dev/test only) | Multi-process 11-binary MSA E2E suite. **Fast cross-component integration check.** |
+| **Gate 1 — Full Fast** | `mise run test:fast` (`--profile fast`) | `1` (dev/test only) | All standard workspace tests and multi-process MSA E2E suites. **Full functional, security, and boundary regression check before commit or PR.** |
+| **Gate 2 — Durability** | `mise run test:durability` (`--profile durability`) | `0` (real OS sync) | Crash, `SIGKILL`, flush-barrier, commit-metrics, replacement, GC, failover, and MSA E2E suites. **Required before PR integration and whenever write-approval, `FLUSH`, writer-fencing, or recovery contracts change.** |
+| **Gate 3 — Heavy Soak** | `mise run test:heavy` (`--profile heavy --run-ignored only`) | `0` (real OS sync) | High-load stress tests marked `#[ignore = "heavy: ..."]` (parallel large uploads, long random B+Tree mutations). **Runs in nightly CI (`schedule`) and after major storage-engine changes.** |
+
+### `GAMJA_TEST_FAST_SYNC` Non-Production Safety Boundary
+
+- `GAMJA_TEST_FAST_SYNC=1` is a **local dev/test-build-only optimization** and is completely excluded from production/release binaries at compile time.
+- The `test-fast-sync` feature on `crates/volume` is enabled only in `[dev-dependencies]` across workspace crates and never enters the normal dependency graph.
+- `crates/volume/src/device/direct_io/mod.rs` rejects release activation at compile time via `#[cfg(all(feature = "test-fast-sync", not(debug_assertions)))] compile_error!(...)`.
+- When the environment variable is unset or `0`, test builds always perform real OS `fsync`/`fdatasync` (`io_uring` Fsync). Fault-injection hooks and flush accounting also remain active when fast-sync is enabled.
+
+### GitHub Actions CI Integration (`.github/workflows/ci.yml`)
+
+CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `lld`, Rust `1.99.1`, `cargo-nextest` `0.9.152`, Helm `4.3.1`, Docker Compose, Ruby, and Node `22`.
+
+1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`):
+   - `fmt` — `cargo fmt --all --check`
+   - `web` — `crates/dashboard/web` `npm ci` + `typecheck` + `build` + `test` (`crates/dashboard/ui/dist` is built on demand and not tracked in Git)
+   - `lint` — `bash dev/checks/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
+   - `test-and-deploy`:
+     - Build 11 MSA binaries (`bash dev/checks/run.sh build bins`)
+     - Run `GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile fast`
+     - Run `GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile durability`
+     - Run CLI/profile smoke (`dev/checks/run.sh --help`, `dev/checks/affected.py list --json`, `cargo nextest list --config-file dev/nextest.toml --locked -p gamja --profile e2e`) and `python3 dev/checks/deploy.py` to validate 2-Zone Compose profiles and `deploy/controller`, `deploy/helm`, and `charts/csi` rendering against real `check-config` binaries (without touching a cluster)
+2. **`heavy-nightly`** (`schedule` / `workflow_dispatch`): builds the 11 MSA binaries and runs `test:heavy` (`--run-ignored only`) and `test:durability` with `GAMJA_TEST_FAST_SYNC=0`.
+
+## Docker and Deployment Config Checks
+
+`mise run build docker` builds all 11 per-component images (`gamja-controller:local`, `gamja-agent:local`, `gamja-console:local`, `gamja-autopilot:local`, `gamja-gw-s3:local`, `gamja-gw-nfs:local`, `gamja-gw-registry:local`, `gamja-gw-webdav:local`, `gamja-gw-table:local`, `gamja-csi:local`, `gamja-cli:local`). To build a single component image, run `mise run build docker <component>` (for example, `mise run build docker agent`); each image tag can be overridden via `GAMJA_*_IMAGE` environment variables.
+
+Deployment validation (`mise run check deploy`, or `mise run check deploy helm` / `mise run check deploy docker`) builds all 11 MSA binaries and verifies rendered manifests using each component's actual `check-config` command. Compose rendering prefers the standalone CLI installed by mise and can be overridden with `GAMJA_COMPOSE_BIN`. To point at an existing binary directory directly, run `GAMJA_BIN_DIR=/path/to/target/debug mise exec -- python3 dev/checks/deploy.py`.
+
+Deployment validation never starts containers or applies resources to a cluster. Live PVC attachment, failover, and Ingress behavior must be verified in a target deployment environment.

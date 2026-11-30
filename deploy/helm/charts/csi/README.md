@@ -126,7 +126,6 @@ The Controller reserves destination capacity during `prepare` and blocks ordinar
 attachment changes until `complete`. A retry of `cut-over` with the same hold
 receipt recovers a partial cutover or returns the same published grant. Continue
 with the same request after an interruption.
-[Kubernetes COW-source verification](../../../../dev/verification/2026-11-22-kubernetes-csi-lane-controller.json) · [Kubernetes Sector-source verification](../../../../dev/verification/2026-11-23-kernel-csi-sector-relocation-mixed.json)
 
 ## Automatic recovery after worker power loss
 

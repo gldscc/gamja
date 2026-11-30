@@ -56,9 +56,9 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages
 | [`dev/`](../dev/README.md) | Chaos harness (`chaos/`), Compose/Helm/Registry test suites, benchmarks, historical verification logs |
 | [`examples/rag/`](../examples/rag/README.md) | Zero-dependency Python (`LangChain`/`LlamaIndex` adapters) and TypeScript (`fetch`) hybrid RAG SDKs |
 
-## 2. Strict MSA Cargo DAG Isolation (`.config/checks/dag.sh`)
+## 2. Strict MSA Cargo DAG Isolation (`dev/checks/dag.sh`)
 
-[`dag.sh`](../.config/checks/dag.sh) verifies with `cargo tree --locked --offline` that no MSA binary pulls forbidden storage, protocol, or control-plane crates across service boundaries:
+[`dag.sh`](../dev/checks/dag.sh) verifies with `cargo tree --locked --offline` that no MSA binary pulls forbidden storage, protocol, or control-plane crates across service boundaries:
 
 | Binary | Scope | Forbidden Crates |
 | --- | --- | --- |
