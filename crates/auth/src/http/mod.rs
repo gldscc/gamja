@@ -225,7 +225,10 @@ impl Authority {
         {
             return Err(Error::InvalidArgument("query too long"));
         }
-        if method == http::Method::POST
+        if (method == http::Method::POST
+            || (matches!(method, http::Method::PATCH | http::Method::DELETE)
+                && (path == "/auth/service-accounts"
+                    || path.starts_with("/auth/service-accounts/"))))
             && path != "/auth/saml/acs"
             && !(path == "/auth/dav/credentials" && request.headers().contains_key("authorization"))
             && (path.starts_with("/auth/") || path.starts_with("/console/api/"))
@@ -409,6 +412,11 @@ impl Authority {
             .await?
         {
             return Ok(response);
+        }
+        if path == "/auth/service-accounts" || path.starts_with("/auth/service-accounts/") {
+            return self
+                .handle_service_account_route(&method, &path, &cookie, &csrf, request)
+                .await;
         }
         self.handle_auth_or_sts(
             request,

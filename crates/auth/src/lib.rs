@@ -13,6 +13,7 @@ pub mod rbac;
 mod records;
 pub mod saml;
 pub mod scim;
+pub mod service_account;
 pub mod session;
 pub mod sigv4;
 pub mod sts;
@@ -83,6 +84,7 @@ pub struct Config {
     pub max_sessions: u64,
     pub max_credentials: u64,
     pub max_flows: u64,
+    pub max_service_accounts: u64,
 }
 impl Config {
     pub fn new(public_origin: &str) -> Result<Self> {
@@ -117,6 +119,7 @@ impl Config {
             max_sessions: 4096,
             max_credentials: 4096,
             max_flows: 1024,
+            max_service_accounts: 2048,
         })
     }
     pub fn validate(&self) -> Result<()> {
@@ -140,6 +143,8 @@ impl Config {
             || self.max_credentials > 65536
             || self.max_flows == 0
             || self.max_flows > 8192
+            || self.max_service_accounts == 0
+            || self.max_service_accounts > 65536
         {
             return Err(Error::InvalidArgument(
                 "invalid authority configuration or TLS origin",

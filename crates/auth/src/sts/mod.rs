@@ -41,6 +41,17 @@ const MIN_STS_SESSION_CACHE_CAPACITY: usize = 64;
 const MAX_STS_SESSION_CACHE_CAPACITY: usize = 4096;
 const DEFAULT_ACCOUNT_ID: &str = "000000000000";
 
+pub(crate) struct CachedServiceAccountInput {
+    pub(crate) access_key: String,
+    pub(crate) secret_key: String,
+    pub(crate) expires_at: Option<u64>,
+    pub(crate) principal: String,
+    pub(crate) role_arn: String,
+    pub(crate) identity: Identity,
+    pub(crate) policy: Arc<Policy>,
+    pub(crate) session_policy: Option<Arc<Policy>>,
+}
+
 pub(crate) struct CachedSigningSession {
     pub(crate) secret_key: String,
     pub(crate) session_token: Option<String>,
@@ -55,6 +66,31 @@ pub(crate) struct CachedSigningSession {
     pub(crate) user_id: String,
     pub(crate) session_name: Option<String>,
     pub(crate) cached_at: Instant,
+}
+
+impl CachedSigningSession {
+    pub(crate) fn from_service_account(input: CachedServiceAccountInput) -> Self {
+        let account_id = assume::parse_role_account_and_name(&input.role_arn)
+            .0
+            .unwrap_or(DEFAULT_ACCOUNT_ID)
+            .to_owned();
+        let user_id = input.access_key;
+        Self {
+            secret_key: input.secret_key,
+            session_token: None,
+            expires_at: input.expires_at,
+            principal: input.principal,
+            policy: input.policy,
+            session_policy: input.session_policy,
+            identity: Some(Arc::new(input.identity)),
+            chain_depth: 0,
+            role_arn: input.role_arn,
+            account_id,
+            user_id,
+            session_name: None,
+            cached_at: Instant::now(),
+        }
+    }
 }
 
 struct StsCacheEntry {
@@ -273,7 +309,9 @@ impl SigningSession {
             let Some(identity) = &self.identity else {
                 return Ok(false);
             };
-            return Ok(rbac.bind(identity).service_action(action, resource, true));
+            if identity.provider != crate::identity::IdentityProvider::Local {
+                return Ok(rbac.bind(identity).service_action(action, resource, true));
+            }
         }
         Ok(true)
     }
@@ -512,6 +550,9 @@ impl Authority {
             }
             return Ok(Some(self.signing_session_from_cached(&cached)));
         }
+        if crate::service_account::is_service_account_key(access) {
+            return self.service_account_signing_session(access).await;
+        }
         let key = match key(access) {
             Ok(key) => key,
             Err(Error::Unauthorized) => return Ok(None),
@@ -597,6 +638,9 @@ impl Authority {
     }
 
     pub async fn lookup(&self, access: &str) -> Result<Option<SigningCredential>> {
+        if crate::service_account::is_service_account_key(access) {
+            return Ok(self.signing_session(access).await?.map(|s| s.credential));
+        }
         let _permit = self.enter()?;
         Ok(self.issued(access).await?.map(|issued| SigningCredential {
             secret_key: self.secret(access),
@@ -612,6 +656,15 @@ impl Authority {
         action: &str,
         resource: &str,
     ) -> Result<bool> {
+        if crate::service_account::is_service_account_key(access) {
+            if token.is_some() {
+                return Ok(false);
+            }
+            let Some(session) = self.signing_session(access).await? else {
+                return Ok(false);
+            };
+            return session.allows(action, resource);
+        }
         let _permit = self.enter()?;
         if action.len() > 128 || resource.len() > 4096 {
             return Ok(false);
