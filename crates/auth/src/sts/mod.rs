@@ -9,9 +9,16 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use model::{Error, Result};
+use model::{Error, Result, RwLockExt};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 #[derive(Serialize)]
 pub struct TemporaryCredentials {
     pub access_key_id: String,
@@ -26,11 +33,157 @@ pub struct SigningCredential {
     pub expires_at: Option<u64>,
     pub principal: String,
 }
+/// Default TTL for cached verified STS signing sessions.
+const STS_SESSION_CACHE_TTL: Duration = Duration::from_secs(5);
+const MIN_STS_SESSION_CACHE_CAPACITY: usize = 64;
+const MAX_STS_SESSION_CACHE_CAPACITY: usize = 4096;
+
+pub(crate) struct CachedSigningSession {
+    secret_key: String,
+    session_token: String,
+    principal: String,
+    policy: Arc<Policy>,
+    issued: Arc<Issued>,
+    cached_at: Instant,
+}
+
+struct StsCacheEntry {
+    session: Arc<CachedSigningSession>,
+    seq: u64,
+}
+
+struct StsCacheState {
+    entries: HashMap<String, StsCacheEntry>,
+    order: VecDeque<(String, u64)>,
+    next_seq: u64,
+}
+
+/// Bounded short-TTL cache of verified STS credentials and pre-compiled policies.
+pub(crate) struct StsSessionCache {
+    ttl_ms: AtomicU64,
+    capacity: usize,
+    epoch: AtomicU64,
+    state: RwLock<StsCacheState>,
+}
+
+impl StsSessionCache {
+    pub(crate) fn new(max_credentials: u64) -> Self {
+        let capacity = (max_credentials as usize).clamp(
+            MIN_STS_SESSION_CACHE_CAPACITY,
+            MAX_STS_SESSION_CACHE_CAPACITY,
+        );
+        Self {
+            ttl_ms: AtomicU64::new(STS_SESSION_CACHE_TTL.as_millis() as u64),
+            capacity,
+            epoch: AtomicU64::new(0),
+            state: RwLock::new(StsCacheState {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                next_seq: 0,
+            }),
+        }
+    }
+
+    fn ttl(&self) -> Duration {
+        Duration::from_millis(self.ttl_ms.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ttl(&self, ttl: Duration) {
+        self.ttl_ms
+            .store(ttl.as_millis().max(1) as u64, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state.read_or_recover().entries.len()
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn get(&self, access: &str) -> Option<Arc<CachedSigningSession>> {
+        let ttl = self.ttl();
+        let expired = {
+            let state = self.state.read_or_recover();
+            match state.entries.get(access) {
+                Some(entry) if entry.session.cached_at.elapsed() < ttl => {
+                    return Some(Arc::clone(&entry.session));
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if expired {
+            let mut state = self.state.write_or_recover();
+            if let Some(entry) = state.entries.get(access)
+                && entry.session.cached_at.elapsed() >= ttl
+            {
+                state.entries.remove(access);
+            }
+        }
+        None
+    }
+
+    fn insert_if_epoch(
+        &self,
+        access: &str,
+        session: Arc<CachedSigningSession>,
+        expected_epoch: u64,
+    ) {
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        let ttl = self.ttl();
+        let mut state = self.state.write_or_recover();
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        if state.entries.len() >= self.capacity {
+            state
+                .entries
+                .retain(|_, entry| entry.session.cached_at.elapsed() < ttl);
+        }
+        while state.entries.len() >= self.capacity {
+            let Some((old_key, old_seq)) = state.order.pop_front() else {
+                break;
+            };
+            if state
+                .entries
+                .get(&old_key)
+                .is_some_and(|entry| entry.seq == old_seq)
+            {
+                state.entries.remove(&old_key);
+            }
+        }
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state
+            .entries
+            .insert(access.to_owned(), StsCacheEntry { session, seq });
+        state.order.push_back((access.to_owned(), seq));
+    }
+
+    pub(crate) fn invalidate_access(&self, access: &str) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.state.write_or_recover().entries.remove(access);
+    }
+
+    pub(crate) fn invalidate_role(&self, role_arn: &str) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.state
+            .write_or_recover()
+            .entries
+            .retain(|_, entry| entry.session.issued.role_arn != role_arn);
+    }
+}
+
 /// A signing identity and policy evaluated against one published authority view.
 pub struct SigningSession {
     pub credential: SigningCredential,
-    policy: Policy,
-    issued: Issued,
+    policy: Arc<Policy>,
+    issued: Arc<Issued>,
     rbac: Option<Arc<crate::rbac::Policy>>,
     quarantine: Arc<crate::quarantine::QuarantineSet>,
 }
@@ -185,6 +338,21 @@ impl Authority {
         }
         Ok(Some(issued))
     }
+    fn signing_session_from_cached(&self, cached: &CachedSigningSession) -> SigningSession {
+        SigningSession {
+            credential: SigningCredential {
+                secret_key: cached.secret_key.clone(),
+                session_token: Some(cached.session_token.clone()),
+                expires_at: Some(cached.issued.expires),
+                principal: cached.principal.clone(),
+            },
+            issued: Arc::clone(&cached.issued),
+            policy: Arc::clone(&cached.policy),
+            rbac: self.active_rbac(),
+            quarantine: Arc::clone(&self.quarantine),
+        }
+    }
+
     pub async fn signing_session(&self, access: &str) -> Result<Option<SigningSession>> {
         let _request = self.enter()?;
         let key = match key(access) {
@@ -192,6 +360,16 @@ impl Authority {
             Err(Error::Unauthorized) => return Ok(None),
             Err(error) => return Err(error),
         };
+        if let Some(cached) = self.sts_cache.get(access) {
+            // SECURITY INVARIANT: verify live expiry on every cache hit; QuarantineSet
+            // (ArcSwap) is bound live via `self.quarantine` inside `SigningSession`.
+            if cached.issued.expires <= crate::now()? {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
+            return Ok(Some(self.signing_session_from_cached(&cached)));
+        }
+        let cache_epoch = self.sts_cache.epoch();
         let permit = self
             .state_slots
             .clone()
@@ -240,18 +418,17 @@ impl Authority {
             Some(session) => session,
             None => return Ok(None),
         };
-        Ok(Some(SigningSession {
-            credential: SigningCredential {
-                secret_key: self.secret(access),
-                session_token: Some(self.token(access)),
-                expires_at: Some(issued.expires),
-                principal: issued.identity.principal(&issued.role_arn),
-            },
-            issued,
-            policy,
-            rbac: self.active_rbac(),
-            quarantine: Arc::clone(&self.quarantine),
-        }))
+        let cached = Arc::new(CachedSigningSession {
+            secret_key: self.secret(access),
+            session_token: self.token(access),
+            principal: issued.identity.principal(&issued.role_arn),
+            policy: Arc::new(policy),
+            issued: Arc::new(issued),
+            cached_at: Instant::now(),
+        });
+        self.sts_cache
+            .insert_if_epoch(access, Arc::clone(&cached), cache_epoch);
+        Ok(Some(self.signing_session_from_cached(&cached)))
     }
 
     pub async fn lookup(&self, access: &str) -> Result<Option<SigningCredential>> {
@@ -320,6 +497,257 @@ impl Authority {
             condition: contracts::StateCondition::Revision(model::ChunkId::from_bytes(&raw)),
             value: Some(records::encode(&issued)?),
         }])
-        .await
+        .await?;
+        self.sts_cache.invalidate_access(access);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Mapping, OidcConfig, session::Principal};
+    use contracts::{
+        StateCondition, StateMutation, StatePage, StateStore, StateValue,
+        security_shield::QuarantinedPrincipal,
+    };
+    use model::{ChunkId, MutexExt};
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    #[derive(Default)]
+    struct CountingStore {
+        data: Mutex<BTreeMap<String, Vec<u8>>>,
+        read_inline_calls: AtomicU64,
+    }
+
+    impl StateStore for CountingStore {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            Ok(self
+                .data
+                .lock_or_recover()
+                .get(key)
+                .cloned()
+                .map(Into::into))
+        }
+
+        fn read_inline(&self, visit: &mut contracts::state::RecordVisit<'_>) -> Result<()> {
+            self.read_inline_calls.fetch_add(1, Ordering::AcqRel);
+            visit(&|k| self.load(k))
+        }
+
+        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            self.data
+                .lock_or_recover()
+                .insert(key.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn remove(&self, key: &str) -> Result<()> {
+            self.data.lock_or_recover().remove(key);
+            Ok(())
+        }
+
+        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+            let data = self.data.lock_or_recover();
+            let mut keys: Vec<_> = data
+                .keys()
+                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+                .take(limit + 1)
+                .cloned()
+                .collect();
+            let next_cursor = if keys.len() > limit {
+                keys.pop();
+                keys.last().cloned()
+            } else {
+                None
+            };
+            Ok(StatePage { keys, next_cursor })
+        }
+
+        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+            let mut data = self.data.lock_or_recover();
+            for change in changes {
+                let current = data.get(&change.key);
+                let ok = match change.condition {
+                    StateCondition::Any => true,
+                    StateCondition::Missing => current.is_none(),
+                    StateCondition::Revision(rev) => {
+                        current.is_some_and(|val| ChunkId::from_bytes(val) == rev)
+                    }
+                };
+                if !ok {
+                    return Err(Error::Conflict("CAS".into()));
+                }
+            }
+            for change in changes {
+                match &change.value {
+                    Some(v) => {
+                        data.insert(change.key.clone(), v.clone());
+                    }
+                    None => {
+                        data.remove(&change.key);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    const TEST_ISSUER: &str = "https://idp.example.test";
+    const TEST_ROLE: &str = "arn:aws:iam::123456789012:role/data-writer";
+
+    fn test_mapping(allow_write: bool, enabled: bool) -> Mapping {
+        let policy_json = if allow_write {
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::finance/*"}]}"#
+        } else {
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance/*"}]}"#
+        };
+        Mapping {
+            role_arn: TEST_ROLE.to_owned(),
+            issuer: TEST_ISSUER.to_owned(),
+            subjects_any: vec!["alice".to_owned()],
+            groups_any: Vec::new(),
+            roles_any: Vec::new(),
+            allow_any_authenticated: false,
+            console_admin: false,
+            enabled,
+            policy_json: policy_json.to_owned(),
+        }
+    }
+
+    async fn test_authority(store: Arc<CountingStore>) -> Arc<Authority> {
+        let mut config = Config::new("https://auth.example.test").unwrap();
+        config.oidc = Some(OidcConfig::new(TEST_ISSUER, "console"));
+        config.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".to_owned()));
+        config.initial_mappings = vec![test_mapping(true, true)];
+        Authority::new(store, config).await.unwrap()
+    }
+
+    fn seed_issued(store: &CountingStore, idx: u8, subject: &str, expires: u64) -> String {
+        let access = format!("GJAS{:032X}", idx);
+        let issued = Issued {
+            identity: Identity {
+                issuer: TEST_ISSUER.to_owned(),
+                subject: subject.to_owned(),
+                ..Identity::default()
+            },
+            role_arn: TEST_ROLE.to_owned(),
+            session_name: "sess-1".to_owned(),
+            expires,
+            revoked: false,
+        };
+        let encoded = records::encode(&issued).unwrap();
+        store.save(&key(&access).unwrap(), &encoded).unwrap();
+        access
+    }
+
+    #[tokio::test]
+    async fn signing_session_cache_hits_and_ttl_expiry() -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let auth = test_authority(Arc::clone(&store)).await;
+        let access = seed_issued(&store, 1, "alice", crate::now()? + 600);
+
+        let s1 = auth.signing_session(&access).await?.unwrap();
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
+        assert!(s1.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+
+        // Second lookup hits the in-memory cache with zero StateStore read_inline RPCs.
+        let s2 = auth.signing_session(&access).await?.unwrap();
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
+        assert_eq!(s2.credential.secret_key, s1.credential.secret_key);
+        assert!(s2.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+
+        // Shorten TTL and wait for expiry -> next lookup re-reads from StateStore.
+        auth.sts_cache.set_ttl(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let _s3 = auth.signing_session(&access).await?.unwrap();
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signing_session_cache_invalidates_on_revoke_and_mapping_update() -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let auth = test_authority(Arc::clone(&store)).await;
+        let admin = auth.create_session(Principal::LocalAdmin).await?;
+        let access = seed_issued(&store, 2, "alice", crate::now()? + 600);
+
+        // Populate cache.
+        let s1 = auth.signing_session(&access).await?.unwrap();
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
+        assert!(s1.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+
+        // Updating mapping immediately invalidates cached policy even within 5s TTL.
+        auth.upsert_mapping(&admin.cookie, &admin.csrf_token, test_mapping(false, true))
+            .await?;
+        let s2 = auth.signing_session(&access).await?.unwrap();
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 2);
+        assert!(s2.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
+        assert!(!s2.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+
+        // Revoking immediately invalidates cached credential even within 5s TTL.
+        auth.revoke(&admin.cookie, &admin.csrf_token, &access)
+            .await?;
+        assert!(auth.signing_session(&access).await?.is_none());
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signing_session_cache_hit_enforces_live_quarantine_and_expiry() -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let auth = test_authority(Arc::clone(&store)).await;
+        let access = seed_issued(&store, 3, "alice", crate::now()? + 600);
+
+        // Warm cache (1 read_inline).
+        let s1 = auth.signing_session(&access).await?.unwrap();
+        assert!(s1.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
+
+        // Quarantine subject while credential is still cached -> cache hit MUST enforce live quarantine.
+        auth.quarantine_principal(QuarantinedPrincipal {
+            principal_id: "alice".into(),
+            reason: "ransomware".into(),
+            incident_id: "inc-1".into(),
+            worm_lock_id: None,
+            quarantined_at_ms: 1_000,
+            quarantined_by: "test".into(),
+        })?;
+        let cached_quarantined = auth.signing_session(&access).await?.unwrap();
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
+        assert!(cached_quarantined.is_quarantined());
+        assert!(cached_quarantined.check_quarantine("s3:PutObject").is_err());
+        assert!(!cached_quarantined.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+        assert!(cached_quarantined.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
+
+        // Toggling block_reads immediately rejects reads on subsequent cache hits too.
+        auth.set_quarantine_block_reads(true);
+        let cached_read_blocked = auth.signing_session(&access).await?.unwrap();
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
+        assert!(!cached_read_blocked.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
+
+        // Unquarantining restores access on subsequent cache hits.
+        assert!(auth.unquarantine_principal("alice").is_some());
+        let cached_restored = auth.signing_session(&access).await?.unwrap();
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
+        assert!(!cached_restored.is_quarantined());
+        assert!(cached_restored.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+
+        // Live credential expires_at MUST reject on cache hit even inside 5s cache TTL.
+        let short_access = seed_issued(&store, 4, "alice", crate::now()? + 1);
+        assert!(auth.signing_session(&short_access).await?.is_some());
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 2);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(auth.signing_session(&short_access).await?.is_none());
+        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 2);
+
+        // Bounded capacity check: cache never grows past configured bound.
+        for i in 10..90u8 {
+            let ak = seed_issued(&store, i, "alice", crate::now()? + 600);
+            assert!(auth.signing_session(&ak).await?.is_some());
+        }
+        assert!(auth.sts_cache.len() <= MAX_STS_SESSION_CACHE_CAPACITY);
+        Ok(())
     }
 }

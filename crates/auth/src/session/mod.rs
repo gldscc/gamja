@@ -91,22 +91,25 @@ impl Authority {
                 "mapping issuer must match configured OIDC issuer",
             ));
         }
-        let key = mapping_key(&mapping.role_arn);
+        let role_arn = mapping.role_arn.clone();
+        let key = mapping_key(&role_arn);
         if let Some((_, raw)) = self.json::<Mapping>(key.clone()).await? {
             if initial {
                 return Ok(());
             }
-            return self
-                .apply(vec![contracts::StateMutation {
-                    key,
-                    condition: contracts::StateCondition::Revision(model::ChunkId::from_bytes(
-                        &raw,
-                    )),
-                    value: Some(records::encode(&mapping)?),
-                }])
-                .await;
+            self.apply(vec![contracts::StateMutation {
+                key,
+                condition: contracts::StateCondition::Revision(model::ChunkId::from_bytes(&raw)),
+                value: Some(records::encode(&mapping)?),
+            }])
+            .await?;
+            self.sts_cache.invalidate_role(&role_arn);
+            return Ok(());
         }
-        self.create_counted(Kind::Mapping, key, &mapping, 64).await
+        self.create_counted(Kind::Mapping, key, &mapping, 64)
+            .await?;
+        self.sts_cache.invalidate_role(&role_arn);
+        Ok(())
     }
     pub async fn upsert_mapping(&self, cookie: &str, csrf: &str, mapping: Mapping) -> Result<()> {
         let _permit = self.enter()?;

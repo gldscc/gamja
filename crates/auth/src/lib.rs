@@ -182,6 +182,7 @@ pub struct Authority {
     pub(crate) file_slots: Arc<Semaphore>,
     pub(crate) catalog_slots: Arc<Semaphore>,
     pub(crate) jwt_slots: Arc<Semaphore>,
+    pub(crate) sts_cache: sts::StsSessionCache,
     closing: AtomicBool,
 }
 
@@ -193,6 +194,7 @@ impl Authority {
         let initial = std::mem::take(&mut config.initial_mappings);
         let oidc_client = oidc::Client::new()?;
         let initial_rbac = config.rbac.clone();
+        let max_credentials = config.max_credentials;
         let initial_external_auth = Arc::new(ExternalAuthState {
             oidc: config.oidc.clone(),
             saml: config.saml.clone(),
@@ -215,6 +217,7 @@ impl Authority {
             catalog_slots: Arc::new(Semaphore::new(2)),
             file_slots: Arc::new(Semaphore::new(2)),
             jwt_slots: Arc::new(Semaphore::new(8)),
+            sts_cache: sts::StsSessionCache::new(max_credentials),
             closing: AtomicBool::new(false),
         });
         if let Some((settings, _)) = this
