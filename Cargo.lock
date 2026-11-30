@@ -3562,6 +3562,7 @@ dependencies = [
 name = "transport"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "blake3",
  "bytes",
  "constant_time_eq",

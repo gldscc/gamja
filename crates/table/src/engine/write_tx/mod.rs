@@ -409,6 +409,7 @@ impl TableEngine {
         let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
         let mutations = wtx.staged_mutations();
         self.bridge.on_tx_staged(ctx, &mutations)?;
+        let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
         if let Some(snap) = wtx.snapshot_ref() {
             self.record_main_preimages_if_branched(snap, &mutations)?;
         }
@@ -418,6 +419,7 @@ impl TableEngine {
         if !self.bridge.commit_kv_ops(table_id, &encoded)? {
             wtx.apply_to_store(&self.store, self.write_timeout)?;
         }
+        self.note_local_write_commit(ctx, pre_gen);
         delta_guard.finish(self.store.generation().unwrap_or(0));
         if hybrid_added > 0 || hybrid_removed > 0 {
             self.vector_perf

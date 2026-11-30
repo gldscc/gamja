@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+arc-swap = "1.9.5"
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["async-admission"] }
 streaming = { path = "../streaming" }

@@ -74,6 +74,13 @@ pub(crate) type SpfreshGenMap =
 pub(crate) type VecDeltaTrackerMap =
     Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::VecDeltaTracker>>>>;
 
+#[derive(Clone)]
+struct CachedTableSchema {
+    schema: Arc<TableSchema>,
+    verified_snap_gen: u64,
+    ddl_epoch: u64,
+}
+
 /// Embedded DynamoDB-compatible ordered NoSQL + SPFresh vector engine backed by `volume::Store`.
 #[derive(Clone)]
 pub struct TableEngine {
@@ -84,7 +91,12 @@ pub struct TableEngine {
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) write_lock: Arc<parking_lot::Mutex<()>>,
     pub(crate) vector_maint_lock: Arc<parking_lot::Mutex<()>>,
-    schemas: Arc<RwLock<BTreeMap<TableId, Arc<TableSchema>>>>,
+    schemas: Arc<RwLock<BTreeMap<TableId, CachedTableSchema>>>,
+    schema_ddl_epoch: Arc<AtomicU64>,
+    schema_ddl_gen: Arc<AtomicU64>,
+    schema_known_gen: Arc<AtomicU64>,
+    #[cfg(test)]
+    schema_snap_lookups: Arc<AtomicU64>,
     names: Arc<RwLock<BTreeMap<String, TableId>>>,
     ops: Arc<RwLock<BTreeMap<TableId, Arc<AtomicTableOps>>>>,
     pub(crate) spfresh_indexes: SpfreshIndexCache,
@@ -116,6 +128,11 @@ impl TableEngine {
             write_lock: Arc::new(parking_lot::Mutex::new(())),
             vector_maint_lock: Arc::new(parking_lot::Mutex::new(())),
             schemas: Arc::new(RwLock::new(BTreeMap::new())),
+            schema_ddl_epoch: Arc::new(AtomicU64::new(0)),
+            schema_ddl_gen: Arc::new(AtomicU64::new(0)),
+            schema_known_gen: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            schema_snap_lookups: Arc::new(AtomicU64::new(0)),
             names: Arc::new(RwLock::new(BTreeMap::new())),
             ops: Arc::new(RwLock::new(BTreeMap::new())),
             spfresh_indexes: Arc::new(RwLock::new(BTreeMap::new())),
@@ -244,10 +261,24 @@ impl TableEngine {
             tx.put(&split_key, &split_bytes)?;
             Ok(())
         })?;
-        self.bridge.after_commit(&ctx, self.store.generation()?)?;
+        let commit_gen = self.store.generation()?;
+        self.bridge.after_commit(&ctx, commit_gen)?;
 
         let arc = Arc::new(schema.clone());
-        self.schemas.write().insert(schema.id, arc);
+        self.schema_ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
+        self.schema_known_gen.store(commit_gen, Ordering::Release);
+        let ddl_epoch = self
+            .schema_ddl_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.schemas.write().insert(
+            schema.id,
+            CachedTableSchema {
+                schema: arc,
+                verified_snap_gen: commit_gen,
+                ddl_epoch,
+            },
+        );
         self.names.write().insert(schema.name.clone(), schema.id);
         for vidx in &schema.vector_indexes {
             let vidx_id = keys::deterministic_index_id(&vidx.name);
@@ -322,13 +353,23 @@ impl TableEngine {
                     wtx.delete(k)?;
                     pos += 1;
                 }
-                if pos == data_keys.len() {
+                let is_final_batch = pos == data_keys.len();
+                if is_final_batch {
                     wtx.delete(&local_schema_key)?;
                     wtx.delete(&global_id_key)?;
                     wtx.delete(&global_name_key)?;
+                    // Bump DDL epoch and clear cached schema before committing deletion so
+                    // concurrent readers cannot re-populate a stale cache entry across commit.
+                    self.schema_ddl_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.schemas.write().remove(&table_id);
                 }
                 self.commit_write_tx_locked(table_id, &ctx, wtx)?;
-                if pos == data_keys.len() {
+                if is_final_batch {
+                    let commit_gen = self.store.generation()?;
+                    self.schema_ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
+                    self.schema_known_gen.store(commit_gen, Ordering::Release);
+                    self.schema_ddl_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.schemas.write().remove(&table_id);
                     break;
                 }
             }
@@ -381,26 +422,83 @@ impl TableEngine {
         self.get_table_schema_from_snap(&snap, table_id)
     }
 
+    pub(crate) fn note_local_write_commit(&self, ctx: &WriteContext, pre_gen: Option<u64>) {
+        if matches!(
+            ctx.kind,
+            WriteOpKind::CreateTable | WriteOpKind::DeleteTable
+        ) {
+            return;
+        }
+        let Ok(post_gen) = self.store.generation() else {
+            return;
+        };
+        let known = self.schema_known_gen.load(Ordering::Acquire);
+        let safe_to_advance = if known == 0 {
+            pre_gen.is_some_and(|g| post_gen == g.saturating_add(1))
+        } else {
+            pre_gen.is_some_and(|g| g <= known) && post_gen >= known
+        };
+        if safe_to_advance {
+            self.schema_known_gen.store(post_gen, Ordering::Release);
+        }
+    }
+
     pub(crate) fn get_table_schema_from_snap(
         &self,
         snap: &volume::Snapshot,
         table_id: TableId,
     ) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
-        let schema_key = keys::meta_key(table_id, b"schema")?;
+        let snap_gen = snap.generation();
+        let ddl_epoch = self.schema_ddl_epoch.load(Ordering::Acquire);
+        let known_gen = self.schema_known_gen.load(Ordering::Acquire);
         let cached = self.schemas.read().get(&table_id).cloned();
-        if let Some(cached) = cached {
-            if snap.get(&schema_key)?.is_some() {
-                return Ok(cached);
-            }
-            self.schemas.write().remove(&table_id);
-            self.names.write().remove(&cached.name);
-            return Err(Error::NotFound);
+        if let Some(ref entry) = cached
+            && entry.ddl_epoch == ddl_epoch
+            && snap_gen >= entry.verified_snap_gen
+            && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
+        {
+            return Ok(Arc::clone(&entry.schema));
         }
-        let raw = snap.get(&schema_key)?.ok_or(Error::NotFound)?;
+
+        let schema_key = keys::meta_key(table_id, b"schema")?;
+        #[cfg(test)]
+        self.schema_snap_lookups.fetch_add(1, Ordering::AcqRel);
+        let Some(raw) = snap.get(&schema_key)? else {
+            // Only evict when the snapshot is at least as new as the cached entry;
+            // historical `as_of` snapshots before `create_table` must not evict live schemas.
+            if let Some(entry) = cached
+                && snap_gen >= entry.verified_snap_gen
+            {
+                self.schemas.write().remove(&table_id);
+                self.names.write().remove(&entry.schema.name);
+            }
+            return Err(Error::NotFound);
+        };
+
         let schema = Arc::new(decode_table_schema(&raw)?);
-        self.schemas.write().insert(table_id, schema.clone());
-        self.names.write().insert(schema.name.clone(), table_id);
+        let is_live_epoch = self.schema_ddl_epoch.load(Ordering::Acquire) == ddl_epoch
+            && snap_gen >= self.schema_ddl_gen.load(Ordering::Acquire);
+        if is_live_epoch {
+            let mut schemas = self.schemas.write();
+            let should_insert = match schemas.get(&table_id) {
+                Some(existing) if existing.ddl_epoch == ddl_epoch => {
+                    snap_gen >= existing.verified_snap_gen
+                }
+                _ => true,
+            };
+            if should_insert {
+                schemas.insert(
+                    table_id,
+                    CachedTableSchema {
+                        schema: Arc::clone(&schema),
+                        verified_snap_gen: snap_gen,
+                        ddl_epoch,
+                    },
+                );
+                self.names.write().insert(schema.name.clone(), table_id);
+            }
+        }
         Ok(schema)
     }
 
@@ -623,4 +721,133 @@ fn system_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod schema_cache_tests {
+    use super::*;
+    use contracts::table::{
+        AttributeType, AttributeValue, KeyAttribute, KeySchema, ProvisionedThroughput, PutItemReq,
+        ReturnValues,
+    };
+    use volume::{Limits, device::Group};
+
+    fn test_schema(id: TableId, name: &str, pk_name: &str) -> TableSchema {
+        TableSchema {
+            id,
+            name: name.into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: pk_name.into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1000,
+        }
+    }
+
+    #[test]
+    fn schema_cache_skips_btree_on_live_epoch_and_falls_back_on_historical_snapshots() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("schema-cache.img");
+        let store = Arc::new(Store::new(
+            Group::create_image(&img, 32 << 20)?,
+            Limits::default(),
+        )?);
+        let engine = TableEngine::new(Arc::clone(&store));
+        let tid = TableId(77);
+
+        // Snapshot taken before table creation (historical as_of generation).
+        let snap_before_create = store.snapshot()?;
+        let schema_v1 = test_schema(tid, "orders-v1", "pk_v1");
+        engine.create_table(&schema_v1)?;
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 0);
+
+        // Live reads at creation gen and advancing data-write gens do ZERO snap.get lookups.
+        let snap_v1 = store.snapshot()?;
+        let s1 = engine.get_table_schema_from_snap(&snap_v1, tid)?;
+        assert_eq!(s1.name, "orders-v1");
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 0);
+
+        let mut item = BTreeMap::new();
+        item.insert("pk_v1".into(), AttributeValue::S("k1".into()));
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        let snap_after_put = store.snapshot()?;
+        assert!(snap_after_put.generation() > snap_v1.generation());
+        let s2 = engine.get_table_schema_from_snap(&snap_after_put, tid)?;
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 0);
+
+        // Historical snapshot prior to create_table falls back to snap.get -> NotFound,
+        // without evicting the live cache entry.
+        assert!(matches!(
+            engine.get_table_schema_from_snap(&snap_before_create, tid),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 1);
+        let s3 = engine.get_table_schema_from_snap(&snap_after_put, tid)?;
+        assert!(Arc::ptr_eq(&s1, &s3));
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 1);
+
+        // Delete and recreate same TableId with v2 schema -> live cache updates immediately,
+        // while historical snap_v1 falls back to snap.get and still sees v1.
+        engine.delete_table(tid)?;
+        let snap_deleted = store.snapshot()?;
+        assert!(matches!(
+            engine.get_table_schema_from_snap(&snap_deleted, tid),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 2);
+
+        let schema_v2 = test_schema(tid, "orders-v2", "pk_v2");
+        engine.create_table(&schema_v2)?;
+        let snap_v2 = store.snapshot()?;
+        let live_v2 = engine.get_table_schema_from_snap(&snap_v2, tid)?;
+        assert_eq!(live_v2.name, "orders-v2");
+        assert_eq!(live_v2.key_schema.partition_key.name, "pk_v2");
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 2);
+
+        let hist_v1 = engine.get_table_schema_from_snap(&snap_v1, tid)?;
+        assert_eq!(hist_v1.name, "orders-v1");
+        assert_eq!(hist_v1.key_schema.partition_key.name, "pk_v1");
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 3);
+
+        // Live cache was not poisoned by historical fallback.
+        let live_v2_again = engine.get_table_schema_from_snap(&snap_v2, tid)?;
+        assert!(Arc::ptr_eq(&live_v2, &live_v2_again));
+        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 3);
+
+        // Freshly opened TableEngine (empty cache) populates once on first lookup, then hits.
+        let reopened = TableEngine::new(Arc::clone(&store));
+        let re_live = reopened.get_table_schema_from_snap(&snap_v2, tid)?;
+        assert_eq!(re_live.name, "orders-v2");
+        assert_eq!(reopened.schema_snap_lookups.load(Ordering::Acquire), 1);
+        let re_live_2 = reopened.get_table_schema_from_snap(&snap_v2, tid)?;
+        assert!(Arc::ptr_eq(&re_live, &re_live_2));
+        assert_eq!(reopened.schema_snap_lookups.load(Ordering::Acquire), 1);
+
+        // External store mutation (e.g. ReplicaApplier deleting a table on a follower)
+        // advances store.generation() past follower's schema_known_gen -> falls back and sees NotFound.
+        engine.delete_table(tid)?;
+        assert!(matches!(
+            reopened.get_table_schema(tid),
+            Err(Error::NotFound)
+        ));
+        Ok(())
+    }
 }

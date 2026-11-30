@@ -16,6 +16,7 @@ use self::{
     tcp_mux::TcpMuxClient,
 };
 use crate::tls::ClientTlsConfig;
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use hyper::HeaderMap;
 use model::{Error, MutexExt, Result};
@@ -23,7 +24,10 @@ use std::{
     future::Future,
     io::{self, Read},
     net::SocketAddr,
-    sync::{Arc, Mutex, OnceLock, atomic::AtomicU32},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -209,9 +213,9 @@ impl Read for RpcResponseBody {
     }
 }
 
-#[derive(Clone)]
 enum ActiveSession {
     Quic {
+        #[allow(dead_code)]
         endpoint: quinn::Endpoint,
         conn: quinn::Connection,
         next_stream_id: Arc<AtomicU32>,
@@ -228,17 +232,43 @@ impl ActiveSession {
     }
 }
 
+struct RpcLane {
+    session: ArcSwapOption<ActiveSession>,
+    connect_lock: Mutex<()>,
+}
+
+impl RpcLane {
+    fn new() -> Self {
+        Self {
+            session: ArcSwapOption::empty(),
+            connect_lock: Mutex::new(()),
+        }
+    }
+}
+
+fn default_rpc_lanes(has_tls: bool) -> usize {
+    if !has_tls {
+        // Plaintext loopback preserves single-socket multiplexing for single-accept servers/tests.
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 4)
+}
+
 struct RpcClientInner {
     target: SocketAddr,
     server_name: String,
     tls: Option<ClientTlsConfig>,
     timeout: Duration,
     prefer_quic: bool,
-    session: Mutex<Option<ActiveSession>>,
+    lanes: Box<[RpcLane]>,
+    next_lane: AtomicUsize,
 }
 
-/// Persistent `:7000` `GJRPC01` client transport: QUIC TLS 1.3 mTLS primary with automatic
-/// multiplexed TCP mTLS fallback (and loopback plaintext TCP mux when `tls = None`).
+/// Persistent `:7000` `GJRPC01` client transport: wait-free N-lane striped session pool
+/// with QUIC TLS 1.3 mTLS primary and automatic multiplexed TCP mTLS fallback
+/// (plus loopback plaintext TCP mux when `tls = None`).
 #[derive(Clone)]
 pub(crate) struct RpcClient {
     inner: Arc<RpcClientInner>,
@@ -251,6 +281,22 @@ impl RpcClient {
         tls: Option<ClientTlsConfig>,
         timeout: Duration,
     ) -> Self {
+        let lane_count = default_rpc_lanes(tls.is_some());
+        Self::with_lanes(target, server_name, tls, timeout, lane_count)
+    }
+
+    pub(crate) fn with_lanes(
+        target: SocketAddr,
+        server_name: String,
+        tls: Option<ClientTlsConfig>,
+        timeout: Duration,
+        lane_count: usize,
+    ) -> Self {
+        let count = lane_count.clamp(1, 16);
+        let lanes = (0..count)
+            .map(|_| RpcLane::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             inner: Arc::new(RpcClientInner {
                 target,
@@ -258,45 +304,49 @@ impl RpcClient {
                 tls,
                 timeout,
                 prefer_quic: true,
-                session: Mutex::new(None),
+                lanes,
+                next_lane: AtomicUsize::new(0),
             }),
         }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_quic_active(&self) -> bool {
-        matches!(
-            self.inner.session.lock_or_recover().as_ref(),
-            Some(ActiveSession::Quic { .. })
-        )
+        self.inner.lanes.iter().any(|lane| {
+            matches!(
+                lane.session.load().as_deref(),
+                Some(ActiveSession::Quic { .. })
+            )
+        })
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_tcp_mux_active(&self) -> bool {
-        matches!(
-            self.inner.session.lock_or_recover().as_ref(),
-            Some(ActiveSession::TcpMux(_))
-        )
+        self.inner.lanes.iter().any(|lane| {
+            matches!(
+                lane.session.load().as_deref(),
+                Some(ActiveSession::TcpMux(_))
+            )
+        })
     }
 
-    fn get_or_connect(&self) -> Result<ActiveSession> {
-        {
-            let mut guard = self.inner.session.lock_or_recover();
-            if let Some(session) = guard.as_ref() {
-                if !session.is_closed() {
-                    return Ok(session.clone());
-                }
-                *guard = None;
-            }
+    fn select_lane(&self) -> usize {
+        let count = self.inner.lanes.len();
+        if count <= 1 {
+            0
+        } else {
+            self.inner.next_lane.fetch_add(1, Ordering::Relaxed) % count
         }
+    }
 
+    fn connect_session(&self) -> Result<ActiveSession> {
         let target = self.inner.target;
         let server_name = self.inner.server_name.clone();
         let tls = self.inner.tls.clone();
         let timeout = self.inner.timeout;
         let prefer_quic = self.inner.prefer_quic;
 
-        let connected = block_on_rpc(async move {
+        block_on_rpc(async move {
             if let Some(tls_cfg) = tls {
                 if prefer_quic {
                     match quic::connect_client(
@@ -330,18 +380,27 @@ impl RpcClient {
                 let mux = TcpMuxClient::connect(target, &server_name, None, timeout).await?;
                 Ok(ActiveSession::TcpMux(mux))
             }
-        })?;
+        })
+    }
 
-        let mut guard = self.inner.session.lock_or_recover();
-        if let Some(existing) = guard.as_ref()
-            && !existing.is_closed()
+    fn get_or_connect(&self, lane_idx: usize) -> Result<Arc<ActiveSession>> {
+        let lane = &self.inner.lanes[lane_idx];
+        if let Some(session) = lane.session.load_full()
+            && !session.is_closed()
         {
-            if let ActiveSession::Quic { endpoint, .. } = connected {
-                endpoint.close(0u32.into(), b"duplicate");
-            }
-            return Ok(existing.clone());
+            return Ok(session);
         }
-        *guard = Some(connected.clone());
+
+        let _guard = lane.connect_lock.lock_or_recover();
+        if let Some(session) = lane.session.load_full() {
+            if !session.is_closed() {
+                return Ok(session);
+            }
+            lane.session.store(None);
+        }
+
+        let connected = Arc::new(self.connect_session()?);
+        lane.session.store(Some(Arc::clone(&connected)));
         Ok(connected)
     }
 
@@ -352,7 +411,8 @@ impl RpcClient {
         body: RpcRequestBody<'_>,
         declared_len: Option<u64>,
     ) -> Result<RpcResponse> {
-        let session = self.get_or_connect()?;
+        let lane_idx = self.select_lane();
+        let session = self.get_or_connect(lane_idx)?;
         let head_bytes = RequestHead::encode_parts(path, declared_len, headers)?;
         let opcode = opcode_for_route(path);
 
@@ -360,38 +420,40 @@ impl RpcClient {
             RpcRequestBody::Bytes(slice) => {
                 let qos = tier_for_request(path, slice);
                 let inline = Bytes::copy_from_slice(slice);
-                self.send_inline(session, opcode, qos, head_bytes, inline)
+                self.send_inline(lane_idx, session, opcode, qos, head_bytes, inline)
             }
             RpcRequestBody::Owned(inline) => {
                 let qos = tier_for_request(path, &inline);
-                self.send_inline(session, opcode, qos, head_bytes, inline)
+                self.send_inline(lane_idx, session, opcode, qos, head_bytes, inline)
             }
             RpcRequestBody::Reader(reader) => {
                 let qos = qos::tier_for_route(path);
-                self.send_reader(session, opcode, qos, head_bytes, reader)
+                self.send_reader(lane_idx, session, opcode, qos, head_bytes, reader)
             }
         }
     }
 
     fn send_inline(
         &self,
-        session: ActiveSession,
+        lane_idx: usize,
+        session: Arc<ActiveSession>,
         opcode: u8,
         qos: QosTier,
         head_bytes: Bytes,
         inline: Bytes,
     ) -> Result<RpcResponse> {
         let timeout = self.inner.timeout;
+        let session_call = Arc::clone(&session);
         let res = block_on_rpc(async move {
-            match session {
+            match &*session_call {
                 ActiveSession::Quic {
                     conn,
                     next_stream_id,
                     ..
                 } => {
-                    let sid = alloc_stream_id(&next_stream_id);
+                    let sid = alloc_stream_id(next_stream_id);
                     quic::execute_unary_or_stream(
-                        conn,
+                        conn.clone(),
                         quic::QuicCallSpec {
                             stream_id: sid,
                             opcode,
@@ -411,14 +473,15 @@ impl RpcClient {
             }
         });
         if let Err(Error::OutcomeUnknown(_)) = &res {
-            self.clear_if_closed();
+            self.clear_if_closed(lane_idx, &session);
         }
         res
     }
 
     fn send_reader(
         &self,
-        session: ActiveSession,
+        lane_idx: usize,
+        session: Arc<ActiveSession>,
         opcode: u8,
         qos: QosTier,
         head_bytes: Bytes,
@@ -431,16 +494,17 @@ impl RpcClient {
         // Sync completion rendez-vous with RPC_RUNTIME task.
         #[allow(clippy::disallowed_methods)]
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<RpcResponse>>(1);
+        let session_call = Arc::clone(&session);
         rt.spawn(async move {
-            let res = match session {
+            let res = match &*session_call {
                 ActiveSession::Quic {
                     conn,
                     next_stream_id,
                     ..
                 } => {
-                    let sid = alloc_stream_id(&next_stream_id);
+                    let sid = alloc_stream_id(next_stream_id);
                     quic::execute_unary_or_stream(
-                        conn,
+                        conn.clone(),
                         quic::QuicCallSpec {
                             stream_id: sid,
                             opcode,
@@ -484,15 +548,16 @@ impl RpcClient {
             Error::OutcomeUnknown("GJRPC01 upload task terminated unexpectedly".into())
         })?;
         if let Err(Error::OutcomeUnknown(_)) = &res {
-            self.clear_if_closed();
+            self.clear_if_closed(lane_idx, &session);
         }
         res
     }
 
-    fn clear_if_closed(&self) {
-        let mut guard = self.inner.session.lock_or_recover();
-        if guard.as_ref().is_some_and(ActiveSession::is_closed) {
-            *guard = None;
+    fn clear_if_closed(&self, lane_idx: usize, failed: &Arc<ActiveSession>) {
+        if failed.is_closed() {
+            let lane = &self.inner.lanes[lane_idx];
+            lane.session
+                .compare_and_swap(failed, None::<Arc<ActiveSession>>);
         }
     }
 }
@@ -801,6 +866,177 @@ mod tests {
                 assert_eq!(read_response_all(resp), expected);
             }
         });
+
+        stop.store(true, Ordering::Release);
+        drop(rpc);
+        let _ = srv_handle.join();
+        Ok(())
+    }
+
+    fn spawn_multi_echo_tcp_mux_server(
+        drop_first_conn_after_one_req: bool,
+    ) -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use self::frame::{
+            FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, QosTier, ResponseHead,
+        };
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_c = Arc::clone(&accepts);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let conn_idx = accepts_c.fetch_add(1, Ordering::AcqRel);
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_nodelay(true);
+                        let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
+                        let stop_conn = Arc::clone(&stop_c);
+                        conns.push(std::thread::spawn(move || {
+                            let mut handled = 0usize;
+                            while !stop_conn.load(Ordering::Acquire) {
+                                let mut raw_hdr = [0u8; HEADER_BYTES];
+                                match conn.read_exact(&mut raw_hdr) {
+                                    Ok(()) => {}
+                                    Err(err)
+                                        if matches!(
+                                            err.kind(),
+                                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                                let hdr = FrameHeader::decode(&raw_hdr).unwrap();
+                                let mut payload = vec![0u8; hdr.payload_len as usize];
+                                if !payload.is_empty() && conn.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                if hdr.is_credit() {
+                                    continue;
+                                }
+                                let (_, consumed) = RequestHead::decode(&payload).unwrap();
+                                let body = &payload[consumed..];
+                                let resp_head = ResponseHead {
+                                    status: 200,
+                                    headers: Vec::new(),
+                                }
+                                .encode()
+                                .unwrap();
+                                let mut out = resp_head;
+                                out.extend_from_slice(body);
+                                let resp_hdr = FrameHeader::new(
+                                    QosTier::P1,
+                                    FLAG_RESPONSE | FLAG_FIN,
+                                    hdr.opcode,
+                                    hdr.stream_id,
+                                    out.len() as u32,
+                                    1024,
+                                )
+                                .unwrap();
+                                if conn.write_all(&resp_hdr.encode()).is_err()
+                                    || conn.write_all(&out).is_err()
+                                    || conn.flush().is_err()
+                                {
+                                    break;
+                                }
+                                handled += 1;
+                                if drop_first_conn_after_one_req && conn_idx == 0 && handled == 1 {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        #[allow(clippy::disallowed_methods)]
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+        (addr, accepts, stop, handle)
+    }
+
+    #[test]
+    fn rpc_striped_lanes_round_robin_and_reconnect_independently() -> Result<()> {
+        assert_eq!(default_rpc_lanes(false), 1);
+        assert!((2..=4).contains(&default_rpc_lanes(true)));
+
+        let (addr, accepts, stop, srv_handle) = spawn_multi_echo_tcp_mux_server(true);
+        let rpc = RpcClient::with_lanes(
+            addr,
+            "localhost".to_owned(),
+            None,
+            Duration::from_secs(3),
+            4,
+        );
+        let headers = test_headers();
+
+        // First 4 calls warm up all 4 lanes via wait-free round-robin.
+        for i in 0..4u8 {
+            let payload = vec![i; 32];
+            let resp = rpc.send(
+                "/v1/objects/write",
+                &headers,
+                RpcRequestBody::Bytes(&payload),
+                Some(payload.len() as u64),
+            )?;
+            assert_eq!(resp.status, 200);
+            assert_eq!(read_response_all(resp), payload);
+        }
+        assert_eq!(accepts.load(Ordering::Acquire), 4);
+        assert!(rpc.is_tcp_mux_active());
+
+        // Give lane 0's dropped connection a brief moment to propagate EOF to TcpMuxClient.
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Next 4 calls hit lanes 0..=3: lane 0 detects closed and reconnects (+1 accept),
+        // while lanes 1..=3 reuse their existing active sessions (0 extra accepts).
+        for i in 4..8u8 {
+            let payload = vec![i; 32];
+            let resp = rpc.send(
+                "/v1/objects/write",
+                &headers,
+                RpcRequestBody::Bytes(&payload),
+                Some(payload.len() as u64),
+            )?;
+            assert_eq!(resp.status, 200);
+            assert_eq!(read_response_all(resp), payload);
+        }
+        assert_eq!(accepts.load(Ordering::Acquire), 5);
+
+        // Subsequent round reuses all 4 lanes with zero new accepts.
+        for i in 8..12u8 {
+            let payload = vec![i; 32];
+            let resp = rpc.send(
+                "/v1/objects/write",
+                &headers,
+                RpcRequestBody::Bytes(&payload),
+                Some(payload.len() as u64),
+            )?;
+            assert_eq!(resp.status, 200);
+            assert_eq!(read_response_all(resp), payload);
+        }
+        assert_eq!(accepts.load(Ordering::Acquire), 5);
 
         stop.store(true, Ordering::Release);
         drop(rpc);
