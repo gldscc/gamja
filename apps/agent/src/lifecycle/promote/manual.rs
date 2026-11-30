@@ -4,7 +4,7 @@ use contracts::{
     agent::{PromotePeer, PromoteTermReply, PromoteTermRequest, StepDownReply, StepDownRequest},
     replication::{AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest},
 };
-use model::{Error, Result, RwLockExt};
+use model::{Error, MutexExt, Result};
 use pool::replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
@@ -48,7 +48,7 @@ impl ReplicationCluster {
             .lock()
             .map_err(|_| Error::OutcomeUnknown("promote_term lock poisoned".into()))?;
 
-        let existing_peers = self.role_state.read_or_recover().peers.clone();
+        let existing_peers = self.role_state.load().peers.clone();
         let quorum_endpoints = self.resolve_promote_peers(&req, &existing_peers)?;
 
         // 1. Pull missing log entries from surviving peers BEFORE advancing local term.
@@ -116,17 +116,20 @@ impl ReplicationCluster {
         self.applier.attach_coordinator(&coord);
         let prev_rt_coord = self.runtime.replace_quorum(coord.clone());
         let prev_role_coord = {
-            let mut guard = self.role_state.write_or_recover();
-            guard.role = ReplicationRole::Primary;
-            let mut next_peers: Vec<PeerEndpoint> = guard
+            let _write = self.role_state_lock.lock_or_recover();
+            let mut next = (**self.role_state.load()).clone();
+            next.role = ReplicationRole::Primary;
+            let mut next_peers: Vec<PeerEndpoint> = next
                 .peers
                 .iter()
                 .filter(|p| !p.config.quorum)
                 .cloned()
                 .collect();
             next_peers.extend(quorum_endpoints);
-            guard.peers = next_peers;
-            guard.coordinator.replace(coord)
+            next.peers = next_peers;
+            let prev = next.coordinator.replace(coord);
+            self.role_state.store(Arc::new(next));
+            prev
         };
         if let Some(old) = prev_role_coord {
             self.retire_coordinator(old);
@@ -154,7 +157,7 @@ impl ReplicationCluster {
                 .cloned()
                 .collect());
         }
-        let tls_guard = self.tls.read_or_recover();
+        let tls_guard = self.tls.load();
         let tls_tuple = tls_guard
             .as_ref()
             .map(|t| (t.ca.as_slice(), t.cert.as_slice(), t.key.as_slice()));

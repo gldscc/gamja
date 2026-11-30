@@ -953,6 +953,7 @@ dependencies = [
 name = "gamja-console"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "auth",
  "base64 0.22.1",
@@ -1050,6 +1051,7 @@ dependencies = [
 name = "gamja-gw-nfs"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "blake3",
  "bytes",
  "contracts",
@@ -1096,6 +1098,7 @@ dependencies = [
 name = "gamja-gw-s3"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "auth",
  "bytes",
@@ -1149,6 +1152,7 @@ dependencies = [
 name = "gamja-gw-webdav"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "auth",
  "bytes",
  "contracts",

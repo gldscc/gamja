@@ -4,7 +4,7 @@
 
 use super::embedder::HttpChunkEmbedder;
 use crate::catalog::Catalog;
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     ObjectService, StateMutation, StatePage, StateStore, StateValue,
     auto_rag::{
@@ -16,12 +16,12 @@ use contracts::{
     state::RecordVisit,
     table::{TableId, TableSchema},
 };
-use model::{DatasetId, Error, Result, RwLockExt, io};
+use model::{DatasetId, Error, Result, io};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -124,7 +124,7 @@ pub struct AutoRagRuntime {
     wake_signal: ShutdownSignal,
     reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
     process_lock: Mutex<()>,
-    fastcdc: RwLock<FastCdcParams>,
+    fastcdc: ArcSwap<FastCdcParams>,
     enqueued_total: AtomicU64,
     dropped_full_total: AtomicU64,
     processed_events_total: AtomicU64,
@@ -140,7 +140,7 @@ impl AutoRagRuntime {
             wake_signal: ShutdownSignal::new(),
             reader: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
-            fastcdc: RwLock::new(FastCdcParams::default()),
+            fastcdc: ArcSwap::from_pointee(FastCdcParams::default()),
             enqueued_total: AtomicU64::new(0),
             dropped_full_total: AtomicU64::new(0),
             processed_events_total: AtomicU64::new(0),
@@ -157,18 +157,16 @@ impl AutoRagRuntime {
     }
 
     pub fn set_fastcdc_params(&self, params: FastCdcParams) {
-        if let Ok(mut guard) = self.fastcdc.write() {
-            *guard = params;
-        }
+        self.fastcdc.store(Arc::new(params));
     }
 
     fn zero_egress_worker(&self) -> AutoRagWorker {
-        let cdc = *self.fastcdc.read_or_recover();
+        let cdc = **self.fastcdc.load();
         AutoRagWorker::zero_egress(self.engine.clone()).with_fastcdc_params(cdc)
     }
 
     fn worker_for_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagWorker> {
-        let cdc = *self.fastcdc.read_or_recover();
+        let cdc = **self.fastcdc.load();
         let embedder: Arc<dyn ChunkEmbedder> = match &policy.dense_embed {
             Some(cfg) => Arc::new(HttpChunkEmbedder::new(cfg)?),
             None => Arc::new(table::auto_rag::NoopEmbedder),

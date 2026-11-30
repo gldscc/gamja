@@ -304,7 +304,7 @@ impl AgentNode {
     }
 
     pub fn microstore_router(&self) -> Option<Arc<MicroStoreRouter>> {
-        self.data.microstore.load_full()
+        self.data.microstore.load().as_ref().map(Arc::clone)
     }
 
     pub fn microstore_shard_for_key(&self, key: &[u8]) -> Option<Arc<MicroStoreShard>> {
@@ -328,11 +328,11 @@ impl AgentNode {
 
     /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.
     pub fn add_microstore_disk(&self, disk: DiskSpec) -> Result<Vec<u32>> {
-        if let Some(router) = self.microstore_router() {
+        if let Some(router) = self.data.microstore.load().as_ref() {
             return router.add_disk(disk);
         }
         let _init = self.data.microstore_init.lock_or_recover();
-        if let Some(router) = self.microstore_router() {
+        if let Some(router) = self.data.microstore.load().as_ref() {
             return router.add_disk(disk);
         }
         let router = Arc::new(MicroStoreRouter::open(

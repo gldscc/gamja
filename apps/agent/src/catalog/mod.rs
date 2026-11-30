@@ -13,12 +13,13 @@ pub use routing::{AdmittedObjects, UserObjectRouter};
 pub use state::{AdmissionLease, LOCAL_INODE_MAX, StateUploadActivity};
 
 use crate::config::AgentConfig;
+use arc_swap::ArcSwap;
 use contracts::{
     ObjectService, StateCondition, StateMutation, StateStore,
     containers::{Container, Kind, UploadActivity},
     files::{FilesError, FilesMetaPort, FilesPort},
 };
-use model::{DatasetId, Error, Result, RwLockExt};
+use model::{CachePadded, DatasetId, Error, MutexExt, Result, RwLockExt};
 use state::{
     ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
     capacity_error, container_key, decode, encode, map_fs, map_port, put_state,
@@ -27,9 +28,16 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+const FILES_SHARDS: usize = 16;
+
+fn files_shard_index(dataset: u64) -> usize {
+    let mixed = dataset.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed ^ (mixed >> 32)) as usize) & (FILES_SHARDS - 1)
+}
 
 /// Pool-owned container directory, share filesystem cache, and admission gate coordinator.
 pub struct Catalog {
@@ -37,8 +45,10 @@ pub struct Catalog {
     pub(in crate::catalog) records: Arc<dyn StateStore>,
     pub(in crate::catalog) objects: Arc<dyn ObjectService>,
     pub(in crate::catalog) uploads: Arc<dyn UploadActivity>,
-    pub(in crate::catalog) active: RwLock<ActiveSet>,
-    pub(in crate::catalog) files: RwLock<BTreeMap<u64, FileEntry>>,
+    pub(in crate::catalog) active: ArcSwap<ActiveSet>,
+    pub(in crate::catalog) active_write: Mutex<()>,
+    pub(in crate::catalog) files: [CachePadded<RwLock<BTreeMap<u64, FileEntry>>>; FILES_SHARDS],
+    pub(in crate::catalog) files_count: AtomicUsize,
     pub(in crate::catalog) mutation: Mutex<()>,
     pub(in crate::catalog) gates: [Gate; 64],
     pub(in crate::catalog) epoch: AtomicU64,
@@ -94,8 +104,10 @@ impl Catalog {
             records: records.clone(),
             objects,
             uploads,
-            active: RwLock::new(ActiveSet::default()),
-            files: RwLock::new(BTreeMap::new()),
+            active: ArcSwap::from_pointee(ActiveSet::default()),
+            active_write: Mutex::new(()),
+            files: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
+            files_count: AtomicUsize::new(0),
             mutation: Mutex::new(()),
             gates: std::array::from_fn(|_| Gate::default()),
             epoch: AtomicU64::new(control.epoch),
@@ -105,9 +117,15 @@ impl Catalog {
         });
         if let Some(f) = root_nfs_files {
             f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
-            this.files
+            let dataset_id = f.dataset_id().0;
+            if this
+                .files_shard(dataset_id)
                 .write_or_recover()
-                .insert(f.dataset_id().0, FileEntry::new(f)?);
+                .insert(dataset_id, FileEntry::new(f)?)
+                .is_none()
+            {
+                this.files_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
         for (name, dataset) in &config.buckets {
             this.seed(Container {
@@ -167,9 +185,7 @@ impl Catalog {
                         }
                         continue;
                     }
-                    this.active
-                        .read_or_recover()
-                        .validate_insert(&record.container)?;
+                    this.active.load().validate_insert(&record.container)?;
                     if record.phase == "creating" {
                         if is_follower {
                             continue;
@@ -188,13 +204,15 @@ impl Catalog {
                         this.filesystem(&record.container)?;
                     }
                     let route = this.cached_route(&record.container)?;
-                    let mut active = this.active.write_or_recover();
-                    if active.len() >= MAX_ACTIVE * 2 {
-                        return Err(Error::ResourceExhausted(
-                            "active container limit exceeded".into(),
-                        ));
-                    }
-                    active.insert(record.container, route)?;
+                    this.update_active(|active| {
+                        if active.len() >= MAX_ACTIVE * 2 {
+                            return Err(Error::ResourceExhausted(
+                                "active container limit exceeded".into(),
+                            ));
+                        }
+                        active.insert(record.container, route)?;
+                        Ok(())
+                    })?;
                 }
                 after = page.next_cursor;
                 if after.is_none() {
@@ -226,17 +244,48 @@ impl Catalog {
         Ok(())
     }
 
+    pub(in crate::catalog) fn files_shard(
+        &self,
+        dataset: u64,
+    ) -> &RwLock<BTreeMap<u64, FileEntry>> {
+        &self.files[files_shard_index(dataset)]
+    }
+
+    pub(in crate::catalog) fn cached_files(&self, dataset: u64) -> Option<Arc<pool::Files>> {
+        self.files_shard(dataset)
+            .read_or_recover()
+            .get(&dataset)
+            .map(|entry| entry.files.clone())
+    }
+
+    pub(in crate::catalog) fn remove_file_entry(&self, dataset: u64) {
+        if self
+            .files_shard(dataset)
+            .write_or_recover()
+            .remove(&dataset)
+            .is_some()
+        {
+            self.files_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(in crate::catalog) fn update_active<R>(
+        &self,
+        f: impl FnOnce(&mut ActiveSet) -> Result<R>,
+    ) -> Result<R> {
+        let _guard = self.active_write.lock_or_recover();
+        let mut next = (**self.active.load()).clone();
+        let out = f(&mut next)?;
+        self.active.store(Arc::new(next));
+        Ok(out)
+    }
+
     pub(in crate::catalog) fn initialize(&self, r: &ContainerRecord) -> Result<()> {
         if r.container.kind == Kind::Share {
             if r.container.slot != 0
                 && let Some(dataset) = self.root_nfs_dataset
             {
-                let root_files = self
-                    .files
-                    .read_or_recover()
-                    .get(&dataset)
-                    .map(|entry| entry.files.clone())
-                    .ok_or(Error::NotFound)?;
+                let root_files = self.cached_files(dataset).ok_or(Error::NotFound)?;
                 match root_files.lookup(root_files.root(), &r.container.name) {
                     Err(FilesError::NotFound) => {}
                     Ok(_) => {
@@ -271,34 +320,39 @@ impl Catalog {
         dataset: DatasetId,
         create: bool,
     ) -> Result<Arc<pool::Files>> {
-        if let Some(entry) = self.files.read_or_recover().get(&dataset.0) {
-            return Ok(entry.files.clone());
+        if let Some(files) = self.cached_files(dataset.0) {
+            return Ok(files);
         }
-        let mut cache = self.files.write_or_recover();
+        let mut cache = self.files_shard(dataset.0).write_or_recover();
         if let Some(entry) = cache.get(&dataset.0) {
             return Ok(entry.files.clone());
         }
-        if cache.len() >= MAX_ACTIVE {
-            return Err(Error::ResourceExhausted(
-                "active filesystem limit reached".into(),
-            ));
+        self.files_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_ACTIVE).then_some(n + 1)
+            })
+            .map_err(|_| Error::ResourceExhausted("active filesystem limit reached".into()))?;
+        let opened = (|| -> Result<Arc<pool::Files>> {
+            let f = self.pool.filesystem(dataset, create)?;
+            f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
+            f.suspend_reclamation();
+            cache.insert(dataset.0, FileEntry::new(f.clone())?);
+            Ok(f)
+        })();
+        if opened.is_err() {
+            self.files_count.fetch_sub(1, Ordering::AcqRel);
         }
-        let f = self.pool.filesystem(dataset, create)?;
-        f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
-        f.suspend_reclamation();
-        cache.insert(dataset.0, FileEntry::new(f.clone())?);
-        Ok(f)
+        opened
     }
 
     /// Resolve a `DatasetId` into a `FilesPort` for `/v1/files*` RPCs.
     pub fn files_port(&self, dataset: DatasetId) -> Result<Arc<dyn FilesPort>> {
-        let active_share = {
-            let active = self.active.read_or_recover();
-            active
-                .datasets
-                .get(&dataset.0)
-                .is_some_and(|d| d.share.is_some())
-        };
+        let active_share = self
+            .active
+            .load()
+            .datasets
+            .get(&dataset.0)
+            .is_some_and(|d| d.share.is_some());
         if !active_share && self.root_nfs_dataset != Some(dataset.0) {
             return Err(Error::NotFound);
         }
@@ -310,7 +364,7 @@ impl Catalog {
         if c.kind != Kind::Share || c.slot == 0 {
             return Ok(None);
         }
-        self.files
+        self.files_shard(c.dataset)
             .read_or_recover()
             .get(&c.dataset)
             .map(|entry| Some(entry.objects.clone()))
@@ -322,7 +376,7 @@ impl Catalog {
         dataset: DatasetId,
     ) -> Result<(AdmissionLease, Option<Arc<dyn ObjectService>>)> {
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
-        let active = self.active.read_or_recover();
+        let active = self.active.load();
         let entry = active.datasets.get(&dataset.0).ok_or(Error::NotFound)?;
         Ok((lease, entry.route.clone()))
     }
@@ -332,12 +386,14 @@ impl Catalog {
     }
 
     pub fn reserved(&self, name: &str) -> bool {
-        self.active.read_or_recover().reserved(name)
+        self.active.load().reserved(name)
     }
 
     pub fn suspend_reclamation(&self) {
-        for entry in self.files.read_or_recover().values() {
-            entry.files.suspend_reclamation();
+        for shard in &self.files {
+            for entry in shard.read_or_recover().values() {
+                entry.files.suspend_reclamation();
+            }
         }
     }
 
@@ -401,8 +457,8 @@ mod tests {
         let dataset = DatasetId(share.dataset);
 
         // Hold a shared read guard while calling files_port / filesystem_by_dataset on the hot path.
-        // Under the previous Mutex this would deadlock; with RwLock both share read access.
-        let held_read = catalog.files.read_or_recover();
+        // Under the previous Mutex this would deadlock; with 16-shard RwLock both share read access.
+        let held_read = catalog.files_shard(share.dataset).read_or_recover();
         assert!(held_read.contains_key(&share.dataset));
         let port = catalog.files_port(dataset)?;
         let fs = catalog.filesystem_by_dataset(dataset, false)?;
@@ -410,7 +466,12 @@ mod tests {
         drop(held_read);
 
         catalog.delete(Kind::Share, "docs", share.revision)?;
-        assert!(!catalog.files.read_or_recover().contains_key(&share.dataset));
+        assert!(
+            !catalog
+                .files_shard(share.dataset)
+                .read_or_recover()
+                .contains_key(&share.dataset)
+        );
         assert!(matches!(catalog.files_port(dataset), Err(Error::NotFound)));
         Ok(())
     }

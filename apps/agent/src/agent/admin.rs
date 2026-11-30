@@ -1,5 +1,6 @@
 use super::maintenance::ActiveMaintenanceTracker;
 use crate::{config::encode_hex, lifecycle::ReplicationCluster};
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::{
         AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
@@ -10,12 +11,12 @@ use contracts::{
     },
     replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
 };
-use model::{Error, Result, RwLockExt};
+use model::{Error, MutexExt, Result};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -40,20 +41,21 @@ pub struct AgentAdminService {
     pub(super) maintenance: Arc<ActiveMaintenanceTracker>,
     pub(super) join_candidates: Vec<PathBuf>,
     pub(super) started: Instant,
-    pub(super) node_state: RwLock<NodeState>,
-    pub(super) rpc_addr: RwLock<String>,
-    pub(super) metrics_addr: RwLock<Option<String>>,
+    pub(super) node_state: ArcSwap<NodeState>,
+    pub(super) node_state_lock: Mutex<()>,
+    pub(super) rpc_addr: ArcSwap<String>,
+    pub(super) metrics_addr: ArcSwapOption<String>,
     pub(super) heartbeat_wake: ShutdownSignal,
     pub(super) scrub_iops_limit: AtomicU32,
 }
 
 impl AgentAdminService {
     pub(super) fn set_rpc_addr(&self, addr: String) {
-        *self.rpc_addr.write_or_recover() = addr;
+        self.rpc_addr.store(Arc::new(addr));
     }
 
     pub(super) fn set_metrics_addr(&self, addr: Option<String>) {
-        *self.metrics_addr.write_or_recover() = addr;
+        self.metrics_addr.store(addr.map(Arc::new));
     }
 
     pub(super) fn node_id(&self) -> &str {
@@ -65,11 +67,14 @@ impl AgentAdminService {
     }
 
     pub fn current_node_state(&self) -> NodeState {
-        *self.node_state.read_or_recover()
+        **self.node_state.load()
     }
 
     pub fn set_state_local(&self, state: NodeState) {
-        *self.node_state.write_or_recover() = state;
+        {
+            let _guard = self.node_state_lock.lock_or_recover();
+            self.node_state.store(Arc::new(state));
+        }
         self.wake_heartbeat();
     }
 
@@ -77,9 +82,12 @@ impl AgentAdminService {
         if self.store.is_fenced() && desired != NodeState::Fenced {
             return;
         }
-        let mut guard = self.node_state.write_or_recover();
-        if *guard != desired {
-            *guard = desired;
+        if **self.node_state.load() == desired {
+            return;
+        }
+        let _guard = self.node_state_lock.lock_or_recover();
+        if **self.node_state.load() != desired {
+            self.node_state.store(Arc::new(desired));
         }
     }
 
@@ -241,8 +249,8 @@ impl AgentAdminService {
                 write_waiters: activity.write_waiters,
                 draining: activity.draining || node_state == NodeState::Draining,
             },
-            rpc_addr: self.rpc_addr.read_or_recover().clone(),
-            metrics_addr: self.metrics_addr.read_or_recover().clone(),
+            rpc_addr: (**self.rpc_addr.load()).clone(),
+            metrics_addr: self.metrics_addr.load().as_deref().cloned(),
             in_flight_maintenance: self.maintenance.snapshot(),
         };
         let io = IoTelemetryCounters {
@@ -319,7 +327,10 @@ impl AgentAdmin for AgentAdminService {
             .ok_or(Error::InvalidArgument("replication is not configured"))?;
         let reply = repl.promote_term(request)?;
         if !self.store.is_fenced() && self.current_node_state() == NodeState::Fenced {
-            *self.node_state.write_or_recover() = NodeState::Active;
+            let _guard = self.node_state_lock.lock_or_recover();
+            if !self.store.is_fenced() && **self.node_state.load() == NodeState::Fenced {
+                self.node_state.store(Arc::new(NodeState::Active));
+            }
         }
         self.wake_heartbeat();
         Ok(reply)

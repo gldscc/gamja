@@ -1,7 +1,8 @@
-//! Projection mount RBAC context and `RwLock`-backed shard/export slot table.
+//! Projection mount RBAC context and wait-free `ArcSwap`-backed shard/export slot table.
 
 use super::{PROJ_FIRST_SHARD, PROJ_MAX_SHARD, ROOT_INODE, quarantine::QuarantineFilesDecorator};
 use crate::shield::QuarantineSet;
+use arc_swap::ArcSwap;
 use contracts::{
     files::FilesPort,
     routing::ShardId,
@@ -10,7 +11,7 @@ use contracts::{
         files_adapter::{ProjectedFilesAdapter, map_proj_error},
     },
 };
-use model::{Error, RwLockExt};
+use model::{Error, MutexExt};
 use nfs::{
     FileSystem,
     remote::RemoteExport,
@@ -18,7 +19,7 @@ use nfs::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex},
 };
 
 /// RBAC context and [`ProjectionPort`] backing `/proj/<id>` exports in `gamja-gw-nfs`.
@@ -63,15 +64,17 @@ impl ProjectionMountContext {
     }
 }
 
+#[derive(Clone)]
 struct SlotTable {
     next_shard: u32,
     by_id: BTreeMap<ProjectionId, (ShardId, Arc<RemoteExport>)>,
-    by_shard: BTreeMap<ShardId, ProjectionId>,
+    by_shard: BTreeMap<ShardId, Arc<RemoteExport>>,
 }
 
 pub(super) struct ProjectionExportsState {
     ctx: ProjectionMountContext,
-    slots: RwLock<SlotTable>,
+    slots: ArcSwap<SlotTable>,
+    mount_lock: Mutex<()>,
     pub(super) read_only: bool,
     quarantine: Arc<QuarantineSet>,
 }
@@ -84,11 +87,12 @@ impl ProjectionExportsState {
     ) -> Self {
         Self {
             ctx,
-            slots: RwLock::new(SlotTable {
+            slots: ArcSwap::from_pointee(SlotTable {
                 next_shard: PROJ_FIRST_SHARD,
                 by_id: BTreeMap::new(),
                 by_shard: BTreeMap::new(),
             }),
+            mount_lock: Mutex::new(()),
             read_only,
             quarantine,
         }
@@ -99,7 +103,7 @@ impl ProjectionExportsState {
         id: &ProjectionId,
     ) -> NfsResult<(ShardId, Arc<RemoteExport>)> {
         {
-            let table = self.slots.read_or_recover();
+            let table = self.slots.load();
             if let Some((shard, export)) = table.by_id.get(id) {
                 return Ok((*shard, Arc::clone(export)));
             }
@@ -108,17 +112,20 @@ impl ProjectionExportsState {
             }
         }
         let export = self.build_export(id)?;
-        let mut table = self.slots.write_or_recover();
-        if let Some((shard, existing)) = table.by_id.get(id) {
+        let _mount = self.mount_lock.lock_or_recover();
+        let current = self.slots.load();
+        if let Some((shard, existing)) = current.by_id.get(id) {
             return Ok((*shard, Arc::clone(existing)));
         }
-        if table.next_shard > PROJ_MAX_SHARD {
+        if current.next_shard > PROJ_MAX_SHARD {
             return Err(NfsError(RESOURCE));
         }
-        let shard = ShardId(table.next_shard);
-        table.next_shard += 1;
-        table.by_id.insert(id.clone(), (shard, Arc::clone(&export)));
-        table.by_shard.insert(shard, id.clone());
+        let mut next = (**current).clone();
+        let shard = ShardId(next.next_shard);
+        next.next_shard += 1;
+        next.by_id.insert(id.clone(), (shard, Arc::clone(&export)));
+        next.by_shard.insert(shard, Arc::clone(&export));
+        self.slots.store(Arc::new(next));
         Ok((shard, export))
     }
 
@@ -140,12 +147,11 @@ impl ProjectionExportsState {
     }
 
     pub(super) fn export_for_shard(&self, shard: ShardId) -> NfsResult<Arc<RemoteExport>> {
-        let table = self.slots.read_or_recover();
-        let id = table.by_shard.get(&shard).ok_or(NfsError(STALE))?;
-        table
-            .by_id
-            .get(id)
-            .map(|(_, e)| Arc::clone(e))
+        self.slots
+            .load()
+            .by_shard
+            .get(&shard)
+            .map(Arc::clone)
             .ok_or(NfsError(STALE))
     }
 
@@ -364,9 +370,9 @@ mod tests {
         let id = ProjectionId::parse("dataset-a").unwrap();
         let (shard, _) = state.export_for_id(&id).unwrap();
 
-        // Hold a shared read guard across concurrent worker lookups: with an RwLock
-        // fast-path, all readers complete concurrently instead of blocking/deadlocking.
-        let _held_read = state.slots.read_or_recover();
+        // Hold a loaded snapshot guard across concurrent worker lookups: with wait-free
+        // ArcSwap `.load()`, all readers complete concurrently without blocking/deadlocking.
+        let _held_snapshot = state.slots.load();
         let barrier = Barrier::new(8);
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -404,9 +410,6 @@ mod tests {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         assert!(shards.iter().all(|&s| s == ShardId(PROJ_FIRST_SHARD)));
-        assert_eq!(
-            state.slots.read_or_recover().next_shard,
-            PROJ_FIRST_SHARD + 1
-        );
+        assert_eq!(state.slots.load().next_shard, PROJ_FIRST_SHARD + 1);
     }
 }

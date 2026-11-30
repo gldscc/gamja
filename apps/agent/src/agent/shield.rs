@@ -4,7 +4,7 @@
 
 use super::shield_service::ShieldObjectService;
 use crate::catalog::Catalog;
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     ObjectService, QuarantineSet,
     containers::{Directory, Kind as ContainerKind},
@@ -17,7 +17,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -78,7 +78,8 @@ pub struct AgentShieldRuntime {
     quarantine: Arc<QuarantineSet>,
     blob: Arc<NativeBlob>,
     catalog: Arc<Catalog>,
-    bucket_cache: RwLock<BTreeMap<DatasetId, String>>,
+    bucket_cache: ArcSwap<BTreeMap<DatasetId, String>>,
+    bucket_cache_write: Mutex<()>,
     events: Mutex<VecDeque<CloudEvent>>,
     broadcast_tx: broadcast::Sender<CloudEvent>,
     external_sink: ArcSwapOption<Arc<dyn ShieldEventSink>>,
@@ -100,7 +101,8 @@ impl AgentShieldRuntime {
             quarantine: Arc::new(QuarantineSet::new()),
             blob,
             catalog,
-            bucket_cache: RwLock::new(initial_buckets),
+            bucket_cache: ArcSwap::from_pointee(initial_buckets),
+            bucket_cache_write: Mutex::new(()),
             events: Mutex::new(VecDeque::with_capacity(64)),
             broadcast_tx,
             external_sink: ArcSwapOption::empty(),
@@ -162,19 +164,23 @@ impl AgentShieldRuntime {
     }
 
     fn resolve_bucket(&self, dataset: DatasetId) -> String {
-        if let Ok(guard) = self.bucket_cache.try_read()
-            && let Some(name) = guard.get(&dataset)
-        {
+        if let Some(name) = self.bucket_cache.load().get(&dataset) {
             return name.clone();
         }
-        if let Ok(entries) = self.catalog.containers(ContainerKind::Bucket)
-            && let Ok(mut guard) = self.bucket_cache.write()
-        {
-            for entry in entries {
-                guard.insert(DatasetId(entry.dataset), entry.name);
-            }
-            if let Some(name) = guard.get(&dataset) {
+        if let Ok(entries) = self.catalog.containers(ContainerKind::Bucket) {
+            let _guard = self.bucket_cache_write.lock_or_recover();
+            let current = self.bucket_cache.load();
+            if let Some(name) = current.get(&dataset) {
                 return name.clone();
+            }
+            let mut next = (**current).clone();
+            for entry in entries {
+                next.insert(DatasetId(entry.dataset), entry.name);
+            }
+            let resolved = next.get(&dataset).cloned();
+            self.bucket_cache.store(Arc::new(next));
+            if let Some(name) = resolved {
+                return name;
             }
         }
         format!("dataset-{}", dataset.0)

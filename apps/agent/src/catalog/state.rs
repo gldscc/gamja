@@ -97,14 +97,14 @@ impl FileEntry {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DatasetEntry {
     pub(super) buckets: usize,
     pub(super) share: Option<Arc<Container>>,
     pub(super) route: Option<Arc<dyn ObjectService>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ActiveSet {
     pub(super) buckets: BTreeMap<String, Arc<Container>>,
     pub(super) shares: BTreeMap<String, Arc<Container>>,

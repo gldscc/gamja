@@ -2,6 +2,7 @@
 //! Non-blocking P2 S3 object outbox emitter (`0 ms` overhead on `PutObject` / `DeleteObject`).
 
 use crate::shield::ShieldOutboxHook;
+use arc_swap::ArcSwap;
 use contracts::{
     StateStore,
     containers::{Directory, Kind as ContainerKind},
@@ -13,7 +14,7 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -111,7 +112,8 @@ enum QueuedOutboxItem {
 }
 
 struct BucketNameCache {
-    buckets: RwLock<BTreeMap<DatasetId, String>>,
+    buckets: ArcSwap<BTreeMap<DatasetId, String>>,
+    write_lock: Mutex<()>,
     catalog: Option<Arc<dyn Directory + Send + Sync>>,
 }
 
@@ -125,22 +127,18 @@ impl BucketNameCache {
             map.insert(ds, name.clone());
         }
         Self {
-            buckets: RwLock::new(map),
+            buckets: ArcSwap::from_pointee(map),
+            write_lock: Mutex::new(()),
             catalog,
         }
     }
 
     fn try_get(&self, dataset: DatasetId) -> Option<String> {
-        self.buckets
-            .try_read()
-            .ok()
-            .and_then(|guard| guard.get(&dataset).cloned())
+        self.buckets.load().get(&dataset).cloned()
     }
 
     async fn resolve_async(&self, dataset: DatasetId) -> Option<String> {
-        if let Ok(guard) = self.buckets.read()
-            && let Some(name) = guard.get(&dataset)
-        {
+        if let Some(name) = self.buckets.load().get(&dataset) {
             return Some(name.clone());
         }
         let catalog = self.catalog.as_ref()?.clone();
@@ -148,11 +146,18 @@ impl BucketNameCache {
             .await
             .ok()?
             .ok()?;
-        let mut guard = self.buckets.write().ok()?;
-        for entry in listed {
-            guard.insert(DatasetId(entry.dataset), entry.name);
+        let _guard = self.write_lock.lock().ok()?;
+        let current = self.buckets.load();
+        if let Some(name) = current.get(&dataset) {
+            return Some(name.clone());
         }
-        guard.get(&dataset).cloned()
+        let mut next = (**current).clone();
+        for entry in listed {
+            next.insert(DatasetId(entry.dataset), entry.name);
+        }
+        let resolved = next.get(&dataset).cloned();
+        self.buckets.store(Arc::new(next));
+        resolved
     }
 }
 
@@ -219,10 +224,15 @@ impl S3OutboxEmitter {
 
     /// Seed additional `bucket -> DatasetId` mappings into the fast in-memory cache.
     pub fn seed_buckets(&self, buckets: &BTreeMap<String, DatasetId>) {
-        if let Ok(mut guard) = self.buckets.buckets.write() {
+        if buckets.is_empty() {
+            return;
+        }
+        if let Ok(_guard) = self.buckets.write_lock.lock() {
+            let mut next = (**self.buckets.buckets.load()).clone();
             for (name, &ds) in buckets {
-                guard.insert(ds, name.clone());
+                next.insert(ds, name.clone());
             }
+            self.buckets.buckets.store(Arc::new(next));
         }
     }
 
