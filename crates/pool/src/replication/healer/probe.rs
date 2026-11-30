@@ -1,4 +1,4 @@
-use super::{ClusterSnapshot, HealerState, MAX_IN_MEMORY_HEAL_BYTES};
+use super::{ClusterSnapshot, MAX_IN_MEMORY_HEAL_BYTES};
 use contracts::replication::{ReplicaId, STRIPE_CHUNK_BYTES, ShardKey, StripeManifest};
 use model::{Error, Result};
 use placement::replication::ReplicaTarget;
@@ -82,37 +82,6 @@ pub(super) fn count_cluster_nodes(targets: &[ReplicaTarget]) -> (usize, usize) {
     let total = nodes.len();
     let unhealthy = nodes.values().filter(|&&bad| bad).count();
     (unhealthy, total)
-}
-
-pub(super) fn refill_tokens(state: &mut HealerState, now_ms: u64, rate_bytes_per_sec: u64) {
-    if now_ms <= state.last_refill_ms {
-        return;
-    }
-    let elapsed_ms = now_ms - state.last_refill_ms;
-    let added = ((u128::from(elapsed_ms) * u128::from(rate_bytes_per_sec)) / 1000) as u64;
-    state.tokens_bytes = state
-        .tokens_bytes
-        .saturating_add(added)
-        .min(rate_bytes_per_sec);
-    state.last_refill_ms = now_ms;
-}
-
-pub(super) fn can_spend_tokens(available: u64, needed: u64, rate_bytes_per_sec: u64) -> bool {
-    if needed == 0 {
-        return true;
-    }
-    available >= needed || (needed > rate_bytes_per_sec && available >= rate_bytes_per_sec)
-}
-
-pub(super) fn spend_tokens(state: &mut HealerState, spent: u64, rate_bytes_per_sec: u64) {
-    if spent <= state.tokens_bytes {
-        state.tokens_bytes -= spent;
-    } else {
-        let deficit = spent - state.tokens_bytes;
-        state.tokens_bytes = 0;
-        let debt_ms = ((u128::from(deficit) * 1000) / u128::from(rate_bytes_per_sec).max(1)) as u64;
-        state.last_refill_ms = state.last_refill_ms.saturating_add(debt_ms);
-    }
 }
 
 pub(super) enum HealBuffer {

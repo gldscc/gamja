@@ -20,6 +20,7 @@ pub mod scrub;
 pub mod shield;
 pub mod telemetry_ring;
 pub mod telemetry_rollup;
+pub mod throttle;
 pub use backup::{
     BackupManifest, BackupObjectInput, BackupVerifyReport, IncrementalBackupEngine, PitrTarget,
     RestoredObject, RestoredSnapshot, RestoredWormSnapshot, ScheduleEvaluation,
@@ -44,3 +45,4 @@ pub use telemetry_ring::{
     RollupResolution, TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer, TelemetryRollupStore,
     TelemetrySample,
 };
+pub use throttle::BandwidthBucket;

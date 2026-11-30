@@ -12,6 +12,7 @@ mod probe;
 mod repair;
 
 use super::{ErasureReader, ManifestStore, reader::is_recoverable};
+use crate::throttle::BandwidthBucket;
 use contracts::replication::{
     BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, SegmentId, ShardKey, ShardStore,
     StripeHealth, StripeManifest, StripeState,
@@ -19,9 +20,7 @@ use contracts::replication::{
 use model::{Error, MutexExt, Result};
 use orphan::{enqueue_relocated_orphans, validate_orphan_delete_grace_ms};
 use placement::{PlacementPolicy, replication::ReplicaTarget};
-use probe::{
-    StripeProbe, can_spend_tokens, count_cluster_nodes, probe_stripe, refill_tokens, spend_tokens,
-};
+use probe::{StripeProbe, count_cluster_nodes, probe_stripe};
 use repair::{HealAssignment, PushedStripe, SweepContext, plan_assignments, reconstruct_and_push};
 use std::{
     collections::BTreeMap,
@@ -44,8 +43,7 @@ pub struct ClusterSnapshot {
 
 pub(super) struct HealerState {
     first_unhealthy_seen: BTreeMap<ShardKey, u64>,
-    pub(super) tokens_bytes: u64,
-    pub(super) last_refill_ms: u64,
+    bucket: BandwidthBucket,
     scan_cursor: Option<SegmentId>,
     last_report: Option<ReconcileReport>,
 }
@@ -62,16 +60,19 @@ pub struct SelfHealer {
 impl SelfHealer {
     pub fn new(store: Arc<Store>, policy: ReconcilePolicy, clock: Arc<dyn Clock>) -> Result<Self> {
         policy.validate()?;
-        let now_ms = clock.now_ms();
+        let bucket = BandwidthBucket::with_clock(
+            policy.max_repair_bytes_per_sec,
+            policy.max_repair_bytes_per_sec,
+            Arc::clone(&clock),
+        );
         Ok(Self {
             store,
-            policy: policy.clone(),
+            policy,
             clock,
             orphan_delete_grace_ms: DEFAULT_ORPHAN_DELETE_GRACE_MS,
             state: Mutex::new(HealerState {
                 first_unhealthy_seen: BTreeMap::new(),
-                tokens_bytes: policy.max_repair_bytes_per_sec,
-                last_refill_ms: now_ms,
+                bucket,
                 scan_cursor: None,
                 last_report: None,
             }),
@@ -151,7 +152,7 @@ impl SelfHealer {
         }
 
         let now_ms = self.clock.now_ms();
-        let batch = self.fetch_next_manifest_batch(manifests, now_ms)?;
+        let batch = self.fetch_next_manifest_batch(manifests)?;
         let mut ctx = SweepContext {
             cluster,
             target_by_replica: cluster.targets.iter().map(|t| (t.replica, t)).collect(),
@@ -177,11 +178,10 @@ impl SelfHealer {
     fn fetch_next_manifest_batch(
         &self,
         manifests: &dyn ManifestStore,
-        now_ms: u64,
     ) -> Result<Vec<StripeManifest>> {
         let scan_after = {
             let mut state = self.state.lock().map_err(|_| poisoned())?;
-            refill_tokens(&mut state, now_ms, self.policy.max_repair_bytes_per_sec);
+            state.bucket.refill();
             state.scan_cursor
         };
 
@@ -322,11 +322,7 @@ impl SelfHealer {
 
     fn has_bandwidth_budget(&self, needed_bytes: u64) -> Result<bool> {
         let state = self.state.lock().map_err(|_| poisoned())?;
-        Ok(can_spend_tokens(
-            state.tokens_bytes,
-            needed_bytes,
-            self.policy.max_repair_bytes_per_sec,
-        ))
+        Ok(state.bucket.can_spend(needed_bytes))
     }
 
     fn commit_repaired_stripe(
@@ -348,11 +344,7 @@ impl SelfHealer {
         )?;
 
         let mut state = self.state.lock().map_err(|_| poisoned())?;
-        spend_tokens(
-            &mut state,
-            pushed.repaired_bytes,
-            self.policy.max_repair_bytes_per_sec,
-        );
+        state.bucket.spend(pushed.repaired_bytes);
         for assignment in assignments {
             state.first_unhealthy_seen.remove(&ShardKey {
                 segment: old_manifest.segment,

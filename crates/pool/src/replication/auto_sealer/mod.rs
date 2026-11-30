@@ -13,6 +13,7 @@ mod sweep;
 use super::{
     Clock, ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest, SegmentSealer, SystemClock,
 };
+use crate::throttle::BandwidthBucket;
 use contracts::replication::{
     AutoSealStats, ErasureScheme, ReplicaGroupId, ReplicaId, STRIPE_CHUNK_BYTES, SegmentId,
     ShardStore, StripeManifest,
@@ -116,20 +117,14 @@ pub struct AutoSealReport {
     pub sealed_manifests: Vec<StripeManifest>,
 }
 
-pub(super) struct ThrottleState {
-    pub(super) tokens_bytes: u64,
-    pub(super) last_refill_ms: u64,
-}
-
 /// Bounded Tier 2 asynchronous auto-sealer for closed immutable segments.
 pub struct AutoSealer {
     pub(super) store: Arc<Store>,
     pub(super) sealer: Arc<SegmentSealer>,
     pub(super) scratch_root: PathBuf,
     pub(super) config: AutoSealerConfig,
-    pub(super) clock: Arc<dyn Clock>,
     pub(super) stop: AtomicBool,
-    pub(super) throttle: Mutex<ThrottleState>,
+    pub(super) throttle: Mutex<BandwidthBucket>,
     sealed_segments_total: AtomicU64,
     sealed_bytes_total: AtomicU64,
     pub(super) skipped_insufficient_domains_total: AtomicU64,
@@ -148,17 +143,14 @@ impl AutoSealer {
         config.validate()?;
         let tmp_root = scratch_root.join(".auto-seal-tmp");
         ensure_dir(&tmp_root)?;
-        let now_ms = clock.now_ms();
+        let bucket =
+            BandwidthBucket::with_clock(config.max_bytes_per_sec, config.max_bytes_per_sec, clock);
         Ok(Self {
             store,
             sealer,
             scratch_root: tmp_root,
-            throttle: Mutex::new(ThrottleState {
-                tokens_bytes: config.max_bytes_per_sec,
-                last_refill_ms: now_ms,
-            }),
+            throttle: Mutex::new(bucket),
             config,
-            clock,
             stop: AtomicBool::new(false),
             sealed_segments_total: AtomicU64::new(0),
             sealed_bytes_total: AtomicU64::new(0),
