@@ -1,0 +1,198 @@
+use super::super::{maintenance::ActiveMaintenanceTracker, tree::TreeSyncState};
+use crate::{
+    config::{AgentConfig, StaticTlsPem, ZeroKnobRuntimeTuning, resolve_zero_knob_limits},
+    lifecycle::{ApprovalWorkers, ReplicationCluster},
+};
+use contracts::admission::Credits;
+use model::{DatasetId, Error, Result};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use transport::{
+    BootstrapHandle, PkiMaterial, ServerHandle, ShutdownSignal, TlsReloadCallback, bootstrap,
+};
+use zeroize::Zeroizing;
+
+pub(super) struct StoragePlane {
+    pub(super) zero_knob: ZeroKnobRuntimeTuning,
+    pub(super) server_slot: Arc<Mutex<Option<ServerHandle>>>,
+    pub(super) repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>>,
+    pub(super) bootstrap_handle: Option<BootstrapHandle>,
+    pub(super) pki_material: Option<PkiMaterial>,
+    pub(super) static_tls: Option<StaticTlsPem>,
+    pub(super) bearer_token: Option<Zeroizing<String>>,
+    pub(super) owner: Arc<pool::approval::Owner>,
+    pub(super) pool_id: [u8; 16],
+    pub(super) credits: Option<Arc<Credits>>,
+    pub(super) heartbeat_wake: ShutdownSignal,
+    pub(super) maintenance: Arc<ActiveMaintenanceTracker>,
+    pub(super) tree_state: Arc<TreeSyncState>,
+    pub(super) microstore_config: pool::MicroStoreConfig,
+    pub(super) microstore_router: Option<Arc<pool::MicroStoreRouter>>,
+    pub(super) approval_workers: ApprovalWorkers,
+    pub(super) root_files: Option<Arc<pool::Files>>,
+}
+
+impl StoragePlane {
+    pub(super) fn tls_tuple(&self) -> Option<(&[u8], &[u8], &[u8])> {
+        if let Some(ref pki) = self.pki_material {
+            Some((
+                pki.ca_pem.as_slice(),
+                pki.cert_pem.as_slice(),
+                pki.key_pem.as_slice(),
+            ))
+        } else {
+            self.static_tls
+                .as_ref()
+                .map(|s| (s.ca.as_slice(), s.cert.as_slice(), s.key.as_slice()))
+        }
+    }
+}
+
+pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
+    config.validate()?;
+    let limits = config.limits.build()?;
+    let zero_knob = resolve_zero_knob_limits(config, &limits);
+    eprintln!(
+        "gamja-agent zero-knob tuning: node_id={} ram={} max_conn={} memtable={} wal_gc={} bg_threads={}",
+        config.node_id,
+        zero_knob.hardware.effective_ram_bytes,
+        zero_knob.max_connections,
+        zero_knob.memtable_budget_bytes,
+        zero_knob.wal_group_commit_max,
+        zero_knob.background_worker_threads,
+    );
+
+    let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
+    let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
+    let reload_slot = server_slot.clone();
+    let reload_repl = repl_slot.clone();
+    let on_tls_reload: TlsReloadCallback = Arc::new(move |cert, key, ca| {
+        let guard = reload_slot
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("agent server slot poisoned".into()))?;
+        if let Some(server) = guard.as_ref() {
+            server.reload_tls(cert, key, ca)?;
+        }
+        if let Ok(rguard) = reload_repl.lock()
+            && let Some(repl) = rguard.as_ref()
+        {
+            repl.update_tls(ca, cert, key);
+        }
+        Ok(())
+    });
+
+    let bootstrap_handle = match config.build_bootstrap_config()? {
+        Some(boot_cfg) => Some(bootstrap(boot_cfg, Some(on_tls_reload))?),
+        None => None,
+    };
+    let pki_material = bootstrap_handle.as_ref().and_then(BootstrapHandle::pki);
+    let static_tls = config.read_static_tls()?;
+    let bearer_token = config.read_bearer_token()?;
+
+    let owner = Arc::new(pool::approval::Owner::open_for_serving(
+        &config.devices,
+        config.approval_directory.as_deref(),
+        limits.clone(),
+    )?);
+    let pool_id = owner.id();
+    if let Some(expected) = config.expected_group()?
+        && pool_id != expected
+    {
+        return Err(Error::Conflict(
+            "opened Pool identity does not match expected_pool_id".into(),
+        ));
+    }
+
+    if config.storage.journal_wait_ms != 0 {
+        let admission = owner.raw_store().create_node_journal_admission(
+            limits.max_write_waiters,
+            Duration::from_millis(config.storage.journal_wait_ms),
+        )?;
+        owner.raw_store().attach_node_journal_admission(admission)?;
+    }
+    let credits = if config.storage.coordinated_io {
+        let store = owner.raw_store();
+        store.enable_device_queue_with_limits(&limits)?;
+        store.enable_commit_queue()?;
+        Some(Credits::new(
+            config.max_blocking_workers,
+            limits.memory_bytes,
+            limits.max_transfer_bytes,
+            [
+                config.block.is_some(),
+                config.buckets_enabled,
+                config.shares_enabled || config.nfs_root.is_some(),
+            ],
+        )?)
+    } else {
+        None
+    };
+
+    let heartbeat_wake = ShutdownSignal::new();
+    let maintenance = ActiveMaintenanceTracker::new();
+    let tree_state = Arc::new(TreeSyncState::new(config.node_id.clone()));
+
+    let microstore_config = config
+        .storage
+        .build_microstore_config(config.approval_directory.clone(), limits.clone());
+    let microstore_router = if config.storage.uses_microstore_router() {
+        let disks = config.storage.resolve_microstore_disks(&config.devices);
+        Some(Arc::new(pool::MicroStoreRouter::open(
+            microstore_config.clone(),
+            disks,
+        )?))
+    } else {
+        None
+    };
+
+    let approval_workers =
+        ApprovalWorkers::start(&[(owner.as_ref(), config.max_blocking_workers)])?;
+    let root_files = open_root_files(config, &owner)?;
+
+    Ok(StoragePlane {
+        zero_knob,
+        server_slot,
+        repl_slot,
+        bootstrap_handle,
+        pki_material,
+        static_tls,
+        bearer_token,
+        owner,
+        pool_id,
+        credits,
+        heartbeat_wake,
+        maintenance,
+        tree_state,
+        microstore_config,
+        microstore_router,
+        approval_workers,
+        root_files,
+    })
+}
+
+fn open_root_files(
+    config: &AgentConfig,
+    owner: &pool::approval::Owner,
+) -> Result<Option<Arc<pool::Files>>> {
+    let Some(nfs_cfg) = &config.nfs_root else {
+        return Ok(None);
+    };
+    let files = owner.filesystem(DatasetId(nfs_cfg.dataset), nfs_cfg.create)?;
+    files.suspend_reclamation();
+    if nfs_cfg.root_mode.is_some() || nfs_cfg.root_uid.is_some() || nfs_cfg.root_gid.is_some() {
+        files
+            .setattr(
+                files.root(),
+                &filesystem::model::SetAttributes {
+                    mode: nfs_cfg.root_mode,
+                    uid: nfs_cfg.root_uid,
+                    gid: nfs_cfg.root_gid,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| Error::Backend(Box::new(e)))?;
+    }
+    Ok(Some(files))
+}
