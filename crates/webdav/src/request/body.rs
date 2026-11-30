@@ -1,6 +1,9 @@
 use super::*;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
-use hyper::body::{Body, Frame, SizeHint};
+use hyper::{
+    Request,
+    body::{Body, Frame, Incoming, SizeHint},
+};
 use std::{
     io,
     pin::Pin,
