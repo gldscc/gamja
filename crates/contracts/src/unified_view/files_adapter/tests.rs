@@ -1,12 +1,20 @@
 use super::*;
-use contracts::unified_view::{
-    CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInodeKind,
-    ProjectionActor, ProjectionMode, ProjectionRbacScope, ProjectionSource,
+use crate::{
+    files::FilesPort,
+    unified_view::{
+        CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
+        ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort,
+        ProjectionRbacScope, ProjectionRef, ProjectionSource,
+    },
 };
 use model::Error;
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicUsize, Ordering},
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 struct PagedSpyProjectionPort {
@@ -234,30 +242,31 @@ impl ProjectionPort for PagedSpyProjectionPort {
     }
 }
 
-fn make_files_port(names: &[&str]) -> (Arc<PagedSpyProjectionPort>, ProjectionFilesPort) {
-    let spy = Arc::new(PagedSpyProjectionPort::with_names(names));
-    let port = ProjectionFilesPort::new(
-        spy.clone(),
-        ProjectionId::parse("spy-proj").unwrap(),
-        "alice".into(),
-        Vec::new(),
-        Arc::new(QuarantineSet::default()),
-    );
-    (spy, port)
-}
-
 #[test]
-fn files_port_readdir_and_readdir_names_use_cursor_paging() {
-    let (empty_spy, empty_port) = make_files_port(&[]);
+fn cursor_paging_readdir_and_readdir_names_avoid_full_readdir() {
+    let empty_spy = Arc::new(PagedSpyProjectionPort::with_names(&[]));
+    let empty_port = ProjectedFilesAdapter::new(
+        empty_spy.clone(),
+        ProjectionId::parse("empty-proj").unwrap(),
+        "alice",
+        Vec::new(),
+    )
+    .with_cursor_paging(true);
     let empty = empty_port.readdir(ROOT_INODE, 0, 4).unwrap();
     assert!(empty.entries.is_empty());
     assert!(empty.eof);
     assert_eq!(empty_spy.full_readdir_calls.load(Ordering::Relaxed), 0);
 
     let names = ["a", "b", "c", "d", "e", "f", "g"];
-    let (spy, files) = make_files_port(&names);
+    let spy = Arc::new(PagedSpyProjectionPort::with_names(&names));
+    let files = ProjectedFilesAdapter::new(
+        spy.clone(),
+        ProjectionId::parse("spy-proj").unwrap(),
+        "alice",
+        Vec::new(),
+    )
+    .with_cursor_paging(true);
 
-    // Multi-page readdir via cookie cursor: exact page_size=3 -> [3, 3, 1].
     let p1 = files.readdir(ROOT_INODE, 0, 3).unwrap();
     assert!(!p1.eof);
     assert_eq!(
@@ -268,7 +277,6 @@ fn files_port_readdir_and_readdir_names_use_cursor_paging() {
         vec![(1, "a"), (2, "b"), (3, "c")]
     );
 
-    // Mid-page resume (simulating NFS maxcount truncation at cookie 2).
     let resumed = files.readdir(ROOT_INODE, 2, 3).unwrap();
     assert!(!resumed.eof);
     assert_eq!(
@@ -293,7 +301,7 @@ fn files_port_readdir_and_readdir_names_use_cursor_paging() {
     assert_eq!(spy.page_calls.load(Ordering::Relaxed), 3);
 
     // Cold cache miss ordinal fallback returns entries after ordinal 4 cleanly.
-    files.cursor_cache.lock().unwrap().by_cookie.clear();
+    files.cursor_cache.as_ref().unwrap().lock().unwrap().clear();
     let cold = files.readdir(ROOT_INODE, 4, 3).unwrap();
     assert!(cold.eof);
     assert_eq!(
@@ -304,7 +312,6 @@ fn files_port_readdir_and_readdir_names_use_cursor_paging() {
         vec![(5, "e"), (6, "f"), (7, "g")]
     );
 
-    // readdir_names also uses readdir_page without calling full readdir.
     let n1 = files.readdir_names(ROOT_INODE, Some("c"), 2).unwrap();
     assert!(!n1.eof);
     assert_eq!(

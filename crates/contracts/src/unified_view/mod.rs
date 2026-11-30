@@ -5,8 +5,10 @@
 //! synchronous [`ProjectionPort`] trait shared across `pool::projection`,
 //! `nfs`, `registry`, `gamja-controller`, and `gamja-console`.
 
+pub mod files_adapter;
 mod port;
 
+pub use files_adapter::ProjectedFilesAdapter;
 pub use port::{
     CreateProjectionReq, DeleteProjectionReq, MAX_PROJECTION_PATH_BYTES, ProjectedDirPage,
     ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionPort, ProjectionRef,

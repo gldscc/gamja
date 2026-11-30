@@ -5,56 +5,19 @@ use super::{
     ProjectedFilesAdapter, ROOT_INODE, STREAM_CHUNK_BYTES,
     helpers::{map_proj_error, to_file_attributes},
 };
-use contracts::{
+use crate::{
     FileProperty,
     files::{
-        DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-        FilesExportInfo, FilesPort, FilesResult, MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS,
-        PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
+        DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
+        FilesExportInfo, FilesPort, FilesResult, MAX_WRITE_GROUP_OPS, PropertyChange,
+        TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
-    unified_view::{ProjectedInode, ProjectedInodeKind, ProjectionActor},
+    unified_view::{ProjectedInodeKind, ProjectionActor},
 };
 use std::{
     io::{Cursor, Read, Write},
     sync::atomic::AtomicBool,
 };
-
-impl ProjectedFilesAdapter {
-    fn readdir_page(
-        &self,
-        directory: u64,
-        limit: usize,
-        limit_err: &'static str,
-        keep: impl FnMut(&ProjectedInode) -> bool,
-        mut cmp: impl FnMut(&ProjectedInode, &ProjectedInode) -> std::cmp::Ordering,
-    ) -> FilesResult<DirPage> {
-        if limit == 0 {
-            return Err(FilesError::invalid(limit_err));
-        }
-        let capped = limit.min(MAX_DIR_PAGE_LIMIT);
-        let mut children = self
-            .port
-            .readdir(&self.projection_id, directory, &self.principal, &self.roles)
-            .map_err(map_proj_error)?;
-        children.retain(keep);
-        if children.len() > capped + 1 {
-            children.select_nth_unstable_by(capped, &mut cmp);
-            children.truncate(capped + 1);
-        }
-        children.sort_unstable_by(cmp);
-        let eof = children.len() <= capped;
-        let entries = children
-            .into_iter()
-            .take(capped)
-            .map(|node| DirEntry {
-                cookie: node.inode,
-                name: node.name,
-                inode: node.inode,
-            })
-            .collect();
-        Ok(DirPage { entries, eof })
-    }
-}
 
 impl FilesPort for ProjectedFilesAdapter {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
@@ -93,7 +56,10 @@ impl FilesPort for ProjectedFilesAdapter {
     }
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        self.readdir_page(
+        if let Some(cache) = &self.cursor_cache {
+            return self.readdir_with_cursor_cache(cache, directory, after_cookie, limit);
+        }
+        self.readdir_select_nth_page(
             directory,
             limit,
             "readdir limit must be positive",
@@ -108,13 +74,7 @@ impl FilesPort for ProjectedFilesAdapter {
         after_name: Option<&str>,
         limit: usize,
     ) -> FilesResult<DirPage> {
-        self.readdir_page(
-            directory,
-            limit,
-            "readdir_names limit must be positive",
-            |node| after_name.is_none_or(|cursor| node.name.as_str() > cursor),
-            |a, b| a.name.cmp(&b.name),
-        )
+        self.readdir_by_names(directory, after_name, limit)
     }
 
     fn create(

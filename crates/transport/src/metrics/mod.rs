@@ -3,12 +3,16 @@
 //! Bounded connection count (`MAX_CONNECTIONS = 16`), 2s request timeout, and 256 KiB reply cap.
 //! Never acquires the storage writer mutex; reads lock-free snapshots via [`MetricsSource`].
 
+mod encoder;
 mod prometheus;
 mod prometheus_repl;
 mod prometheus_table;
 mod server;
 mod table;
 
+pub use encoder::{
+    HistogramFamily, LabeledSample, MetricFamily, POW2_LATENCY_SHIFTS, PrometheusEncoder,
+};
 pub use prometheus::render_prometheus;
 pub use server::{MetricsServerHandle, probe_loopback, start_metrics_server};
 pub use table::{TableRpcMetrics, TableTelemetryMetrics};

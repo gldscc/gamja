@@ -154,10 +154,14 @@ pub trait ProjectionPort: Send + Sync {
             ));
         }
         let mut entries = self.readdir(projection_id, dir_inode, principal, roles)?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
         if let Some(cursor) = after {
             entries.retain(|node| node.name.as_str() > cursor);
         }
+        if entries.len() > limit + 1 {
+            entries.select_nth_unstable_by(limit, |a, b| a.name.cmp(&b.name));
+            entries.truncate(limit + 1);
+        }
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let eof = entries.len() <= limit;
         entries.truncate(limit);
         Ok(ProjectedDirPage { entries, eof })

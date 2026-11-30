@@ -422,12 +422,11 @@ fn serve_ha(mut config: ControllerConfig) -> Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let shutdown = transport::wait_shutdown_signal();
+        tokio::pin!(shutdown);
         loop {
             tokio::select! {
-                result = tokio::signal::ctrl_c() => { result?; break; }
-                _ = terminate.recv() => break,
+                result = &mut shutdown => { result?; break; }
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
                     if node.is_finished() {
                         return node.shutdown().and(Err(Error::OutcomeUnknown("controller listener stopped".into())));

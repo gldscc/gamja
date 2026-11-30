@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Attribute, export ID, and error mapping helpers for [`super::ProjectedFilesAdapter`].
 
-use contracts::{
+use crate::{
     files::{FileAttributes, FileKind, FileTime, FilesError},
     unified_view::{ProjectedInode, ProjectedInodeKind, ProjectionId},
 };
@@ -70,7 +70,8 @@ pub(super) fn derive_export_id(projection_id: &ProjectionId) -> [u8; 16] {
     out
 }
 
-pub(super) fn map_proj_error(error: Error) -> FilesError {
+/// Map a projection-layer [`model::Error`] into a POSIX [`FilesError`].
+pub fn map_proj_error(error: Error) -> FilesError {
     match error {
         Error::Unauthorized => FilesError::Permission,
         Error::NotFound => FilesError::NotFound,

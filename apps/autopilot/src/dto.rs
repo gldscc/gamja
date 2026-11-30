@@ -6,13 +6,11 @@ use autopilot::{
 };
 use contracts::events::{CloudEvent, EventSeverity};
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt::Write as _,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use transport::PrometheusEncoder;
 
 /// Lock-free OpenMetrics counters and gauges exposed on `:9090/metrics`.
 #[derive(Debug)]
@@ -51,20 +49,18 @@ impl AutopilotMetrics {
 
     /// Render OpenMetrics / Prometheus 0.0.4 exposition text.
     pub fn render_openmetrics(&self) -> String {
-        let mut out = String::with_capacity(1024);
+        let mut enc = PrometheusEncoder::with_capacity(1024);
         let ready = u8::from(self.is_ready());
-
-        let _ = writeln!(
-            out,
-            "# HELP gamja_node_ready Whether gamja-autopilot is ready to serve requests (1=ready, 0=not ready)."
-        );
-        let _ = writeln!(out, "# TYPE gamja_node_ready gauge");
-        let _ = writeln!(out, "gamja_node_ready {ready}");
-        self.append_autopilot_series(&mut out);
-        out
+        enc.gauge(
+            "gamja_node_ready",
+            "Whether gamja-autopilot is ready to serve requests (1=ready, 0=not ready).",
+        )
+        .value(ready);
+        self.append_autopilot_series(&mut enc);
+        enc.into_string()
     }
 
-    fn append_autopilot_series(&self, out: &mut String) {
+    fn append_autopilot_series(&self, enc: &mut PrometheusEncoder) {
         let llm_enabled = u8::from(self.llm_enabled.load(Ordering::Acquire));
         let tickets = self.tickets_total.load(Ordering::Relaxed);
         let coalesced = self.incidents_coalesced_total.load(Ordering::Relaxed);
@@ -73,60 +69,47 @@ impl AutopilotMetrics {
         let sub_events = self.subscriber_events_total.load(Ordering::Relaxed);
         let chain_valid = u8::from(self.audit_chain_valid.load(Ordering::Acquire));
 
-        let _ = writeln!(
-            out,
-            "# HELP gamja_autopilot_llm_enabled Whether outbound LLM reasoning is configured (1=enabled, 0=disabled)."
-        );
-        let _ = writeln!(out, "# TYPE gamja_autopilot_llm_enabled gauge");
-        let _ = writeln!(out, "gamja_autopilot_llm_enabled {llm_enabled}");
+        enc.gauge(
+            "gamja_autopilot_llm_enabled",
+            "Whether outbound LLM reasoning is configured (1=enabled, 0=disabled).",
+        )
+        .value(llm_enabled);
 
-        let _ = writeln!(
-            out,
-            "# HELP gamja_autopilot_tickets_total Total operational alert tickets processed."
-        );
-        let _ = writeln!(out, "# TYPE gamja_autopilot_tickets_total counter");
-        let _ = writeln!(out, "gamja_autopilot_tickets_total {tickets}");
+        enc.counter(
+            "gamja_autopilot_tickets_total",
+            "Total operational alert tickets processed.",
+        )
+        .value(tickets);
 
-        let _ = writeln!(
-            out,
-            "# HELP gamja_autopilot_incidents_coalesced_total Total duplicate alert tickets coalesced within the dedup window."
-        );
-        let _ = writeln!(
-            out,
-            "# TYPE gamja_autopilot_incidents_coalesced_total counter"
-        );
-        let _ = writeln!(out, "gamja_autopilot_incidents_coalesced_total {coalesced}");
+        enc.counter(
+            "gamja_autopilot_incidents_coalesced_total",
+            "Total duplicate alert tickets coalesced within the dedup window.",
+        )
+        .value(coalesced);
 
-        let _ = writeln!(
-            out,
-            "# HELP gamja_autopilot_approvals_pending Current number of pending Tier-2 human approval cards."
-        );
-        let _ = writeln!(out, "# TYPE gamja_autopilot_approvals_pending gauge");
-        let _ = writeln!(out, "gamja_autopilot_approvals_pending {pending}");
+        enc.gauge(
+            "gamja_autopilot_approvals_pending",
+            "Current number of pending Tier-2 human approval cards.",
+        )
+        .value(pending);
 
-        let _ = writeln!(
-            out,
-            "# HELP gamja_autopilot_ask_total Total operator Q&A queries handled."
-        );
-        let _ = writeln!(out, "# TYPE gamja_autopilot_ask_total counter");
-        let _ = writeln!(out, "gamja_autopilot_ask_total {asks}");
+        enc.counter(
+            "gamja_autopilot_ask_total",
+            "Total operator Q&A queries handled.",
+        )
+        .value(asks);
 
-        let _ = writeln!(
-            out,
-            "# HELP gamja_autopilot_subscriber_events_total Total Event Bus outbox events observed by the headless subscriber."
-        );
-        let _ = writeln!(
-            out,
-            "# TYPE gamja_autopilot_subscriber_events_total counter"
-        );
-        let _ = writeln!(out, "gamja_autopilot_subscriber_events_total {sub_events}");
+        enc.counter(
+            "gamja_autopilot_subscriber_events_total",
+            "Total Event Bus outbox events observed by the headless subscriber.",
+        )
+        .value(sub_events);
 
-        let _ = writeln!(
-            out,
-            "# HELP gamja_autopilot_audit_chain_valid Whether the BLAKE3 audit hash chain verifies cleanly (1=valid, 0=corrupt)."
-        );
-        let _ = writeln!(out, "# TYPE gamja_autopilot_audit_chain_valid gauge");
-        let _ = writeln!(out, "gamja_autopilot_audit_chain_valid {chain_valid}");
+        enc.gauge(
+            "gamja_autopilot_audit_chain_valid",
+            "Whether the BLAKE3 audit hash chain verifies cleanly (1=valid, 0=corrupt).",
+        )
+        .value(chain_valid);
     }
 }
 
@@ -139,9 +122,9 @@ impl transport::MetricsSource for AutopilotMetrics {
     }
 
     fn extra_openmetrics(&self) -> Option<String> {
-        let mut out = String::with_capacity(1024);
-        self.append_autopilot_series(&mut out);
-        Some(out)
+        let mut enc = PrometheusEncoder::with_capacity(1024);
+        self.append_autopilot_series(&mut enc);
+        Some(enc.into_string())
     }
 }
 

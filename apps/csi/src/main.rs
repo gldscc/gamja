@@ -120,14 +120,8 @@ impl Drop for CsiSocket {
 }
 
 async fn shutdown() {
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut terminate) => {
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-        }
-        Err(error) => {
-            eprintln!("gamja-csi: SIGTERM handler unavailable: {error}");
-            let _ = tokio::signal::ctrl_c().await;
-        }
+    if let Err(error) = transport::wait_shutdown_signal().await {
+        eprintln!("gamja-csi: shutdown signal listener failed: {error}");
     }
 }
 

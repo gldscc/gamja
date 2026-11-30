@@ -12,6 +12,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     path::Path,
+    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,7 +32,7 @@ pub trait GatewayConfig: Sized {
     fn validate(&self) -> Result<()>;
 }
 
-/// Static CLI metadata describing one MSA gateway binary.
+/// Static CLI metadata describing one MSA gateway or daemon binary.
 #[derive(Clone, Copy, Debug)]
 pub struct GatewayCliSpec {
     pub bin_name: &'static str,
@@ -39,6 +40,7 @@ pub struct GatewayCliSpec {
     pub serve_usage: &'static str,
     pub check_config_usage: &'static str,
     pub probe_usage: &'static str,
+    pub check_config_ok_message: Option<&'static str>,
     pub help_on_empty: bool,
 }
 
@@ -51,6 +53,7 @@ impl GatewayCliSpec {
             serve_usage: usage,
             check_config_usage: usage,
             probe_usage: usage,
+            check_config_ok_message: None,
             help_on_empty: false,
         }
     }
@@ -68,10 +71,32 @@ impl GatewayCliSpec {
         self
     }
 
+    /// Override the stdout confirmation printed by `check-config` on success.
+    pub const fn with_check_config_ok_message(mut self, message: &'static str) -> Self {
+        self.check_config_ok_message = Some(message);
+        self
+    }
+
     /// Print `usage` and exit `Ok(())` when invoked with no arguments (instead of returning `InvalidArgument`).
     pub const fn with_help_on_empty(mut self, help_on_empty: bool) -> Self {
         self.help_on_empty = help_on_empty;
         self
+    }
+}
+
+/// Standard binary entrypoint wrapper: skips `argv[0]`, dispatches `args`, logs errors to stderr,
+/// and returns [`ExitCode::SUCCESS`] or [`ExitCode::FAILURE`].
+pub fn run_daemon_main<F>(bin_name: &str, dispatch: F) -> ExitCode
+where
+    F: FnOnce(&[OsString]) -> Result<()>,
+{
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match dispatch(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{bin_name}: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -103,7 +128,11 @@ where
         Some("check-config") => {
             let config = load_config_arg::<C>(args, spec.check_config_usage)?;
             config.validate()?;
-            println!("{} configuration is valid.", spec.bin_name);
+            if let Some(message) = spec.check_config_ok_message {
+                println!("{message}");
+            } else {
+                println!("{} configuration is valid.", spec.bin_name);
+            }
             Ok(())
         }
         Some("probe") => {
@@ -199,6 +228,14 @@ impl GatewayRuntime {
     /// CPU-aware multi-thread Tokio runtime using [`default_io_worker_threads`].
     pub fn auto_multi_thread(max_blocking_workers: Option<usize>) -> Self {
         Self::multi_thread_with_blocking(default_io_worker_threads(), max_blocking_workers)
+    }
+
+    /// Build a multi-thread runtime from optional explicit I/O worker count and blocking pool cap.
+    pub fn from_io_limits(io_worker_threads: Option<usize>, max_blocking_workers: usize) -> Self {
+        match io_worker_threads {
+            Some(workers) => Self::multi_thread_with_blocking(workers, Some(max_blocking_workers)),
+            None => Self::auto_multi_thread(Some(max_blocking_workers)),
+        }
     }
 
     /// Override runtime shutdown drain timeout.
@@ -478,8 +515,17 @@ mod tests {
             .expect_err("empty without help_on_empty errors");
         assert!(matches!(empty_err, Error::InvalidArgument(_)));
 
-        let help_spec = SPEC.with_help_on_empty(true);
+        let help_spec = SPEC
+            .with_help_on_empty(true)
+            .with_check_config_ok_message("custom ok");
+        assert_eq!(help_spec.check_config_ok_message, Some("custom ok"));
         run_gateway_cli::<DummyCfg, _>(&help_spec, &[], |_| Ok(())).expect("empty help ok");
+        run_gateway_cli::<DummyCfg, _>(
+            &help_spec,
+            &[OsString::from("check-config"), OsString::from("test.toml")],
+            |_| Ok(()),
+        )
+        .expect("check-config custom message ok");
         run_gateway_cli::<DummyCfg, _>(&SPEC, &[OsString::from("--help")], |_| Ok(()))
             .expect("help ok");
 
@@ -581,5 +627,14 @@ mod tests {
             current_rt.handle().runtime_flavor(),
             tokio::runtime::RuntimeFlavor::CurrentThread
         );
+
+        let limited_rt = GatewayRuntime::from_io_limits(Some(2), 4)
+            .build()
+            .expect("from_io_limits explicit runtime");
+        assert_eq!(limited_rt.metrics().num_workers(), 2);
+        let auto_limited_rt = GatewayRuntime::from_io_limits(None, 4)
+            .build()
+            .expect("from_io_limits auto runtime");
+        assert!(auto_limited_rt.metrics().num_workers() >= 1);
     }
 }
