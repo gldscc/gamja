@@ -287,7 +287,7 @@ async fn start_oidc(authority: &Authority) -> (auth::LoginStart, BTreeMap<String
     (login, fields)
 }
 fn mapping(issuer: &str) -> Mapping {
-    Mapping{role_arn:"arn:aws:iam::123456789012:role/storage".into(),issuer:issuer.into(),subjects_any:vec![],groups_any:vec!["operators".into()],roles_any:vec![],allow_any_authenticated:false,console_admin:true,enabled:true,policy_json:json!({"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string()}
+    Mapping{role_arn:"arn:aws:iam::123456789012:role/storage".into(),issuer:issuer.into(),subjects_any:vec![],groups_any:vec!["operators".into()],roles_any:vec![],allow_any_authenticated:false,console_admin:true,enabled:true,policy_json:json!({"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string(),trusted_principals:vec![],external_id:None}
 }
 
 #[tokio::test]

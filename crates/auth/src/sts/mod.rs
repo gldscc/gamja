@@ -1,8 +1,10 @@
-//! Local temporary S3 credentials issued only after external JWT and mapping checks.
+//! Local temporary credentials issued after external JWT or SigV4 STS verification.
+pub mod assume;
+
 use crate::{
     Authority,
     identity::Identity,
-    policy::Policy,
+    policy::{Mapping, Policy},
     records::{self, Kind},
 };
 use base64::{
@@ -37,14 +39,22 @@ pub struct SigningCredential {
 const STS_SESSION_CACHE_TTL: Duration = Duration::from_secs(5);
 const MIN_STS_SESSION_CACHE_CAPACITY: usize = 64;
 const MAX_STS_SESSION_CACHE_CAPACITY: usize = 4096;
+const DEFAULT_ACCOUNT_ID: &str = "000000000000";
 
 pub(crate) struct CachedSigningSession {
-    secret_key: String,
-    session_token: String,
-    principal: String,
-    policy: Arc<Policy>,
-    issued: Arc<Issued>,
-    cached_at: Instant,
+    pub(crate) secret_key: String,
+    pub(crate) session_token: Option<String>,
+    pub(crate) expires_at: Option<u64>,
+    pub(crate) principal: String,
+    pub(crate) policy: Arc<Policy>,
+    pub(crate) session_policy: Option<Arc<Policy>>,
+    pub(crate) identity: Option<Arc<Identity>>,
+    pub(crate) chain_depth: u8,
+    pub(crate) role_arn: String,
+    pub(crate) account_id: String,
+    pub(crate) user_id: String,
+    pub(crate) session_name: Option<String>,
+    pub(crate) cached_at: Instant,
 }
 
 struct StsCacheEntry {
@@ -99,11 +109,11 @@ impl StsSessionCache {
         self.state.read_or_recover().entries.len()
     }
 
-    fn epoch(&self) -> u64 {
+    pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
 
-    fn get(&self, access: &str) -> Option<Arc<CachedSigningSession>> {
+    pub(crate) fn get(&self, access: &str) -> Option<Arc<CachedSigningSession>> {
         let ttl = self.ttl();
         let expired = {
             let state = self.state.read_or_recover();
@@ -126,7 +136,7 @@ impl StsSessionCache {
         None
     }
 
-    fn insert_if_epoch(
+    pub(crate) fn insert_if_epoch(
         &self,
         access: &str,
         session: Arc<CachedSigningSession>,
@@ -175,7 +185,7 @@ impl StsSessionCache {
         self.state
             .write_or_recover()
             .entries
-            .retain(|_, entry| entry.session.issued.role_arn != role_arn);
+            .retain(|_, entry| entry.session.role_arn != role_arn);
     }
 }
 
@@ -183,17 +193,54 @@ impl StsSessionCache {
 pub struct SigningSession {
     pub credential: SigningCredential,
     policy: Arc<Policy>,
-    issued: Arc<Issued>,
+    session_policy: Option<Arc<Policy>>,
+    identity: Option<Arc<Identity>>,
     rbac: Option<Arc<crate::rbac::Policy>>,
     quarantine: Arc<crate::quarantine::QuarantineSet>,
+    pub(crate) chain_depth: u8,
+    pub(crate) role_arn: String,
+    pub(crate) account_id: String,
+    pub(crate) user_id: String,
+    pub(crate) session_name: Option<String>,
 }
 impl SigningSession {
+    pub fn role_arn(&self) -> &str {
+        &self.role_arn
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    pub fn chain_depth(&self) -> u8 {
+        self.chain_depth
+    }
+
+    pub fn session_policy(&self) -> Option<&Policy> {
+        self.session_policy.as_deref()
+    }
+
+    pub fn caller_arn(&self) -> String {
+        assume::build_caller_identity_arn(
+            &self.account_id,
+            &self.role_arn,
+            self.session_name.as_deref(),
+            &self.user_id,
+        )
+    }
+
     /// Wait-free check whether this signing identity or its subject is quarantined.
     pub fn is_quarantined(&self) -> bool {
         self.quarantine.is_quarantined(&self.credential.principal)
             || self
-                .quarantine
-                .is_quarantined(&self.issued.identity.subject)
+                .identity
+                .as_ref()
+                .is_some_and(|id| self.quarantine.is_quarantined(&id.subject))
+            || self.quarantine.is_quarantined(&self.user_id)
     }
 
     /// Enforce wait-free quarantine on a SigV4 action; returns canonical quarantine error on denial.
@@ -210,25 +257,59 @@ impl SigningSession {
         if self.check_quarantine(action).is_err() {
             return Ok(false);
         }
-        Ok(action.len() <= 128
-            && resource.len() <= 4096
-            && self.issued.expires > crate::now()?
-            && self.policy.allows(action, resource)
-            && self
-                .rbac
+        let now = crate::now()?;
+        if action.len() > 128
+            || resource.len() > 4096
+            || self.credential.expires_at.is_some_and(|exp| exp <= now)
+            || !self.policy.allows(action, resource)
+            || !self
+                .session_policy
                 .as_ref()
-                .is_none_or(|p| p.bind(&self.issued.identity).s3(action, resource, true)))
+                .is_none_or(|sp| sp.allows(action, resource))
+        {
+            return Ok(false);
+        }
+        if let Some(rbac) = &self.rbac {
+            let Some(identity) = &self.identity else {
+                return Ok(false);
+            };
+            return Ok(rbac.bind(identity).service_action(action, resource, true));
+        }
+        Ok(true)
     }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Issued {
-    identity: Identity,
-    role_arn: String,
-    session_name: String,
-    expires: u64,
-    revoked: bool,
+pub(super) struct Issued {
+    pub(super) identity: Identity,
+    pub(super) role_arn: String,
+    pub(super) session_name: String,
+    pub(super) expires: u64,
+    pub(super) revoked: bool,
+    #[serde(default)]
+    pub(super) session_policy_json: Option<String>,
+    #[serde(default)]
+    pub(super) chain_depth: u8,
+    #[serde(default)]
+    pub(super) assumed_via_sts: bool,
+    #[serde(default)]
+    pub(super) caller_principals: Vec<String>,
 }
+
+impl Issued {
+    fn authorized_by_mapping(&self, mapping: &Mapping) -> bool {
+        if !mapping.enabled {
+            return false;
+        }
+        if self.assumed_via_sts {
+            let refs: Vec<&str> = self.caller_principals.iter().map(String::as_str).collect();
+            mapping.trusts_principal(&refs)
+        } else {
+            mapping.matches(&self.identity)
+        }
+    }
+}
+
 fn key(access: &str) -> Result<String> {
     if access.len() != 36
         || !access.starts_with("GJAS")
@@ -240,6 +321,20 @@ fn key(access: &str) -> Result<String> {
     }
     Ok(format!("auth/v1/credential/{access}"))
 }
+
+pub(super) fn validate_session_name(session_name: &str) -> Result<()> {
+    if !(2..=64).contains(&session_name.len())
+        || !session_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
+    {
+        return Err(Error::InvalidArgument(
+            "invalid STS duration or role session name",
+        ));
+    }
+    Ok(())
+}
+
 impl Authority {
     pub async fn assume_role_with_web_identity(
         &self,
@@ -248,17 +343,35 @@ impl Authority {
         session_name: &str,
         duration_seconds: u64,
     ) -> Result<TemporaryCredentials> {
+        self.assume_role_with_web_identity_with_policy(
+            token,
+            role,
+            session_name,
+            duration_seconds,
+            None,
+        )
+        .await
+    }
+
+    pub async fn assume_role_with_web_identity_with_policy(
+        &self,
+        token: &str,
+        role: &str,
+        session_name: &str,
+        duration_seconds: u64,
+        session_policy_json: Option<&str>,
+    ) -> Result<TemporaryCredentials> {
         let _permit = self.enter()?;
         if duration_seconds > self.config.credential_max_ttl.as_secs()
             || !(900..=3600).contains(&duration_seconds)
-            || !(2..=64).contains(&session_name.len())
-            || !session_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
         {
             return Err(Error::InvalidArgument(
                 "invalid STS duration or role session name",
             ));
+        }
+        validate_session_name(session_name)?;
+        if let Some(policy_json) = session_policy_json {
+            Policy::parse_session_policy(policy_json)?;
         }
         let (identity, token_exp) = self.verify_external(token, None).await?;
         let mapping = self
@@ -272,6 +385,24 @@ impl Authority {
         if expires <= crate::now()? {
             return Err(Error::Unauthorized);
         }
+        self.persist_issued_credentials(Issued {
+            identity,
+            role_arn: mapping.role_arn,
+            session_name: session_name.into(),
+            expires,
+            revoked: false,
+            session_policy_json: session_policy_json.map(str::to_owned),
+            chain_depth: 0,
+            assumed_via_sts: false,
+            caller_principals: Vec::new(),
+        })
+        .await
+    }
+
+    pub(super) async fn persist_issued_credentials(
+        &self,
+        issued: Issued,
+    ) -> Result<TemporaryCredentials> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|e| Error::Backend(Box::new(e)))?;
         let access = format!(
@@ -281,18 +412,13 @@ impl Authority {
                 .map(|b| format!("{b:02X}"))
                 .collect::<String>()
         );
-        let principal = identity.principal(role);
-        self.check_write_allowed(&principal, Some(&identity.subject))?;
+        let principal = issued.identity.principal(&issued.role_arn);
+        self.check_write_allowed(&principal, Some(&issued.identity.subject))?;
+        let expires = issued.expires;
         self.create_counted(
             Kind::Credential,
             key(&access)?,
-            &Issued {
-                identity,
-                role_arn: mapping.role_arn,
-                session_name: session_name.into(),
-                expires,
-                revoked: false,
-            },
+            &issued,
             self.config.max_credentials,
         )
         .await?;
@@ -307,6 +433,7 @@ impl Authority {
             principal,
         })
     }
+
     fn secret(&self, access: &str) -> String {
         STANDARD.encode(self.signature("sts-secret", access.as_bytes()))
     }
@@ -332,43 +459,64 @@ impl Authority {
         if self
             .mapping(&issued.role_arn)
             .await?
-            .is_none_or(|mapping| !mapping.matches(&issued.identity))
+            .is_none_or(|mapping| !issued.authorized_by_mapping(&mapping))
         {
             return Ok(None);
         }
         Ok(Some(issued))
     }
-    fn signing_session_from_cached(&self, cached: &CachedSigningSession) -> SigningSession {
+
+    pub(crate) fn signing_session_from_cached(
+        &self,
+        cached: &CachedSigningSession,
+    ) -> SigningSession {
         SigningSession {
             credential: SigningCredential {
                 secret_key: cached.secret_key.clone(),
-                session_token: Some(cached.session_token.clone()),
-                expires_at: Some(cached.issued.expires),
+                session_token: cached.session_token.clone(),
+                expires_at: cached.expires_at,
                 principal: cached.principal.clone(),
             },
-            issued: Arc::clone(&cached.issued),
             policy: Arc::clone(&cached.policy),
+            session_policy: cached.session_policy.as_ref().map(Arc::clone),
+            identity: cached.identity.as_ref().map(Arc::clone),
             rbac: self.active_rbac(),
             quarantine: Arc::clone(&self.quarantine),
+            chain_depth: cached.chain_depth,
+            role_arn: cached.role_arn.clone(),
+            account_id: cached.account_id.clone(),
+            user_id: cached.user_id.clone(),
+            session_name: cached.session_name.clone(),
         }
     }
 
     pub async fn signing_session(&self, access: &str) -> Result<Option<SigningSession>> {
         let _request = self.enter()?;
-        let key = match key(access) {
-            Ok(key) => key,
-            Err(Error::Unauthorized) => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        self.signing_session_inner(access).await
+    }
+
+    pub(crate) async fn signing_session_inner(
+        &self,
+        access: &str,
+    ) -> Result<Option<SigningSession>> {
+        if access.is_empty() || access.len() > 128 {
+            return Ok(None);
+        }
         if let Some(cached) = self.sts_cache.get(access) {
             // SECURITY INVARIANT: verify live expiry on every cache hit; QuarantineSet
             // (ArcSwap) is bound live via `self.quarantine` inside `SigningSession`.
-            if cached.issued.expires <= crate::now()? {
+            let now = crate::now()?;
+            if cached.expires_at.is_some_and(|exp| exp <= now) {
                 self.sts_cache.invalidate_access(access);
                 return Ok(None);
             }
             return Ok(Some(self.signing_session_from_cached(&cached)));
         }
+        let key = match key(access) {
+            Ok(key) => key,
+            Err(Error::Unauthorized) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let cache_epoch = self.sts_cache.epoch();
         let permit = self
             .state_slots
@@ -376,7 +524,7 @@ impl Authority {
             .try_acquire_owned()
             .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
         let store = self.records.clone();
-        let (issued, policy) = match tokio::task::spawn_blocking(move || {
+        let (issued, policy, session_policy) = match tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut session = None;
             store.read_inline(&mut |lookup| {
@@ -398,15 +546,23 @@ impl Authority {
                 let Some(raw) = lookup(&crate::session::mapping_key(&issued.role_arn))? else {
                     return Ok(());
                 };
-                let mapping: crate::policy::Mapping = records::decode(&raw)?;
+                let mapping: Mapping = records::decode(&raw)?;
                 let policy = mapping
                     .validated_policy()
                     .map_err(|_| Error::Corruption("invalid stored permission mapping".into()))?;
                 if mapping.role_arn != issued.role_arn {
                     return Err(Error::Corruption("permission mapping key mismatch".into()));
                 }
-                if mapping.matches(&issued.identity) {
-                    session = Some((issued, policy));
+                if issued.authorized_by_mapping(&mapping) {
+                    let session_policy = issued
+                        .session_policy_json
+                        .as_deref()
+                        .map(Policy::parse_session_policy)
+                        .transpose()
+                        .map_err(|_| {
+                            Error::Corruption("invalid stored STS session policy".into())
+                        })?;
+                    session = Some((issued, policy, session_policy));
                 }
                 Ok(())
             })?;
@@ -418,12 +574,21 @@ impl Authority {
             Some(session) => session,
             None => return Ok(None),
         };
+        let (account_id, _) = assume::parse_role_account_and_name(&issued.role_arn);
+        let user_id = format!("{access}:{}", issued.session_name);
         let cached = Arc::new(CachedSigningSession {
             secret_key: self.secret(access),
-            session_token: self.token(access),
+            session_token: Some(self.token(access)),
+            expires_at: Some(issued.expires),
             principal: issued.identity.principal(&issued.role_arn),
             policy: Arc::new(policy),
-            issued: Arc::new(issued),
+            session_policy: session_policy.map(Arc::new),
+            chain_depth: issued.chain_depth,
+            role_arn: issued.role_arn.clone(),
+            account_id: account_id.unwrap_or(DEFAULT_ACCOUNT_ID).to_owned(),
+            user_id,
+            session_name: Some(issued.session_name.clone()),
+            identity: Some(Arc::new(issued.identity)),
             cached_at: Instant::now(),
         });
         self.sts_cache
@@ -474,13 +639,20 @@ impl Authority {
             .mapping(&issued.role_arn)
             .await?
             .ok_or(Error::Unauthorized)?;
-        Ok(mapping.matches(&issued.identity)
+        let session_policy = issued
+            .session_policy_json
+            .as_deref()
+            .map(Policy::parse_session_policy)
+            .transpose()?;
+        Ok(issued.authorized_by_mapping(&mapping)
             && Policy::parse(&mapping.policy_json)?.allows(action, resource)
-            && self
-                .config
-                .rbac
+            && session_policy
                 .as_ref()
-                .is_none_or(|p| p.bind(&issued.identity).s3(action, resource, true)))
+                .is_none_or(|sp| sp.allows(action, resource))
+            && self.active_rbac().as_ref().is_none_or(|p| {
+                p.bind(&issued.identity)
+                    .service_action(action, resource, true)
+            }))
     }
     pub async fn revoke(&self, cookie: &str, csrf: &str, access: &str) -> Result<()> {
         let _permit = self.enter()?;
@@ -612,6 +784,8 @@ mod tests {
             console_admin: false,
             enabled,
             policy_json: policy_json.to_owned(),
+            trusted_principals: Vec::new(),
+            external_id: None,
         }
     }
 
@@ -636,6 +810,10 @@ mod tests {
             session_name: "sess-1".to_owned(),
             expires,
             revoked: false,
+            session_policy_json: None,
+            chain_depth: 0,
+            assumed_via_sts: false,
+            caller_principals: Vec::new(),
         };
         let encoded = records::encode(&issued).unwrap();
         store.save(&key(&access).unwrap(), &encoded).unwrap();

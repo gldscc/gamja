@@ -1145,6 +1145,8 @@ async fn iam_policy_question_mark_wildcard_does_not_leak_whole_bucket_bytes() {
             ]
         }"#
         .into(),
+        trusted_principals: Vec::new(),
+        external_id: None,
     }];
 
     let mut bucket_map = BTreeMap::new();

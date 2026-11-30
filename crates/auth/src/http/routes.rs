@@ -1,5 +1,5 @@
 use super::wire::{body, body_json, escape, field, form, iso8601, json, set_cookie, text};
-use crate::Authority;
+use crate::{Authority, sigv4::SigV4Request, sts::assume::AssumeRoleRequest};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Request, Response, body::Incoming};
@@ -343,52 +343,114 @@ impl Authority {
     }
 
     async fn handle_sts_route(&self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>> {
-        let body = body(request).await?;
-        let fields = form(&body)?;
-        if fields.keys().any(|key| {
-            ![
-                "Action",
-                "Version",
-                "RoleArn",
-                "RoleSessionName",
-                "WebIdentityToken",
-                "DurationSeconds",
-            ]
-            .contains(&key.as_str())
-        }) {
-            return Err(Error::InvalidArgument(
-                "unsupported STS parameter; session policy parameters are not implemented",
-            ));
-        }
-        if field(&fields, "Action")? != "AssumeRoleWithWebIdentity"
-            || field(&fields, "Version")? != "2011-06-15"
-        {
+        let (parts, incoming) = request.into_parts();
+        let raw_body = streaming::http::collect_limited_body(incoming, 64 * 1024)
+            .await
+            .map_err(|_| Error::InvalidArgument("body exceeds64KiB or incomplete"))?;
+        let fields = form(&raw_body)?;
+        if field(&fields, "Version")? != "2011-06-15" {
             return Err(Error::InvalidArgument("unsupported STS action"));
         }
-        let duration = fields
-            .get("DurationSeconds")
-            .map(|v| v.parse::<u64>())
-            .transpose()
-            .map_err(|_| Error::InvalidArgument("invalid duration"))?
-            .unwrap_or(3600);
-        let credential = self
-            .assume_role_with_web_identity(
-                field(&fields, "WebIdentityToken")?,
-                field(&fields, "RoleArn")?,
-                field(&fields, "RoleSessionName")?,
-                duration,
-            )
-            .await?;
-        let xml = format!(
-            "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser></AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>",
-            escape(&credential.access_key_id),
-            escape(&credential.secret_access_key),
-            escape(&credential.session_token),
-            iso8601(credential.expiration),
-            escape(&credential.principal),
-            escape(field(&fields, "RoleArn")?),
-            crate::random(16)?
-        );
+        let xml = match field(&fields, "Action")? {
+            "AssumeRoleWithWebIdentity" => {
+                check_sts_params(
+                    &fields,
+                    &[
+                        "Action",
+                        "Version",
+                        "RoleArn",
+                        "RoleSessionName",
+                        "WebIdentityToken",
+                        "DurationSeconds",
+                        "Policy",
+                    ],
+                )?;
+                let duration = parse_sts_duration(&fields)?.unwrap_or(3600);
+                let role_arn = field(&fields, "RoleArn")?;
+                let credential = self
+                    .assume_role_with_web_identity_with_policy(
+                        field(&fields, "WebIdentityToken")?,
+                        role_arn,
+                        field(&fields, "RoleSessionName")?,
+                        duration,
+                        fields.get("Policy").map(String::as_str),
+                    )
+                    .await?;
+                format!(
+                    "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser></AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>",
+                    escape(&credential.access_key_id),
+                    escape(&credential.secret_access_key),
+                    escape(&credential.session_token),
+                    iso8601(credential.expiration),
+                    escape(&credential.principal),
+                    escape(role_arn),
+                    crate::random(16)?
+                )
+            }
+            "AssumeRole" => {
+                check_sts_params(
+                    &fields,
+                    &[
+                        "Action",
+                        "Version",
+                        "RoleArn",
+                        "RoleSessionName",
+                        "DurationSeconds",
+                        "Policy",
+                        "ExternalId",
+                    ],
+                )?;
+                let sigv4_req = SigV4Request {
+                    method: parts.method.as_str(),
+                    path: parts.uri.path(),
+                    query: parts.uri.query().unwrap_or(""),
+                    headers: &parts.headers,
+                    body: &raw_body,
+                };
+                let duration = parse_sts_duration(&fields)?;
+                let assumed = self
+                    .assume_role_sigv4(
+                        sigv4_req,
+                        AssumeRoleRequest {
+                            role_arn: field(&fields, "RoleArn")?,
+                            role_session_name: field(&fields, "RoleSessionName")?,
+                            duration_seconds: duration,
+                            policy_json: fields.get("Policy").map(String::as_str),
+                            external_id: fields.get("ExternalId").map(String::as_str),
+                        },
+                    )
+                    .await?;
+                format!(
+                    "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser></AssumeRoleResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></AssumeRoleResponse>",
+                    escape(&assumed.credentials.access_key_id),
+                    escape(&assumed.credentials.secret_access_key),
+                    escape(&assumed.credentials.session_token),
+                    iso8601(assumed.credentials.expiration),
+                    escape(&assumed.assumed_role_id),
+                    escape(&assumed.assumed_role_arn),
+                    crate::random(16)?
+                )
+            }
+            "GetCallerIdentity" => {
+                check_sts_params(&fields, &["Action", "Version"])?;
+                let sigv4_req = SigV4Request {
+                    method: parts.method.as_str(),
+                    path: parts.uri.path(),
+                    query: parts.uri.query().unwrap_or(""),
+                    headers: &parts.headers,
+                    body: &raw_body,
+                };
+                let caller = self.get_caller_identity_sigv4(sigv4_req).await?;
+                format!(
+                    "<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><GetCallerIdentityResult><Arn>{}</Arn><UserId>{}</UserId><Account>{}</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></GetCallerIdentityResponse>",
+                    escape(&caller.arn),
+                    escape(&caller.user_id),
+                    escape(&caller.account_id),
+                    crate::random(16)?
+                )
+            }
+            _ => return Err(Error::InvalidArgument("unsupported STS action")),
+        };
         let mut response = text(200, &xml);
         response.headers_mut().insert(
             http::header::CONTENT_TYPE,
@@ -396,4 +458,22 @@ impl Authority {
         );
         Ok(response)
     }
+}
+
+fn check_sts_params(
+    fields: &std::collections::BTreeMap<String, String>,
+    allowed: &[&str],
+) -> Result<()> {
+    if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(Error::InvalidArgument("unsupported STS parameter"));
+    }
+    Ok(())
+}
+
+fn parse_sts_duration(fields: &std::collections::BTreeMap<String, String>) -> Result<Option<u64>> {
+    fields
+        .get("DurationSeconds")
+        .map(|v| v.parse::<u64>())
+        .transpose()
+        .map_err(|_| Error::InvalidArgument("invalid duration"))
 }

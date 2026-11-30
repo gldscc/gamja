@@ -417,6 +417,8 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
         console_admin: false,
         enabled: true,
         policy_json: policy_json.into(),
+        trusted_principals: Vec::new(),
+        external_id: None,
     }];
 
     let authority = Authority::new(Arc::new(Memory::default()), cfg).await?;
