@@ -9,26 +9,26 @@ use crate::{
     transaction::{Inner, Store, fenced, lock_error, overlay_wal::MAX_WAL_FRAME_BODY},
 };
 
-struct OwnedOverlayOp {
-    key: Vec<u8>,
-    value: Option<Vec<u8>>,
+pub(super) struct OwnedOverlayOp {
+    pub(super) key: Arc<[u8]>,
+    pub(super) value: Option<Arc<[u8]>>,
 }
 
 impl OwnedOverlayOp {
-    fn from_op(op: OverlayOp<'_>) -> Self {
+    pub(super) fn from_op(op: OverlayOp<'_>) -> Self {
         match op {
             OverlayOp::Put(key, value) => Self {
-                key: key.to_vec(),
-                value: Some(value.to_vec()),
+                key: Arc::from(key),
+                value: Some(Arc::from(value)),
             },
             OverlayOp::Delete(key) => Self {
-                key: key.to_vec(),
+                key: Arc::from(key),
                 value: None,
             },
         }
     }
 
-    fn as_op(&self) -> OverlayOp<'_> {
+    pub(super) fn as_op(&self) -> OverlayOp<'_> {
         match &self.value {
             Some(value) => OverlayOp::Put(&self.key, value),
             None => OverlayOp::Delete(&self.key),
@@ -217,14 +217,17 @@ impl GroupCommitter {
                     inner: &store.inner,
                     signal: Some(epoch_signal),
                 };
-                let total_ops: usize = batches.iter().map(|b| b.ops.len()).sum();
-                let mut coalesced = Vec::with_capacity(total_ops);
-                for batch in &batches {
-                    for op in &batch.ops {
-                        coalesced.push(op.as_op());
+                let coalesced = if batches.len() == 1 {
+                    batches.into_iter().next().map_or_else(Vec::new, |b| b.ops)
+                } else {
+                    let total_ops: usize = batches.iter().map(|b| b.ops.len()).sum();
+                    let mut coalesced = Vec::with_capacity(total_ops);
+                    for mut batch in batches {
+                        coalesced.append(&mut batch.ops);
                     }
-                }
-                let res = store.commit_overlay_epoch(&coalesced, total_added_bytes);
+                    coalesced
+                };
+                let res = store.commit_owned_overlay_epoch(coalesced, total_added_bytes);
                 guard.finish(&res);
                 return res;
             }
