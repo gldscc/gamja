@@ -1081,3 +1081,216 @@ fn delta_overlay_bulk_writes_memory_lease_consistency_and_cow_flush() {
         b"batch-second"
     );
 }
+
+#[test]
+fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
+    use std::collections::BTreeMap;
+    use volume::OverlayOp;
+
+    fn drain_forward(snap: &volume::Snapshot) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = snap.scan(cursor.as_deref(), 64).unwrap();
+            out.extend(page.entries.clone());
+            cursor = page.next_cursor.clone();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        out
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlay-soft-watermark-recovery.img");
+    let limits = Limits::for_memory_budget(4 * 1024 * 1024).unwrap();
+    let store = create(&path, limits.clone());
+    store.set_overlay_flush_threshold_bytes(32 * 1024).unwrap();
+    assert_eq!(store.overlay_soft_watermark_bytes(), 24 * 1024);
+
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    store
+        .transaction(|tx| {
+            for i in 0u32..8 {
+                let key = format!("swr/{i:04}").into_bytes();
+                let val = format!("base-{i:04}").into_bytes();
+                tx.put(&key, &val).unwrap();
+                model.insert(key, val);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let baseline = store.budget_stats();
+    let baseline_general = baseline.used_bytes - baseline.cache_bytes;
+    let gen0 = store.generation().unwrap();
+
+    // Push past 75% soft watermark (24 KiB) so the sorted prefix is durably committed to the
+    // COW B+Tree while the remaining tail stays buffered in the un-checkpointed WAL.
+    let payload = vec![0x5Eu8; 2048];
+    for i in 0u32..12 {
+        let key = format!("swr/{i:04}").into_bytes();
+        store.put_overlay(&key, &payload).unwrap();
+        model.insert(key, payload.clone());
+    }
+    assert!(store.generation().unwrap() > gen0);
+    assert!(store.overlay_pending_ops() > 0);
+    assert!(store.overlay_pending_bytes() < 24 * 1024);
+
+    // Overwrite and tombstone keys that were already flushed in the earlier prefix chunk.
+    store
+        .apply_overlay_batch(&[
+            OverlayOp::Put(b"swr/0000", b"post-prefix-overwrite"),
+            OverlayOp::Delete(b"swr/0001"),
+            OverlayOp::Put(b"swr/0099", b"tail-new"),
+        ])
+        .unwrap();
+    model.insert(b"swr/0000".to_vec(), b"post-prefix-overwrite".to_vec());
+    model.remove(b"swr/0001".as_slice());
+    model.insert(b"swr/0099".to_vec(), b"tail-new".to_vec());
+
+    let stats_mid = store.budget_stats();
+    assert_eq!(
+        stats_mid.used_bytes - stats_mid.cache_bytes - baseline_general,
+        store.overlay_pending_bytes()
+    );
+
+    // Crash mid-drain without explicit flush or drain().
+    drop(store);
+
+    let reopened = Store::open(std::slice::from_ref(&path), limits.clone()).unwrap();
+    let expected: Vec<(Vec<u8>, Vec<u8>)> =
+        model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let snap = reopened.snapshot().unwrap();
+    assert_eq!(drain_forward(&snap), expected);
+    drop(snap);
+
+    // Recovered entries are below default soft watermark, so proactive flush stays idle until
+    // threshold is lowered past the 75% watermark, then drains cleanly to WAL checkpoint.
+    assert!(
+        reopened
+            .try_flush_delta_overlay_proactive()
+            .unwrap()
+            .is_none()
+    );
+    reopened
+        .set_overlay_flush_threshold_bytes(16 * 1024)
+        .unwrap();
+    while reopened.overlay_pending_ops() > 0 {
+        reopened
+            .try_flush_delta_overlay_proactive()
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(reopened.overlay_pending_bytes(), 0);
+    let after_drain = reopened.budget_stats();
+    assert_eq!(
+        after_drain.used_bytes - after_drain.cache_bytes,
+        baseline_general
+    );
+
+    // Second epoch after WAL checkpoint, followed by another ungraceful crash.
+    reopened
+        .put_overlay(b"swr/epoch2", b"survives-second-crash")
+        .unwrap();
+    model.insert(b"swr/epoch2".to_vec(), b"survives-second-crash".to_vec());
+    drop(reopened);
+
+    let reopened2 = Store::open(std::slice::from_ref(&path), limits).unwrap();
+    let expected2: Vec<(Vec<u8>, Vec<u8>)> = model.into_iter().collect();
+    let snap2 = reopened2.snapshot().unwrap();
+    assert_eq!(drain_forward(&snap2), expected2);
+}
+
+#[test]
+fn delta_overlay_concurrent_group_commit_zero_copy_and_soft_watermark_lease_accuracy() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Barrier};
+    use volume::OverlayOp;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlay-concurrent-zc-sw.img");
+    let limits = Limits::for_memory_budget(4 * 1024 * 1024).unwrap();
+    let store = Arc::new(create(&path, limits.clone()));
+    store.set_overlay_flush_threshold_bytes(32 * 1024).unwrap();
+
+    let baseline = store.budget_stats();
+    let baseline_general = baseline.used_bytes - baseline.cache_bytes;
+
+    let threads = 8usize;
+    let ops_per_thread = 16usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+
+    for tid in 0..threads {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for step in 0..ops_per_thread {
+                let key = format!("cgc/{tid:02}/{step:03}");
+                if step % 4 == 3 {
+                    let victim = format!("cgc/{tid:02}/{:03}", step - 1);
+                    store
+                        .apply_overlay_batch(&[
+                            OverlayOp::Put(key.as_bytes(), b"batch-live"),
+                            OverlayOp::Delete(victim.as_bytes()),
+                        ])
+                        .unwrap();
+                } else {
+                    let val = vec![(tid * 17 + step) as u8; 768];
+                    store.put_overlay(key.as_bytes(), &val).unwrap();
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let after_writes = store.budget_stats();
+    assert_eq!(
+        after_writes.used_bytes - after_writes.cache_bytes - baseline_general,
+        store.overlay_pending_bytes()
+    );
+    assert!(store.overlay_pending_bytes() < 32 * 1024);
+
+    store.flush_delta_overlay().unwrap();
+    assert_eq!(store.overlay_pending_ops(), 0);
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    let after_flush = store.budget_stats();
+    assert_eq!(
+        after_flush.used_bytes - after_flush.cache_bytes,
+        baseline_general
+    );
+
+    let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for tid in 0..threads {
+        for step in 0..ops_per_thread {
+            let key = format!("cgc/{tid:02}/{step:03}").into_bytes();
+            if step % 4 == 2 {
+                continue;
+            } else if step % 4 == 3 {
+                expected.insert(key, b"batch-live".to_vec());
+            } else {
+                expected.insert(key, vec![(tid * 17 + step) as u8; 768]);
+            }
+        }
+    }
+
+    for (k, v) in &expected {
+        assert_eq!(store.get(k).unwrap().unwrap().as_slice(), v.as_slice());
+    }
+    for tid in 0..threads {
+        for step in (2..ops_per_thread).step_by(4) {
+            let victim = format!("cgc/{tid:02}/{step:03}");
+            assert!(store.get(victim.as_bytes()).unwrap().is_none());
+        }
+    }
+
+    drop(store);
+    let reopened = Store::open(std::slice::from_ref(&path), limits).unwrap();
+    for (k, v) in &expected {
+        assert_eq!(reopened.get(k).unwrap().unwrap().as_slice(), v.as_slice());
+    }
+}

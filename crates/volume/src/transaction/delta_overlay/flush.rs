@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, btree_map::Iter},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
 };
 
 use super::{DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayEntry, OverlayFlushStats, OverlayMap};
@@ -34,33 +34,33 @@ impl<'a> MergedOverlayIter<'a> {
 }
 
 impl<'a> Iterator for MergedOverlayIter<'a> {
-    type Item = (&'a [u8], Option<&'a [u8]>);
+    type Item = OverlayEntry<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match (self.base_next, self.delta_next) {
             (None, None) => None,
             (Some((bk, bv)), None) => {
                 self.base_next = self.base.next();
-                Some((bk.as_ref(), bv.as_deref()))
+                Some((bk, bv))
             }
             (None, Some((dk, dv))) => {
                 self.delta_next = self.delta.next();
-                Some((dk.as_ref(), dv.as_deref()))
+                Some((dk, dv))
             }
             (Some((bk, bv)), Some((dk, dv))) => match bk.cmp(dk) {
                 std::cmp::Ordering::Equal => {
                     // `delta` overrides `base` for the same key.
                     self.base_next = self.base.next();
                     self.delta_next = self.delta.next();
-                    Some((dk.as_ref(), dv.as_deref()))
+                    Some((dk, dv))
                 }
                 std::cmp::Ordering::Less => {
                     self.base_next = self.base.next();
-                    Some((bk.as_ref(), bv.as_deref()))
+                    Some((bk, bv))
                 }
                 std::cmp::Ordering::Greater => {
                     self.delta_next = self.delta.next();
-                    Some((dk.as_ref(), dv.as_deref()))
+                    Some((dk, dv))
                 }
             },
         }
@@ -150,7 +150,7 @@ fn flush_overlay_into_group(
         group,
         limits,
         unique_entries,
-        MergedOverlayIter::new(base, delta),
+        MergedOverlayIter::new(base, delta).map(|(k, v)| (k.as_ref(), v.as_deref())),
     )
 }
 
@@ -161,6 +161,30 @@ impl Store {
         }
         let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
         self.flush_overlay_state(&mut state)
+    }
+
+    /// Non-blocking proactive flush step triggered at idle timing or when buffered bytes
+    /// reach the 75% soft watermark relative to `flush_threshold_bytes`.
+    pub fn try_flush_delta_overlay_proactive(&self) -> Result<Option<OverlayFlushStats>> {
+        if self.is_fenced() {
+            return Err(super::fenced());
+        }
+        let Some(mut state) = self.inner.delta_overlay.try_lock_state(&self.inner)? else {
+            return Ok(None);
+        };
+        if state.is_empty() {
+            state.proactive_draining = false;
+            return Ok(None);
+        }
+        let threshold = self.overlay_flush_threshold_bytes();
+        let soft_watermark = super::soft_flush_watermark_bytes(threshold);
+        if state.charged < soft_watermark && !state.proactive_draining {
+            return Ok(None);
+        }
+        state.proactive_draining = true;
+        let step_bytes = super::proactive_step_bytes(threshold, 0);
+        let stats = self.flush_overlay_chunk_proactive(&mut state, step_bytes)?;
+        Ok(Some(stats))
     }
 
     pub(crate) fn flush_delta_overlay_if_pending(&self, nonblocking: bool) -> Result<()> {
@@ -187,6 +211,7 @@ impl Store {
     pub(crate) fn flush_delta_overlay_drained(&self) -> Result<()> {
         let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
         if state.is_empty() {
+            state.proactive_draining = false;
             return Ok(());
         }
         let _working = reserve_working(&self.inner)?;
@@ -199,18 +224,7 @@ impl Store {
             state.unique_entries,
         )?;
         state.clear_after_flush()?;
-        self.inner
-            .delta_overlay
-            .published
-            .store(state.rebuild_snapshot());
-        self.inner
-            .delta_overlay
-            .pending_count
-            .store(0, Ordering::Release);
-        self.inner
-            .delta_overlay
-            .pending_bytes
-            .store(0, Ordering::Release);
+        self.publish_overlay_state(&state);
         Ok(())
     }
 
@@ -219,6 +233,7 @@ impl Store {
         state: &mut DeltaOverlayState,
     ) -> Result<OverlayFlushStats> {
         if state.is_empty() {
+            state.proactive_draining = false;
             return Ok(OverlayFlushStats {
                 flushed_ops: 0,
                 flushed_bytes: 0,
@@ -230,21 +245,85 @@ impl Store {
         let generation =
             self.commit_overlay_entries(&state.base, &state.delta, state.unique_entries)?;
         state.clear_after_flush()?;
-        self.inner
-            .delta_overlay
-            .published
-            .store(state.rebuild_snapshot());
-        self.inner
-            .delta_overlay
-            .pending_count
-            .store(0, Ordering::Release);
-        self.inner
-            .delta_overlay
-            .pending_bytes
-            .store(0, Ordering::Release);
+        self.publish_overlay_state(state);
         Ok(OverlayFlushStats {
             flushed_ops,
             flushed_bytes,
+            generation,
+        })
+    }
+
+    pub(super) fn flush_overlay_chunk_proactive(
+        &self,
+        state: &mut DeltaOverlayState,
+        max_charge_bytes: usize,
+    ) -> Result<OverlayFlushStats> {
+        if state.is_empty() {
+            state.proactive_draining = false;
+            return Ok(OverlayFlushStats {
+                flushed_ops: 0,
+                flushed_bytes: 0,
+                generation: self.generation()?,
+            });
+        }
+
+        let limits = self.limits();
+        let max_tree_chunk_bytes =
+            (limits.max_write_bytes / 2).max(tree::MAX_VALUE_BYTES + tree::MAX_KEY_BYTES);
+        let max_tree_chunk_ops = ((limits.memory_bytes / 4).saturating_sub(tree::WORKING_BYTES)
+            / 1024)
+            .max(1)
+            .min(limits.max_write_operations.max(1));
+
+        type ChunkEntry = (Arc<[u8]>, Option<Arc<[u8]>>);
+        let mut chunk_entries: Vec<ChunkEntry> = Vec::new();
+        let mut chunk_charge_bytes = 0usize;
+        let mut chunk_payload_bytes = 0usize;
+        let mut split_key: Option<Arc<[u8]>> = None;
+
+        for (key, value) in MergedOverlayIter::new(&state.base, &state.delta) {
+            let entry_payload = key.len() + value.as_deref().map_or(0, <[u8]>::len);
+            let charge = super::entry_charge(key.len(), value.as_deref());
+            if !chunk_entries.is_empty()
+                && (chunk_entries.len() >= max_tree_chunk_ops
+                    || chunk_payload_bytes + entry_payload > max_tree_chunk_bytes
+                    || chunk_charge_bytes + charge > max_charge_bytes)
+            {
+                split_key = Some(Arc::clone(key));
+                break;
+            }
+            chunk_entries.push((Arc::clone(key), value.clone()));
+            chunk_payload_bytes += entry_payload;
+            chunk_charge_bytes += charge;
+        }
+
+        // Once the distributed flush reaches the tail of the buffered epoch, delegate to the full
+        // flush path so `wal.checkpoint()` runs strictly after all COW B+Tree commits succeed.
+        let Some(split_key) = split_key else {
+            return self.flush_overlay_state(state);
+        };
+
+        let generation = {
+            let mutations: Vec<Mutation<'_>> = chunk_entries
+                .iter()
+                .map(|(k, v)| Mutation {
+                    key: k.as_ref(),
+                    value: v.as_deref(),
+                })
+                .collect();
+            let tx = self.begin_write_for_overlay_flush(DEFAULT_FLUSH_WAIT)?;
+            tx.commit_overlay_batch(&mutations)?
+        };
+
+        // Prune only the durably committed prefix `< split_key`; `OverlayWal` keeps the epoch
+        // intact until `state.is_empty()` so RPO=0 crash recovery remains exact.
+        let flushed_ops = chunk_entries.len();
+        state.prune_prefix_before(split_key.as_ref(), flushed_ops, chunk_charge_bytes)?;
+        self.publish_overlay_state(state);
+
+        Ok(OverlayFlushStats {
+            flushed_ops,
+            flushed_bytes: chunk_charge_bytes,
             generation,
         })
     }
@@ -263,7 +342,7 @@ impl Store {
 
         let mut last_generation = self.generation()?;
         for_each_mutation_chunk(
-            MergedOverlayIter::new(base, delta),
+            MergedOverlayIter::new(base, delta).map(|(k, v)| (k.as_ref(), v.as_deref())),
             unique_entries,
             max_chunk_ops,
             max_chunk_bytes,
