@@ -30,6 +30,8 @@ use std::{
 use volume::{Store, budget::MemoryLease};
 
 const MAX_IN_MEMORY_SHARD_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SCRATCH_POOL_ENTRIES: usize = 32;
+pub(super) const REPAIR_WINDOW_CHUNKS: usize = 8;
 
 #[derive(Default)]
 pub(super) struct ReaderScratch {
@@ -38,49 +40,107 @@ pub(super) struct ReaderScratch {
 }
 
 impl ReaderScratch {
-    pub(super) fn ensure_shard_bufs(&mut self, count: usize) -> &mut [Vec<u8>] {
+    pub(super) fn ensure_shard_bufs(&mut self, count: usize, cap: usize) -> &mut [Vec<u8>] {
         while self.shard_bufs.len() < count {
-            self.shard_bufs.push(Vec::with_capacity(STRIPE_CHUNK_BYTES));
+            self.shard_bufs.push(Vec::with_capacity(cap));
         }
         for buf in &mut self.shard_bufs[..count] {
-            if buf.capacity() < STRIPE_CHUNK_BYTES {
-                buf.reserve(STRIPE_CHUNK_BYTES - buf.capacity());
-            }
+            buf.clear();
+            buf.reserve(cap);
         }
         &mut self.shard_bufs[..count]
     }
 
-    fn ensure_chunk_buf(&mut self) -> &mut [u8] {
-        if self.chunk_buf.len() < STRIPE_CHUNK_BYTES {
-            self.chunk_buf.resize(STRIPE_CHUNK_BYTES, 0);
+    fn ensure_chunk_buf(&mut self, len: usize) -> &mut [u8] {
+        if self.chunk_buf.len() < len {
+            self.chunk_buf.resize(len, 0);
         }
-        &mut self.chunk_buf[..STRIPE_CHUNK_BYTES]
+        &mut self.chunk_buf[..len]
     }
 
-    pub(super) fn split_for_repair(&mut self, shard_count: usize) -> (&mut [Vec<u8>], &mut [u8]) {
-        self.ensure_shard_bufs(shard_count);
-        self.ensure_chunk_buf();
+    pub(super) fn split_for_repair(
+        &mut self,
+        shard_count: usize,
+        window_len: usize,
+    ) -> (&mut [Vec<u8>], &mut [u8]) {
+        self.ensure_shard_bufs(shard_count, window_len);
+        self.ensure_chunk_buf(window_len);
         (
             &mut self.shard_bufs[..shard_count],
-            &mut self.chunk_buf[..STRIPE_CHUNK_BYTES],
+            &mut self.chunk_buf[..window_len],
         )
     }
 }
 
+/// Bounded lock-minimal pool of reusable [`ReaderScratch`] workspaces.
+///
+/// Only the brief `Vec::pop` / `Vec::push` (~10 ns) acquires the mutex; network
+/// RPCs and erasure math execute without holding any pool lock.
+pub(super) struct ScratchPool {
+    entries: Mutex<Vec<ReaderScratch>>,
+    max_entries: usize,
+}
+
+impl Default for ScratchPool {
+    fn default() -> Self {
+        Self::new(MAX_SCRATCH_POOL_ENTRIES)
+    }
+}
+
+impl ScratchPool {
+    pub(super) fn new(max_entries: usize) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            max_entries,
+        }
+    }
+
+    pub(super) fn acquire(&self) -> ScratchGuard<'_> {
+        let scratch = self
+            .entries
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_default();
+        ScratchGuard {
+            pool: self,
+            scratch,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock(&self) -> std::result::Result<TestScratchGuard<'_>, ()> {
+        let guard = self.entries.lock().map_err(|_| ())?;
+        if guard.is_empty() {
+            return Err(());
+        }
+        Ok(TestScratchGuard(guard))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pooled_len(&self) -> usize {
+        self.entries.lock().map(|pool| pool.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestScratchGuard<'a>(std::sync::MutexGuard<'a, Vec<ReaderScratch>>);
+
+#[cfg(test)]
+impl std::ops::Deref for TestScratchGuard<'_> {
+    type Target = ReaderScratch;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0[self.0.len() - 1]
+    }
+}
+
 pub(super) struct ScratchGuard<'a> {
-    slot: &'a Mutex<ReaderScratch>,
+    pool: &'a ScratchPool,
     scratch: ReaderScratch,
 }
 
 impl<'a> ScratchGuard<'a> {
-    pub(super) fn acquire(slot: &'a Mutex<ReaderScratch>) -> Self {
-        let scratch = slot
-            .lock()
-            .map(|mut guard| std::mem::take(&mut *guard))
-            .unwrap_or_default();
-        Self { slot, scratch }
-    }
-
     pub(super) fn get_mut(&mut self) -> &mut ReaderScratch {
         &mut self.scratch
     }
@@ -89,9 +149,65 @@ impl<'a> ScratchGuard<'a> {
 impl Drop for ScratchGuard<'_> {
     fn drop(&mut self) {
         let scratch = std::mem::take(&mut self.scratch);
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = scratch;
+        if let Ok(mut pool) = self.pool.entries.lock()
+            && pool.len() < self.pool.max_entries
+        {
+            pool.push(scratch);
         }
+    }
+}
+
+pub(super) enum PeerFetchStatus {
+    Ok,
+    Corrupt,
+    Missing,
+}
+
+/// Reserves the largest bounded repair window (up to [`REPAIR_WINDOW_CHUNKS`] × 64 KiB)
+/// permitted by `store`'s memory budget, gracefully stepping down to 1 chunk (`STRIPE_CHUNK_BYTES`).
+pub(super) fn acquire_repair_window(
+    store: &Store,
+    buffer_count: usize,
+    shard_bytes: u64,
+) -> Result<(usize, MemoryLease)> {
+    let max_chunks = usize::try_from(shard_bytes.div_ceil(STRIPE_CHUNK_BYTES as u64))
+        .unwrap_or(REPAIR_WINDOW_CHUNKS)
+        .clamp(1, REPAIR_WINDOW_CHUNKS);
+    let mut chunks = max_chunks;
+    while chunks > 1 {
+        let window_bytes = chunks * STRIPE_CHUNK_BYTES;
+        if let Ok(lease) = store.reserve_memory(buffer_count * window_bytes) {
+            return Ok((window_bytes, lease));
+        }
+        chunks /= 2;
+    }
+    let lease = store.reserve_memory(buffer_count * STRIPE_CHUNK_BYTES)?;
+    Ok((STRIPE_CHUNK_BYTES, lease))
+}
+
+pub(super) fn fetch_peer_range(
+    client: Option<&dyn ShardStore>,
+    key: ShardKey,
+    offset: u64,
+    expected_len: usize,
+    shard_bytes: u64,
+    expected_digest: ShardDigest,
+    buf: &mut Vec<u8>,
+) -> PeerFetchStatus {
+    buf.clear();
+    let Some(client) = client else {
+        return PeerFetchStatus::Missing;
+    };
+    match client.get_shard_range(key, offset, expected_len as u64, buf) {
+        Ok(meta)
+            if meta.len == shard_bytes
+                && meta.digest == expected_digest
+                && buf.len() == expected_len =>
+        {
+            PeerFetchStatus::Ok
+        }
+        Ok(_) | Err(Error::Corruption(_)) => PeerFetchStatus::Corrupt,
+        Err(_) => PeerFetchStatus::Missing,
     }
 }
 
@@ -130,7 +246,7 @@ pub struct ReadReport {
 pub struct ErasureReader<'a> {
     pub(super) store: Arc<Store>,
     pub(super) stores: StoreMap<'a>,
-    pub(super) scratch: Mutex<ReaderScratch>,
+    pub(super) scratch: ScratchPool,
 }
 
 impl ErasureReader<'static> {
@@ -138,7 +254,7 @@ impl ErasureReader<'static> {
         Self {
             store,
             stores: StoreMap::Owned(stores),
-            scratch: Mutex::new(ReaderScratch::default()),
+            scratch: ScratchPool::default(),
         }
     }
 }
@@ -152,7 +268,7 @@ impl<'a> ErasureReader<'a> {
         Self {
             store,
             stores: StoreMap::Borrowed(stores),
-            scratch: Mutex::new(ReaderScratch::default()),
+            scratch: ScratchPool::default(),
         }
     }
 
@@ -223,7 +339,7 @@ impl<'a> ErasureReader<'a> {
                 tracker.known_bad[usize::from(idx)] = true;
             }
         }
-        let mut scratch_guard = ScratchGuard::acquire(&self.scratch);
+        let mut scratch_guard = self.scratch.acquire();
         let scratch = scratch_guard.get_mut();
         let mut repaired =
             self.reconstruct_one_shard(manifest, shard_index, &mut tracker, scratch)?;
@@ -484,7 +600,7 @@ impl VerifiedShardBuffer {
             }
             Self::TempFile { file, .. } => {
                 let _mem = store.reserve_memory(STRIPE_CHUNK_BYTES)?;
-                let buf = scratch.ensure_chunk_buf();
+                let buf = scratch.ensure_chunk_buf(STRIPE_CHUNK_BYTES);
                 file.seek(SeekFrom::Start(offset))?;
                 let mut remaining = length;
                 while remaining > 0 {
@@ -527,5 +643,452 @@ impl Drop for VerifiedShardBuffer {
         if let Self::TempFile { path, .. } = self {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod concurrent_tests {
+    use super::*;
+    use crate::Pool;
+    use crate::replication::{LocalShardStore, ReplState, SealRequest, SegmentSealer};
+    use contracts::replication::{ReplicaGroupId, ShardMeta};
+    use placement::replication::{MediaClass, ReplicaTarget, TierRole};
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use volume::Limits;
+
+    fn rep(n: u8) -> ReplicaId {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        ReplicaId(b)
+    }
+
+    fn grp(n: u8) -> ReplicaGroupId {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        ReplicaGroupId(b)
+    }
+
+    fn seg(n: u8) -> contracts::replication::SegmentId {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        contracts::replication::SegmentId(b)
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        in_flight: usize,
+        max_in_flight: usize,
+        target_reached: bool,
+    }
+
+    struct ConcurrencyGate {
+        state: Mutex<GateState>,
+        cv: Condvar,
+        expected_concurrent: usize,
+    }
+
+    impl ConcurrencyGate {
+        fn new(expected_concurrent: usize) -> Self {
+            Self {
+                state: Mutex::new(GateState::default()),
+                cv: Condvar::new(),
+                expected_concurrent,
+            }
+        }
+
+        fn reset(&self) {
+            let mut guard = self.state.lock().unwrap();
+            *guard = GateState::default();
+        }
+
+        fn max_in_flight(&self) -> usize {
+            self.state.lock().unwrap().max_in_flight
+        }
+
+        fn enter_and_wait(&self) {
+            let mut guard = self.state.lock().unwrap();
+            guard.in_flight += 1;
+            if guard.in_flight > guard.max_in_flight {
+                guard.max_in_flight = guard.in_flight;
+            }
+            if guard.in_flight >= self.expected_concurrent {
+                guard.target_reached = true;
+                self.cv.notify_all();
+            } else {
+                let (updated, _) = self
+                    .cv
+                    .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.target_reached)
+                    .unwrap();
+                guard = updated;
+            }
+            guard.in_flight -= 1;
+        }
+    }
+
+    struct ProbeShardStore {
+        inner: Arc<LocalShardStore>,
+        gate: Arc<ConcurrencyGate>,
+        gate_enabled: AtomicBool,
+    }
+
+    impl ShardStore for ProbeShardStore {
+        fn replica_id(&self) -> ReplicaId {
+            self.inner.replica_id()
+        }
+
+        fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
+            self.inner.put_shard(meta, input)
+        }
+
+        fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
+            if self.gate_enabled.load(Ordering::Acquire) {
+                self.gate.enter_and_wait();
+            }
+            self.inner.get_shard(key, output)
+        }
+
+        fn get_shard_range(
+            &self,
+            key: ShardKey,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<ShardMeta> {
+            if self.gate_enabled.load(Ordering::Acquire) {
+                self.gate.enter_and_wait();
+            }
+            self.inner.get_shard_range(key, offset, length, output)
+        }
+
+        fn head_shard(&self, key: ShardKey, verify_checksum: bool) -> Result<ShardMeta> {
+            self.inner.head_shard(key, verify_checksum)
+        }
+
+        fn delete_shard(&self, key: ShardKey) -> Result<()> {
+            self.inner.delete_shard(key)
+        }
+    }
+
+    struct TestCluster {
+        targets: Vec<ReplicaTarget>,
+        raw_stores: BTreeMap<ReplicaId, Arc<LocalShardStore>>,
+        probe_stores: BTreeMap<ReplicaId, Arc<ProbeShardStore>>,
+        stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
+    }
+
+    fn make_cluster(
+        dir: &std::path::Path,
+        pool: &Pool,
+        count: u8,
+        gate: Option<&Arc<ConcurrencyGate>>,
+    ) -> Result<TestCluster> {
+        let mut targets = Vec::new();
+        let mut raw_stores = BTreeMap::new();
+        let mut probe_stores = BTreeMap::new();
+        let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+        let shared_gate = gate
+            .cloned()
+            .unwrap_or_else(|| Arc::new(ConcurrencyGate::new(1)));
+        for idx in 1..=count {
+            let id = rep(idx);
+            targets.push(ReplicaTarget {
+                replica: id,
+                pool: format!("{idx:032x}"),
+                node: format!("node-{idx}"),
+                zone: None,
+                rack: None,
+                backing_devices: vec![format!("nvme-{idx:02}")],
+                capacity_bytes: 100 << 30,
+                unavailable_bytes: 0,
+                weight: 1,
+                media_class: MediaClass::Ssd,
+                tier_role: TierRole::Hybrid,
+                labels: BTreeMap::new(),
+                primary_affinity: 100,
+                unhealthy: false,
+                draining: false,
+            });
+            let local = Arc::new(LocalShardStore::open(
+                id,
+                dir.join(format!("shards-{idx}")),
+                pool.raw_store(),
+            )?);
+            let probe = Arc::new(ProbeShardStore {
+                inner: local.clone(),
+                gate: shared_gate.clone(),
+                gate_enabled: AtomicBool::new(false),
+            });
+            raw_stores.insert(id, local);
+            probe_stores.insert(id, probe.clone());
+            stores.insert(id, probe);
+        }
+        Ok(TestCluster {
+            targets,
+            raw_stores,
+            probe_stores,
+            stores,
+        })
+    }
+
+    #[test]
+    fn scratch_pool_bounds_retained_entries_under_concurrency() {
+        let pool = ScratchPool::new(2);
+        let g1 = pool.acquire();
+        let g2 = pool.acquire();
+        let g3 = pool.acquire();
+        let g4 = pool.acquire();
+        assert_eq!(pool.pooled_len(), 0);
+        drop((g1, g2, g3, g4));
+        assert_eq!(pool.pooled_len(), 2);
+    }
+
+    #[test]
+    fn concurrent_reads_do_not_serialize_on_scratch_pool() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("concurrent.img");
+        drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
+        let pool = Pool::open(&[img], Limits::default())?;
+        let repl_state = ReplState::new(pool.raw_store());
+
+        let gate = Arc::new(ConcurrencyGate::new(2));
+        let scheme = ErasureScheme::Lrc {
+            data_shards: 4,
+            local_parities: 2,
+            global_parities: 1,
+        };
+        let TestCluster {
+            targets,
+            raw_stores: _raw,
+            probe_stores,
+            stores,
+        } = make_cluster(dir.path(), &pool, scheme.total_shards() as u8, Some(&gate))?;
+
+        let sealer = SegmentSealer::new(pool.raw_store(), dir.path().join("seal-tmp"))?;
+        let payload: Vec<u8> = (0..(4 * 80 * 1024))
+            .map(|i| ((i * 11 + (i >> 6)) % 251) as u8)
+            .collect();
+        let manifest = sealer.seal_bytes(
+            &payload,
+            SealRequest {
+                group: grp(10),
+                segment: seg(10),
+                scheme,
+                targets: &targets,
+                exclude_replicas: &BTreeSet::new(),
+                stores: &stores,
+                manifests: &repl_state,
+            },
+        )?;
+
+        let reader = ErasureReader::borrowed(pool.raw_store(), &stores);
+        for probe in probe_stores.values() {
+            probe.gate_enabled.store(true, Ordering::Release);
+        }
+
+        // 1. Concurrent healthy reads (`read_segment_to_vec` + `read_range_direct`) overlap in RPC I/O.
+        let expected_slice = &payload[0..1024];
+        let expected_digest = *blake3::hash(expected_slice).as_bytes();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::new();
+            for worker in 0..4 {
+                let reader = &reader;
+                let manifest = &manifest;
+                let payload = &payload;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    if worker % 2 == 0 {
+                        let (got, rep) = reader.read_segment_to_vec(manifest)?;
+                        assert_eq!(got, *payload);
+                        assert!(!rep.degraded);
+                    } else {
+                        let mut out = Vec::new();
+                        let rep = reader.read_range_direct(
+                            manifest,
+                            0,
+                            1024,
+                            Some(expected_digest),
+                            &mut out,
+                        )?;
+                        assert_eq!(out, expected_slice);
+                        assert!(!rep.degraded);
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        assert!(gate.max_in_flight() >= 2);
+
+        // 2. Concurrent degraded reads (LRC local-group pure-XOR repair) overlap without serializing.
+        gate.reset();
+        stores[&manifest.shards[0].replica].delete_shard(ShardKey {
+            segment: manifest.segment,
+            shard_index: 0,
+        })?;
+        let expected_shard0 = &payload[0..manifest.shard_bytes as usize];
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::new();
+            for worker in 0..4 {
+                let reader = &reader;
+                let manifest = &manifest;
+                let payload = &payload;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    if worker % 2 == 0 {
+                        let (got, rep) = reader.read_segment_to_vec(manifest)?;
+                        assert_eq!(got, *payload);
+                        assert!(rep.degraded);
+                        assert!(rep.local_lrc_repair);
+                        assert_eq!(rep.missing_shards, vec![0]);
+                    } else {
+                        let mut shard_out = Vec::new();
+                        let rep = reader.read_shard_repaired(manifest, 0, &mut shard_out)?;
+                        assert_eq!(shard_out, expected_shard0);
+                        assert!(rep.degraded);
+                        assert!(rep.local_lrc_repair);
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        assert!(gate.max_in_flight() >= 2);
+        assert!(reader.scratch.pooled_len() <= MAX_SCRATCH_POOL_ENTRIES);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_multi_shard_read_range_and_direct_preserve_order_and_recover_multi_failure()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("multi-batch.img");
+        drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
+        let pool = Pool::open(&[img], Limits::default())?;
+        let repl_state = ReplState::new(pool.raw_store());
+
+        // 6 data shards => multi-shard range reads span 2 bounded batches (4 + 2).
+        let scheme = ErasureScheme::Lrc {
+            data_shards: 6,
+            local_parities: 2,
+            global_parities: 2,
+        };
+        let TestCluster {
+            targets,
+            raw_stores,
+            probe_stores: _probes,
+            stores,
+        } = make_cluster(dir.path(), &pool, scheme.total_shards() as u8, None)?;
+
+        let sealer = SegmentSealer::new(pool.raw_store(), dir.path().join("seal-tmp"))?;
+        let shard_len = 80 * 1024usize;
+        let payload: Vec<u8> = (0..(6 * shard_len))
+            .map(|i| ((i * 13 + (i >> 5)) % 251) as u8)
+            .collect();
+        let manifest = sealer.seal_bytes(
+            &payload,
+            SealRequest {
+                group: grp(11),
+                segment: seg(11),
+                scheme,
+                targets: &targets,
+                exclude_replicas: &BTreeSet::new(),
+                stores: &stores,
+                manifests: &repl_state,
+            },
+        )?;
+
+        let offset = 1000u64;
+        let length = manifest.segment_bytes - 2000;
+        let expected_slice = &payload[offset as usize..(offset + length) as usize];
+        let expected_digest = *blake3::hash(expected_slice).as_bytes();
+        let reader = ErasureReader::borrowed(pool.raw_store(), &stores);
+
+        // 1. Healthy multi-batch read_range & read_range_direct.
+        let mut out_range = Vec::new();
+        let rep_range = reader.read_range(&manifest, offset, length, &mut out_range)?;
+        assert_eq!(out_range, expected_slice);
+        assert!(!rep_range.degraded);
+        assert_eq!(rep_range.shards_read, vec![0, 1, 2, 3, 4, 5]);
+
+        let mut out_direct = Vec::new();
+        let rep_direct = reader.read_range_direct(
+            &manifest,
+            offset,
+            length,
+            Some(expected_digest),
+            &mut out_direct,
+        )?;
+        assert_eq!(out_direct, expected_slice);
+        assert!(!rep_direct.degraded);
+        assert_eq!(rep_direct.shards_read, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(rep_direct.range_bytes_fetched, length);
+
+        // 2. Corrupt shard 1 (group 0, batch 1) + delete shard 4 (group 1, batch 2) =>
+        //    both recover independently via LRC local-group pure-XOR!
+        let key1 = ShardKey {
+            segment: manifest.segment,
+            shard_index: 1,
+        };
+        let path1 = raw_stores[&manifest.shards[1].replica].shard_path(key1);
+        {
+            let mut file = OpenOptions::new().read(true).write(true).open(&path1)?;
+            file.seek(SeekFrom::Start(4096 + 1024))?;
+            file.write_all(&[0x5A; 32])?;
+            file.sync_all()?;
+        }
+        stores[&manifest.shards[4].replica].delete_shard(ShardKey {
+            segment: manifest.segment,
+            shard_index: 4,
+        })?;
+
+        let mut out_recovered = Vec::new();
+        let rep_recovered = reader.read_range_direct(
+            &manifest,
+            offset,
+            length,
+            Some(expected_digest),
+            &mut out_recovered,
+        )?;
+        assert_eq!(out_recovered, expected_slice);
+        assert!(rep_recovered.degraded);
+        assert!(rep_recovered.local_lrc_repair);
+        assert_eq!(rep_recovered.corrupted_shards, vec![1]);
+        assert_eq!(rep_recovered.missing_shards, vec![4]);
+
+        // 3. Also delete shard 0 (same local group 0 as corrupt shard 1) => escalates to global matrix recovery.
+        stores[&manifest.shards[0].replica].delete_shard(ShardKey {
+            segment: manifest.segment,
+            shard_index: 0,
+        })?;
+        let mut out_global = Vec::new();
+        let rep_global = reader.read_range_direct(
+            &manifest,
+            offset,
+            length,
+            Some(expected_digest),
+            &mut out_global,
+        )?;
+        assert_eq!(out_global, expected_slice);
+        assert!(rep_global.degraded);
+        assert!(!rep_global.local_lrc_repair);
+        assert_eq!(rep_global.corrupted_shards, vec![1]);
+        assert_eq!(rep_global.missing_shards, vec![0, 4]);
+
+        // 4. Wrong digest fails closed with 0 bytes emitted to output.
+        let mut bad_digest = expected_digest;
+        bad_digest[0] ^= 0xFF;
+        let mut bad_out = Vec::new();
+        assert!(matches!(
+            reader.read_range_direct(&manifest, offset, length, Some(bad_digest), &mut bad_out),
+            Err(Error::Corruption(_))
+        ));
+        assert!(bad_out.is_empty());
+        Ok(())
     }
 }
