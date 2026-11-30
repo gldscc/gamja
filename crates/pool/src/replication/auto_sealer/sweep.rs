@@ -1,8 +1,11 @@
 use super::{
-    AutoSealReport, AutoSealer, ThrottleState, has_sufficient_domains_with_map,
-    reclaim_redundant_local_shards, segment_id_for_ref,
+    AutoSealReport, AutoSealer, has_sufficient_domains_with_map, reclaim_redundant_local_shards,
+    segment_id_for_ref,
 };
-use crate::replication::{ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest};
+use crate::{
+    replication::{ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest},
+    throttle::BandwidthBucket,
+};
 use contracts::replication::{ErasureScheme, SegmentId};
 use model::{Error, Result};
 use placement::ClusterMap;
@@ -11,8 +14,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
-    thread,
-    time::Duration,
 };
 
 impl AutoSealer {
@@ -221,17 +222,8 @@ impl AutoSealer {
     }
 
     pub(super) fn try_reserve_nonblocking(&self, needed_bytes: u64) -> Result<bool> {
-        let now_ms = self.clock.now_ms();
-        let mut state = self.throttle.lock().map_err(|_| poisoned())?;
-        refill_tokens(&mut state, now_ms, self.config.max_bytes_per_sec);
-        let allowed = state.tokens_bytes >= needed_bytes
-            || (needed_bytes > self.config.max_bytes_per_sec
-                && state.tokens_bytes >= self.config.max_bytes_per_sec);
-        if !allowed {
-            return Ok(false);
-        }
-        spend_tokens(&mut state, needed_bytes, self.config.max_bytes_per_sec);
-        Ok(true)
+        let mut bucket = self.throttle.lock().map_err(|_| poisoned())?;
+        Ok(bucket.try_acquire(needed_bytes))
     }
 
     pub(super) fn acquire_bandwidth(&self, bytes: u64) -> Result<bool> {
@@ -241,60 +233,7 @@ impl AutoSealer {
         if !self.config.sleep_on_throttle {
             return self.try_reserve_nonblocking(bytes);
         }
-        let mut remaining = bytes;
-        let burst = self.config.max_bytes_per_sec;
-        while remaining > 0 {
-            if self.stop.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            let step = remaining.min(burst);
-            let wait_ms = {
-                let now_ms = self.clock.now_ms();
-                let mut state = self.throttle.lock().map_err(|_| poisoned())?;
-                refill_tokens(&mut state, now_ms, self.config.max_bytes_per_sec);
-                if state.tokens_bytes >= step {
-                    state.tokens_bytes -= step;
-                    remaining -= step;
-                    0
-                } else {
-                    let deficit = step - state.tokens_bytes;
-                    let ms = ((u128::from(deficit) * 1000)
-                        .div_ceil(u128::from(self.config.max_bytes_per_sec).max(1)))
-                        as u64;
-                    ms.clamp(1, 20)
-                }
-            };
-            if wait_ms > 0 {
-                // Sync auto-sealer rate-limiter sleep inside dedicated pool sweep thread.
-                #[allow(clippy::disallowed_methods)]
-                thread::sleep(Duration::from_millis(wait_ms));
-            }
-        }
-        Ok(true)
-    }
-}
-
-fn refill_tokens(state: &mut ThrottleState, now_ms: u64, rate_bytes_per_sec: u64) {
-    if now_ms <= state.last_refill_ms {
-        return;
-    }
-    let elapsed_ms = now_ms - state.last_refill_ms;
-    let added = ((u128::from(elapsed_ms) * u128::from(rate_bytes_per_sec)) / 1000) as u64;
-    state.tokens_bytes = state
-        .tokens_bytes
-        .saturating_add(added)
-        .min(rate_bytes_per_sec);
-    state.last_refill_ms = now_ms;
-}
-
-fn spend_tokens(state: &mut ThrottleState, spent: u64, rate_bytes_per_sec: u64) {
-    if spent <= state.tokens_bytes {
-        state.tokens_bytes -= spent;
-    } else {
-        let deficit = spent - state.tokens_bytes;
-        state.tokens_bytes = 0;
-        let debt_ms = ((u128::from(deficit) * 1000) / u128::from(rate_bytes_per_sec).max(1)) as u64;
-        state.last_refill_ms = state.last_refill_ms.saturating_add(debt_ms);
+        BandwidthBucket::acquire_mutex_interruptible(&self.throttle, bytes, &self.stop)
     }
 }
 
