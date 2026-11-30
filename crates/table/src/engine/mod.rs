@@ -94,6 +94,7 @@ pub struct TableEngine {
     schemas: Arc<RwLock<BTreeMap<TableId, CachedTableSchema>>>,
     schema_ddl_epoch: Arc<AtomicU64>,
     schema_ddl_gen: Arc<AtomicU64>,
+    schema_known_gen: Arc<AtomicU64>,
     #[cfg(test)]
     schema_snap_lookups: Arc<AtomicU64>,
     names: Arc<RwLock<BTreeMap<String, TableId>>>,
@@ -129,6 +130,7 @@ impl TableEngine {
             schemas: Arc::new(RwLock::new(BTreeMap::new())),
             schema_ddl_epoch: Arc::new(AtomicU64::new(0)),
             schema_ddl_gen: Arc::new(AtomicU64::new(0)),
+            schema_known_gen: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             schema_snap_lookups: Arc::new(AtomicU64::new(0)),
             names: Arc::new(RwLock::new(BTreeMap::new())),
@@ -264,6 +266,7 @@ impl TableEngine {
 
         let arc = Arc::new(schema.clone());
         self.schema_ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
+        self.schema_known_gen.store(commit_gen, Ordering::Release);
         let ddl_epoch = self
             .schema_ddl_epoch
             .fetch_add(1, Ordering::AcqRel)
@@ -364,6 +367,7 @@ impl TableEngine {
                 if is_final_batch {
                     let commit_gen = self.store.generation()?;
                     self.schema_ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
+                    self.schema_known_gen.store(commit_gen, Ordering::Release);
                     self.schema_ddl_epoch.fetch_add(1, Ordering::AcqRel);
                     self.schemas.write().remove(&table_id);
                     break;
@@ -418,6 +422,27 @@ impl TableEngine {
         self.get_table_schema_from_snap(&snap, table_id)
     }
 
+    pub(crate) fn note_local_write_commit(&self, ctx: &WriteContext, pre_gen: Option<u64>) {
+        if matches!(
+            ctx.kind,
+            WriteOpKind::CreateTable | WriteOpKind::DeleteTable
+        ) {
+            return;
+        }
+        let Ok(post_gen) = self.store.generation() else {
+            return;
+        };
+        let known = self.schema_known_gen.load(Ordering::Acquire);
+        let safe_to_advance = if known == 0 {
+            pre_gen.is_some_and(|g| post_gen == g.saturating_add(1))
+        } else {
+            pre_gen.is_some_and(|g| g <= known) && post_gen >= known
+        };
+        if safe_to_advance {
+            self.schema_known_gen.store(post_gen, Ordering::Release);
+        }
+    }
+
     pub(crate) fn get_table_schema_from_snap(
         &self,
         snap: &volume::Snapshot,
@@ -426,10 +451,12 @@ impl TableEngine {
         table_id.validate()?;
         let snap_gen = snap.generation();
         let ddl_epoch = self.schema_ddl_epoch.load(Ordering::Acquire);
+        let known_gen = self.schema_known_gen.load(Ordering::Acquire);
         let cached = self.schemas.read().get(&table_id).cloned();
         if let Some(ref entry) = cached
             && entry.ddl_epoch == ddl_epoch
             && snap_gen >= entry.verified_snap_gen
+            && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
         {
             return Ok(Arc::clone(&entry.schema));
         }
@@ -813,6 +840,14 @@ mod schema_cache_tests {
         let re_live_2 = reopened.get_table_schema_from_snap(&snap_v2, tid)?;
         assert!(Arc::ptr_eq(&re_live, &re_live_2));
         assert_eq!(reopened.schema_snap_lookups.load(Ordering::Acquire), 1);
+
+        // External store mutation (e.g. ReplicaApplier deleting a table on a follower)
+        // advances store.generation() past follower's schema_known_gen -> falls back and sees NotFound.
+        engine.delete_table(tid)?;
+        assert!(matches!(
+            reopened.get_table_schema(tid),
+            Err(Error::NotFound)
+        ));
         Ok(())
     }
 }
