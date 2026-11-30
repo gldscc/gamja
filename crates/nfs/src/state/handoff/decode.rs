@@ -45,6 +45,19 @@ fn touched(now: Instant, age: u64, elapsed: u64, lease: Duration) -> Result<Inst
         .ok_or(NfsError(SERVERFAULT))
 }
 
+struct DecodedHeader {
+    elapsed: u64,
+    control_bytes: Vec<u8>,
+    control: Control,
+    verifier: [u8; 8],
+    next_client: u32,
+    next_token: u64,
+    recovery: BTreeSet<[u8; 32]>,
+    confirmed: BTreeSet<[u8; 32]>,
+    now: Instant,
+    grace_until: Instant,
+}
+
 pub(super) fn decode(
     persistence: Persistence,
     export: [u8; 16],
@@ -53,6 +66,56 @@ pub(super) fn decode(
     bytes: &[u8],
 ) -> Result<Decoded> {
     crate::state::validate_limits(config.max_clients, config.max_states, config.lease)?;
+    let (mut input, header) = decode_header(export, config, token, bytes)?;
+    let clients = decode_clients(&mut input, config, &header)?;
+    let (owners, owner_keys) = decode_owners(&mut input, config, &clients, &header)?;
+    let opens = decode_opens(&mut input, config, &clients, &owner_keys)?;
+    let locks = decode_locks(&mut input, config, &clients, &owner_keys, &opens)?;
+    let replays = decode_replays(&mut input, config)?;
+    input.finish()?;
+    let mut state = State {
+        secret: header.control.secret,
+        epoch: header.control.epoch,
+        verifier: header.verifier,
+        clients,
+        owners,
+        opens,
+        locks,
+        max_clients: config.max_clients,
+        max_states: config.max_states,
+        lease: config.lease,
+        recovery: header.recovery,
+        confirmed: header.confirmed,
+        grace_until: header.grace_until,
+        next_expiry: None,
+        io_clients: HashMap::new(),
+        #[cfg(test)]
+        expiry_scans: 0,
+        next_client: header.next_client,
+        next_token: header.next_token,
+        persistence,
+        export,
+        owner_instance: header.control.owner,
+        handoff_sequence: header.control.sequence,
+        frozen: Some(token.id),
+        frozen_digest: Some(token.digest),
+        fenced: std::cell::Cell::new(false),
+    };
+    validate_decoded_state(&state, &header.control)?;
+    expire_stale_clients(&mut state);
+    Ok(Decoded {
+        state,
+        replays,
+        control: header.control_bytes,
+    })
+}
+
+fn decode_header<'a>(
+    export: [u8; 16],
+    config: &Config,
+    token: &HandoffToken,
+    bytes: &'a [u8],
+) -> Result<(Decoder<'a>, DecodedHeader)> {
     if bytes.len() < 32
         || bytes.len() > MAX_STATE_BYTES
         || token.export != export
@@ -98,7 +161,29 @@ pub(super) fn decode(
     let grace_until = now
         .checked_add(Duration::from_millis(grace))
         .ok_or(NfsError(SERVERFAULT))?;
-    let n = count(&mut input, config.max_clients, 96)?;
+    Ok((
+        input,
+        DecodedHeader {
+            elapsed,
+            control_bytes,
+            control,
+            verifier,
+            next_client,
+            next_token,
+            recovery,
+            confirmed,
+            now,
+            grace_until,
+        },
+    ))
+}
+
+fn decode_clients(
+    input: &mut Decoder<'_>,
+    config: &Config,
+    header: &DecodedHeader,
+) -> Result<BTreeMap<u64, Client>> {
+    let n = count(input, config.max_clients, 96)?;
     let mut clients = BTreeMap::new();
     for _ in 0..n {
         let id = input.u64()?;
@@ -107,9 +192,9 @@ pub(super) fn decode(
         let confirm = input.array()?;
         let uid = input.u32()?;
         let is_confirmed = input.bool()?;
-        let time = touched(now, input.u64()?, elapsed, config.lease)?;
-        if (id >> 32) as u32 != control.epoch
-            || id as u32 >= next_client
+        let time = touched(header.now, input.u64()?, header.elapsed, config.lease)?;
+        if (id >> 32) as u32 != header.control.epoch
+            || id as u32 >= header.next_client
             || id as u32 == 0
             || clients
                 .insert(
@@ -128,7 +213,16 @@ pub(super) fn decode(
             return Err(NfsError(SERVERFAULT));
         }
     }
-    let n = count(&mut input, config.max_states, 32)?;
+    Ok(clients)
+}
+
+fn decode_owners(
+    input: &mut Decoder<'_>,
+    config: &Config,
+    clients: &BTreeMap<u64, Client>,
+    header: &DecodedHeader,
+) -> Result<(BTreeMap<OwnerKey, Owner>, Vec<OwnerKey>)> {
+    let n = count(input, config.max_states, 32)?;
     let mut owners = BTreeMap::new();
     let mut owner_keys = Vec::with_capacity(n);
     for _ in 0..n {
@@ -146,42 +240,8 @@ pub(super) fn decode(
             name,
         };
         let is_confirmed = input.bool()?;
-        let time = touched(now, input.u64()?, elapsed, config.lease)?;
-        let cached = if input.bool()? {
-            let sequence = input.u32()?;
-            let digest = input.array()?;
-            let status = input.u32()?;
-            let payload = input.opaque(4096)?.to_vec();
-            let current = if input.bool()? {
-                let inode = input.u64()?;
-                let generation = input.u64()?;
-                if inode == 0 || generation == 0 {
-                    return Err(NfsError(SERVERFAULT));
-                }
-                Some((inode, generation))
-            } else {
-                None
-            };
-            let token = if input.bool()? {
-                let token = input.u64()?;
-                if token == 0 {
-                    return Err(NfsError(SERVERFAULT));
-                }
-                Some(token)
-            } else {
-                None
-            };
-            Some(Cached {
-                sequence,
-                digest,
-                status,
-                payload,
-                current,
-                token,
-            })
-        } else {
-            None
-        };
+        let time = touched(header.now, input.u64()?, header.elapsed, config.lease)?;
+        let cached = decode_cached(input)?;
         if owners
             .insert(
                 key.clone(),
@@ -197,22 +257,74 @@ pub(super) fn decode(
         }
         owner_keys.push(key);
     }
-    let owner = |index: u32, kind: u8| -> Result<OwnerKey> {
-        let key = owner_keys
-            .get(index as usize)
-            .ok_or(NfsError(SERVERFAULT))?;
-        if key.kind != kind || !clients[&key.client].confirmed {
+    Ok((owners, owner_keys))
+}
+
+fn decode_cached(input: &mut Decoder<'_>) -> Result<Option<Cached>> {
+    if !input.bool()? {
+        return Ok(None);
+    }
+    let sequence = input.u32()?;
+    let digest = input.array()?;
+    let status = input.u32()?;
+    let payload = input.opaque(4096)?.to_vec();
+    let current = if input.bool()? {
+        let inode = input.u64()?;
+        let generation = input.u64()?;
+        if inode == 0 || generation == 0 {
             return Err(NfsError(SERVERFAULT));
         }
-        Ok(key.clone())
+        Some((inode, generation))
+    } else {
+        None
     };
-    let n = count(&mut input, config.max_states, 44)?;
+    let token = if input.bool()? {
+        let token = input.u64()?;
+        if token == 0 {
+            return Err(NfsError(SERVERFAULT));
+        }
+        Some(token)
+    } else {
+        None
+    };
+    Ok(Some(Cached {
+        sequence,
+        digest,
+        status,
+        payload,
+        current,
+        token,
+    }))
+}
+
+fn owner_by_index(
+    owner_keys: &[OwnerKey],
+    clients: &BTreeMap<u64, Client>,
+    index: u32,
+    kind: u8,
+) -> Result<OwnerKey> {
+    let key = owner_keys
+        .get(index as usize)
+        .ok_or(NfsError(SERVERFAULT))?;
+    if key.kind != kind || !clients[&key.client].confirmed {
+        return Err(NfsError(SERVERFAULT));
+    }
+    Ok(key.clone())
+}
+
+fn decode_opens(
+    input: &mut Decoder<'_>,
+    config: &Config,
+    clients: &BTreeMap<u64, Client>,
+    owner_keys: &[OwnerKey],
+) -> Result<BTreeMap<u64, Open>> {
+    let n = count(input, config.max_states, 44)?;
     let mut opens = BTreeMap::new();
     for _ in 0..n {
         let token = input.u64()?;
         let inode = input.u64()?;
         let generation = input.u64()?;
-        let owner = owner(input.u32()?, 0)?;
+        let owner = owner_by_index(owner_keys, clients, input.u32()?, 0)?;
         let access = input.u32()?;
         let deny = input.u32()?;
         let sequence = input.u32()?;
@@ -241,13 +353,23 @@ pub(super) fn decode(
             return Err(NfsError(SERVERFAULT));
         }
     }
-    let n = count(&mut input, config.max_states, 36)?;
+    Ok(opens)
+}
+
+fn decode_locks(
+    input: &mut Decoder<'_>,
+    config: &Config,
+    clients: &BTreeMap<u64, Client>,
+    owner_keys: &[OwnerKey],
+    opens: &BTreeMap<u64, Open>,
+) -> Result<BTreeMap<u64, Lock>> {
+    let n = count(input, config.max_states, 36)?;
     let mut locks = BTreeMap::new();
     let mut ranges_total = 0;
     for _ in 0..n {
         let token = input.u64()?;
         let inode = input.u64()?;
-        let owner = owner(input.u32()?, 1)?;
+        let owner = owner_by_index(owner_keys, clients, input.u32()?, 1)?;
         let open_token = input.u64()?;
         let sequence = input.u32()?;
         let Some(open) = opens.get(&open_token) else {
@@ -261,7 +383,7 @@ pub(super) fn decode(
         {
             return Err(NfsError(SERVERFAULT));
         }
-        let n = count(&mut input, config.max_states - ranges_total, 20)?;
+        let n = count(input, config.max_states - ranges_total, 20)?;
         ranges_total += n;
         let mut ranges = Vec::with_capacity(n);
         let mut previous = 0;
@@ -291,7 +413,11 @@ pub(super) fn decode(
             return Err(NfsError(SERVERFAULT));
         }
     }
-    let n = count(&mut input, MAX_REPLAY_ENTRIES, 44)?;
+    Ok(locks)
+}
+
+fn decode_replays(input: &mut Decoder<'_>, config: &Config) -> Result<ReplayLog> {
+    let n = count(input, MAX_REPLAY_ENTRIES, 44)?;
     let mut replays = ReplayLog::new(config.max_replay_bytes);
     for _ in 0..n {
         let peer = match input.u32()? {
@@ -308,35 +434,10 @@ pub(super) fn decode(
             return Err(NfsError(RESOURCE));
         }
     }
-    input.finish()?;
-    let mut state = State {
-        secret: control.secret,
-        epoch: control.epoch,
-        verifier,
-        clients,
-        owners,
-        opens,
-        locks,
-        max_clients: config.max_clients,
-        max_states: config.max_states,
-        lease: config.lease,
-        recovery,
-        confirmed,
-        grace_until,
-        next_expiry: None,
-        io_clients: HashMap::new(),
-        #[cfg(test)]
-        expiry_scans: 0,
-        next_client,
-        next_token,
-        persistence,
-        export,
-        owner_instance: control.owner,
-        handoff_sequence: control.sequence,
-        frozen: Some(token.id),
-        frozen_digest: Some(token.digest),
-        fenced: std::cell::Cell::new(false),
-    };
+    Ok(replays)
+}
+
+fn validate_decoded_state(state: &State, control: &Control) -> Result<()> {
     if state.control().identities != control.identities {
         return Err(NfsError(SERVERFAULT));
     }
@@ -388,6 +489,10 @@ pub(super) fn decode(
             }
         }
     }
+    Ok(())
+}
+
+fn expire_stale_clients(state: &mut State) {
     let expired: BTreeSet<_> = state
         .clients
         .iter()
@@ -410,9 +515,4 @@ pub(super) fn decode(
     if !state.grace() {
         state.recovery.clear();
     }
-    Ok(Decoded {
-        state,
-        replays,
-        control: control_bytes,
-    })
 }

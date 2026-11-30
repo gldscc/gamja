@@ -14,6 +14,18 @@ fn denied(value: state::Denied) -> Failure {
     }
 }
 
+struct LockRequest {
+    reclaim: bool,
+    kind: u32,
+    range: LockRange,
+    key: OwnerKey,
+    sequence: u32,
+    open_token: u64,
+    open_sequence: Option<(OwnerKey, u32)>,
+    existing: Option<u64>,
+    previous_id: Option<StateId>,
+}
+
 pub(super) fn execute(
     op: u32,
     input: &mut Decoder<'_>,
@@ -22,114 +34,193 @@ pub(super) fn execute(
     state: &mut State,
     fs: &dyn FileSystem,
 ) -> OpResult {
-    if op == 39 {
-        let client = input.u64()?;
-        let name = input.opaque(1024)?.to_vec();
-        state.client(client)?;
-        let key = OwnerKey {
-            kind: 1,
-            client,
-            uid: principal.uid,
-            name,
-        };
-        if state
-            .locks
-            .values()
-            .any(|lock| lock.owner == key && !lock.ranges.is_empty())
-        {
-            return Err(LOCKS_HELD.into());
-        }
-        state.locks.retain(|_, lock| lock.owner != key);
-        state.owners.remove(&key);
-        return Ok(Encoder::default());
+    match op {
+        39 => execute_release_lockowner(input, principal, state),
+        13 => execute_lockt(input, current, principal, state, fs),
+        14 => execute_locku(op, input, current, principal, state, fs),
+        _ => execute_lock(op, input, current, principal, state, fs),
     }
+}
+
+fn execute_release_lockowner(
+    input: &mut Decoder<'_>,
+    principal: &Principal,
+    state: &mut State,
+) -> OpResult {
+    let client = input.u64()?;
+    let name = input.opaque(1024)?.to_vec();
+    state.client(client)?;
+    let key = OwnerKey {
+        kind: 1,
+        client,
+        uid: principal.uid,
+        name,
+    };
+    if state
+        .locks
+        .values()
+        .any(|lock| lock.owner == key && !lock.ranges.is_empty())
+    {
+        return Err(LOCKS_HELD.into());
+    }
+    state.locks.retain(|_, lock| lock.owner != key);
+    state.owners.remove(&key);
+    Ok(Encoder::default())
+}
+
+fn execute_lockt(
+    input: &mut Decoder<'_>,
+    current: &mut Option<Handle>,
+    principal: &Principal,
+    state: &mut State,
+    fs: &dyn FileSystem,
+) -> OpResult {
+    let kind = input.u32()?;
+    let offset = input.u64()?;
+    let length = input.u64()?;
+    let client = input.u64()?;
+    let name = input.opaque(1024)?.to_vec();
+    state.client(client)?;
+    if state.grace() {
+        return Err(GRACE.into());
+    }
+    let attrs = attrs(*current, fs)?;
+    regular(&attrs)?;
+    let key = OwnerKey {
+        kind: 1,
+        client,
+        uid: principal.uid,
+        name,
+    };
+    let range = state::range(offset, length, kind)?;
+    if let Some(conflict) = state.lock_conflict(attrs.inode, &key, &range) {
+        return Err(denied(conflict));
+    }
+    Ok(Encoder::default())
+}
+
+fn execute_locku(
+    op: u32,
+    input: &mut Decoder<'_>,
+    current: &mut Option<Handle>,
+    principal: &Principal,
+    state: &mut State,
+    fs: &dyn FileSystem,
+) -> OpResult {
     let start = input.position();
     let kind = input.u32()?;
-    if op == 13 {
-        let offset = input.u64()?;
-        let length = input.u64()?;
-        let client = input.u64()?;
-        let name = input.opaque(1024)?.to_vec();
-        state.client(client)?;
-        if state.grace() {
-            return Err(GRACE.into());
-        }
-        let attrs = attrs(*current, fs)?;
-        regular(&attrs)?;
-        let key = OwnerKey {
-            kind: 1,
-            client,
-            uid: principal.uid,
-            name,
-        };
-        let range = state::range(offset, length, kind)?;
-        if let Some(conflict) = state.lock_conflict(attrs.inode, &key, &range) {
-            return Err(denied(conflict));
-        }
-        return Ok(Encoder::default());
+    let sequence = input.u32()?;
+    let id = StateId::decode(input)?;
+    let offset = input.u64()?;
+    let length = input.u64()?;
+    let token = state.state_token(id)?;
+    let key = state.owner_for_token(token)?;
+    if key.kind != 1 {
+        return Err(BAD_STATEID.into());
     }
-    if op == 14 {
-        let sequence = input.u32()?;
-        let id = StateId::decode(input)?;
-        let offset = input.u64()?;
-        let length = input.u64()?;
-        let token = state.state_token(id)?;
-        let key = state.owner_for_token(token)?;
-        if key.kind != 1 {
-            return Err(BAD_STATEID.into());
+    State::check_owner(&key, principal.uid)?;
+    state.client(key.client)?;
+    let range = state::range(offset, length, kind)?;
+    let digest = request_digest(op, input.slice(start, input.position()), *current);
+    sequenced(
+        state,
+        key,
+        sequence,
+        digest,
+        current,
+        Some(token),
+        move |state, current| {
+            let attrs = attrs(*current, fs)?;
+            let total: usize = state.locks.values().map(|lock| lock.ranges.len()).sum();
+            let lock = state.locks.get_mut(&token).ok_or(NfsError(BAD_STATEID))?;
+            if lock.inode != attrs.inode {
+                return Err(BAD_STATEID.into());
+            }
+            State::check_state_sequence(id, lock.sequence)?;
+            let ranges = unlock_ranges(&lock.ranges, &range);
+            if total - lock.ranges.len() + ranges.len() > state.max_states {
+                return Err(RESOURCE.into());
+            }
+            lock.ranges = ranges;
+            lock.sequence = lock.sequence.wrapping_add(1);
+            let sequence = lock.sequence;
+            let mut out = Encoder::default();
+            state.stateid(token, sequence).encode(&mut out);
+            Ok(out)
+        },
+    )
+}
+
+fn unlock_ranges(held_ranges: &[LockRange], range: &LockRange) -> Vec<LockRange> {
+    let mut ranges = Vec::new();
+    for held in held_ranges {
+        if held.end <= range.offset || held.offset >= range.end {
+            ranges.push(held.clone());
+            continue;
         }
-        State::check_owner(&key, principal.uid)?;
-        state.client(key.client)?;
-        let range = state::range(offset, length, kind)?;
-        let digest = request_digest(op, input.slice(start, input.position()), *current);
-        return sequenced(
+        if held.offset < range.offset {
+            ranges.push(LockRange {
+                offset: held.offset,
+                end: range.offset,
+                kind: held.kind,
+            });
+        }
+        if held.end > range.end {
+            ranges.push(LockRange {
+                offset: range.end,
+                end: held.end,
+                kind: held.kind,
+            });
+        }
+    }
+    ranges
+}
+
+fn execute_lock(
+    op: u32,
+    input: &mut Decoder<'_>,
+    current: &mut Option<Handle>,
+    principal: &Principal,
+    state: &mut State,
+    fs: &dyn FileSystem,
+) -> OpResult {
+    let start = input.position();
+    let req = decode_lock_request(input, principal, state)?;
+    let digest = request_digest(op, input.slice(start, input.position()), *current);
+    let open_sequence = req.open_sequence.clone();
+    let open_token = req.open_token;
+    let action = move |state: &mut State, current: &mut Option<Handle>| -> OpResult {
+        sequenced(
             state,
-            key,
+            req.key.clone(),
+            req.sequence,
+            digest,
+            current,
+            req.existing,
+            move |state, current| apply_lock(state, current, &req, fs),
+        )
+    };
+    if let Some((open_key, sequence)) = open_sequence {
+        sequenced(
+            state,
+            open_key,
             sequence,
             digest,
             current,
-            Some(token),
-            move |state, current| {
-                let attrs = attrs(*current, fs)?;
-                let total: usize = state.locks.values().map(|lock| lock.ranges.len()).sum();
-                let lock = state.locks.get_mut(&token).ok_or(NfsError(BAD_STATEID))?;
-                if lock.inode != attrs.inode {
-                    return Err(BAD_STATEID.into());
-                }
-                State::check_state_sequence(id, lock.sequence)?;
-                let mut ranges = Vec::new();
-                for held in &lock.ranges {
-                    if held.end <= range.offset || held.offset >= range.end {
-                        ranges.push(held.clone());
-                    } else {
-                        if held.offset < range.offset {
-                            ranges.push(LockRange {
-                                offset: held.offset,
-                                end: range.offset,
-                                kind: held.kind,
-                            });
-                        }
-                        if held.end > range.end {
-                            ranges.push(LockRange {
-                                offset: range.end,
-                                end: held.end,
-                                kind: held.kind,
-                            });
-                        }
-                    }
-                }
-                if total - lock.ranges.len() + ranges.len() > state.max_states {
-                    return Err(RESOURCE.into());
-                }
-                lock.ranges = ranges;
-                lock.sequence = lock.sequence.wrapping_add(1);
-                let sequence = lock.sequence;
-                let mut out = Encoder::default();
-                state.stateid(token, sequence).encode(&mut out);
-                Ok(out)
-            },
-        );
+            Some(open_token),
+            action,
+        )
+    } else {
+        action(state, current)
     }
+}
+
+fn decode_lock_request(
+    input: &mut Decoder<'_>,
+    principal: &Principal,
+    state: &mut State,
+) -> std::result::Result<LockRequest, Failure> {
+    let kind = input.u32()?;
     let reclaim = input.bool()?;
     let offset = input.u64()?;
     let length = input.u64()?;
@@ -176,104 +267,96 @@ pub(super) fn execute(
     State::check_owner(&key, principal.uid)?;
     state.client(key.client)?;
     let range = state::range(offset, length, kind)?;
-    let digest = request_digest(op, input.slice(start, input.position()), *current);
-    let action = move |state: &mut State, current: &mut Option<Handle>| -> OpResult {
-        sequenced(
-            state,
-            key.clone(),
-            sequence,
-            digest,
-            current,
-            existing,
-            move |state, current| {
-                if let Some((token, id)) = existing.zip(previous_id) {
-                    let lock = state.locks.get(&token).ok_or(NfsError(BAD_STATEID))?;
-                    State::check_state_sequence(id, lock.sequence)?;
-                }
-                if reclaim {
-                    if !state.grace() {
-                        return Err(NO_GRACE.into());
-                    }
-                    if !state.reclaim_allowed(key.client) {
-                        return Err(RECLAIM_BAD.into());
-                    }
-                } else if state.grace() {
-                    return Err(GRACE.into());
-                }
-                let attrs = attrs(*current, fs)?;
-                regular(&attrs)?;
-                let open = state.opens.get(&open_token).ok_or(NfsError(BAD_STATEID))?;
-                if open.inode != attrs.inode || !open.confirmed {
-                    return Err(BAD_STATEID.into());
-                }
-                let access_bit = if state::write_lock(kind) { 2 } else { 1 };
-                if open.access & access_bit == 0 {
-                    return Err(OPENMODE.into());
-                }
-                if let Some(conflict) = state.lock_conflict(attrs.inode, &key, &range) {
-                    return Err(denied(conflict));
-                }
-                let found = if let Some(token) = existing {
-                    Some(token)
-                } else if let Some((token, _)) = state
-                    .locks
-                    .iter()
-                    .find(|(_, lock)| lock.owner == key && lock.inode == attrs.inode)
-                {
-                    Some(*token)
-                } else {
-                    None
-                };
-                let previous = found
-                    .map(|token| state.locks[&token].ranges.as_slice())
-                    .unwrap_or(&[]);
-                let replacement = replace_ranges(previous, &range);
-                let total: usize = state.locks.values().map(|lock| lock.ranges.len()).sum();
-                if total - previous.len() + replacement.len() > state.max_states {
-                    return Err(RESOURCE.into());
-                }
-                let token = if let Some(token) = found {
-                    token
-                } else {
-                    if state.locks.len() >= state.max_states {
-                        return Err(RESOURCE.into());
-                    }
-                    let token = state.token()?;
-                    state.locks.insert(
-                        token,
-                        Lock {
-                            inode: attrs.inode,
-                            owner: key,
-                            open_token,
-                            sequence: 0,
-                            ranges: Vec::new(),
-                        },
-                    );
-                    token
-                };
-                let lock = state.locks.get_mut(&token).ok_or(NfsError(BAD_STATEID))?;
-                lock.ranges = replacement;
-                lock.sequence = lock.sequence.wrapping_add(1);
-                let sequence = lock.sequence;
-                let mut out = Encoder::default();
-                state.stateid(token, sequence).encode(&mut out);
-                Ok(out)
-            },
-        )
-    };
-    if let Some((open_key, sequence)) = open_sequence {
-        sequenced(
-            state,
-            open_key,
-            sequence,
-            digest,
-            current,
-            Some(open_token),
-            action,
-        )
-    } else {
-        action(state, current)
+    Ok(LockRequest {
+        reclaim,
+        kind,
+        range,
+        key,
+        sequence,
+        open_token,
+        open_sequence,
+        existing,
+        previous_id,
+    })
+}
+
+fn apply_lock(
+    state: &mut State,
+    current: &mut Option<Handle>,
+    req: &LockRequest,
+    fs: &dyn FileSystem,
+) -> OpResult {
+    if let Some((token, id)) = req.existing.zip(req.previous_id) {
+        let lock = state.locks.get(&token).ok_or(NfsError(BAD_STATEID))?;
+        State::check_state_sequence(id, lock.sequence)?;
     }
+    if req.reclaim {
+        if !state.grace() {
+            return Err(NO_GRACE.into());
+        }
+        if !state.reclaim_allowed(req.key.client) {
+            return Err(RECLAIM_BAD.into());
+        }
+    } else if state.grace() {
+        return Err(GRACE.into());
+    }
+    let attrs = attrs(*current, fs)?;
+    regular(&attrs)?;
+    let open = state
+        .opens
+        .get(&req.open_token)
+        .ok_or(NfsError(BAD_STATEID))?;
+    if open.inode != attrs.inode || !open.confirmed {
+        return Err(BAD_STATEID.into());
+    }
+    let access_bit = if state::write_lock(req.kind) { 2 } else { 1 };
+    if open.access & access_bit == 0 {
+        return Err(OPENMODE.into());
+    }
+    if let Some(conflict) = state.lock_conflict(attrs.inode, &req.key, &req.range) {
+        return Err(denied(conflict));
+    }
+    let found = req.existing.or_else(|| {
+        state
+            .locks
+            .iter()
+            .find(|(_, lock)| lock.owner == req.key && lock.inode == attrs.inode)
+            .map(|(token, _)| *token)
+    });
+    let previous = found
+        .map(|token| state.locks[&token].ranges.as_slice())
+        .unwrap_or(&[]);
+    let replacement = replace_ranges(previous, &req.range);
+    let total: usize = state.locks.values().map(|lock| lock.ranges.len()).sum();
+    if total - previous.len() + replacement.len() > state.max_states {
+        return Err(RESOURCE.into());
+    }
+    let token = if let Some(token) = found {
+        token
+    } else {
+        if state.locks.len() >= state.max_states {
+            return Err(RESOURCE.into());
+        }
+        let token = state.token()?;
+        state.locks.insert(
+            token,
+            Lock {
+                inode: attrs.inode,
+                owner: req.key.clone(),
+                open_token: req.open_token,
+                sequence: 0,
+                ranges: Vec::new(),
+            },
+        );
+        token
+    };
+    let lock = state.locks.get_mut(&token).ok_or(NfsError(BAD_STATEID))?;
+    lock.ranges = replacement;
+    lock.sequence = lock.sequence.wrapping_add(1);
+    let sequence = lock.sequence;
+    let mut out = Encoder::default();
+    state.stateid(token, sequence).encode(&mut out);
+    Ok(out)
 }
 
 fn replace_ranges(previous: &[LockRange], added: &LockRange) -> Vec<LockRange> {
