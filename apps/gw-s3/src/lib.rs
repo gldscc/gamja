@@ -47,8 +47,17 @@ pub fn run(args: &[OsString]) -> Result<()> {
     transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
 }
 
+fn runtime_for_config(config: &S3GatewayConfig) -> GatewayRuntime {
+    match config.io_worker_threads {
+        Some(workers) => {
+            GatewayRuntime::multi_thread_with_blocking(workers, Some(config.max_blocking_workers))
+        }
+        None => GatewayRuntime::auto_multi_thread(Some(config.max_blocking_workers)),
+    }
+}
+
 fn serve_blocking(config: S3GatewayConfig) -> Result<()> {
-    let runtime = GatewayRuntime::current_thread(Some(config.max_blocking_workers));
+    let runtime = runtime_for_config(&config);
     transport::run_async_gateway_with_exit(
         runtime,
         || async move {
@@ -63,4 +72,32 @@ fn serve_blocking(config: S3GatewayConfig) -> Result<()> {
         S3GatewayNode::exit_future,
         S3GatewayNode::shutdown,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_for_config_selects_multithread() {
+        let mut cfg = S3GatewayConfig::default();
+        assert!(matches!(
+            runtime_for_config(&cfg),
+            GatewayRuntime::MultiThread {
+                worker_threads,
+                max_blocking_workers: Some(_),
+                ..
+            } if worker_threads >= 1
+        ));
+
+        cfg.io_worker_threads = Some(5);
+        assert!(matches!(
+            runtime_for_config(&cfg),
+            GatewayRuntime::MultiThread {
+                worker_threads: 5,
+                max_blocking_workers: Some(_),
+                ..
+            }
+        ));
+    }
 }

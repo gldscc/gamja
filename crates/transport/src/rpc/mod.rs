@@ -30,10 +30,16 @@ use std::{
 static RPC_RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
     OnceLock::new();
 
+pub(crate) fn rpc_io_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 8)
+}
+
 pub(crate) fn rpc_runtime() -> Result<&'static tokio::runtime::Runtime> {
     let entry = RPC_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(rpc_io_worker_threads())
             .thread_name("gamja-rpc-client")
             .enable_all()
             .build()
@@ -470,5 +476,25 @@ impl RpcClient {
         if guard.as_ref().is_some_and(ActiveSession::is_closed) {
             *guard = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_runtime_scales_io_workers_within_bounds() -> Result<()> {
+        let expected = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 8);
+        assert_eq!(rpc_io_worker_threads(), expected);
+        assert!((2..=8).contains(&expected));
+
+        let rt = rpc_runtime()?;
+        assert_eq!(rt.metrics().num_workers(), expected);
+        let value = block_on_rpc(async { Ok(42usize) })?;
+        assert_eq!(value, 42);
+        Ok(())
     }
 }

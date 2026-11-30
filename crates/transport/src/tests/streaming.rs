@@ -346,7 +346,7 @@ fn interrupted_and_timed_out_uploads_do_not_publish_and_retry_safely() -> Result
         let mut ignored = Vec::new();
         let _ = held.read_to_end(&mut ignored);
     }
-    let receipt = client.prepare(DatasetId(7), OperationId(73), &mut &b"new request"[..])?;
+    let receipt = super::retry_prepare(&client, OperationId(73), b"new request")?;
     assert_eq!(receipt.logical_bytes, 11);
     assert_eq!(backend.stats()?.prepared_operations, 3);
     server.shutdown()?;

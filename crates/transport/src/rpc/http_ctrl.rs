@@ -362,7 +362,7 @@ mod tests {
 
     fn test_runtime() -> Result<tokio::runtime::Runtime> {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(crate::rpc::rpc_io_worker_threads())
             .enable_all()
             .build()
             .map_err(|e| Error::OutcomeUnknown(format!("failed to start test runtime: {e}")))
