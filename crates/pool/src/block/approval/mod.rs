@@ -5,17 +5,20 @@ use super::{
     Access, MAX_BLOCK_IO_BYTES, NativeBlockShard, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, VolumeId,
     checked_end, cold,
 };
-use crate::approval::{Footprint, Resource};
+use crate::approval::{
+    Footprint, Resource,
+    slot_window::{SlotEntry, SlotWindow},
+};
 use bytes::Bytes;
 use contracts::routing::ShardId;
 use model::{Error, Result};
 use record::{Entry, MAX_SECTORS, REFERENCE_BYTES, Range, SectorReference};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use volume::{
     Store, Transaction,
     budget::{MemoryLease, WriteCost},
     journal::{
-        Record, SLOTS,
+        Record,
         approval::{Access as RangeAccess, BatchPublication, Checkpoint, Decision, Payload},
     },
 };
@@ -26,8 +29,6 @@ pub(super) use record::SectorReference as ApprovedSector;
 pub fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(record::KIND)
 }
-const LANES: usize = 2;
-const WINDOW: usize = LANES * SLOTS as usize;
 pub(crate) const ROOT_PREFIX: &[u8] = super::format::PREFIX;
 
 pub(crate) fn checkpointed_reference(key: &[u8], value: &[u8]) -> Result<Option<volume::Address>> {
@@ -221,15 +222,24 @@ impl Mutation {
 /// A bounded read overlay keyed by physical proof slot. The journal cannot
 /// reuse a slot until the old decision is present in the checkpoint tree.
 pub struct View {
-    entries: Mutex<Vec<Option<Published>>>,
+    entries: SlotWindow<Published>,
     store: Arc<Store>,
-    _memory: MemoryLease,
 }
 
 struct Published {
     incarnation: [u8; 16],
     sequence: u64,
     entry: Entry,
+}
+
+impl SlotEntry for Published {
+    fn incarnation(&self) -> [u8; 16] {
+        self.incarnation
+    }
+
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -240,17 +250,8 @@ struct Projected {
 
 impl View {
     pub fn new(store: Arc<Store>) -> Result<Self> {
-        let memory = store.reserve_memory(WINDOW * std::mem::size_of::<Option<Published>>())?;
-        let mut entries = Vec::new();
-        entries.try_reserve_exact(WINDOW).map_err(|_| {
-            Error::ResourceExhausted("Block approval projection allocation failed".into())
-        })?;
-        entries.resize_with(WINDOW, || None);
-        Ok(Self {
-            entries: Mutex::new(entries),
-            store,
-            _memory: memory,
-        })
+        let entries = SlotWindow::new(store.clone(), "Block approval projection")?;
+        Ok(Self { entries, store })
     }
 
     fn check_owner(&self, owner: &NativeBlockShard) -> Result<()> {
@@ -263,10 +264,9 @@ impl View {
     }
 
     pub(crate) fn has_pending_volume(&self, shard: ShardId, volume: VolumeId) -> Result<bool> {
-        let entries = self.entries.lock().map_err(|_| poisoned())?;
-        Ok(entries.iter().flatten().any(|published| {
+        self.entries.any(|published| {
             published.entry.span.shard == shard && published.entry.span.volume == volume
-        }))
+        })
     }
 
     pub fn project(
@@ -275,44 +275,23 @@ impl View {
         record: &Record,
         decision: Decision<'_>,
     ) -> Result<()> {
-        if !payload.belongs_to(&self.store) {
-            return Err(Error::Corruption(
-                "Block projection received proof from a different Store".into(),
-            ));
-        }
+        self.entries.check_payload(&payload)?;
         let entry = Entry::decode(&payload, record, decision)?;
-        let slot = payload.lane() * SLOTS as usize + ((record.sequence() - 1) % SLOTS) as usize;
-        let mut entries = self.entries.lock().map_err(|_| poisoned())?;
-        let Some(location) = entries.get_mut(slot) else {
-            return Err(Error::Corruption(
-                "Block approval proof lane is outside the read view".into(),
-            ));
-        };
-        *location = Some(Published {
-            incarnation: payload.incarnation(),
-            sequence: record.sequence(),
-            entry,
-        });
-        Ok(())
+        self.entries.insert(
+            &payload,
+            record,
+            Published {
+                incarnation: payload.incarnation(),
+                sequence: record.sequence(),
+                entry,
+            },
+        )
     }
 
     /// Retire only projections covered by the committed root. Slot reuse can
     /// race with this cleanup, so test the incarnation and sequence again.
     pub fn retire(&self, cut: &Checkpoint) -> Result<()> {
-        if !cut.belongs_to(&self.store) {
-            return Err(Error::Conflict(
-                "Block checkpoint belongs to another Store".into(),
-            ));
-        }
-        let mut entries = self.entries.lock().map_err(|_| poisoned())?;
-        for (slot, published) in entries.iter_mut().enumerate() {
-            if published.as_ref().is_some_and(|entry| {
-                cut.includes(slot / SLOTS as usize, entry.incarnation, entry.sequence)
-            }) {
-                *published = None;
-            }
-        }
-        Ok(())
+        self.entries.retire(cut)
     }
 
     pub fn read(
@@ -328,34 +307,35 @@ impl View {
         let first = offset / SECTOR_BYTES as u64;
         let end = checked_end(u64::MAX, offset, output.len())? / SECTOR_BYTES as u64;
         let mut plan = [None::<Projected>; MAX_SECTORS];
-        let snapshot = {
-            let entries = self.entries.lock().map_err(|_| poisoned())?;
-            // Capture the root while proof-slot replacement is excluded. A slot
-            // already replaced in this view has its older value in that root.
-            let snapshot = self.store.snapshot()?;
-            for entry in entries
-                .iter()
-                .flatten()
-                .map(|published| &published.entry)
-                .filter(|entry| {
-                    entry.span.shard == access.shard
-                        && entry.span.volume == access.volume
-                        && entry.span.first < end
-                        && entry.span.end() > first
-                })
-            {
-                for index in first.max(entry.span.first)..end.min(entry.span.end()) {
-                    let selected = &mut plan[(index - first) as usize];
-                    if selected.is_none_or(|previous| previous.order < entry.order) {
-                        *selected = Some(Projected {
-                            order: entry.order,
-                            sector: entry.sector(index),
-                        });
+        let (snapshot, _) = self.entries.snapshot_and_read(
+            || (),
+            |entries| {
+                // Capture the root while proof-slot replacement is excluded. A slot
+                // already replaced in this view has its older value in that root.
+                for entry in entries
+                    .iter()
+                    .flatten()
+                    .map(|published| &published.entry)
+                    .filter(|entry| {
+                        entry.span.shard == access.shard
+                            && entry.span.volume == access.volume
+                            && entry.span.first < end
+                            && entry.span.end() > first
+                    })
+                {
+                    for index in first.max(entry.span.first)..end.min(entry.span.end()) {
+                        let selected = &mut plan[(index - first) as usize];
+                        if selected.is_none_or(|previous| previous.order < entry.order) {
+                            *selected = Some(Projected {
+                                order: entry.order,
+                                sector: entry.sector(index),
+                            });
+                        }
                     }
                 }
-            }
-            snapshot
-        };
+                Ok(())
+            },
+        )?;
         let state = owner.load_state(snapshot.get(scope.key())?)?;
         state.check_access(access)?;
         checked_end(state.bytes, offset, output.len())?;
@@ -416,10 +396,6 @@ pub fn checkpoint<'store>(
     }
     entry.checkpoint(&mut tx)?;
     Ok((tx, true))
-}
-
-fn poisoned() -> Error {
-    Error::OutcomeUnknown("Block approval view is fenced".into())
 }
 
 #[cfg(test)]
