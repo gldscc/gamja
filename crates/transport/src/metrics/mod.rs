@@ -18,6 +18,7 @@ pub use server::{MetricsServerHandle, probe_loopback, start_metrics_server};
 pub use table::{TableRpcMetrics, TableTelemetryMetrics};
 
 use contracts::agent::{AgentTelemetry, NodeState};
+use model::{CachePadded, ShardedCounter};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -109,10 +110,10 @@ impl RpcRoute {
 
 #[derive(Default)]
 struct RouteSlot {
-    ok: AtomicU64,
-    error: AtomicU64,
-    unauthorized: AtomicU64,
-    inflight: AtomicU64,
+    ok: ShardedCounter,
+    error: ShardedCounter,
+    unauthorized: ShardedCounter,
+    inflight: CachePadded<AtomicU64>,
 }
 
 /// Lock-free atomic RPC request & in-flight counters shared between `:7000` and `:9090`.
@@ -160,9 +161,9 @@ impl RpcMetrics {
             let slot = &self.routes[route as usize];
             routes.push(RpcRouteSnapshot {
                 route: route.as_str(),
-                ok: slot.ok.load(Ordering::Relaxed),
-                error: slot.error.load(Ordering::Relaxed),
-                unauthorized: slot.unauthorized.load(Ordering::Relaxed),
+                ok: slot.ok.get(),
+                error: slot.error.get(),
+                unauthorized: slot.unauthorized.get(),
                 inflight: slot.inflight.load(Ordering::Relaxed),
             });
         }
@@ -188,11 +189,11 @@ impl RpcRequestGuard {
     pub(crate) fn finish_status(mut self, status: u16) {
         let slot = &self.metrics.routes[self.route as usize];
         if (200..300).contains(&status) {
-            slot.ok.fetch_add(1, Ordering::Relaxed);
+            slot.ok.inc();
         } else if status == 401 || status == 403 {
-            slot.unauthorized.fetch_add(1, Ordering::Relaxed);
+            slot.unauthorized.inc();
         } else {
-            slot.error.fetch_add(1, Ordering::Relaxed);
+            slot.error.inc();
         }
         self.recorded = true;
     }
@@ -203,7 +204,7 @@ impl Drop for RpcRequestGuard {
         let slot = &self.metrics.routes[self.route as usize];
         slot.inflight.fetch_sub(1, Ordering::Relaxed);
         if !self.recorded {
-            slot.error.fetch_add(1, Ordering::Relaxed);
+            slot.error.inc();
         }
     }
 }
@@ -241,5 +242,44 @@ where
 {
     fn snapshot(&self) -> MetricsSnapshot {
         self()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharded_rpc_metrics_aggregate_concurrent_routes_and_inflight() {
+        const THREADS: u64 = 16;
+        const ITERS: u64 = 120;
+
+        let metrics = RpcMetrics::new();
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let metrics = &metrics;
+                scope.spawn(move || {
+                    for i in 0..ITERS {
+                        let guard = metrics.enter(RpcRoute::Objects);
+                        match i % 4 {
+                            0 | 1 => guard.finish_status(200),
+                            2 => guard.finish_status(401),
+                            _ => drop(guard),
+                        }
+                    }
+                });
+            }
+        });
+
+        let snap = metrics.snapshot();
+        let objects = snap
+            .routes
+            .iter()
+            .find(|r| r.route == "objects")
+            .expect("objects route snapshot must exist");
+        assert_eq!(objects.ok, THREADS * (ITERS / 2));
+        assert_eq!(objects.unauthorized, THREADS * (ITERS / 4));
+        assert_eq!(objects.error, THREADS * (ITERS / 4));
+        assert_eq!(objects.inflight, 0);
     }
 }

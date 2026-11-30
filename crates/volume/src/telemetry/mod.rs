@@ -1,5 +1,5 @@
 //! Constant-space Store-operation counters. Histogram buckets are nanosecond upper bounds.
-use model::CachePadded;
+use model::ShardedCounter;
 use std::{
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
@@ -10,11 +10,11 @@ pub use commit::{CommitCounters, IoCounters, TimingCounters};
 pub(crate) use commit::{CommitMetrics, Stage};
 pub struct Metrics {
     pub(crate) commit: Arc<CommitMetrics>,
-    reads: CachePadded<AtomicU64>,
-    writes: CachePadded<AtomicU64>,
-    read_bytes: CachePadded<AtomicU64>,
-    write_bytes: CachePadded<AtomicU64>,
-    errors: CachePadded<AtomicU64>,
+    reads: ShardedCounter,
+    writes: ShardedCounter,
+    read_bytes: ShardedCounter,
+    write_bytes: ShardedCounter,
+    errors: ShardedCounter,
     latency: [AtomicU64; 64],
 }
 impl Default for Metrics {
@@ -36,11 +36,11 @@ impl Metrics {
     pub(crate) fn with_commit(commit: Arc<CommitMetrics>) -> Self {
         Self {
             commit,
-            reads: CachePadded::new(AtomicU64::new(0)),
-            writes: CachePadded::new(AtomicU64::new(0)),
-            read_bytes: CachePadded::new(AtomicU64::new(0)),
-            write_bytes: CachePadded::new(AtomicU64::new(0)),
-            errors: CachePadded::new(AtomicU64::new(0)),
+            reads: ShardedCounter::new(),
+            writes: ShardedCounter::new(),
+            read_bytes: ShardedCounter::new(),
+            write_bytes: ShardedCounter::new(),
+            errors: ShardedCounter::new(),
             latency: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -50,10 +50,10 @@ impl Metrics {
         } else {
             (&self.reads, &self.read_bytes)
         };
-        count.fetch_add(1, Ordering::Relaxed);
-        transfer.fetch_add(bytes, Ordering::Relaxed);
+        count.inc();
+        transfer.add(bytes);
         if failed {
-            self.errors.fetch_add(1, Ordering::Relaxed);
+            self.errors.inc();
         }
         let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
         let bucket = (64 - nanos.saturating_sub(1).leading_zeros() as usize).min(63);
@@ -62,12 +62,48 @@ impl Metrics {
     pub fn counters(&self) -> Counters {
         Counters {
             commit: self.commit.counters(),
-            reads: self.reads.load(Ordering::Relaxed),
-            writes: self.writes.load(Ordering::Relaxed),
-            read_bytes: self.read_bytes.load(Ordering::Relaxed),
-            write_bytes: self.write_bytes.load(Ordering::Relaxed),
-            errors: self.errors.load(Ordering::Relaxed),
+            reads: self.reads.get(),
+            writes: self.writes.get(),
+            read_bytes: self.read_bytes.get(),
+            write_bytes: self.write_bytes.get(),
+            errors: self.errors.get(),
             latency: std::array::from_fn(|i| self.latency[i].load(Ordering::Relaxed)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharded_metrics_aggregate_across_threads() {
+        const THREADS: u64 = 16;
+        const ITERS: u64 = 200;
+
+        let metrics = Metrics::default();
+        std::thread::scope(|scope| {
+            for tid in 0..THREADS {
+                let metrics = &metrics;
+                scope.spawn(move || {
+                    for i in 0..ITERS {
+                        let is_write = (i + tid) % 2 == 0;
+                        let failed = i % 10 == 0;
+                        let bytes = if is_write { 4096 } else { 1024 };
+                        metrics.observe(is_write, bytes, Duration::from_nanos(100 + i), failed);
+                    }
+                });
+            }
+        });
+
+        let snap = metrics.counters();
+        let expected_ops = THREADS * ITERS;
+        assert_eq!(snap.reads + snap.writes, expected_ops);
+        assert_eq!(snap.reads, expected_ops / 2);
+        assert_eq!(snap.writes, expected_ops / 2);
+        assert_eq!(snap.read_bytes, (expected_ops / 2) * 1024);
+        assert_eq!(snap.write_bytes, (expected_ops / 2) * 4096);
+        assert_eq!(snap.errors, THREADS * (ITERS / 10));
+        assert_eq!(snap.latency.iter().sum::<u64>(), expected_ops);
     }
 }

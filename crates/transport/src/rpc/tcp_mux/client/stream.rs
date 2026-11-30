@@ -37,7 +37,7 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.inner
-            .in_flight
+            .shard_for(self.stream_id)
             .lock_or_recover()
             .remove(&self.stream_id);
     }
@@ -65,7 +65,7 @@ pub(super) async fn execute(
     let (resp_tx, mut resp_rx) = mpsc::channel(8);
     let isolated = Arc::new(AtomicU8::new(ISOLATED_NONE));
     {
-        let mut map = inner.in_flight.lock_or_recover();
+        let mut map = inner.shard_for(stream_id).lock_or_recover();
         if inner.closed.load(Ordering::Acquire) || inner.sched.is_closed() {
             return Err(Error::OutcomeUnknown(
                 "RPC TCP mux connection closed".into(),
