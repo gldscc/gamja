@@ -3,7 +3,7 @@ title: "Reference: Benchmarks"
 description: Verified release-build vector, store, placement, and transport metrics on main alongside reproduction commands and honest scope limits.
 ---
 
-All metrics below were measured directly in release builds on `aarch64` (`m1pro-ci` runner hardware) with `Recall@10 = 1.0` verified against exact brute-force ground truth and `~9.4 MiB` peak benchmark process RSS.
+All metrics below were measured directly in release builds on `aarch64` (Apple M1 Pro ARM64 hardware) with `Recall@10 = 1.0` verified against exact brute-force ground truth and `~9.4 MiB` peak benchmark process RSS.
 
 ## How it works
 
@@ -70,4 +70,4 @@ Measured on a deterministic seeded `TableEngine` corpus (`2,048` 128-d dense + B
 
 - **Synthetic seeded corpus:** Vector benchmarks evaluate a deterministic `2,048`-document corpus to validate filter plans, zero-hydration paths, and SIMD kernels rather than external million-scale BEIR or MS MARCO rankings.
 - **Single-host hardware:** Numbers above reflect single-host `aarch64` release runs without OS page-cache eviction between queries; multi-host bare-metal NVMe network latency and `O_DIRECT` Raw Block CSI behavior depend on cluster hardware.
-- **Verified CI & chaos coverage:** Merged `main` is verified on Linux ARM64 (`m1pro-ci`) across `785` fast tests, `136` real-OS-sync durability tests (`GAMJA_TEST_FAST_SYNC=0`), `38` Console Vitest + strict CSP tests, and `6` deterministic `RPO=0` chaos scenarios (`leader_kill`, `network_partition_minority`, `gray_failure_nvme_slow`, `bit_rot_corrupt_shard`, `disk_full_quota_pressure`, `rolling_upgrade_under_load`).
+- **Verified CI & chaos coverage:** Merged `main` is verified on GitHub-hosted Linux `ubuntu-24.04` CI across `785` fast tests, `136` real-OS-sync durability tests (`GAMJA_TEST_FAST_SYNC=0`), `38` Console Vitest + strict CSP tests, and `6` deterministic `RPO=0` chaos scenarios (`leader_kill`, `network_partition_minority`, `gray_failure_nvme_slow`, `bit_rot_corrupt_shard`, `disk_full_quota_pressure`, `rolling_upgrade_under_load`).

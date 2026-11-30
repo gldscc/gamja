@@ -27,7 +27,7 @@ This document records the completed milestones landed on `main` (updated through
 
 The following areas remain outside the current implementation or verified test scope:
 
-1. **Bare-metal multi-node NVMe soak and physical power-loss testing**: Automated CI runs inside a containerized Linux ARM64 VM (`m1pro-ci`) on a per-run ext4 volume (`O_DIRECT` + `statx(DIOALIGN)` + `io_uring`). Multi-rack bare-metal NVMe clusters, hardware power-pull durability across controller write-back caches, and long-duration 100M+ chunk / multi-TiB soak tests remain open operational qualification items.
+1. **Bare-metal multi-node NVMe soak and physical power-loss testing**: Automated CI runs on GitHub-hosted Linux `ubuntu-24.04` cloud runners in single-host virtualized environments. Multi-rack bare-metal NVMe clusters, hardware power-pull durability across controller write-back caches, and long-duration 100M+ chunk / multi-TiB soak tests remain open operational qualification items.
 2. **External IR / ANN benchmark qualification**: Vector search correctness and performance are measured via unit/integration tests and the deterministic seeded `--vector-bench` corpus in `apps/bench`. Standard large-scale external datasets (BEIR, MS MARCO, BigANN 1M–1B) have not yet been run or published.
 3. **Hardware RDMA / GPUDirect and multi-region geo-replication**: `GJRPC01` runs over QUIC TLS 1.3 and TCP mTLS. Kernel-bypass RDMA, GPUDirect Storage, and asynchronous multi-region cross-WAN replication are not implemented.
 4. **Extended protocol coverage**: NFSv4.1 / pNFS and Kerberos (`RPCSEC_GSS`) are outside current NFSv4.0 (`AUTH_SYS` + `allowed_peers`) scope; full AWS IAM policy language parity beyond SigV4 / STS / RBAC resource policies is not claimed.
