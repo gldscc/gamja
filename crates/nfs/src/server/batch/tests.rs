@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     filesystem::FileSystem,
     state::{Open, OwnerKey},
+    wire::*,
 };
 use nfs_v4::{CompoundRes, ResOpData};
 use onc_xdr::Unpack;

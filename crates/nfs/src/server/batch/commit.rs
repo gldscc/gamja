@@ -1,0 +1,205 @@
+use super::super::{Shared, operations::Handle, pair};
+use super::{Held, MAX_RECORDS, lock_state, original};
+use crate::{
+    filesystem::{WriteGroupError, WriteGroupResult},
+    wire::*,
+};
+use bytes::Bytes;
+use std::{io, sync::atomic::Ordering};
+
+pub(super) fn execute_and_reply<'a>(
+    first: &[u8],
+    handle: Handle,
+    held: &[Held<'_>],
+    parsed: &[pair::shape::Write<'_>],
+    shared: &'a Shared,
+    state: std::sync::MutexGuard<'a, crate::state::State>,
+) -> io::Result<(Vec<Bytes>, std::sync::MutexGuard<'a, crate::state::State>)> {
+    let writes: Vec<_> = parsed.iter().map(|r| (r.offset, r.data)).collect();
+    let mut handles = [handle; MAX_RECORDS];
+    for (entry, record) in handles[1..].iter_mut().zip(held) {
+        *entry = record.handle;
+    }
+    let handles = &handles[..writes.len()];
+    let multiple = handles.iter().any(|other| *other != handle);
+    let (result, mut state) =
+        run_backend_writes(shared, state, parsed, &writes, handles, multiple)?;
+    let replies = build_batch_replies(
+        first, held, parsed, &writes, handles, multiple, result, shared, &mut state,
+    );
+    Ok((replies, state))
+}
+
+fn run_backend_writes<'a>(
+    shared: &'a Shared,
+    mut state: std::sync::MutexGuard<'a, crate::state::State>,
+    parsed: &[pair::shape::Write<'_>],
+    writes: &[(u64, &[u8])],
+    handles: &[Handle],
+    multiple: bool,
+) -> io::Result<(
+    Option<WriteGroupResult>,
+    std::sync::MutexGuard<'a, crate::state::State>,
+)> {
+    if writes.len() < 2 {
+        return Ok((None, state));
+    }
+    // Keep lock/open state stable for all inodes until a cross-inode publication completes.
+    let mut pin = (!multiple)
+        .then(|| {
+            super::super::state_io::Pin::begin(shared, &mut state, parsed.iter().map(|r| r.stateid))
+        })
+        .flatten();
+    let Some(pin) = &mut pin else {
+        let result = timed_backend_write(shared, writes, handles, &parsed[0].principal);
+        return Ok((result, state));
+    };
+    drop(state);
+    shared.batches.unlocked.fetch_add(1, Ordering::Relaxed);
+    let result = timed_backend_write(shared, writes, handles, &parsed[0].principal);
+    let started = std::time::Instant::now();
+    state = lock_state(shared)?;
+    let waited = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    shared
+        .batches
+        .reacquire_total
+        .fetch_add(waited, Ordering::Relaxed);
+    shared
+        .batches
+        .reacquire_max
+        .fetch_max(waited, Ordering::Relaxed);
+    pin.finish(&mut state);
+    // A concurrent read/maintenance persistence failure must not reopen a fenced server.
+    let result = result.map(|outcome| {
+        outcome.and_then(|counts| {
+            state.ensure_serving().map_err(WriteGroupError::Failed)?;
+            Ok(counts)
+        })
+    });
+    Ok((result, state))
+}
+
+fn timed_backend_write(
+    shared: &Shared,
+    writes: &[(u64, &[u8])],
+    handles: &[Handle],
+    principal: &crate::rpc::Principal,
+) -> Option<WriteGroupResult> {
+    let started = std::time::Instant::now();
+    let result = backend_write(shared, writes, handles, principal);
+    let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    shared
+        .batches
+        .backend_total
+        .fetch_add(elapsed, Ordering::Relaxed);
+    shared
+        .batches
+        .backend_max
+        .fetch_max(elapsed, Ordering::Relaxed);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_batch_replies(
+    first: &[u8],
+    held: &[Held<'_>],
+    parsed: &[pair::shape::Write<'_>],
+    writes: &[(u64, &[u8])],
+    handles: &[Handle],
+    multiple: bool,
+    result: Option<WriteGroupResult>,
+    shared: &Shared,
+    state: &mut crate::state::State,
+) -> Vec<Bytes> {
+    let mut replies = Vec::with_capacity(parsed.len());
+    let Some(result) = result else {
+        shared.batches.fallback.fetch_add(1, Ordering::Relaxed);
+        replies.push(Bytes::from(original(first, shared, state)));
+        for record in held {
+            replies.push(Bytes::from(original(record.frame.body(), shared, state)));
+        }
+        return replies;
+    };
+    let result = result.and_then(|counts| {
+        if counts.len() == writes.len()
+            && counts
+                .iter()
+                .zip(writes)
+                .all(|(count, (_, bytes))| *count == bytes.len())
+        {
+            Ok(counts)
+        } else {
+            Err(WriteGroupError::Failed(NfsError(SERVERFAULT)))
+        }
+    });
+    if result.is_ok() {
+        shared.batches.committed.fetch_add(1, Ordering::Relaxed);
+        if multiple {
+            shared.batches.cross_inode.fetch_add(1, Ordering::Relaxed);
+        }
+        shared
+            .batches
+            .requests
+            .fetch_add(writes.len() as u64, Ordering::Relaxed);
+        shared
+            .batches
+            .maximum
+            .fetch_max(writes.len() as u64, Ordering::Relaxed);
+    } else {
+        shared.batches.failed.fetch_add(1, Ordering::Relaxed);
+    }
+    // All members were received before this successful common post-commit point.
+    let mut post = None;
+    for (index, write) in parsed.iter().enumerate() {
+        let handle = handles[index];
+        if index != 0 && handles[index - 1] != handle {
+            post = None;
+        }
+        let outcome = match &result {
+            Ok(counts) => Ok(counts[index]),
+            Err(WriteGroupError::Rejected { inode, error }) if *inode == handle.0 => Err(*error),
+            Err(WriteGroupError::Rejected { .. }) => Err(NfsError(DELAY)),
+            Err(WriteGroupError::Failed(error)) => Err(*error),
+        };
+        replies.push(Bytes::from(pair::reply::encode_cached(
+            write, handle, outcome, shared, state, &mut post,
+        )));
+    }
+    replies
+}
+
+fn backend_write(
+    shared: &Shared,
+    writes: &[(u64, &[u8])],
+    handles: &[Handle],
+    principal: &crate::rpc::Principal,
+) -> Option<WriteGroupResult> {
+    let first = handles[0];
+    let check = |attrs: &crate::Attributes| {
+        if !handles.contains(&(attrs.inode, attrs.generation))
+            || handles
+                .iter()
+                .any(|&(inode, generation)| inode == attrs.inode && generation != attrs.generation)
+        {
+            return Err(NfsError(STALE));
+        }
+        super::super::operations::writable(&shared.config)?;
+        super::super::operations::regular(attrs)?;
+        super::super::operations::access(attrs, principal, 2)
+    };
+    if handles.iter().all(|handle| *handle == first) {
+        let result = match shared.fs.prepare_write_batch(first.0, writes) {
+            Some(prepared) => prepared.and_then(|prepared| prepared.publish(&check)),
+            None => shared.fs.write_batch(first.0, writes)?,
+        };
+        return Some(result.map_err(WriteGroupError::Failed));
+    }
+    let mut group = [(0, 0, &[][..]); MAX_RECORDS];
+    let entries = &mut group[..writes.len()];
+    for ((entry, &(offset, bytes)), &(inode, _)) in entries.iter_mut().zip(writes).zip(handles) {
+        *entry = (inode, offset, bytes);
+    }
+    // Independent dispatch can report the exact failing member if read-only preparation failed.
+    let prepared = shared.fs.prepare_write_group(entries)?.ok()?;
+    Some(prepared.publish_group(&check))
+}
