@@ -1,10 +1,17 @@
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use super::Store;
+use super::{ReadViewRegistry, Store};
 use crate::{Error, Result};
+
+pub(crate) const EPOCH_SLOT_COUNT: usize = 256;
+pub(crate) const SLOT_INACTIVE: u64 = u64::MAX;
+pub(crate) const SLOT_PENDING: u64 = u64::MAX - 1;
 
 /// Default maximum lifetime of a pinned read `Snapshot` under normal disk usage (30 minutes).
 pub const DEFAULT_SNAPSHOT_PIN_TTL: Duration = Duration::from_secs(1800);
@@ -53,15 +60,163 @@ impl SnapshotPinPolicy {
     }
 }
 
+/// Wait-free atomic EBR slot for one active read snapshot.
+///
+/// Ownership protocol:
+/// - `generation == SLOT_INACTIVE`: slot is idle (`seq` is even).
+/// - `generation == SLOT_PENDING`: caller exclusively owns the slot via `SLOT_INACTIVE -> SLOT_PENDING`
+///   CAS while initializing metadata (`created_ms`, `revoked = false`, odd `seq`) and linearizing
+///   `published` before publishing `generation < SLOT_PENDING`.
+/// - `generation < SLOT_PENDING` and odd `seq`: slot is live; teardown (`release` or `try_expire`)
+///   claims the slot exclusively via `seq -> seq.wrapping_add(1)` CAS before resetting `generation`
+///   to `SLOT_INACTIVE`, preventing ABA across slot reuse.
+pub(crate) struct EpochSlot {
+    pub(crate) generation: AtomicU64,
+    pub(crate) seq: AtomicU64,
+    pub(crate) created_ms: AtomicU64,
+    pub(crate) revoked: AtomicBool,
+}
+
+impl EpochSlot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(SLOT_INACTIVE),
+            seq: AtomicU64::new(0),
+            created_ms: AtomicU64::new(0),
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, created_ms: u64) -> Option<u64> {
+        if self
+            .generation
+            .compare_exchange(
+                SLOT_INACTIVE,
+                SLOT_PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let next_seq = self.seq.load(Ordering::Relaxed).wrapping_add(1);
+        debug_assert!((next_seq & 1) == 1);
+        self.created_ms.store(created_ms, Ordering::Relaxed);
+        self.revoked.store(false, Ordering::Release);
+        self.seq.store(next_seq, Ordering::Release);
+        Some(next_seq)
+    }
+
+    #[inline]
+    pub(crate) fn publish_generation(&self, generation: u64) {
+        self.generation.store(generation, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub(crate) fn is_revoked_for(&self, expected_seq: u64) -> bool {
+        self.revoked.load(Ordering::Acquire) || self.seq.load(Ordering::Acquire) != expected_seq
+    }
+
+    pub(crate) fn release(&self, expected_seq: u64) {
+        if self
+            .seq
+            .compare_exchange(
+                expected_seq,
+                expected_seq.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.generation.store(SLOT_INACTIVE, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn active_generation(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        if generation < SLOT_PENDING && !self.revoked.load(Ordering::Acquire) {
+            Some(generation)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn snapshot_created_ms(&self, expected_seq: u64) -> Option<u64> {
+        let seq1 = self.seq.load(Ordering::Acquire);
+        if seq1 != expected_seq || (seq1 & 1) == 0 {
+            return None;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        let created_ms = self.created_ms.load(Ordering::Acquire);
+        let seq2 = self.seq.load(Ordering::Acquire);
+        if seq1 == seq2 && !self.revoked.load(Ordering::Acquire) {
+            Some(created_ms)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn active_created_ms(&self) -> Option<u64> {
+        let seq1 = self.seq.load(Ordering::Acquire);
+        if (seq1 & 1) == 0 {
+            return None;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        let created_ms = self.created_ms.load(Ordering::Acquire);
+        let seq2 = self.seq.load(Ordering::Acquire);
+        if seq1 == seq2 { Some(created_ms) } else { None }
+    }
+
+    pub(crate) fn try_revoke_if_stale(&self, is_expired: impl FnOnce(u64) -> bool) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        if (seq & 1) == 0 {
+            return false;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        let created_ms = self.created_ms.load(Ordering::Acquire);
+        if self.seq.load(Ordering::Acquire) != seq || !is_expired(created_ms) {
+            return false;
+        }
+        if self
+            .seq
+            .compare_exchange(
+                seq,
+                seq.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.revoked.store(true, Ordering::Release);
+            self.generation.store(SLOT_INACTIVE, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+}
+
 pub(crate) struct SnapshotPin {
+    pub view_id: u64,
     pub generation: u64,
     pub created: Instant,
     pub revoked: AtomicBool,
 }
 
 impl SnapshotPin {
-    pub(crate) fn new(generation: u64, created: Instant) -> Self {
+    pub(crate) fn new(view_id: u64, generation: u64, created: Instant) -> Self {
         Self {
+            view_id,
             generation,
             created,
             revoked: AtomicBool::new(false),
@@ -70,6 +225,30 @@ impl SnapshotPin {
 
     pub(crate) fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
+    }
+}
+
+/// Lightweight handle identifying either a wait-free `EpochSlot` or an overflow shard `SnapshotPin`.
+#[derive(Clone)]
+pub(crate) enum PinHandle {
+    EpochSlot { idx: u16, seq: u64 },
+    Overflow(Arc<SnapshotPin>),
+}
+
+/// Snapshot-owned pin view providing wait-free revocation checks without exposing registry lookup.
+pub(crate) struct SnapshotPinRef {
+    pub(crate) handle: PinHandle,
+    read_views: Arc<ReadViewRegistry>,
+}
+
+impl SnapshotPinRef {
+    pub(crate) fn new(handle: PinHandle, read_views: Arc<ReadViewRegistry>) -> Self {
+        Self { handle, read_views }
+    }
+
+    #[inline]
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.read_views.is_pin_revoked(&self.handle)
     }
 }
 

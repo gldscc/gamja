@@ -111,12 +111,12 @@ fn cache_geometry_bounds_generation_aba_ghost_ring_and_branch_priority() {
         let published = cache
             .read_with(&fresh_reader, &budget, fresh, |_| {
                 assert_eq!(cache.read(&fresh_reader, &budget, fresh)?, [7; PAGE_BYTES]);
-                Ok(cache.shards[fshard].read().get(fresh, fhash).unwrap())
+                Ok(cache.shards[fshard].lock.read().get(fresh, fhash).unwrap())
             })
             .unwrap();
-        let stored = cache.shards[fshard].read().get(fresh, fhash).unwrap();
+        let stored = cache.shards[fshard].lock.read().get(fresh, fhash).unwrap();
         assert!(Arc::ptr_eq(&stored, &published));
-        assert!(cache.shards[shard_idx].read().get(old, hash).is_some());
+        assert!(cache.shards[shard_idx].lock.read().get(old, hash).is_some());
 
         drop((before_append, current, fresh_reader, published, stored));
         assert!(group.collect_segments(|_, _| Ok(())).unwrap().free_segments > 0);
@@ -158,6 +158,7 @@ fn cache_geometry_bounds_generation_aba_ghost_ring_and_branch_priority() {
         let charged = budget.stats().cache_bytes;
         cache.read(&reader, &budget, addrs[1]).unwrap();
         let pinned = cache.shards[0]
+            .lock
             .read()
             .get(addrs[1], address_hash(addrs[1]))
             .unwrap();
@@ -390,7 +391,11 @@ fn pinned_pages_are_never_evicted_during_reclaim_and_leases_stay_exact() {
     }
     assert_eq!(budget.stats().cache_bytes, meta_bytes + 3 * ENTRY_BYTES);
 
-    let pinned_p3 = cache.shards[0].read().get(p3, address_hash(p3)).unwrap();
+    let pinned_p3 = cache.shards[0]
+        .lock
+        .read()
+        .get(p3, address_hash(p3))
+        .unwrap();
     let filler = limits.memory_bytes - budget.stats().used_bytes;
     let _fill = budget.reserve(filler, Class::General).unwrap();
 
@@ -494,4 +499,195 @@ fn multithreaded_reads_and_elastic_reclaim_stress_is_deadlock_free() {
     let final_stats = budget.stats();
     assert_eq!(final_stats.used_bytes, baseline_cache);
     assert_eq!(final_stats.cache_bytes, baseline_cache);
+}
+
+#[test]
+fn l1_branch_cache_hits_validate_read_and_bypass_shard_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut group = Group::create_image(directory.path().join("l1-hit"), 64 << 20).unwrap();
+    let before_tree = group.snapshot_reader().unwrap();
+    let (_root, branches, leaves) = build_multilevel_tree(&mut group, 2_000, 200);
+    assert!(!branches.is_empty() && !leaves.is_empty());
+
+    let reader = group.snapshot_reader().unwrap();
+    let budget = Budget::new(Limits::default()).unwrap();
+    let cache = Cache::new(&budget).unwrap();
+    let branch = branches[0];
+    let leaf = leaves[0];
+
+    // 1. Cold miss on branch populates both L2 shard and thread-local L1.
+    let v1 = cache.read_verified(&reader, &budget, branch).unwrap();
+    assert_eq!(cache.page_reads(), 1);
+    assert_eq!(cache.telemetry().misses_total, 1);
+    assert_eq!(cache.telemetry().hits_total, 0);
+
+    // 2. Subsequent read hits L1 WITHOUT acquiring shard RwLock (prove by holding shard write lock!).
+    let b_shard = (address_hash(branch) as usize) & cache.shard_mask;
+    {
+        let _write_guard = cache.shards[b_shard].lock.write();
+        let v2 = cache.read_verified(&reader, &budget, branch).unwrap();
+        assert_eq!(v2.bytes(), v1.bytes());
+        assert_eq!(cache.read(&reader, &budget, branch).unwrap(), *v1.bytes());
+    }
+    assert_eq!(cache.page_reads(), 1);
+    assert_eq!(cache.telemetry().hits_total, 2);
+
+    // 3. L1 hit MUST still invoke `reader.validate_read` and reject out-of-bounds / stale generations.
+    assert!(matches!(
+        cache.read_verified(&before_tree, &budget, branch),
+        Err(Error::Corruption(_))
+    ));
+    let stale_branch = Address {
+        generation: branch.generation + 1,
+        ..branch
+    };
+    assert!(matches!(
+        cache.read_verified(&reader, &budget, stale_branch),
+        Err(Error::Corruption(_))
+    ));
+
+    // 4. Leaf pages do NOT populate L1 (second read still goes through L2 shard lock).
+    cache.read_verified(&reader, &budget, leaf).unwrap();
+    assert!(
+        l1_lookup(
+            cache.cache_id(),
+            cache.clear_epoch(),
+            leaf,
+            address_hash(leaf)
+        )
+        .is_none()
+    );
+    cache.read_verified(&reader, &budget, leaf).unwrap();
+    assert_eq!(cache.telemetry().hits_total, 3);
+}
+
+#[test]
+fn l1_branch_cache_clear_epoch_invalidation_and_cache_id_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut group_a = Group::create_image(dir.path().join("iso-a"), 64 << 20).unwrap();
+    let (_root_a, branches_a, leaves_a) = build_multilevel_tree(&mut group_a, 2_000, 200);
+    let reader_a = group_a.snapshot_reader().unwrap();
+
+    let mut group_b = Group::create_image(dir.path().join("iso-b"), 64 << 20).unwrap();
+    let (_root_b, branches_b, _) = build_multilevel_tree(&mut group_b, 2_000, 1_024);
+    let reader_b = group_b.snapshot_reader().unwrap();
+
+    let cache_slots = (branches_a.len() + 6).max(16);
+    let cache_bytes = Cache::exact_cache_bytes_for_slots(cache_slots);
+    let limits_a = Limits {
+        memory_bytes: Limits::min_memory_bytes() + cache_bytes,
+        cache_bytes,
+        max_result_bytes: Limits::min_memory_bytes(),
+        ..Limits::default()
+    };
+    let budget_a = Budget::new(limits_a.clone()).unwrap();
+    let cache_a = Cache::new(&budget_a).unwrap();
+
+    let budget_b = Budget::new(Limits::default()).unwrap();
+    let cache_b = Cache::new(&budget_b).unwrap();
+    assert_ne!(cache_a.cache_id(), cache_b.cache_id());
+
+    // Populate L1 on `cache_a`, then read on `cache_b`: `cache_b` MUST NOT hit `cache_a`'s L1 entry.
+    let branch_a = branches_a[0];
+    let branch_b = branches_b[0];
+    let expected_a = cache_a
+        .read_verified(&reader_a, &budget_a, branch_a)
+        .unwrap();
+    assert_eq!(cache_a.page_reads(), 1);
+    assert!(
+        l1_lookup(
+            cache_b.cache_id(),
+            cache_b.clear_epoch(),
+            branch_a,
+            address_hash(branch_a)
+        )
+        .is_none()
+    );
+    let expected_b = cache_b
+        .read_verified(&reader_b, &budget_b, branch_b)
+        .unwrap();
+    assert_eq!(cache_b.page_reads(), 1);
+    assert_ne!(expected_a.bytes(), expected_b.bytes());
+    assert_eq!(
+        cache_a
+            .read_verified(&reader_a, &budget_a, branch_a)
+            .unwrap()
+            .bytes(),
+        expected_a.bytes()
+    );
+    assert_eq!(
+        cache_b
+            .read_verified(&reader_b, &budget_b, branch_b)
+            .unwrap()
+            .bytes(),
+        expected_b.bytes()
+    );
+
+    // 1. `Cache::clear()` increments `clear_epoch` and invalidates thread-local L1.
+    let epoch0 = cache_a.clear_epoch();
+    cache_a.clear();
+    assert!(cache_a.clear_epoch() > epoch0);
+    cache_a
+        .read_verified(&reader_a, &budget_a, branch_a)
+        .unwrap();
+    assert_eq!(cache_a.page_reads(), 2);
+
+    // 2. `Reclaimer::reclaim()` evicting `ReclaimTier::Branch` increments `clear_epoch` and invalidates L1.
+    let epoch1 = cache_a.clear_epoch();
+    for &l in leaves_a.iter().take(2) {
+        cache_a.read_verified(&reader_a, &budget_a, l).unwrap();
+    }
+    let reclaimable = cache_a.counts().total * ENTRY_BYTES;
+    assert_eq!(cache_a.counts().branches, 1);
+    let fill = limits_a.memory_bytes - budget_a.stats().used_bytes;
+    let _hold = budget_a.reserve(fill, Class::General).unwrap();
+    let _reclaim_all = budget_a.reserve(reclaimable, Class::General).unwrap();
+    assert_eq!(cache_a.counts().branches, 0);
+    assert!(cache_a.clear_epoch() > epoch1);
+    drop((_reclaim_all, _hold));
+
+    let reads_before = cache_a.page_reads();
+    cache_a
+        .read_verified(&reader_a, &budget_a, branch_a)
+        .unwrap();
+    assert_eq!(cache_a.page_reads(), reads_before + 1);
+}
+
+#[test]
+fn distributed_shard_counters_aggregate_telemetry_accurately() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut group = Group::create_image(dir.path().join("dist-tel"), 64 << 20).unwrap();
+    let (_root, branches, leaves) = build_multilevel_tree(&mut group, 2_000, 200);
+    let reader = Arc::new(group.snapshot_reader().unwrap());
+
+    let slots = 32usize;
+    let budget = Arc::new(
+        Budget::new(Limits {
+            cache_bytes: Cache::exact_cache_bytes_for_slots(slots),
+            ..Limits::default()
+        })
+        .unwrap(),
+    );
+    let cache = Cache::new(&budget).unwrap();
+    let pages: Arc<Vec<Address>> =
+        Arc::new(branches.iter().chain(leaves.iter()).copied().collect());
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let reader = reader.clone();
+        let budget = budget.clone();
+        let cache = cache.clone();
+        let pages = pages.clone();
+        handles.push(thread::spawn(move || {
+            for step in 0..200usize {
+                let addr = pages[(tid * 17 + step) % pages.len()];
+                cache.read_verified(&reader, &budget, addr).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let tel = cache.telemetry();
+    assert_eq!(tel.misses_total, cache.page_reads() as u64);
+    assert_eq!(tel.hits_total + tel.misses_total, 800);
 }

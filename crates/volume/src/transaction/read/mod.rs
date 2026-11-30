@@ -1,8 +1,13 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 use super::{
-    Inner, Permit, PublishedView, READ_VIEW_SHARDS, SnapshotPin, Store, current_view_shard,
-    delta_overlay::OverlaySnapshot, fenced, lock_error,
+    Inner, Permit, PublishedView, READ_VIEW_SHARDS, Store, current_view_shard,
+    delta_overlay::OverlaySnapshot,
+    fenced, lock_error,
+    pins::{PinHandle, SLOT_PENDING, SnapshotPinRef},
 };
 use crate::{
     Address, Error, PAGE_BYTES, Result,
@@ -39,7 +44,7 @@ pub struct Snapshot {
     pub(super) filter: Arc<PrefixFilter>,
     pub(super) overlay: Arc<OverlaySnapshot>,
     pub(super) inner: Arc<Inner>,
-    pub(super) pin: Arc<SnapshotPin>,
+    pub(super) pin: SnapshotPinRef,
     _view_memory: Lease,
     _permit: Permit,
 }
@@ -77,10 +82,12 @@ impl Store {
     }
 
     /// Atomically load the published `(PublishedView, Arc<OverlaySnapshot>)` pair via wait-free
-    /// `ArcSwap` loads and record the pinned generation in the caller's `ReadViewRegistry` shard.
-    /// Because publishers commit `published.store(new)` strictly before clearing `delta_overlay`, any
-    /// consistent `(overlay1, published, overlay2)` observation with `Arc::ptr_eq(&overlay1, &overlay2)`
-    /// is linearizable and never misses flushed entries.
+    /// `ArcSwap` loads and record the pinned generation in the caller's wait-free `EpochSlot`
+    /// (falling back to the overflow `ReadViewShard` map only for `>256` views or same-thread
+    /// nested views). Because publishers commit `published.store(new)` strictly before clearing
+    /// `delta_overlay`, any consistent `(overlay1, published, overlay2)` observation with
+    /// `Arc::ptr_eq(&overlay1, &overlay2)` and post-`SeqCst`-store `published` re-check is
+    /// linearizable and never misses flushed entries or admitted readers.
     #[allow(clippy::type_complexity)]
     fn admit_published_view(
         &self,
@@ -91,26 +98,72 @@ impl Store {
             Arc<PrefixFilter>,
             Arc<OverlaySnapshot>,
             Permit,
-            Arc<SnapshotPin>,
+            SnapshotPinRef,
         )>,
     > {
         if self.is_fenced() {
             return Err(fenced());
         }
         if self.inner.admission.is_poisoned() {
-            self.inner
-                .fenced
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.inner.fenced.store(true, Ordering::Release);
             return Err(lock_error());
         }
-        let mut slot =
-            self.inner
-                .read_views
-                .acquire_slot(&self.inner, self.limits().max_read_views, false)?;
+        let mut guard = self.inner.read_views.acquire_view_guard(
+            &self.inner,
+            self.limits().max_read_views,
+            false,
+        )?;
+        if let Some((idx, seq)) = guard.epoch_slot() {
+            let slot = self.inner.read_views.epoch_slot(idx);
+            let mut overflow_fallback = false;
+            let admitted = loop {
+                if slot.seq.load(Ordering::Acquire) != seq {
+                    return Err(pin_expired());
+                }
+                let overlay_before = self.inner.delta_overlay.snapshot();
+                let published = self.inner.published.load();
+                let view = published
+                    .as_ref()
+                    .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
+                let overlay_after = self.inner.delta_overlay.snapshot();
+                if !Arc::ptr_eq(&overlay_before, &overlay_after) {
+                    continue;
+                }
+                let generation = view.reader.generation();
+                if overlay_before.is_empty() && skip_if_generation == Some(generation) {
+                    return Ok(None);
+                }
+                if generation >= SLOT_PENDING {
+                    overflow_fallback = true;
+                    break None;
+                }
+                // Linearization point: store reader generation (`SeqCst`), issue a `SeqCst` fence,
+                // then re-check `published` so `min_active_reader_gen` cannot miss this reader.
+                slot.publish_generation(generation);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                let published_after = self.inner.published.load();
+                if published_after
+                    .as_ref()
+                    .is_some_and(|recheck| Arc::ptr_eq(view, recheck))
+                {
+                    break Some((view.reader.clone(), view.filter.clone(), overlay_before));
+                }
+            };
+            if let Some((reader, filter, overlay)) = admitted {
+                guard.disarm();
+                return Ok(Some(self.finish_admitted_view(
+                    reader,
+                    filter,
+                    overlay,
+                    PinHandle::EpochSlot { idx, seq },
+                )));
+            }
+            if overflow_fallback {
+                guard.release_epoch_slot_for_overflow();
+            }
+        }
         let shard_idx = current_view_shard();
         let mut shard = self.inner.read_views.lock_shard(shard_idx);
-        // Load `(overlay, published, overlay)` and insert `SnapshotPin` under the shard lock so
-        // `min_active_reader_gen()` in `reclaim_eligible_segments` can never miss an admitted view.
         let (reader, filter, overlay) = loop {
             let overlay_before = self.inner.delta_overlay.snapshot();
             let published = self.inner.published.load();
@@ -125,16 +178,38 @@ impl Store {
         if overlay.is_empty() && skip_if_generation == Some(reader.generation()) {
             return Ok(None);
         }
-        let (view_id, pin) = shard.insert(shard_idx, reader.generation(), Instant::now());
-        slot.disarm();
+        let overflow_pin = shard.insert(shard_idx, reader.generation(), Instant::now());
+        guard.disarm();
         drop(shard);
-        Ok(Some((
+        Ok(Some(self.finish_admitted_view(
             reader,
             filter,
             overlay,
-            Permit::new_view(self.inner.clone(), view_id),
-            pin,
+            PinHandle::Overflow(overflow_pin),
         )))
+    }
+
+    fn finish_admitted_view(
+        &self,
+        reader: SnapshotReader,
+        filter: Arc<PrefixFilter>,
+        overlay: Arc<OverlaySnapshot>,
+        pin_handle: PinHandle,
+    ) -> (
+        SnapshotReader,
+        Arc<PrefixFilter>,
+        Arc<OverlaySnapshot>,
+        Permit,
+        SnapshotPinRef,
+    ) {
+        let pin = SnapshotPinRef::new(pin_handle.clone(), self.inner.read_views.clone());
+        (
+            reader,
+            filter,
+            overlay,
+            Permit::new_view(self.inner.clone(), pin_handle),
+            pin,
+        )
     }
 
     fn snapshot_from_reader(
@@ -144,7 +219,7 @@ impl Store {
         reader: SnapshotReader,
         filter: Arc<PrefixFilter>,
         overlay: Arc<OverlaySnapshot>,
-        pin: Arc<SnapshotPin>,
+        pin: SnapshotPinRef,
     ) -> Snapshot {
         let tree = Tree::new(reader.root());
         Snapshot {
@@ -322,18 +397,14 @@ impl Snapshot {
 
     pub(super) fn from_reader(inner: Arc<Inner>, reader: SnapshotReader) -> Result<Self> {
         let memory = inner.reserve(VIEW_BYTES, Class::General)?;
-        let mut slot =
-            inner
-                .read_views
-                .acquire_slot(&inner, inner.budget.limits().max_read_views, true)?;
-        let shard_idx = current_view_shard();
-        let (view_id, pin) =
-            inner
-                .read_views
-                .insert_in_shard(shard_idx, reader.generation(), Instant::now());
-        slot.disarm();
-        drop(slot);
+        let pin_handle = inner.read_views.acquire_view_pin(
+            &inner,
+            inner.budget.limits().max_read_views,
+            true,
+            reader.generation(),
+        )?;
         let overlay = inner.delta_overlay.snapshot();
+        let pin = SnapshotPinRef::new(pin_handle.clone(), inner.read_views.clone());
         Ok(Self {
             tree: Tree::new(reader.root()),
             filter: Arc::new(PrefixFilter::all_present()),
@@ -341,20 +412,16 @@ impl Snapshot {
             overlay,
             pin,
             _view_memory: memory,
-            _permit: Permit::new_view(inner.clone(), view_id),
+            _permit: Permit::new_view(inner.clone(), pin_handle),
             inner,
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn view_id(&self) -> Option<u64> {
-        self._permit.view_id()
-    }
-
-    fn shard_idx(&self) -> usize {
-        self._permit
-            .view_id()
-            .map_or(0, |id| (id as usize) & (READ_VIEW_SHARDS - 1))
+    fn pin_shard_idx(&self) -> usize {
+        match &self.pin.handle {
+            PinHandle::EpochSlot { .. } => current_view_shard(),
+            PinHandle::Overflow(pin) => (pin.view_id as usize) & (READ_VIEW_SHARDS - 1),
+        }
     }
 
     /// Fork this exact protected root, including during an owner drain. Never admits a newer root.
@@ -362,14 +429,14 @@ impl Snapshot {
         self.check_pin()?;
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
         let _epoch = self.enter_read_epoch()?;
-        let (view_id, pin) = self.inner.read_views.admit_clone_in_shard(
-            self.shard_idx(),
+        let pin_handle = self.inner.read_views.admit_clone_in_shard(
+            self.pin_shard_idx(),
             self.inner.budget.limits().max_read_views,
             self.reader.generation(),
-            self.pin.created,
-            &self.pin,
+            &self.pin.handle,
         )?;
         drop(_epoch);
+        let pin = SnapshotPinRef::new(pin_handle.clone(), self.inner.read_views.clone());
         Ok(Self {
             reader: self.reader.clone(),
             tree: self.tree,
@@ -378,7 +445,7 @@ impl Snapshot {
             inner: self.inner.clone(),
             pin,
             _view_memory: memory,
-            _permit: Permit::new_view(self.inner.clone(), view_id),
+            _permit: Permit::new_view(self.inner.clone(), pin_handle),
         })
     }
     pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {

@@ -14,28 +14,22 @@ fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -
         limits.clone(),
     )?;
 
-    // 1. Pinned snapshot age tracking across Snapshot & try_clone.
+    // 1. Pinned snapshot age tracking across Snapshot (EpochSlot) & try_clone (Overflow).
     assert_eq!(store.oldest_pinned_snapshot_age_secs(), 0);
     assert_eq!(store.pending_free_segments(), 0);
     let snap1 = store.snapshot()?;
     let snap2 = snap1.try_clone()?;
     {
-        let total_views: usize = store
-            .inner
-            .read_views
-            .shards
-            .iter()
-            .map(|s| s.lock().views.len())
-            .sum();
-        assert_eq!(total_views, 2);
-        let oldest_id = snap1.view_id().unwrap();
-        let shard_idx = (oldest_id as usize) & (READ_VIEW_SHARDS - 1);
-        let mut shard = store.inner.read_views.lock_shard(shard_idx);
+        assert!(matches!(snap1.pin.handle, PinHandle::EpochSlot { .. }));
+        assert!(matches!(snap2.pin.handle, PinHandle::Overflow(_)));
+        assert_eq!(store.inner.read_views.active_epoch_slot_count(), 1);
+        assert_eq!(store.inner.read_views.active_overflow_view_count(), 1);
+        assert_eq!(store.activity().read_views, 2);
         if let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(7)) {
-            let pinned_gen = shard.views[&oldest_id].generation;
-            shard
-                .views
-                .insert(oldest_id, Arc::new(SnapshotPin::new(pinned_gen, backdated)));
+            store
+                .inner
+                .read_views
+                .backdate_pin_for_test(&snap1.pin.handle, backdated);
         }
     }
     assert!(store.oldest_pinned_snapshot_age_secs() >= 7);
@@ -562,6 +556,11 @@ fn prefix_filter_zero_false_negatives_and_zero_page_read_empty_lookups() -> Resu
 #[test]
 fn sharded_read_view_registry_contention_limits_and_drain_wakeup() -> Result<()> {
     assert_eq!(READ_VIEW_SHARDS, 16);
+    assert_eq!(EPOCH_SLOT_COUNT, 256);
+    assert_eq!(
+        std::mem::align_of::<model::CachePadded<EpochSlot>>(),
+        model::CACHE_LINE_ALIGN
+    );
     assert_eq!(
         std::mem::align_of::<model::CachePadded<parking_lot::Mutex<ReadViewShard>>>(),
         model::CACHE_LINE_ALIGN
@@ -671,5 +670,189 @@ fn sharded_read_view_registry_contention_limits_and_drain_wakeup() -> Result<()>
         ));
     }
 
+    Ok(())
+}
+
+#[test]
+fn epoch_slot_table_overflow_nested_and_gt_256_concurrent_views() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits {
+        max_read_views: 320,
+        ..Limits::default()
+    };
+    let store = Store::new(
+        Group::create_image(dir.path().join("overflow-256.img"), 32 << 20)?,
+        limits,
+    )?;
+    store.transaction(|tx| tx.put(b"k", b"v1"))?;
+    let gen_v1 = store.generation()?;
+
+    // 1. Same-thread nested views: first acquires EpochSlot, subsequent fall back to Overflow.
+    let first = store.snapshot()?;
+    let second = store.snapshot()?;
+    let third = first.try_clone()?;
+    assert!(matches!(first.pin.handle, PinHandle::EpochSlot { .. }));
+    assert!(matches!(second.pin.handle, PinHandle::Overflow(_)));
+    assert!(matches!(third.pin.handle, PinHandle::Overflow(_)));
+    assert_eq!(store.inner.read_views.active_epoch_slot_count(), 1);
+    assert_eq!(store.inner.read_views.active_overflow_view_count(), 2);
+    assert_eq!(store.activity().read_views, 3);
+
+    drop(first);
+    let replacement = store.snapshot()?;
+    assert!(matches!(
+        replacement.pin.handle,
+        PinHandle::EpochSlot { .. }
+    ));
+    drop((replacement, second, third));
+    assert_eq!(store.activity().read_views, 0);
+
+    // 2. >256 concurrent views across 272 threads spill into Overflow, preserve min_active_reader_gen,
+    //    and wake drain() cleanly once all views drop.
+    let total_threads = 272usize;
+    let open_barrier = Arc::new(Barrier::new(total_threads + 1));
+    let release_barrier = Arc::new(Barrier::new(total_threads + 1));
+    let mut handles = Vec::with_capacity(total_threads);
+    for _ in 0..total_threads {
+        let store = store.clone();
+        let open_barrier = open_barrier.clone();
+        let release_barrier = release_barrier.clone();
+        handles.push(thread::spawn(move || {
+            let snap = store.snapshot().unwrap();
+            open_barrier.wait();
+            release_barrier.wait();
+            assert_eq!(snap.get(b"k").unwrap().unwrap().as_ref(), b"v1");
+            drop(snap);
+        }));
+    }
+
+    open_barrier.wait();
+    assert_eq!(store.activity().read_views, total_threads);
+    let epoch_active = store.inner.read_views.active_epoch_slot_count();
+    let overflow_active = store.inner.read_views.active_overflow_view_count();
+    assert!(epoch_active <= EPOCH_SLOT_COUNT);
+    assert!(overflow_active >= total_threads - EPOCH_SLOT_COUNT);
+    assert_eq!(epoch_active + overflow_active, total_threads);
+    assert_eq!(store.min_active_reader_gen(), Some(gen_v1));
+
+    let drain_handle = {
+        let store = store.clone();
+        thread::spawn(move || store.drain(Duration::from_secs(5)))
+    };
+    while !store.is_draining() {
+        thread::yield_now();
+    }
+    release_barrier.wait();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let drained_gen = drain_handle.join().unwrap()?;
+    assert!(drained_gen >= gen_v1);
+    assert_eq!(store.activity().read_views, 0);
+    assert_eq!(store.min_active_reader_gen(), None);
+    Ok(())
+}
+
+#[test]
+fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(
+        Group::create_image(
+            dir.path().join("expire-seq.img"),
+            crate::format::DATA_START + 16 * crate::SEGMENT_BYTES,
+        )?,
+        Limits::default(),
+    )?;
+    store.set_snapshot_pin_policy(SnapshotPinPolicy {
+        snapshot_pin_ttl: Duration::from_secs(1800),
+        high_pressure_pin_ttl: Duration::from_secs(60),
+        high_pressure_disk_usage_pct: 90,
+    })?;
+    store.transaction(|tx| tx.put(b"doc", b"v1"))?;
+    let gen1 = store.generation()?;
+
+    // Open zombie in EpochSlot, advance generation, then expire zombie under high disk pressure.
+    let zombie = store.snapshot()?;
+    let (z_idx, z_seq) = match zombie.pin.handle {
+        PinHandle::EpochSlot { idx, seq } => (idx, seq),
+        PinHandle::Overflow(_) => panic!("expected first thread view in EpochSlot"),
+    };
+    store.transaction(|tx| tx.put(b"doc", b"v2"))?;
+    let gen2 = store.generation()?;
+    assert!(gen2 > gen1);
+
+    let future = Instant::now() + Duration::from_secs(120);
+    assert_eq!(store.snapshot_pin_pressure_expired(future, 90), 1);
+    assert_eq!(store.expire_stale_snapshot_pins_at(future, 90), 1);
+    assert!(zombie.is_pin_revoked());
+    assert_eq!(store.min_active_reader_gen(), None);
+    assert!(matches!(zombie.get(b"doc"), Err(Error::Conflict(_))));
+
+    // While `zombie` is still alive, re-open on the SAME thread: reuses `z_idx` with a higher `seq`.
+    let fresh = store.snapshot()?;
+    let (f_idx, f_seq) = match fresh.pin.handle {
+        PinHandle::EpochSlot { idx, seq } => (idx, seq),
+        PinHandle::Overflow(_) => panic!("expected reused EpochSlot"),
+    };
+    assert_eq!(f_idx, z_idx);
+    assert!(f_seq > z_seq);
+    assert!(!fresh.is_pin_revoked());
+    assert_eq!(fresh.get(b"doc")?.unwrap().as_ref(), b"v2");
+
+    // Slot reuse MUST NOT un-revoke `zombie`, nor confuse `min_active_reader_gen` or age tracking.
+    assert!(zombie.is_pin_revoked());
+    assert!(matches!(zombie.get(b"doc"), Err(Error::Conflict(_))));
+    assert_eq!(store.min_active_reader_gen(), Some(gen2));
+    assert!(store.oldest_pinned_snapshot_age_secs() < 7);
+    assert_eq!(store.snapshot_pin_pressure_expired(Instant::now(), 95), 0);
+
+    // Dropping `zombie` MUST NOT disturb `fresh`'s active slot.
+    drop(zombie);
+    assert_eq!(store.activity().read_views, 1);
+    assert!(!fresh.is_pin_revoked());
+    assert_eq!(store.min_active_reader_gen(), Some(gen2));
+    assert_eq!(fresh.get(b"doc")?.unwrap().as_ref(), b"v2");
+    drop(fresh);
+    assert_eq!(store.activity().read_views, 0);
+    assert_eq!(store.min_active_reader_gen(), None);
+
+    // Concurrent linearizability stress: writers commit + retire + reclaim while readers open/read.
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(5));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let store = store.clone();
+        let stop = stop.clone();
+        let start = start.clone();
+        readers.push(thread::spawn(move || {
+            start.wait();
+            while !stop.load(Ordering::Relaxed) {
+                let snap = store.snapshot().unwrap();
+                let val = snap.get(b"doc").unwrap().unwrap();
+                assert!(!val.is_empty());
+            }
+        }));
+    }
+    start.wait();
+    for step in 0..8u32 {
+        let payload = vec![(step % 251) as u8; 4096];
+        let mut seg = None;
+        store.transaction(|tx| {
+            let addr = tx.append_bytes(&payload)?;
+            seg = Some(SegmentRef::from_address(addr));
+            tx.put(b"doc", &payload)
+        })?;
+        store.seal_active_data_segments()?;
+        if let Some(s) = seg {
+            let g = store.generation()?;
+            let _ = store.retire_closed_segments(&[s], g);
+            let _ = store.reclaim_eligible_segments();
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for handle in readers {
+        handle.join().unwrap();
+    }
+    assert_eq!(store.activity().read_views, 0);
     Ok(())
 }
