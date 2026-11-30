@@ -5,6 +5,7 @@ mod shard;
 mod tests;
 
 use std::{
+    cell::RefCell,
     mem::size_of,
     sync::{
         Arc, Weak,
@@ -13,9 +14,8 @@ use std::{
 };
 
 use model::CachePadded;
-use parking_lot::RwLock;
 
-use shard::{CachedPage, ENTRY_BYTES, ReclaimTier, Shard, address_hash, is_branch_page};
+use shard::{CacheShard, CachedPage, ENTRY_BYTES, ReclaimTier, address_hash, is_branch_page};
 
 use crate::{
     Address, PAGE_BYTES, Result,
@@ -26,6 +26,88 @@ use crate::{
 
 const MAX_SHARDS: usize = 64;
 const MIN_SLOTS_PER_MULTI_SHARD: usize = 16;
+const L1_BRANCH_SLOTS: usize = 16;
+const L1_BRANCH_MASK: usize = L1_BRANCH_SLOTS - 1;
+
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct L1BranchEntry {
+    cache_id: u64,
+    clear_epoch: u64,
+    address: Address,
+    page: Arc<MemoizedPage>,
+}
+
+thread_local! {
+    static L1_BRANCH_CACHE: RefCell<[Option<L1BranchEntry>; L1_BRANCH_SLOTS]> =
+        const { RefCell::new([const { None }; L1_BRANCH_SLOTS]) };
+}
+
+#[inline]
+fn l1_slot_index(cache_id: u64, hash: u64) -> usize {
+    ((hash ^ cache_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize) & L1_BRANCH_MASK
+}
+
+#[inline]
+fn l1_lookup(
+    cache_id: u64,
+    clear_epoch: u64,
+    address: Address,
+    hash: u64,
+) -> Option<Arc<MemoizedPage>> {
+    let idx = l1_slot_index(cache_id, hash);
+    L1_BRANCH_CACHE
+        .try_with(|cell| {
+            let slots = cell.try_borrow().ok()?;
+            let entry = slots[idx].as_ref()?;
+            if entry.cache_id == cache_id
+                && entry.clear_epoch == clear_epoch
+                && entry.address == address
+            {
+                Some(Arc::clone(&entry.page))
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn l1_update(
+    cache_id: u64,
+    clear_epoch: u64,
+    address: Address,
+    hash: u64,
+    page: Arc<MemoizedPage>,
+) {
+    let idx = l1_slot_index(cache_id, hash);
+    let _ = L1_BRANCH_CACHE.try_with(|cell| {
+        if let Ok(mut slots) = cell.try_borrow_mut() {
+            slots[idx] = Some(L1BranchEntry {
+                cache_id,
+                clear_epoch,
+                address,
+                page,
+            });
+        }
+    });
+}
+
+#[inline]
+fn l1_evict(cache_id: u64, address: Address, hash: u64) {
+    let idx = l1_slot_index(cache_id, hash);
+    let _ = L1_BRANCH_CACHE.try_with(|cell| {
+        if let Ok(mut slots) = cell.try_borrow_mut()
+            && slots[idx]
+                .as_ref()
+                .is_some_and(|entry| entry.cache_id == cache_id && entry.address == address)
+        {
+            slots[idx] = None;
+        }
+    });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheGeometry {
@@ -63,8 +145,8 @@ fn plan_geometry(cache_bytes: usize) -> CacheGeometry {
             break;
         }
         let actual_slots = shards * slots_per_shard;
-        let metadata_bytes = shards
-            * (size_of::<CachePadded<RwLock<Shard>>>() + Shard::metadata_bytes(slots_per_shard));
+        let metadata_bytes =
+            shards * (size_of::<CacheShard>() + shard::Shard::metadata_bytes(slots_per_shard));
         if metadata_bytes
             .checked_add(actual_slots.saturating_mul(ENTRY_BYTES))
             .is_some_and(|total| total <= cache_bytes)
@@ -102,12 +184,11 @@ pub struct CacheTelemetry {
 /// and `Cache` registers as an elastic `Reclaimer` to yield memory under `Class::General`
 /// pressure in strict ROI order: `Small` -> `Main` (cold/warm Regular) -> `Branch`.
 pub(crate) struct Cache {
-    shards: Box<[CachePadded<RwLock<Shard>>]>,
+    cache_id: u64,
+    shards: Box<[CacheShard]>,
     shard_mask: usize,
     reclaim_cursor: CachePadded<AtomicUsize>,
-    hits: CachePadded<AtomicU64>,
-    misses: CachePadded<AtomicU64>,
-    promotions: CachePadded<AtomicU64>,
+    clear_epoch: CachePadded<AtomicU64>,
     _metadata_lease: Lease,
     #[cfg(test)]
     slots_per_shard: usize,
@@ -120,17 +201,16 @@ impl Cache {
         let geometry = plan_geometry(budget.limits().cache_bytes);
         let metadata_lease = budget.reserve(geometry.metadata_bytes, Class::Cache)?;
         let shards = (0..geometry.shards)
-            .map(|_| CachePadded::new(RwLock::new(Shard::new(geometry.slots_per_shard))))
+            .map(|_| CacheShard::new(geometry.slots_per_shard))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let shard_mask = geometry.shards.saturating_sub(1);
         let cache = Arc::new(Self {
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             shards,
             shard_mask,
             reclaim_cursor: CachePadded::new(AtomicUsize::new(0)),
-            hits: CachePadded::new(AtomicU64::new(0)),
-            misses: CachePadded::new(AtomicU64::new(0)),
-            promotions: CachePadded::new(AtomicU64::new(0)),
+            clear_epoch: CachePadded::new(AtomicU64::new(0)),
             _metadata_lease: metadata_lease,
             #[cfg(test)]
             slots_per_shard: geometry.slots_per_shard,
@@ -147,32 +227,41 @@ impl Cache {
         let mut small = 0u64;
         let mut main = 0u64;
         let mut ghost = 0u64;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mut promotions = 0u64;
         for shard in &self.shards {
-            let guard = shard.read();
+            let guard = shard.lock.read();
             let (s, m, g) = guard.queue_counts();
             small = small.saturating_add(s as u64);
             main = main.saturating_add(m as u64);
             ghost = ghost.saturating_add(g as u64);
+            drop(guard);
+            hits = hits.saturating_add(shard.counters.hits.load(Ordering::Relaxed));
+            misses = misses.saturating_add(shard.counters.misses.load(Ordering::Relaxed));
+            promotions =
+                promotions.saturating_add(shard.counters.promotions.load(Ordering::Relaxed));
         }
         CacheTelemetry {
             small_entries: small,
             main_entries: main,
             ghost_entries: ghost,
-            hits_total: self.hits.load(Ordering::Relaxed),
-            misses_total: self.misses.load(Ordering::Relaxed),
-            promotions_total: self.promotions.load(Ordering::Relaxed),
+            hits_total: hits,
+            misses_total: misses,
+            promotions_total: promotions,
         }
     }
 
     pub fn clear(&self) {
         for shard in &self.shards {
             let drained = {
-                let mut guard = shard.write();
+                let mut guard = shard.lock.write();
                 guard.clear()
             };
             // Always drop leases outside the shard lock.
             drop(drained);
         }
+        self.clear_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn read(
@@ -200,12 +289,12 @@ impl Cache {
         let hash = address_hash(address);
         let shard = &self.shards[(hash as usize) & self.shard_mask];
         let entry = {
-            let guard = shard.try_read()?;
+            let guard = shard.lock.try_read()?;
             guard.get(address, hash)?
         };
         let verified = MemoizedPage::verified_arc(&entry.page).ok()?;
         entry.record_hit();
-        self.hits.fetch_add(1, Ordering::Relaxed);
+        shard.counters.hits.fetch_add(1, Ordering::Relaxed);
         Some(verified)
     }
 
@@ -217,31 +306,51 @@ impl Cache {
         consume: impl FnOnce(&Arc<MemoizedPage>) -> Result<T>,
     ) -> Result<T> {
         let hash = address_hash(address);
-        let cached = if self.shards.is_empty() {
-            None
-        } else {
+        if !self.shards.is_empty() {
             let shard = &self.shards[(hash as usize) & self.shard_mask];
-            let guard = shard.read();
-            guard.get(address, hash)
-        };
-        if let Some(entry) = cached {
-            reader.validate_read(address, PAGE_BYTES)?;
-            let result = consume(&entry.page);
-            if result.is_err() {
-                let removed = {
-                    let shard = &self.shards[(hash as usize) & self.shard_mask];
-                    let mut guard = shard.write();
-                    guard.remove_if_ptr_eq(address, hash, &entry)
-                };
-                drop(removed);
-            } else {
-                entry.record_hit();
-                self.hits.fetch_add(1, Ordering::Relaxed);
+            let l1_epoch = self.clear_epoch.load(Ordering::Acquire);
+            if let Some(page) = l1_lookup(self.cache_id, l1_epoch, address, hash) {
+                reader.validate_read(address, PAGE_BYTES)?;
+                let result = consume(&page);
+                if result.is_ok() {
+                    shard.counters.hits.fetch_add(1, Ordering::Relaxed);
+                    return result;
+                }
+                l1_evict(self.cache_id, address, hash);
+                return result;
             }
-            return result;
+            let l2_epoch = self.clear_epoch.load(Ordering::Acquire);
+            let cached = {
+                let guard = shard.lock.read();
+                guard.get(address, hash)
+            };
+            if let Some(entry) = cached {
+                reader.validate_read(address, PAGE_BYTES)?;
+                let result = consume(&entry.page);
+                if result.is_err() {
+                    let removed = {
+                        let mut guard = shard.lock.write();
+                        guard.remove_if_ptr_eq(address, hash, &entry)
+                    };
+                    drop(removed);
+                } else {
+                    entry.record_hit();
+                    shard.counters.hits.fetch_add(1, Ordering::Relaxed);
+                    if is_branch_page(&entry.page) {
+                        l1_update(
+                            self.cache_id,
+                            l2_epoch,
+                            address,
+                            hash,
+                            Arc::clone(&entry.page),
+                        );
+                    }
+                }
+                return result;
+            }
+            shard.counters.misses.fetch_add(1, Ordering::Relaxed);
         }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         self.page_reads.fetch_add(1, Ordering::Relaxed);
 
@@ -251,7 +360,11 @@ impl Cache {
         if self.shards.is_empty() {
             return Ok(result);
         }
-        self.insert(budget, address, hash, page)?;
+        if let Some(insert_epoch) = self.insert(budget, address, hash, Arc::clone(&page))?
+            && is_branch_page(&page)
+        {
+            l1_update(self.cache_id, insert_epoch, address, hash, page);
+        }
         Ok(result)
     }
 
@@ -261,7 +374,7 @@ impl Cache {
         address: Address,
         hash: u64,
         page: Arc<MemoizedPage>,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         let shard = &self.shards[(hash as usize) & self.shard_mask];
         let is_branch = is_branch_page(&page);
 
@@ -270,37 +383,55 @@ impl Cache {
             Err(_) => {
                 // Global cache or total budget is full: evict one victim from this shard,
                 // drop its Arc outside the lock to free its MemoryLease, then retry once.
+                let epoch_before = self.clear_epoch.load(Ordering::Acquire);
+                let mut already_present = false;
                 let evicted = {
-                    let mut guard = shard.write();
+                    let mut guard = shard.lock.write();
                     if guard.contains(address, hash) {
-                        return Ok(());
+                        already_present = true;
+                        None
+                    } else {
+                        guard.evict_one_for_space(is_branch, hash, &shard.counters.promotions)
                     }
-                    guard.evict_one_for_space(is_branch, hash, &self.promotions)
                 };
+                if already_present {
+                    return Ok(Some(epoch_before));
+                }
                 drop(evicted);
                 match budget.reserve(ENTRY_BYTES, Class::Cache) {
                     Ok(lease) => lease,
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(None),
                 }
             }
         };
 
         let entry = Arc::new(CachedPage::new(address, hash, page, lease));
+        let insert_epoch = self.clear_epoch.load(Ordering::Acquire);
         let evicted = {
-            let mut guard = shard.write();
+            let mut guard = shard.lock.write();
             if guard.contains(address, hash) {
                 Some(entry)
             } else {
-                guard.insert(entry, is_branch, &self.promotions)
+                guard.insert(entry, is_branch, &shard.counters.promotions)
             }
         };
         drop(evicted);
-        Ok(())
+        Ok(Some(insert_epoch))
     }
 
     #[cfg(test)]
     pub(crate) fn page_reads(&self) -> usize {
         self.page_reads.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_id(&self) -> u64 {
+        self.cache_id
     }
 
     #[cfg(test)]
@@ -317,7 +448,7 @@ impl Cache {
     fn counts(&self) -> shard::ShardCounts {
         let mut total = shard::ShardCounts::default();
         for shard in &self.shards {
-            let c = shard.read().counts();
+            let c = shard.lock.read().counts();
             total.total += c.total;
             total.small += c.small;
             total.main += c.main;
@@ -333,8 +464,8 @@ impl Cache {
         assert!(slots > 0);
         let shards = choose_shard_count(slots);
         let slots_per_shard = slots.div_ceil(shards);
-        let meta = shards
-            * (size_of::<CachePadded<RwLock<Shard>>>() + Shard::metadata_bytes(slots_per_shard));
+        let meta =
+            shards * (size_of::<CacheShard>() + shard::Shard::metadata_bytes(slots_per_shard));
         meta + shards * slots_per_shard * ENTRY_BYTES
     }
 }
@@ -374,9 +505,12 @@ impl Reclaimer for Cache {
                     let still_needed = (deficit_bytes - freed_bytes).div_ceil(ENTRY_BYTES);
                     let want = per_shard.min(still_needed);
                     let idx = (start + offset) & self.shard_mask;
-                    {
-                        let mut guard = self.shards[idx].write();
-                        guard.reclaim_tier(tier, want, &mut victims);
+                    let evicted_count = {
+                        let mut guard = self.shards[idx].lock.write();
+                        guard.reclaim_tier(tier, want, &mut victims)
+                    };
+                    if evicted_count > 0 && matches!(tier, ReclaimTier::Branch) {
+                        self.clear_epoch.fetch_add(1, Ordering::SeqCst);
                     }
                     // Drop evicted leases strictly outside every shard lock.
                     for victim in victims.drain(..) {

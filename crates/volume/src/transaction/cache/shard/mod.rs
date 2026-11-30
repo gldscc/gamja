@@ -12,6 +12,8 @@ use std::{
 };
 
 use ghost::GhostRing;
+use model::CachePadded;
+use parking_lot::RwLock;
 
 use crate::{Address, budget::Lease, page::MemoizedPage};
 
@@ -166,6 +168,28 @@ pub(super) struct ShardCounts {
     pub(super) branches: usize,
     pub(super) regulars: usize,
     pub(super) ghost: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ShardCounters {
+    pub(super) hits: AtomicU64,
+    pub(super) misses: AtomicU64,
+    pub(super) promotions: AtomicU64,
+}
+
+/// One cache-line-isolated S3-FIFO shard lock and its separately padded telemetry counters.
+pub(super) struct CacheShard {
+    pub(super) lock: CachePadded<RwLock<Shard>>,
+    pub(super) counters: CachePadded<ShardCounters>,
+}
+
+impl CacheShard {
+    pub(super) fn new(cap: usize) -> Self {
+        Self {
+            lock: CachePadded::new(RwLock::new(Shard::new(cap))),
+            counters: CachePadded::new(ShardCounters::default()),
+        }
+    }
 }
 
 /// One fixed-capacity S3-FIFO + B+Tree Branch-priority shard.
