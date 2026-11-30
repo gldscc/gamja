@@ -362,19 +362,33 @@ pub(crate) fn exact_4bit_dot_and_norm_sq(
     (dot_4bit, norm_r_hat_sq)
 }
 
+/// Inputs for [`rabitq4_distance_and_lower`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RaBitQ4DistanceInput {
+    pub(crate) metric: DistanceMetric,
+    pub(crate) raw_encoding: RawEncoding,
+    pub(crate) dot_4bit: f32,
+    pub(crate) norm_r_hat_sq: f32,
+    pub(crate) res_norm_sq: f32,
+    pub(crate) vec_norm_sq: f32,
+    pub(crate) query_norm_sq: f32,
+    pub(crate) q_eff_norm_sq: f32,
+    pub(crate) centroid_dot_q: f32,
+}
+
 /// Computes `(d_approx_4bit, d_lower)` where `d_exact >= d_lower` mathematically up to raw encoding.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rabitq4_distance_and_lower(
-    metric: DistanceMetric,
-    raw_encoding: RawEncoding,
-    dot_4bit: f32,
-    norm_r_hat_sq: f32,
-    res_norm_sq: f32,
-    vec_norm_sq: f32,
-    query_norm_sq: f32,
-    q_eff_norm_sq: f32,
-    centroid_dot_q: f32,
-) -> (f32, f32) {
+pub(crate) fn rabitq4_distance_and_lower(input: RaBitQ4DistanceInput) -> (f32, f32) {
+    let RaBitQ4DistanceInput {
+        metric,
+        raw_encoding,
+        dot_4bit,
+        norm_r_hat_sq,
+        res_norm_sq,
+        vec_norm_sq,
+        query_norm_sq,
+        q_eff_norm_sq,
+        centroid_dot_q,
+    } = input;
     let res_err = (res_norm_sq - norm_r_hat_sq).max(0.0).sqrt();
     let res_norm = res_norm_sq.max(0.0).sqrt();
     let vec_norm = vec_norm_sq.max(0.0).sqrt();

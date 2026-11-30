@@ -11,12 +11,13 @@ use crate::{
     MicroBatchConfig, MicroBatchFusion, Quantizer, QuantizerKind, QueryLut4, RaBitQ4Quantizer,
     RawEncoding, SearchHit, SearchParams, SearchScratch,
     quantizer::read_f32_le,
-    rabitq4::{exact_4bit_dot_and_norm_sq, rabitq4_distance_and_lower},
+    rabitq4::{RaBitQ4DistanceInput, exact_4bit_dot_and_norm_sq, rabitq4_distance_and_lower},
     simd,
     spfresh::{
         CentroidDirectory, InMemoryPostingStorage, PostingList, PostingListId, SpfreshConfig,
-        SpfreshSearchCtx, VectorUpsert, apply_mutations, search_spfresh_batch,
-        search_spfresh_cascade, search_spfresh_with_rerank,
+        SpfreshSearchCtx, VectorUpsert, apply_mutations,
+        search::search_spfresh_with_cascade_serial, search_spfresh_batch, search_spfresh_cascade,
+        search_spfresh_with_cascade, search_spfresh_with_rerank,
     },
 };
 
@@ -276,17 +277,17 @@ fn rabitq_bitplane_codec_and_provable_error_bound_hold() {
                             scale,
                             offset,
                         );
-                        let (_, d_lower) = rabitq4_distance_and_lower(
+                        let (_, d_lower) = rabitq4_distance_and_lower(RaBitQ4DistanceInput {
                             metric,
-                            raw_enc,
+                            raw_encoding: raw_enc,
                             dot_4bit,
                             norm_r_hat_sq,
                             res_norm_sq,
                             vec_norm_sq,
-                            q_norm_sq,
-                            prep.norm_sq,
-                            c_dot_q,
-                        );
+                            query_norm_sq: q_norm_sq,
+                            q_eff_norm_sq: prep.norm_sq,
+                            centroid_dot_q: c_dot_q,
+                        });
                         assert!(
                             d_exact + 1e-6 >= d_lower,
                             "bound violated metric={metric:?} raw={raw_enc:?}: d_exact={d_exact} < d_lower={d_lower}"
@@ -582,4 +583,75 @@ fn microbatch_single_query_bypass_and_16_thread_gemm_fusion_parity() {
         conc_stats.fused_batches > 0 && conc_stats.fused_queries >= 2,
         "expected concurrent threads to fuse GEMM batches: {conc_stats:?}"
     );
+}
+
+#[test]
+fn spfresh_parallel_nprobe_matches_serial_bit_exact() {
+    let dim = 64;
+    let num_clusters = 20;
+    let per_cluster = 440;
+    let num_queries = 6;
+    let (vectors, queries) =
+        generate_dataset(dim, num_clusters, per_cluster, num_queries, true, 0xA4_B17E);
+
+    for metric in [
+        DistanceMetric::L2,
+        DistanceMetric::Cosine,
+        DistanceMetric::Dot,
+    ] {
+        let (dir, storage) = build_index(&vectors, dim, metric, RawEncoding::Float32, 640);
+        assert!(dir.entries.len() >= 16);
+        let total_vecs: usize = dir.entries.iter().map(|e| e.count as usize).sum();
+        assert!(total_vecs >= 8_192);
+
+        let params = SearchParams {
+            k: 12,
+            nprobe: dir.entries.len().max(16),
+            oversample: 4,
+        };
+        let mut parallel_scratch = SearchScratch::new();
+        let mut serial_scratch = SearchScratch::new();
+        let list_map: HashMap<PostingListId, Arc<PostingList>> = dir
+            .entries
+            .iter()
+            .map(|e| (e.list_id, Arc::new(storage.get(e.list_id).unwrap().clone())))
+            .collect();
+
+        for q in 0..num_queries {
+            let query = &queries[q * dim..(q + 1) * dim];
+            for filtered in [false, true] {
+                let allow = |id: u64| !filtered || !id.is_multiple_of(3);
+                let fetch = |targets: &[(PostingListId, usize, u64)], out: &mut [f32]| {
+                    for (i, &(lid, slot, _)) in targets.iter().enumerate() {
+                        list_map[&lid].extract_raw_f32(slot, &mut out[i * dim..(i + 1) * dim])?;
+                    }
+                    Ok(())
+                };
+                let (par_hits, par_probed, par_stats) = search_spfresh_with_cascade(
+                    SpfreshSearchCtx::new(&dir, query, params),
+                    allow,
+                    |id| Ok(Arc::clone(list_map.get(&id).ok_or(Error::NotFound)?)),
+                    fetch,
+                    &mut parallel_scratch,
+                )
+                .unwrap();
+                let (ser_hits, ser_probed, ser_stats) = search_spfresh_with_cascade_serial(
+                    SpfreshSearchCtx::new(&dir, query, params),
+                    allow,
+                    |id| Ok(Arc::clone(list_map.get(&id).ok_or(Error::NotFound)?)),
+                    fetch,
+                    &mut serial_scratch,
+                )
+                .unwrap();
+
+                assert_eq!(par_probed, ser_probed);
+                assert_eq!(par_stats, ser_stats);
+                assert_eq!(par_hits.len(), ser_hits.len());
+                for (ph, sh) in par_hits.iter().zip(ser_hits.iter()) {
+                    assert_eq!(ph.id, sh.id);
+                    assert_eq!(ph.distance.to_bits(), sh.distance.to_bits());
+                }
+            }
+        }
+    }
 }
