@@ -1,6 +1,6 @@
 //! Composite key helpers for hybrid sparse, payload, multi-vector, and doc-ID indexes.
 
-use crate::keys::{EXTENT_REF_PREFIX, TABLE_KEY_PREFIX, meta_key};
+use crate::keys::{EXTENT_REF_PREFIX, TABLE_KEY_PREFIX, append_extent_table_header, meta_key};
 use contracts::table::TableId;
 use model::{Error, Result};
 
@@ -24,15 +24,6 @@ fn check_len(key: Vec<u8>) -> Result<Vec<u8>> {
         ));
     }
     Ok(key)
-}
-
-fn append_extent_header(buf: &mut Vec<u8>, tag: &[u8], table_id: TableId) -> Result<()> {
-    table_id.validate()?;
-    buf.extend_from_slice(EXTENT_REF_PREFIX);
-    buf.extend_from_slice(tag);
-    buf.extend_from_slice(&table_id.get().to_be_bytes());
-    buf.push(b'/');
-    Ok(())
 }
 
 /// Returns `\x82tbl/<table_id_be>/meta/doc_seq`.
@@ -122,14 +113,14 @@ pub fn decode_sparse_doc_id(table_id: TableId, sidx_id: u32, raw: &[u8]) -> Resu
 /// Returns `\x82ext/svec/<table_id_be>/`.
 pub fn sparse_extent_table_prefix(table_id: TableId) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(EXTENT_REF_PREFIX.len() + EXTENT_SPARSE_TAG.len() + 9);
-    append_extent_header(&mut out, EXTENT_SPARSE_TAG, table_id)?;
+    append_extent_table_header(&mut out, EXTENT_SPARSE_TAG, table_id)?;
     Ok(out)
 }
 
 /// Returns `\x82ext/svec/<table_id_be>/<sidx_id_be>/`.
 pub fn sparse_extent_index_prefix(table_id: TableId, sidx_id: u32) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(EXTENT_REF_PREFIX.len() + EXTENT_SPARSE_TAG.len() + 14);
-    append_extent_header(&mut out, EXTENT_SPARSE_TAG, table_id)?;
+    append_extent_table_header(&mut out, EXTENT_SPARSE_TAG, table_id)?;
     out.extend_from_slice(&sidx_id.to_be_bytes());
     out.push(b'/');
     Ok(out)
@@ -201,14 +192,14 @@ pub fn mv_ver_key(table_id: TableId, mv_id: u32) -> Result<Vec<u8>> {
 /// Returns `\x82ext/mv/<table_id_be>/`.
 pub fn mv_extent_table_prefix(table_id: TableId) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(EXTENT_REF_PREFIX.len() + EXTENT_MV_TAG.len() + 9);
-    append_extent_header(&mut out, EXTENT_MV_TAG, table_id)?;
+    append_extent_table_header(&mut out, EXTENT_MV_TAG, table_id)?;
     Ok(out)
 }
 
 /// Returns `\x82ext/mv/<table_id_be>/<mv_id_be>/`.
 pub fn mv_extent_index_prefix(table_id: TableId, mv_id: u32) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(EXTENT_REF_PREFIX.len() + EXTENT_MV_TAG.len() + 14);
-    append_extent_header(&mut out, EXTENT_MV_TAG, table_id)?;
+    append_extent_table_header(&mut out, EXTENT_MV_TAG, table_id)?;
     out.extend_from_slice(&mv_id.to_be_bytes());
     out.push(b'/');
     Ok(out)
