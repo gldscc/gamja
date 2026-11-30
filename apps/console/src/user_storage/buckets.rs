@@ -1,4 +1,7 @@
-use super::unmeasured_space;
+use super::{
+    shares::{CONTAINER_CACHE_TTL, ContainerListCache},
+    unmeasured_space,
+};
 use crate::encode_hex;
 use auth::user::{
     Catalog as UserCatalog, Entry, Page,
@@ -21,28 +24,65 @@ use std::{
 pub struct RemoteBucketStorage {
     catalog: Arc<dyn ContainerDirectory>,
     objects: Arc<dyn ObjectService>,
+    buckets_cache: ContainerListCache,
+    shares_cache: ContainerListCache,
 }
 
 impl RemoteBucketStorage {
     pub fn new(catalog: Arc<dyn ContainerDirectory>, objects: Arc<dyn ObjectService>) -> Self {
-        Self { catalog, objects }
+        Self {
+            catalog,
+            objects,
+            buckets_cache: ContainerListCache::new(ContainerKind::Bucket, CONTAINER_CACHE_TTL),
+            shares_cache: ContainerListCache::new(ContainerKind::Share, CONTAINER_CACHE_TTL),
+        }
     }
 
-    fn resolve_bucket(&self, bucket: &str) -> Result<Container> {
-        self.catalog
-            .containers(ContainerKind::Bucket)?
-            .into_iter()
+    /// Invalidates cached bucket and share container lists so the next lookup refreshes.
+    pub fn invalidate_cache(&self) {
+        self.buckets_cache.invalidate();
+        self.shares_cache.invalidate();
+    }
+
+    fn resolve_bucket(&self, bucket: &str) -> Result<(Container, bool)> {
+        let (buckets, from_cache) = self.buckets_cache.get_or_load(self.catalog.as_ref())?;
+        if let Some(found) = buckets
+            .iter()
             .find(|c| c.name == bucket || c.id == bucket)
-            .ok_or(Error::NotFound)
+            .cloned()
+        {
+            return Ok((found, from_cache));
+        }
+        if from_cache {
+            let fresh = self.buckets_cache.refresh(self.catalog.as_ref())?;
+            if let Some(found) = fresh
+                .iter()
+                .find(|c| c.name == bucket || c.id == bucket)
+                .cloned()
+            {
+                return Ok((found, false));
+            }
+        }
+        Err(Error::NotFound)
+    }
+
+    fn enter_bucket(&self, bucket: &str) -> Result<(Container, Box<dyn Send + Sync>)> {
+        let (c, from_cache) = self.resolve_bucket(bucket)?;
+        match self.catalog.enter(DatasetId(c.dataset)) {
+            Ok(lease) => Ok((c, lease)),
+            Err(Error::NotFound | Error::Conflict(_)) if from_cache => {
+                self.buckets_cache.invalidate();
+                let (fresh, _) = self.resolve_bucket(bucket)?;
+                let lease = self.catalog.enter(DatasetId(fresh.dataset))?;
+                Ok((fresh, lease))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn root_share_dataset(&self) -> Option<u64> {
-        self.catalog
-            .containers(ContainerKind::Share)
-            .ok()?
-            .into_iter()
-            .find(|c| c.slot == 0)
-            .map(|c| c.dataset)
+        let (shares, _) = self.shares_cache.get_or_load(self.catalog.as_ref()).ok()?;
+        shares.iter().find(|c| c.slot == 0).map(|c| c.dataset)
     }
 
     fn version(&self, dataset: DatasetId, key: &str, expected: &str) -> Result<ObjectInfo> {
@@ -60,26 +100,48 @@ impl RemoteBucketStorage {
         filter: Option<&[String]>,
         max_items_per_bucket: usize,
     ) -> Result<(Vec<StorageSpaceUsage>, bool)> {
-        let mut containers = self.catalog.containers(ContainerKind::Bucket)?;
-        if let Some(allowed) = filter {
-            containers.retain(|c| allowed.iter().any(|a| a == &c.name || a == &c.id));
-        }
+        let (cached, from_cache) = self.buckets_cache.get_or_load(self.catalog.as_ref())?;
+        let mut containers: Vec<Container> = match filter {
+            Some(allowed) => cached
+                .iter()
+                .filter(|c| allowed.iter().any(|a| a == &c.name || a == &c.id))
+                .cloned()
+                .collect(),
+            None => cached.to_vec(),
+        };
         let mut list_truncated = false;
         if containers.len() > MAX_USAGE_SPACES {
             containers.truncate(MAX_USAGE_SPACES);
             list_truncated = true;
         }
         let mut spaces = Vec::with_capacity(containers.len());
+        let mut saw_stale = false;
         for c in containers {
-            spaces.push(self.measure_bucket(&c, max_items_per_bucket));
+            let usage = self.measure_bucket(&c, max_items_per_bucket, &mut saw_stale);
+            spaces.push(usage);
+        }
+        if saw_stale && from_cache {
+            self.buckets_cache.invalidate();
         }
         Ok((spaces, list_truncated))
     }
 
-    fn measure_bucket(&self, container: &Container, max_items: usize) -> StorageSpaceUsage {
+    fn measure_bucket(
+        &self,
+        container: &Container,
+        max_items: usize,
+        saw_stale: &mut bool,
+    ) -> StorageSpaceUsage {
         let dataset = DatasetId(container.dataset);
-        let Ok(_lease) = self.catalog.enter(dataset) else {
-            return unmeasured_space(StorageSpaceKind::Bucket, container);
+        let _lease = match self.catalog.enter(dataset) {
+            Ok(lease) => lease,
+            Err(Error::NotFound | Error::Conflict(_)) => {
+                *saw_stale = true;
+                return unmeasured_space(StorageSpaceKind::Bucket, container);
+            }
+            Err(_) => {
+                return unmeasured_space(StorageSpaceKind::Bucket, container);
+            }
         };
         let mut after: Option<String> = None;
         let mut scanned = 0usize;
@@ -194,17 +256,14 @@ impl Read for ObjectRangeReader<'_> {
 
 impl UserCatalog for RemoteBucketStorage {
     fn buckets(&self) -> Vec<String> {
-        self.catalog
-            .containers(ContainerKind::Bucket)
+        self.buckets_cache
+            .get_or_load(self.catalog.as_ref())
+            .map(|(buckets, _)| buckets.iter().map(|c| c.name.clone()).collect())
             .unwrap_or_default()
-            .into_iter()
-            .map(|c| c.name)
-            .collect()
     }
 
     fn list(&self, bucket: &str, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page> {
-        let c = self.resolve_bucket(bucket)?;
-        let _lease = self.catalog.enter(DatasetId(c.dataset))?;
+        let (c, _lease) = self.enter_bucket(bucket)?;
         let page = self
             .objects
             .list_objects(DatasetId(c.dataset), prefix, after, limit)?;
@@ -227,26 +286,29 @@ impl UserCatalog for RemoteBucketStorage {
 
 impl Storage for RemoteBucketStorage {
     fn supports_mkdir(&self, bucket: &str) -> bool {
-        let Ok(c) = self.resolve_bucket(bucket) else {
+        let Ok((c, _)) = self.resolve_bucket(bucket) else {
             return false;
         };
         Some(c.dataset) != self.root_share_dataset()
     }
 
     fn shares(&self) -> Vec<Share> {
-        self.catalog
-            .containers(ContainerKind::Bucket)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| Share {
-                id: c.name.clone(),
-                name: c.name,
-                host: String::new(),
-                port: 0,
-                read_only: false,
-                export_path: "/".into(),
+        self.buckets_cache
+            .get_or_load(self.catalog.as_ref())
+            .map(|(buckets, _)| {
+                buckets
+                    .iter()
+                    .map(|c| Share {
+                        id: c.name.clone(),
+                        name: c.name.clone(),
+                        host: String::new(),
+                        port: 0,
+                        read_only: false,
+                        export_path: "/".into(),
+                    })
+                    .collect()
             })
-            .collect()
+            .unwrap_or_default()
     }
 
     fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<ListingDir> {
@@ -254,16 +316,14 @@ impl Storage for RemoteBucketStorage {
     }
 
     fn stat(&self, bucket: &str, key: &str) -> Result<Node> {
-        let c = self.resolve_bucket(bucket)?;
-        let _lease = self.catalog.enter(DatasetId(c.dataset))?;
+        let (c, _lease) = self.enter_bucket(bucket)?;
         self.objects
             .head_object(DatasetId(c.dataset), key)
             .map(object_node)
     }
 
     fn download(&self, bucket: &str, key: &str, version: &str, out: &mut dyn Write) -> Result<()> {
-        let c = self.resolve_bucket(bucket)?;
-        let _lease = self.catalog.enter(DatasetId(c.dataset))?;
+        let (c, _lease) = self.enter_bucket(bucket)?;
         let info = self.version(DatasetId(c.dataset), key, version)?;
         self.objects.get_range(&info, 0, info.size, out)
     }
@@ -279,8 +339,7 @@ impl Storage for RemoteBucketStorage {
         input: &mut dyn Read,
         content_type: &str,
     ) -> Result<Node> {
-        let c = self.resolve_bucket(bucket)?;
-        let _lease = self.catalog.enter(DatasetId(c.dataset))?;
+        let (c, _lease) = self.enter_bucket(bucket)?;
         let metadata = s3::object::console_upload_metadata(content_type)?;
         match self.objects.head_object(DatasetId(c.dataset), key) {
             Ok(_) => return Err(Error::Conflict("object already exists".into())),
@@ -317,8 +376,7 @@ impl Storage for RemoteBucketStorage {
         input: &mut dyn Read,
         content_type: &str,
     ) -> Result<Node> {
-        let c = self.resolve_bucket(bucket)?;
-        let _lease = self.catalog.enter(DatasetId(c.dataset))?;
+        let (c, _lease) = self.enter_bucket(bucket)?;
         let info = self.version(DatasetId(c.dataset), key, version)?;
         let metadata = s3::object::console_upload_metadata(content_type)?;
         self.objects
@@ -333,8 +391,7 @@ impl Storage for RemoteBucketStorage {
     }
 
     fn delete(&self, bucket: &str, key: &str, version: &str) -> Result<()> {
-        let c = self.resolve_bucket(bucket)?;
-        let _lease = self.catalog.enter(DatasetId(c.dataset))?;
+        let (c, _lease) = self.enter_bucket(bucket)?;
         let info = self.version(DatasetId(c.dataset), key, version)?;
         self.objects
             .delete_object(info.dataset_id, key, ObjectCondition::Version(info.version))
@@ -349,10 +406,8 @@ impl Storage for RemoteBucketStorage {
         target: &str,
         cancel: &AtomicBool,
     ) -> Result<Node> {
-        let src = self.resolve_bucket(bucket)?;
-        let dst = self.resolve_bucket(target_share)?;
-        let _src_lease = self.catalog.enter(DatasetId(src.dataset))?;
-        let _dst_lease = self.catalog.enter(DatasetId(dst.dataset))?;
+        let (src, _src_lease) = self.enter_bucket(bucket)?;
+        let (dst, _dst_lease) = self.enter_bucket(target_share)?;
         let info = self.version(DatasetId(src.dataset), key, version)?;
         match self.objects.head_object(DatasetId(dst.dataset), target) {
             Ok(_) => return Err(Error::Conflict("destination already exists".into())),
@@ -398,5 +453,265 @@ impl Storage for RemoteBucketStorage {
             Err(e) => return Err(e),
         };
         Ok(MoveOutcome { source_removed })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::containers::Create;
+    use model::{ChunkId, FileReference, ObjectPage, RwLockExt};
+    use std::{
+        collections::BTreeMap,
+        sync::{RwLock, atomic::AtomicUsize},
+    };
+
+    struct CountingBucketCatalog {
+        buckets: RwLock<Vec<Container>>,
+        shares: RwLock<Vec<Container>>,
+        enter_conflicts: RwLock<Vec<u64>>,
+        bucket_calls: AtomicUsize,
+        share_calls: AtomicUsize,
+    }
+
+    impl CountingBucketCatalog {
+        fn new(buckets: Vec<Container>, shares: Vec<Container>) -> Self {
+            Self {
+                buckets: RwLock::new(buckets),
+                shares: RwLock::new(shares),
+                enter_conflicts: RwLock::new(Vec::new()),
+                bucket_calls: AtomicUsize::new(0),
+                share_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn bucket_calls(&self) -> usize {
+            self.bucket_calls.load(Ordering::Acquire)
+        }
+
+        fn share_calls(&self) -> usize {
+            self.share_calls.load(Ordering::Acquire)
+        }
+    }
+
+    impl ContainerDirectory for CountingBucketCatalog {
+        fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
+            Ok(match kind {
+                ContainerKind::Bucket => {
+                    self.bucket_calls.fetch_add(1, Ordering::AcqRel);
+                    self.buckets.read_or_recover().clone()
+                }
+                ContainerKind::Share => {
+                    self.share_calls.fetch_add(1, Ordering::AcqRel);
+                    self.shares.read_or_recover().clone()
+                }
+            })
+        }
+
+        fn create(&self, _: Create) -> Result<Container> {
+            Err(Error::Unauthorized)
+        }
+
+        fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
+            Err(Error::Unauthorized)
+        }
+
+        fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
+            if self.enter_conflicts.read_or_recover().contains(&dataset.0) {
+                return Err(Error::Conflict("dataset closing".into()));
+            }
+            if !self
+                .buckets
+                .read_or_recover()
+                .iter()
+                .any(|c| c.dataset == dataset.0)
+            {
+                return Err(Error::NotFound);
+            }
+            Ok(Box::new(()))
+        }
+    }
+
+    struct StubBucketObjects {
+        rows: BTreeMap<u64, Vec<String>>,
+    }
+
+    impl ObjectService for StubBucketObjects {
+        fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+            let exists = self
+                .rows
+                .get(&dataset.0)
+                .is_some_and(|keys| keys.iter().any(|k| k == key));
+            if !exists {
+                return Err(Error::NotFound);
+            }
+            ObjectInfo::from_file(
+                dataset,
+                key.into(),
+                FileReference {
+                    export_id: [1; 16],
+                    inode: 1,
+                    generation: 1,
+                    change: 1,
+                },
+                12,
+                Some(ChunkId::from_bytes(b"obj")),
+                Vec::new(),
+                Some(10),
+            )
+        }
+
+        fn put_object(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: &mut dyn Read,
+            _: ObjectCondition,
+            _: &[u8],
+        ) -> Result<ObjectInfo> {
+            Err(Error::Unauthorized)
+        }
+
+        fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
+            Ok(())
+        }
+
+        fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+            Err(Error::Unauthorized)
+        }
+
+        fn list_objects(
+            &self,
+            dataset: DatasetId,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<ObjectPage> {
+            let objects = self
+                .rows
+                .get(&dataset.0)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|k| {
+                    ObjectInfo::from_file(
+                        dataset,
+                        k,
+                        FileReference {
+                            export_id: [1; 16],
+                            inode: 1,
+                            generation: 1,
+                            change: 1,
+                        },
+                        12,
+                        Some(ChunkId::from_bytes(b"obj")),
+                        Vec::new(),
+                        Some(10),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            Ok(ObjectPage {
+                objects,
+                next_cursor: None,
+            })
+        }
+
+        fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+            Err(Error::Unauthorized)
+        }
+    }
+
+    fn bucket(name: &str, dataset: u64, slot: u32) -> Container {
+        Container {
+            kind: ContainerKind::Bucket,
+            name: name.into(),
+            id: name.into(),
+            dataset,
+            revision: 1,
+            slot,
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn bucket_cache_hits_invalidates_and_recovers_on_not_found() {
+        let catalog = Arc::new(CountingBucketCatalog::new(
+            vec![bucket("alpha", 1, 0)],
+            vec![Container {
+                kind: ContainerKind::Share,
+                name: "root".into(),
+                id: "share-root".into(),
+                dataset: 99,
+                revision: 1,
+                slot: 0,
+                read_only: false,
+            }],
+        ));
+        let mut rows = BTreeMap::new();
+        rows.insert(1, vec!["hello.txt".into()]);
+        rows.insert(2, vec!["new.txt".into()]);
+        rows.insert(3, vec!["moved.txt".into()]);
+        let storage = RemoteBucketStorage::new(
+            Arc::clone(&catalog) as Arc<dyn ContainerDirectory>,
+            Arc::new(StubBucketObjects { rows }),
+        );
+
+        assert_eq!(storage.buckets(), vec!["alpha".to_owned()]);
+        assert_eq!(storage.shares().len(), 1);
+        assert!(storage.supports_mkdir("alpha"));
+        assert_eq!(
+            storage.stat("alpha", "hello.txt").unwrap().name,
+            "hello.txt"
+        );
+        assert_eq!(
+            UserCatalog::list(&storage, "alpha", "", None, 16)
+                .unwrap()
+                .objects
+                .len(),
+            1
+        );
+        assert_eq!(catalog.bucket_calls(), 1);
+        assert_eq!(catalog.share_calls(), 1);
+
+        // Explicit invalidation refreshes both bucket and share container lists.
+        storage.invalidate_cache();
+        assert!(storage.supports_mkdir("alpha"));
+        assert_eq!(catalog.bucket_calls(), 2);
+        assert_eq!(catalog.share_calls(), 2);
+
+        // TTL expiry refreshes bucket list on next call.
+        storage.buckets_cache.set_ttl(std::time::Duration::ZERO);
+        assert_eq!(storage.buckets(), vec!["alpha".to_owned()]);
+        assert_eq!(catalog.bucket_calls(), 3);
+        storage.buckets_cache.set_ttl(CONTAINER_CACHE_TTL);
+
+        // Newly created bucket missing from warm cache triggers immediate refresh.
+        catalog
+            .buckets
+            .write_or_recover()
+            .push(bucket("beta", 2, 1));
+        assert_eq!(storage.stat("beta", "new.txt").unwrap().name, "new.txt");
+        assert_eq!(catalog.bucket_calls(), 4);
+
+        // Deleted/reassigned bucket fails enter with Conflict -> invalidates & retries once.
+        catalog.enter_conflicts.write_or_recover().push(2);
+        {
+            let mut buckets = catalog.buckets.write_or_recover();
+            buckets[1] = bucket("beta", 3, 1);
+        }
+        assert_eq!(storage.stat("beta", "moved.txt").unwrap().name, "moved.txt");
+        assert_eq!(catalog.bucket_calls(), 5);
+
+        // Deleted bucket returns NotFound after cache refresh.
+        catalog
+            .buckets
+            .write_or_recover()
+            .retain(|b| b.name != "beta");
+        assert!(matches!(
+            storage.stat("beta", "moved.txt"),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(catalog.bucket_calls(), 6);
     }
 }
