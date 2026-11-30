@@ -48,12 +48,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
 }
 
 fn runtime_for_config(config: &WebdavGatewayConfig) -> GatewayRuntime {
-    match config.io_worker_threads {
-        Some(workers) => {
-            GatewayRuntime::multi_thread_with_blocking(workers, Some(config.max_blocking_workers))
-        }
-        None => GatewayRuntime::auto_multi_thread(Some(config.max_blocking_workers)),
-    }
+    GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers)
 }
 
 fn serve_blocking(config: WebdavGatewayConfig) -> Result<()> {

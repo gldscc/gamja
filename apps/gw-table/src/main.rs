@@ -1,12 +1,6 @@
 #![forbid(unsafe_code)]
-use std::{env, process::ExitCode};
+use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match gamja_gw_table::run(&env::args_os().skip(1).collect::<Vec<_>>()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("gamja-gw-table: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    transport::run_daemon_main("gamja-gw-table", gamja_gw_table::run)
 }

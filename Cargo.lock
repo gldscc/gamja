@@ -373,6 +373,7 @@ name = "contracts"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "blake3",
  "bytes",
  "getrandom 0.4.3",
  "model",

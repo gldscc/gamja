@@ -1,14 +1,16 @@
 //! Zero-copy unified projection exports (`/proj/<projection_id>`) over `ProjectionPort` + `FilesPort`.
 
-mod files_port;
+mod quarantine;
 
 use crate::shield::QuarantineSet;
 use contracts::{
     files::FilesPort,
     routing::ShardId,
-    unified_view::{ProjectionId, ProjectionPort},
+    unified_view::{
+        ProjectionId, ProjectionPort,
+        files_adapter::{ProjectedFilesAdapter, map_proj_error},
+    },
 };
-use files_port::{ProjectionFilesPort, map_proj_error};
 use model::{Error, MutexExt, Result as ModelResult};
 use nfs::{
     Attributes, DirectoryEntry, DirectoryPage, FileSystem, Kind, PreparedWriteBatch, SetAttributes,
@@ -16,6 +18,7 @@ use nfs::{
     remote::{RemoteExport, RemoteExports},
     wire::{EXIST, INVAL, NOENT, NfsError, ROFS, Result as NfsResult, STALE, XDEV},
 };
+use quarantine::QuarantineFilesDecorator;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -107,11 +110,16 @@ impl ProjectionExportsState {
         let shard = ShardId(table.next_shard);
         table.next_shard += 1;
         let (principal, roles) = self.ctx.identity_for(id);
-        let port = Arc::new(ProjectionFilesPort::new(
+        let adapter = ProjectedFilesAdapter::new(
             Arc::clone(&self.ctx.port),
             id.clone(),
             principal.to_owned(),
             roles.to_vec(),
+        )
+        .with_cursor_paging(true);
+        let port = Arc::new(QuarantineFilesDecorator::new(
+            adapter,
+            principal.to_owned(),
             Arc::clone(&self.quarantine),
         )) as Arc<dyn FilesPort>;
         let export = Arc::new(RemoteExport::new(port)?);

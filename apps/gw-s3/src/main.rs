@@ -1,12 +1,6 @@
 #![forbid(unsafe_code)]
-use std::{env, process::ExitCode};
+use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match gamja_gw_s3::run(&env::args_os().skip(1).collect::<Vec<_>>()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("gamja-gw-s3: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    transport::run_daemon_main("gamja-gw-s3", gamja_gw_s3::run)
 }

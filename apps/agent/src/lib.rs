@@ -15,53 +15,40 @@ pub mod table_runtime;
 pub use agent::AgentNode;
 pub use config::AgentConfig;
 
-use model::{Error, Result};
+use model::Result;
 use std::{ffi::OsString, path::Path, time::Duration};
+use transport::{GatewayCliSpec, GatewayConfig};
+
+impl GatewayConfig for AgentConfig {
+    fn read(path: &Path) -> Result<Self> {
+        Self::read(path)
+    }
+
+    fn from_env() -> Result<Self> {
+        Self::from_env()
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
+const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
+    "gamja-agent",
+    "usage: gamja-agent <serve [config.toml] | check-config [config.toml] | probe <url>>",
+)
+.with_subcommand_usages(
+    "usage: gamja-agent serve [config.toml]",
+    "usage: gamja-agent check-config [config.toml]",
+    "usage: gamja-agent probe <http://127.0.0.1:9090/readyz|livez>",
+)
+.with_check_config_ok_message(
+    "gamja-agent configuration is valid; no device was opened or formatted.",
+);
 
 /// Execute the `gamja-agent` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    match args.first().and_then(|arg| arg.to_str()) {
-        Some("serve") => {
-            let config = match args.get(1) {
-                Some(path) if args.len() == 2 => AgentConfig::read(Path::new(path))?,
-                None => AgentConfig::from_env()?,
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "usage: gamja-agent serve [config.toml]",
-                    ));
-                }
-            };
-            serve_blocking(config)
-        }
-        Some("check-config") => {
-            let config = match args.get(1) {
-                Some(path) if args.len() == 2 => AgentConfig::read(Path::new(path))?,
-                None => AgentConfig::from_env()?,
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "usage: gamja-agent check-config [config.toml]",
-                    ));
-                }
-            };
-            config.validate()?;
-            println!("gamja-agent configuration is valid; no device was opened or formatted.");
-            Ok(())
-        }
-        Some("probe") => {
-            let [_, url] = args else {
-                return Err(Error::InvalidArgument(
-                    "usage: gamja-agent probe <http://127.0.0.1:9090/readyz|livez>",
-                ));
-            };
-            let url = url
-                .to_str()
-                .ok_or(Error::InvalidArgument("probe URL must be UTF-8"))?;
-            transport::probe_loopback(url)
-        }
-        _ => Err(Error::InvalidArgument(
-            "usage: gamja-agent <serve [config.toml] | check-config [config.toml] | probe <url>>",
-        )),
-    }
+    transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn serve_blocking(config: AgentConfig) -> Result<()> {
@@ -83,12 +70,12 @@ fn serve_blocking(config: AgentConfig) -> Result<()> {
 }
 
 async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<()> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut watch = tokio::time::interval(Duration::from_secs(1));
+    let shutdown = transport::wait_shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = terminate.recv() => return Ok(()),
+            res = &mut shutdown => return res,
             _ = watch.tick() => {
                 if let Some(reason) = node.fatal_error() {
                     return Err(reason);

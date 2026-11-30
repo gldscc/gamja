@@ -57,8 +57,9 @@ pub use shield::{
 pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 pub use unified_view::{
     CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-    ProjectedInode, ProjectedInodeKind, ProjectedSourceObject, ProjectionActor, ProjectionId,
-    ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+    ProjectedFilesAdapter, ProjectedInode, ProjectedInodeKind, ProjectedSourceObject,
+    ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope,
+    ProjectionRef, ProjectionSource,
 };
 
 use model::{

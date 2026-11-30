@@ -41,13 +41,14 @@ pub use control_shield::{
 pub use gateway::{
     GatewayCliSpec, GatewayConfig, GatewayRuntime, bootstrap_gateway_async, bootstrap_gateway_sync,
     capture_error, remaining_drain, run_async_gateway, run_async_gateway_with_exit,
-    run_gateway_cli, run_sync_gateway, shutdown_bootstrap_and_metrics,
+    run_daemon_main, run_gateway_cli, run_sync_gateway, shutdown_bootstrap_and_metrics,
     shutdown_bootstrap_and_metrics_async, start_gateway_metrics, wait_shutdown_signal,
 };
 pub use metrics::{
     MAX_METRICS_REPLY_BYTES, MetricsServerHandle, MetricsSnapshot, MetricsSource,
-    PROMETHEUS_CONTENT_TYPE, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot, TableRpcMetrics,
-    TableTelemetryMetrics, probe_loopback, render_prometheus, start_metrics_server,
+    PROMETHEUS_CONTENT_TYPE, PrometheusEncoder, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot,
+    TableRpcMetrics, TableTelemetryMetrics, probe_loopback, render_prometheus,
+    start_metrics_server,
 };
 pub use pki::{
     CaAuthority, CaRootMaterial, DEFAULT_RENEW_BEFORE_SECS, GeneratedKeypair, JOIN_TOKEN_PREFIX,
