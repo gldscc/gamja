@@ -1,13 +1,19 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
+use std::sync::atomic::Ordering;
+
+const MAX_OPENED_INODES: usize = 4096;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn has_active_references(&self) -> Result<bool> {
-        Ok(!self.opened.lock().map_err(|_| Error::Resource)?.is_empty()
-            || self
-                .stages_active
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0)
+        let mut any_open = false;
+        for shard in &self.opened {
+            if !shard.lock().map_err(|_| Error::Resource)?.is_empty() {
+                any_open = true;
+                break;
+            }
+        }
+        Ok(any_open || self.stages_active.load(Ordering::Acquire) > 0)
     }
     pub fn set_inode_limit(&self, limit: u64) -> Result<()> {
         let tx = self.database.begin_read().map_err(backend)?;
@@ -60,18 +66,40 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             Ok(next)
         })
     }
+    fn reserve_open_slot(&self) -> Result<()> {
+        let mut current = self.opened_count.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_OPENED_INODES {
+                return Err(Error::Resource);
+            }
+            match self.opened_count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     pub fn open_inode(&self, inode: u64) -> Result<()> {
         self.require_approval_healthy()?;
         let _inode = self.locks[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
         self.node(inode)?;
-        let mut opened = self.opened.lock().map_err(|_| Error::Resource)?;
-        if opened.len() >= 4096 && !opened.contains_key(&inode) {
-            return Err(Error::Resource);
+        let mut opened = self
+            .opened_shard(inode)
+            .lock()
+            .map_err(|_| Error::Resource)?;
+        if let Some(count) = opened.get_mut(&inode) {
+            *count = count.checked_add(1).ok_or(Error::Resource)?;
+        } else {
+            self.reserve_open_slot()?;
+            opened.insert(inode, 1);
         }
-        let count = opened.entry(inode).or_default();
-        *count = count.checked_add(1).ok_or(Error::Resource)?;
         Ok(())
     }
     pub fn close_inode(&self, inode: u64) -> Result<()> {
@@ -79,11 +107,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let _inode = self.locks[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
-            let mut opened = self.opened.lock().map_err(|_| Error::Resource)?;
+            let mut opened = self
+                .opened_shard(inode)
+                .lock()
+                .map_err(|_| Error::Resource)?;
             let count = opened.get_mut(&inode).ok_or(Error::Stale)?;
             *count -= 1;
             if *count == 0 {
                 opened.remove(&inode);
+                self.opened_count.fetch_sub(1, Ordering::Release);
                 true
             } else {
                 false
@@ -111,7 +143,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(());
         }
         if self
-            .opened
+            .opened_shard(inode)
             .lock()
             .map_err(|_| Error::Resource)?
             .contains_key(&inode)

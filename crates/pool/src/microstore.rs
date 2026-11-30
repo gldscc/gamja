@@ -8,14 +8,15 @@
 #![forbid(unsafe_code)]
 
 use crate::Pool;
-use model::{CachePadded, DatasetId, Error, Result, RwLockExt};
+use arc_swap::ArcSwap;
+use model::{CachePadded, DatasetId, Error, Result};
 use placement::MediaClass;
 use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, RwLock,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -109,7 +110,7 @@ pub struct MicroStoreShard {
 /// Consistent BLAKE3 router across physical-disk-backed [`MicroStoreShard`] instances with
 /// live hot-disk addition.
 pub struct MicroStoreRouter {
-    shards: CachePadded<RwLock<Arc<Vec<Arc<MicroStoreShard>>>>>,
+    shards: CachePadded<ArcSwap<Vec<Arc<MicroStoreShard>>>>,
     config: MicroStoreConfig,
     image_capacity: u64,
     next_shard_id: CachePadded<AtomicU32>,
@@ -155,7 +156,7 @@ impl MicroStoreRouter {
         }
 
         Ok(Self {
-            shards: CachePadded::new(RwLock::new(Arc::new(initial_shards))),
+            shards: CachePadded::new(ArcSwap::from_pointee(initial_shards)),
             config,
             image_capacity,
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
@@ -170,7 +171,7 @@ impl MicroStoreRouter {
 
     /// Snapshot of all currently mounted [`MicroStoreShard`]s.
     pub fn shards(&self) -> Arc<Vec<Arc<MicroStoreShard>>> {
-        Arc::clone(&self.shards.read_or_recover())
+        self.shards.load_full()
     }
 
     /// Deterministically route an arbitrary byte `key` via BLAKE3 rendezvous hashing.
@@ -216,12 +217,11 @@ impl MicroStoreRouter {
         self.lock_disks()?.insert(disk_id);
 
         // Swap the live Arc<Vec<...>> atomically after all disk I/O has completed.
-        {
-            let mut guard = self.shards.write_or_recover();
-            let updated = Arc::make_mut(&mut guard);
-            updated.reserve(new_shards.len());
-            updated.extend(new_shards);
-        }
+        let current = self.shards.load_full();
+        let mut updated = Vec::with_capacity(current.len() + new_shards.len());
+        updated.extend(current.iter().cloned());
+        updated.extend(new_shards);
+        self.shards.store(Arc::new(updated));
         self.next_shard_id
             .store(candidate_next_id, Ordering::Release);
 
@@ -229,7 +229,7 @@ impl MicroStoreRouter {
     }
 
     fn route_with_domain(&self, domain: &[u8], key: &[u8]) -> Arc<MicroStoreShard> {
-        let shards = self.shards.read_or_recover();
+        let shards = self.shards.load();
         debug_assert!(!shards.is_empty());
         if shards.len() == 1 {
             return Arc::clone(&shards[0]);

@@ -1,5 +1,5 @@
 use crate::{format::*, model::*, object::ledger::OBJECT_OPERATIONS};
-use ::model::{CommittedObject, DatasetId, OperationDecision, PreparedReceipt};
+use ::model::{CachePadded, CommittedObject, DatasetId, OperationDecision, PreparedReceipt};
 use contracts::{BlobPort, NamespacePort};
 use kv::Database;
 use std::{
@@ -10,6 +10,8 @@ use std::{
     },
 };
 
+pub(crate) const OPENED_SHARDS: usize = 16;
+
 pub struct FileSystem<M, B> {
     pub(crate) database: Database,
     pub(crate) allocator: Arc<M>,
@@ -17,7 +19,8 @@ pub struct FileSystem<M, B> {
     pub(crate) dataset: DatasetId,
     export_identity: [u8; 16],
     pub(crate) locks: [RwLock<()>; 64],
-    pub(crate) opened: Mutex<HashMap<u64, u32>>,
+    pub(crate) opened: [CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
+    pub(crate) opened_count: AtomicUsize,
     pub(crate) namespace: Mutex<()>,
     pub(crate) recovery: RwLock<()>,
     pub(crate) reclaim_allowed: AtomicBool,
@@ -31,6 +34,11 @@ pub struct FileSystem<M, B> {
 impl<M, B> FileSystem<M, B> {
     pub(crate) fn begin_write(&self) -> Result<kv::WriteTransaction<'_>> {
         self.database.begin_write().map_err(backend)
+    }
+
+    #[inline]
+    pub(crate) fn opened_shard(&self, inode: u64) -> &Mutex<HashMap<u64, u32>> {
+        &self.opened[(inode as usize) & (OPENED_SHARDS - 1)]
     }
 }
 
@@ -159,7 +167,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             dataset,
             export_identity,
             locks: std::array::from_fn(|_| RwLock::new(())),
-            opened: Mutex::new(HashMap::new()),
+            opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
+            opened_count: AtomicUsize::new(0),
             namespace: Mutex::new(()),
             recovery: RwLock::new(()),
             reclaim_allowed: AtomicBool::new(true),
@@ -203,7 +212,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             dataset,
             export_identity,
             locks: std::array::from_fn(|_| RwLock::new(())),
-            opened: Mutex::new(HashMap::new()),
+            opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
+            opened_count: AtomicUsize::new(0),
             namespace: Mutex::new(()),
             recovery: RwLock::new(()),
             reclaim_allowed: AtomicBool::new(false),
@@ -425,5 +435,91 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             result.push((key, decode_receipt(v.value())?));
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::blob::TestBlob;
+    use metadata::MetadataStore;
+    use std::thread;
+
+    fn setup_fs(path: &std::path::Path) -> FileSystem<MetadataStore, TestBlob> {
+        let store = Arc::new(
+            volume::Store::new(
+                volume::device::Group::create_image(path.join("pool.img"), 64 << 20).unwrap(),
+                volume::Limits::default(),
+            )
+            .unwrap(),
+        );
+        let metadata = Arc::new(
+            MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap())
+                .unwrap(),
+        );
+        let blob = Arc::new(TestBlob::new(store.clone()));
+        FileSystem::initialize(
+            kv::Database::raw(store, b"filesystem").unwrap(),
+            DatasetId(7),
+            metadata,
+            blob,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn concurrent_multi_inode_open_close_across_all_16_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(setup_fs(dir.path()));
+        let mut inodes = Vec::with_capacity(32);
+        for idx in 0..32 {
+            let inode = fs
+                .create_node(
+                    1,
+                    &format!("f-{idx:02}"),
+                    Kind::File,
+                    &SetAttributes::default(),
+                    None,
+                )
+                .unwrap();
+            inodes.push(inode);
+        }
+
+        let shards_hit: std::collections::BTreeSet<usize> = inodes
+            .iter()
+            .map(|&inode| (inode as usize) & (OPENED_SHARDS - 1))
+            .collect();
+        assert_eq!(shards_hit.len(), OPENED_SHARDS);
+        assert!(!fs.has_active_references().unwrap());
+
+        let barrier = std::sync::Barrier::new(8);
+        thread::scope(|scope| {
+            for worker in 0..8 {
+                let fs = Arc::clone(&fs);
+                let inodes = &inodes;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..4 {
+                        for &inode in inodes {
+                            fs.open_inode(inode).unwrap();
+                            if (worker + round) % 4 == 0 {
+                                assert!(fs.has_active_references().unwrap());
+                            }
+                            fs.open_inode(inode).unwrap();
+                            fs.close_inode(inode).unwrap();
+                            fs.close_inode(inode).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        assert!(!fs.has_active_references().unwrap());
+        assert_eq!(fs.opened_count.load(Ordering::Acquire), 0);
+        for shard in &fs.opened {
+            assert!(shard.lock().unwrap().is_empty());
+        }
+        assert!(matches!(fs.close_inode(inodes[0]), Err(Error::Stale)));
     }
 }
