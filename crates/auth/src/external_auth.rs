@@ -3,7 +3,7 @@
 use crate::{
     Authority,
     identity::Identity,
-    oidc::OidcConfig,
+    oidc::{OidcConfig, WorkloadOidcConfig},
     saml::{SamlConfig, xml},
     scim::ScimConfig,
 };
@@ -18,6 +18,7 @@ pub struct ExternalAuthState {
     pub saml: Option<SamlConfig>,
     pub scim: ScimConfig,
     pub admin_claim: Option<(String, String)>,
+    pub workload_oidc: Vec<WorkloadOidcConfig>,
 }
 
 impl ExternalAuthState {
@@ -25,6 +26,7 @@ impl ExternalAuthState {
         if let Some(oidc) = &self.oidc {
             oidc.validate(allow_insecure_loopback)?;
         }
+        WorkloadOidcConfig::validate_workload_list(&self.workload_oidc, allow_insecure_loopback)?;
         if let Some(saml) = &self.saml {
             saml.validate(allow_insecure_loopback)?;
         }
@@ -40,6 +42,11 @@ impl ExternalAuthState {
             return Err(Error::InvalidArgument("invalid admin claim mapping"));
         }
         Ok(())
+    }
+
+    pub(crate) fn has_configured_oidc_issuer(&self, issuer: &str) -> bool {
+        self.oidc.as_ref().is_some_and(|o| o.issuer == issuer)
+            || self.workload_oidc.iter().any(|w| w.issuer == issuer)
     }
 }
 
@@ -67,8 +74,8 @@ impl Authority {
             Ok(doc) => OidcDiscoveryTestResp {
                 ok: true,
                 issuer: Some(doc.issuer),
-                authorization_endpoint: Some(doc.authorization_endpoint),
-                token_endpoint: Some(doc.token_endpoint),
+                authorization_endpoint: doc.authorization_endpoint,
+                token_endpoint: doc.token_endpoint,
                 jwks_uri: Some(doc.jwks_uri),
                 error: None,
             },

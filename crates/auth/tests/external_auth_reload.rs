@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use auth::{
-    Authority, Config, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_metadata_xml,
+    Authority, Config, ExternalAuthState, OidcConfig, ScimConfig, WorkloadOidcConfig,
+    parse_saml_idp_metadata_xml,
 };
 use contracts::{StateCondition, StateMutation, StatePage, StateStore};
 use model::{ChunkId, Error, Result};
@@ -99,6 +100,13 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
     assert_eq!(saml_cfg.entity_id, "https://idp.example.com/saml");
     assert_eq!(saml_cfg.sso_url, "http://127.0.0.1:9443/sso");
 
+    let mut workload_cfg = WorkloadOidcConfig::new(
+        "k8s-dev",
+        "http://127.0.0.1:9445",
+        vec!["sts.gamja.internal".into()],
+    );
+    workload_cfg.jwks_uri_override = Some("http://127.0.0.1:9445/openid/v1/jwks".into());
+
     let mut oidc_cfg = OidcConfig::new("http://127.0.0.1:9444", "gamja-console");
     oidc_cfg.client_secret = Some(Zeroizing::new("secret-val-12345".into()));
     let next = ExternalAuthState {
@@ -110,6 +118,7 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
             ..ScimConfig::new()
         },
         admin_claim: Some(("gamja_role".into(), "cluster-admin".into())),
+        workload_oidc: vec![workload_cfg],
     };
     authority.reload_external_auth(next).await?;
 
@@ -117,10 +126,22 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
     assert!(active.oidc.is_some());
     assert!(active.saml.is_some());
     assert!(active.scim.enabled);
+    assert_eq!(active.workload_oidc.len(), 1);
+    assert_eq!(active.workload_oidc[0].name, "k8s-dev");
     assert_eq!(
         active.admin_claim,
         Some(("gamja_role".to_owned(), "cluster-admin".to_owned()))
     );
+
+    // Invalid workload_oidc rejected without clobbering active state.
+    let mut dup = active.workload_oidc[0].clone();
+    dup.name = "K8S-DEV".into();
+    let bad_workload = ExternalAuthState {
+        workload_oidc: vec![active.workload_oidc[0].clone(), dup],
+        ..(*active).clone()
+    };
+    assert!(authority.reload_external_auth(bad_workload).await.is_err());
+    assert_eq!(authority.active_external_auth().workload_oidc.len(), 1);
 
     // Invalid admin_claim rejected without clobbering active state.
     let bad = ExternalAuthState {

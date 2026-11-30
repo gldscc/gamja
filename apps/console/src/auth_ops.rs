@@ -5,7 +5,10 @@
 //! probing, bounded SAML metadata parsing, SCIM token rotation, and live `Authority` reload.
 
 use crate::shared::{now_ms, proxy_transport::ProxyTransport};
-use auth::{Authority, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_metadata_xml};
+use auth::{
+    Authority, ExternalAuthState, OidcConfig, ScimConfig, WorkloadOidcConfig,
+    parse_saml_idp_metadata_xml,
+};
 use contracts::{
     events::mask_secret,
     ops::{
@@ -79,9 +82,18 @@ impl ConsoleAuthService {
                 .clone()
         };
 
-        if cfg.updated_at_ms == 0 && !cfg.oidc.enabled && !cfg.saml.enabled && !cfg.scim.enabled {
+        if cfg.updated_at_ms == 0
+            && !cfg.oidc.enabled
+            && !cfg.saml.enabled
+            && !cfg.scim.enabled
+            && cfg.workload_oidc_issuers.is_empty()
+        {
             let active = self.authority.active_external_auth();
-            if active.oidc.is_some() || active.saml.is_some() || active.scim.enabled {
+            if active.oidc.is_some()
+                || active.saml.is_some()
+                || active.scim.enabled
+                || !active.workload_oidc.is_empty()
+            {
                 cfg = build_config_from_authority(&active, &self.public_origin);
             }
         }
@@ -173,11 +185,18 @@ impl ConsoleAuthService {
             }
         };
 
+        let workload_oidc = req
+            .workload_oidc_issuers
+            .iter()
+            .map(WorkloadOidcConfig::try_from)
+            .collect::<Result<Vec<_>>>()?;
+
         let next_state = ExternalAuthState {
             oidc: oidc_cfg,
             saml: saml_cfg,
             scim: scim_cfg,
             admin_claim,
+            workload_oidc,
         };
         next_state.validate(self.allow_insecure_loopback)?;
 
@@ -354,7 +373,11 @@ fn build_config_from_authority(
                 .map(|s| mask_secret(s)),
             scim_endpoint: Some(format!("{base}/scim/v2")),
         },
-        workload_oidc_issuers: Vec::new(),
+        workload_oidc_issuers: active
+            .workload_oidc
+            .iter()
+            .map(WorkloadOidcConfig::to_contract)
+            .collect(),
         updated_at_ms: 0,
     }
 }

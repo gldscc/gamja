@@ -1,6 +1,7 @@
 //! Shared serializable authentication file-settings schemas and [`Config`] builders.
 
-use crate::{Config, Mapping, OidcConfig, SamlConfig, oidc::JwtAlgorithm, rbac};
+use crate::{Config, Mapping, OidcConfig, SamlConfig, WorkloadOidcConfig, oidc, rbac};
+use contracts::ops::WorkloadOidcIssuerConfig;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -128,6 +129,8 @@ pub struct OriginAuthFileSettings {
     pub rbac: Option<rbac::Settings>,
     #[serde(default)]
     pub mapping_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
 }
 
 impl Default for OriginAuthFileSettings {
@@ -139,6 +142,7 @@ impl Default for OriginAuthFileSettings {
             trusted_proxy_cidrs: Vec::new(),
             rbac: None,
             mapping_files: Vec::new(),
+            workload_oidc_issuers: Vec::new(),
         }
     }
 }
@@ -157,6 +161,7 @@ impl OriginAuthFileSettings {
             AuthConfigParts {
                 rbac: self.rbac.as_ref(),
                 mapping_files: &self.mapping_files,
+                workload_oidc_issuers: &self.workload_oidc_issuers,
                 ..Default::default()
             },
         )
@@ -235,6 +240,8 @@ pub struct AuthFileSettings {
     pub bootstrap_admin_password: Option<String>,
     #[serde(default)]
     pub mapping_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
     #[serde(default = "default_session_ttl_secs")]
     pub session_ttl_seconds: u64,
     #[serde(default = "default_credential_ttl_secs")]
@@ -252,6 +259,7 @@ impl Default for AuthFileSettings {
             bootstrap_admin_password_file: None,
             bootstrap_admin_password: None,
             mapping_files: Vec::new(),
+            workload_oidc_issuers: Vec::new(),
             session_ttl_seconds: default_session_ttl_secs(),
             credential_max_ttl_seconds: default_credential_ttl_secs(),
         }
@@ -272,6 +280,7 @@ impl AuthFileSettings {
                 bootstrap_admin_password_file: self.bootstrap_admin_password_file.as_ref(),
                 bootstrap_admin_password_env: self.bootstrap_admin_password_env.as_deref(),
                 mapping_files: &self.mapping_files,
+                workload_oidc_issuers: &self.workload_oidc_issuers,
                 session_ttl_seconds: Some(self.session_ttl_seconds),
                 credential_max_ttl_seconds: Some(self.credential_max_ttl_seconds),
             },
@@ -289,6 +298,7 @@ struct AuthConfigParts<'a> {
     bootstrap_admin_password_file: Option<&'a PathBuf>,
     bootstrap_admin_password_env: Option<&'a str>,
     mapping_files: &'a [PathBuf],
+    workload_oidc_issuers: &'a [WorkloadOidcIssuerConfig],
     session_ttl_seconds: Option<u64>,
     credential_max_ttl_seconds: Option<u64>,
 }
@@ -359,6 +369,11 @@ fn build_auth_config_inner(
     if let Some(oidc) = parts.oidc {
         cfg.oidc = Some(build_oidc_config(oidc)?);
     }
+    cfg.workload_oidc = parts
+        .workload_oidc_issuers
+        .iter()
+        .map(WorkloadOidcConfig::try_from)
+        .collect::<Result<_>>()?;
     if let Some(saml) = parts.saml {
         cfg.saml = Some(build_saml_config(saml)?);
     }
@@ -403,12 +418,7 @@ fn build_oidc_config(input: OidcBuildInput<'_>) -> Result<OidcConfig> {
         cfg.allowed_algorithms = input
             .allowed_algorithms
             .iter()
-            .map(|a| match a.as_str() {
-                "RS256" => Ok(JwtAlgorithm::RS256),
-                "ES256" => Ok(JwtAlgorithm::ES256),
-                "EdDSA" => Ok(JwtAlgorithm::EdDSA),
-                _ => Err(Error::InvalidArgument("unsupported OIDC algorithm")),
-            })
+            .map(|a| oidc::parse_oidc_algorithm(a))
             .collect::<Result<_>>()?;
     }
     if let Some(env_name) = input.client_secret_env
@@ -550,7 +560,7 @@ mod tests {
                 .oidc
                 .as_ref()
                 .map(|o| o.allowed_algorithms.as_slice()),
-            Some([JwtAlgorithm::ES256].as_slice())
+            Some([oidc::JwtAlgorithm::ES256].as_slice())
         );
 
         let bad_cidr = OriginAuthFileSettings {
@@ -581,6 +591,81 @@ mod tests {
                 .map(|s| s.as_str()),
             Some("console-test-password-123")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn origin_and_auth_settings_build_and_validate_workload_oidc_issuers() -> Result<()> {
+        let origin_json = r#"{
+            "public_origin": "https://s3.gamja.local",
+            "workload_oidc_issuers": [{
+                "name": "k8s-prod",
+                "issuer_url": "https://kubernetes.default.svc.cluster.local",
+                "audiences": ["sts.gamja.internal"],
+                "jwks_uri_override": "https://10.96.0.1:443/openid/v1/jwks",
+                "enabled": true
+            }]
+        }"#;
+        let origin_settings: OriginAuthFileSettings =
+            serde_json::from_str(origin_json).map_err(|_| Error::InvalidArgument("json"))?;
+        let origin_cfg = origin_settings.to_auth_config()?;
+        assert_eq!(origin_cfg.workload_oidc.len(), 1);
+        assert_eq!(origin_cfg.workload_oidc[0].name, "k8s-prod");
+        assert_eq!(
+            origin_cfg.workload_oidc[0].allowed_algorithms,
+            WorkloadOidcConfig::default_algorithms()
+        );
+        assert_eq!(
+            origin_cfg.workload_oidc[0].jwks_uri_override.as_deref(),
+            Some("https://10.96.0.1:443/openid/v1/jwks")
+        );
+
+        let full_settings = AuthFileSettings {
+            workload_oidc_issuers: vec![WorkloadOidcIssuerConfig {
+                name: "gha".into(),
+                issuer_url: "https://token.actions.githubusercontent.com".into(),
+                audiences: vec!["sts.gamja.internal".into()],
+                allowed_algorithms: vec!["RS256".into()],
+                jwks_uri_override: None,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        let full_cfg =
+            full_settings.to_auth_config(AuthOriginContext::new("https://console.gamja.local"))?;
+        assert_eq!(full_cfg.workload_oidc.len(), 1);
+        assert_eq!(
+            full_cfg.workload_oidc[0].allowed_algorithms,
+            vec![oidc::JwtAlgorithm::RS256]
+        );
+
+        let mut too_many = OriginAuthFileSettings::default();
+        for idx in 0..17 {
+            too_many
+                .workload_oidc_issuers
+                .push(WorkloadOidcIssuerConfig {
+                    name: format!("issuer-{idx}"),
+                    issuer_url: format!("https://issuer-{idx}.example.com"),
+                    audiences: vec!["sts.gamja.internal".into()],
+                    allowed_algorithms: Vec::new(),
+                    jwks_uri_override: None,
+                    enabled: true,
+                });
+        }
+        assert!(too_many.to_auth_config().is_err());
+
+        let mut bad_alg = OriginAuthFileSettings::default();
+        bad_alg
+            .workload_oidc_issuers
+            .push(WorkloadOidcIssuerConfig {
+                name: "bad".into(),
+                issuer_url: "https://issuer.example.com".into(),
+                audiences: vec!["sts.gamja.internal".into()],
+                allowed_algorithms: vec!["HS256".into()],
+                jwks_uri_override: None,
+                enabled: true,
+            });
+        assert!(bad_alg.to_auth_config().is_err());
         Ok(())
     }
 }

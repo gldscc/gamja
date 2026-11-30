@@ -42,7 +42,7 @@ pub use file_settings::{
     OriginAuthFileSettings, RegistryAuthFileSettings, SamlFileSettings, ScimFileSettings,
     WebdavAuthFileSettings,
 };
-pub use oidc::OidcConfig;
+pub use oidc::{OidcConfig, WorkloadOidcConfig};
 pub use policy::Mapping;
 pub use quarantine::QuarantineSet;
 pub use saml::SamlConfig;
@@ -68,6 +68,7 @@ pub struct Config {
     pub webdav: Option<Arc<dyn webdav::Service>>,
     pub containers: Option<Arc<dyn contracts::containers::Directory>>,
     pub oidc: Option<OidcConfig>,
+    pub workload_oidc: Vec<WorkloadOidcConfig>,
     pub saml: Option<SamlConfig>,
     pub scim: ScimConfig,
     pub bootstrap_admin_password: Option<Zeroizing<String>>,
@@ -102,6 +103,7 @@ impl Config {
             containers: None,
             webdav: None,
             oidc: None,
+            workload_oidc: Vec::new(),
             saml: None,
             scim: ScimConfig::new(),
             bootstrap_admin_password: None,
@@ -146,6 +148,10 @@ impl Config {
         if let Some(oidc) = &self.oidc {
             oidc.validate(self.allow_insecure_loopback)?;
         }
+        oidc::WorkloadOidcConfig::validate_workload_list(
+            &self.workload_oidc,
+            self.allow_insecure_loopback,
+        )?;
         if let Some(saml) = &self.saml {
             saml.validate(self.allow_insecure_loopback)?;
         }
@@ -201,6 +207,7 @@ impl Authority {
             saml: config.saml.clone(),
             scim: config.scim.clone(),
             admin_claim: None,
+            workload_oidc: config.workload_oidc.clone(),
         });
         let this = Arc::new(Self {
             records,

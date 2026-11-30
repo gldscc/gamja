@@ -1,4 +1,4 @@
-use super::{CachedKey, OidcConfig};
+use super::{CachedKey, KeyKind};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey};
 use model::{Error, Result};
@@ -22,7 +22,8 @@ struct Key {
     x: Option<String>,
     y: Option<String>,
 }
-pub(super) fn parse(bytes: &[u8], config: &OidcConfig) -> Result<Vec<CachedKey>> {
+
+pub(super) fn parse(bytes: &[u8], allowed_algorithms: &[Algorithm]) -> Result<Vec<CachedKey>> {
     let doc: Document = serde_json::from_slice(bytes).map_err(|_| Error::Unauthorized)?;
     if doc.keys.is_empty() || doc.keys.len() > 16 {
         return Err(Error::Unauthorized);
@@ -41,7 +42,7 @@ pub(super) fn parse(bytes: &[u8], config: &OidcConfig) -> Result<Vec<CachedKey>>
         {
             continue;
         }
-        let (algorithm, decoding) = match key.kty.as_str() {
+        let (kind, pinned_alg, decoding) = match key.kty.as_str() {
             "RSA" => {
                 let n = key.n.ok_or(Error::Unauthorized)?;
                 let e = key.e.ok_or(Error::Unauthorized)?;
@@ -63,28 +64,55 @@ pub(super) fn parse(bytes: &[u8], config: &OidcConfig) -> Result<Vec<CachedKey>>
                 if !(2048..=4096).contains(&bits) {
                     return Err(Error::Unauthorized);
                 }
-                (Algorithm::RS256, DecodingKey::from_rsa_components(&n, &e))
-            }
-            "EC" => {
-                if key.crv.as_deref() != Some("P-256") {
+                let pinned = match key.alg.as_deref() {
+                    None => None,
+                    Some("RS256") => Some(Algorithm::RS256),
+                    Some("RS384") => Some(Algorithm::RS384),
+                    Some("RS512") => Some(Algorithm::RS512),
+                    Some(_) => continue,
+                };
+                let allowed = match pinned {
+                    Some(alg) => allowed_algorithms.contains(&alg),
+                    None => allowed_algorithms.iter().any(|a| {
+                        matches!(a, Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512)
+                    }),
+                };
+                if !allowed {
                     continue;
                 }
+                (
+                    KeyKind::Rsa,
+                    pinned,
+                    DecodingKey::from_rsa_components(&n, &e),
+                )
+            }
+            "EC" => {
+                let (kind, alg, alg_str, coord_len) = match key.crv.as_deref() {
+                    Some("P-256") => (KeyKind::EcP256, Algorithm::ES256, "ES256", 32),
+                    Some("P-384") => (KeyKind::EcP384, Algorithm::ES384, "ES384", 48),
+                    _ => continue,
+                };
                 let x = key.x.ok_or(Error::Unauthorized)?;
                 let y = key.y.ok_or(Error::Unauthorized)?;
                 if URL_SAFE_NO_PAD
                     .decode(&x)
                     .map_err(|_| Error::Unauthorized)?
                     .len()
-                    != 32
+                    != coord_len
                     || URL_SAFE_NO_PAD
                         .decode(&y)
                         .map_err(|_| Error::Unauthorized)?
                         .len()
-                        != 32
+                        != coord_len
                 {
                     return Err(Error::Unauthorized);
                 }
-                (Algorithm::ES256, DecodingKey::from_ec_components(&x, &y))
+                if !allowed_algorithms.contains(&alg)
+                    || key.alg.as_deref().is_some_and(|raw| raw != alg_str)
+                {
+                    continue;
+                }
+                (kind, Some(alg), DecodingKey::from_ec_components(&x, &y))
             }
             "OKP" => {
                 if key.crv.as_deref() != Some("Ed25519") {
@@ -103,26 +131,28 @@ pub(super) fn parse(bytes: &[u8], config: &OidcConfig) -> Result<Vec<CachedKey>>
                 if public.is_weak() {
                     return Err(Error::Unauthorized);
                 }
-                (Algorithm::EdDSA, DecodingKey::from_ed_components(&x))
+                if !allowed_algorithms.contains(&Algorithm::EdDSA)
+                    || key.alg.as_deref().is_some_and(|alg| alg != "EdDSA")
+                {
+                    continue;
+                }
+                (
+                    KeyKind::Ed25519,
+                    Some(Algorithm::EdDSA),
+                    DecodingKey::from_ed_components(&x),
+                )
             }
             _ => continue,
         };
-        if !config.allowed_algorithms.contains(&algorithm)
-            || key
-                .alg
-                .as_deref()
-                .is_some_and(|alg| alg != format!("{algorithm:?}"))
-        {
-            continue;
-        }
         if result.iter().any(|old: &CachedKey| old.kid == kid) {
             return Err(Error::Unauthorized);
         }
-        result.push(CachedKey {
+        result.push(CachedKey::new(
             kid,
-            algorithm,
-            key: decoding.map_err(|_| Error::Unauthorized)?,
-        });
+            kind,
+            pinned_alg,
+            decoding.map_err(|_| Error::Unauthorized)?,
+        ));
     }
     if result.is_empty() {
         return Err(Error::Unauthorized);
