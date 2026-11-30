@@ -32,7 +32,7 @@ fn collect_effective_groups(user: &ScimUserRecord, all_groups: &[ScimGroupRecord
 
 impl Authority {
     pub(crate) async fn verify_scim_bearer(&self, auth_header: Option<&str>) -> Result<()> {
-        let scim = self.active_external_auth().scim.clone();
+        let scim = self.with_external_auth(|ext| ext.scim.clone());
         if !scim.enabled {
             return Err(Error::NotFound);
         }
@@ -183,7 +183,7 @@ impl Authority {
             }
         }
         Ok(DirectorySnapshot {
-            scim_enabled: self.active_external_auth().scim.enabled,
+            scim_enabled: self.with_external_auth(|ext| ext.scim.enabled),
             users,
             groups,
             tokens,
@@ -216,11 +216,12 @@ impl Authority {
             created_at,
             revoked: false,
         };
+        let max_tokens = self.with_external_auth(|ext| ext.scim.max_tokens);
         self.create_counted(
             Kind::ScimToken,
             format!("{SCIM_TOKENS}{id}"),
             &record,
-            self.active_external_auth().scim.max_tokens,
+            max_tokens,
         )
         .await?;
         Ok(ScimTokenIssued {

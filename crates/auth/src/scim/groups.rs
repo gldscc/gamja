@@ -76,11 +76,12 @@ impl Authority {
             members: input.members,
             updated_at: crate::now()?,
         };
+        let max_groups = self.with_external_auth(|ext| ext.scim.max_groups);
         self.create_counted(
             Kind::ScimGroup,
             format!("{SCIM_GROUPS}{id}"),
             &record,
-            self.active_external_auth().scim.max_groups,
+            max_groups,
         )
         .await?;
         scim_json(201, &group_to_scim(&record))

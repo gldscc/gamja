@@ -381,7 +381,7 @@ impl Authority {
         let store = self.records.clone();
         let access_owned = access.to_owned();
         let active_rbac = self.active_rbac();
-        let ext_auth = self.active_external_auth();
+        let admin_claim = self.with_external_auth(|ext| ext.admin_claim.clone());
         let has_rbac = active_rbac.is_some();
 
         let Some((record, mapping_policy, inline_policy)) =
@@ -445,7 +445,7 @@ impl Authority {
                             })
                             || crate::external_auth::matches_admin_claim(
                                 &record.owner_identity,
-                                ext_auth.admin_claim.as_ref(),
+                                admin_claim.as_ref(),
                             );
                         if !is_admin_owner && !mapping.matches(&record.owner_identity) {
                             return Ok(());

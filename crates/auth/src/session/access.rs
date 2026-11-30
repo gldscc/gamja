@@ -8,7 +8,7 @@ use model::{Error, Result};
 
 impl Authority {
     pub(crate) async fn require_admin(&self, cookie: &str, csrf: Option<&str>) -> Result<()> {
-        if self.active_rbac().is_some() {
+        if self.has_rbac() {
             if !self.session_access(cookie, csrf).await?.is_admin {
                 return Err(Error::Unauthorized);
             }
@@ -32,13 +32,14 @@ impl Authority {
                 }
             }
             Principal::External { identity, role_arn } => {
-                let ext = self.active_external_auth();
-                if ext.admin_claim.as_ref().is_some_and(|_| {
-                    matches!(role_arn.as_str(), "oidc:admin_claim" | "saml:admin_claim")
-                        && crate::external_auth::matches_admin_claim(
-                            &identity,
-                            ext.admin_claim.as_ref(),
-                        )
+                if self.with_external_auth(|ext| {
+                    ext.admin_claim.as_ref().is_some_and(|_| {
+                        matches!(role_arn.as_str(), "oidc:admin_claim" | "saml:admin_claim")
+                            && crate::external_auth::matches_admin_claim(
+                                &identity,
+                                ext.admin_claim.as_ref(),
+                            )
+                    })
                 }) {
                     return Ok(());
                 }
@@ -72,7 +73,6 @@ impl Authority {
         &self,
         principal: &Principal,
     ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
-        let active_rbac = self.active_rbac();
         match principal {
             Principal::LocalAdmin => {
                 if self.admin_record().await?.is_none_or(|a| a.disabled) {
@@ -85,15 +85,14 @@ impl Authority {
                     role: None,
                     policy: None,
                     rbac: None,
-                    revision: active_rbac.as_ref().map(|p| p.revision().to_owned()),
+                    revision: self.with_rbac(|rbac| rbac.map(|p| p.revision().to_owned())),
                 };
                 let range = self.compute_viewer_range(&access, None, None);
                 Ok((access, None, range))
             }
             Principal::External { identity, role_arn } => {
                 identity.validate()?;
-                let ext = self.active_external_auth();
-                let issuer_ok = match identity.provider {
+                let issuer_ok = self.with_external_auth(|ext| match identity.provider {
                     IdentityProvider::Oidc => ext
                         .oidc
                         .as_ref()
@@ -103,7 +102,7 @@ impl Authority {
                         .as_ref()
                         .is_some_and(|s| s.entity_id == identity.issuer),
                     IdentityProvider::Scim | IdentityProvider::Local => false,
-                };
+                });
                 if !issuer_ok {
                     return Err(Error::Unauthorized);
                 }
@@ -135,21 +134,27 @@ impl Authority {
                             .insert("scim_groups".into(), effective.groups.clone());
                     }
                 }
-                let admin_claim_match =
-                    crate::external_auth::matches_admin_claim(&effective, ext.admin_claim.as_ref());
-                if let Some(policy) = &active_rbac {
-                    let bound = policy.bind(&effective);
-                    let roles = bound.roles().collect::<Vec<_>>().join(", ");
-                    let access = crate::user::Access {
-                        is_admin: bound.allows("admin", "access", "*") || admin_claim_match,
-                        principal: effective.subject.clone(),
-                        upload_owner: effective.principal("web-upload"),
-                        role: Some(roles),
-                        policy: None,
-                        revision: Some(policy.revision().to_owned()),
-                        rbac: Some(bound),
-                    };
-                    let range = self.compute_viewer_range(&access, Some(&effective), scim.as_ref());
+                let admin_claim_match = self.with_external_auth(|ext| {
+                    crate::external_auth::matches_admin_claim(&effective, ext.admin_claim.as_ref())
+                });
+                if let Some((access, range)) = self.with_rbac(|rbac| {
+                    rbac.map(|policy| {
+                        let bound = policy.bind(&effective);
+                        let roles = bound.roles().collect::<Vec<_>>().join(", ");
+                        let access = crate::user::Access {
+                            is_admin: bound.allows("admin", "access", "*") || admin_claim_match,
+                            principal: effective.subject.clone(),
+                            upload_owner: effective.principal("web-upload"),
+                            role: Some(roles),
+                            policy: None,
+                            revision: Some(policy.revision().to_owned()),
+                            rbac: Some(bound),
+                        };
+                        let range =
+                            self.compute_viewer_range(&access, Some(&effective), scim.as_ref());
+                        (access, range)
+                    })
+                }) {
                     return Ok((access, Some(effective), range));
                 }
                 if admin_claim_match
@@ -336,8 +341,8 @@ impl Authority {
         action: &str,
         object: &str,
     ) -> bool {
-        self.active_rbac()
-            .as_ref()
-            .is_none_or(|p| p.bind(identity).allows(resource, action, object))
+        self.with_rbac(|rbac| {
+            rbac.is_none_or(|p| p.bind(identity).allows(resource, action, object))
+        })
     }
 }

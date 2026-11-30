@@ -2,7 +2,7 @@ use super::{IssuerSpec, OidcConfig, WorkloadOidcConfig};
 use crate::{Authority, identity::Identity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, Validation};
-use model::{Error, Result, RwLockExt};
+use model::{Error, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -363,10 +363,7 @@ impl Authority {
 
         let claims = verified_claims.ok_or(Error::Unauthorized)?;
         let mut captured = self
-            .active_rbac()
-            .as_ref()
-            .map(|p| p.capture(&claims.extra))
-            .transpose()?
+            .with_rbac(|rbac| rbac.map(|p| p.capture(&claims.extra)).transpose())?
             .unwrap_or_default();
         if let Some((claim, _)) = &ext.admin_claim
             && !matches!(
@@ -428,9 +425,6 @@ impl Authority {
     }
 
     pub async fn jwks_cache_stats(&self) -> (usize, usize) {
-        let cache = self.oidc_client.keys.read_or_recover();
-        let keys = cache.issuers.values().map(|k| k.entries.len()).sum();
-        let bytes = cache.issuers.values().map(|k| k.bytes).sum();
-        (keys, bytes)
+        self.oidc_client.keys.stats()
     }
 }

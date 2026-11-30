@@ -69,11 +69,12 @@ impl Authority {
         }
         let id = format!("usr_{}", &crate::random(12)?[..12]);
         let record = input_to_user_record(id.clone(), input, crate::now()?)?;
+        let max_users = self.with_external_auth(|ext| ext.scim.max_users);
         self.create_counted(
             Kind::ScimUser,
             format!("{SCIM_USERS}{id}"),
             &record,
-            self.active_external_auth().scim.max_users,
+            max_users,
         )
         .await?;
         let groups = self.load_all_scim_groups().await?;

@@ -51,6 +51,12 @@ impl ExternalAuthState {
 }
 
 impl Authority {
+    /// Borrow the active external auth configuration without incrementing its `Arc` refcount.
+    pub fn with_external_auth<R>(&self, f: impl FnOnce(&ExternalAuthState) -> R) -> R {
+        let guard = self.external_auth.load();
+        f(guard.as_ref())
+    }
+
     /// Return a wait-free clone of the current external auth configuration.
     pub fn active_external_auth(&self) -> Arc<ExternalAuthState> {
         self.external_auth.load_full()
@@ -300,7 +306,7 @@ mod tests {
         let mut cfg = Config::new("http://127.0.0.1:39001")?;
         cfg.allow_insecure_loopback = true;
         let authority = Authority::new(Arc::new(MemoryStore::default()), cfg).await?;
-        assert!(authority.active_rbac().is_none());
+        assert!(!authority.has_rbac());
 
         let stop = Arc::new(AtomicBool::new(false));
         let auth_ref = authority.clone();
@@ -313,16 +319,19 @@ mod tests {
                         let mut seen_ext = 0usize;
                         let mut seen_rbac = 0usize;
                         while !stop_ref.load(Ordering::Acquire) {
-                            let ext = auth_ref.active_external_auth();
-                            if let Some((claim, val)) = &ext.admin_claim {
-                                assert_eq!(claim, "role");
-                                assert!(val.starts_with("gen-"));
-                                seen_ext += 1;
-                            }
-                            if let Some(policy) = auth_ref.active_rbac() {
-                                assert!(!policy.revision().is_empty());
-                                seen_rbac += 1;
-                            }
+                            auth_ref.with_external_auth(|ext| {
+                                if let Some((claim, val)) = &ext.admin_claim {
+                                    assert_eq!(claim, "role");
+                                    assert!(val.starts_with("gen-"));
+                                    seen_ext += 1;
+                                }
+                            });
+                            auth_ref.with_rbac(|rbac| {
+                                if let Some(policy) = rbac {
+                                    assert!(!policy.revision().is_empty());
+                                    seen_rbac += 1;
+                                }
+                            });
                         }
                         assert!(seen_ext > 0 || seen_rbac > 0);
                     });
@@ -349,10 +358,10 @@ mod tests {
         let _ = readers.join();
 
         assert_eq!(
-            authority.active_external_auth().admin_claim,
+            authority.with_external_auth(|ext| ext.admin_claim.clone()),
             Some(("role".to_owned(), "gen-15".to_owned()))
         );
-        assert!(authority.active_rbac().is_some());
+        assert!(authority.has_rbac());
         Ok(())
     }
 }

@@ -113,17 +113,19 @@ impl Authority {
                 {
                     return Err(Error::Unauthorized);
                 }
-                let policy = self.active_rbac().ok_or(Error::Unauthorized)?;
-                let bound = policy.bind(&identity);
-                crate::user::Access {
-                    is_admin: false,
-                    principal: identity.subject.clone(),
-                    upload_owner: identity.principal("web-upload"),
-                    role: None,
-                    policy: None,
-                    rbac: Some(bound),
-                    revision: Some(policy.revision().into()),
-                }
+                self.with_rbac(|rbac| {
+                    let policy = rbac.ok_or(Error::Unauthorized)?;
+                    let bound = policy.bind(&identity);
+                    Ok::<_, Error>(crate::user::Access {
+                        is_admin: false,
+                        principal: identity.subject.clone(),
+                        upload_owner: identity.principal("web-upload"),
+                        role: None,
+                        policy: None,
+                        rbac: Some(bound),
+                        revision: Some(policy.revision().into()),
+                    })
+                })?
             }
         } else {
             let cookie = request_cookie(&request, "gamja_session").ok_or(Error::Unauthorized)?;
@@ -184,7 +186,7 @@ impl Authority {
             }
             let header = header.to_str().map_err(|_| Error::Unauthorized)?;
             let (scheme, token) = header.split_once(' ').ok_or(Error::Unauthorized)?;
-            if !scheme.eq_ignore_ascii_case("bearer") || self.active_rbac().is_none() {
+            if !scheme.eq_ignore_ascii_case("bearer") || !self.has_rbac() {
                 return Err(Error::Unauthorized);
             }
             let (identity, expires) = self.verify_external(token, None).await?;

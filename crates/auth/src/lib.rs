@@ -23,7 +23,7 @@ pub mod webdav;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -52,6 +52,32 @@ pub use session::{ConsoleSession, LoginStart};
 pub use sigv4::{SigV4Credentials, SigV4Error, SigV4Request, SigV4Verifier};
 pub use sts::{SigningCredential, TemporaryCredentials};
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
+
+const ATTEMPT_SHARDS: usize = 16;
+const TOTAL_ATTEMPTS_CAPACITY: usize = 1024;
+
+pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    match ip {
+        IpAddr::V4(v4) => {
+            hash ^= 4;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            for byte in v4.octets() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        IpAddr::V6(v6) => {
+            hash ^= 6;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            for byte in v6.octets() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    ((hash ^ (hash >> 16)) as usize) & (ATTEMPT_SHARDS - 1)
+}
 
 pub struct Config {
     pub rbac: Option<Arc<rbac::Policy>>,
@@ -187,7 +213,7 @@ pub struct Authority {
     pub(crate) master: Zeroizing<[u8; 32]>,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
-    pub(crate) attempts: Mutex<cache::Attempts>,
+    pub(crate) attempts: [CachePadded<Mutex<cache::Attempts>>; ATTEMPT_SHARDS],
     pub(crate) oidc_client: oidc::Client,
     pub(crate) http_slots: Arc<Semaphore>,
     pub(crate) state_slots: Arc<Semaphore>,
@@ -223,7 +249,11 @@ impl Authority {
             master: Zeroizing::new(master),
             requests: Arc::new(Semaphore::new(8)),
             argon: Arc::new(Semaphore::new(1)),
-            attempts: Mutex::new(cache::Attempts::new()),
+            attempts: std::array::from_fn(|_| {
+                CachePadded::new(Mutex::new(cache::Attempts::with_capacity(
+                    TOTAL_ATTEMPTS_CAPACITY / ATTEMPT_SHARDS,
+                )))
+            }),
             oidc_client,
             http_slots: Arc::new(Semaphore::new(8)),
             state_slots: Arc::new(Semaphore::new(8)),
@@ -319,6 +349,22 @@ impl Authority {
         .await
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
+    pub(crate) fn check_login_attempt(&self, ip: IpAddr) -> Result<()> {
+        self.attempts[attempt_shard_index(ip)]
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("login limiter poisoned".into()))?
+            .check(ip)
+    }
+
+    pub(crate) fn has_rbac(&self) -> bool {
+        self.rbac_runtime.load().is_some()
+    }
+
+    pub(crate) fn with_rbac<R>(&self, f: impl FnOnce(Option<&Arc<rbac::Policy>>) -> R) -> R {
+        let guard = self.rbac_runtime.load();
+        f(guard.as_ref())
+    }
+
     pub(crate) fn active_rbac(&self) -> Option<Arc<rbac::Policy>> {
         self.rbac_runtime.load_full()
     }
@@ -399,8 +445,8 @@ impl Authority {
     pub async fn status(&self) -> Result<Status> {
         let _permit = self.enter()?;
         let admin = self.admin_record().await?;
-        let rbac = self.active_rbac();
-        let ext = self.active_external_auth();
+        let rbac = self.rbac_runtime.load();
+        let ext = self.external_auth.load();
         Ok(Status {
             oidc_configured: ext.oidc.is_some(),
             oidc_issuer: ext.oidc.as_ref().map(|o| o.issuer.clone()),
@@ -409,8 +455,10 @@ impl Authority {
             saml_entity_id: ext.saml.as_ref().map(|s| s.entity_id.clone()),
             scim_configured: ext.scim.enabled,
             rbac_configured: rbac.is_some(),
-            rbac_scopes: rbac.as_ref().map_or_else(Vec::new, |p| p.scopes().to_vec()),
-            rbac_revision: rbac.as_ref().map(|p| p.revision().to_owned()),
+            rbac_scopes: rbac
+                .as_deref()
+                .map_or_else(Vec::new, |p| p.scopes().to_vec()),
+            rbac_revision: rbac.as_deref().map(|p| p.revision().to_owned()),
             local_admin_initialized: admin.is_some(),
             local_admin_disabled: admin.is_some_and(|a| a.disabled),
         })
@@ -475,4 +523,67 @@ pub(crate) fn secure_url(url: &url::Url, allow_loopback: bool) -> bool {
             && url.host_str().is_some_and(|host| {
                 host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
             }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sharded_attempts_rate_limit_padding_and_isolation() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<Mutex<cache::Attempts>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(
+            std::mem::size_of::<CachePadded<Mutex<cache::Attempts>>>() >= model::CACHE_LINE_ALIGN
+        );
+
+        let shards: [CachePadded<Mutex<cache::Attempts>>; ATTEMPT_SHARDS] =
+            std::array::from_fn(|_| {
+                CachePadded::new(Mutex::new(cache::Attempts::with_capacity(
+                    TOTAL_ATTEMPTS_CAPACITY / ATTEMPT_SHARDS,
+                )))
+            });
+
+        let mut seen_shards = HashSet::new();
+        for host in 1..=64u8 {
+            let ip: IpAddr = format!("10.0.0.{host}").parse().unwrap();
+            seen_shards.insert(attempt_shard_index(ip));
+        }
+        assert!(seen_shards.len() >= 10);
+
+        let ip_a: IpAddr = "192.0.2.10".parse().unwrap();
+        let ip_b: IpAddr = "198.51.100.20".parse().unwrap();
+        for _ in 0..5 {
+            shards[attempt_shard_index(ip_a)]
+                .lock()
+                .unwrap()
+                .check(ip_a)
+                .unwrap();
+        }
+        assert!(matches!(
+            shards[attempt_shard_index(ip_a)]
+                .lock()
+                .unwrap()
+                .check(ip_a),
+            Err(Error::ResourceExhausted(_))
+        ));
+        // Distinct IP keeps full allowance even across shards.
+        for _ in 0..5 {
+            shards[attempt_shard_index(ip_b)]
+                .lock()
+                .unwrap()
+                .check(ip_b)
+                .unwrap();
+        }
+        assert!(matches!(
+            shards[attempt_shard_index(ip_b)]
+                .lock()
+                .unwrap()
+                .check(ip_b),
+            Err(Error::ResourceExhausted(_))
+        ));
+    }
 }

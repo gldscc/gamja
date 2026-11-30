@@ -103,10 +103,7 @@ impl Authority {
         password: Zeroizing<String>,
     ) -> Result<crate::ConsoleSession> {
         let _permit = self.enter()?;
-        self.attempts
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("login limiter poisoned".into()))?
-            .check(ip)?;
+        self.check_login_attempt(ip)?;
         let admin = self.admin_record().await?.ok_or(Error::Unauthorized)?;
         if username != "admin" || admin.disabled {
             return Err(Error::Unauthorized);
