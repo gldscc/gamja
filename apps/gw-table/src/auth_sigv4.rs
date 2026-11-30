@@ -5,8 +5,8 @@
 mod iam_policy;
 
 pub use auth::sigv4::{SigV4Credentials, SigV4Request, sha256_hex};
+use contracts::iam_policy::GlobMatcher;
 pub use iam_policy::IamPolicy;
-use iam_policy::glob_match;
 
 use crate::{
     config::StaticTableCredential,
@@ -34,7 +34,7 @@ pub struct AuthIdentity {
 struct StaticEntry {
     access_key: String,
     secret_key: String,
-    tables: Vec<String>,
+    tables: Vec<GlobMatcher>,
     read: bool,
     write: bool,
     policy: Option<IamPolicy>,
@@ -72,7 +72,11 @@ impl SigV4Verifier {
                 StaticEntry {
                     access_key: c.access_key.clone(),
                     secret_key: c.secret_key.clone(),
-                    tables: c.tables.clone(),
+                    tables: c
+                        .tables
+                        .iter()
+                        .map(|pat| GlobMatcher::compile(pat))
+                        .collect(),
                     read: c.read,
                     write: c.write,
                     policy,
@@ -231,7 +235,10 @@ impl SigV4Verifier {
         }
         if let Some(table) = table_name
             && !entry.tables.is_empty()
-            && !entry.tables.iter().any(|pat| glob_match(pat, table))
+            && !entry
+                .tables
+                .iter()
+                .any(|matcher| matcher.matches::<false>(table))
         {
             return Err(DynamoError::access_denied(format!(
                 "credential lacks access to table '{table}'"

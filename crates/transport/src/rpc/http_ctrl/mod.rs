@@ -1,29 +1,16 @@
 //! Async/Sync `hyper` + `tokio-rustls` HTTP/1.1 mTLS client for `:7443` `gamja-controller`.
 
+mod pool;
+mod wire;
+
 use super::block_on_rpc;
 use crate::bootstrap::parse_https_origin;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::{
-    Method, Request,
-    body::{Body as _, SizeHint},
-    client::conn::http1,
-    header::CONTENT_LENGTH,
-};
-use hyper_util::rt::TokioIo;
-use model::{Error, MutexExt, Result};
-use rustls::pki_types::ServerName;
-use std::{
-    collections::BTreeMap,
-    error::Error as StdError,
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-
-const MAX_IDLE_PER_ORIGIN: usize = 4;
+use hyper::Method;
+use model::{Error, Result};
+use pool::CtrlConnectionPool;
+use std::{sync::Arc, time::Duration};
+use wire::{build_http_request, is_stale_connection_error, read_bounded_response};
 
 /// Bounded HTTP/1.1 response from `:7443` `gamja-controller`.
 pub(crate) struct HttpCtrlResponse {
@@ -32,20 +19,16 @@ pub(crate) struct HttpCtrlResponse {
     pub body: Vec<u8>,
 }
 
-type CtrlPool = BTreeMap<String, Vec<http1::SendRequest<Full<Bytes>>>>;
-
 /// Thread-safe `:7443` HTTPS mTLS client backed by `hyper` 1.x + `tokio-rustls`.
 #[derive(Clone)]
 pub(crate) struct HttpCtrlClient {
-    connector: TlsConnector,
-    pool: Arc<Mutex<CtrlPool>>,
+    pool: CtrlConnectionPool,
 }
 
 impl HttpCtrlClient {
     pub(crate) fn new(tls_config: Arc<rustls::ClientConfig>) -> Self {
         Self {
-            connector: TlsConnector::from(tls_config),
-            pool: Arc::new(Mutex::new(BTreeMap::new())),
+            pool: CtrlConnectionPool::new(tls_config),
         }
     }
 
@@ -112,14 +95,14 @@ impl HttpCtrlClient {
     ) -> Result<HttpCtrlResponse> {
         let (host, port, authority) = parse_https_origin(origin)?;
         let body = Bytes::from(body);
-        let (mut sender, reused) = self.checkout_or_connect(origin, &host, port).await?;
+        let (mut sender, reused) = self.pool.checkout_or_connect(origin, &host, port).await?;
 
         let req = build_http_request(&method, path, &authority, body.clone())?;
         let resp = match sender.send_request(req).await {
             Ok(resp) => resp,
             Err(err) if reused && is_stale_connection_error(&err) => {
                 drop(sender);
-                sender = self.connect_fresh(origin, &host, port).await?;
+                sender = self.pool.connect_fresh(origin, &host, port).await?;
                 let retry_req = build_http_request(&method, path, &authority, body)?;
                 sender.send_request(retry_req).await.map_err(|_| {
                     Error::OutcomeUnknown(format!("controller transport error reaching {origin}"))
@@ -132,179 +115,14 @@ impl HttpCtrlClient {
             }
         };
 
-        let status = resp.status().as_u16();
-        let leader_hint = resp
-            .headers()
-            .get("x-gamja-leader")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let content_length = resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok());
-
-        let mut incoming = resp.into_body();
-        let initial_cap =
-            bounded_reply_capacity(content_length, &incoming.size_hint(), max_reply_bytes);
-        let mut out = Vec::with_capacity(initial_cap);
-        while let Some(frame) = incoming.frame().await {
-            let frame =
-                frame.map_err(|_| Error::OutcomeUnknown("controller reply interrupted".into()))?;
-            if let Ok(data) = frame.into_data() {
-                if out.len().saturating_add(data.len()) > max_reply_bytes {
-                    return Err(Error::Corruption("controller reply exceeds limit".into()));
-                }
-                out.extend_from_slice(&data);
-            }
-        }
+        let reply = read_bounded_response(resp, max_reply_bytes).await?;
 
         if sender.ready().await.is_ok() {
-            self.checkin(origin, sender);
+            self.pool.checkin(origin, sender);
         }
 
-        Ok(HttpCtrlResponse {
-            status,
-            leader_hint,
-            body: out,
-        })
+        Ok(reply)
     }
-
-    async fn checkout_or_connect(
-        &self,
-        origin: &str,
-        host: &str,
-        port: u16,
-    ) -> Result<(http1::SendRequest<Full<Bytes>>, bool)> {
-        while let Some(mut sender) = self.pop_idle(origin) {
-            if !sender.is_closed() && sender.ready().await.is_ok() {
-                return Ok((sender, true));
-            }
-        }
-        let sender = self.connect_fresh(origin, host, port).await?;
-        Ok((sender, false))
-    }
-
-    async fn connect_fresh(
-        &self,
-        origin: &str,
-        host: &str,
-        port: u16,
-    ) -> Result<http1::SendRequest<Full<Bytes>>> {
-        let tcp = connect_tcp_async(origin, host, port).await?;
-        let _ = tcp.set_nodelay(true);
-
-        let server_name: ServerName<'static> = if let Ok(ip) = host.parse::<IpAddr>() {
-            ServerName::IpAddress(ip.into())
-        } else {
-            ServerName::try_from(host.to_owned())
-                .map_err(|_| Error::InvalidArgument("invalid controller TLS server name"))?
-        };
-        let tls_stream = self
-            .connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|_| {
-                Error::OutcomeUnknown(format!("controller mTLS handshake failed at {origin}"))
-            })?;
-
-        let (mut sender, conn) =
-            http1::handshake(TokioIo::new(tls_stream))
-                .await
-                .map_err(|_| {
-                    Error::OutcomeUnknown(format!("controller HTTP handshake failed at {origin}"))
-                })?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender.ready().await.map_err(|_| {
-            Error::OutcomeUnknown(format!("controller connection closed at {origin}"))
-        })?;
-        Ok(sender)
-    }
-
-    fn pop_idle(&self, origin: &str) -> Option<http1::SendRequest<Full<Bytes>>> {
-        let mut guard = self.pool.lock_or_recover();
-        guard.get_mut(origin).and_then(Vec::pop)
-    }
-
-    fn checkin(&self, origin: &str, sender: http1::SendRequest<Full<Bytes>>) {
-        let mut guard = self.pool.lock_or_recover();
-        let entry = guard.entry(origin.to_owned()).or_default();
-        if entry.len() < MAX_IDLE_PER_ORIGIN {
-            entry.push(sender);
-        }
-    }
-}
-
-fn build_http_request(
-    method: &Method,
-    path: &str,
-    authority: &str,
-    body: Bytes,
-) -> Result<Request<Full<Bytes>>> {
-    let mut builder = Request::builder()
-        .method(method.clone())
-        .uri(path)
-        .header("host", authority)
-        .header("content-type", "application/json");
-    if *method == Method::POST {
-        builder = builder.header(CONTENT_LENGTH, body.len().to_string());
-    }
-    builder
-        .body(Full::new(body))
-        .map_err(|_| Error::InvalidArgument("invalid controller HTTP request"))
-}
-
-fn is_stale_connection_error(err: &hyper::Error) -> bool {
-    err.is_closed() || err.is_incomplete_message() || err.is_canceled() || has_io_error(err)
-}
-
-fn has_io_error(err: &(dyn StdError + 'static)) -> bool {
-    let mut cur = err.source();
-    while let Some(source) = cur {
-        if source.is::<std::io::Error>() {
-            return true;
-        }
-        cur = source.source();
-    }
-    false
-}
-
-fn bounded_reply_capacity(
-    content_length: Option<usize>,
-    size_hint: &SizeHint,
-    max_reply_bytes: usize,
-) -> usize {
-    let hinted = content_length
-        .or_else(|| size_hint.exact().and_then(|n| usize::try_from(n).ok()))
-        .or_else(|| usize::try_from(size_hint.lower()).ok().filter(|&n| n > 0))
-        .unwrap_or(0);
-    hinted.min(max_reply_bytes)
-}
-
-async fn connect_tcp_async(origin: &str, host: &str, port: u16) -> Result<TcpStream> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return TcpStream::connect(SocketAddr::new(ip, port))
-            .await
-            .map_err(|_| Error::OutcomeUnknown(format!("controller unreachable at {origin}")));
-    }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| Error::InvalidArgument("cannot resolve target address"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(Error::InvalidArgument("target address resolved to no IPs"));
-    }
-    for addr in addrs {
-        if let Ok(tcp) = TcpStream::connect(addr).await {
-            return Ok(tcp);
-        }
-    }
-    Err(Error::OutcomeUnknown(format!(
-        "controller unreachable at {origin}"
-    )))
 }
 
 #[cfg(test)]
@@ -312,11 +130,22 @@ async fn connect_tcp_async(origin: &str, host: &str, port: u16) -> Result<TcpStr
 mod tests {
     use super::*;
     use crate::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, unix_now_secs};
-    use hyper::{Response, service::service_fn};
-    use std::net::Ipv4Addr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, body::SizeHint, header::CONTENT_LENGTH, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use model::MutexExt;
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use wire::bounded_reply_capacity;
 
     fn test_mtls_materials() -> Result<(tokio_rustls::TlsAcceptor, Arc<rustls::ClientConfig>)> {
         let now = unix_now_secs();

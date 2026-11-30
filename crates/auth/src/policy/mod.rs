@@ -1,6 +1,7 @@
 //! Resource policies and external-claim mappings, not a local users/groups/roles directory.
 use crate::identity::Identity;
-use model::{Error, Result, pattern::glob_match};
+use contracts::iam_policy::{CompiledIamPolicy, PolicyLimits, PolicyScope};
+use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,127 +60,22 @@ pub(crate) fn valid_role(role: &str) -> bool {
         && !role.chars().any(char::is_whitespace)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "PascalCase")]
-struct Document {
-    #[serde(default)]
-    version: Option<String>,
-    statement: OneOrMore<Statement>,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OneOrMore<T> {
-    One(T),
-    Many(Vec<T>),
-}
-impl<T> OneOrMore<T> {
-    fn slice(&self) -> &[T] {
-        match self {
-            Self::One(v) => std::slice::from_ref(v),
-            Self::Many(v) => v,
-        }
-    }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "PascalCase")]
-struct Statement {
-    #[serde(default)]
-    sid: Option<String>,
-    effect: Effect,
-    action: OneOrMore<String>,
-    resource: OneOrMore<String>,
-}
-#[derive(Deserialize, PartialEq)]
-enum Effect {
-    Allow,
-    Deny,
-}
-pub struct Policy {
-    statements: Vec<Statement>,
-}
+#[derive(Clone, Debug)]
+pub struct Policy(CompiledIamPolicy);
+
 impl Policy {
     pub fn parse(json: &str) -> Result<Self> {
-        if json.len() > 16 * 1024 {
-            return Err(Error::InvalidArgument("permission policy exceeds16KiB"));
-        }
-        let doc: Document = serde_json::from_str(json)
-            .map_err(|_| Error::InvalidArgument("invalid or unsupported policy"))?;
-        if doc.version.as_deref().is_some_and(|v| v != "2012-10-17") {
-            return Err(Error::InvalidArgument("unsupported policy version"));
-        }
-        let statements = match doc.statement {
-            OneOrMore::One(v) => vec![v],
-            OneOrMore::Many(v) => v,
-        };
-        if statements.is_empty() || statements.len() > 64 {
-            return Err(Error::InvalidArgument("invalid policy statement count"));
-        }
-        for s in &statements {
-            if s.sid.as_ref().is_some_and(|v| v.len() > 128)
-                || s.action.slice().is_empty()
-                || s.action.slice().len() > 64
-                || s.action
-                    .slice()
-                    .iter()
-                    .any(|a| a.is_empty() || a.len() > 128 || (!a.starts_with("s3:") && a != "*"))
-                || s.resource.slice().is_empty()
-                || s.resource.slice().len() > 64
-                || s.resource
-                    .slice()
-                    .iter()
-                    .any(|r| r.len() > 2048 || (!r.starts_with("arn:aws:s3:::") && r != "*"))
-            {
-                return Err(Error::InvalidArgument("invalid policy action/resource"));
-            }
-        }
-        Ok(Self { statements })
+        CompiledIamPolicy::from_json(json, PolicyLimits::AUTH, PolicyScope::S3).map(Self)
     }
+
     pub fn allows(&self, action: &str, resource: &str) -> bool {
-        let mut allow = false;
-        for s in &self.statements {
-            if s.action
-                .slice()
-                .iter()
-                .any(|a| glob_match(&a.to_ascii_lowercase(), &action.to_ascii_lowercase()))
-                && s.resource.slice().iter().any(|r| glob_match(r, resource))
-            {
-                if s.effect == Effect::Deny {
-                    return false;
-                }
-                allow = true;
-            }
-        }
-        allow
+        self.0.allows(action, resource)
     }
-    pub(crate) fn has_deny(&self) -> bool {
-        self.statements.iter().any(|s| s.effect == Effect::Deny)
-    }
+
     /// True only when the policy has no Deny statements and explicitly allows `s3:GetObject`
     /// across every object in `bucket` (never treating `?` wildcards as whole-bucket coverage).
     pub(crate) fn covers_bucket_objects(&self, bucket: &str) -> bool {
-        if self.has_deny() {
-            return false;
-        }
-        let bucket_prefix = format!("{bucket}/");
-        self.statements.iter().any(|s| {
-            s.effect == Effect::Allow
-                && s.action
-                    .slice()
-                    .iter()
-                    .any(|a| glob_match(&a.to_ascii_lowercase(), "s3:getobject"))
-                && s.resource.slice().iter().any(|r| {
-                    if !r.is_empty() && r.bytes().all(|b| b == b'*') {
-                        return true;
-                    }
-                    let Some(tail) = r.strip_prefix("arn:aws:s3:::") else {
-                        return false;
-                    };
-                    (!tail.is_empty() && tail.bytes().all(|b| b == b'*'))
-                        || tail
-                            .strip_prefix(&bucket_prefix)
-                            .is_some_and(|rem| !rem.is_empty() && rem.bytes().all(|b| b == b'*'))
-                })
-        })
+        self.0.covers_s3_bucket_objects(bucket)
     }
 }
 
