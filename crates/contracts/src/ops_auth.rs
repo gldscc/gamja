@@ -3,7 +3,48 @@
 
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::HashSet, fmt};
+
+/// Maximum number of configured Workload OIDC / JWT federated issuers.
+pub const MAX_WORKLOAD_OIDC_ISSUERS: usize = 16;
+
+const MAX_WORKLOAD_OIDC_AUDIENCES: usize = 16;
+const MAX_WORKLOAD_OIDC_ALGORITHMS: usize = 8;
+
+/// Federated Workload OIDC / JWT issuer configuration for STS `AssumeRoleWithWebIdentity`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadOidcIssuerConfig {
+    pub name: String,
+    pub issuer_url: String,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    #[serde(default)]
+    pub allowed_algorithms: Vec<String>,
+    #[serde(default)]
+    pub jwks_uri_override: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl WorkloadOidcIssuerConfig {
+    /// Return a trimmed copy with blank `jwks_uri_override` collapsed to `None`.
+    pub fn normalized(&self) -> Self {
+        Self {
+            name: self.name.trim().to_owned(),
+            issuer_url: self.issuer_url.trim().to_owned(),
+            audiences: self.audiences.iter().map(|a| a.trim().to_owned()).collect(),
+            allowed_algorithms: self.allowed_algorithms.clone(),
+            jwks_uri_override: self
+                .jwks_uri_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            enabled: self.enabled,
+        }
+    }
+}
 
 /// Supported OIDC provider presets for console configuration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -94,6 +135,8 @@ pub struct ExternalAuthConfig {
     #[serde(default)]
     pub scim: ScimExternalAuthConfig,
     #[serde(default)]
+    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
+    #[serde(default)]
     pub updated_at_ms: u64,
 }
 
@@ -178,6 +221,8 @@ pub struct ExternalAuthUpsertReq {
     pub saml: SamlExternalAuthUpsertReq,
     #[serde(default)]
     pub scim: ScimExternalAuthUpsertReq,
+    #[serde(default)]
+    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
 }
 
 impl ExternalAuthUpsertReq {
@@ -234,8 +279,105 @@ impl ExternalAuthUpsertReq {
                 ));
             }
         }
+        validate_workload_oidc_issuers(&self.workload_oidc_issuers)?;
         Ok(())
     }
+}
+
+fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Result<()> {
+    if issuers.len() > MAX_WORKLOAD_OIDC_ISSUERS {
+        return Err(Error::InvalidArgument(
+            "workload_oidc_issuers exceeds maximum count",
+        ));
+    }
+    let mut seen_names = HashSet::with_capacity(issuers.len());
+    let mut seen_urls = HashSet::with_capacity(issuers.len());
+    for issuer in issuers {
+        let trimmed_name = issuer.name.trim();
+        if trimmed_name.is_empty()
+            || trimmed_name.len() > 64
+            || issuer.name.len() > 128
+            || issuer.name.chars().any(char::is_control)
+        {
+            return Err(Error::InvalidArgument("invalid workload OIDC issuer name"));
+        }
+        if !seen_names.insert(trimmed_name.to_lowercase()) {
+            return Err(Error::InvalidArgument(
+                "duplicate workload OIDC issuer name",
+            ));
+        }
+
+        validate_workload_http_url(&issuer.issuer_url, true, "invalid workload OIDC issuer_url")?;
+        if !seen_urls.insert(issuer.issuer_url.trim()) {
+            return Err(Error::InvalidArgument("duplicate workload OIDC issuer_url"));
+        }
+
+        if issuer.audiences.len() > MAX_WORKLOAD_OIDC_AUDIENCES
+            || (issuer.enabled && issuer.audiences.is_empty())
+        {
+            return Err(Error::InvalidArgument(
+                "invalid workload OIDC issuer audiences",
+            ));
+        }
+        for aud in &issuer.audiences {
+            let trimmed_aud = aud.trim();
+            if trimmed_aud.is_empty()
+                || trimmed_aud.len() > 256
+                || aud.len() > 512
+                || aud.chars().any(char::is_control)
+            {
+                return Err(Error::InvalidArgument("invalid workload OIDC audience"));
+            }
+        }
+
+        if issuer.allowed_algorithms.len() > MAX_WORKLOAD_OIDC_ALGORITHMS {
+            return Err(Error::InvalidArgument(
+                "workload OIDC allowed_algorithms exceeds maximum count",
+            ));
+        }
+        for alg in &issuer.allowed_algorithms {
+            if !matches!(
+                alg.as_str(),
+                "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "EdDSA"
+            ) {
+                return Err(Error::InvalidArgument(
+                    "unsupported workload OIDC allowed algorithm",
+                ));
+            }
+        }
+
+        if let Some(jwks) = &issuer.jwks_uri_override {
+            validate_workload_http_url(jwks, false, "invalid workload OIDC jwks_uri_override")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_workload_http_url(raw: &str, required: bool, label: &'static str) -> Result<()> {
+    if raw.chars().any(char::is_control) {
+        return Err(Error::InvalidArgument(label));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if required {
+            Err(Error::InvalidArgument(label))
+        } else {
+            Ok(())
+        };
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
+        return Err(Error::InvalidArgument(label));
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or(Error::InvalidArgument(label))?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.starts_with(':') || authority.ends_with('@') {
+        return Err(Error::InvalidArgument(label));
+    }
+    Ok(())
 }
 
 fn validate_http_url_opt(raw: &str, required: bool, label: &'static str) -> Result<()> {
@@ -325,5 +467,165 @@ mod tests {
         assert!(req.validate().is_err());
         req.saml.idp_metadata_url = Some("https://idp.example.com/saml/metadata".into());
         assert!(req.validate().is_ok());
+    }
+
+    fn sample_workload_issuer(idx: usize) -> WorkloadOidcIssuerConfig {
+        WorkloadOidcIssuerConfig {
+            name: format!("issuer-{idx}"),
+            issuer_url: format!("https://issuer-{idx}.example.com"),
+            audiences: vec!["sts.gamja.internal".into()],
+            allowed_algorithms: vec!["RS256".into(), "EdDSA".into()],
+            jwks_uri_override: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn external_auth_legacy_json_backwards_compatible() {
+        let legacy_cfg_json = r#"{
+            "oidc": {"enabled": false},
+            "saml": {"enabled": false},
+            "scim": {"enabled": false},
+            "updated_at_ms": 42
+        }"#;
+        let cfg: ExternalAuthConfig = serde_json::from_str(legacy_cfg_json).unwrap();
+        assert!(cfg.workload_oidc_issuers.is_empty());
+        assert_eq!(cfg.updated_at_ms, 42);
+
+        let legacy_req_json = r#"{
+            "oidc": {"enabled": false},
+            "saml": {"enabled": false},
+            "scim": {"enabled": false}
+        }"#;
+        let req: ExternalAuthUpsertReq = serde_json::from_str(legacy_req_json).unwrap();
+        assert!(req.workload_oidc_issuers.is_empty());
+        assert!(req.validate().is_ok());
+    }
+
+    #[test]
+    fn workload_oidc_issuer_validation_enforces_limits_uniqueness_and_formats() {
+        let mut req = ExternalAuthUpsertReq {
+            workload_oidc_issuers: (0..MAX_WORKLOAD_OIDC_ISSUERS)
+                .map(sample_workload_issuer)
+                .collect(),
+            ..Default::default()
+        };
+        assert!(req.validate().is_ok());
+
+        req.workload_oidc_issuers
+            .push(sample_workload_issuer(MAX_WORKLOAD_OIDC_ISSUERS));
+        assert!(req.validate().is_err());
+
+        // Duplicate name (case-insensitive / trimmed) rejected.
+        let mut dup_name = ExternalAuthUpsertReq::default();
+        dup_name
+            .workload_oidc_issuers
+            .push(sample_workload_issuer(0));
+        let mut second = sample_workload_issuer(1);
+        second.name = "  ISSUER-0 ".into();
+        dup_name.workload_oidc_issuers.push(second);
+        assert!(dup_name.validate().is_err());
+
+        // Duplicate issuer_url (trimmed) rejected.
+        let mut dup_url = ExternalAuthUpsertReq::default();
+        dup_url
+            .workload_oidc_issuers
+            .push(sample_workload_issuer(0));
+        let mut second_url = sample_workload_issuer(1);
+        second_url.issuer_url = " https://issuer-0.example.com ".into();
+        dup_url.workload_oidc_issuers.push(second_url);
+        assert!(dup_url.validate().is_err());
+
+        // Invalid URLs rejected.
+        for bad_url in [
+            "",
+            "   ",
+            "ftp://issuer.example.com",
+            "https://",
+            "https://bad host.example.com",
+            "https://issuer.example.com/\npath",
+        ] {
+            let mut bad_req = ExternalAuthUpsertReq::default();
+            let mut item = sample_workload_issuer(0);
+            item.issuer_url = bad_url.into();
+            bad_req.workload_oidc_issuers.push(item);
+            assert!(
+                bad_req.validate().is_err(),
+                "expected issuer_url {bad_url:?} to fail"
+            );
+        }
+
+        // Control characters in name or audience rejected.
+        let mut ctrl_name = ExternalAuthUpsertReq::default();
+        let mut item = sample_workload_issuer(0);
+        item.name = "k8s\0sa".into();
+        ctrl_name.workload_oidc_issuers.push(item);
+        assert!(ctrl_name.validate().is_err());
+
+        let mut long_name = ExternalAuthUpsertReq::default();
+        let mut item = sample_workload_issuer(0);
+        item.name = "a".repeat(65);
+        long_name.workload_oidc_issuers.push(item);
+        assert!(long_name.validate().is_err());
+
+        // Unsupported algorithms rejected; all 6 supported algorithms accepted.
+        let mut all_algs = ExternalAuthUpsertReq::default();
+        let mut item = sample_workload_issuer(0);
+        item.allowed_algorithms = vec![
+            "RS256".into(),
+            "RS384".into(),
+            "RS512".into(),
+            "ES256".into(),
+            "ES384".into(),
+            "EdDSA".into(),
+        ];
+        all_algs.workload_oidc_issuers.push(item);
+        assert!(all_algs.validate().is_ok());
+
+        for bad_alg in ["HS256", "none", "rs256", "PS256"] {
+            let mut bad = ExternalAuthUpsertReq::default();
+            let mut item = sample_workload_issuer(0);
+            item.allowed_algorithms = vec![bad_alg.into()];
+            bad.workload_oidc_issuers.push(item);
+            assert!(bad.validate().is_err());
+        }
+
+        // Empty audiences rejected when enabled=true, allowed when enabled=false.
+        let mut empty_aud_enabled = ExternalAuthUpsertReq::default();
+        let mut item = sample_workload_issuer(0);
+        item.audiences.clear();
+        item.enabled = true;
+        empty_aud_enabled.workload_oidc_issuers.push(item);
+        assert!(empty_aud_enabled.validate().is_err());
+
+        let mut empty_aud_disabled = ExternalAuthUpsertReq::default();
+        let mut item = sample_workload_issuer(0);
+        item.audiences.clear();
+        item.enabled = false;
+        empty_aud_disabled.workload_oidc_issuers.push(item);
+        assert!(empty_aud_disabled.validate().is_ok());
+
+        // Disabled issuer still validates invalid audience entry.
+        let mut bad_aud_disabled = ExternalAuthUpsertReq::default();
+        let mut item = sample_workload_issuer(0);
+        item.enabled = false;
+        item.audiences = vec!["aud\tbad".into()];
+        bad_aud_disabled.workload_oidc_issuers.push(item);
+        assert!(bad_aud_disabled.validate().is_err());
+
+        // jwks_uri_override allows None or blank Some(""), validates non-blank URL.
+        let mut jwks_req = ExternalAuthUpsertReq::default();
+        let mut item = sample_workload_issuer(0);
+        item.jwks_uri_override = Some("   ".into());
+        assert_eq!(item.normalized().jwks_uri_override, None);
+        jwks_req.workload_oidc_issuers.push(item);
+        assert!(jwks_req.validate().is_ok());
+
+        jwks_req.workload_oidc_issuers[0].jwks_uri_override =
+            Some("https://keys.example.com/.well-known/jwks.json".into());
+        assert!(jwks_req.validate().is_ok());
+
+        jwks_req.workload_oidc_issuers[0].jwks_uri_override = Some("not-a-url".into());
+        assert!(jwks_req.validate().is_err());
     }
 }

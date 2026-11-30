@@ -4525,6 +4525,7 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
                             admin_claim: up.oidc.admin_claim.clone(),
                             admin_value: up.oidc.admin_value.clone(),
                         },
+                        workload_oidc_issuers: Vec::new(),
                         updated_at_ms: 1_700_000_000_000,
                         ..Default::default()
                     };
