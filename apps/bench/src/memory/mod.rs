@@ -1,4 +1,5 @@
 //! RSS measurements include this benchmark's verifier, capped samples and sampler overhead.
+#[cfg(target_os = "macos")]
 use model::MutexExt;
 use serde::Serialize;
 use std::{
