@@ -44,7 +44,7 @@ use contracts::table::{
     TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
     VectorQueryResp, VectorSearchPort, decode_table_schema, encode_table_schema,
 };
-use model::{CachePadded, Error, Result};
+use model::{CachePadded, Error, Result, ShardedCounter};
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::{
     collections::BTreeMap,
@@ -62,9 +62,9 @@ pub use bridge::{
 
 #[derive(Default)]
 pub(crate) struct AtomicTableOps {
-    pub read_ops: AtomicU64,
-    pub write_ops: AtomicU64,
-    pub vector_queries: AtomicU64,
+    pub read_ops: ShardedCounter,
+    pub write_ops: ShardedCounter,
+    pub vector_queries: ShardedCounter,
 }
 
 pub(crate) type SpfreshIndexCache =
@@ -583,21 +583,15 @@ impl TableEngine {
     }
 
     pub(crate) fn record_read(&self, table_id: TableId) {
-        self.ops_counter(table_id)
-            .read_ops
-            .fetch_add(1, Ordering::Relaxed);
+        self.ops_counter(table_id).read_ops.inc();
     }
 
     pub(crate) fn record_write(&self, table_id: TableId) {
-        self.ops_counter(table_id)
-            .write_ops
-            .fetch_add(1, Ordering::Relaxed);
+        self.ops_counter(table_id).write_ops.inc();
     }
 
     pub(crate) fn record_vector_query(&self, table_id: TableId) {
-        self.ops_counter(table_id)
-            .vector_queries
-            .fetch_add(1, Ordering::Relaxed);
+        self.ops_counter(table_id).vector_queries.inc();
     }
 
     pub(crate) fn spfresh_gen_state(
@@ -699,9 +693,9 @@ impl TablePort for TableEngine {
             table_id,
             item_count: counters.item_count,
             total_bytes: counters.total_bytes,
-            read_ops_total: ops.read_ops.load(Ordering::Relaxed),
-            write_ops_total: ops.write_ops.load(Ordering::Relaxed),
-            vector_queries_total: ops.vector_queries.load(Ordering::Relaxed),
+            read_ops_total: ops.read_ops.get(),
+            write_ops_total: ops.write_ops.get(),
+            vector_queries_total: ops.vector_queries.get(),
             cdc_events_pending: counters.cdc_events_pending,
             captured_at_ms: (self.now_ms)(),
         })
@@ -1163,6 +1157,74 @@ mod write_lock_shard_tests {
         assert_eq!(guards.len(), 2);
         drop(guards);
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ops_counter_tests {
+    use super::*;
+    use contracts::table::{AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput};
+    use std::sync::Barrier;
+    use volume::{Limits, device::Group};
+
+    #[test]
+    fn atomic_table_ops_sharded_counters_concurrent_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("ops-counters.img");
+        let store = Arc::new(Store::new(
+            Group::create_image(&img, 32 << 20)?,
+            Limits::default(),
+        )?);
+        let engine = TableEngine::new(Arc::clone(&store));
+        let tid = TableId(901);
+        engine.create_table(&TableSchema {
+            id: tid,
+            name: "ops-tbl".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1000,
+        })?;
+
+        let threads = 8usize;
+        let per_thread = 500u64;
+        let barrier = Barrier::new(threads);
+        std::thread::scope(|scope| {
+            for idx in 0..threads {
+                let eng = engine.clone();
+                let bar = &barrier;
+                scope.spawn(move || {
+                    bar.wait();
+                    for step in 0..per_thread {
+                        eng.record_read(tid);
+                        if (idx as u64 + step).is_multiple_of(2) {
+                            eng.record_write(tid);
+                        }
+                        if step.is_multiple_of(5) {
+                            eng.record_vector_query(tid);
+                        }
+                    }
+                });
+            }
+        });
+
+        let snap = engine.table_metrics(tid)?;
+        assert_eq!(snap.read_ops_total, threads as u64 * per_thread);
+        assert_eq!(snap.write_ops_total, threads as u64 * (per_thread / 2));
+        assert_eq!(snap.vector_queries_total, threads as u64 * (per_thread / 5));
         Ok(())
     }
 }

@@ -312,9 +312,7 @@ impl TableEngine {
 
         self.vector_perf.record_cascade(&cascade_stats);
         if cached.directory.config.quantizer_kind == QuantizerKind::RaBitQ4 && probed > 0 {
-            self.vector_perf
-                .rabitq4_fastscan_queries_total
-                .fetch_add(1, AtomicOrdering::Relaxed);
+            self.vector_perf.rabitq4_fastscan_queries_total.inc();
         }
         Ok((hits, probed))
     }
