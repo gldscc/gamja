@@ -12,6 +12,7 @@ use crate::{
     lifecycle::ReplicationCluster,
     table_runtime::{TableRuntime, TableRuntimeConfig},
 };
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     ObjectService, StateStore,
     agent::NodeState,
@@ -19,10 +20,10 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId},
     routing::ShardId,
 };
-use model::{MutexExt, Result, RwLockExt};
+use model::{CachePadded, MutexExt, Result, RwLockExt};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Instant,
 };
 use transport::{
@@ -31,6 +32,9 @@ use transport::{
 };
 
 const MAX_CACHED_STATE_NAMESPACES: usize = 256;
+const STATE_CACHE_SHARDS: usize = 16;
+const MAX_CACHED_STATE_NAMESPACES_PER_SHARD: usize =
+    MAX_CACHED_STATE_NAMESPACES / STATE_CACHE_SHARDS;
 
 pub(super) struct DataServices {
     pub(super) catalog: Arc<Catalog>,
@@ -273,9 +277,10 @@ pub(super) fn init_replication_and_shield(
         maintenance: storage.maintenance.clone(),
         join_candidates: config.join_candidates.clone(),
         started: Instant::now(),
-        node_state: RwLock::new(NodeState::Active),
-        rpc_addr: RwLock::new(config.rpc_bind.to_string()),
-        metrics_addr: RwLock::new(config.metrics_bind.map(|a| a.to_string())),
+        node_state: ArcSwap::from_pointee(NodeState::Active),
+        node_state_lock: Mutex::new(()),
+        rpc_addr: ArcSwap::from_pointee(config.rpc_bind.to_string()),
+        metrics_addr: ArcSwapOption::new(config.metrics_bind.map(|a| Arc::new(a.to_string()))),
         heartbeat_wake: storage.heartbeat_wake.clone(),
         scrub_iops_limit: std::sync::atomic::AtomicU32::new(0),
     });
@@ -313,8 +318,7 @@ fn build_state_services(
     let shield_state: Arc<dyn StateStore> = Arc::new(ShieldStateHandler::new(shield.clone()));
 
     let state_owner = storage.owner.clone();
-    let state_cache: Arc<RwLock<BTreeMap<String, Arc<dyn StateStore>>>> =
-        Arc::new(RwLock::new(BTreeMap::new()));
+    let state_cache = Arc::new(ShardedStateCache::new());
     StateServices::new().with_resolver(Arc::new(move |ns: &str| {
         if ns == crate::table_runtime::BRANCH_TABLE_STATE_NS {
             return Ok(branch_table_state.clone());
@@ -329,21 +333,50 @@ fn build_state_services(
     }))
 }
 
+type StateCacheShard = CachePadded<RwLock<BTreeMap<String, Arc<dyn StateStore>>>>;
+
+struct ShardedStateCache {
+    shards: [StateCacheShard; STATE_CACHE_SHARDS],
+}
+
+impl ShardedStateCache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
+        }
+    }
+
+    fn shard(&self, ns: &str) -> &RwLock<BTreeMap<String, Arc<dyn StateStore>>> {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &b in ns.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let idx = ((hash ^ (hash >> 32)) as usize) & (STATE_CACHE_SHARDS - 1);
+        &self.shards[idx]
+    }
+
+    #[cfg(test)]
+    fn total_len(&self) -> usize {
+        self.shards.iter().map(|s| s.read_or_recover().len()).sum()
+    }
+}
+
 fn resolve_cached_namespace(
-    state_cache: &RwLock<BTreeMap<String, Arc<dyn StateStore>>>,
+    state_cache: &ShardedStateCache,
     ns: &str,
     open: impl FnOnce(&str) -> Result<Arc<dyn StateStore>>,
 ) -> Result<Arc<dyn StateStore>> {
-    let cached = state_cache.read_or_recover().get(ns).cloned();
-    if let Some(existing) = cached {
-        return Ok(existing);
+    let shard = state_cache.shard(ns);
+    if let Some(existing) = shard.read_or_recover().get(ns) {
+        return Ok(existing.clone());
     }
-    let mut cache = state_cache.write_or_recover();
+    let mut cache = shard.write_or_recover();
     if let Some(existing) = cache.get(ns) {
         return Ok(existing.clone());
     }
     let opened = open(ns)?;
-    if cache.len() >= MAX_CACHED_STATE_NAMESPACES {
+    if cache.len() >= MAX_CACHED_STATE_NAMESPACES_PER_SHARD {
         cache.clear();
     }
     cache.insert(ns.to_owned(), opened.clone());
@@ -395,8 +428,7 @@ mod tests {
 
     #[test]
     fn state_cache_rwlock_concurrent_reads_writes_and_eviction() -> Result<()> {
-        let state_cache: Arc<RwLock<BTreeMap<String, Arc<dyn StateStore>>>> =
-            Arc::new(RwLock::new(BTreeMap::new()));
+        let state_cache = Arc::new(ShardedStateCache::new());
         let open_calls = Arc::new(AtomicUsize::new(0));
 
         for idx in 0..8 {
@@ -440,7 +472,7 @@ mod tests {
                 }))
             })?;
         }
-        assert!(state_cache.read_or_recover().len() <= MAX_CACHED_STATE_NAMESPACES);
+        assert!(state_cache.total_len() <= MAX_CACHED_STATE_NAMESPACES);
         Ok(())
     }
 }

@@ -10,17 +10,17 @@ use contracts::{
     containers::{Container, Create, Directory, Kind},
     files::{FilesError, FilesMetaPort},
 };
-use model::{DatasetId, Error, MutexExt, Result, RwLockExt};
+use model::{DatasetId, Error, MutexExt, Result};
 use std::sync::atomic::Ordering;
 
 impl Directory for Catalog {
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
-        Ok(self.active.read_or_recover().list(kind))
+        Ok(self.active.load().list(kind))
     }
 
     fn bucket(&self, name: &str) -> Result<DatasetId> {
         self.active
-            .read_or_recover()
+            .load()
             .get(Kind::Bucket, name)
             .map(|c| DatasetId(c.dataset))
             .ok_or(Error::NotFound)
@@ -28,7 +28,7 @@ impl Directory for Catalog {
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
-        let active = self.active.read_or_recover();
+        let active = self.active.load();
         if !active.datasets.contains_key(&dataset.0) && self.root_nfs_dataset != Some(dataset.0) {
             return Err(Error::NotFound);
         }
@@ -48,15 +48,18 @@ impl Directory for Catalog {
         } else {
             MAX_ACTIVE
         };
-        if self.active.read_or_recover().count(r.kind) >= cap {
-            return Err(Error::ResourceExhausted(
-                "active container limit reached".into(),
-            ));
+        {
+            let active = self.active.load();
+            if active.count(r.kind) >= cap {
+                return Err(Error::ResourceExhausted(
+                    "active container limit reached".into(),
+                ));
+            }
+            if active.get(r.kind, &r.name).is_some() {
+                return Err(Error::Conflict("container already exists".into()));
+            }
         }
         let k = container_key(r.kind, &r.name);
-        if self.active.read_or_recover().get(r.kind, &r.name).is_some() {
-            return Err(Error::Conflict("container already exists".into()));
-        }
         if let Some(bytes) = self.records.load(&k)? {
             let mut pending: ContainerRecord = decode(&bytes)?;
             if pending.phase == "creating" {
@@ -76,9 +79,7 @@ impl Directory for Catalog {
                 } else {
                     None
                 };
-                self.active
-                    .read_or_recover()
-                    .validate_insert(&pending.container)?;
+                self.active.load().validate_insert(&pending.container)?;
                 self.initialize(&pending)?;
                 pending.phase = "active".into();
                 self.records.save(&k, &encode(&pending)?)?;
@@ -89,9 +90,7 @@ impl Directory for Catalog {
                 })?;
                 self.records.save("control", &encode(&control)?)?;
                 let route = self.cached_route(&pending.container)?;
-                self.active
-                    .write_or_recover()
-                    .insert(pending.container.clone(), route)?;
+                self.update_active(|active| active.insert(pending.container.clone(), route))?;
                 self.epoch.store(control.epoch, Ordering::Release);
                 return Ok(pending.container);
             }
@@ -107,12 +106,7 @@ impl Directory for Catalog {
         if r.kind == Kind::Share
             && let Some(d) = self.root_nfs_dataset
         {
-            let f = self
-                .files
-                .read_or_recover()
-                .get(&d)
-                .map(|entry| entry.files.clone())
-                .ok_or(Error::NotFound)?;
+            let f = self.cached_files(d).ok_or(Error::NotFound)?;
             match f.lookup(f.root(), &r.name) {
                 Err(FilesError::NotFound) => {}
                 Ok(_) => {
@@ -138,7 +132,7 @@ impl Directory for Catalog {
                 .checked_add(1)
                 .filter(|n| *n < u64::MAX)
                 .ok_or_else(|| Error::ResourceExhausted("dataset identifiers exhausted".into()))?;
-            if self.active.read_or_recover().datasets.contains_key(&d) {
+            if self.active.load().datasets.contains_key(&d) {
                 continue;
             }
             if !self
@@ -184,7 +178,7 @@ impl Directory for Catalog {
             slot,
             read_only: r.read_only,
         };
-        self.active.read_or_recover().validate_insert(&c)?;
+        self.active.load().validate_insert(&c)?;
         let mut record = ContainerRecord {
             container: c.clone(),
             phase: "creating".into(),
@@ -201,7 +195,7 @@ impl Directory for Catalog {
         record.phase = "active".into();
         self.records.save(&k, &encode(&record)?)?;
         let route = self.cached_route(&c)?;
-        self.active.write_or_recover().insert(c.clone(), route)?;
+        self.update_active(|active| active.insert(c.clone(), route))?;
         self.epoch.store(control.epoch, Ordering::Release);
         Ok(c)
     }
@@ -211,7 +205,7 @@ impl Directory for Catalog {
         let k = container_key(kind, name);
         let c = self
             .active
-            .read_or_recover()
+            .load()
             .get(kind, name)
             .cloned()
             .ok_or(Error::NotFound)?;
@@ -225,7 +219,7 @@ impl Directory for Catalog {
         if kind == Kind::Share {
             if self
                 .active
-                .read_or_recover()
+                .load()
                 .datasets
                 .get(&c.dataset)
                 .is_some_and(|d| d.buckets > 0)
@@ -257,12 +251,7 @@ impl Directory for Catalog {
                 return Err(Error::Conflict("bucket is not empty".into()));
             }
             if self.root_nfs_dataset == Some(c.dataset) {
-                let f = self
-                    .files
-                    .read_or_recover()
-                    .get(&c.dataset)
-                    .map(|entry| entry.files.clone())
-                    .ok_or(Error::NotFound)?;
+                let f = self.cached_files(c.dataset).ok_or(Error::NotFound)?;
                 if !f
                     .readdir(f.root(), 0, 1)
                     .map_err(map_port)?
@@ -308,17 +297,16 @@ impl Directory for Catalog {
             ));
         }
         self.records.apply(&changes)?;
-        let mut active = self.active.write_or_recover();
-        active.remove(kind, name);
-        self.epoch.store(control.epoch, Ordering::Release);
-        if kind == Kind::Share
-            && c.slot != 0
-            && !active
+        let share_still_bound = self.update_active(|active| {
+            active.remove(kind, name);
+            Ok(active
                 .datasets
                 .get(&c.dataset)
-                .is_some_and(|d| d.share.is_some())
-        {
-            self.files.write_or_recover().remove(&c.dataset);
+                .is_some_and(|d| d.share.is_some()))
+        })?;
+        self.epoch.store(control.epoch, Ordering::Release);
+        if kind == Kind::Share && c.slot != 0 && !share_still_bound {
+            self.remove_file_entry(c.dataset);
         }
         Ok(())
     }

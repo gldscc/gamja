@@ -15,7 +15,7 @@ use contracts::{
         quorum_size,
     },
 };
-use model::{Error, Result, RwLockExt};
+use model::{Error, MutexExt, Result};
 use pool::replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -264,7 +264,7 @@ impl ReplicationCluster {
         started: Instant,
     ) -> Result<EpochPrep> {
         let (current_role, existing_peers) = {
-            let guard = self.role_state.read_or_recover();
+            let guard = self.role_state.load();
             (guard.role, guard.peers.clone())
         };
         let quorum_peers: Vec<PeerEndpoint> = existing_peers
@@ -566,9 +566,12 @@ impl ReplicationCluster {
         self.applier.attach_coordinator(&coord);
         let prev_rt_coord = self.runtime.replace_quorum(coord.clone());
         let prev_role_coord = {
-            let mut guard = self.role_state.write_or_recover();
-            guard.role = ReplicationRole::Primary;
-            guard.coordinator.replace(coord)
+            let _write = self.role_state_lock.lock_or_recover();
+            let mut next = (**self.role_state.load()).clone();
+            next.role = ReplicationRole::Primary;
+            let prev = next.coordinator.replace(coord);
+            self.role_state.store(Arc::new(next));
+            prev
         };
         if let Some(old) = prev_role_coord {
             self.retire_coordinator(old);
@@ -611,7 +614,7 @@ impl ReplicationCluster {
         if !fenced.contains(&self.config.replica_id) {
             members.push(self.config.replica_id);
         }
-        let guard = self.role_state.read_or_recover();
+        let guard = self.role_state.load();
         for peer in &guard.peers {
             let id = peer.config.replica_id;
             if !fenced.contains(&id) && !members.contains(&id) {

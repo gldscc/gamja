@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+arc-swap = "1.9.5"
 auth = { path = "../../crates/auth" }
 bytes = "1"
 contracts = { path = "../../crates/contracts" }

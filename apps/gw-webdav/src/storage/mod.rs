@@ -3,6 +3,7 @@
 
 mod io;
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use auth::user::storage::{
     Binding, Collection, CollectionStorage, Directory as ListingDir, MoveOutcome, Node,
     PropertyStorage, Reader, Share, Storage,
@@ -20,12 +21,12 @@ use io::{
     RemotePinnedReader, RemoteVersionReader, SingleShareAdapter, format_version, map_files_error,
     to_node,
 };
-use model::{DatasetId, Error, Result, RwLockExt};
+use model::{DatasetId, Error, MutexExt, Result};
 use std::{
     collections::HashMap,
     io::{Read, Write},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -44,7 +45,8 @@ struct CachedShares {
 struct SharesCache {
     ttl_ms: AtomicU64,
     epoch: AtomicU64,
-    entry: RwLock<Option<CachedShares>>,
+    entry: ArcSwapOption<CachedShares>,
+    write_lock: Mutex<()>,
 }
 
 impl SharesCache {
@@ -52,34 +54,35 @@ impl SharesCache {
         Self {
             ttl_ms: AtomicU64::new(ttl.as_millis() as u64),
             epoch: AtomicU64::new(0),
-            entry: RwLock::new(None),
+            entry: ArcSwapOption::empty(),
+            write_lock: Mutex::new(()),
         }
     }
 
     fn get_or_load(&self, catalog: &dyn CatalogDirectory) -> Result<(Arc<[Container]>, bool)> {
         let ttl = Duration::from_millis(self.ttl_ms.load(Ordering::Acquire));
         if !ttl.is_zero() {
-            let guard = self.entry.read_or_recover();
+            let guard = self.entry.load();
             if let Some(cached) = guard.as_ref().filter(|c| c.cached_at.elapsed() < ttl) {
                 return Ok((Arc::clone(&cached.shares), true));
             }
         }
         let start_epoch = self.epoch.load(Ordering::Acquire);
         let shares: Arc<[Container]> = catalog.containers(ContainerKind::Share)?.into();
-        let mut guard = self.entry.write_or_recover();
+        let _guard = self.write_lock.lock_or_recover();
         if self.epoch.load(Ordering::Acquire) == start_epoch {
-            *guard = Some(CachedShares {
+            self.entry.store(Some(Arc::new(CachedShares {
                 shares: Arc::clone(&shares),
                 cached_at: Instant::now(),
-            });
+            })));
         }
         Ok((shares, false))
     }
 
     fn invalidate(&self) {
-        let mut guard = self.entry.write_or_recover();
+        let _guard = self.write_lock.lock_or_recover();
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        *guard = None;
+        self.entry.store(None);
     }
 
     #[cfg(test)]
@@ -96,7 +99,8 @@ pub struct RemoteFilesStorage {
     public_port: u16,
     read_only: bool,
     shares_cache: SharesCache,
-    export_info_cache: RwLock<HashMap<DatasetId, FilesExportInfo>>,
+    export_info_cache: ArcSwap<HashMap<DatasetId, FilesExportInfo>>,
+    export_info_lock: Mutex<()>,
 }
 
 struct EnteredShare {
@@ -128,7 +132,8 @@ impl RemoteFilesStorage {
             public_port,
             read_only,
             shares_cache: SharesCache::new(SHARE_CACHE_TTL),
-            export_info_cache: RwLock::new(HashMap::new()),
+            export_info_cache: ArcSwap::from_pointee(HashMap::new()),
+            export_info_lock: Mutex::new(()),
         }
     }
 
@@ -194,18 +199,18 @@ impl RemoteFilesStorage {
         dataset: DatasetId,
         files: &Arc<dyn FilesPort>,
     ) -> Result<FilesExportInfo> {
-        if let Some(info) = self
-            .export_info_cache
-            .read_or_recover()
-            .get(&dataset)
-            .copied()
-        {
+        if let Some(info) = self.export_info_cache.load().get(&dataset).copied() {
             return Ok(info);
         }
         let info = files.export_info().map_err(map_files_error)?;
-        self.export_info_cache
-            .write_or_recover()
-            .insert(dataset, info);
+        let _guard = self.export_info_lock.lock_or_recover();
+        let current = self.export_info_cache.load();
+        if let Some(existing) = current.get(&dataset).copied() {
+            return Ok(existing);
+        }
+        let mut next = (**current).clone();
+        next.insert(dataset, info);
+        self.export_info_cache.store(Arc::new(next));
         Ok(info)
     }
 
@@ -229,7 +234,15 @@ impl RemoteFilesStorage {
             }
             Err(Error::NotFound | Error::Conflict(_)) if entered.from_cache => {
                 drop(entered.lease);
-                self.export_info_cache.write_or_recover().remove(&dataset);
+                {
+                    let _guard = self.export_info_lock.lock_or_recover();
+                    let current = self.export_info_cache.load();
+                    if current.contains_key(&dataset) {
+                        let mut next = (**current).clone();
+                        next.remove(&dataset);
+                        self.export_info_cache.store(Arc::new(next));
+                    }
+                }
                 self.shares_cache.invalidate();
                 let fresh = self.enter_share(share)?;
                 let fresh_dataset = DatasetId(fresh.container.dataset);
@@ -811,7 +824,8 @@ mod tests {
             FilesResult, FilesTreePort, WriteGroupError, WriteOp,
         },
     };
-    use std::sync::atomic::AtomicUsize;
+    use model::RwLockExt;
+    use std::sync::{RwLock, atomic::AtomicUsize};
 
     struct CountingCatalog {
         shares: RwLock<Vec<Container>>,

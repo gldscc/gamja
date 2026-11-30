@@ -3,7 +3,7 @@ use crate::{
     agent::ActiveMaintenanceTracker,
     config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole, encode_hex},
 };
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::MaintenanceKind,
     replication::{
@@ -11,7 +11,7 @@ use contracts::{
         ReplicationStatus, ShardStore,
     },
 };
-use model::{Error, MutexExt, Result, RwLockExt};
+use model::{Error, MutexExt, Result};
 use pool::{
     approval::{Owner, Runtime},
     replication::{
@@ -21,7 +21,7 @@ use pool::{
     },
 };
 use std::{
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use transport::{ReplicationClient, ShutdownSignal};
@@ -40,6 +40,7 @@ pub(super) struct PeerTls {
     pub(super) key: Zeroizing<Vec<u8>>,
 }
 
+#[derive(Clone)]
 pub(super) struct ActiveRoleState {
     pub(super) role: ReplicationRole,
     pub(super) coordinator: Option<Arc<QuorumCoordinator>>,
@@ -62,9 +63,10 @@ pub struct ReplicationCluster {
     pub(super) auto_sealer: Arc<AutoSealer>,
     pub(super) orphan_gc: Arc<OrphanShardGc>,
     pub(super) applier: Arc<ReplicaApplier>,
-    pub(super) role_state: RwLock<ActiveRoleState>,
+    pub(super) role_state: ArcSwap<ActiveRoleState>,
+    pub(super) role_state_lock: Mutex<()>,
     pub(super) retired_coordinators: Mutex<Vec<Arc<QuorumCoordinator>>>,
-    pub(super) tls: RwLock<Option<PeerTls>>,
+    pub(super) tls: ArcSwapOption<PeerTls>,
     pub(super) bearer: Option<Zeroizing<String>>,
     pub(super) heartbeat_wake: ShutdownSignal,
     pub(super) maintenance: ArcSwapOption<ActiveMaintenanceTracker>,
@@ -248,13 +250,14 @@ impl ReplicationCluster {
             auto_sealer,
             orphan_gc,
             applier,
-            role_state: RwLock::new(ActiveRoleState {
+            role_state: ArcSwap::from_pointee(ActiveRoleState {
                 role: live_role,
                 coordinator,
                 peers,
             }),
+            role_state_lock: Mutex::new(()),
             retired_coordinators: Mutex::new(Vec::new()),
-            tls: RwLock::new(peer_tls),
+            tls: ArcSwapOption::new(peer_tls.map(Arc::new)),
             bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
             heartbeat_wake,
             maintenance: ArcSwapOption::empty(),
@@ -277,13 +280,11 @@ impl ReplicationCluster {
     }
 
     pub fn update_tls(&self, ca: &[u8], cert: &[u8], key: &[u8]) {
-        if let Ok(mut guard) = self.tls.write() {
-            *guard = Some(PeerTls {
-                ca: ca.to_vec(),
-                cert: cert.to_vec(),
-                key: Zeroizing::new(key.to_vec()),
-            });
-        }
+        self.tls.store(Some(Arc::new(PeerTls {
+            ca: ca.to_vec(),
+            cert: cert.to_vec(),
+            key: Zeroizing::new(key.to_vec()),
+        })));
     }
 
     pub fn set_maintenance_tracker(&self, tracker: Arc<ActiveMaintenanceTracker>) {
@@ -313,18 +314,33 @@ impl ReplicationCluster {
     }
 
     pub(super) fn demote_to_follower_on_higher_term(&self, higher_term: AuthorityTerm) {
-        let detached = {
-            let mut guard = self.role_state.write_or_recover();
-            let should_demote = guard.role == ReplicationRole::Primary
-                && guard
+        {
+            let current = self.role_state.load();
+            let should_demote = current.role == ReplicationRole::Primary
+                && current
                     .coordinator
                     .as_ref()
                     .is_some_and(|c| higher_term > c.term());
             if !should_demote {
                 return;
             }
-            guard.role = ReplicationRole::Follower;
-            guard.coordinator.take()
+        }
+        let detached = {
+            let _write = self.role_state_lock.lock_or_recover();
+            let current = self.role_state.load();
+            let should_demote = current.role == ReplicationRole::Primary
+                && current
+                    .coordinator
+                    .as_ref()
+                    .is_some_and(|c| higher_term > c.term());
+            if !should_demote {
+                return;
+            }
+            let mut next = (**current).clone();
+            next.role = ReplicationRole::Follower;
+            let taken = next.coordinator.take();
+            self.role_state.store(Arc::new(next));
+            taken
         };
         let rt_old = self.runtime.demote_to_follower();
         if let Some(coord) = detached {
@@ -340,7 +356,7 @@ impl ReplicationCluster {
 
     pub(super) fn reconcile_deposed(&self) {
         let deposed_term = {
-            let guard = self.role_state.read_or_recover();
+            let guard = self.role_state.load();
             guard
                 .coordinator
                 .as_ref()
@@ -362,7 +378,7 @@ impl ReplicationCluster {
 
     pub fn role(&self) -> ReplicationRole {
         self.reconcile_deposed();
-        self.role_state.read_or_recover().role
+        self.role_state.load().role
     }
 
     pub fn sweep_interval(&self) -> Option<Duration> {
@@ -400,7 +416,7 @@ impl ReplicationCluster {
         if self.role() != ReplicationRole::Follower {
             return Ok(());
         }
-        let peers = self.role_state.read_or_recover().peers.clone();
+        let peers = self.role_state.load().peers.clone();
         let initial_order = self.applier.applied_order();
         let mut pruned_conflict: Option<Error> = None;
         for peer in peers.iter().filter(|peer| peer.config.quorum) {
@@ -441,7 +457,7 @@ impl ReplicationCluster {
         let last_reconcile = self.healer.last_report();
         let applied_order = self.applier.applied_order();
         let (role, coordinator, peers_snapshot) = {
-            let guard = self.role_state.read_or_recover();
+            let guard = self.role_state.load();
             (guard.role, guard.coordinator.clone(), guard.peers.clone())
         };
         let (term, committed_order, fenced, peers) = if let Some(coord) = &coordinator {
@@ -496,7 +512,18 @@ impl ReplicationCluster {
     }
 
     pub fn shutdown_coordinator(&self) {
-        let active = self.role_state.write_or_recover().coordinator.take();
+        let active = {
+            let _write = self.role_state_lock.lock_or_recover();
+            let current = self.role_state.load();
+            if current.coordinator.is_some() {
+                let mut next = (**current).clone();
+                let taken = next.coordinator.take();
+                self.role_state.store(Arc::new(next));
+                taken
+            } else {
+                None
+            }
+        };
         if let Some(coord) = active {
             coord.shutdown();
         }
@@ -512,7 +539,7 @@ impl ReplicationCluster {
     pub(super) fn require_active_primary(&self) -> Result<Arc<QuorumCoordinator>> {
         self.reconcile_deposed();
         let coord = {
-            let guard = self.role_state.read_or_recover();
+            let guard = self.role_state.load();
             if guard.role != ReplicationRole::Primary {
                 return Err(Error::Conflict(
                     "operation requires an active primary replication role".into(),

@@ -7,7 +7,7 @@ use contracts::{
         ShardStore, StripeManifest,
     },
 };
-use model::{Error, Result, RwLockExt};
+use model::{Error, Result};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use pool::replication::{AutoSealReport, ClusterSnapshot, RetireStripeReport};
 use std::{collections::BTreeMap, sync::Arc, thread};
@@ -157,10 +157,10 @@ impl ReplicationCluster {
     }
 
     pub fn shard_store_map(&self) -> BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
-        let peers = self.role_state.read_or_recover().peers.clone();
+        let state = self.role_state.load();
         let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
         stores.insert(self.config.replica_id, self.local_shards.clone());
-        for peer in &peers {
+        for peer in &state.peers {
             stores.insert(peer.config.replica_id, peer.client.clone());
         }
         stores
@@ -194,7 +194,7 @@ impl ReplicationCluster {
     }
 
     fn build_cluster_snapshot(&self) -> Result<ClusterSnapshot> {
-        let peers = self.role_state.read_or_recover().peers.clone();
+        let peers = self.role_state.load().peers.clone();
         let (_, local_shard_bytes) = self.local_shards.stats()?;
         let pool_capacity: u64 = self
             .runtime
