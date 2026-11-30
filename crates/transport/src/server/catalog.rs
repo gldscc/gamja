@@ -51,11 +51,13 @@ impl LeaseTable {
     fn insert(&self, guard: Box<dyn Send + Sync>, ttl: Duration) -> Result<u64> {
         let now = Instant::now();
         let mut table = self.leases.lock_or_recover();
-        table.retain(|_, lease| lease.expires_at > now);
         if table.len() >= MAX_ACTIVE_LEASES {
-            return Err(Error::ResourceExhausted(
-                "remote catalog lease table is full".into(),
-            ));
+            table.retain(|_, lease| lease.expires_at > now);
+            if table.len() >= MAX_ACTIVE_LEASES {
+                return Err(Error::ResourceExhausted(
+                    "remote catalog lease table is full".into(),
+                ));
+            }
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         table.insert(
@@ -69,9 +71,8 @@ impl LeaseTable {
     }
 
     fn release(&self, lease_id: u64) {
-        let now = Instant::now();
-        let mut table = self.leases.lock_or_recover();
-        table.retain(|&id, lease| id != lease_id && lease.expires_at > now);
+        let removed = self.leases.lock_or_recover().remove(&lease_id);
+        drop(removed);
     }
 }
 
@@ -181,4 +182,140 @@ fn dispatch(
         _ => return Err(Error::InvalidArgument("unknown catalog RPC command")),
     }
     enc.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn lease_table_release_removes_single_entry_and_drops_guard() {
+        let table = LeaseTable::default();
+        let dropped_a = Arc::new(AtomicUsize::new(0));
+        let dropped_b = Arc::new(AtomicUsize::new(0));
+
+        let id_a = table
+            .insert(
+                Box::new(DropCounter(dropped_a.clone())),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let id_b = table
+            .insert(
+                Box::new(DropCounter(dropped_b.clone())),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        assert_eq!(dropped_a.load(Ordering::Relaxed), 0);
+        assert_eq!(dropped_b.load(Ordering::Relaxed), 0);
+
+        table.release(id_a);
+        assert_eq!(dropped_a.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped_b.load(Ordering::Relaxed), 0);
+
+        // Releasing an already-removed or unknown lease ID is a safe no-op.
+        table.release(id_a);
+        table.release(u64::MAX);
+        assert_eq!(dropped_b.load(Ordering::Relaxed), 0);
+
+        table.release(id_b);
+        assert_eq!(dropped_b.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn lease_table_defers_pruning_until_saturation_and_rejects_when_all_active() {
+        let table = LeaseTable::default();
+        let expired_drops = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..MAX_ACTIVE_LEASES {
+            table
+                .insert(Box::new(DropCounter(expired_drops.clone())), Duration::ZERO)
+                .unwrap();
+        }
+        // Pruning is deferred below saturation.
+        assert_eq!(expired_drops.load(Ordering::Relaxed), 0);
+
+        // At saturation, insert() prunes expired leases before admitting a new lease.
+        let active_drops = Arc::new(AtomicUsize::new(0));
+        let mut active_ids = Vec::with_capacity(MAX_ACTIVE_LEASES);
+        let first_active = table
+            .insert(
+                Box::new(DropCounter(active_drops.clone())),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        active_ids.push(first_active);
+        assert_eq!(expired_drops.load(Ordering::Relaxed), MAX_ACTIVE_LEASES);
+
+        for _ in 1..MAX_ACTIVE_LEASES {
+            let id = table
+                .insert(
+                    Box::new(DropCounter(active_drops.clone())),
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+            active_ids.push(id);
+        }
+
+        // When all MAX_ACTIVE_LEASES entries remain unexpired, insert() returns ResourceExhausted.
+        let rejected_drops = Arc::new(AtomicUsize::new(0));
+        let err = table
+            .insert(
+                Box::new(DropCounter(rejected_drops.clone())),
+                Duration::from_secs(60),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)));
+        assert_eq!(rejected_drops.load(Ordering::Relaxed), 1);
+
+        // Releasing one active lease frees capacity for a subsequent insert.
+        table.release(active_ids[0]);
+        assert_eq!(active_drops.load(Ordering::Relaxed), 1);
+        let replacement = table
+            .insert(
+                Box::new(DropCounter(active_drops.clone())),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_ne!(replacement, active_ids[0]);
+    }
+
+    #[test]
+    fn lease_table_explicit_prune_expired_clears_expired_only() {
+        let table = LeaseTable::default();
+        let expired_drops = Arc::new(AtomicUsize::new(0));
+        let active_drops = Arc::new(AtomicUsize::new(0));
+
+        table
+            .insert(Box::new(DropCounter(expired_drops.clone())), Duration::ZERO)
+            .unwrap();
+        let active_id = table
+            .insert(
+                Box::new(DropCounter(active_drops.clone())),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        // O(log N) release of an unrelated ID leaves expired cleanup to prune_expired/saturation.
+        table.release(999_999);
+        assert_eq!(expired_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(active_drops.load(Ordering::Relaxed), 0);
+
+        table.prune_expired();
+        assert_eq!(expired_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(active_drops.load(Ordering::Relaxed), 0);
+
+        table.release(active_id);
+        assert_eq!(active_drops.load(Ordering::Relaxed), 1);
+    }
 }
