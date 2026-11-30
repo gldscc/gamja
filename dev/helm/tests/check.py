@@ -176,7 +176,7 @@ def check_csi_chart(bin_dir: Path) -> int:
     controller = one(docs, "Deployment")["spec"]
     assert controller["replicas"] == 1 and controller["strategy"]["type"] == "Recreate"
     csi_container = controller["template"]["spec"]["containers"][0]
-    assert csi_container["image"] == "gamja-csi:local"
+    assert csi_container["image"] == "ghcr.io/gldscc/gamja-csi:0.2.0"
     assert not any(c.get("securityContext", {}).get("privileged") for c in controller["template"]["spec"]["containers"])
 
     node = one(docs, "DaemonSet")["spec"]["template"]["spec"]

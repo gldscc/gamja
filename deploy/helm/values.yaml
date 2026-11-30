@@ -1,41 +1,40 @@
-# Build and push your own per-component images (`mise run build docker`).
-# Default tags are local development tags, not a published public registry.
+# Default images point to published GHCR multi-arch releases (override with local tags after `mise run build docker`).
 images:
   agent:
-    repository: gamja-agent
-    tag: local
+    repository: ghcr.io/gldscc/gamja-agent
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   console:
-    repository: gamja-console
-    tag: local
+    repository: ghcr.io/gldscc/gamja-console
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   autopilot:
-    repository: gamja-autopilot
-    tag: local
+    repository: ghcr.io/gldscc/gamja-autopilot
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   gwS3:
-    repository: gamja-gw-s3
-    tag: local
+    repository: ghcr.io/gldscc/gamja-gw-s3
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   gwNfs:
-    repository: gamja-gw-nfs
-    tag: local
+    repository: ghcr.io/gldscc/gamja-gw-nfs
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   gwRegistry:
-    repository: gamja-gw-registry
-    tag: local
+    repository: ghcr.io/gldscc/gamja-gw-registry
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   gwWebdav:
-    repository: gamja-gw-webdav
-    tag: local
+    repository: ghcr.io/gldscc/gamja-gw-webdav
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   gwTable:
-    repository: gamja-gw-table
-    tag: local
+    repository: ghcr.io/gldscc/gamja-gw-table
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   cli:
-    repository: gamja-cli
-    tag: local
+    repository: ghcr.io/gldscc/gamja-cli
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
 imagePullSecrets: []
 nameOverride: ""

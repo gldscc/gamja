@@ -24,23 +24,28 @@ Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate names
 - **Cgroup elastic memory sizing**: `agent.limits` defaults to `{}`, omitting `[limits]` from the rendered `agent.toml`. `gamja-agent` reads the Pod's cgroup `memory.max` and automatically sizes the Store budget (65% of effective limit, 20 MiB floor) and ~60% elastic S3-FIFO page cache.
 - **Explicit one-off initialization and inspection Jobs**: There are no auto-format hooks or initContainers. Set `daemon.enabled=false` and run `formatJob` (`gamja storage format-device` or `create-image`) or `inspectionJob` (`gamja storage inspect-devices /etc/gamja/agent.toml`) explicitly.
 
-## 3. Lint and Install Example
+## 3. Install from GHCR OCI Registry
+
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images and Helm charts are published to GHCR (`ghcr.io/gldscc/gamja-*` and `oci://ghcr.io/gldscc/charts/gamja`).
 
 ```sh
-# 1) Lint all charts strictly
-helm lint --strict ./deploy/controller
-helm lint --strict ./deploy/helm
-helm lint --strict ./deploy/helm/charts/csi
-
-# 2) Run explicit one-off initialization on a Filesystem PVC
-helm upgrade --install gamja ./deploy/helm -n storage --create-namespace \
+# 1) Run explicit one-off storage initialization (Filesystem profile example)
+helm upgrade --install gamja oci://ghcr.io/gldscc/charts/gamja \
+  --version 0.2.0 -n storage --create-namespace \
   -f deploy/helm/profiles/filesystem.yaml -f site.yaml \
   --set daemon.enabled=false --set formatJob.enabled=true \
   --set formatJob.acknowledgeDataDestruction=true --set formatJob.operationId=init01
 
-# 3) Start cluster workloads (disable formatJob)
-helm upgrade gamja ./deploy/helm -n storage --reset-values \
+# 2) Start cluster workloads (disable formatJob)
+helm upgrade gamja oci://ghcr.io/gldscc/charts/gamja \
+  --version 0.2.0 -n storage --reset-values \
   -f deploy/helm/profiles/filesystem.yaml -f site.yaml
+```
+
+For local chart development and linting from source:
+
+```sh
+helm lint --strict ./deploy/controller ./deploy/helm ./deploy/helm/charts/csi
 ```
 
 ## 4. Kubernetes Projected ServiceAccount Token IRSA & Workload OIDC

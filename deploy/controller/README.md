@@ -5,11 +5,13 @@
 - **Internal ports only**: `:7443` (mTLS RPC and controller quorum replication) and `:9090` (`/livez`, `/readyz`, `/metrics`). Never expose either port through an external Ingress or LoadBalancer.
 - **`control_outage` boundary**: Losing 1 of 3 controllers triggers leader failover in under 3 seconds. Even if 2 of 3 controllers are lost (`control_outage`), active data-plane traffic (S3, NFS, Registry, WebDAV, Table, Block) continues over `:7000` mTLS using cached topology while control-plane mutations fail closed with `503`.
 
-## Install Example (3-Node Quorum HA)
+## Install from GHCR OCI Registry (3-Node Quorum HA)
+
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images (`ghcr.io/gldscc/gamja-controller`) and the Helm chart (`oci://ghcr.io/gldscc/charts/gamja-controller`) are published to GHCR.
 
 ```sh
-helm upgrade --install gamja-ctrl ./deploy/controller \
-  --namespace gamja-control --create-namespace \
+helm upgrade --install gamja-controller oci://ghcr.io/gldscc/charts/gamja-controller \
+  --version 0.2.0 --namespace gamja-control --create-namespace \
   --set replicas=3 \
   --set 'networkPolicy.ingressClients[0].namespace=storage' \
   --set 'networkPolicy.ingressClients[0].podLabels.app\.kubernetes\.io/part-of=gamja'

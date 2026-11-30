@@ -1,6 +1,6 @@
 image:
-  repository: gamja-csi
-  tag: local
+  repository: ghcr.io/gldscc/gamja-csi
+  tag: "0.2.0"
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 sidecars:
