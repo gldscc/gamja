@@ -101,7 +101,9 @@ jobs:
           key: lint
 
       - name: Verify 11-binary MSA Cargo DAG isolation
-        run: bash .config/checks/dag.sh
+        run: |
+          cargo fetch --locked
+          bash .config/checks/dag.sh
 
       - name: Run workspace clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
