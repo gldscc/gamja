@@ -1,34 +1,97 @@
-use super::{Client, OidcConfig, keys};
+use super::{Client, IssuerKeys, IssuerSpec, MAX_CACHED_ISSUERS, OidcConfig, issuer_slot, keys};
 use jsonwebtoken::{Algorithm, DecodingKey};
 use model::{Error, Result, RwLockExt};
 use serde::Deserialize;
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct Discovery {
     pub(crate) issuer: String,
-    pub authorization_endpoint: String,
-    pub token_endpoint: String,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
     pub(crate) jwks_uri: String,
     #[serde(default)]
     code_challenge_methods_supported: Option<Vec<String>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct InteractiveDiscovery {
+    #[allow(dead_code)]
+    pub(crate) issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    #[allow(dead_code)]
+    pub(crate) jwks_uri: String,
+}
+
 struct CachedDiscovery {
     value: Discovery,
     expires: Instant,
+    seq: u64,
 }
 
 #[derive(Default)]
 pub(super) struct DiscoveryCache {
-    entry: Option<CachedDiscovery>,
+    entries: BTreeMap<String, CachedDiscovery>,
     epoch: u64,
+    next_seq: u64,
 }
 
 impl DiscoveryCache {
     pub(super) fn clear(&mut self) {
-        self.entry = None;
+        self.entries.clear();
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn insert_bounded(&mut self, issuer: String, value: Discovery, expires: Instant, now: Instant) {
+        if !self.entries.contains_key(&issuer) && self.entries.len() >= MAX_CACHED_ISSUERS {
+            self.entries.retain(|_, v| v.expires > now);
+            while self.entries.len() >= MAX_CACHED_ISSUERS {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            issuer,
+            CachedDiscovery {
+                value,
+                expires,
+                seq: self.next_seq,
+            },
+        );
+    }
+}
+
+fn validate_discovery_pkce(doc: &Discovery, require_pkce: bool) -> Result<()> {
+    if doc
+        .code_challenge_methods_supported
+        .as_ref()
+        .is_some_and(|methods| {
+            methods.len() > 16 || (require_pkce && !methods.iter().any(|method| method == "S256"))
+        })
+    {
+        return Err(upstream("OIDC discovery identity/endpoints invalid"));
+    }
+    Ok(())
+}
+
+fn jwks_source_matches(cached: &IssuerKeys, spec: &IssuerSpec<'_>) -> bool {
+    match spec.jwks_uri_override {
+        Some(override_uri) => cached.via_override && cached.jwks_uri == override_uri,
+        None => !cached.via_override,
     }
 }
 
@@ -96,10 +159,13 @@ impl Client {
             ));
         }
         for ep in [
-            &doc.authorization_endpoint,
-            &doc.token_endpoint,
-            &doc.jwks_uri,
-        ] {
+            doc.authorization_endpoint.as_deref(),
+            doc.token_endpoint.as_deref(),
+            Some(doc.jwks_uri.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let ep_url = url::Url::parse(ep)
                 .map_err(|_| "invalid endpoint URL in OIDC discovery".to_owned())?;
             if !crate::secure_url(&ep_url, allow_http) {
@@ -109,34 +175,40 @@ impl Client {
         Ok(doc)
     }
 
-    pub(crate) async fn metadata(
+    pub(super) async fn fetch_discovery(
         &self,
-        config: &OidcConfig,
+        spec: &IssuerSpec<'_>,
         allow_http: bool,
+        require_pkce: bool,
     ) -> Result<Discovery> {
         {
             let cache = self.discovery.read_or_recover();
-            if let Some(cached) = cache.entry.as_ref()
+            if let Some(cached) = cache.entries.get(spec.issuer)
                 && cached.expires > Instant::now()
             {
+                validate_discovery_pkce(&cached.value, require_pkce)?;
                 return Ok(cached.value.clone());
             }
         }
-        let _refresh = self.discovery_refresh.lock().await;
+        let _refresh = self.discovery_refresh[issuer_slot(spec.issuer)]
+            .lock()
+            .await;
+        let now = Instant::now();
         let epoch = {
             let cache = self.discovery.read_or_recover();
-            if let Some(cached) = cache.entry.as_ref()
-                && cached.expires > Instant::now()
+            if let Some(cached) = cache.entries.get(spec.issuer)
+                && cached.expires > now
             {
+                validate_discovery_pkce(&cached.value, require_pkce)?;
                 return Ok(cached.value.clone());
             }
             cache.epoch
         };
         let url = format!(
             "{}/.well-known/openid-configuration",
-            config.issuer.trim_end_matches('/')
+            spec.issuer.trim_end_matches('/')
         );
-        config.endpoint(&url, allow_http)?;
+        spec.endpoint(&url, allow_http, false)?;
         let bytes = bounded_document(
             self.http
                 .get(url)
@@ -148,120 +220,187 @@ impl Client {
         .await?;
         let value: Discovery = serde_json::from_slice(&bytes)
             .map_err(|_| upstream("invalid OIDC discovery document"))?;
-        if value.issuer != config.issuer
-            || value
-                .code_challenge_methods_supported
-                .as_ref()
-                .is_some_and(|methods| {
-                    methods.len() > 16 || !methods.iter().any(|method| method == "S256")
-                })
-        {
+        if value.issuer != spec.issuer {
             return Err(upstream("OIDC discovery identity/endpoints invalid"));
         }
+        validate_discovery_pkce(&value, require_pkce)?;
         for endpoint in [
-            &value.authorization_endpoint,
-            &value.token_endpoint,
-            &value.jwks_uri,
-        ] {
-            config
-                .endpoint(endpoint, allow_http)
+            value.authorization_endpoint.as_deref(),
+            value.token_endpoint.as_deref(),
+            Some(value.jwks_uri.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            spec.endpoint(endpoint, allow_http, false)
                 .map_err(|_| upstream("unapproved OIDC discovery endpoint"))?;
         }
         {
             let mut cache = self.discovery.write_or_recover();
             if cache.epoch == epoch {
-                cache.entry = Some(CachedDiscovery {
-                    value: value.clone(),
-                    expires: Instant::now() + config.cache_ttl,
-                });
+                cache.insert_bounded(
+                    spec.issuer.to_owned(),
+                    value.clone(),
+                    Instant::now() + spec.cache_ttl,
+                    now,
+                );
             }
         }
         Ok(value)
     }
 
-    pub(super) async fn key(
+    pub(crate) async fn metadata(
         &self,
         config: &OidcConfig,
+        allow_http: bool,
+    ) -> Result<InteractiveDiscovery> {
+        let spec = IssuerSpec::from_oidc(config);
+        let doc = self.fetch_discovery(&spec, allow_http, true).await?;
+        let authorization_endpoint = doc
+            .authorization_endpoint
+            .filter(|ep| !ep.trim().is_empty())
+            .ok_or_else(|| upstream("OIDC discovery missing authorization_endpoint"))?;
+        let token_endpoint = doc
+            .token_endpoint
+            .filter(|ep| !ep.trim().is_empty())
+            .ok_or_else(|| upstream("OIDC discovery missing token_endpoint"))?;
+        Ok(InteractiveDiscovery {
+            issuer: doc.issuer,
+            authorization_endpoint,
+            token_endpoint,
+            jwks_uri: doc.jwks_uri,
+        })
+    }
+
+    pub(super) async fn key(
+        &self,
+        spec: &IssuerSpec<'_>,
+        cache_algorithms: &[Algorithm],
         allow_http: bool,
         kid: &str,
         algorithm: Algorithm,
     ) -> Result<DecodingKey> {
         {
             let cache = self.keys.read_or_recover();
-            if cache.expires > Instant::now()
-                && let Some(key) = cache
-                    .entries
-                    .iter()
-                    .find(|k| k.kid == kid && k.algorithm == algorithm)
+            if let Some(cached) = cache.issuers.get(spec.issuer)
+                && jwks_source_matches(cached, spec)
+                && cached.expires > Instant::now()
+                && let Some(key) = cached.find(kid, algorithm)
             {
-                return Ok(key.key.clone());
+                return Ok(key);
             }
         }
-        let _refresh = self.keys_refresh.lock().await;
+        let _refresh = self.keys_refresh[issuer_slot(spec.issuer)].lock().await;
         let now = Instant::now();
         let epoch = {
             let cache = self.keys.read_or_recover();
-            if cache.expires > now
-                && let Some(key) = cache
-                    .entries
-                    .iter()
-                    .find(|k| k.kid == kid && k.algorithm == algorithm)
+            if let Some(cached) = cache.issuers.get(spec.issuer)
+                && jwks_source_matches(cached, spec)
             {
-                return Ok(key.key.clone());
-            }
-            if cache.failed_at.is_some_and(|time| {
-                time.elapsed() < config.refresh_cooldown.min(Duration::from_secs(1))
-            }) {
-                return Err(upstream("OIDC provider retry backoff"));
-            }
-            if cache
-                .last_refresh
-                .is_some_and(|time| time.elapsed() < config.refresh_cooldown)
-            {
-                return Err(Error::Unauthorized);
+                if cached.expires > now
+                    && let Some(key) = cached.find(kid, algorithm)
+                {
+                    return Ok(key);
+                }
+                if cached.failed_at.is_some_and(|time| {
+                    time.elapsed() < spec.refresh_cooldown.min(Duration::from_secs(1))
+                }) {
+                    return Err(upstream("OIDC provider retry backoff"));
+                }
+                if cached
+                    .last_refresh
+                    .is_some_and(|time| time.elapsed() < spec.refresh_cooldown)
+                {
+                    return Err(Error::Unauthorized);
+                }
             }
             cache.epoch
         };
         let fetched = async {
-            let metadata = self.metadata(config, allow_http).await?;
+            let (jwks_url, via_override) = if let Some(override_uri) = spec.jwks_uri_override {
+                let parsed = spec
+                    .endpoint(override_uri, allow_http, true)
+                    .map_err(|_| upstream("unapproved OIDC JWKS override URL"))?;
+                (parsed, true)
+            } else {
+                let metadata = self.fetch_discovery(spec, allow_http, false).await?;
+                let parsed = spec
+                    .endpoint(&metadata.jwks_uri, allow_http, false)
+                    .map_err(|_| upstream("unapproved OIDC discovery endpoint"))?;
+                (parsed, false)
+            };
+            let jwks_uri_str = jwks_url.as_str().to_owned();
             let bytes = bounded_document(
                 self.http
-                    .get(metadata.jwks_uri)
+                    .get(jwks_url)
                     .send()
                     .await
                     .map_err(|_| upstream("OIDC JWKS transport unavailable"))?,
                 64 * 1024,
             )
             .await?;
-            let entries =
-                keys::parse(&bytes, config).map_err(|_| upstream("invalid OIDC JWKS document"))?;
-            Ok::<_, Error>((entries, bytes.len()))
+            let entries = keys::parse(&bytes, cache_algorithms)
+                .map_err(|_| upstream("invalid OIDC JWKS document"))?;
+            Ok::<_, Error>((entries, bytes.len(), jwks_uri_str, via_override))
         }
         .await;
         match fetched {
-            Ok((entries, length)) => {
+            Ok((entries, length, jwks_uri, via_override)) => {
                 let result = entries
                     .iter()
-                    .find(|key| key.kid == kid && key.algorithm == algorithm)
+                    .find(|key| key.matches(kid, algorithm))
                     .map(|k| k.key.clone())
                     .ok_or(Error::Unauthorized);
                 let mut cache = self.keys.write_or_recover();
                 if cache.epoch == epoch {
-                    cache.last_refresh = Some(now);
-                    cache.failed_at = None;
-                    cache.entries = entries;
-                    cache.bytes = length;
-                    cache.expires = Instant::now() + config.cache_ttl;
+                    cache.evict_if_full(spec.issuer, now);
+                    let seq = cache.next_sequence();
+                    cache.issuers.insert(
+                        spec.issuer.to_owned(),
+                        IssuerKeys {
+                            jwks_uri,
+                            via_override,
+                            entries,
+                            expires: Instant::now() + spec.cache_ttl,
+                            last_refresh: Some(now),
+                            failed_at: None,
+                            bytes: length,
+                            seq,
+                        },
+                    );
                 }
                 result
             }
             Err(error) => {
                 let mut cache = self.keys.write_or_recover();
                 if cache.epoch == epoch {
-                    if matches!(error, Error::Backend(_) | Error::Io(_)) {
-                        cache.failed_at = Some(Instant::now());
+                    let is_upstream = matches!(error, Error::Backend(_) | Error::Io(_));
+                    let existing_matches = cache
+                        .issuers
+                        .get(spec.issuer)
+                        .is_some_and(|c| jwks_source_matches(c, spec));
+                    if existing_matches && let Some(entry) = cache.issuers.get_mut(spec.issuer) {
+                        if is_upstream {
+                            entry.failed_at = Some(Instant::now());
+                        } else {
+                            entry.last_refresh = Some(now);
+                        }
                     } else {
-                        cache.last_refresh = Some(now);
+                        cache.evict_if_full(spec.issuer, now);
+                        let seq = cache.next_sequence();
+                        cache.issuers.insert(
+                            spec.issuer.to_owned(),
+                            IssuerKeys {
+                                jwks_uri: spec.jwks_uri_override.unwrap_or_default().to_owned(),
+                                via_override: spec.jwks_uri_override.is_some(),
+                                entries: Vec::new(),
+                                expires: now,
+                                last_refresh: (!is_upstream).then_some(now),
+                                failed_at: is_upstream.then_some(Instant::now()),
+                                bytes: 0,
+                                seq,
+                            },
+                        );
                     }
                 }
                 Err(error)
@@ -366,4 +505,61 @@ async fn bounded(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>>
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oidc::KeyCache;
+
+    #[test]
+    fn discovery_and_key_caches_evict_oldest_beyond_17_issuers() {
+        let now = Instant::now();
+        let future = now + Duration::from_secs(300);
+
+        let mut dcache = DiscoveryCache::default();
+        for idx in 0..20 {
+            let issuer = format!("https://issuer-{idx}.example.com");
+            dcache.insert_bounded(
+                issuer.clone(),
+                Discovery {
+                    issuer: issuer.clone(),
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                    jwks_uri: format!("{issuer}/jwks"),
+                    code_challenge_methods_supported: None,
+                },
+                future,
+                now,
+            );
+        }
+        assert_eq!(dcache.entries.len(), MAX_CACHED_ISSUERS);
+        assert!(!dcache.entries.contains_key("https://issuer-0.example.com"));
+        assert!(!dcache.entries.contains_key("https://issuer-1.example.com"));
+        assert!(!dcache.entries.contains_key("https://issuer-2.example.com"));
+        assert!(dcache.entries.contains_key("https://issuer-19.example.com"));
+
+        let mut kcache = KeyCache::default();
+        for idx in 0..20 {
+            let issuer = format!("https://issuer-{idx}.example.com");
+            kcache.evict_if_full(&issuer, now);
+            let seq = kcache.next_sequence();
+            kcache.issuers.insert(
+                issuer.clone(),
+                IssuerKeys {
+                    jwks_uri: format!("{issuer}/jwks"),
+                    via_override: false,
+                    entries: Vec::new(),
+                    expires: future,
+                    last_refresh: Some(now),
+                    failed_at: None,
+                    bytes: 128,
+                    seq,
+                },
+            );
+        }
+        assert_eq!(kcache.issuers.len(), MAX_CACHED_ISSUERS);
+        assert!(!kcache.issuers.contains_key("https://issuer-0.example.com"));
+        assert!(kcache.issuers.contains_key("https://issuer-19.example.com"));
+    }
 }

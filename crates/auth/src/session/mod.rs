@@ -81,11 +81,9 @@ impl Authority {
     }
     pub(crate) async fn save_mapping_inner(&self, mapping: Mapping, initial: bool) -> Result<()> {
         mapping.validate()?;
-        if self
+        if !self
             .active_external_auth()
-            .oidc
-            .as_ref()
-            .is_none_or(|oidc| oidc.issuer != mapping.issuer)
+            .has_configured_oidc_issuer(&mapping.issuer)
         {
             return Err(Error::InvalidArgument(
                 "mapping issuer must match configured OIDC issuer",
