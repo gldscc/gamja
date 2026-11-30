@@ -496,7 +496,7 @@ fn run_sparse_branch(
     let mut refs: Vec<(f32, &PostingList)> = Vec::with_capacity(loaded.len());
     refs.extend(loaded.iter().map(|(qw, arc)| (*qw, arc.as_ref())));
     let mode = match cached.metric {
-        contracts::table::SparseMetric::Bm25 { .. } => SparseScoreMode::Bm25 {
+        contracts::table::SparseMetric::Bm25 { .. } => SparseScoreMode::Bm25Table {
             doc_lens: &cached.doc_lens,
             avg_dl: cached.avg_doc_len(),
             params: cached.params,
@@ -664,5 +664,121 @@ mod tests {
             .map(|&(_, slot, _)| slot)
             .collect();
         assert_eq!(list1_102_slots, vec![1, 1]);
+    }
+
+    #[test]
+    fn sparse_branch_uses_doc_len_table_matching_block_max_wand() -> Result<()> {
+        use contracts::table::{
+            AttributeType, AttributeValue, KeyAttribute, KeySchema, ProvisionedThroughput,
+            PutItemReq, ReturnValues, SparseMetric, SparseTokenizerMode, TablePort,
+        };
+        use std::collections::BTreeMap;
+        use vector::sparse::{
+            BlockMaxWandIndex, Bm25Params, WandSearchScratch, tokenize_for_bm25,
+            tokenize_unicode_cjk,
+        };
+        use volume::{Limits, Store, device::Group};
+
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::new(
+            Group::create_image(dir.path().join("sparse-doclen-branch.img"), 32 << 20)?,
+            Limits::default(),
+        )?);
+        let engine = TableEngine::new(store.clone());
+        let table_id = TableId(31);
+        let sparse_spec = SparseIndexSpec {
+            name: "bm25_body".into(),
+            attribute: "body".into(),
+            metric: SparseMetric::Bm25 {
+                k1_millis: 1200,
+                b_millis: 750,
+            },
+            tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+        };
+        let schema = TableSchema {
+            id: table_id,
+            name: "bm25_table_parity".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: vec![sparse_spec.clone()],
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1_700_000_000_000,
+        };
+        engine.create_table(&schema)?;
+
+        let docs = [
+            ("d0", "rust storage engine"),
+            ("d1", "rust engine fast storage durable raft replication"),
+            ("d2", "storage engine consensus"),
+        ];
+        let mut wand = BlockMaxWandIndex::new(Bm25Params::from_millis(1200, 750)?)?;
+        for (idx, (pk, body)) in docs.iter().enumerate() {
+            let mut item = BTreeMap::new();
+            item.insert("pk".into(), AttributeValue::S((*pk).into()));
+            item.insert("body".into(), AttributeValue::S((*body).into()));
+            engine.put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+            let (tf_pairs, total_tokens) = tokenize_for_bm25(body);
+            wand.upsert_bm25_doc((idx + 1) as u64, &tf_pairs, total_tokens.max(1))?;
+        }
+
+        let snap = store.snapshot()?;
+        let cached = engine.get_or_open_sparse_index(&snap, table_id, &sparse_spec)?;
+        assert_eq!(cached.doc_lens.len(), docs.len());
+
+        let query = "rust storage";
+        let ctx = BranchExecCtx {
+            engine: &engine,
+            snap: &snap,
+            table_id,
+        };
+        let mut scratch = HybridSearchScratch::new();
+        let branch_hits = run_sparse_branch(
+            &ctx,
+            SparseBranchInput {
+                spec: &sparse_spec,
+                text_query: Some(query),
+                sparse_vector: None,
+                top_k: 10,
+            },
+            &FilterStage::Unfiltered,
+            &mut scratch,
+        )?;
+
+        let q_terms = tokenize_unicode_cjk(query);
+        let wand_table = wand.doc_len_table();
+        let mut wand_scratch = WandSearchScratch::new();
+        let expected_hits = wand.search_bm25_with_table_and_scratch(
+            &q_terms,
+            &wand_table,
+            10,
+            |_| true,
+            &mut wand_scratch,
+        )?;
+
+        assert_eq!(branch_hits.len(), expected_hits.len());
+        for ((b_id, b_score), (e_id, e_score)) in branch_hits.iter().zip(expected_hits.iter()) {
+            assert_eq!(b_id, e_id);
+            assert!(
+                (b_score - e_score).abs() < 1e-5,
+                "BM25 score mismatch for doc {b_id}: branch={b_score} expected={e_score}"
+            );
+        }
+        Ok(())
     }
 }
