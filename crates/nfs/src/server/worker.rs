@@ -1,5 +1,6 @@
 use super::{
-    Operation, Shared, Stage, Trace, batch, compound, pair, reads, request_trace, stable_write,
+    Operation, Shared, Stage, Trace, batch, compound, metadata_fast, pair, reads, request_trace,
+    stable_write,
 };
 use crate::{rpc, wire::*};
 use bytes::Bytes;
@@ -83,6 +84,10 @@ pub(super) fn serve_record(
     let Some(request) = reads::try_serve(&bytes, stream, shared, request, trace)? else {
         return Ok(());
     };
+    if let Some(response) = metadata_fast::try_serve(&bytes, shared, trace.map(Arc::as_ref))? {
+        drop(request);
+        return send_record(stream, &response, trace);
+    }
     let digest = *blake3::hash(&bytes).as_bytes();
     if let Some(response) = shared.replays.lookup(peer, digest)? {
         if let Some(trace) = trace
@@ -231,6 +236,9 @@ pub(super) fn process(
     shared: &Shared,
     trace: Option<&Trace>,
 ) -> io::Result<Bytes> {
+    if let Some(response) = metadata_fast::try_serve(bytes, shared, trace)? {
+        return Ok(Bytes::from(response));
+    }
     let digest = *blake3::hash(bytes).as_bytes();
     if let Some(response) = shared.replays.lookup(peer, digest)? {
         return Ok(response);
@@ -315,6 +323,7 @@ pub(super) fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<
     };
     drop(state_wait);
     let _state_held = trace.as_ref().map(|trace| trace.span(Stage::NfsStateHeld));
+    shared.sync_state_flags(&state);
     let reply = compound::run(
         call.body,
         &call.principal,
@@ -322,5 +331,6 @@ pub(super) fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<
         shared.fs.as_ref(),
         &shared.config,
     );
+    shared.sync_state_flags(&state);
     rpc::accepted(call.xid, 0, &reply)
 }
