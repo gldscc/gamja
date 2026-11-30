@@ -10,10 +10,10 @@ use contracts::table::{TableId, TableKey};
 use model::Result;
 use parking_lot::RwLock;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use vector::{
@@ -26,7 +26,7 @@ const DENSE_RECORD_TO_DOC_LIMIT: usize = 4 * 1024 * 1024;
 const DENSE_RECORD_TO_KEY_LIMIT: usize = 262_144;
 
 /// Maximum number of hot SPFresh posting lists retained per [`CachedSpfreshIndex`].
-/// Bounds resident quantized posting-list memory across large vector indexes via FIFO eviction.
+/// Bounds resident quantized posting-list memory across large vector indexes via CLOCK (second-chance) eviction.
 pub(crate) const MAX_CACHED_LISTS: usize = 1024;
 
 /// Lock-free per-`(table_id, vidx_id)` generation counter for `CachedSpfreshIndex` validation.
@@ -164,10 +164,18 @@ pub(super) struct CachedPostingEntry {
     pub(super) raw_byte_len: u32,
 }
 
+struct ClockSlot {
+    list_id: PostingListId,
+    entry: CachedPostingEntry,
+    referenced: AtomicBool,
+}
+
+/// Bounded hot posting-list cache with lock-free read-hit CLOCK (second-chance) eviction.
 struct BoundedListMap {
     max_lists: usize,
-    entries: HashMap<PostingListId, CachedPostingEntry>,
-    order: VecDeque<PostingListId>,
+    slots: Vec<ClockSlot>,
+    index: HashMap<PostingListId, usize>,
+    hand: usize,
 }
 
 impl BoundedListMap {
@@ -175,27 +183,62 @@ impl BoundedListMap {
         let cap = initial_cap.min(max_lists);
         Self {
             max_lists,
-            entries: HashMap::with_capacity(cap),
-            order: VecDeque::with_capacity(cap),
+            slots: Vec::with_capacity(cap),
+            index: HashMap::with_capacity(cap),
+            hand: 0,
         }
     }
 
+    #[inline]
     fn get(&self, list_id: &PostingListId) -> Option<&CachedPostingEntry> {
-        self.entries.get(list_id)
+        let &slot_idx = self.index.get(list_id)?;
+        let slot = &self.slots[slot_idx];
+        // Set the CLOCK reference bit under the shared read lock with zero write-lock upgrades.
+        if !slot.referenced.load(Ordering::Relaxed) {
+            slot.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(&slot.entry)
+    }
+
+    fn evict_clock_slot(&mut self) -> usize {
+        let len = self.slots.len();
+        debug_assert!(len > 0);
+        loop {
+            if self.hand >= len {
+                self.hand = 0;
+            }
+            let idx = self.hand;
+            self.hand = (idx + 1) % len;
+            if self.slots[idx].referenced.swap(false, Ordering::Relaxed) {
+                continue;
+            }
+            return idx;
+        }
     }
 
     fn insert_missing(&mut self, list_id: PostingListId, entry: CachedPostingEntry) {
-        if self.max_lists == 0 || self.entries.contains_key(&list_id) {
+        if self.max_lists == 0 || self.index.contains_key(&list_id) {
             return;
         }
-        while self.entries.len() >= self.max_lists {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
+        if self.slots.len() < self.max_lists {
+            let slot_idx = self.slots.len();
+            self.slots.push(ClockSlot {
+                list_id,
+                entry,
+                referenced: AtomicBool::new(false),
+            });
+            self.index.insert(list_id, slot_idx);
+            return;
         }
-        self.order.push_back(list_id);
-        self.entries.insert(list_id, entry);
+        let victim_idx = self.evict_clock_slot();
+        let old_id = self.slots[victim_idx].list_id;
+        self.index.remove(&old_id);
+        self.slots[victim_idx] = ClockSlot {
+            list_id,
+            entry,
+            referenced: AtomicBool::new(false),
+        };
+        self.index.insert(list_id, victim_idx);
     }
 
     fn get_or_insert(
@@ -203,8 +246,10 @@ impl BoundedListMap {
         list_id: PostingListId,
         entry: CachedPostingEntry,
     ) -> CachedPostingEntry {
-        if let Some(existing) = self.entries.get(&list_id) {
-            return existing.clone();
+        if let Some(&slot_idx) = self.index.get(&list_id) {
+            let slot = &self.slots[slot_idx];
+            slot.referenced.store(true, Ordering::Relaxed);
+            return slot.entry.clone();
         }
         self.insert_missing(list_id, entry.clone());
         entry
@@ -212,12 +257,103 @@ impl BoundedListMap {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, list_id: &PostingListId) -> bool {
+        self.index.contains_key(list_id)
     }
 
     #[cfg(test)]
     fn values(&self) -> impl Iterator<Item = &CachedPostingEntry> {
-        self.entries.values()
+        self.slots.iter().map(|slot| &slot.entry)
+    }
+}
+
+/// Forward lockstep cursor joining `\x82tbl/<tid>/meta/doc_map/<comp_key>` sequentially
+/// with `\x82tbl/<tid>/meta/spfresh_map/<vidx>/<comp_key>` without per-vector `snap.get()`.
+struct DocMapJoinCursor<'a> {
+    snap: &'a Snapshot,
+    prefix: Vec<u8>,
+    entries: Vec<(Vec<u8>, u32)>,
+    pos: usize,
+    next_cursor: Option<Vec<u8>>,
+    initialized: bool,
+    exhausted: bool,
+}
+
+impl<'a> DocMapJoinCursor<'a> {
+    fn new(snap: &'a Snapshot, prefix: Vec<u8>) -> Self {
+        Self {
+            snap,
+            prefix,
+            entries: Vec::new(),
+            pos: 0,
+            next_cursor: None,
+            initialized: false,
+            exhausted: false,
+        }
+    }
+
+    fn refill(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        loop {
+            let after = if self.initialized {
+                match self.next_cursor.as_deref() {
+                    Some(cursor) => Some(cursor),
+                    None => {
+                        self.exhausted = true;
+                        return Ok(false);
+                    }
+                }
+            } else {
+                self.initialized = true;
+                None
+            };
+            let page = self
+                .snap
+                .scan_prefix(&self.prefix, after, volume::tree::MAX_SCAN)?;
+            self.entries.clear();
+            self.pos = 0;
+            for (k, v) in &page.entries {
+                if v.len() == 4
+                    && let Some(comp_key) = k.strip_prefix(self.prefix.as_slice())
+                {
+                    let doc_id = u32::from_be_bytes([v[0], v[1], v[2], v[3]]);
+                    self.entries.push((comp_key.to_vec(), doc_id));
+                }
+            }
+            self.next_cursor = page.next_cursor.clone();
+            if !self.entries.is_empty() {
+                return Ok(true);
+            }
+            if self.next_cursor.is_none() {
+                self.exhausted = true;
+                return Ok(false);
+            }
+        }
+    }
+
+    fn lookup_advance(&mut self, comp_key: &[u8]) -> Result<Option<u32>> {
+        loop {
+            while self.pos < self.entries.len() {
+                match self.entries[self.pos].0.as_slice().cmp(comp_key) {
+                    std::cmp::Ordering::Less => self.pos += 1,
+                    std::cmp::Ordering::Equal => {
+                        let doc_id = self.entries[self.pos].1;
+                        self.pos += 1;
+                        return Ok(Some(doc_id));
+                    }
+                    std::cmp::Ordering::Greater => return Ok(None),
+                }
+            }
+            if !self.refill()? {
+                return Ok(None);
+            }
+        }
     }
 }
 
@@ -259,6 +395,11 @@ impl CachedSpfreshIndex {
         };
         let cold_manifest = load_cold_manifest_snap(snap, table_id, vidx_id)?.map(Arc::new);
         let has_doc_map = snap.get(&keys::doc_seq_key(table_id)?)?.is_some();
+        let mut doc_cursor = if has_doc_map {
+            Some(DocMapJoinCursor::new(snap, keys::doc_map_prefix(table_id)?))
+        } else {
+            None
+        };
         let mut grouped: HashMap<Vec<u8>, Vec<(VectorRecordId, PostingListId)>> = HashMap::new();
         let mut doc_pairs: Vec<(VectorRecordId, u32)> = Vec::new();
         let mut key_pairs: Vec<(VectorRecordId, TableKey)> = Vec::new();
@@ -271,12 +412,10 @@ impl CachedSpfreshIndex {
                 .entry(pk_ord)
                 .or_default()
                 .push((entry.record_id, entry.list_id));
-            if has_doc_map
+            if let Some(cursor) = doc_cursor.as_mut()
                 && let Some(comp_key) = k.strip_prefix(map_prefix.as_slice())
-                && let Some(raw_doc) = snap.get(&keys::doc_map_key(table_id, comp_key)?)?
-                && raw_doc.len() == 4
+                && let Some(doc_id) = cursor.lookup_advance(comp_key)?
             {
-                let doc_id = u32::from_be_bytes([raw_doc[0], raw_doc[1], raw_doc[2], raw_doc[3]]);
                 doc_pairs.push((entry.record_id, doc_id));
             }
             key_pairs.push((entry.record_id, key));
@@ -671,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_lists_evicts_fifo_at_capacity() -> Result<()> {
+    fn bounded_lists_evicts_clock_at_capacity() -> Result<()> {
         let cfg = test_spfresh_config();
         let mut bounded = BoundedListMap::with_capacity(MAX_CACHED_LISTS, 0);
         let total = MAX_CACHED_LISTS + 8;
@@ -680,10 +819,10 @@ mod tests {
         }
         assert_eq!(bounded.len(), MAX_CACHED_LISTS);
         for evicted in 0..8u32 {
-            assert!(bounded.get(&evicted).is_none());
+            assert!(!bounded.contains_key(&evicted));
         }
         for retained in 8..total as u32 {
-            assert!(bounded.get(&retained).is_some());
+            assert!(bounded.contains_key(&retained));
         }
 
         let dir = tempfile::tempdir()?;
@@ -714,6 +853,139 @@ mod tests {
         assert!(cached.lists.read().get(&1).is_none());
         assert!(cached.lists.read().get(&2).is_some());
         assert!(cached.lists.read().get(&3).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn clock_eviction_pins_hot_posting_lists_under_read_lock() -> Result<()> {
+        let cfg = test_spfresh_config();
+        let cached = test_cached_index(3, &[])?;
+        {
+            let mut map = cached.lists.write();
+            map.insert_missing(10, test_entry(&cfg, 10));
+            map.insert_missing(20, test_entry(&cfg, 20));
+            map.insert_missing(30, test_entry(&cfg, 30));
+        }
+
+        // Hit list 10 under a shared read lock (zero write-lock upgrade).
+        {
+            let guard = cached.lists.read();
+            assert!(guard.get(&10).is_some());
+        }
+
+        // Insert cold lists 40 and 50: CLOCK must skip hot list 10 and evict cold lists 20, 30.
+        {
+            let mut map = cached.lists.write();
+            map.insert_missing(40, test_entry(&cfg, 40));
+            assert!(map.contains_key(&10));
+            assert!(!map.contains_key(&20));
+
+            map.insert_missing(50, test_entry(&cfg, 50));
+            assert!(map.contains_key(&10));
+            assert!(!map.contains_key(&30));
+            assert!(map.contains_key(&40));
+            assert!(map.contains_key(&50));
+        }
+
+        // Keep 10 hot via another read hit while churning through more cold lists.
+        assert!(cached.lists.read().get(&10).is_some());
+        {
+            let mut map = cached.lists.write();
+            map.insert_missing(60, test_entry(&cfg, 60));
+            assert!(map.contains_key(&10));
+            assert!(!map.contains_key(&40));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_joins_doc_map_sequentially_across_multiple_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(
+            Group::create_image(dir.path().join("spfresh-docmap-join.img"), 32 << 20)?,
+            Limits::default(),
+        )?;
+        let table_id = TableId(77);
+        let vidx_id = 3;
+        let cfg = test_spfresh_config();
+        let directory = CentroidDirectory::new(cfg)?;
+        let dir_bytes = directory.encode()?;
+
+        store.transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(&keys::spfresh_dir_key(table_id, vidx_id)?, &dir_bytes)?;
+            tx.put(&keys::doc_seq_key(table_id)?, &1000u32.to_be_bytes())?;
+            Ok(())
+        })?;
+
+        // Write 320 rows (> 2 * MAX_SCAN=128) in bounded transactions with interleaved gaps:
+        // - i % 7 == 0: doc_map only (no spfresh_map entry)
+        // - i % 11 == 0: spfresh_map only (no doc_map entry)
+        // - otherwise: both present
+        for chunk_start in (0..320u32).step_by(40) {
+            store.transaction_wait(Duration::from_secs(5), |tx| {
+                for i in chunk_start..(chunk_start + 40).min(320) {
+                    let key = TableKey {
+                        pk: contracts::table::KeyScalar::String(format!("pk-{i:04}")),
+                        sk: None,
+                    };
+                    let comp_key = key.encode_composite_key()?;
+                    let has_doc = i % 11 != 0;
+                    let has_vec = i % 7 != 0;
+                    if has_doc {
+                        let doc_id = i + 1;
+                        tx.put(
+                            &keys::doc_map_key(table_id, &comp_key)?,
+                            &doc_id.to_be_bytes(),
+                        )?;
+                    }
+                    if has_vec {
+                        let entry = SpfreshMapEntry {
+                            record_id: u64::from(i),
+                            list_id: i % 4,
+                            version: 1,
+                            pk_hash: u64::from(i),
+                        };
+                        tx.put(
+                            &keys::spfresh_map_key(table_id, vidx_id, &comp_key)?,
+                            &entry.encode(),
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        let snap = store.snapshot()?;
+        let opened = CachedSpfreshIndex::open(
+            &snap,
+            table_id,
+            vidx_id,
+            Arc::new(SpfreshIndexGeneration::default()),
+            1,
+            snap.generation(),
+            Arc::new(AtomicVectorPerfMetrics::default()),
+        )?
+        .expect("cached index should open");
+
+        for i in 0..320u32 {
+            let has_doc = i % 11 != 0;
+            let has_vec = i % 7 != 0;
+            let rec_id = u64::from(i);
+            if has_vec {
+                let expected_key = TableKey {
+                    pk: contracts::table::KeyScalar::String(format!("pk-{i:04}")),
+                    sk: None,
+                };
+                assert_eq!(opened.record_to_key.get(rec_id), Some(&expected_key));
+            } else {
+                assert_eq!(opened.record_to_key.get(rec_id), None);
+            }
+            if has_vec && has_doc {
+                assert_eq!(opened.record_to_doc.get(rec_id), Some(i + 1));
+            } else {
+                assert_eq!(opened.record_to_doc.get(rec_id), None);
+            }
+        }
         Ok(())
     }
 }
