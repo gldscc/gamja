@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Transport-independent identifiers, operation decisions, and errors.
+pub mod atomic;
 pub mod binary;
 pub mod cache;
 pub mod cache_padded;
@@ -13,6 +14,7 @@ pub mod pattern;
 mod publication;
 pub mod sync;
 pub mod time;
+pub use atomic::{AtomicPeak, ShardedCounter};
 pub use cache::ClockCache;
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use lock_order::{
