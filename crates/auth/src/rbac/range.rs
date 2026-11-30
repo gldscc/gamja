@@ -110,215 +110,15 @@ impl Authority {
         identity: Option<&Identity>,
         scim: Option<&ScimEnrichment>,
     ) -> ViewerRange {
-        let mut bucket_targets = Vec::new();
-        let mut bucket_write = false;
-        let mut bucket_delete = false;
-        if let Some(catalog) = &self.config.user_catalog {
-            for bucket in catalog.buckets() {
-                if !access.allows("s3:ListBucket", &format!("arn:aws:s3:::{bucket}")) {
-                    continue;
-                }
-                let (allow_patterns, deny_patterns) =
-                    collect_target_patterns(access.rbac.as_ref(), "objects", &format!("{bucket}/"));
-                let can_put = can_target_action(
-                    access,
-                    "objects",
-                    "put",
-                    &bucket,
-                    &format!("arn:aws:s3:::{bucket}/*"),
-                );
-                let can_del = can_target_action(
-                    access,
-                    "objects",
-                    "delete",
-                    &bucket,
-                    &format!("arn:aws:s3:::{bucket}/*"),
-                );
-                bucket_write |= can_put;
-                bucket_delete |= can_del;
-                let mode = if can_put
-                    && can_del
-                    && deny_patterns.is_empty()
-                    && allow_patterns
-                        .iter()
-                        .any(|p| p == "*" || p == &format!("{bucket}/*"))
-                {
-                    "full"
-                } else if can_put || can_del {
-                    "read_write"
-                } else {
-                    "read_only"
-                };
-                bucket_targets.push(TargetScope {
-                    id: bucket.clone(),
-                    name: bucket,
-                    access: mode.into(),
-                    read_only: !can_put && !can_del,
-                    allow_patterns,
-                    deny_patterns,
-                });
-            }
-        }
-        let buckets_can_create = access.can_attempt("buckets", "create");
-
-        let mut file_targets = Vec::new();
-        let mut file_write = false;
-        let mut file_delete = false;
-        let mut webdav_any = false;
-        if let Some(files) = &self.config.user_files {
-            for share in files.shares() {
-                if !access.resource("shares", "get", &share.id) {
-                    continue;
-                }
-                let (allow_patterns, deny_patterns) = collect_target_patterns(
-                    access.rbac.as_ref(),
-                    "files",
-                    &format!("{}/", share.id),
-                );
-                let can_list_root = access.resource("files", "list", &format!("{}/", share.id));
-                webdav_any |= self.config.webdav.is_some() && can_list_root;
-                let can_put = !share.read_only
-                    && can_target_action(
-                        access,
-                        "files",
-                        "put",
-                        &share.id,
-                        &format!("{}/", share.id),
-                    );
-                let can_del = !share.read_only
-                    && can_target_action(
-                        access,
-                        "files",
-                        "delete",
-                        &share.id,
-                        &format!("{}/", share.id),
-                    );
-                file_write |= can_put;
-                file_delete |= can_del;
-                let mode = if share.read_only || (!can_put && !can_del) {
-                    "read_only"
-                } else if can_put && can_del && deny_patterns.is_empty() {
-                    "full"
-                } else {
-                    "read_write"
-                };
-                file_targets.push(TargetScope {
-                    id: share.id,
-                    name: share.name,
-                    access: mode.into(),
-                    read_only: share.read_only || (!can_put && !can_del),
-                    allow_patterns,
-                    deny_patterns,
-                });
-            }
-        }
-        let files_can_create = access.can_attempt("shares", "create");
-
-        let registry = if let Some(port) = &self.config.user_registry {
-            let grants = identity.map_or_else(
-                || crate::user::registry::Grants {
-                    any_access: true,
-                    any_pull: true,
-                    any_push: true,
-                    catalog: true,
-                    pull: true,
-                    push: true,
-                    delete: true,
-                    ..Default::default()
-                },
-                |id| port.grants(id, None),
-            );
-            let can_catalog = grants.catalog
-                && access
-                    .rbac
-                    .as_ref()
-                    .is_none_or(|p| p.allows("registry", "catalog", "*"));
-            let can_pull = grants.any_pull
-                && access
-                    .rbac
-                    .as_ref()
-                    .is_none_or(|p| p.could_allow("registry", "pull"));
-            let can_push = grants.any_push
-                && access
-                    .rbac
-                    .as_ref()
-                    .is_none_or(|p| p.could_allow("registry", "push"));
-            let can_delete = (grants.delete || grants.any_push)
-                && access
-                    .rbac
-                    .as_ref()
-                    .is_none_or(|p| p.could_allow("registry", "delete"));
-            let patterns = access.rbac.as_ref().map_or_else(
-                || vec!["*".into()],
-                |p| {
-                    p.rules_matching_subject("registry")
-                        .filter(|(_, _, deny, _)| !*deny)
-                        .map(|(_, obj, _, _)| obj.to_owned())
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect()
-                },
-            );
-            RegistryRange {
-                configured: true,
-                accessible: grants.any_access && (can_catalog || can_pull || can_push),
-                can_catalog,
-                can_pull,
-                can_push,
-                can_delete,
-                patterns,
-            }
-        } else {
-            RegistryRange {
-                configured: false,
-                accessible: false,
-                can_catalog: false,
-                can_pull: false,
-                can_push: false,
-                can_delete: false,
-                patterns: Vec::new(),
-            }
-        };
-
+        let buckets = self.compute_bucket_range(access);
+        let files = self.compute_file_share_range(access);
+        let registry = self.compute_registry_range(access, identity);
         let effective_rules = access
             .rbac
             .as_ref()
             .map_or_else(Vec::new, |p| p.effective_rules());
-        let any_space =
-            !bucket_targets.is_empty() || !file_targets.is_empty() || registry.accessible;
-        let any_write = bucket_write
-            || buckets_can_create
-            || file_write
-            || files_can_create
-            || registry.can_push;
-        let access_level = if access.is_admin && access.rbac.is_none() {
-            "full_admin"
-        } else if access.is_admin {
-            "scoped_admin"
-        } else if any_write {
-            "scoped_editor"
-        } else if any_space {
-            "read_only"
-        } else {
-            "restricted"
-        };
-
-        let roles = access.rbac.as_ref().map_or_else(
-            || {
-                access
-                    .role
-                    .as_ref()
-                    .map(|r| {
-                        r.split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            },
-            |p| p.roles().map(str::to_owned).collect(),
-        );
+        let access_level = compute_access_level(access, &buckets, &files, &registry);
+        let roles = collect_viewer_roles(access);
 
         ViewerRange {
             access_level: access_level.into(),
@@ -341,26 +141,207 @@ impl Authority {
             permissions_revision: access.revision.clone(),
             admin_console: access.is_admin,
             spaces: SpacesRange {
-                buckets: BucketRange {
-                    accessible: !bucket_targets.is_empty() || buckets_can_create,
-                    can_create: buckets_can_create,
-                    can_write: bucket_write,
-                    can_delete: bucket_delete,
-                    count: bucket_targets.len(),
-                    targets: bucket_targets,
-                },
-                files: FileShareRange {
-                    accessible: !file_targets.is_empty() || files_can_create,
-                    can_create: files_can_create,
-                    can_write: file_write,
-                    can_delete: file_delete,
-                    webdav: webdav_any,
-                    count: file_targets.len(),
-                    targets: file_targets,
-                },
+                buckets,
+                files,
                 registry,
             },
             effective_rules,
+        }
+    }
+
+    fn compute_bucket_range(&self, access: &crate::user::Access) -> BucketRange {
+        let mut targets = Vec::new();
+        let mut can_write = false;
+        let mut can_delete = false;
+        if let Some(catalog) = &self.config.user_catalog {
+            for bucket in catalog.buckets() {
+                if !access.allows("s3:ListBucket", &format!("arn:aws:s3:::{bucket}")) {
+                    continue;
+                }
+                let (allow_patterns, deny_patterns) =
+                    collect_target_patterns(access.rbac.as_ref(), "objects", &format!("{bucket}/"));
+                let can_put = can_target_action(
+                    access,
+                    "objects",
+                    "put",
+                    &bucket,
+                    &format!("arn:aws:s3:::{bucket}/*"),
+                );
+                let can_del = can_target_action(
+                    access,
+                    "objects",
+                    "delete",
+                    &bucket,
+                    &format!("arn:aws:s3:::{bucket}/*"),
+                );
+                can_write |= can_put;
+                can_delete |= can_del;
+                let mode = if can_put
+                    && can_del
+                    && deny_patterns.is_empty()
+                    && allow_patterns
+                        .iter()
+                        .any(|p| p == "*" || p == &format!("{bucket}/*"))
+                {
+                    "full"
+                } else if can_put || can_del {
+                    "read_write"
+                } else {
+                    "read_only"
+                };
+                targets.push(TargetScope {
+                    id: bucket.clone(),
+                    name: bucket,
+                    access: mode.into(),
+                    read_only: !can_put && !can_del,
+                    allow_patterns,
+                    deny_patterns,
+                });
+            }
+        }
+        let can_create = access.can_attempt("buckets", "create");
+        BucketRange {
+            accessible: !targets.is_empty() || can_create,
+            can_create,
+            can_write,
+            can_delete,
+            count: targets.len(),
+            targets,
+        }
+    }
+
+    fn compute_file_share_range(&self, access: &crate::user::Access) -> FileShareRange {
+        let mut targets = Vec::new();
+        let mut can_write = false;
+        let mut can_delete = false;
+        let mut webdav = false;
+        if let Some(files) = &self.config.user_files {
+            for share in files.shares() {
+                if !access.resource("shares", "get", &share.id) {
+                    continue;
+                }
+                let (allow_patterns, deny_patterns) = collect_target_patterns(
+                    access.rbac.as_ref(),
+                    "files",
+                    &format!("{}/", share.id),
+                );
+                let can_list_root = access.resource("files", "list", &format!("{}/", share.id));
+                webdav |= self.config.webdav.is_some() && can_list_root;
+                let can_put = !share.read_only
+                    && can_target_action(
+                        access,
+                        "files",
+                        "put",
+                        &share.id,
+                        &format!("{}/", share.id),
+                    );
+                let can_del = !share.read_only
+                    && can_target_action(
+                        access,
+                        "files",
+                        "delete",
+                        &share.id,
+                        &format!("{}/", share.id),
+                    );
+                can_write |= can_put;
+                can_delete |= can_del;
+                let mode = if share.read_only || (!can_put && !can_del) {
+                    "read_only"
+                } else if can_put && can_del && deny_patterns.is_empty() {
+                    "full"
+                } else {
+                    "read_write"
+                };
+                targets.push(TargetScope {
+                    id: share.id,
+                    name: share.name,
+                    access: mode.into(),
+                    read_only: share.read_only || (!can_put && !can_del),
+                    allow_patterns,
+                    deny_patterns,
+                });
+            }
+        }
+        let can_create = access.can_attempt("shares", "create");
+        FileShareRange {
+            accessible: !targets.is_empty() || can_create,
+            can_create,
+            can_write,
+            can_delete,
+            webdav,
+            count: targets.len(),
+            targets,
+        }
+    }
+
+    fn compute_registry_range(
+        &self,
+        access: &crate::user::Access,
+        identity: Option<&Identity>,
+    ) -> RegistryRange {
+        let Some(port) = &self.config.user_registry else {
+            return RegistryRange {
+                configured: false,
+                accessible: false,
+                can_catalog: false,
+                can_pull: false,
+                can_push: false,
+                can_delete: false,
+                patterns: Vec::new(),
+            };
+        };
+        let grants = identity.map_or_else(
+            || crate::user::registry::Grants {
+                any_access: true,
+                any_pull: true,
+                any_push: true,
+                catalog: true,
+                pull: true,
+                push: true,
+                delete: true,
+                ..Default::default()
+            },
+            |id| port.grants(id, None),
+        );
+        let can_catalog = grants.catalog
+            && access
+                .rbac
+                .as_ref()
+                .is_none_or(|p| p.allows("registry", "catalog", "*"));
+        let can_pull = grants.any_pull
+            && access
+                .rbac
+                .as_ref()
+                .is_none_or(|p| p.could_allow("registry", "pull"));
+        let can_push = grants.any_push
+            && access
+                .rbac
+                .as_ref()
+                .is_none_or(|p| p.could_allow("registry", "push"));
+        let can_delete = (grants.delete || grants.any_push)
+            && access
+                .rbac
+                .as_ref()
+                .is_none_or(|p| p.could_allow("registry", "delete"));
+        let patterns = access.rbac.as_ref().map_or_else(
+            || vec!["*".into()],
+            |p| {
+                p.rules_matching_subject("registry")
+                    .filter(|(_, _, deny, _)| !*deny)
+                    .map(|(_, obj, _, _)| obj.to_owned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            },
+        );
+        RegistryRange {
+            configured: true,
+            accessible: grants.any_access && (can_catalog || can_pull || can_push),
+            can_catalog,
+            can_pull,
+            can_push,
+            can_delete,
+            patterns,
         }
     }
 
@@ -448,6 +429,50 @@ impl Authority {
         };
         Ok(self.compute_viewer_range(&access, Some(&identity), scim.as_ref()))
     }
+}
+
+fn compute_access_level(
+    access: &crate::user::Access,
+    buckets: &BucketRange,
+    files: &FileShareRange,
+    registry: &RegistryRange,
+) -> &'static str {
+    let any_space = !buckets.targets.is_empty() || !files.targets.is_empty() || registry.accessible;
+    let any_write = buckets.can_write
+        || buckets.can_create
+        || files.can_write
+        || files.can_create
+        || registry.can_push;
+    if access.is_admin && access.rbac.is_none() {
+        "full_admin"
+    } else if access.is_admin {
+        "scoped_admin"
+    } else if any_write {
+        "scoped_editor"
+    } else if any_space {
+        "read_only"
+    } else {
+        "restricted"
+    }
+}
+
+fn collect_viewer_roles(access: &crate::user::Access) -> Vec<String> {
+    access.rbac.as_ref().map_or_else(
+        || {
+            access
+                .role
+                .as_ref()
+                .map(|r| {
+                    r.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        },
+        |p| p.roles().map(str::to_owned).collect(),
+    )
 }
 
 fn can_target_action(

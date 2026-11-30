@@ -175,25 +175,25 @@ AssertionConsumerServiceURL=\"{}\">\
         let _permit = self.enter()?;
         let ext = self.active_external_auth();
         let config = ext.saml.as_ref().ok_or(Error::Unauthorized)?;
-        if pending_cookie.len() != 43
-            || saml_response_b64.is_empty()
-            || saml_response_b64.len() > 64 * 1024
-        {
-            return Err(Error::Unauthorized);
-        }
-        let cleaned_b64: String = saml_response_b64
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        let raw_xml = STANDARD
-            .decode(cleaned_b64)
-            .map_err(|_| Error::Unauthorized)?;
-        let xml_str = std::str::from_utf8(&raw_xml).map_err(|_| Error::Unauthorized)?;
-        let response_el = xml::parse_xml(xml_str)?;
-        if response_el.local != "Response" {
-            return Err(Error::Unauthorized);
-        }
+        let response_el = decode_saml_response(saml_response_b64, pending_cookie)?;
+        let in_response_to = self
+            .consume_saml_flow(&response_el, relay_state, pending_cookie)
+            .await?;
+        let (assertion, issuer) = verify_saml_signature_and_issuer(config, &response_el)?;
+        let subject =
+            self.validate_saml_conditions_and_subject(config, assertion, &in_response_to)?;
+        let (identity, role_arn) =
+            self.build_saml_identity(config, &ext, assertion, issuer, subject)?;
+        self.create_session(Principal::External { identity, role_arn })
+            .await
+    }
 
+    async fn consume_saml_flow(
+        &self,
+        response_el: &xml::Element,
+        relay_state: Option<&str>,
+        pending_cookie: &str,
+    ) -> Result<String> {
         let in_response_to = response_el
             .attr("InResponseTo")
             .ok_or(Error::Unauthorized)?;
@@ -225,7 +225,6 @@ AssertionConsumerServiceURL=\"{}\">\
         }
         self.delete_counted(Kind::Flow, &flow_key, &raw_flow)
             .await?;
-
         if let Some(dest) = response_el.attr("Destination")
             && dest != self.saml_acs_url()?.as_str()
         {
@@ -239,46 +238,15 @@ AssertionConsumerServiceURL=\"{}\">\
         if status_code != "urn:oasis:names:tc:SAML:2.0:status:Success" {
             return Err(Error::Unauthorized);
         }
+        Ok(in_response_to.to_owned())
+    }
 
-        let cert_key = xml::parse_x509_pem(&config.idp_certificate_pem)?;
-        if response_el.count_descendants_local("Assertion") != 1 {
-            return Err(Error::Unauthorized);
-        }
-        let assertion = response_el
-            .find_local("Assertion")
-            .ok_or(Error::Unauthorized)?;
-
-        let assertion_sigs = assertion.count_children_local("Signature");
-        let response_sigs = response_el.count_children_local("Signature");
-        if assertion_sigs > 1
-            || response_sigs > 1
-            || response_el.count_descendants_local("Signature") != assertion_sigs + response_sigs
-        {
-            return Err(Error::Unauthorized);
-        }
-        let (assertion_signed, response_signed) = if assertion_sigs == 1 {
-            xml::verify_signed_element(assertion, &cert_key)?;
-            (true, false)
-        } else if response_sigs == 1 {
-            xml::verify_signed_element(&response_el, &cert_key)?;
-            (false, true)
-        } else {
-            return Err(Error::Unauthorized);
-        };
-
-        let issuer = match (assertion_signed, response_signed) {
-            (true, false) => assertion.find_local("Issuer"),
-            (_, true) => assertion
-                .find_local("Issuer")
-                .or_else(|| response_el.find_local("Issuer")),
-            (false, false) => return Err(Error::Unauthorized),
-        }
-        .map(|el| el.text().trim().to_owned())
-        .unwrap_or_default();
-        if issuer != config.entity_id {
-            return Err(Error::Unauthorized);
-        }
-
+    fn validate_saml_conditions_and_subject(
+        &self,
+        config: &SamlConfig,
+        assertion: &xml::Element,
+        in_response_to: &str,
+    ) -> Result<String> {
         let now = crate::now()?;
         let skew = config.clock_skew_secs;
         let conditions = assertion
@@ -314,7 +282,6 @@ AssertionConsumerServiceURL=\"{}\">\
             .map(|el| el.text().trim().to_owned())
             .filter(|s| !s.is_empty())
             .ok_or(Error::Unauthorized)?;
-
         let acs_url = self.saml_acs_url()?;
         if subject_el.count_children_local("SubjectConfirmation") != 1 {
             return Err(Error::Unauthorized);
@@ -340,32 +307,18 @@ AssertionConsumerServiceURL=\"{}\">\
         if now >= parse_saml_iso8601(noa_s)?.saturating_add(skew) {
             return Err(Error::Unauthorized);
         }
+        Ok(subject)
+    }
 
-        let mut attrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if let Some(stmt) = assertion.find_local("AttributeStatement") {
-            for attr in stmt
-                .children_elements()
-                .filter(|el| el.local == "Attribute")
-            {
-                let Some(name) = attr.attr("Name") else {
-                    continue;
-                };
-                if name.is_empty() || name.len() > 128 {
-                    continue;
-                }
-                let values: Vec<String> = attr
-                    .children_elements()
-                    .filter(|v| v.local == "AttributeValue")
-                    .map(|v| v.text().trim().to_owned())
-                    .filter(|v| !v.is_empty() && v.len() <= 256)
-                    .take(64)
-                    .collect();
-                if !values.is_empty() {
-                    attrs.insert(name.to_owned(), values);
-                }
-            }
-        }
-
+    fn build_saml_identity(
+        &self,
+        config: &SamlConfig,
+        ext: &crate::external_auth::ExternalAuthState,
+        assertion: &xml::Element,
+        issuer: String,
+        subject: String,
+    ) -> Result<(Identity, String)> {
+        let attrs = extract_saml_attributes(assertion);
         let groups = attrs
             .get(&config.groups_attribute)
             .cloned()
@@ -396,7 +349,6 @@ AssertionConsumerServiceURL=\"{}\">\
                 }
             }
         }
-
         if let Some((claim, _)) = &ext.admin_claim
             && !matches!(claim.as_str(), "groups" | "roles" | "sub")
             && !claims.contains_key(claim)
@@ -426,9 +378,102 @@ AssertionConsumerServiceURL=\"{}\">\
         } else {
             "saml:admin_claim".into()
         };
-        self.create_session(Principal::External { identity, role_arn })
-            .await
+        Ok((identity, role_arn))
     }
+}
+
+fn decode_saml_response(saml_response_b64: &str, pending_cookie: &str) -> Result<xml::Element> {
+    if pending_cookie.len() != 43
+        || saml_response_b64.is_empty()
+        || saml_response_b64.len() > 64 * 1024
+    {
+        return Err(Error::Unauthorized);
+    }
+    let cleaned_b64: String = saml_response_b64
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let raw_xml = STANDARD
+        .decode(cleaned_b64)
+        .map_err(|_| Error::Unauthorized)?;
+    let xml_str = std::str::from_utf8(&raw_xml).map_err(|_| Error::Unauthorized)?;
+    let response_el = xml::parse_xml(xml_str)?;
+    if response_el.local != "Response" {
+        return Err(Error::Unauthorized);
+    }
+    Ok(response_el)
+}
+
+fn verify_saml_signature_and_issuer<'a>(
+    config: &SamlConfig,
+    response_el: &'a xml::Element,
+) -> Result<(&'a xml::Element, String)> {
+    let cert_key = xml::parse_x509_pem(&config.idp_certificate_pem)?;
+    if response_el.count_descendants_local("Assertion") != 1 {
+        return Err(Error::Unauthorized);
+    }
+    let assertion = response_el
+        .find_local("Assertion")
+        .ok_or(Error::Unauthorized)?;
+    let assertion_sigs = assertion.count_children_local("Signature");
+    let response_sigs = response_el.count_children_local("Signature");
+    if assertion_sigs > 1
+        || response_sigs > 1
+        || response_el.count_descendants_local("Signature") != assertion_sigs + response_sigs
+    {
+        return Err(Error::Unauthorized);
+    }
+    let (assertion_signed, response_signed) = if assertion_sigs == 1 {
+        xml::verify_signed_element(assertion, &cert_key)?;
+        (true, false)
+    } else if response_sigs == 1 {
+        xml::verify_signed_element(response_el, &cert_key)?;
+        (false, true)
+    } else {
+        return Err(Error::Unauthorized);
+    };
+    let issuer = match (assertion_signed, response_signed) {
+        (true, false) => assertion.find_local("Issuer"),
+        (_, true) => assertion
+            .find_local("Issuer")
+            .or_else(|| response_el.find_local("Issuer")),
+        (false, false) => return Err(Error::Unauthorized),
+    }
+    .map(|el| el.text().trim().to_owned())
+    .unwrap_or_default();
+    if issuer != config.entity_id {
+        return Err(Error::Unauthorized);
+    }
+    Ok((assertion, issuer))
+}
+
+fn extract_saml_attributes(assertion: &xml::Element) -> BTreeMap<String, Vec<String>> {
+    let mut attrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(stmt) = assertion.find_local("AttributeStatement") else {
+        return attrs;
+    };
+    for attr in stmt
+        .children_elements()
+        .filter(|el| el.local == "Attribute")
+    {
+        let Some(name) = attr.attr("Name") else {
+            continue;
+        };
+        if name.is_empty() || name.len() > 128 {
+            continue;
+        }
+        let values: Vec<String> = attr
+            .children_elements()
+            .filter(|v| v.local == "AttributeValue")
+            .map(|v| v.text().trim().to_owned())
+            .filter(|v| !v.is_empty() && v.len() <= 256)
+            .take(64)
+            .collect();
+        if !values.is_empty() {
+            attrs.insert(name.to_owned(), values);
+        }
+    }
+    attrs
 }
 
 /// Parse UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ` or fractional seconds / `+00:00`) into unix seconds.

@@ -25,20 +25,41 @@ impl Authority {
         request: Request<Incoming>,
         ctx: AuthRouteContext<'_>,
     ) -> Result<Response<Full<Bytes>>> {
-        let AuthRouteContext {
-            peer,
-            method,
-            path,
-            query,
-            cookie,
-            pending,
-            saml_pending,
-            csrf,
-            console_navigation,
-        } = ctx;
-        match (method.as_str(), path) {
+        match (ctx.method.as_str(), ctx.path) {
+            ("GET", "/auth/rbac")
+            | ("POST", "/auth/rbac")
+            | ("POST", "/auth/rbac/simulate")
+            | ("GET", "/auth/range")
+            | ("GET", "/auth/directory") => self.handle_rbac_route(request, &ctx).await,
+            ("POST", "/auth/scim/tokens")
+            | ("POST", "/auth/scim/tokens/revoke")
+            | ("POST", "/auth/scim/users/status") => self.handle_scim_route(request, &ctx).await,
+            ("GET", "/auth/saml/metadata")
+            | ("GET", "/auth/saml/start")
+            | ("POST", "/auth/saml/acs") => self.handle_saml_route(request, &ctx).await,
+            ("GET", "/auth/oidc/start") | ("GET", "/auth/oidc/callback") => {
+                self.handle_oidc_route(&ctx).await
+            }
+            ("GET", "/auth/status")
+            | ("GET", "/auth/session")
+            | ("POST", "/auth/local/login")
+            | ("POST", "/auth/logout")
+            | ("POST", "/auth/admin/disable")
+            | ("POST", "/auth/mapping")
+            | ("POST", "/auth/revoke") => self.handle_session_route(request, &ctx).await,
+            ("POST", "/") | ("POST", "/sts") => self.handle_sts_route(request).await,
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    async fn handle_rbac_route(
+        &self,
+        request: Request<Incoming>,
+        ctx: &AuthRouteContext<'_>,
+    ) -> Result<Response<Full<Bytes>>> {
+        match (ctx.method.as_str(), ctx.path) {
             ("GET", "/auth/rbac") => {
-                self.require_resource(cookie, None, "rbac", "get", "policy")
+                self.require_resource(ctx.cookie, None, "rbac", "get", "policy")
                     .await?;
                 match self.active_rbac() {
                     Some(p) => json(
@@ -49,16 +70,28 @@ impl Authority {
             }
             ("POST", "/auth/rbac") => {
                 let settings: crate::rbac::Settings = body_json(request).await?;
-                let revision = self.update_rbac(cookie, csrf, settings).await?;
+                let revision = self.update_rbac(ctx.cookie, ctx.csrf, settings).await?;
                 json(&serde_json::json!({"ok":true,"revision":revision}))
             }
             ("POST", "/auth/rbac/simulate") => {
                 let req: crate::rbac::range::SimulateRequest = body_json(request).await?;
-                let range = self.simulate_viewer_range(cookie, csrf, req).await?;
+                let range = self
+                    .simulate_viewer_range(ctx.cookie, ctx.csrf, req)
+                    .await?;
                 json(&range)
             }
-            ("GET", "/auth/range") => json(&self.viewer_range(cookie).await?),
-            ("GET", "/auth/directory") => json(&self.list_directory(cookie).await?),
+            ("GET", "/auth/range") => json(&self.viewer_range(ctx.cookie).await?),
+            ("GET", "/auth/directory") => json(&self.list_directory(ctx.cookie).await?),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    async fn handle_scim_route(
+        &self,
+        request: Request<Incoming>,
+        ctx: &AuthRouteContext<'_>,
+    ) -> Result<Response<Full<Bytes>>> {
+        match (ctx.method.as_str(), ctx.path) {
             ("POST", "/auth/scim/tokens") => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -66,7 +99,11 @@ impl Authority {
                     name: String,
                 }
                 let input: CreateToken = body_json(request).await?;
-                json(&self.issue_scim_token(cookie, csrf, &input.name).await?)
+                json(
+                    &self
+                        .issue_scim_token(ctx.cookie, ctx.csrf, &input.name)
+                        .await?,
+                )
             }
             ("POST", "/auth/scim/tokens/revoke") => {
                 #[derive(Deserialize)]
@@ -75,7 +112,8 @@ impl Authority {
                     id: String,
                 }
                 let input: RevokeToken = body_json(request).await?;
-                self.revoke_scim_token(cookie, csrf, &input.id).await?;
+                self.revoke_scim_token(ctx.cookie, ctx.csrf, &input.id)
+                    .await?;
                 Ok(text(204, ""))
             }
             ("POST", "/auth/scim/users/status") => {
@@ -86,10 +124,20 @@ impl Authority {
                     active: bool,
                 }
                 let input: UserStatus = body_json(request).await?;
-                self.set_scim_user_active(cookie, csrf, &input.id, input.active)
+                self.set_scim_user_active(ctx.cookie, ctx.csrf, &input.id, input.active)
                     .await?;
                 Ok(text(204, ""))
             }
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    async fn handle_saml_route(
+        &self,
+        request: Request<Incoming>,
+        ctx: &AuthRouteContext<'_>,
+    ) -> Result<Response<Full<Bytes>>> {
+        match (ctx.method.as_str(), ctx.path) {
             ("GET", "/auth/saml/metadata") => {
                 let xml = self.saml_metadata()?;
                 let mut response = text(200, &xml);
@@ -101,115 +149,129 @@ impl Authority {
             }
             ("GET", "/auth/saml/start") => {
                 let start = self.saml_start().await?;
-                let mut response = text(302, "");
-                response.headers_mut().insert(
-                    http::header::LOCATION,
-                    start
-                        .authorization_url
-                        .parse()
-                        .map_err(|_| Error::Unauthorized)?,
-                );
                 let secure = self.config.public_origin.scheme() == "https";
-                set_cookie(
-                    &mut response,
+                self.redirect_with_pending_cookie(
+                    &start,
                     "gamja_saml_pending",
-                    &start.pending_cookie,
                     if secure { "None" } else { "Lax" },
-                    secure,
-                    300,
-                )?;
-                Ok(response)
+                )
             }
             ("POST", "/auth/saml/acs") => {
                 let raw = body(request).await?;
                 let fields = form(&raw)?;
                 let saml_resp = field(&fields, "SAMLResponse")?;
                 let relay_state = fields.get("RelayState").map(String::as_str);
-                let session = self.saml_acs(saml_resp, relay_state, saml_pending).await?;
-                let mut response = if console_navigation {
-                    let mut response = text(303, "");
-                    response.headers_mut().insert(
-                        http::header::LOCATION,
-                        http::HeaderValue::from_static("/console/"),
-                    );
-                    response
-                } else {
-                    json(&session)?
-                };
+                let session = self
+                    .saml_acs(saml_resp, relay_state, ctx.saml_pending)
+                    .await?;
                 let secure = self.config.public_origin.scheme() == "https";
-                set_cookie(
-                    &mut response,
-                    "gamja_session",
-                    &session.cookie,
-                    "Strict",
-                    secure,
-                    self.config.session_ttl.as_secs(),
-                )?;
-                set_cookie(
-                    &mut response,
+                self.complete_external_login_response(
+                    &session,
+                    ctx.console_navigation,
                     "gamja_saml_pending",
-                    "",
                     if secure { "None" } else { "Lax" },
-                    secure,
-                    0,
-                )?;
-                Ok(response)
+                )
             }
-            ("GET", "/auth/status") => json(&self.status().await?),
-            ("GET", "/auth/session") => json(&self.user_session(cookie).await?),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    async fn handle_oidc_route(&self, ctx: &AuthRouteContext<'_>) -> Result<Response<Full<Bytes>>> {
+        match (ctx.method.as_str(), ctx.path) {
             ("GET", "/auth/oidc/start") => {
                 let start = self.oidc_start().await?;
-                let mut response = text(302, "");
-                response.headers_mut().insert(
-                    http::header::LOCATION,
-                    start
-                        .authorization_url
-                        .parse()
-                        .map_err(|_| Error::Unauthorized)?,
-                );
-                set_cookie(
-                    &mut response,
-                    "gamja_oidc_pending",
-                    &start.pending_cookie,
-                    "Lax",
-                    self.config.public_origin.scheme() == "https",
-                    300,
-                )?;
-                Ok(response)
+                self.redirect_with_pending_cookie(&start, "gamja_oidc_pending", "Lax")
             }
             ("GET", "/auth/oidc/callback") => {
-                let fields = form(query.as_bytes())?;
+                let fields = form(ctx.query.as_bytes())?;
                 let session = self
-                    .oidc_callback(field(&fields, "state")?, field(&fields, "code")?, pending)
+                    .oidc_callback(
+                        field(&fields, "state")?,
+                        field(&fields, "code")?,
+                        ctx.pending,
+                    )
                     .await?;
-                let mut response = if console_navigation {
-                    let mut response = text(303, "");
-                    response.headers_mut().insert(
-                        http::header::LOCATION,
-                        http::HeaderValue::from_static("/console/"),
-                    );
-                    response
-                } else {
-                    json(&session)?
-                };
-                set_cookie(
-                    &mut response,
-                    "gamja_session",
-                    &session.cookie,
-                    "Strict",
-                    self.config.public_origin.scheme() == "https",
-                    self.config.session_ttl.as_secs(),
-                )?;
-                set_cookie(
-                    &mut response,
+                self.complete_external_login_response(
+                    &session,
+                    ctx.console_navigation,
                     "gamja_oidc_pending",
-                    "",
                     "Lax",
-                    self.config.public_origin.scheme() == "https",
-                    0,
-                )?;
-                Ok(response)
+                )
             }
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    fn redirect_with_pending_cookie(
+        &self,
+        start: &crate::LoginStart,
+        cookie_name: &str,
+        samesite: &str,
+    ) -> Result<Response<Full<Bytes>>> {
+        let mut response = text(302, "");
+        response.headers_mut().insert(
+            http::header::LOCATION,
+            start
+                .authorization_url
+                .parse()
+                .map_err(|_| Error::Unauthorized)?,
+        );
+        set_cookie(
+            &mut response,
+            cookie_name,
+            &start.pending_cookie,
+            samesite,
+            self.config.public_origin.scheme() == "https",
+            300,
+        )?;
+        Ok(response)
+    }
+
+    fn complete_external_login_response(
+        &self,
+        session: &crate::ConsoleSession,
+        console_navigation: bool,
+        pending_cookie_name: &str,
+        pending_samesite: &str,
+    ) -> Result<Response<Full<Bytes>>> {
+        let mut response = if console_navigation {
+            let mut response = text(303, "");
+            response.headers_mut().insert(
+                http::header::LOCATION,
+                http::HeaderValue::from_static("/console/"),
+            );
+            response
+        } else {
+            json(session)?
+        };
+        let secure = self.config.public_origin.scheme() == "https";
+        set_cookie(
+            &mut response,
+            "gamja_session",
+            &session.cookie,
+            "Strict",
+            secure,
+            self.config.session_ttl.as_secs(),
+        )?;
+        set_cookie(
+            &mut response,
+            pending_cookie_name,
+            "",
+            pending_samesite,
+            secure,
+            0,
+        )?;
+        Ok(response)
+    }
+
+    async fn handle_session_route(
+        &self,
+        request: Request<Incoming>,
+        ctx: &AuthRouteContext<'_>,
+    ) -> Result<Response<Full<Bytes>>> {
+        match (ctx.method.as_str(), ctx.path) {
+            ("GET", "/auth/status") => json(&self.status().await?),
+            ("GET", "/auth/session") => json(&self.user_session(ctx.cookie).await?),
             ("POST", "/auth/local/login") => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -220,7 +282,7 @@ impl Authority {
                 let login: Login = body_json(request).await?;
                 let session = self
                     .local_login(
-                        peer,
+                        ctx.peer,
                         &login.username,
                         zeroize::Zeroizing::new(login.password),
                     )
@@ -237,7 +299,7 @@ impl Authority {
                 Ok(response)
             }
             ("POST", "/auth/logout") => {
-                self.logout(cookie, csrf).await?;
+                self.logout(ctx.cookie, ctx.csrf).await?;
                 let mut response = text(204, "");
                 set_cookie(
                     &mut response,
@@ -256,13 +318,13 @@ impl Authority {
                     disabled: bool,
                 }
                 let value: Disable = body_json(request).await?;
-                self.set_admin_disabled(cookie, csrf, value.disabled)
+                self.set_admin_disabled(ctx.cookie, ctx.csrf, value.disabled)
                     .await?;
                 Ok(text(204, ""))
             }
             ("POST", "/auth/mapping") => {
                 let mapping = body_json(request).await?;
-                self.upsert_mapping(cookie, csrf, mapping).await?;
+                self.upsert_mapping(ctx.cookie, ctx.csrf, mapping).await?;
                 Ok(text(204, ""))
             }
             ("POST", "/auth/revoke") => {
@@ -272,64 +334,66 @@ impl Authority {
                     access_key_id: String,
                 }
                 let value: Revoke = body_json(request).await?;
-                self.revoke(cookie, csrf, &value.access_key_id).await?;
-                Ok(text(204, ""))
-            }
-            ("POST", "/") | ("POST", "/sts") => {
-                let body = body(request).await?;
-                let fields = form(&body)?;
-                if fields.keys().any(|key| {
-                    ![
-                        "Action",
-                        "Version",
-                        "RoleArn",
-                        "RoleSessionName",
-                        "WebIdentityToken",
-                        "DurationSeconds",
-                    ]
-                    .contains(&key.as_str())
-                }) {
-                    return Err(Error::InvalidArgument(
-                        "unsupported STS parameter; session policy parameters are not implemented",
-                    ));
-                }
-                if field(&fields, "Action")? != "AssumeRoleWithWebIdentity"
-                    || field(&fields, "Version")? != "2011-06-15"
-                {
-                    return Err(Error::InvalidArgument("unsupported STS action"));
-                }
-                let duration = fields
-                    .get("DurationSeconds")
-                    .map(|v| v.parse::<u64>())
-                    .transpose()
-                    .map_err(|_| Error::InvalidArgument("invalid duration"))?
-                    .unwrap_or(3600);
-                let credential = self
-                    .assume_role_with_web_identity(
-                        field(&fields, "WebIdentityToken")?,
-                        field(&fields, "RoleArn")?,
-                        field(&fields, "RoleSessionName")?,
-                        duration,
-                    )
+                self.revoke(ctx.cookie, ctx.csrf, &value.access_key_id)
                     .await?;
-                let xml = format!(
-                    "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser></AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>",
-                    escape(&credential.access_key_id),
-                    escape(&credential.secret_access_key),
-                    escape(&credential.session_token),
-                    iso8601(credential.expiration),
-                    escape(&credential.principal),
-                    escape(field(&fields, "RoleArn")?),
-                    crate::random(16)?
-                );
-                let mut response = text(200, &xml);
-                response.headers_mut().insert(
-                    http::header::CONTENT_TYPE,
-                    http::HeaderValue::from_static("text/xml; charset=utf-8"),
-                );
-                Ok(response)
+                Ok(text(204, ""))
             }
             _ => Err(Error::NotFound),
         }
+    }
+
+    async fn handle_sts_route(&self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>> {
+        let body = body(request).await?;
+        let fields = form(&body)?;
+        if fields.keys().any(|key| {
+            ![
+                "Action",
+                "Version",
+                "RoleArn",
+                "RoleSessionName",
+                "WebIdentityToken",
+                "DurationSeconds",
+            ]
+            .contains(&key.as_str())
+        }) {
+            return Err(Error::InvalidArgument(
+                "unsupported STS parameter; session policy parameters are not implemented",
+            ));
+        }
+        if field(&fields, "Action")? != "AssumeRoleWithWebIdentity"
+            || field(&fields, "Version")? != "2011-06-15"
+        {
+            return Err(Error::InvalidArgument("unsupported STS action"));
+        }
+        let duration = fields
+            .get("DurationSeconds")
+            .map(|v| v.parse::<u64>())
+            .transpose()
+            .map_err(|_| Error::InvalidArgument("invalid duration"))?
+            .unwrap_or(3600);
+        let credential = self
+            .assume_role_with_web_identity(
+                field(&fields, "WebIdentityToken")?,
+                field(&fields, "RoleArn")?,
+                field(&fields, "RoleSessionName")?,
+                duration,
+            )
+            .await?;
+        let xml = format!(
+            "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser></AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>",
+            escape(&credential.access_key_id),
+            escape(&credential.secret_access_key),
+            escape(&credential.session_token),
+            iso8601(credential.expiration),
+            escape(&credential.principal),
+            escape(field(&fields, "RoleArn")?),
+            crate::random(16)?
+        );
+        let mut response = text(200, &xml);
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/xml; charset=utf-8"),
+        );
+        Ok(response)
     }
 }
