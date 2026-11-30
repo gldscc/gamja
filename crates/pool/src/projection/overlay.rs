@@ -17,20 +17,141 @@ use volume::Store;
 const MAX_SCAN: usize = volume::tree::MAX_SCAN;
 const MAX_MERGED_SCAN: usize = 4096;
 
+/// Adapter unifying read-only snapshot access and copy-on-write branch overlay views so
+/// directory traversal and inode resolution share a single open handle (preventing N+1 opens).
+enum ProjectionReader {
+    ReadOnly(volume::Snapshot),
+    CowBranch(BranchOverlayView),
+}
+
+struct DentryScanBatch {
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    next_after: Option<Vec<u8>>,
+}
+
+impl ProjectionReader {
+    fn open(store: &Arc<Store>, mode: &ProjectionMode) -> Result<Self> {
+        match mode {
+            ProjectionMode::ReadOnly => Ok(Self::ReadOnly(store.snapshot()?)),
+            ProjectionMode::CowBranchOverlay { branch_id } => Ok(Self::CowBranch(
+                BranchOverlayView::open(Arc::clone(store), branch_id, None)?,
+            )),
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::ReadOnly(snap) => Ok(snap.get(key)?.map(|v| v.as_slice().to_vec())),
+            Self::CowBranch(view) => view.get(key),
+        }
+    }
+
+    fn load_inode(&self, projection_id: &ProjectionId, inode: u64) -> Result<ProjectedInode> {
+        let key = keys::proj_inode_key(projection_id, inode);
+        match self {
+            Self::ReadOnly(snap) => {
+                let raw = snap.get(&key)?.ok_or(Error::NotFound)?;
+                keys::decode_inode(raw.as_slice())
+            }
+            Self::CowBranch(view) => {
+                let raw = view.get(&key)?.ok_or(Error::NotFound)?;
+                keys::decode_inode(&raw)
+            }
+        }
+    }
+
+    fn max_scan_batch(&self) -> usize {
+        match self {
+            Self::ReadOnly(_) => MAX_SCAN,
+            Self::CowBranch(_) => MAX_MERGED_SCAN,
+        }
+    }
+
+    fn scan_prefix_batch(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        want: usize,
+    ) -> Result<DentryScanBatch> {
+        match self {
+            Self::ReadOnly(snap) => {
+                let batch = want.clamp(1, MAX_SCAN);
+                let page = snap.scan_prefix(prefix, after, batch)?;
+                if page.entries.is_empty() {
+                    return Ok(DentryScanBatch {
+                        entries: Vec::new(),
+                        next_after: None,
+                    });
+                }
+                let mut entries = Vec::with_capacity(page.entries.len());
+                for (key, value) in &page.entries {
+                    if !key.starts_with(prefix) {
+                        return Ok(DentryScanBatch {
+                            entries,
+                            next_after: None,
+                        });
+                    }
+                    entries.push((key.clone(), value.as_slice().to_vec()));
+                }
+                Ok(DentryScanBatch {
+                    entries,
+                    next_after: page.next_cursor.clone(),
+                })
+            }
+            Self::CowBranch(view) => {
+                let ask = want.saturating_add(1).min(MAX_MERGED_SCAN);
+                let rows = view.scan_merged(prefix, after, ask)?;
+                if rows.is_empty() {
+                    return Ok(DentryScanBatch {
+                        entries: Vec::new(),
+                        next_after: None,
+                    });
+                }
+                let row_count = rows.len();
+                let take_count = row_count.min(want);
+                let mut entries = Vec::with_capacity(take_count);
+                for (key, value) in rows.iter().take(take_count) {
+                    if !key.starts_with(prefix) {
+                        return Ok(DentryScanBatch {
+                            entries,
+                            next_after: None,
+                        });
+                    }
+                    entries.push((key.clone(), value.clone()));
+                }
+                let next_after = if row_count > want {
+                    rows[want]
+                        .0
+                        .starts_with(prefix)
+                        .then(|| entries.last().map(|(k, _)| k.clone()))
+                        .flatten()
+                } else if row_count < ask {
+                    None
+                } else {
+                    let probe_after = entries.last().map(|(k, _)| k.as_slice());
+                    let probe = view.scan_merged(prefix, probe_after, 1)?;
+                    probe
+                        .first()
+                        .is_some_and(|(k, _)| k.starts_with(prefix))
+                        .then(|| entries.last().map(|(k, _)| k.clone()))
+                        .flatten()
+                };
+                Ok(DentryScanBatch {
+                    entries,
+                    next_after,
+                })
+            }
+        }
+    }
+}
+
 pub(super) fn load_inode(
     store: &Arc<Store>,
     record: &ProjectionRef,
     inode: u64,
 ) -> Result<ProjectedInode> {
-    let key = keys::proj_inode_key(&record.projection_id, inode);
-    let raw = match &record.mode {
-        ProjectionMode::ReadOnly => store.snapshot()?.get(&key)?.map(|v| v.as_slice().to_vec()),
-        ProjectionMode::CowBranchOverlay { branch_id } => {
-            BranchOverlayView::open(Arc::clone(store), branch_id, None)?.get(&key)?
-        }
-    }
-    .ok_or(Error::NotFound)?;
-    keys::decode_inode(&raw)
+    let reader = ProjectionReader::open(store, &record.mode)?;
+    reader.load_inode(&record.projection_id, inode)
 }
 
 pub(super) fn lookup_child(
@@ -40,20 +161,15 @@ pub(super) fn lookup_child(
     name: &str,
 ) -> Result<ProjectedInode> {
     validate_entry_name(name)?;
-    let parent = load_inode(store, record, parent_inode)?;
+    let reader = ProjectionReader::open(store, &record.mode)?;
+    let parent = reader.load_inode(&record.projection_id, parent_inode)?;
     if parent.kind != ProjectedInodeKind::Directory {
         return Err(Error::InvalidArgument("parent inode is not a directory"));
     }
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
-    let child_bytes = match &record.mode {
-        ProjectionMode::ReadOnly => store.snapshot()?.get(&dkey)?.map(|v| v.as_slice().to_vec()),
-        ProjectionMode::CowBranchOverlay { branch_id } => {
-            BranchOverlayView::open(Arc::clone(store), branch_id, None)?.get(&dkey)?
-        }
-    }
-    .ok_or(Error::NotFound)?;
+    let child_bytes = reader.get(&dkey)?.ok_or(Error::NotFound)?;
     let child_inode = decode_inode_id(&child_bytes)?;
-    load_inode(store, record, child_inode)
+    reader.load_inode(&record.projection_id, child_inode)
 }
 
 pub(super) fn list_dir(
@@ -61,21 +177,16 @@ pub(super) fn list_dir(
     record: &ProjectionRef,
     dir_inode: u64,
 ) -> Result<Vec<ProjectedInode>> {
-    let dir = load_inode(store, record, dir_inode)?;
+    let reader = ProjectionReader::open(store, &record.mode)?;
+    let dir = reader.load_inode(&record.projection_id, dir_inode)?;
     if dir.kind != ProjectedInodeKind::Directory {
         return Err(Error::InvalidArgument("inode is not a directory"));
     }
     let prefix = keys::proj_dentry_prefix(&record.projection_id, dir_inode);
-    let child_inodes = match &record.mode {
-        ProjectionMode::ReadOnly => collect_dentries_readonly(store, &prefix)?,
-        ProjectionMode::CowBranchOverlay { branch_id } => {
-            let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
-            collect_dentries_overlay(&view, &prefix)?
-        }
-    };
+    let child_inodes = collect_dentries(&reader, &prefix)?;
     let mut entries = Vec::with_capacity(child_inodes.len());
     for (_, child_id) in child_inodes {
-        entries.push(load_inode(store, record, child_id)?);
+        entries.push(reader.load_inode(&record.projection_id, child_id)?);
     }
     Ok(entries)
 }
@@ -96,64 +207,17 @@ pub(super) fn list_dir_page(
     let after_key = after
         .map(|name| keys::proj_dentry_key(&record.projection_id, dir_inode, name))
         .transpose()?;
-    match &record.mode {
-        ProjectionMode::ReadOnly => {
-            let snap = store.snapshot()?;
-            let dir = load_inode_from_snap(&snap, &record.projection_id, dir_inode)?;
-            if dir.kind != ProjectedInodeKind::Directory {
-                return Err(Error::InvalidArgument("inode is not a directory"));
-            }
-            let (child_ids, eof) =
-                collect_dentries_page_readonly(&snap, &prefix, after_key.as_deref(), limit)?;
-            let mut entries = Vec::with_capacity(child_ids.len());
-            for child_id in child_ids {
-                entries.push(load_inode_from_snap(
-                    &snap,
-                    &record.projection_id,
-                    child_id,
-                )?);
-            }
-            Ok(ProjectedDirPage { entries, eof })
-        }
-        ProjectionMode::CowBranchOverlay { branch_id } => {
-            let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
-            let dir = load_inode_from_view(&view, &record.projection_id, dir_inode)?;
-            if dir.kind != ProjectedInodeKind::Directory {
-                return Err(Error::InvalidArgument("inode is not a directory"));
-            }
-            let (child_ids, eof) =
-                collect_dentries_page_overlay(&view, &prefix, after_key.as_deref(), limit)?;
-            let mut entries = Vec::with_capacity(child_ids.len());
-            for child_id in child_ids {
-                entries.push(load_inode_from_view(
-                    &view,
-                    &record.projection_id,
-                    child_id,
-                )?);
-            }
-            Ok(ProjectedDirPage { entries, eof })
-        }
+    let reader = ProjectionReader::open(store, &record.mode)?;
+    let dir = reader.load_inode(&record.projection_id, dir_inode)?;
+    if dir.kind != ProjectedInodeKind::Directory {
+        return Err(Error::InvalidArgument("inode is not a directory"));
     }
-}
-
-fn load_inode_from_snap(
-    snap: &volume::Snapshot,
-    projection_id: &ProjectionId,
-    inode: u64,
-) -> Result<ProjectedInode> {
-    let key = keys::proj_inode_key(projection_id, inode);
-    let raw = snap.get(&key)?.ok_or(Error::NotFound)?;
-    keys::decode_inode(raw.as_slice())
-}
-
-fn load_inode_from_view(
-    view: &BranchOverlayView,
-    projection_id: &ProjectionId,
-    inode: u64,
-) -> Result<ProjectedInode> {
-    let key = keys::proj_inode_key(projection_id, inode);
-    let raw = view.get(&key)?.ok_or(Error::NotFound)?;
-    keys::decode_inode(&raw)
+    let (child_ids, eof) = collect_dentries_page(&reader, &prefix, after_key.as_deref(), limit)?;
+    let mut entries = Vec::with_capacity(child_ids.len());
+    for child_id in child_ids {
+        entries.push(reader.load_inode(&record.projection_id, child_id)?);
+    }
+    Ok(ProjectedDirPage { entries, eof })
 }
 
 /// Borrowed backend dependencies for writing bytes into a projection overlay.
@@ -497,124 +561,46 @@ pub(super) fn splice_spans(
     Ok(out)
 }
 
-fn collect_dentries_page_readonly(
-    snap: &volume::Snapshot,
+fn collect_dentries_page(
+    reader: &ProjectionReader,
     prefix: &[u8],
     after_key: Option<&[u8]>,
     limit: usize,
 ) -> Result<(Vec<u64>, bool)> {
-    let mut child_ids = Vec::with_capacity(limit.min(MAX_SCAN));
+    let mut child_ids = Vec::with_capacity(limit.min(reader.max_scan_batch()));
     let mut cursor: Option<Vec<u8>> = after_key.map(|k| k.to_vec());
     loop {
-        let want = (limit - child_ids.len()).min(MAX_SCAN);
-        let page = snap.scan_prefix(prefix, cursor.as_deref(), want)?;
-        if page.entries.is_empty() {
+        let want = (limit - child_ids.len()).min(reader.max_scan_batch());
+        let batch = reader.scan_prefix_batch(prefix, cursor.as_deref(), want)?;
+        if batch.entries.is_empty() {
             return Ok((child_ids, true));
         }
-        for (key, value) in &page.entries {
-            if !key.starts_with(prefix) {
-                return Ok((child_ids, true));
-            }
+        for (_, value) in &batch.entries {
             child_ids.push(decode_inode_id(value)?);
         }
-        if child_ids.len() >= limit {
-            return Ok((child_ids, page.next_cursor.is_none()));
+        if child_ids.len() >= limit || batch.next_after.is_none() {
+            return Ok((child_ids, batch.next_after.is_none()));
         }
-        let Some(ref next) = page.next_cursor else {
-            return Ok((child_ids, true));
-        };
-        cursor = Some(next.clone());
+        cursor = batch.next_after;
     }
 }
 
-fn collect_dentries_page_overlay(
-    view: &BranchOverlayView,
-    prefix: &[u8],
-    after_key: Option<&[u8]>,
-    limit: usize,
-) -> Result<(Vec<u64>, bool)> {
-    let mut child_ids = Vec::with_capacity(limit.min(MAX_MERGED_SCAN));
-    let mut after: Option<Vec<u8>> = after_key.map(|k| k.to_vec());
-    loop {
-        let remaining = limit - child_ids.len();
-        let want = remaining.saturating_add(1).min(MAX_MERGED_SCAN);
-        let rows = view.scan_merged(prefix, after.as_deref(), want)?;
-        if rows.is_empty() {
-            return Ok((child_ids, true));
-        }
-        let row_count = rows.len();
-        let take_count = row_count.min(remaining);
-        for (key, value) in rows.iter().take(take_count) {
-            if !key.starts_with(prefix) {
-                return Ok((child_ids, true));
-            }
-            child_ids.push(decode_inode_id(value)?);
-        }
-        if child_ids.len() >= limit {
-            if row_count > remaining {
-                return Ok((child_ids, !rows[remaining].0.starts_with(prefix)));
-            }
-            if row_count < want {
-                return Ok((child_ids, true));
-            }
-            let probe_after = rows.last().map(|(k, _)| k.as_slice());
-            let probe = view.scan_merged(prefix, probe_after, 1)?;
-            let eof = probe.first().is_none_or(|(k, _)| !k.starts_with(prefix));
-            return Ok((child_ids, eof));
-        }
-        if row_count < want {
-            return Ok((child_ids, true));
-        }
-        after = rows.last().map(|(k, _)| k.clone());
-    }
-}
-
-fn collect_dentries_readonly(store: &Store, prefix: &[u8]) -> Result<Vec<(String, u64)>> {
-    let snap = store.snapshot()?;
+fn collect_dentries(reader: &ProjectionReader, prefix: &[u8]) -> Result<Vec<(String, u64)>> {
     let mut out = Vec::new();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let page = snap.scan_prefix(prefix, cursor.as_deref(), MAX_SCAN)?;
-        if page.entries.is_empty() {
+        let batch = reader.scan_prefix_batch(prefix, cursor.as_deref(), reader.max_scan_batch())?;
+        if batch.entries.is_empty() {
             break;
         }
-        for (key, value) in &page.entries {
-            if !key.starts_with(prefix) {
-                return Ok(out);
-            }
+        for (key, value) in &batch.entries {
             let name = keys::decode_dentry_name(key, prefix)?.to_owned();
             out.push((name, decode_inode_id(value)?));
         }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
+        if batch.next_after.is_none() {
             break;
         }
-    }
-    Ok(out)
-}
-
-fn collect_dentries_overlay(view: &BranchOverlayView, prefix: &[u8]) -> Result<Vec<(String, u64)>> {
-    let mut out = Vec::new();
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let rows = view.scan_merged(prefix, after.as_deref(), MAX_MERGED_SCAN)?;
-        if rows.is_empty() {
-            break;
-        }
-        let count = rows.len();
-        if let Some((last_key, _)) = rows.last() {
-            after = Some(last_key.clone());
-        }
-        for (key, value) in rows {
-            if !key.starts_with(prefix) {
-                return Ok(out);
-            }
-            let name = keys::decode_dentry_name(&key, prefix)?.to_owned();
-            out.push((name, decode_inode_id(&value)?));
-        }
-        if count < MAX_MERGED_SCAN {
-            break;
-        }
+        cursor = batch.next_after;
     }
     Ok(out)
 }
@@ -681,5 +667,150 @@ fn join_child_path(parent_path: &str, name: &str) -> String {
         format!("/{name}")
     } else {
         format!("{parent_path}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Pool;
+    use contracts::{
+        branch::BranchId,
+        unified_view::{
+            CreateProjectionReq, MountProjectionSpec, ProjectedSourceObject, ProjectionRbacScope,
+            ProjectionSource,
+        },
+    };
+    use model::{DatasetId, OperationId};
+    use volume::Limits;
+
+    fn test_rbac() -> ProjectionRbacScope {
+        ProjectionRbacScope {
+            owner_principal: "alice".into(),
+            allowed_principals: Vec::new(),
+            allow_read_roles: Vec::new(),
+            allow_write_roles: Vec::new(),
+            read_only_for_non_owners: true,
+        }
+    }
+
+    #[test]
+    fn projection_reader_unifies_readonly_and_cow_branch_listing_and_lookup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = Pool::create_image(
+            dir.path().join("proj-reader.img"),
+            64 << 20,
+            Limits::default(),
+        )?;
+        let proj = pool.projection_store();
+        let store = pool.raw_store();
+
+        let receipt =
+            pool.blob()
+                .prepare(DatasetId(1), OperationId(7001), &mut Cursor::new(b"hello"))?;
+        pool.blob()
+            .apply_decision(&OperationDecision::Committed(CommittedObject {
+                dataset_id: DatasetId(1),
+                key: "seed/hello".into(),
+                generation: 1,
+                receipt: receipt.clone(),
+            }))?;
+        let span = ProjectedChunkSpan::from_receipt(0, 5, &receipt);
+
+        let total_files = MAX_SCAN + 12; // 140 entries: spans >1 ReadOnly MAX_SCAN batch.
+        let entries: Vec<ProjectedSourceObject> = (0..total_files)
+            .map(|i| ProjectedSourceObject {
+                logical_path: format!("dir/file-{i:04}.txt"),
+                size_bytes: 5,
+                chunks: vec![span.clone()],
+            })
+            .collect();
+
+        // 1. ReadOnly projection: verify lookup_child, full list_dir, and paginated list_dir_page.
+        let ro_id = ProjectionId::parse("ro-reader-test")?;
+        let ro_ref = proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+            projection_id: ro_id.clone(),
+            export_path: "/ro".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: "b".into(),
+                prefix: "p/".into(),
+            },
+            mode: ProjectionMode::ReadOnly,
+            rbac: test_rbac(),
+            entries: entries.clone(),
+        }))?;
+        let ro_dir = lookup_child(&store, &ro_ref, 1, "dir")?;
+        assert_eq!(ro_dir.kind, ProjectedInodeKind::Directory);
+
+        let all_ro = list_dir(&store, &ro_ref, ro_dir.inode)?;
+        assert_eq!(all_ro.len(), total_files);
+        assert_eq!(all_ro[0].name, "file-0000.txt");
+        assert_eq!(
+            all_ro[total_files - 1].name,
+            format!("file-{:04}.txt", total_files - 1)
+        );
+
+        let page1 = list_dir_page(&store, &ro_ref, ro_dir.inode, None, 100)?;
+        assert_eq!(page1.entries.len(), 100);
+        assert!(!page1.eof);
+        let page2 = list_dir_page(
+            &store,
+            &ro_ref,
+            ro_dir.inode,
+            Some(&page1.entries[99].name),
+            100,
+        )?;
+        assert_eq!(page2.entries.len(), total_files - 100);
+        assert!(page2.eof);
+        assert_eq!(store.activity().read_views, 0);
+
+        // 2. CowBranchOverlay projection: verify overlay mutations + unified listing/pagination.
+        let branch_id = BranchId::parse("proj-overlay-b1")?;
+        let cow_id = ProjectionId::parse("cow-reader-test")?;
+        let cow_ref = proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+            projection_id: cow_id,
+            export_path: "/cow".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: "b".into(),
+                prefix: "p/".into(),
+            },
+            mode: ProjectionMode::CowBranchOverlay { branch_id },
+            rbac: test_rbac(),
+            entries,
+        }))?;
+
+        let cow_dir = lookup_child(&store, &cow_ref, 1, "dir")?;
+        let created = create_entry_overlay(
+            &store,
+            &cow_ref,
+            cow_dir.inode,
+            "zzz-extra.txt",
+            ProjectedInodeKind::File,
+            0o644,
+            100,
+        )?;
+        assert_eq!(
+            lookup_child(&store, &cow_ref, cow_dir.inode, "zzz-extra.txt")?.inode,
+            created.inode
+        );
+        let all_cow = list_dir(&store, &cow_ref, cow_dir.inode)?;
+        assert_eq!(all_cow.len(), total_files + 1);
+        assert_eq!(all_cow[total_files].name, "zzz-extra.txt");
+
+        let exact_page = list_dir_page(&store, &cow_ref, cow_dir.inode, None, total_files)?;
+        assert_eq!(exact_page.entries.len(), total_files);
+        assert!(!exact_page.eof);
+        let tail_page = list_dir_page(
+            &store,
+            &cow_ref,
+            cow_dir.inode,
+            Some(&exact_page.entries[total_files - 1].name),
+            10,
+        )?;
+        assert_eq!(tail_page.entries.len(), 1);
+        assert_eq!(tail_page.entries[0].name, "zzz-extra.txt");
+        assert!(tail_page.eof);
+        assert_eq!(store.activity().read_views, 0);
+        Ok(())
     }
 }

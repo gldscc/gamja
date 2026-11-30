@@ -76,12 +76,10 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        if admission.is_closed() || !admission.is_idle() {
+        let last = admission.last_capacity_sweep;
+        if !admission.try_start_collection() {
             return Ok(None);
         }
-        let last = admission.last_capacity_sweep;
-        admission.collecting = true;
-        admission.writers = 1;
         drop(admission);
 
         let _permit = Permit::new(self.inner.clone(), Kind::Collection);
@@ -265,7 +263,7 @@ impl Store {
             .checked_add(timeout)
             .ok_or(Error::InvalidArgument("drain timeout overflow"))?;
         let mut admission = self.inner.lock_admission()?;
-        admission.draining = true;
+        admission.set_draining();
         self.inner.changed.notify_all();
         if let Some(node) = self.inner.node_journal_admission.get() {
             // Node waiters check their own owner's state while holding the node queue lock.

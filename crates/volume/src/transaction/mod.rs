@@ -57,6 +57,12 @@ pub(crate) const LOCK_LEVEL_PENDING_FREE: u8 = 30;
 pub(crate) const LOCK_LEVEL_PIN_POLICY: u8 = 40;
 
 const EPOCH_SHARDS: usize = 64;
+const READ_VIEW_SHARDS: usize = 16;
+
+const DRAINING_BIT: usize = 1usize << (usize::BITS - 1);
+const COLLECTING_BIT: usize = 1usize << (usize::BITS - 2);
+const CLOSED_BITS: usize = DRAINING_BIT | COLLECTING_BIT;
+const VIEW_COUNT_MASK: usize = !CLOSED_BITS;
 
 /// Cache-line-padded per-shard EBR epoch RwLock so hot physical reads never share cache lines.
 pub(crate) struct PaddedEpochShard(pub(crate) model::CachePadded<parking_lot::RwLock<()>>);
@@ -73,6 +79,245 @@ pub(super) fn current_epoch_shard() -> usize {
         static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (EPOCH_SHARDS - 1);
     }
     SHARD.try_with(|&idx| idx).unwrap_or(0)
+}
+
+pub(super) fn current_view_shard() -> usize {
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (READ_VIEW_SHARDS - 1);
+    }
+    SHARD.try_with(|&idx| idx).unwrap_or(0)
+}
+
+#[derive(Default)]
+pub(crate) struct ReadViewShard {
+    next_seq: u64,
+    pub(crate) views: BTreeMap<u64, Arc<SnapshotPin>>,
+}
+
+impl ReadViewShard {
+    pub(crate) fn insert(
+        &mut self,
+        shard_idx: usize,
+        generation: u64,
+        created: Instant,
+    ) -> (u64, Arc<SnapshotPin>) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let view_id = (seq << 4) | (shard_idx as u64);
+        let pin = Arc::new(SnapshotPin::new(generation, created));
+        self.views.insert(view_id, pin.clone());
+        (view_id, pin)
+    }
+}
+
+/// 16-shard cache-line-padded registry of active read snapshots.
+///
+/// Snapshot open and drop paths only touch the packed atomic state and one shard mutex,
+/// avoiding global `Mutex<Admission>` contention except on the rare `draining` wake path.
+pub(crate) struct ReadViewRegistry {
+    state: model::CachePadded<AtomicUsize>,
+    shards: [model::CachePadded<parking_lot::Mutex<ReadViewShard>>; READ_VIEW_SHARDS],
+}
+
+impl Default for ReadViewRegistry {
+    fn default() -> Self {
+        Self {
+            state: model::CachePadded::new(AtomicUsize::new(0)),
+            shards: std::array::from_fn(|_| {
+                model::CachePadded::new(parking_lot::Mutex::new(ReadViewShard::default()))
+            }),
+        }
+    }
+}
+
+pub(crate) struct ViewSlotGuard<'a> {
+    registry: &'a ReadViewRegistry,
+    inner: &'a Inner,
+    armed: bool,
+}
+
+impl ViewSlotGuard<'_> {
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ViewSlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.registry.release_slot() {
+            let _admission = self.inner.lock_admission();
+            self.inner.changed.notify_all();
+        }
+    }
+}
+
+impl ReadViewRegistry {
+    pub(crate) fn active_views(&self) -> usize {
+        self.state.load(Ordering::SeqCst) & VIEW_COUNT_MASK
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & DRAINING_BIT) != 0
+    }
+
+    pub(crate) fn set_draining(&self) {
+        self.state.fetch_or(DRAINING_BIT, Ordering::SeqCst);
+    }
+
+    pub(crate) fn try_start_collecting(&self) -> bool {
+        self.state
+            .compare_exchange(0, COLLECTING_BIT, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn finish_collecting(&self) {
+        self.state.fetch_and(!COLLECTING_BIT, Ordering::SeqCst);
+    }
+
+    pub(crate) fn try_acquire_raw(&self, max_read_views: usize, allow_closed: bool) -> Result<()> {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if !allow_closed && (cur & CLOSED_BITS) != 0 {
+                return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+            }
+            let count = cur & VIEW_COUNT_MASK;
+            if count >= max_read_views {
+                return Err(Error::ResourceExhausted(
+                    "raw read-view limit reached".to_owned(),
+                ));
+            }
+            let next = (cur & CLOSED_BITS) | (count + 1);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire)
+            {
+                Ok(_) => return Ok(()),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    pub(crate) fn acquire_slot<'a>(
+        &'a self,
+        inner: &'a Inner,
+        max_read_views: usize,
+        allow_closed: bool,
+    ) -> Result<ViewSlotGuard<'a>> {
+        self.try_acquire_raw(max_read_views, allow_closed)?;
+        Ok(ViewSlotGuard {
+            registry: self,
+            inner,
+            armed: true,
+        })
+    }
+
+    pub(crate) fn lock_shard(
+        &self,
+        shard_idx: usize,
+    ) -> parking_lot::MutexGuard<'_, ReadViewShard> {
+        self.shards[shard_idx & (READ_VIEW_SHARDS - 1)].lock()
+    }
+
+    pub(crate) fn insert_in_shard(
+        &self,
+        shard_idx: usize,
+        generation: u64,
+        created: Instant,
+    ) -> (u64, Arc<SnapshotPin>) {
+        self.lock_shard(shard_idx)
+            .insert(shard_idx, generation, created)
+    }
+
+    pub(crate) fn admit_clone_in_shard(
+        &self,
+        shard_idx: usize,
+        max_read_views: usize,
+        generation: u64,
+        created: Instant,
+        parent_pin: &SnapshotPin,
+    ) -> Result<(u64, Arc<SnapshotPin>)> {
+        let mut shard = self.lock_shard(shard_idx);
+        if parent_pin.is_revoked() {
+            return Err(read::pin_expired());
+        }
+        self.try_acquire_raw(max_read_views, true)?;
+        Ok(shard.insert(shard_idx, generation, created))
+    }
+
+    fn release_slot(&self) -> bool {
+        let prev = self.state.fetch_sub(1, Ordering::SeqCst);
+        (prev & DRAINING_BIT) != 0
+    }
+
+    pub(crate) fn release_view(&self, view_id: u64) -> bool {
+        let shard_idx = (view_id as usize) & (READ_VIEW_SHARDS - 1);
+        {
+            let mut shard = self.shards[shard_idx].lock();
+            shard.views.remove(&view_id);
+        }
+        self.release_slot()
+    }
+
+    pub(crate) fn min_active_reader_gen(&self) -> Option<u64> {
+        let mut min_gen: Option<u64> = None;
+        for shard in &self.shards {
+            let guard = shard.lock();
+            for pin in guard.views.values() {
+                if !pin.is_revoked() {
+                    min_gen = Some(min_gen.map_or(pin.generation, |cur| cur.min(pin.generation)));
+                }
+            }
+        }
+        min_gen
+    }
+
+    pub(crate) fn oldest_pinned_age_secs(&self, now: Instant) -> u64 {
+        let mut max_age = 0u64;
+        for shard in &self.shards {
+            let guard = shard.lock();
+            for pin in guard.views.values() {
+                if !pin.is_revoked() {
+                    max_age = max_age.max(now.saturating_duration_since(pin.created).as_secs());
+                }
+            }
+        }
+        max_age
+    }
+
+    pub(crate) fn count_expired_pins(&self, now: Instant, ttl: std::time::Duration) -> usize {
+        let mut count = 0usize;
+        for shard in &self.shards {
+            let guard = shard.lock();
+            count += guard
+                .views
+                .values()
+                .filter(|pin| {
+                    !pin.is_revoked() && now.saturating_duration_since(pin.created) >= ttl
+                })
+                .count();
+        }
+        count
+    }
+
+    pub(crate) fn expire_stale_pins(&self, now: Instant, ttl: std::time::Duration) -> u64 {
+        let mut expired = 0u64;
+        for shard in &self.shards {
+            let mut guard = shard.lock();
+            let mut revoked_ids = Vec::new();
+            for (&id, pin) in &guard.views {
+                if !pin.is_revoked() && now.saturating_duration_since(pin.created) >= ttl {
+                    pin.revoked.store(true, Ordering::Release);
+                    revoked_ids.push(id);
+                    expired = expired.saturating_add(1);
+                }
+            }
+            for id in revoked_ids {
+                guard.views.remove(&id);
+            }
+        }
+        expired
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -112,6 +357,7 @@ pub(crate) struct Inner {
     pub(crate) filter_state: parking_lot::Mutex<Arc<crate::tree::filter::PrefixFilter>>,
     pub budget: Budget,
     pub cache: Arc<cache::Cache>,
+    pub(crate) read_views: Arc<ReadViewRegistry>,
     pub admission: OrderedMutex<LOCK_LEVEL_ADMISSION, Admission>,
     /// Sharded EBR epoch read-guard: physical snapshot reads hold their thread's shard read lock
     /// while checking `SnapshotPin::revoked`; pin revocation acquires and releases write locks
@@ -169,7 +415,6 @@ impl Inner {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Admission {
     pub draining: bool,
     collecting: bool,
@@ -178,63 +423,66 @@ pub(crate) struct Admission {
     pub overlay_writers: usize,
     pub journal_appends: usize,
     journal_slots: Option<usize>,
-    pub views: usize,
-    next_view_id: u64,
-    pub(crate) active_views: BTreeMap<u64, Arc<SnapshotPin>>,
+    read_views: Arc<ReadViewRegistry>,
     pub waiters: usize,
     queue: Option<Box<queue::CommitQueue>>,
     journal_waiters: usize,
 }
 
 impl Admission {
-    pub(crate) fn admit_view(
-        &mut self,
-        generation: u64,
-        created: Instant,
-    ) -> (u64, Arc<SnapshotPin>) {
-        self.views += 1;
-        let id = self.next_view_id;
-        self.next_view_id = self.next_view_id.wrapping_add(1);
-        let pin = Arc::new(SnapshotPin::new(generation, created));
-        self.active_views.insert(id, pin.clone());
-        (id, pin)
-    }
-
-    pub(crate) fn min_active_reader_gen(&self) -> Option<u64> {
-        self.active_views
-            .values()
-            .filter(|pin| !pin.is_revoked())
-            .map(|pin| pin.generation)
-            .min()
-    }
-
-    pub(crate) fn oldest_pinned_age_secs(&self, now: Instant) -> u64 {
-        self.active_views
-            .values()
-            .filter(|pin| !pin.is_revoked())
-            .map(|pin| now.saturating_duration_since(pin.created).as_secs())
-            .max()
-            .unwrap_or(0)
-    }
-
-    fn release_view(&mut self, view_id: Option<u64>) {
-        self.views -= 1;
-        if let Some(id) = view_id {
-            self.active_views.remove(&id);
+    fn new(read_views: Arc<ReadViewRegistry>) -> Self {
+        Self {
+            draining: false,
+            collecting: false,
+            last_capacity_sweep: None,
+            writers: 0,
+            overlay_writers: 0,
+            journal_appends: 0,
+            journal_slots: None,
+            read_views,
+            waiters: 0,
+            queue: None,
+            journal_waiters: 0,
         }
+    }
+
+    pub(crate) fn set_draining(&mut self) {
+        self.draining = true;
+        self.read_views.set_draining();
+    }
+
+    pub(crate) fn try_start_collection(&mut self) -> bool {
+        if self.is_closed() || !self.is_idle_non_view() {
+            return false;
+        }
+        if !self.read_views.try_start_collecting() {
+            return false;
+        }
+        self.collecting = true;
+        self.writers = 1;
+        true
+    }
+
+    fn finish_collection(&mut self) {
+        self.collecting = false;
+        self.writers -= 1;
+        self.read_views.finish_collecting();
     }
 
     fn is_closed(&self) -> bool {
         self.draining || self.collecting
     }
 
-    fn is_idle(&self) -> bool {
+    fn is_idle_non_view(&self) -> bool {
         self.writers == 0
             && self.overlay_writers == 0
             && self.journal_appends == 0
-            && self.views == 0
             && self.waiters == 0
             && self.journal_waiters == 0
+    }
+
+    fn is_idle(&self) -> bool {
+        self.is_idle_non_view() && self.read_views.active_views() == 0
     }
 }
 
@@ -278,6 +526,10 @@ impl Permit {
             shared: None,
         }
     }
+
+    pub(crate) fn view_id(&self) -> Option<u64> {
+        self._local.view_id
+    }
 }
 
 struct AdmissionLease {
@@ -289,6 +541,16 @@ struct AdmissionLease {
 
 impl Drop for AdmissionLease {
     fn drop(&mut self) {
+        if matches!(self.kind, Kind::View) {
+            if let Some(view_id) = self.view_id
+                && self.inner.read_views.release_view(view_id)
+            {
+                // Drain waits on `changed` while holding the admission mutex; acquire it before notifying.
+                let _admission = self.inner.lock_admission();
+                self.inner.changed.notify_all();
+            }
+            return;
+        }
         let Ok(mut admission) = self.inner.lock_admission() else {
             self.inner.changed.notify_all();
             if matches!(self.kind, Kind::Collection)
@@ -301,11 +563,8 @@ impl Drop for AdmissionLease {
         match self.kind {
             Kind::Writer => admission.writers -= 1,
             Kind::Journal => admission.journal_appends -= 1,
-            Kind::View => admission.release_view(self.view_id),
-            Kind::Collection => {
-                admission.collecting = false;
-                admission.writers -= 1;
-            }
+            Kind::View => unreachable!("handled by lock-free ReadViewRegistry fast path"),
+            Kind::Collection => admission.finish_collection(),
         };
         let released = self
             .writer
@@ -353,7 +612,7 @@ impl Store {
             transactions: state.writers,
             journal_appends: state.journal_appends,
             journal_waiters: state.journal_waiters,
-            read_views: state.views,
+            read_views: self.inner.read_views.active_views(),
             write_waiters: state.waiters,
             draining: state.draining,
         }
@@ -419,6 +678,7 @@ impl Store {
         let published = group.snapshot_reader()?;
         let max_filter_bytes = crate::tree::filter::max_filter_bytes_for_limits(budget.limits());
         let initial_filter = Arc::new(crate::tree::filter::PrefixFilter::empty(max_filter_bytes));
+        let read_views = Arc::new(ReadViewRegistry::default());
         let store = Self {
             inner: Arc::new(Inner {
                 journal_segments: std::array::from_fn(|_| OnceLock::new()),
@@ -434,7 +694,8 @@ impl Store {
                 filter_state: parking_lot::Mutex::new(initial_filter),
                 budget,
                 cache,
-                admission: OrderedMutex::new_in(lock_domain, Admission::default()),
+                read_views: Arc::clone(&read_views),
+                admission: OrderedMutex::new_in(lock_domain, Admission::new(read_views)),
                 read_epoch: std::array::from_fn(|_| PaddedEpochShard::default()),
                 pin_policy: OrderedMutex::new_in(lock_domain, SnapshotPinPolicy::default()),
                 pending_free: OrderedMutex::new_in(lock_domain, BTreeMap::new()),
@@ -512,10 +773,7 @@ impl Store {
     }
 
     pub fn is_draining(&self) -> bool {
-        let Ok(admission) = self.inner.lock_admission() else {
-            return true;
-        };
-        admission.draining
+        self.inner.read_views.is_draining() || self.inner.admission.is_poisoned()
     }
 
     pub(crate) fn admit(&self, kind: Kind) -> Result<Permit> {
