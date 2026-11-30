@@ -1,9 +1,9 @@
 use super::{
     HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY,
     OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS, SNAPSHOT_SCHEDULES, TENANT_QUOTAS,
+    apply::{ApplyRejection, ApplyResult},
     commands::{
-        ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind, StoredExternalAuthConfig,
-        StoredHookConfig,
+        ApplyOutcome, ControllerCommand, RaftMeta, StoredExternalAuthConfig, StoredHookConfig,
     },
     decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SecuritySnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
@@ -77,16 +77,8 @@ pub(super) fn apply_record_outbox_event(
     meta: &mut RaftMeta,
     event: CloudEvent,
     created_at_ms: u64,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = event.validate() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: err.to_string(),
-            },
-            SnapshotDelta::default(),
-        ));
-    }
+) -> ApplyResult {
+    event.validate().map_err(ApplyRejection::invalid)?;
     let mut delta = SnapshotDelta::default();
     if event.event_type == contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE {
         super::apply_shield::increment_suspected_alerts_in_tx(tx, &mut delta)?;
@@ -107,16 +99,10 @@ pub(super) fn apply_upsert_hook(
     meta: &mut RaftMeta,
     hook: StoredHookConfig,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = hook.to_upsert_request().validate() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: err.to_string(),
-            },
-            SnapshotDelta::default(),
-        ));
-    }
+) -> ApplyResult {
+    hook.to_upsert_request()
+        .validate()
+        .map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(HOOK_CONFIGS)?;
     let bytes = encode(&hook)?;
     tbl.insert(hook.id.as_bytes(), bytes.as_slice())?;
@@ -151,16 +137,10 @@ pub(super) fn apply_delete_hook(
     meta: &mut RaftMeta,
     hook_id: String,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(HOOK_CONFIGS)?;
     if tbl.remove(hook_id.as_bytes())?.is_none() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::NotFound,
-                message: "hook not found".into(),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::not_found("hook not found").into());
     }
     drop(tbl);
 
@@ -192,7 +172,7 @@ pub(super) fn apply_upsert_hook_dlq(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     entry: HookDlqEntry,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(HOOK_DLQ)?;
     let bytes = encode(&entry)?;
     tbl.insert(entry.entry_id.as_bytes(), bytes.as_slice())?;
@@ -217,7 +197,7 @@ pub(super) fn apply_remove_hook_dlq(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     entry_id: String,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(HOOK_DLQ)?;
     let _ = tbl.remove(entry_id.as_bytes())?;
     meta.revision = meta.revision.saturating_add(1);
@@ -242,16 +222,8 @@ pub(super) fn apply_upsert_tenant_quota(
     meta: &mut RaftMeta,
     quota: TenantQuota,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = quota.validate() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: err.to_string(),
-            },
-            SnapshotDelta::default(),
-        ));
-    }
+) -> ApplyResult {
+    quota.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(TENANT_QUOTAS)?;
     let bytes = encode(&quota)?;
     tbl.insert(quota.tenant_id.as_bytes(), bytes.as_slice())?;
@@ -309,16 +281,8 @@ pub(super) fn apply_upsert_ilm_policy(
     meta: &mut RaftMeta,
     policy: IlmPolicy,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = policy.validate() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: err.to_string(),
-            },
-            SnapshotDelta::default(),
-        ));
-    }
+) -> ApplyResult {
+    policy.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(ILM_POLICIES)?;
     let bytes = encode(&policy)?;
     tbl.insert(policy.policy_id.as_bytes(), bytes.as_slice())?;
@@ -353,16 +317,8 @@ pub(super) fn apply_upsert_snapshot_schedule(
     meta: &mut RaftMeta,
     schedule: SnapshotSchedule,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = schedule.validate() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: err.to_string(),
-            },
-            SnapshotDelta::default(),
-        ));
-    }
+) -> ApplyResult {
+    schedule.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(SNAPSHOT_SCHEDULES)?;
     let bytes = encode(&schedule)?;
     tbl.insert(schedule.schedule_id.as_bytes(), bytes.as_slice())?;
@@ -397,7 +353,7 @@ pub(super) fn apply_update_feature_gate(
     meta: &mut RaftMeta,
     gate: ClusterFeatureGate,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
     let bytes = encode(&gate)?;
     tbl.insert(OPS_FEATURE_GATE_KEY, bytes.as_slice())?;
@@ -449,7 +405,7 @@ pub(super) fn apply_upsert_external_auth(
     meta: &mut RaftMeta,
     config: StoredExternalAuthConfig,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
     let bytes = encode(&config)?;
     tbl.insert(OPS_EXTERNAL_AUTH_KEY, bytes.as_slice())?;
@@ -486,7 +442,7 @@ pub(super) fn apply_rotate_scim_token(
     token_masked: String,
     updated_at_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
     let mut config = decode_guard::<StoredExternalAuthConfig>(
         tbl.get(OPS_EXTERNAL_AUTH_KEY)?,
@@ -529,21 +485,13 @@ pub(super) fn apply_set_scrub_iops(
     meta: &mut RaftMeta,
     config: ScrubIopsLimitRecord,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = (AdminOpKind::AdjustScrubIops {
+) -> ApplyResult {
+    (AdminOpKind::AdjustScrubIops {
         target_node_id: config.target_node_id.clone(),
         iops_limit: config.iops_limit,
     })
     .validate()
-    {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: err.to_string(),
-            },
-            SnapshotDelta::default(),
-        ));
-    }
+    .map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = scrub_iops_ops_key(&config.target_node_id);
     let bytes = encode(&config)?;
@@ -596,21 +544,13 @@ pub(super) fn apply_set_rebalance_throttle(
     meta: &mut RaftMeta,
     config: RebalanceThrottleRecord,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = (AdminOpKind::SetRebalanceThrottle {
+) -> ApplyResult {
+    (AdminOpKind::SetRebalanceThrottle {
         target: config.target.clone(),
         mbps: config.mbps,
     })
     .validate()
-    {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: err.to_string(),
-            },
-            SnapshotDelta::default(),
-        ));
-    }
+    .map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = rebalance_throttle_ops_key(&config.target);
     let bytes = encode(&config)?;
@@ -659,7 +599,7 @@ pub(super) fn apply_ops_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     match cmd {
         ControllerCommand::RecordOutboxEvent {
             event,
@@ -698,12 +638,6 @@ pub(super) fn apply_ops_command(
         ControllerCommand::SetRebalanceThrottle { config, audit } => {
             apply_set_rebalance_throttle(tx, meta, config, audit)
         }
-        _ => Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: "unexpected non-ops command".into(),
-            },
-            SnapshotDelta::default(),
-        )),
+        _ => Err(ApplyRejection::invalid_arg("unexpected non-ops command").into()),
     }
 }

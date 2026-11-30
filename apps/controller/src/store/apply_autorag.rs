@@ -1,7 +1,8 @@
 use super::{
     AUDIT_LOG, OPS_STATE,
+    apply::{ApplyRejection, ApplyResult},
     apply_ops::append_outbox_event_in_tx,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind, validate_autorag_id},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, validate_autorag_id},
     decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
@@ -10,7 +11,6 @@ use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, CreateAutoRagPolicyReq},
     events::{CloudEvent, EventSeverity},
 };
-use model::Result;
 
 pub(in crate::store) const OPS_AUTORAG_POLICY_PREFIX: &[u8] = b"\x82rag_pol/";
 pub(in crate::store) const OPS_AUTORAG_STATS_PREFIX: &[u8] = b"\x82rag_stat/";
@@ -40,18 +40,8 @@ pub(in crate::store) fn autorag_dlq_storage_id(policy_id: &str, entry_id: &str) 
     format!("{policy_id}/{entry_id}")
 }
 
-fn rejected(kind: RejectedKind, message: impl Into<String>) -> (ApplyOutcome, SnapshotDelta) {
-    (
-        ApplyOutcome::Rejected {
-            kind,
-            message: message.into(),
-        },
-        SnapshotDelta::default(),
-    )
-}
-
-fn validate_policy_id_arg(policy_id: &str) -> std::result::Result<(), &'static str> {
-    validate_autorag_id(policy_id)
+fn validate_policy_id_arg(policy_id: &str) -> std::result::Result<(), ApplyRejection> {
+    validate_autorag_id(policy_id).map_err(ApplyRejection::invalid_arg)
 }
 
 pub(super) fn apply_upsert_autorag_policy(
@@ -60,11 +50,8 @@ pub(super) fn apply_upsert_autorag_policy(
     req: CreateAutoRagPolicyReq,
     now_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    let mut policy = match req.into_policy(now_ms) {
-        Ok(p) => p,
-        Err(err) => return Ok(rejected(RejectedKind::InvalidArgument, err.to_string())),
-    };
+) -> ApplyResult {
+    let mut policy = req.into_policy(now_ms).map_err(ApplyRejection::invalid)?;
 
     let mut tbl = tx.open_table(OPS_STATE)?;
     let p_key = autorag_policy_key(&policy.policy_id);
@@ -86,9 +73,7 @@ pub(super) fn apply_upsert_autorag_policy(
             }
         }
     }
-    if let Err(err) = policy.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
+    policy.validate().map_err(ApplyRejection::invalid)?;
 
     let p_bytes = encode(&policy)?;
     tbl.insert(p_key.as_slice(), p_bytes.as_slice())?;
@@ -153,17 +138,14 @@ pub(super) fn apply_delete_autorag_policy(
     meta: &mut RaftMeta,
     policy_id: String,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(msg) = validate_policy_id_arg(&policy_id) {
-        return Ok(rejected(RejectedKind::InvalidArgument, msg));
-    }
+) -> ApplyResult {
+    validate_policy_id_arg(&policy_id)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let p_key = autorag_policy_key(&policy_id);
     if tbl.get(p_key.as_slice())?.is_none() {
-        return Ok(rejected(
-            RejectedKind::NotFound,
-            format!("Auto-RAG policy '{policy_id}' not found"),
-        ));
+        return Err(
+            ApplyRejection::not_found(format!("Auto-RAG policy '{policy_id}' not found")).into(),
+        );
     }
     let _ = tbl.remove(p_key.as_slice())?;
     let s_key = autorag_stats_key(&policy_id);
@@ -237,25 +219,19 @@ pub(super) fn apply_record_autorag_status(
     stats: Option<AutoRagStats>,
     upsert_dlq: Vec<AutoRagDlqEntry>,
     audit: Option<AuditInput>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
     let mut delta = SnapshotDelta::default();
     if let Some(s) = stats {
-        if let Err(msg) = validate_policy_id_arg(&s.policy_id) {
-            return Ok(rejected(RejectedKind::InvalidArgument, msg));
-        }
+        validate_policy_id_arg(&s.policy_id)?;
         let s_key = autorag_stats_key(&s.policy_id);
         let bytes = encode(&s)?;
         tbl.insert(s_key.as_slice(), bytes.as_slice())?;
         delta.ops.upsert_autorag_stats.push(s);
     }
     for entry in upsert_dlq {
-        if let Err(msg) = validate_policy_id_arg(&entry.policy_id) {
-            return Ok(rejected(RejectedKind::InvalidArgument, msg));
-        }
-        if let Err(msg) = validate_policy_id_arg(&entry.entry_id) {
-            return Ok(rejected(RejectedKind::InvalidArgument, msg));
-        }
+        validate_policy_id_arg(&entry.policy_id)?;
+        validate_policy_id_arg(&entry.entry_id)?;
         let d_key = autorag_dlq_key(&entry.policy_id, &entry.entry_id);
         let bytes = encode(&entry)?;
         tbl.insert(d_key.as_slice(), bytes.as_slice())?;
@@ -292,16 +268,12 @@ pub(super) fn apply_replay_autorag_dlq(
     limit: usize,
     now_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Some(pid) = policy_id.as_deref()
-        && let Err(msg) = validate_policy_id_arg(pid)
-    {
-        return Ok(rejected(RejectedKind::InvalidArgument, msg));
+) -> ApplyResult {
+    if let Some(pid) = policy_id.as_deref() {
+        validate_policy_id_arg(pid)?;
     }
-    if let Some(eid) = entry_id.as_deref()
-        && let Err(msg) = validate_policy_id_arg(eid)
-    {
-        return Ok(rejected(RejectedKind::InvalidArgument, msg));
+    if let Some(eid) = entry_id.as_deref() {
+        validate_policy_id_arg(eid)?;
     }
 
     let max_items = limit.clamp(1, 256);
@@ -331,10 +303,7 @@ pub(super) fn apply_replay_autorag_dlq(
     }
 
     if entry_id.is_some() && matched.is_empty() {
-        return Ok(rejected(
-            RejectedKind::NotFound,
-            "Auto-RAG DLQ entry not found",
-        ));
+        return Err(ApplyRejection::not_found("Auto-RAG DLQ entry not found").into());
     }
 
     let mut delta = SnapshotDelta::default();
@@ -405,7 +374,7 @@ pub(super) fn apply_autorag_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     match cmd {
         ControllerCommand::UpsertAutoRagPolicy { req, now_ms, audit } => {
             apply_upsert_autorag_policy(tx, meta, req, now_ms, audit)
@@ -425,9 +394,6 @@ pub(super) fn apply_autorag_command(
             now_ms,
             audit,
         } => apply_replay_autorag_dlq(tx, meta, policy_id, entry_id, limit, now_ms, audit),
-        _ => Ok(rejected(
-            RejectedKind::InvalidArgument,
-            "unexpected non-autorag command",
-        )),
+        _ => Err(ApplyRejection::invalid_arg("unexpected non-autorag command").into()),
     }
 }

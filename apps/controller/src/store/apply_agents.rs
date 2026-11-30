@@ -1,5 +1,6 @@
 use super::{
     AGENTS, AUDIT_LOG, MAX_RECORDS, REPLICA_GROUPS,
+    apply::ApplyResult,
     apply_ops::append_outbox_event_in_tx,
     commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
@@ -12,14 +13,14 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaRole},
 };
-use model::{Error, Result};
+use model::Error;
 use std::collections::HashSet;
 
 pub(super) fn apply_upsert_agent(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut record: Box<AgentRecord>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     // Reconcile Tier 1 replica group registration & prevent stale-term Primary hijack.
     let group_id = record
@@ -219,7 +220,7 @@ pub(super) fn apply_commit_failover_update(
     group_update: Option<ReplicaGroupRecord>,
     agent_updates: Vec<AgentRoleUpdate>,
     audit: Option<AuditInput>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     if let Some(group) = group_update {
         let mut tbl = tx.open_table(REPLICA_GROUPS)?;

@@ -2,7 +2,7 @@
 mod decode;
 mod encode;
 
-use super::{Control, State, persistence::Persistence};
+use super::{Control, ServingLifecycle, State, persistence::Persistence};
 use crate::{
     filesystem::{FileSystem, Kind},
     replay_log::ReplayLog,
@@ -65,37 +65,39 @@ impl State {
             return Err(NfsError(DELAY));
         }
         self.next_expiry = None;
-        if let Some(id) = self.frozen {
-            let bytes = self
-                .persistence
-                .load_handoff(id)?
-                .ok_or(NfsError(SERVERFAULT))?;
-            if self.frozen_digest != Some(*blake3::hash(&bytes).as_bytes()) {
-                return Err(NfsError(SERVERFAULT));
-            }
-            let current = self
-                .persistence
-                .load_control()?
-                .ok_or(NfsError(SERVERFAULT))?;
-            if current != self.control().encode()? {
-                let control = Control::decode(&current, self.export)?;
-                if control.owner != self.owner_instance
-                    || control.epoch != self.epoch
-                    || control.frozen.is_some()
-                    || control.sequence >= self.handoff_sequence
-                {
-                    return Err(NfsError(STALE_CLIENTID));
+        match self.lifecycle {
+            ServingLifecycle::Frozen { id, digest } => {
+                let bytes = self
+                    .persistence
+                    .load_handoff(id)?
+                    .ok_or(NfsError(SERVERFAULT))?;
+                if digest != *blake3::hash(&bytes).as_bytes() {
+                    return Err(NfsError(SERVERFAULT));
                 }
-                self.persist()?;
+                let current = self
+                    .persistence
+                    .load_control()?
+                    .ok_or(NfsError(SERVERFAULT))?;
+                if current != self.control().encode()? {
+                    let control = Control::decode(&current, self.export)?;
+                    if control.owner != self.owner_instance
+                        || control.epoch != self.epoch
+                        || control.frozen.is_some()
+                        || control.sequence >= self.handoff_sequence
+                    {
+                        return Err(NfsError(STALE_CLIENTID));
+                    }
+                    self.persist()?;
+                }
+                return Ok(HandoffToken {
+                    export: self.export,
+                    id,
+                    digest,
+                });
             }
-            self.fenced.set(false);
-            return Ok(HandoffToken {
-                export: self.export,
-                id,
-                digest: *blake3::hash(&bytes).as_bytes(),
-            });
+            ServingLifecycle::Fenced => return Err(NfsError(IO)),
+            ServingLifecycle::Active => {}
         }
-        self.ensure_serving()?;
         let id = super::random()?;
         let sequence = self
             .handoff_sequence
@@ -116,15 +118,15 @@ impl State {
         let mut bytes = output.into_bytes()?;
         let checksum = blake3::hash(&bytes);
         bytes.extend_from_slice(checksum.as_bytes());
-        self.handoff_sequence = sequence;
-        self.frozen = Some(id);
-        self.frozen_digest = Some(*blake3::hash(&bytes).as_bytes());
+        let digest = *blake3::hash(&bytes).as_bytes();
         self.persistence.save_handoff(id, &bytes)?;
+        self.handoff_sequence = sequence;
+        self.lifecycle = ServingLifecycle::Frozen { id, digest };
         self.persist()?;
         Ok(HandoffToken {
             export: self.export,
             id,
-            digest: *blake3::hash(&bytes).as_bytes(),
+            digest,
         })
     }
     pub(crate) fn cancel_handoff(&mut self) -> Result<()> {
@@ -141,23 +143,21 @@ impl State {
             return Err(NfsError(STALE_CLIENTID));
         }
         if let Some(id) = control.frozen
-            && self.frozen != Some(id)
+            && self.lifecycle.frozen_id() != Some(id)
         {
             return Err(NfsError(STALE_CLIENTID));
         }
-        let stale_snapshot = self.frozen;
+        let stale_snapshot = self.lifecycle.frozen_id();
         self.handoff_sequence = control.sequence;
-        self.frozen = None;
-        self.frozen_digest = None;
+        self.lifecycle = ServingLifecycle::Active;
         self.persist()?;
-        self.fenced.set(false);
         if let Some(id) = stale_snapshot {
             let _ = self.persistence.remove_handoff(id);
         }
         Ok(())
     }
     pub(crate) fn export_snapshot(&self, token: &HandoffToken) -> Result<contracts::StateValue> {
-        if token.export != self.export || self.frozen != Some(token.id) {
+        if token.export != self.export || self.lifecycle.frozen_id() != Some(token.id) {
             return Err(NfsError(STALE_CLIENTID));
         }
         let bytes = self
@@ -213,8 +213,7 @@ impl State {
                 return Err(error);
             }
         };
-        decoded.state.frozen = None;
-        decoded.state.frozen_digest = None;
+        decoded.state.lifecycle = ServingLifecycle::Active;
         if let Err(error) = decoded.state.persist() {
             close_all(fs, &opened);
             return Err(error);

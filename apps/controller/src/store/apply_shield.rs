@@ -1,7 +1,8 @@
 use super::{
     AUDIT_LOG, OPS_STATE,
+    apply::{ApplyRejection, ApplyResult},
     apply_ops::append_outbox_event_in_tx,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
     decode_guard, encode,
     snapshot::{SecuritySnapshotDelta, SnapshotDelta},
 };
@@ -31,16 +32,6 @@ pub(in crate::store) fn quarantine_ops_key(principal_id: &str) -> Vec<u8> {
     key
 }
 
-fn rejected(kind: RejectedKind, message: impl Into<String>) -> (ApplyOutcome, SnapshotDelta) {
-    (
-        ApplyOutcome::Rejected {
-            kind,
-            message: message.into(),
-        },
-        SnapshotDelta::default(),
-    )
-}
-
 fn finalize_shield_tx(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
@@ -48,7 +39,7 @@ fn finalize_shield_tx(
     evt: CloudEvent,
     evt_time_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let next_rev = meta.revision.saturating_add(1);
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, evt_time_ms)?;
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
@@ -92,7 +83,7 @@ pub(super) fn apply_shield_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     match cmd {
         ControllerCommand::UpsertShieldPolicy { policy, audit } => {
             apply_upsert_shield_policy(tx, meta, *policy, audit)
@@ -132,10 +123,7 @@ pub(super) fn apply_shield_command(
             now_ms,
             audit,
         } => apply_unquarantine_principal(tx, meta, principal_id, now_ms, audit),
-        _ => Ok(rejected(
-            RejectedKind::InvalidArgument,
-            "unexpected non-shield command",
-        )),
+        _ => Err(ApplyRejection::invalid_arg("unexpected non-shield command").into()),
     }
 }
 
@@ -144,10 +132,8 @@ fn apply_upsert_shield_policy(
     meta: &mut RaftMeta,
     policy: ShieldPolicy,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = policy.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
+) -> ApplyResult {
+    policy.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let bytes = encode(&policy)?;
     tbl.insert(OPS_SHIELD_POLICY_KEY, bytes.as_slice())?;
@@ -188,20 +174,16 @@ fn apply_seal_worm_snapshot(
     meta: &mut RaftMeta,
     lock: WormLockRecord,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = lock.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
+) -> ApplyResult {
+    lock.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = worm_lock_ops_key(&lock.lock_id);
     if tbl.get(key.as_slice())?.is_some() {
-        return Ok(rejected(
-            RejectedKind::Conflict,
-            format!(
-                "WORM lock '{}' already exists and is immutable",
-                lock.lock_id
-            ),
-        ));
+        return Err(ApplyRejection::conflict(format!(
+            "WORM lock '{}' already exists and is immutable",
+            lock.lock_id
+        ))
+        .into());
     }
     let bytes = encode(&lock)?;
     tbl.insert(key.as_slice(), bytes.as_slice())?;
@@ -241,28 +223,21 @@ fn apply_delete_worm_snapshot(
     lock_id: String,
     now_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = worm_lock_ops_key(&lock_id);
-    let Some(lock) = decode_guard::<WormLockRecord>(
+    let lock = decode_guard::<WormLockRecord>(
         tbl.get(key.as_slice())?,
         "corrupt ops_state worm_lock record",
     )?
-    else {
-        return Ok(rejected(
-            RejectedKind::NotFound,
-            format!("WORM lock '{lock_id}' not found"),
-        ));
-    };
+    .ok_or_else(|| ApplyRejection::not_found(format!("WORM lock '{lock_id}' not found")))?;
 
     if !lock.can_expire_at(now_ms) {
-        return Ok(rejected(
-            RejectedKind::Unauthorized,
-            format!(
-                "WORM lock '{lock_id}' is immutable until retain_until_ms={}",
-                lock.retain_until_ms
-            ),
-        ));
+        return Err(ApplyRejection::unauthorized(format!(
+            "WORM lock '{lock_id}' is immutable until retain_until_ms={}",
+            lock.retain_until_ms
+        ))
+        .into());
     }
 
     let _ = tbl.remove(key.as_slice())?;
@@ -305,7 +280,7 @@ fn apply_restore_worm_snapshot(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     params: RestoreWormSnapshotParams,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let RestoreWormSnapshotParams {
         lock_id,
         target_scope,
@@ -315,23 +290,18 @@ fn apply_restore_worm_snapshot(
         audit,
     } = params;
     if target_scope.trim().is_empty() || reason.trim().is_empty() {
-        return Ok(rejected(
-            RejectedKind::InvalidArgument,
+        return Err(ApplyRejection::invalid_arg(
             "restore target_scope and reason must be non-empty",
-        ));
+        )
+        .into());
     }
     let tbl = tx.open_table(OPS_STATE)?;
     let key = worm_lock_ops_key(&lock_id);
-    let Some(lock) = decode_guard::<WormLockRecord>(
+    let lock = decode_guard::<WormLockRecord>(
         tbl.get(key.as_slice())?,
         "corrupt ops_state worm_lock record",
     )?
-    else {
-        return Ok(rejected(
-            RejectedKind::NotFound,
-            format!("WORM lock '{lock_id}' not found"),
-        ));
-    };
+    .ok_or_else(|| ApplyRejection::not_found(format!("WORM lock '{lock_id}' not found")))?;
     drop(tbl);
 
     let next_rev = meta.revision.saturating_add(1);
@@ -358,10 +328,8 @@ fn apply_quarantine_principal(
     meta: &mut RaftMeta,
     record: QuarantinedPrincipal,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = record.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
+) -> ApplyResult {
+    record.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = quarantine_ops_key(&record.principal_id);
     let bytes = encode(&record)?;
@@ -400,25 +368,19 @@ fn apply_unquarantine_principal(
     principal_id: String,
     now_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     if principal_id.trim().is_empty() {
-        return Ok(rejected(
-            RejectedKind::InvalidArgument,
-            "principal_id must be non-empty",
-        ));
+        return Err(ApplyRejection::invalid_arg("principal_id must be non-empty").into());
     }
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = quarantine_ops_key(&principal_id);
-    let Some(prior) = decode_guard::<QuarantinedPrincipal>(
+    let prior = decode_guard::<QuarantinedPrincipal>(
         tbl.get(key.as_slice())?,
         "corrupt ops_state quarantine record",
     )?
-    else {
-        return Ok(rejected(
-            RejectedKind::NotFound,
-            format!("principal '{principal_id}' is not quarantined"),
-        ));
-    };
+    .ok_or_else(|| {
+        ApplyRejection::not_found(format!("principal '{principal_id}' is not quarantined"))
+    })?;
     let _ = tbl.remove(key.as_slice())?;
     drop(tbl);
 

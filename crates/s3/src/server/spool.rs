@@ -226,8 +226,15 @@ impl BodyHashes {
     }
 }
 
+pub(crate) enum SpoolBacking {
+    Empty,
+    File(tempfile::NamedTempFile),
+    Buffered(PutBuffer),
+    Prepared(Box<dyn contracts::puts::PreparingPut>),
+}
+
 pub(crate) struct Spool {
-    pub file: Option<tempfile::NamedTempFile>,
+    backing: SpoolBacking,
     pub bytes: u64,
     pub md5: [u8; 16],
     pub sha256: [u8; 32],
@@ -235,8 +242,6 @@ pub(crate) struct Spool {
     pub crc32c: Option<String>,
     pub crc64nvme: Option<String>,
     quota: Arc<Quota>,
-    buffered: Option<PutBuffer>,
-    pub(crate) prepared: Option<Box<dyn contracts::puts::PreparingPut>>,
 }
 
 enum PutMemory {
@@ -307,9 +312,9 @@ impl Read for SpoolReader {
 }
 
 impl Spool {
-    fn empty(quota: Arc<Quota>) -> Self {
+    fn with_backing(quota: Arc<Quota>, backing: SpoolBacking) -> Self {
         Self {
-            file: None,
+            backing,
             bytes: 0,
             md5: [0; 16],
             sha256: [0; 32],
@@ -317,33 +322,56 @@ impl Spool {
             crc32c: None,
             crc64nvme: None,
             quota,
-            buffered: None,
-            prepared: None,
         }
     }
+    fn empty(quota: Arc<Quota>) -> Self {
+        Self::with_backing(quota, SpoolBacking::Empty)
+    }
     pub fn new(path: &Path, quota: Arc<Quota>) -> S3Result<Self> {
-        let mut spool = Self::empty(quota);
-        spool.file = Some(tempfile::NamedTempFile::new_in(path).map_err(internal)?);
-        Ok(spool)
+        let file = tempfile::NamedTempFile::new_in(path).map_err(internal)?;
+        Ok(Self::with_backing(quota, SpoolBacking::File(file)))
     }
     pub fn reader(&self) -> S3Result<SpoolReader> {
-        match &self.file {
-            Some(file) => file.reopen().map(SpoolReader::File).map_err(internal),
-            None if self.bytes == 0 => Ok(SpoolReader::Empty),
-            None => Err(s3s::s3_error!(InternalError, "Missing nonempty spool")),
+        match &self.backing {
+            SpoolBacking::File(file) => file.reopen().map(SpoolReader::File).map_err(internal),
+            SpoolBacking::Empty if self.bytes == 0 => Ok(SpoolReader::Empty),
+            _ => Err(s3s::s3_error!(InternalError, "Missing nonempty spool")),
+        }
+    }
+    pub(crate) fn file_mut(&mut self) -> Option<&mut fs::File> {
+        match &mut self.backing {
+            SpoolBacking::File(file) => Some(file.as_file_mut()),
+            _ => None,
         }
     }
     pub(crate) fn take_buffered(&mut self) -> Option<PutBuffer> {
-        self.buffered.take()
+        match std::mem::replace(&mut self.backing, SpoolBacking::Empty) {
+            SpoolBacking::Buffered(buffer) => Some(buffer),
+            other => {
+                self.backing = other;
+                None
+            }
+        }
+    }
+    pub(crate) fn take_prepared(&mut self) -> Option<Box<dyn contracts::puts::PreparingPut>> {
+        match std::mem::replace(&mut self.backing, SpoolBacking::Empty) {
+            SpoolBacking::Prepared(put) => Some(put),
+            other => {
+                self.backing = other;
+                None
+            }
+        }
     }
     pub fn persist(mut self, path: &Path) -> S3Result<()> {
         let parent = path.parent().ok_or_else(|| s3s::s3_error!(InternalError))?;
         let previous = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let file = match self.file.take() {
-            Some(file) => file,
+        let file = match std::mem::replace(&mut self.backing, SpoolBacking::Empty) {
+            SpoolBacking::File(file) => file,
             // Reference multipart keeps real data files, including durable empty parts.
-            None if self.bytes == 0 => tempfile::NamedTempFile::new_in(parent).map_err(internal)?,
-            None => return Err(s3s::s3_error!(InternalError, "Missing nonempty spool")),
+            SpoolBacking::Empty if self.bytes == 0 => {
+                tempfile::NamedTempFile::new_in(parent).map_err(internal)?
+            }
+            _ => return Err(s3s::s3_error!(InternalError, "Missing nonempty spool")),
         };
         file.as_file().sync_all().map_err(internal)?;
         file.persist(path).map_err(internal)?;
@@ -364,9 +392,28 @@ impl Spool {
 
 impl Drop for Spool {
     fn drop(&mut self) {
-        drop(self.file.take());
+        self.backing = SpoolBacking::Empty;
         self.quota.release(self.bytes);
     }
+}
+
+enum PlannedBacking {
+    Auto,
+    Buffered(PutBuffer),
+    Prepared {
+        expected: u64,
+        put: Box<dyn contracts::puts::PreparingPut>,
+    },
+}
+
+enum ReceiveSink {
+    Empty,
+    Buffered(PutBuffer),
+    File(tokio::fs::File),
+    Prepared {
+        expected: u64,
+        input: preparation::Preparation,
+    },
 }
 
 impl Gateway {
@@ -375,7 +422,8 @@ impl Gateway {
         body: Option<StreamingBlob>,
         headers: &http::HeaderMap,
     ) -> S3Result<Spool> {
-        self.receive_body(body, headers, None, None, None).await
+        self.receive_body(body, headers, PlannedBacking::Auto, None)
+            .await
     }
 
     /// A known-size ordinary PUT can retain its immutable body under the owner budget.
@@ -412,48 +460,52 @@ impl Gateway {
             None
         };
         use contracts::puts::PutPreparation;
-        let (prepared, local) = match prepared {
-            Some((length, PutPreparation::Ingest(body))) => (Some((length as u64, body)), None),
+        let planned = match prepared {
+            Some((length, PutPreparation::Ingest(put))) => PlannedBacking::Prepared {
+                expected: length as u64,
+                put,
+            },
             Some((length, PutPreparation::Buffered(plan))) => {
                 if !plan.matches(dataset, key, length) {
                     return Err(crate::object::storage_error(model::Error::Corruption(
                         "prepared PUT belongs to another request".into(),
                     )));
                 }
-                (None, Some(plan))
+                PutBuffer::with_capacity(length, PutMemory::Owner(plan))
+                    .map_or(PlannedBacking::Auto, PlannedBacking::Buffered)
             }
-            None => (None, None),
+            None => bounded
+                .and_then(|length| {
+                    let memory = match &self.state.config.put_memory_reserve {
+                        Some(reserve) => PutMemory::Native(reserve(length).ok()?),
+                        None => PutMemory::Generic(
+                            self.state.config.memory_reserve.as_ref()?(length).ok()?,
+                        ),
+                    };
+                    PutBuffer::with_capacity(length, memory)
+                })
+                .map_or(PlannedBacking::Auto, PlannedBacking::Buffered),
         };
-        let buffered = bounded.filter(|_| prepared.is_none()).and_then(|length| {
-            let memory = match (local, &self.state.config.put_memory_reserve) {
-                (Some(plan), _) => PutMemory::Owner(plan),
-                (None, Some(reserve)) => PutMemory::Native(reserve(length).ok()?),
-                (None, None) => {
-                    PutMemory::Generic(self.state.config.memory_reserve.as_ref()?(length).ok()?)
-                }
-            };
-            PutBuffer::with_capacity(length, memory)
-        });
-        self.receive_body(body, headers, buffered, prepared, wire_digest)
-            .await
+        self.receive_body(body, headers, planned, wire_digest).await
     }
 
     async fn receive_body(
         &self,
         body: Option<StreamingBlob>,
         headers: &http::HeaderMap,
-        buffered: Option<PutBuffer>,
-        prepared: Option<(u64, Box<dyn contracts::puts::PreparingPut>)>,
+        planned: PlannedBacking,
         wire_digest: Option<[u8; 32]>,
     ) -> S3Result<Spool> {
         let trace = crate::object::put_trace();
         let request_trace = crate::server::request_trace();
         let mut socket_wait = std::time::Duration::ZERO;
         let mut hash_time = std::time::Duration::ZERO;
-        let digest_activity = prepared
-            .as_ref()
-            .filter(|(bytes, _)| *bytes >= md5_batch::WINDOW as u64)
-            .map(|_| self.state.md5_queue.begin_body());
+        let digest_activity = match &planned {
+            PlannedBacking::Prepared { expected, .. } if *expected >= md5_batch::WINDOW as u64 => {
+                Some(self.state.md5_queue.begin_body())
+            }
+            _ => None,
+        };
         let batch_charge = digest_activity
             .as_ref()
             .filter(|activity| activity.has_peer())
@@ -463,40 +515,53 @@ impl Gateway {
         let known_empty = body
             .as_ref()
             .is_none_or(|body| body.remaining_length().exact() == Some(0));
-        let mut spool = if known_empty || buffered.is_some() || prepared.is_some() {
-            Spool::empty(self.state.quota.clone())
-        } else {
-            let state = self.state.clone();
-            self.blocking(move || {
-                Spool::new(
-                    &state.config.multipart_dir.join("temporary"),
-                    state.quota.clone(),
-                )
-            })
-            .await?
-        };
-        spool.buffered = buffered;
         let multithread = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
             runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         });
-        let mut prepared = prepared.map(|(length, input)| {
-            let charge = (multithread && length >= (2 * preparation::QUEUE_BYTES) as u64)
-                .then(|| self.state.config.memory_reserve.as_ref()?(preparation::QUEUE_BYTES).ok())
-                .flatten();
-            (length, preparation::Preparation::new(input, charge, trace))
-        });
-
-        let mut file = spool
-            .file
-            .as_ref()
-            .map(|file| {
-                file.reopen()
-                    .map(tokio::fs::File::from_std)
-                    .map_err(internal)
-            })
-            .transpose()?;
+        let (mut spool, mut sink) = match planned {
+            PlannedBacking::Buffered(buf) => (
+                Spool::empty(self.state.quota.clone()),
+                ReceiveSink::Buffered(buf),
+            ),
+            PlannedBacking::Prepared { expected, put } => {
+                let charge = (multithread && expected >= (2 * preparation::QUEUE_BYTES) as u64)
+                    .then(|| {
+                        self.state.config.memory_reserve.as_ref()?(preparation::QUEUE_BYTES).ok()
+                    })
+                    .flatten();
+                (
+                    Spool::empty(self.state.quota.clone()),
+                    ReceiveSink::Prepared {
+                        expected,
+                        input: preparation::Preparation::new(put, charge, trace),
+                    },
+                )
+            }
+            PlannedBacking::Auto if known_empty => {
+                (Spool::empty(self.state.quota.clone()), ReceiveSink::Empty)
+            }
+            PlannedBacking::Auto => {
+                let state = self.state.clone();
+                let spool = self
+                    .blocking(move || {
+                        Spool::new(
+                            &state.config.multipart_dir.join("temporary"),
+                            state.quota.clone(),
+                        )
+                    })
+                    .await?;
+                let file = match &spool.backing {
+                    SpoolBacking::File(file) => file
+                        .reopen()
+                        .map(tokio::fs::File::from_std)
+                        .map_err(internal)?,
+                    _ => return Err(s3s::s3_error!(InternalError, "Missing spool file")),
+                };
+                (spool, ReceiveSink::File(file))
+            }
+        };
         let mut ingress = super::request::body_ingress();
-        let spilling = file.is_some();
+        let spilling = matches!(sink, ReceiveSink::File(_));
         // A file write can outlive a single tokio::fs poll. Keep its original
         // admission order and both leases through the final flush.
         if spilling && let Some(ingress) = &mut ingress {
@@ -538,26 +603,24 @@ impl Gateway {
                     .checked_add(length)
                     .filter(|next| *next <= self.state.config.max_object_bytes)
                     .ok_or_else(|| s3s::s3_error!(EntityTooLarge))?;
-                if spool
-                    .buffered
-                    .as_ref()
-                    .is_some_and(|bytes| next > bytes.expected)
-                    || prepared
-                        .as_ref()
-                        .is_some_and(|(expected, _)| next > *expected)
-                {
+                let expected_limit = match &sink {
+                    ReceiveSink::Buffered(buf) => Some(buf.expected),
+                    ReceiveSink::Prepared { expected, .. } => Some(*expected),
+                    ReceiveSink::Empty | ReceiveSink::File(_) => None,
+                };
+                if expected_limit.is_some_and(|expected| next > expected) {
                     return Err(s3s::s3_error!(IncompleteBody));
                 }
                 self.state.quota.reserve(length)?;
                 spool.bytes = next;
-                if let Some((_, input)) = &mut prepared {
+                if let ReceiveSink::Prepared { input, .. } = &mut sink {
                     input.handle_size(chunk.len()).await?;
                 }
                 let started = trace.then(std::time::Instant::now);
                 let mut preparing = std::time::Duration::ZERO;
                 hashes
                     .update(&chunk, &self.state.md5_queue, async {
-                        if let Some((_, input)) = &mut prepared {
+                        if let ReceiveSink::Prepared { input, .. } = &mut sink {
                             preparing = input.feed(&chunk).await?;
                         }
                         Ok(())
@@ -566,39 +629,40 @@ impl Gateway {
                 if let Some(started) = started {
                     hash_time += started.elapsed().saturating_sub(preparing);
                 }
-                if prepared.is_some() {
-                    continue;
-                }
-                if let Some(bytes) = &mut spool.buffered {
-                    bytes.data.extend_from_slice(&chunk);
-                } else if let Some(file) = &mut file {
-                    file.write_all(&chunk).await.map_err(internal)?;
+                match &mut sink {
+                    ReceiveSink::Buffered(buf) => buf.data.extend_from_slice(&chunk),
+                    ReceiveSink::File(file) => file.write_all(&chunk).await.map_err(internal)?,
+                    ReceiveSink::Prepared { .. } | ReceiveSink::Empty => {}
                 }
             }
         }
-        if let Some(file) = &mut file {
+        if let ReceiveSink::File(file) = &mut sink {
             // Complete pending writes for the next reader; ObjectService owns durable publication.
             file.flush().await.map_err(internal)?;
         }
         let md5_parallel_bytes = hashes.finish(&mut spool)?;
         drop(digest_activity);
-        if let Some((_, input)) = prepared {
-            let ((put, service), wait, parallel) = input.finish().await?;
-            if trace {
-                eprintln!(
-                    "s3_wire prepared request={} bytes={} socket_us={} prepare_us={} hash_us={} prepare_queue_us={} parallel_prepare={} md5_batched={} md5_parallel_bytes={}",
-                    request_trace.as_ref().map_or(0, |trace| trace.id()),
-                    spool.bytes,
-                    socket_wait.as_micros(),
-                    service.as_micros(),
-                    hash_time.as_micros(),
-                    wait.as_micros(),
-                    u8::from(parallel),
-                    u8::from(md5_batched),
-                    md5_parallel_bytes
-                );
+        match sink {
+            ReceiveSink::Empty | ReceiveSink::File(_) => {}
+            ReceiveSink::Buffered(buf) => spool.backing = SpoolBacking::Buffered(buf),
+            ReceiveSink::Prepared { input, .. } => {
+                let ((put, service), wait, parallel) = input.finish().await?;
+                if trace {
+                    eprintln!(
+                        "s3_wire prepared request={} bytes={} socket_us={} prepare_us={} hash_us={} prepare_queue_us={} parallel_prepare={} md5_batched={} md5_parallel_bytes={}",
+                        request_trace.as_ref().map_or(0, |trace| trace.id()),
+                        spool.bytes,
+                        socket_wait.as_micros(),
+                        service.as_micros(),
+                        hash_time.as_micros(),
+                        wait.as_micros(),
+                        u8::from(parallel),
+                        u8::from(md5_batched),
+                        md5_parallel_bytes
+                    );
+                }
+                spool.backing = SpoolBacking::Prepared(put);
             }
-            spool.prepared = Some(put);
         }
         Ok(spool)
     }
