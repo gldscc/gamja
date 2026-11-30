@@ -41,6 +41,9 @@ members = [
 default-members = ["apps/cli"]
 resolver = "3"
 
+[workspace.package]
+license = "MIT"
+
 [profile.dev]
 debug = "line-tables-only"
 
