@@ -15,16 +15,17 @@ use super::{
     StateClient, TableClient,
 };
 use crate::{control::ControllerClient, server::rbac};
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     controller::ReplicaGroupRecord,
     replication::{ReplicaGroupId, ReplicaId},
 };
-use model::{DatasetId, Error, Result, RwLockExt};
+use model::{DatasetId, Error, MutexExt, Result};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
     num::NonZeroU64,
-    sync::{Arc, Condvar, Mutex, RwLock},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -103,6 +104,7 @@ impl AgentPoolConfig {
     }
 }
 
+#[derive(Clone)]
 struct PoolState {
     revision: u64,
     generation: u64,
@@ -112,7 +114,8 @@ struct PoolState {
 }
 
 struct PoolInner {
-    state: RwLock<PoolState>,
+    state: ArcSwap<PoolState>,
+    write_lock: Mutex<()>,
     changed_lock: Mutex<u64>,
     changed: Condvar,
 }
@@ -134,13 +137,14 @@ impl AgentPool {
         validate_endpoints(&endpoints, config.tls.is_some())?;
         Ok(Self {
             inner: Arc::new(PoolInner {
-                state: RwLock::new(PoolState {
+                state: ArcSwap::from_pointee(PoolState {
                     revision: 0,
                     generation: 1,
                     endpoints,
                     group_leaders: BTreeMap::new(),
                     config,
                 }),
+                write_lock: Mutex::new(()),
                 changed_lock: Mutex::new(1),
                 changed: Condvar::new(),
             }),
@@ -185,23 +189,21 @@ impl AgentPool {
         replica_groups: Option<&[ReplicaGroupRecord]>,
     ) -> Result<()> {
         let next_gen = {
-            let mut guard = self
-                .inner
-                .state
-                .write()
-                .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
+            let _write = self.inner.write_lock.lock_or_recover();
+            let current = self.inner.state.load();
             if let Some(ref eps) = endpoints {
-                validate_endpoints(eps, guard.config.tls.is_some())?;
+                validate_endpoints(eps, current.config.tls.is_some())?;
             }
-            if revision < guard.revision {
+            if revision < current.revision {
                 return Ok(());
             }
+            let mut next = (**current).clone();
             let mut changed = false;
-            guard.revision = revision;
+            next.revision = revision;
             if let Some(eps) = endpoints
-                && guard.endpoints != eps
+                && next.endpoints != eps
             {
-                guard.endpoints = eps;
+                next.endpoints = eps;
                 changed = true;
             }
             if let Some(groups) = replica_groups {
@@ -210,15 +212,20 @@ impl AgentPool {
                     .filter(|g| !g.sub_quorum_fail_closed)
                     .map(|g| (g.group_id, g.leader_replica))
                     .collect();
-                if guard.group_leaders != next_leaders {
-                    guard.group_leaders = next_leaders;
+                if next.group_leaders != next_leaders {
+                    next.group_leaders = next_leaders;
                     changed = true;
                 }
             }
             if changed {
-                guard.generation = guard.generation.saturating_add(1);
-                Some(guard.generation)
+                next.generation = next.generation.saturating_add(1);
+                let generation = next.generation;
+                self.inner.state.store(Arc::new(next));
+                Some(generation)
             } else {
+                if next.revision != current.revision {
+                    self.inner.state.store(Arc::new(next));
+                }
                 None
             }
         };
@@ -237,30 +244,29 @@ impl AgentPool {
     ) -> Result<()> {
         let next_tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         let next_gen = {
-            let mut guard = self
-                .inner
-                .state
-                .write()
-                .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
-            guard.config.tls = Some(next_tls);
-            guard.generation = guard.generation.saturating_add(1);
-            guard.generation
+            let _write = self.inner.write_lock.lock_or_recover();
+            let mut next = (**self.inner.state.load()).clone();
+            next.config.tls = Some(next_tls);
+            next.generation = next.generation.saturating_add(1);
+            let generation = next.generation;
+            self.inner.state.store(Arc::new(next));
+            generation
         };
         self.notify_generation(next_gen);
         Ok(())
     }
 
     pub fn revision(&self) -> u64 {
-        self.inner.state.read_or_recover().revision
+        self.inner.state.load().revision
     }
 
     /// Monotonic generation bumped on every endpoint set change or live mTLS reload.
     pub fn generation(&self) -> u64 {
-        self.inner.state.read_or_recover().generation
+        self.inner.state.load().generation
     }
 
     pub fn endpoints(&self) -> Vec<AgentEndpoint> {
-        self.inner.state.read_or_recover().endpoints.clone()
+        self.inner.state.load().endpoints.clone()
     }
 
     /// Wait up to `timeout` for at least one agent endpoint to become available.
@@ -295,30 +301,22 @@ impl AgentPool {
 
     /// Select the preferred ready Primary endpoint (falling back to any ready endpoint).
     pub fn primary_endpoint(&self) -> Result<AgentEndpoint> {
-        let guard = self
-            .inner
-            .state
-            .read()
-            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
-        select_primary(&guard.endpoints).cloned()
+        let state = self.inner.state.load();
+        select_primary(&state.endpoints).cloned()
     }
 
     /// Resolve the leader endpoint for `group_id` (falling back to primary endpoint if unmapped).
     pub fn group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
-        let guard = self
-            .inner
-            .state
-            .read()
-            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
-        if let Some(&leader) = guard.group_leaders.get(&group_id)
-            && let Some(ep) = guard
+        let state = self.inner.state.load();
+        if let Some(&leader) = state.group_leaders.get(&group_id)
+            && let Some(ep) = state
                 .endpoints
                 .iter()
                 .find(|ep| ep.replica_id == Some(leader) && ep.ready)
         {
             return Ok(ep.clone());
         }
-        select_primary(&guard.endpoints).cloned()
+        select_primary(&state.endpoints).cloned()
     }
 
     pub fn object_client(
@@ -371,13 +369,7 @@ impl AgentPool {
     }
 
     pub fn table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
-        let cfg = self
-            .inner
-            .state
-            .read()
-            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?
-            .config
-            .clone();
+        let cfg = self.inner.state.load().config.clone();
         if cfg.tls.is_none() && !address.ip().is_loopback() {
             return Err(Error::InvalidArgument(
                 "non-loopback table client endpoint requires mTLS",
@@ -399,7 +391,7 @@ impl AgentPool {
             pool: self.clone(),
             epoch,
             scope: scope.map(str::to_owned),
-            cached: Arc::new(RwLock::new(None)),
+            cached: Arc::new(ArcSwapOption::empty()),
         })
     }
 
@@ -409,7 +401,7 @@ impl AgentPool {
         Ok(PooledStateClient {
             pool: self.clone(),
             namespace: namespace.to_owned(),
-            cached: Arc::new(RwLock::new(None)),
+            cached: Arc::new(ArcSwapOption::empty()),
         })
     }
 
@@ -418,7 +410,7 @@ impl AgentPool {
         PooledFilesClient {
             pool: self.clone(),
             dataset,
-            cached: Arc::new(RwLock::new(None)),
+            cached: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -426,7 +418,7 @@ impl AgentPool {
     pub fn pooled_catalog(&self) -> PooledCatalogClient {
         PooledCatalogClient {
             pool: self.clone(),
-            cached: Arc::new(RwLock::new(None)),
+            cached: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -434,7 +426,7 @@ impl AgentPool {
     pub fn pooled_agent(&self) -> PooledAgentClient {
         PooledAgentClient {
             pool: self.clone(),
-            cached: Arc::new(RwLock::new(None)),
+            cached: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -449,27 +441,19 @@ impl AgentPool {
     }
 
     fn primary_target(&self) -> Result<(SocketAddr, AgentPoolConfig)> {
-        let guard = self
-            .inner
-            .state
-            .read()
-            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
-        let ep = select_primary(&guard.endpoints)?;
-        Ok((ep.address, guard.config.clone()))
+        let state = self.inner.state.load();
+        let ep = select_primary(&state.endpoints)?;
+        Ok((ep.address, state.config.clone()))
     }
 
     fn node_target(&self, node_id: &str) -> Result<(SocketAddr, AgentPoolConfig)> {
-        let guard = self
-            .inner
-            .state
-            .read()
-            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
-        let ep = guard
+        let state = self.inner.state.load();
+        let ep = state
             .endpoints
             .iter()
             .find(|ep| ep.node_id == node_id)
             .ok_or(Error::NotFound)?;
-        Ok((ep.address, guard.config.clone()))
+        Ok((ep.address, state.config.clone()))
     }
 }
 
@@ -496,7 +480,18 @@ fn validate_endpoints(endpoints: &[AgentEndpoint], has_tls: bool) -> Result<()> 
     Ok(())
 }
 
-pub(super) type CachedClient<C> = Arc<RwLock<Option<(u64, Arc<C>)>>>;
+pub(super) type CachedClient<C> = Arc<ArcSwapOption<(u64, Arc<C>)>>;
+
+fn same_cached_slot<C>(
+    left: &Option<Arc<(u64, Arc<C>)>>,
+    right: &Option<Arc<(u64, Arc<C>)>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
 
 pub(super) fn resolve_cached<C>(
     pool: &AgentPool,
@@ -504,15 +499,173 @@ pub(super) fn resolve_cached<C>(
     build: impl FnOnce() -> Result<C>,
 ) -> Result<Arc<C>> {
     let generation = pool.generation();
-    if let Ok(guard) = cache.read()
-        && let Some((cached_gen, client)) = guard.as_ref()
+    let mut current = cache.load();
+    if let Some((cached_gen, client)) = current.as_ref().map(|arc| (&arc.0, &arc.1))
         && *cached_gen == generation
     {
-        return Ok(client.clone());
+        return Ok(Arc::clone(client));
     }
     let client = Arc::new(build()?);
-    if let Ok(mut guard) = cache.write() {
-        *guard = Some((generation, client.clone()));
+    let candidate = Arc::new((generation, Arc::clone(&client)));
+    loop {
+        if let Some(existing) = current.as_ref()
+            && existing.0 >= generation
+        {
+            return Ok(Arc::clone(&existing.1));
+        }
+        let prev = cache.compare_and_swap(&*current, Some(Arc::clone(&candidate)));
+        if same_cached_slot(&prev, &current) {
+            return Ok(client);
+        }
+        current = prev;
     }
-    Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        net::Ipv4Addr,
+        sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    const TEST_TOKEN: &str = "agent-pool-arcswap-test-token-32b";
+
+    fn endpoint(name: &str, replica: u8, port: u16, is_primary: bool) -> AgentEndpoint {
+        AgentEndpoint {
+            node_id: name.to_owned(),
+            replica_id: Some(ReplicaId([replica; 16])),
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            is_primary,
+            ready: true,
+        }
+    }
+
+    #[test]
+    fn agent_pool_arcswap_waitfree_reads_observe_monotonic_topology_updates() -> Result<()> {
+        let pool = AgentPool::direct(
+            endpoint("agent-0", 1, 17100, true),
+            AgentPoolConfig::loopback(TEST_TOKEN),
+        )?;
+        let group = ReplicaGroupId([7; 16]);
+        let barrier = Arc::new(Barrier::new(5));
+
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let p = pool.clone();
+                let b = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    let mut last_gen = 0u64;
+                    for _ in 0..256 {
+                        let generation = p.generation();
+                        assert!(generation >= last_gen);
+                        last_gen = generation;
+                        let ep = p.group_endpoint(group).unwrap();
+                        assert!(ep.ready);
+                        assert!(!p.endpoints().is_empty());
+                    }
+                });
+            }
+            barrier.wait();
+            for rev in 1..=64u64 {
+                let port = 17100 + (rev as u16);
+                let ep_a = endpoint("agent-a", 1, port, true);
+                let ep_b = endpoint("agent-b", 2, port + 100, false);
+                let groups = [ReplicaGroupRecord {
+                    group_id: group,
+                    leader_replica: ReplicaId([2; 16]),
+                    term: contracts::replication::AuthorityTerm(rev),
+                    members: vec![ReplicaId([1; 16]), ReplicaId([2; 16])],
+                    erasure: None,
+                    last_promotion_ms: rev,
+                    sub_quorum_fail_closed: false,
+                }];
+                pool.replace_topology(rev, vec![ep_a, ep_b], &groups)
+                    .unwrap();
+            }
+        });
+
+        assert_eq!(pool.revision(), 64);
+        assert_eq!(pool.generation(), 65);
+        assert_eq!(pool.group_endpoint(group)?.node_id, "agent-b");
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_wrappers_arcswap_option_converge_and_preserve_newer_generation() -> Result<()> {
+        let pool = AgentPool::direct(
+            endpoint("agent-1", 1, 17200, true),
+            AgentPoolConfig::loopback(TEST_TOKEN),
+        )?;
+
+        let obj = pool.pooled_objects(None, Some("user"))?;
+        let state = pool.pooled_state("ns")?;
+        let files = pool.pooled_files(Some(DatasetId(1)));
+        let catalog = pool.pooled_catalog();
+        let agent = pool.pooled_agent();
+        assert!(obj.cached.load().is_none());
+        assert!(state.cached.load().is_none());
+        assert!(files.cached.load().is_none());
+        assert!(catalog.cached.load().is_none());
+        assert!(agent.cached.load().is_none());
+
+        // Concurrent resolve_cached calls for the same generation converge to a single Arc.
+        let cache: CachedClient<usize> = Arc::new(ArcSwapOption::empty());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let resolved: Vec<Arc<usize>> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let p = pool.clone();
+                    let c = Arc::clone(&cache);
+                    let b = Arc::clone(&barrier);
+                    let count = Arc::clone(&builds);
+                    scope.spawn(move || {
+                        b.wait();
+                        resolve_cached(&p, &c, || Ok(count.fetch_add(1, Ordering::SeqCst) + 1))
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for item in &resolved {
+            assert!(Arc::ptr_eq(&resolved[0], item));
+        }
+
+        // Slow builder from generation 1 must never overwrite generation 2 already stored in cache.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let cache_slow = Arc::clone(&cache);
+        let pool_slow = pool.clone();
+        // Reset cache to empty while generation is 1 so the slow builder enters build().
+        cache.store(None);
+        let slow = thread::spawn(move || {
+            resolve_cached(&pool_slow, &cache_slow, || {
+                entered_tx.send(()).unwrap();
+                proceed_rx.recv().unwrap();
+                Ok(111)
+            })
+            .unwrap()
+        });
+        entered_rx.recv().unwrap();
+
+        pool.replace_endpoints(1, vec![endpoint("agent-2", 2, 17201, true)])?;
+        assert_eq!(pool.generation(), 2);
+        let newer = resolve_cached(&pool, &cache, || Ok(222))?;
+        assert_eq!(*newer, 222);
+
+        proceed_tx.send(()).unwrap();
+        let slow_res = slow.join().unwrap();
+        assert_eq!(*slow_res, 222);
+        assert_eq!(cache.load().as_ref().unwrap().0, 2);
+        assert_eq!(*cache.load().as_ref().unwrap().1, 222);
+        Ok(())
+    }
 }

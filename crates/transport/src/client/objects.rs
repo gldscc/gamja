@@ -3,15 +3,16 @@ use crate::{
     server::rbac,
     wire::{self, Encoder},
 };
+use arc_swap::ArcSwapOption;
 use contracts::{ObjectCloning, ObjectPublication, ObjectService};
 use hyper::header::HeaderValue;
 use model::{
-    DatasetId, Error, MutexExt, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
+    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
 };
 use std::{
     io::{Read, Write},
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 /// Server-advertised non-destructive object cloning capability parameters.
@@ -24,7 +25,7 @@ pub struct CloneCapabilities {
 #[derive(Clone)]
 pub struct ObjectClient {
     connection: Connection,
-    clone_caps: Arc<Mutex<Option<Option<CloneCapabilities>>>>,
+    clone_caps: Arc<ArcSwapOption<Option<CloneCapabilities>>>,
 }
 
 enum UploadInput<'a> {
@@ -70,7 +71,7 @@ impl ObjectClient {
         let header = HeaderValue::from_str(scope)
             .map_err(|_| Error::InvalidArgument("invalid object scope header"))?;
         self.connection.object_scope = Some(header);
-        self.clone_caps = Arc::new(Mutex::new(None));
+        self.clone_caps = Arc::new(ArcSwapOption::empty());
         Ok(self)
     }
 
@@ -83,7 +84,7 @@ impl ObjectClient {
         connection.object_owner_epoch = epoch.map(|e| e.get().into());
         Ok(Self {
             connection,
-            clone_caps: Arc::new(Mutex::new(None)),
+            clone_caps: Arc::new(ArcSwapOption::empty()),
         })
     }
 
@@ -105,13 +106,13 @@ impl ObjectClient {
                 }
                 _ => Err(Error::Corruption("invalid object clone info tag".into())),
             })?;
-        *self.clone_caps.lock_or_recover() = Some(caps);
+        self.clone_caps.store(Some(Arc::new(caps)));
         Ok(caps)
     }
 
     fn cached_or_probe_cloning(&self) -> Option<CloneCapabilities> {
-        if let Some(cached) = *self.clone_caps.lock_or_recover() {
-            return cached;
+        if let Some(cached) = self.clone_caps.load().as_ref() {
+            return **cached;
         }
         self.probe_cloning().ok().flatten()
     }
@@ -409,5 +410,46 @@ impl ObjectPublication for ObjectClient {
             &request.key,
             UploadInput::Stream(input),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn clone_caps_arcswap_option_waitfree_reads_and_scope_reset() -> Result<()> {
+        let client = ObjectClient::with_config(
+            ClientConfig::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 17400)),
+                "object-clone-caps-test-token-32b",
+            ),
+            1,
+        )?;
+        assert!(client.clone_caps.load().is_none());
+
+        // Cached negative probe result (server lacks cloning) returns None without RPC.
+        client.clone_caps.store(Some(Arc::new(None)));
+        assert_eq!(client.cached_or_probe_cloning(), None);
+        assert!(client.cloning().is_none());
+
+        // Cached positive probe result is shared across clones and read wait-free.
+        let caps = CloneCapabilities {
+            domain_id: [0xAB; 16],
+            max_bytes: 64 << 20,
+        };
+        let cloned = client.clone();
+        client.clone_caps.store(Some(Arc::new(Some(caps))));
+        assert_eq!(cloned.cached_or_probe_cloning(), Some(caps));
+        assert!(cloned.cloning().is_some());
+        assert_eq!(cloned.domain_id(), [0xAB; 16]);
+        assert_eq!(cloned.max_bytes(), 64 << 20);
+
+        // Changing scope resets clone_caps independently.
+        let scoped = cloned.with_scope("user")?;
+        assert!(scoped.clone_caps.load().is_none());
+        assert_eq!(client.cached_or_probe_cloning(), Some(caps));
+        Ok(())
     }
 }

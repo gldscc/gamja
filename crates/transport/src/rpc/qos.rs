@@ -4,12 +4,12 @@
 use super::frame::{CREDIT_UNIT_BYTES, QosTier, opcode};
 use crate::server::MemoryReserve;
 use crate::wire::{self, agent as agent_wire};
-use model::{Error, MutexExt, Result};
+use model::{CachePadded, Error, MutexExt, Result};
 use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -113,7 +113,8 @@ pub const MAX_QOS_DATA_QUEUE_LEN: usize = 4096;
 
 /// Strict 3-tier priority queue (`P0 > P1 > P2`) feeding a multiplexed connection writer.
 pub struct QosScheduler<T> {
-    queues: Mutex<[VecDeque<T>; 3]>,
+    queues: [CachePadded<Mutex<VecDeque<T>>>; 3],
+    non_empty_mask: CachePadded<AtomicU8>,
     closed: AtomicBool,
     notify: Notify,
     p0_notify: Notify,
@@ -129,7 +130,12 @@ impl<T> Default for QosScheduler<T> {
 impl<T> QosScheduler<T> {
     pub fn new() -> Self {
         Self {
-            queues: Mutex::new([VecDeque::new(), VecDeque::new(), VecDeque::new()]),
+            queues: [
+                CachePadded::new(Mutex::new(VecDeque::new())),
+                CachePadded::new(Mutex::new(VecDeque::new())),
+                CachePadded::new(Mutex::new(VecDeque::new())),
+            ],
+            non_empty_mask: CachePadded::new(AtomicU8::new(0)),
             closed: AtomicBool::new(false),
             notify: Notify::new(),
             p0_notify: Notify::new(),
@@ -141,19 +147,21 @@ impl<T> QosScheduler<T> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
         }
+        let idx = tier as usize;
+        let bit = 1u8 << idx;
         {
-            let mut queues = self.queues.lock_or_recover();
+            let mut queue = self.queues[idx].lock_or_recover();
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
             }
-            if matches!(tier, QosTier::P1 | QosTier::P2)
-                && queues[tier as usize].len() >= MAX_QOS_DATA_QUEUE_LEN
-            {
+            if matches!(tier, QosTier::P1 | QosTier::P2) && queue.len() >= MAX_QOS_DATA_QUEUE_LEN {
                 return Err(Error::ResourceExhausted(format!(
                     "GJRPC01 {tier:?} send queue exhausted"
                 )));
             }
-            queues[tier as usize].push_back(item);
+            queue.push_back(item);
+            // Set the tier bit while holding its shard mutex so consumers cannot observe an empty mask.
+            self.non_empty_mask.fetch_or(bit, Ordering::SeqCst);
         }
         if tier == QosTier::P0 {
             self.p0_notify.notify_one();
@@ -164,9 +172,12 @@ impl<T> QosScheduler<T> {
 
     /// Re-insert an un-coalesced or preempted frame at the front of its tier queue.
     pub fn push_front(&self, tier: QosTier, item: T) {
+        let idx = tier as usize;
+        let bit = 1u8 << idx;
         {
-            let mut queues = self.queues.lock_or_recover();
-            queues[tier as usize].push_front(item);
+            let mut queue = self.queues[idx].lock_or_recover();
+            queue.push_front(item);
+            self.non_empty_mask.fetch_or(bit, Ordering::SeqCst);
         }
         if tier == QosTier::P0 {
             self.p0_notify.notify_one();
@@ -175,18 +186,39 @@ impl<T> QosScheduler<T> {
     }
 
     pub fn try_pop(&self) -> Option<T> {
-        let mut queues = self.queues.lock_or_recover();
-        for q in queues.iter_mut() {
-            if let Some(item) = q.pop_front() {
-                return Some(item);
+        loop {
+            let mask = self.non_empty_mask.load(Ordering::SeqCst);
+            if mask == 0 {
+                return None;
+            }
+            for idx in 0..3 {
+                let bit = 1u8 << idx;
+                if (mask & bit) == 0 {
+                    continue;
+                }
+                let mut queue = self.queues[idx].lock_or_recover();
+                let item = queue.pop_front();
+                if queue.is_empty() {
+                    self.non_empty_mask.fetch_and(!bit, Ordering::SeqCst);
+                }
+                if item.is_some() {
+                    return item;
+                }
             }
         }
-        None
     }
 
     pub fn try_pop_p0(&self) -> Option<T> {
-        let mut queues = self.queues.lock_or_recover();
-        queues[QosTier::P0 as usize].pop_front()
+        let bit = 1u8 << (QosTier::P0 as usize);
+        if (self.non_empty_mask.load(Ordering::SeqCst) & bit) == 0 {
+            return None;
+        }
+        let mut queue = self.queues[QosTier::P0 as usize].lock_or_recover();
+        let item = queue.pop_front();
+        if queue.is_empty() {
+            self.non_empty_mask.fetch_and(!bit, Ordering::SeqCst);
+        }
+        item
     }
 
     pub fn p0_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -627,5 +659,102 @@ mod tests {
         assert!(gate.try_consume_send_credit(4096));
         assert_eq!(gate.send_window_bytes(), 0);
         assert!(!gate.try_consume_send_credit(1));
+    }
+
+    #[test]
+    fn qos_scheduler_try_pop_p0_preserves_p1_p2_non_empty_bits() {
+        let sched = QosScheduler::new();
+        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0);
+
+        sched.push(QosTier::P2, "p2").unwrap();
+        sched.push(QosTier::P1, "p1").unwrap();
+        sched.push(QosTier::P0, "p0").unwrap();
+        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0b111);
+
+        assert_eq!(sched.try_pop_p0(), Some("p0"));
+        assert_eq!(sched.try_pop_p0(), None);
+        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0b110);
+
+        assert_eq!(sched.try_pop(), Some("p1"));
+        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0b100);
+        assert_eq!(sched.try_pop(), Some("p2"));
+        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0);
+        assert_eq!(sched.try_pop(), None);
+    }
+
+    #[test]
+    fn qos_scheduler_concurrent_producers_and_consumers_never_lose_or_duplicate_items() {
+        const PRODUCERS_PER_TIER: usize = 2;
+        const ITEMS_PER_PRODUCER: usize = 1000;
+        const TOTAL_ITEMS: usize = PRODUCERS_PER_TIER * 3 * ITEMS_PER_PRODUCER;
+
+        let sched = Arc::new(QosScheduler::new());
+        let producers_done = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(PRODUCERS_PER_TIER * 3 + 3));
+        let seen: Vec<AtomicBool> = (0..TOTAL_ITEMS).map(|_| AtomicBool::new(false)).collect();
+        let popped_count = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            let tiers = [QosTier::P0, QosTier::P1, QosTier::P2];
+            for (tier_idx, &tier) in tiers.iter().enumerate() {
+                for p in 0..PRODUCERS_PER_TIER {
+                    let s = Arc::clone(&sched);
+                    let done = Arc::clone(&producers_done);
+                    let b = Arc::clone(&barrier);
+                    let base = (tier_idx * PRODUCERS_PER_TIER + p) * ITEMS_PER_PRODUCER;
+                    scope.spawn(move || {
+                        b.wait();
+                        for i in 0..ITEMS_PER_PRODUCER {
+                            let id = base + i;
+                            if i % 7 == 0 {
+                                s.push_front(tier, id);
+                            } else {
+                                s.push(tier, id).unwrap();
+                            }
+                        }
+                        done.fetch_add(1, Ordering::Release);
+                    });
+                }
+            }
+
+            // 2 general consumers + 1 P0-preempting consumer running concurrently.
+            for c in 0..3 {
+                let s = Arc::clone(&sched);
+                let done = Arc::clone(&producers_done);
+                let b = Arc::clone(&barrier);
+                let seen_ref = &seen;
+                let count = Arc::clone(&popped_count);
+                scope.spawn(move || {
+                    b.wait();
+                    loop {
+                        let item = if c == 2 { s.try_pop_p0() } else { s.try_pop() };
+                        if let Some(id) = item {
+                            assert!(
+                                !seen_ref[id].swap(true, Ordering::AcqRel),
+                                "duplicate item {id} popped"
+                            );
+                            count.fetch_add(1, Ordering::AcqRel);
+                        } else if done.load(Ordering::Acquire) == PRODUCERS_PER_TIER * 3 {
+                            // Final drain for any remaining items after all producers finished.
+                            while let Some(rem) = s.try_pop() {
+                                assert!(
+                                    !seen_ref[rem].swap(true, Ordering::AcqRel),
+                                    "duplicate item {rem} popped"
+                                );
+                                count.fetch_add(1, Ordering::AcqRel);
+                            }
+                            break;
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(popped_count.load(Ordering::Acquire), TOTAL_ITEMS);
+        assert!(seen.iter().all(|flag| flag.load(Ordering::Acquire)));
+        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0);
+        assert_eq!(sched.try_pop(), None);
     }
 }
