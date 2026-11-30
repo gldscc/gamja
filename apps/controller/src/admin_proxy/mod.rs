@@ -1,0 +1,93 @@
+//! Guarded administrative operation executor (`POST /v1/ctrl/admin/execute`).
+//!
+//! Executes controller-local or `gamja-agent:7000/v1/agent/admin` mutations and guarantees
+//! every executed operation is recorded in the quorum-committed BLAKE3 hash-chained audit log.
+
+mod agent;
+mod ops;
+
+pub(crate) use agent::{build_agent_client_with_timeout, parse_agent_addr};
+
+use crate::{
+    audit::AuditInput,
+    consensus::{ConsensusEngine, ProposeError},
+};
+use contracts::controller::{AdminOpKind, AdminOpReply, AdminOpRequest, PeerRole};
+use transport::pki::{PeerPrincipal, unix_now_ms};
+
+pub(super) struct AdminOpMeta {
+    pub(super) now_ms: u64,
+    pub(super) actor: String,
+    pub(super) actor_role: PeerRole,
+    pub(super) action: String,
+    pub(super) target: String,
+    pub(super) confirmation_digest: Option<String>,
+}
+
+impl AdminOpMeta {
+    pub(super) fn audit(
+        &self,
+        outcome: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> AuditInput {
+        AuditInput {
+            timestamp_ms: self.now_ms,
+            actor: self.actor.clone(),
+            actor_role: self.actor_role,
+            action: self.action.clone(),
+            target: self.target.clone(),
+            confirmation_digest: self.confirmation_digest.clone(),
+            outcome: outcome.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Execute a guarded administrative operation on the active controller leader
+/// (`Validate -> Authorize -> Execute -> Audit/Event`).
+pub fn execute_admin_op(
+    consensus: &ConsensusEngine,
+    caller: &PeerPrincipal,
+    req: AdminOpRequest,
+) -> std::result::Result<AdminOpReply, ProposeError> {
+    // 1. Validate
+    req.validate()?;
+    // 2. Authorize
+    let _ = consensus.require_leader()?;
+    let meta = AdminOpMeta {
+        now_ms: unix_now_ms(),
+        actor: req.actor.clone(),
+        actor_role: caller.role,
+        action: req.op.action_name().to_owned(),
+        target: req.op.target_label(),
+        confirmation_digest: Some(req.confirmation_digest.clone()),
+    };
+
+    // 3. Execute -> 4. Audit
+    match req.op {
+        AdminOpKind::IssueJoinToken(spec) => ops::handle_issue_join_token(consensus, &meta, spec),
+        AdminOpKind::RevokeJoinToken { token_id } => {
+            ops::handle_revoke_join_token(consensus, &meta, token_id)
+        }
+        AdminOpKind::SetNodeState { .. }
+        | AdminOpKind::TriggerOnlineGc { .. }
+        | AdminOpKind::TriggerReconcile { .. }
+        | AdminOpKind::PlannedStepDown { .. }
+        | AdminOpKind::SealSegment { .. }
+        | AdminOpKind::DeviceOp { .. } => agent::handle_agent_rpc_op(consensus, &meta, req.op),
+        AdminOpKind::PromoteTerm {
+            target_node_id,
+            request,
+        } => agent::handle_promote_term(consensus, &meta, &target_node_id, request),
+        AdminOpKind::AdjustScrubIops {
+            target_node_id,
+            iops_limit,
+        } => ops::handle_adjust_scrub_iops(consensus, &meta, target_node_id, iops_limit),
+        AdminOpKind::SetRebalanceThrottle { target, mbps } => {
+            ops::handle_set_rebalance_throttle(consensus, &meta, target, mbps)
+        }
+        AdminOpKind::DrainRack { rack_id, reason } => {
+            ops::handle_drain_rack(consensus, &meta, rack_id, reason)
+        }
+    }
+}
