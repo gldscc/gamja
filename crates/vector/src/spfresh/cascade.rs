@@ -13,7 +13,7 @@ use crate::{
     DistanceMetric, Error, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result,
     fastscan::{FASTSCAN_BLOCK_LANES, FastScanBlock32},
     quantizer::read_f32_le,
-    rabitq4::{exact_4bit_dot_and_norm_sq, rabitq4_distance_and_lower},
+    rabitq4::{RaBitQ4DistanceInput, exact_4bit_dot_and_norm_sq, rabitq4_distance_and_lower},
     simd,
 };
 
@@ -183,39 +183,19 @@ pub(crate) struct RerankScratch<'a> {
     pub(crate) temp_prepared: &'a mut PreparedQuery,
 }
 
-/// Runs Stage 1 (1-bit binary Hamming screening) on `list` when `list.len() >= STAGE1_MIN_LIST_LEN`.
-///
-/// Maintains a cross-list error-safe `s1_upper_heap` of `candidate_cap` Stage 1 upper distance
-/// bounds and keeps candidates whose error-safe lower bound `s1_lower <= s1_tau`, ensuring 0%
-/// Recall@10 regression while pruning distant lists/candidates before Stage 2 FastScan.
-pub(crate) fn stage1_screen_list<F>(
+/// Computes Stage 1 1-bit binary Hamming lower/upper distance bounds for allowed slots in `list`.
+pub(crate) fn stage1_score_candidates<F>(
     list: &PostingList,
     query: CascadeListQuery<'_>,
-    candidate_cap: usize,
     cos_table: &[f32],
-    allow_id: &mut F,
-    scratch: Stage1Scratch<'_>,
-) -> (bool, usize, usize)
+    mut allow_slot: F,
+    s1_candidates: &mut Vec<(f32, usize)>,
+    mut on_upper: impl FnMut(f32),
+) -> usize
 where
-    F: FnMut(u64) -> bool,
+    F: FnMut(usize, VectorRecordId) -> bool,
 {
     let total = list.len();
-    let num_blocks = list.packed_fastscan.len();
-    scratch.block_masks.resize(num_blocks, 0);
-    if total < STAGE1_MIN_LIST_LEN || list.rabitq1_codes.is_empty() {
-        for (b_idx, mask) in scratch.block_masks.iter_mut().enumerate() {
-            let start = b_idx * FASTSCAN_BLOCK_LANES;
-            let lanes = (total - start).min(FASTSCAN_BLOCK_LANES);
-            *mask = if lanes == FASTSCAN_BLOCK_LANES {
-                u32::MAX
-            } else {
-                (1u32 << lanes) - 1
-            };
-        }
-        return (false, 0, 0);
-    }
-
-    scratch.block_masks.fill(0);
     let bin_stride = list.binary_code_stride();
     let q_bits = &query.prepared.rabitq1_bits;
     let q_eff_norm = query.prepared.norm_sq.max(0.0).sqrt();
@@ -224,11 +204,11 @@ where
     let padded_dim = max_h.max(1);
     let eps_cos = (2.75 / (padded_dim as f32).sqrt()).min(0.40);
     let mut screened = 0usize;
-    scratch.s1_candidates.clear();
+    s1_candidates.clear();
 
     for slot in 0..total {
         let id = list.record_ids[slot];
-        if !allow_id(id) {
+        if !allow_slot(slot, id) {
             continue;
         }
         screened += 1;
@@ -267,24 +247,79 @@ where
                 }
             }
         };
-        push_bounded(scratch.s1_upper_heap, OrderedF32(s1_upper), candidate_cap);
-        scratch.s1_candidates.push((s1_lower, slot));
+        on_upper(s1_upper);
+        s1_candidates.push((s1_lower, slot));
     }
 
-    let s1_tau = if scratch.s1_upper_heap.len() >= candidate_cap {
-        scratch.s1_upper_heap.peek().map_or(f32::INFINITY, |w| w.0)
+    screened
+}
+
+/// Populates `block_masks` from Stage 1 candidates whose lower bound `s1_lower <= s1_tau`.
+pub(crate) fn fill_block_masks_from_s1(
+    s1_candidates: &[(f32, usize)],
+    s1_tau: f32,
+    block_masks: &mut [u32],
+) -> usize {
+    block_masks.fill(0);
+    let mut kept = 0usize;
+    for &(s1_lower, slot) in s1_candidates {
+        if s1_lower <= s1_tau {
+            block_masks[slot / FASTSCAN_BLOCK_LANES] |= 1u32 << (slot % FASTSCAN_BLOCK_LANES);
+            kept += 1;
+        }
+    }
+    kept
+}
+
+/// Runs Stage 1 (1-bit binary Hamming screening) on `list` when `list.len() >= STAGE1_MIN_LIST_LEN`.
+///
+/// Maintains a cross-list error-safe `s1_upper_heap` of `candidate_cap` Stage 1 upper distance
+/// bounds and keeps candidates whose error-safe lower bound `s1_lower <= s1_tau`, ensuring 0%
+/// Recall@10 regression while pruning distant lists/candidates before Stage 2 FastScan.
+pub(crate) fn stage1_screen_list<F>(
+    list: &PostingList,
+    query: CascadeListQuery<'_>,
+    candidate_cap: usize,
+    cos_table: &[f32],
+    allow_id: &mut F,
+    scratch: Stage1Scratch<'_>,
+) -> (bool, usize, usize)
+where
+    F: FnMut(u64) -> bool,
+{
+    let total = list.len();
+    let num_blocks = list.packed_fastscan.len();
+    scratch.block_masks.resize(num_blocks, 0);
+    if total < STAGE1_MIN_LIST_LEN || list.rabitq1_codes.is_empty() {
+        for (b_idx, mask) in scratch.block_masks.iter_mut().enumerate() {
+            let start = b_idx * FASTSCAN_BLOCK_LANES;
+            let lanes = (total - start).min(FASTSCAN_BLOCK_LANES);
+            *mask = if lanes == FASTSCAN_BLOCK_LANES {
+                u32::MAX
+            } else {
+                (1u32 << lanes) - 1
+            };
+        }
+        return (false, 0, 0);
+    }
+
+    let s1_upper_heap = scratch.s1_upper_heap;
+    let screened = stage1_score_candidates(
+        list,
+        query,
+        cos_table,
+        |_, id| allow_id(id),
+        scratch.s1_candidates,
+        |s1_upper| push_bounded(s1_upper_heap, OrderedF32(s1_upper), candidate_cap),
+    );
+
+    let s1_tau = if s1_upper_heap.len() >= candidate_cap {
+        s1_upper_heap.peek().map_or(f32::INFINITY, |w| w.0)
     } else {
         f32::INFINITY
     };
 
-    let mut kept = 0usize;
-    for &(s1_lower, slot) in scratch.s1_candidates.iter() {
-        if s1_lower <= s1_tau {
-            scratch.block_masks[slot / FASTSCAN_BLOCK_LANES] |=
-                1u32 << (slot % FASTSCAN_BLOCK_LANES);
-            kept += 1;
-        }
-    }
+    let kept = fill_block_masks_from_s1(scratch.s1_candidates, s1_tau, scratch.block_masks);
     (true, screened, kept)
 }
 
@@ -493,17 +528,17 @@ where
                     scale,
                     offset,
                 );
-                let (d_approx, d_lower) = rabitq4_distance_and_lower(
-                    ctx.dir.config.metric,
-                    ctx.dir.config.raw_encoding,
+                let (d_approx, d_lower) = rabitq4_distance_and_lower(RaBitQ4DistanceInput {
+                    metric: ctx.dir.config.metric,
+                    raw_encoding: ctx.dir.config.raw_encoding,
                     dot_4bit,
                     norm_r_hat_sq,
                     res_norm_sq,
                     vec_norm_sq,
-                    ctx.query_norm_sq,
-                    prep.norm_sq,
+                    query_norm_sq: ctx.query_norm_sq,
+                    q_eff_norm_sq: prep.norm_sq,
                     centroid_dot_q,
-                );
+                });
                 scratch.shortlist[idx].d_approx = d_approx;
                 scratch.shortlist[idx].d_lower = d_lower;
                 idx += 1;

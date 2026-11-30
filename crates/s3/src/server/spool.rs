@@ -127,7 +127,7 @@ pub(super) struct BodyHashes {
     md5: UploadMd5,
     sha256: UploadSha256,
     crc32: crc32fast::Hasher,
-    additional: s3s::checksum::ChecksumHasher,
+    additional: Option<s3s::checksum::ChecksumHasher>,
 }
 
 enum UploadMd5 {
@@ -157,13 +157,19 @@ impl BodyHashes {
                 || headers
                     .get("x-amz-sdk-checksum-algorithm")
                     .is_some_and(|value| value == algorithm)
+                || headers
+                    .get("x-amz-checksum-algorithm")
+                    .is_some_and(|value| value == algorithm)
         };
-        let checksums = s3s::checksum::ChecksumHasher {
-            crc32c: wanted("x-amz-checksum-crc32c", "CRC32C").then(s3s::crypto::Crc32c::new),
-            crc64nvme: wanted("x-amz-checksum-crc64nvme", "CRC64NVME")
-                .then(s3s::crypto::Crc64Nvme::new),
-            ..Default::default()
-        };
+        let crc32c = wanted("x-amz-checksum-crc32c", "CRC32C").then(s3s::crypto::Crc32c::new);
+        let crc64nvme =
+            wanted("x-amz-checksum-crc64nvme", "CRC64NVME").then(s3s::crypto::Crc64Nvme::new);
+        let additional =
+            (crc32c.is_some() || crc64nvme.is_some()).then(|| s3s::checksum::ChecksumHasher {
+                crc32c,
+                crc64nvme,
+                ..Default::default()
+            });
         Self {
             md5: match batch_charge {
                 Some(charge) => UploadMd5::Batched(md5_batch::Batched::new(charge)),
@@ -174,7 +180,7 @@ impl BodyHashes {
                 None => UploadSha256::Compute(Sha256::new()),
             },
             crc32: crc32fast::Hasher::new(),
-            additional: checksums,
+            additional,
         }
     }
 
@@ -188,7 +194,9 @@ impl BodyHashes {
             hasher.update(bytes);
         }
         self.crc32.update(bytes);
-        self.additional.update(bytes);
+        if let Some(additional) = &mut self.additional {
+            additional.update(bytes);
+        }
         match &mut self.md5 {
             UploadMd5::Scalar(md5) => {
                 md5.update(bytes);
@@ -209,9 +217,11 @@ impl BodyHashes {
             UploadSha256::VerifyOnRead(digest) => digest,
         };
         spool.crc32 = self.crc32.finalize();
-        let extra = self.additional.finalize();
-        spool.crc32c = extra.checksum_crc32c;
-        spool.crc64nvme = extra.checksum_crc64nvme;
+        if let Some(additional) = self.additional {
+            let extra = additional.finalize();
+            spool.crc32c = extra.checksum_crc32c;
+            spool.crc64nvme = extra.checksum_crc64nvme;
+        }
         Ok(parallel_bytes)
     }
 }
@@ -242,6 +252,19 @@ pub(crate) struct PutBuffer {
 }
 
 impl PutBuffer {
+    fn with_capacity(length: usize, memory: PutMemory) -> Option<Self> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(length).ok()?;
+        if data.capacity() > length {
+            return None;
+        }
+        Some(Self {
+            data,
+            expected: length as u64,
+            memory,
+        })
+    }
+
     pub(crate) fn publish(
         self,
         storage: &dyn contracts::ObjectService,
@@ -366,7 +389,12 @@ impl Gateway {
         wire_digest: Option<[u8; 32]>,
     ) -> S3Result<Spool> {
         let (dataset, key) = object;
-        let bounded = declared
+        let expected_len = declared.or_else(|| {
+            body.as_ref()
+                .and_then(|stream| stream.remaining_length().exact())
+                .and_then(|length| i64::try_from(length).ok())
+        });
+        let bounded = expected_len
             .and_then(|length| usize::try_from(length).ok())
             .filter(|&length| {
                 length != 0
@@ -404,16 +432,7 @@ impl Gateway {
                     PutMemory::Generic(self.state.config.memory_reserve.as_ref()?(length).ok()?)
                 }
             };
-            let mut data = Vec::new();
-            data.try_reserve_exact(length).ok()?;
-            if data.capacity() > length {
-                return None;
-            }
-            Some(PutBuffer {
-                data,
-                expected: length as u64,
-                memory,
-            })
+            PutBuffer::with_capacity(length, memory)
         });
         self.receive_body(body, headers, buffered, prepared, wire_digest)
             .await
@@ -507,6 +526,9 @@ impl Gateway {
                 let Some(chunk) = next else { break };
                 let chunk =
                     chunk.map_err(|_| s3s::s3_error!(InvalidRequest, "Invalid request body"))?;
+                if chunk.is_empty() {
+                    continue;
+                }
                 let length = chunk.len() as u64;
                 if length != 0 && known_empty {
                     return Err(s3s::s3_error!(IncompleteBody));
@@ -696,5 +718,66 @@ mod tests {
             assert_eq!(quota.used.load(Ordering::Acquire), 0);
         }
         quota.reserve(1_000).unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_hashes_preserve_contracts_and_skip_unrequested_extra_checksums() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = Arc::new(Quota::open(dir.path(), 1_000_000).unwrap());
+        let queue = md5_batch::Queue::default();
+        let payload = b"gamja-s3-spool-checksum-contract";
+
+        // 1. Unrequested CRC32C/CRC64NVME + wire SigV4 SHA-256 skips SHA-256 hashing & extra hashers.
+        let wire_digest = [0x42u8; 32];
+        let headers = http::HeaderMap::new();
+        let mut hashes = BodyHashes::new(&headers, Some(wire_digest), None);
+        assert!(hashes.additional.is_none());
+        hashes
+            .update(payload, &queue, async { Ok(()) })
+            .await
+            .unwrap();
+        let mut spool = Spool::empty(quota.clone());
+        hashes.finish(&mut spool).unwrap();
+        assert_eq!(spool.md5, <[u8; 16]>::from(Md5::digest(payload)));
+        assert_eq!(spool.sha256, wire_digest);
+        assert_eq!(spool.crc32, crc32fast::hash(payload));
+        assert!(spool.crc32c.is_none());
+        assert!(spool.crc64nvme.is_none());
+
+        // 2. Requested CRC32C/CRC64NVME and non-wire SHA-256 compute all requested digests.
+        let mut req_headers = http::HeaderMap::new();
+        req_headers.insert("x-amz-trailer", "x-amz-checksum-crc32c".parse().unwrap());
+        req_headers.insert("x-amz-checksum-algorithm", "CRC64NVME".parse().unwrap());
+        let mut hashes = BodyHashes::new(&req_headers, None, None);
+        assert!(hashes.additional.is_some());
+        hashes
+            .update(&payload[..10], &queue, async { Ok(()) })
+            .await
+            .unwrap();
+        hashes
+            .update(&payload[10..], &queue, async { Ok(()) })
+            .await
+            .unwrap();
+        let mut spool = Spool::empty(quota);
+        hashes.finish(&mut spool).unwrap();
+        assert_eq!(spool.md5, <[u8; 16]>::from(Md5::digest(payload)));
+        assert_eq!(spool.sha256, <[u8; 32]>::from(Sha256::digest(payload)));
+        assert_eq!(spool.crc32, crc32fast::hash(payload));
+        assert!(spool.crc32c.is_some());
+        assert!(spool.crc64nvme.is_some());
+    }
+
+    #[test]
+    fn put_buffer_pre_reserves_exact_capacity_without_reallocation() {
+        let len = 64 * 1024;
+        let mut buf = PutBuffer::with_capacity(len, PutMemory::Generic(Box::new(()))).unwrap();
+        assert_eq!(buf.data.capacity(), len);
+        let initial_ptr = buf.data.as_ptr();
+        for _ in 0..64 {
+            buf.data.extend_from_slice(&[0xAB; 1024]);
+        }
+        assert_eq!(buf.data.len(), len);
+        assert_eq!(buf.data.capacity(), len);
+        assert_eq!(buf.data.as_ptr(), initial_ptr);
     }
 }
