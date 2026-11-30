@@ -1,6 +1,6 @@
 image:
-  repository: gamja-controller
-  tag: local
+  repository: ghcr.io/gldscc/gamja-controller
+  tag: "0.2.0"
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 fullnameOverride: ""

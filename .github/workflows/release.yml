@@ -1,0 +1,257 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag or version (e.g. v0.2.0 or 0.2.0; defaults to Chart appVersion)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}-${{ inputs.tag || 'default' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      semver: ${{ steps.resolve.outputs.semver }}
+      version_tag: ${{ steps.resolve.outputs.version_tag }}
+      is_latest: ${{ steps.resolve.outputs.is_latest }}
+      owner: ${{ steps.resolve.outputs.owner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          raw=""
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG}" ]]; then
+            raw="${INPUT_TAG}"
+          elif [[ "${REF_TYPE}" == "tag" ]]; then
+            raw="${REF_NAME}"
+          else
+            raw="$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' deploy/helm/Chart.yaml | head -n1)"
+          fi
+
+          semver="${raw#v}"
+          if [[ ! "${semver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release version '${raw}' (resolved '${semver}'). Expected SemVer such as v0.2.0 or 0.2.0." >&2
+            exit 1
+          fi
+
+          is_latest="true"
+          if [[ "${semver}" == *-* ]]; then
+            is_latest="false"
+          fi
+
+          owner="${REPO_OWNER,,}"
+          echo "semver=${semver}" >> "${GITHUB_OUTPUT}"
+          echo "version_tag=v${semver}" >> "${GITHUB_OUTPUT}"
+          echo "is_latest=${is_latest}" >> "${GITHUB_OUTPUT}"
+          echo "owner=${owner}" >> "${GITHUB_OUTPUT}"
+
+  build-images:
+    name: Build (${{ matrix.component }} / ${{ matrix.platform.arch }})
+    needs: [prepare]
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        component:
+          - controller
+          - agent
+          - console
+          - autopilot
+          - gw-s3
+          - gw-nfs
+          - gw-registry
+          - gw-webdav
+          - gw-table
+          - csi
+          - cli
+        platform:
+          - os: ubuntu-24.04
+            arch: amd64
+            docker_platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            docker_platform: linux/arm64
+    steps:
+      - name: Free preinstalled runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.component }} (${{ matrix.platform.docker_platform }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/${{ matrix.component }}/Dockerfile
+          platforms: ${{ matrix.platform.docker_platform }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.semver }}
+          outputs: type=image,name=ghcr.io/${{ needs.prepare.outputs.owner }}/gamja-${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record pushed image digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="${{ steps.build.outputs.digest }}"
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Unexpected image digest output: '${digest}'" >&2
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/digests"
+          printf '%s\n' "${digest}" > "${RUNNER_TEMP}/digests/${{ matrix.component }}-${{ matrix.platform.arch }}.digest"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.component }}-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.component }}-${{ matrix.platform.arch }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifests:
+    name: Merge Multi-Arch Manifests
+    needs: [prepare, build-images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download per-architecture digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Create unified multi-arch manifests
+        shell: bash
+        env:
+          OWNER: ${{ needs.prepare.outputs.owner }}
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+          IS_LATEST: ${{ needs.prepare.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          components=(
+            controller
+            agent
+            console
+            autopilot
+            gw-s3
+            gw-nfs
+            gw-registry
+            gw-webdav
+            gw-table
+            csi
+            cli
+          )
+          for comp in "${components[@]}"; do
+            amd64_digest="$(tr -d '[:space:]' < "${RUNNER_TEMP}/digests/${comp}-amd64.digest")"
+            arm64_digest="$(tr -d '[:space:]' < "${RUNNER_TEMP}/digests/${comp}-arm64.digest")"
+            if [[ ! "${amd64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || [[ ! "${arm64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Invalid digest for ${comp}: amd64='${amd64_digest}', arm64='${arm64_digest}'" >&2
+              exit 1
+            fi
+            image="ghcr.io/${OWNER}/gamja-${comp}"
+            tag_args=(-t "${image}:${SEMVER}" -t "${image}:${VERSION_TAG}")
+            if [[ "${IS_LATEST}" == "true" ]]; then
+              tag_args+=(-t "${image}:latest")
+            fi
+            docker buildx imagetools create \
+              "${tag_args[@]}" \
+              "${image}@${amd64_digest}" \
+              "${image}@${arm64_digest}"
+            docker buildx imagetools inspect "${image}:${VERSION_TAG}"
+          done
+
+  publish-charts:
+    name: Publish OCI Helm Charts
+    needs: [prepare, merge-manifests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Helm v4.3.1
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" \
+            | sudo tar -xz --strip-components=1 -C /usr/local/bin linux-amd64/helm
+          sudo chmod 0755 /usr/local/bin/helm
+          helm version
+
+      - name: Log in to GHCR Helm OCI registry
+        env:
+          HELM_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "${HELM_REGISTRY_TOKEN}" | helm registry login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+
+      - name: Lint, package, and push Helm charts
+        shell: bash
+        env:
+          OWNER: ${{ needs.prepare.outputs.owner }}
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          set -euo pipefail
+          chart_out="${RUNNER_TEMP}/charts"
+          mkdir -p "${chart_out}"
+
+          helm lint --strict deploy/controller
+          helm lint --strict deploy/helm
+          helm lint --strict deploy/helm/charts/csi
+
+          helm package deploy/controller --version "${SEMVER}" --app-version "${SEMVER}" -d "${chart_out}"
+          helm package deploy/helm --version "${SEMVER}" --app-version "${SEMVER}" -d "${chart_out}"
+
+          helm push "${chart_out}/gamja-controller-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"
+          helm push "${chart_out}/gamja-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"
