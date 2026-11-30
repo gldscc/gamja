@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use model::binary::ByteCursor;
+use model::binary::{ByteCursor, seal_blake3_frame_with, verify_blake3_frame};
 
 use super::{
     bm25::{BLOCK_SIZE, Bm25Params, PostingBlock, PostingList},
@@ -23,29 +23,13 @@ pub const SPARSE_LIST_MAGIC: [u8; 8] = *b"GJSLST01";
 pub const SPARSE_INDEX_MAGIC: [u8; 8] = *b"GJSIDX01";
 
 const FORMAT_VERSION: u32 = 1;
-const BLAKE3_LEN: usize = 32;
 
 fn verify_magic_and_trailer<'a>(
     bytes: &'a [u8],
     expected_magic: &[u8; 8],
 ) -> Result<ByteCursor<'a>> {
-    if bytes.len() < 8 + 4 + BLAKE3_LEN {
-        return Err(Error::Corruption("truncated sparse codec payload".into()));
-    }
-    let split = bytes.len() - BLAKE3_LEN;
-    let (payload, trailer) = bytes.split_at(split);
-    if blake3::hash(payload).as_bytes() != trailer {
-        return Err(Error::Corruption(
-            "sparse codec BLAKE3 checksum mismatch".into(),
-        ));
-    }
-    let mut cur = ByteCursor::new(payload);
-    let magic = cur.read_bytes::<8>()?;
-    if &magic != expected_magic {
-        return Err(Error::Corruption(
-            "invalid sparse codec magic header".into(),
-        ));
-    }
+    let body = verify_blake3_frame(bytes, expected_magic, 4)?;
+    let mut cur = ByteCursor::new(body);
     let version = cur.read_u32_le()?;
     if version != FORMAT_VERSION {
         return Err(Error::Corruption(format!(
@@ -53,11 +37,6 @@ fn verify_magic_and_trailer<'a>(
         )));
     }
     Ok(cur)
-}
-
-fn append_trailer(out: &mut Vec<u8>) {
-    let hash = blake3::hash(out);
-    out.extend_from_slice(hash.as_bytes());
 }
 
 fn write_block_body(block: &PostingBlock, out: &mut Vec<u8>) -> Result<()> {
@@ -158,12 +137,14 @@ fn read_block_body(cur: &mut ByteCursor<'_>) -> Result<PostingBlock> {
 
 /// Encodes a single 128-doc [`PostingBlock`] into deterministic `GJSBLK01` bytes with BLAKE3 trailer.
 pub fn encode_posting_block(block: &PostingBlock) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(12 + 26 + block.doc_ids.len() * 12 + BLAKE3_LEN);
-    out.extend_from_slice(&SPARSE_BLOCK_MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    write_block_body(block, &mut out)?;
-    append_trailer(&mut out);
-    Ok(out)
+    seal_blake3_frame_with(
+        &SPARSE_BLOCK_MAGIC,
+        4 + 26 + block.doc_ids.len() * 12,
+        |out| {
+            out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+            write_block_body(block, out)
+        },
+    )
 }
 
 /// Decodes and verifies a `GJSBLK01` sparse [`PostingBlock`].
@@ -178,17 +159,16 @@ pub fn decode_posting_block(bytes: &[u8]) -> Result<PostingBlock> {
 pub fn encode_posting_list(term_id: u32, list: &PostingList) -> Result<Vec<u8>> {
     let block_count = u32::try_from(list.blocks.len())
         .map_err(|_| Error::InvalidArgument("posting list block count exceeds u32::MAX"))?;
-    let mut out = Vec::with_capacity(12 + 16 + list.blocks.len() * 64 + BLAKE3_LEN);
-    out.extend_from_slice(&SPARSE_LIST_MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&term_id.to_le_bytes());
-    out.extend_from_slice(&list.doc_freq.to_le_bytes());
-    out.extend_from_slice(&block_count.to_le_bytes());
-    for block in &list.blocks {
-        write_block_body(block, &mut out)?;
-    }
-    append_trailer(&mut out);
-    Ok(out)
+    seal_blake3_frame_with(&SPARSE_LIST_MAGIC, 4 + 16 + list.blocks.len() * 64, |out| {
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&term_id.to_le_bytes());
+        out.extend_from_slice(&list.doc_freq.to_le_bytes());
+        out.extend_from_slice(&block_count.to_le_bytes());
+        for block in &list.blocks {
+            write_block_body(block, out)?;
+        }
+        Ok(())
+    })
 }
 
 /// Decodes and verifies a `GJSLST01` sparse [`PostingList`].
@@ -232,36 +212,34 @@ pub fn encode_wand_index(index: &BlockMaxWandIndex) -> Result<Vec<u8>> {
     let term_count = u32::try_from(index.lists.len())
         .map_err(|_| Error::InvalidArgument("index term count exceeds u32::MAX"))?;
 
-    let mut out = Vec::with_capacity(64 + index.doc_lens.len() * 12 + BLAKE3_LEN);
-    out.extend_from_slice(&SPARSE_INDEX_MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&index.params.k1.to_le_bytes());
-    out.extend_from_slice(&index.params.b.to_le_bytes());
-    out.extend_from_slice(&index.total_doc_len.to_le_bytes());
-    out.extend_from_slice(&doc_count.to_le_bytes());
-    out.extend_from_slice(&term_count.to_le_bytes());
+    seal_blake3_frame_with(&SPARSE_INDEX_MAGIC, 56 + index.doc_lens.len() * 12, |out| {
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&index.params.k1.to_le_bytes());
+        out.extend_from_slice(&index.params.b.to_le_bytes());
+        out.extend_from_slice(&index.total_doc_len.to_le_bytes());
+        out.extend_from_slice(&doc_count.to_le_bytes());
+        out.extend_from_slice(&term_count.to_le_bytes());
 
-    let mut sorted_docs: Vec<(u64, u32)> =
-        index.doc_lens.iter().map(|(&id, &dl)| (id, dl)).collect();
-    sorted_docs.sort_unstable_by_key(|&(id, _)| id);
-    for (doc_id, dl) in sorted_docs {
-        out.extend_from_slice(&doc_id.to_le_bytes());
-        out.extend_from_slice(&dl.to_le_bytes());
-    }
-
-    for (&term_id, list) in &index.lists {
-        let block_count = u32::try_from(list.blocks.len())
-            .map_err(|_| Error::InvalidArgument("posting list block count exceeds u32::MAX"))?;
-        out.extend_from_slice(&term_id.to_le_bytes());
-        out.extend_from_slice(&list.doc_freq.to_le_bytes());
-        out.extend_from_slice(&block_count.to_le_bytes());
-        for block in &list.blocks {
-            write_block_body(block, &mut out)?;
+        let mut sorted_docs: Vec<(u64, u32)> =
+            index.doc_lens.iter().map(|(&id, &dl)| (id, dl)).collect();
+        sorted_docs.sort_unstable_by_key(|&(id, _)| id);
+        for (doc_id, dl) in sorted_docs {
+            out.extend_from_slice(&doc_id.to_le_bytes());
+            out.extend_from_slice(&dl.to_le_bytes());
         }
-    }
 
-    append_trailer(&mut out);
-    Ok(out)
+        for (&term_id, list) in &index.lists {
+            let block_count = u32::try_from(list.blocks.len())
+                .map_err(|_| Error::InvalidArgument("posting list block count exceeds u32::MAX"))?;
+            out.extend_from_slice(&term_id.to_le_bytes());
+            out.extend_from_slice(&list.doc_freq.to_le_bytes());
+            out.extend_from_slice(&block_count.to_le_bytes());
+            for block in &list.blocks {
+                write_block_body(block, out)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Decodes and verifies a `GJSIDX01` [`BlockMaxWandIndex`].

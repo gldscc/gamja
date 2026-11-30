@@ -1,10 +1,66 @@
-//! Zero-panic big-endian and little-endian byte-slice readers.
+//! Zero-panic big-endian and little-endian byte-slice readers and sealed BLAKE3 frames.
 #![forbid(unsafe_code)]
 
 use crate::{Error, Result};
 
+/// Byte length of the trailing BLAKE3 checksum in a sealed frame.
+pub const BLAKE3_TRAILER_LEN: usize = 32;
+
 fn corruption(message: &'static str) -> Error {
     Error::Corruption(message.into())
+}
+
+/// Seal `magic || body` with a trailing 32-byte BLAKE3 checksum over `magic || body`.
+pub fn seal_blake3_frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
+    let Ok(frame) = seal_blake3_frame_with::<std::convert::Infallible>(magic, body.len(), |out| {
+        out.extend_from_slice(body);
+        Ok(())
+    });
+    frame
+}
+
+/// Build and seal a `magic || body || 32-byte BLAKE3` frame in a single allocation.
+pub fn seal_blake3_frame_with<E>(
+    magic: &[u8],
+    body_len_hint: usize,
+    write_body: impl FnOnce(&mut Vec<u8>) -> std::result::Result<(), E>,
+) -> std::result::Result<Vec<u8>, E> {
+    let mut out = Vec::with_capacity(
+        magic
+            .len()
+            .saturating_add(body_len_hint)
+            .saturating_add(BLAKE3_TRAILER_LEN),
+    );
+    out.extend_from_slice(magic);
+    write_body(&mut out)?;
+    let digest = blake3::hash(&out);
+    out.extend_from_slice(digest.as_bytes());
+    Ok(out)
+}
+
+/// Verify a `magic || body || 32-byte BLAKE3` frame and return the `body` slice after `magic`.
+pub fn verify_blake3_frame<'a>(
+    bytes: &'a [u8],
+    magic: &[u8],
+    min_body_len: usize,
+) -> Result<&'a [u8]> {
+    let min_len = magic
+        .len()
+        .checked_add(min_body_len)
+        .and_then(|n| n.checked_add(BLAKE3_TRAILER_LEN))
+        .ok_or_else(|| corruption("sealed frame minimum length overflow"))?;
+    if bytes.len() < min_len {
+        return Err(corruption("truncated sealed frame payload"));
+    }
+    if &bytes[..magic.len()] != magic {
+        return Err(corruption("invalid sealed frame magic header"));
+    }
+    let split = bytes.len() - BLAKE3_TRAILER_LEN;
+    let (payload, trailer) = bytes.split_at(split);
+    if blake3::hash(payload).as_bytes() != trailer {
+        return Err(corruption("sealed frame BLAKE3 checksum mismatch"));
+    }
+    Ok(&payload[magic.len()..])
 }
 
 /// Read an exact-length `[u8; N]` array from `bytes`, returning `Error::Corruption` on mismatch.
@@ -219,5 +275,50 @@ mod tests {
         assert!(matches!(trailing.finish(), Err(Error::Corruption(_))));
         let mut short = ByteCursor::new(b"x");
         assert!(matches!(short.read_u16_be(), Err(Error::Corruption(_))));
+    }
+
+    #[test]
+    fn sealed_blake3_frame_roundtrip_and_fail_closed_checks() {
+        let magic = b"GJTEST01";
+        let body = b"payload-bytes";
+        let sealed = seal_blake3_frame(magic, body);
+        let sealed_with = seal_blake3_frame_with(magic, body.len(), |out| {
+            out.extend_from_slice(body);
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+        assert_eq!(sealed, sealed_with);
+        assert_eq!(sealed.len(), magic.len() + body.len() + BLAKE3_TRAILER_LEN);
+        assert_eq!(
+            verify_blake3_frame(&sealed, magic, body.len()).unwrap(),
+            body
+        );
+        assert!(matches!(
+            verify_blake3_frame(&sealed, magic, body.len() + 1),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            verify_blake3_frame(&sealed, b"BADMAGIC", 0),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            verify_blake3_frame(&sealed[..sealed.len() - 1], magic, 0),
+            Err(Error::Corruption(_))
+        ));
+
+        let mut bad_body = sealed.clone();
+        bad_body[magic.len()] ^= 0x01;
+        assert!(matches!(
+            verify_blake3_frame(&bad_body, magic, 0),
+            Err(Error::Corruption(_))
+        ));
+
+        let mut bad_trailer = sealed;
+        let last = bad_trailer.len() - 1;
+        bad_trailer[last] ^= 0x80;
+        assert!(matches!(
+            verify_blake3_frame(&bad_trailer, magic, 0),
+            Err(Error::Corruption(_))
+        ));
     }
 }

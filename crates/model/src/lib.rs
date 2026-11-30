@@ -3,6 +3,7 @@
 pub mod binary;
 pub mod cache_padded;
 pub mod crypto;
+pub mod encoding;
 pub mod hex;
 pub mod io;
 pub mod lock_order;

@@ -5,7 +5,8 @@ use super::{
 use http::HeaderMap;
 use model::{
     crypto::ct_eq_32,
-    hex::{encode as hex_encode_lower, nibble as hex_nibble},
+    encoding::{percent_decode_bytes, uri_encode_bytes},
+    hex::encode as hex_encode_lower,
 };
 use sha2::{Digest, Sha256};
 
@@ -219,7 +220,7 @@ pub fn canonical_uri(path: &str) -> String {
             out.push('/');
         }
         first = false;
-        let decoded = percent_decode_bytes(seg);
+        let decoded = percent_decode_bytes(seg.as_bytes());
         uri_encode_bytes(&decoded, &mut out);
     }
     out
@@ -237,8 +238,8 @@ pub fn canonical_query(query: &str) -> String {
             let (raw_k, raw_v) = part.split_once('=').unwrap_or((part, ""));
             let mut k = String::new();
             let mut v = String::new();
-            uri_encode_bytes(&percent_decode_bytes(raw_k), &mut k);
-            uri_encode_bytes(&percent_decode_bytes(raw_v), &mut v);
+            uri_encode_bytes(&percent_decode_bytes(raw_k.as_bytes()), &mut k);
+            uri_encode_bytes(&percent_decode_bytes(raw_v.as_bytes()), &mut v);
             (k, v)
         })
         .collect();
@@ -253,38 +254,6 @@ pub fn canonical_query(query: &str) -> String {
         out.push_str(v);
     }
     out
-}
-
-fn percent_decode_bytes(raw: &str) -> Vec<u8> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
-fn uri_encode_bytes(bytes: &[u8], out: &mut String) {
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in bytes {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX_UPPER[(b >> 4) as usize] as char);
-            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
-        }
-    }
 }
 
 fn push_normalized_header_value(raw: &str, out: &mut String) {

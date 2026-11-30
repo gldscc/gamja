@@ -22,6 +22,7 @@ pub struct Credits {
     protected_bytes: usize,
     usage: Mutex<Usage>,
     changed: Condvar,
+    #[cfg(feature = "async-admission")]
     released: tokio::sync::watch::Sender<()>,
 }
 
@@ -74,6 +75,7 @@ impl Credits {
             protected_bytes: start_bytes.min(bytes / classes),
             usage: Mutex::new(Usage::default()),
             changed: Condvar::new(),
+            #[cfg(feature = "async-admission")]
             released: tokio::sync::watch::Sender::new(()),
         }))
     }
@@ -135,6 +137,7 @@ impl Credits {
         }
     }
 
+    #[cfg(feature = "async-admission")]
     pub async fn acquire_async(
         self: &Arc<Self>,
         class: Class,
@@ -144,6 +147,7 @@ impl Credits {
         self.acquire_weighted_async(class, 1, bytes, deadline).await
     }
 
+    #[cfg(feature = "async-admission")]
     pub async fn reserve_bytes_async(
         self: &Arc<Self>,
         class: Class,
@@ -153,6 +157,7 @@ impl Credits {
         self.acquire_weighted_async(class, 0, bytes, deadline).await
     }
 
+    #[cfg(feature = "async-admission")]
     async fn acquire_weighted_async(
         self: &Arc<Self>,
         class: Class,
@@ -341,6 +346,7 @@ impl Drop for Credit {
         if blocked {
             self.owner.changed.notify_all();
         }
+        #[cfg(feature = "async-admission")]
         if self.owner.released.receiver_count() != 0 {
             self.owner.released.send_replace(());
         }

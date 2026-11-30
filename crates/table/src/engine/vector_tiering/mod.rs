@@ -38,7 +38,6 @@ use vector::{
 use volume::Snapshot;
 
 const COLD_MANIFEST_MAGIC: &[u8; 6] = b"GJSCV1";
-const BLAKE3_LEN: usize = 32;
 
 /// Hexagonal port bridging `TableEngine` Cold Tier 2 `LRC(12,2,2)` sealing and direct
 /// sub-range reading without introducing a `pool` dependency into `crates/table`.
@@ -84,26 +83,12 @@ impl ColdVectorManifest {
         let json = serde_json::to_vec(self).map_err(|e| {
             Error::Corruption(format!("failed to serialize ColdVectorManifest: {e}"))
         })?;
-        let mut out = Vec::with_capacity(COLD_MANIFEST_MAGIC.len() + json.len() + BLAKE3_LEN);
-        out.extend_from_slice(COLD_MANIFEST_MAGIC);
-        out.extend_from_slice(&json);
-        let digest = blake3::hash(&out);
-        out.extend_from_slice(digest.as_bytes());
-        Ok(out)
+        Ok(model::binary::seal_blake3_frame(COLD_MANIFEST_MAGIC, &json))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < COLD_MANIFEST_MAGIC.len() + BLAKE3_LEN
-            || &bytes[..COLD_MANIFEST_MAGIC.len()] != COLD_MANIFEST_MAGIC
-        {
-            return Err(corrupt("invalid ColdVectorManifest magic header"));
-        }
-        let split = bytes.len() - BLAKE3_LEN;
-        let (payload, trailer) = bytes.split_at(split);
-        if blake3::hash(payload).as_bytes() != trailer {
-            return Err(corrupt("ColdVectorManifest BLAKE3 verification failed"));
-        }
-        serde_json::from_slice(&payload[COLD_MANIFEST_MAGIC.len()..])
+        let body = model::binary::verify_blake3_frame(bytes, COLD_MANIFEST_MAGIC, 0)?;
+        serde_json::from_slice(body)
             .map_err(|e| Error::Corruption(format!("failed to decode ColdVectorManifest: {e}")))
     }
 }

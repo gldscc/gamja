@@ -6,46 +6,7 @@ use model::{Error, Result};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::net::TcpStream;
 
-pub(crate) fn percent_decode(s: &str) -> Result<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(Error::InvalidArgument("invalid percent-encoding"));
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| Error::InvalidArgument("invalid percent-encoding"))?;
-            let val = u8::from_str_radix(hex, 16)
-                .map_err(|_| Error::InvalidArgument("invalid percent-encoding"))?;
-            out.push(val);
-            i += 3;
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| Error::InvalidArgument("invalid UTF-8 in URL path/query"))
-}
-
-pub(crate) fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+pub(crate) use model::encoding::{percent_decode_form_utf8 as percent_decode, xml_escape};
 
 pub(crate) async fn write_all_timed(
     stream: &mut TcpStream,
