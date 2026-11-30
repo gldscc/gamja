@@ -1,12 +1,12 @@
 # Validation and Test Tiers
 
-Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clippy, Helm/Compose deployment checks, browser UI contracts, deterministic chaos scenarios, and multi-process durability suites via `.mise.toml`, `.config/checks/`, `.config/nextest.toml`, and `.github/ci/run.sh`.
+Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clippy, Helm/Compose deployment checks, browser UI contracts, deterministic chaos scenarios, and multi-process durability suites via `.mise.toml`, `dev/checks/`, `dev/nextest.toml`, and `.github/ci/run.sh`.
 
 ## 1. Check and Test Matrix
 
 | Gate / Target | Command | Sync Mode | Scope & Observed Coverage |
 | --- | --- | --- | --- |
-| **Static & Deploy Checks** | `mise run check:all` | N/A | `cargo fmt --all --check` → `.config/checks/dag.sh` (all 11 MSA binary DAGs) + `cargo clippy --locked --workspace --all-targets -- -D warnings` → `deploy.py` (renders 3 Helm charts + 2-Zone Docker Compose profiles + `compose.autopilot.yaml` and runs real binary `check-config`) |
+| **Static & Deploy Checks** | `mise run check:all` | N/A | `cargo fmt --all --check` → `dev/checks/dag.sh` (all 11 MSA binary DAGs) + `cargo clippy --locked --workspace --all-targets -- -D warnings` → `deploy.py` (renders 3 Helm charts + 2-Zone Docker Compose profiles + `compose.autopilot.yaml` and runs real binary `check-config`) |
 | **Gate 1 — Fast Suite** | `mise run test:fast` | `GAMJA_TEST_FAST_SYNC=1` | Full workspace unit, integration, and 11-binary MSA E2E suite under `--profile fast` (`669` tests across workspace packages on `main` `fbde16185`, plus `gamja-autopilot` integration tests) |
 | **Gate 2 — Durability** | `mise run test:durability` | `GAMJA_TEST_FAST_SYNC=0` | Real OS `fsync`/`fdatasync` crash, `SIGKILL`, flush-barrier, commit-metrics, device replacement, Online GC, failover, 2-tier replication, and MSA E2E suites (`136` tests under `--profile durability`) |
 | **Gate 3 — Heavy Soak** | `mise run test:heavy` | `GAMJA_TEST_FAST_SYNC=0` | Nightly `#[ignore = "heavy: ..."]` stress tests (parallel 8 MiB budget uploads, long random B+Tree mutations) under `--profile heavy --run-ignored only` |
@@ -18,7 +18,7 @@ Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clip
 
 ### Component Inner-Loop Commands
 
-`.config/checks/run.sh` routes `build`, `test`, and `check` across `affected` (default), `changed`, `web` (the React Console frontend in `crates/dashboard/web`), any MSA alias (`controller`, `agent`, `console`, `autopilot`, `gw-s3`, `gw-table`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`), or any workspace crate (`volume`, `pool`, `vector`, `table`, etc.). See [`.config/checks/README.md`](../.config/checks/README.md).
+`dev/checks/run.sh` routes `build`, `test`, and `check` across `affected` (default), `changed`, `web` (the React Console frontend in `crates/dashboard/web`), any MSA alias (`controller`, `agent`, `console`, `autopilot`, `gw-s3`, `gw-table`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`), or any workspace crate (`volume`, `pool`, `vector`, `table`, etc.). See [`dev/checks/README.md`](../dev/checks/README.md).
 
 ## 2. CI Execution (`m1pro-ci`)
 

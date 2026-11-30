@@ -6,42 +6,42 @@ docker-compose = "2.40.3"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
 
 # Unified 3-verb command grammar: build | test | check
-# Scopes: affected, changed, <component|crate>, all (see `bash .config/checks/run.sh --help`)
+# Scopes: affected, changed, <component|crate>, all (see `bash dev/checks/run.sh --help`)
 
 [tasks.build]
 description = "Build 11 MSA bins (default), affected, changed, web, <component|crate>, all, or docker"
-run = "bash .config/checks/run.sh build"
+run = "bash dev/checks/run.sh build"
 
 [tasks.test]
 description = "Test affected crates (default), changed, web, <component|crate>, e2e, fast, durability, heavy, or all"
-run = "bash .config/checks/run.sh test"
+run = "bash dev/checks/run.sh test"
 
 [tasks."test:e2e"]
 description = "Run real multi-process 11-binary MSA E2E suite"
 depends = ["build"]
-run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja --profile e2e"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file dev/nextest.toml --locked -p gamja --profile e2e"
 
 [tasks."test:fast"]
 description = "Workspace Gate 1: Run all workspace tests with dev/test-only fast-sync"
 depends = ["build"]
-run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile fast"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile fast"
 
 [tasks."test:durability"]
 description = "Workspace Gate 2: Run crash, SIGKILL, flush-barrier, recovery & MSA E2E with real OS sync"
 depends = ["build"]
-run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile durability"
+run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile durability"
 
 [tasks."test:heavy"]
 description = "Workspace Gate 3: Run nightly soak & throughput stress tests with real OS sync"
-run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile heavy --run-ignored only"
+run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile heavy --run-ignored only"
 
 [tasks.check]
 description = "Check affected crates (default), changed, fmt, lint, web, deploy [docker|helm], <component|crate>, or all"
-run = "bash .config/checks/run.sh check"
+run = "bash dev/checks/run.sh check"
 
 [tasks."check:web"]
 description = "Run dashboard web typecheck, Vitest suite, and Vite production build"
-run = "bash .config/checks/run.sh check web"
+run = "bash dev/checks/run.sh check web"
 
 [tasks."check:fmt"]
 description = "Check Rust workspace formatting"
@@ -50,14 +50,14 @@ run = "cargo fmt --all --check"
 [tasks."check:lint"]
 description = "Verify 11-binary MSA Cargo DAG isolation and workspace clippy (-D warnings)"
 run = [
-  "bash .config/checks/dag.sh",
+  "bash dev/checks/dag.sh",
   "cargo clippy --locked --workspace --all-targets -- -D warnings",
 ]
 
 [tasks."check:deploy"]
 description = "Validate MSA Helm charts and Docker Compose profiles with real binaries"
 depends = ["build"]
-run = "python3 .config/checks/deploy.py"
+run = "python3 dev/checks/deploy.py"
 
 [tasks."check:all"]
 description = "Run all check pillars sequentially (fmt -> lint -> deploy)"

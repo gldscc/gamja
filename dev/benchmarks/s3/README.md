@@ -35,4 +35,4 @@ Offline correctness checks: `python3 -m unittest discover -s dev/benchmarks/s3 -
 
 The runner reports exact nearest-rank quantiles for all attempts and for successful requests, with error and status counts. Use both populations when reporting p99.
 
-The [November 14 baseline archive](../../verification/2026-11-14-load.md) uses a historical normalizer. Restore `dev/benchmarks/s3/summarize.py`, its sibling `run.py`, and `dev/compose/tests/e2e.py` from Git revision `3af9db92bd767e22afbe57af1f2700e1427353b7` under their original paths to regenerate the archived summary.
+The November 14 baseline archive uses a historical normalizer. Restore `dev/benchmarks/s3/summarize.py`, its sibling `run.py`, and `dev/compose/tests/e2e.py` from Git revision `3af9db92bd767e22afbe57af1f2700e1427353b7` under their original paths to regenerate the archived summary.

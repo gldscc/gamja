@@ -4,7 +4,7 @@ The official signed v1.1.1 tag peels to commit
 `a139cc423184af6078077b9b7ee336eddbd03f8f` (annotated tag object:
 `b5c693e819628420cc04ba7d9263628276d8ca0f`). The recipe below pins the commit;
 it does not rely on an unverified container image tag. The complete operator-owned
-run is recorded in the [2026-11-14 verification report](../../verification/2026-11-14-registry.md):75 passed specs,0 failed,4 conditional skips, with separate strict TLS/Docker checks.
+run is recorded from the 2026-11-14 verification run: 75 passed specs, 0 failed, 4 conditional skips, with separate strict TLS/Docker checks.
 
 Use fresh, dedicated repositories `test/a` and `test/b`, with a registry role that
 explicitly grants Pull/Push/Delete on them. Setup and teardown upload/delete test

@@ -1,22 +1,22 @@
 # Development and Verification
 
-Toolchain versions and top-level tasks live in [`.mise.toml`](../.mise.toml) and [`.config/checks/README.md`](../.config/checks/README.md). Install Rust, Python, Helm, Docker Compose, and `cargo-nextest` from the repository root with `mise install`. Helm manifest checks also require system `ruby` with its standard YAML library, and Docker image builds require a running Docker daemon.
+Toolchain versions and top-level tasks live in [`.mise.toml`](../.mise.toml) and [`dev/checks/README.md`](checks/README.md). Install Rust, Python, Helm, Docker Compose, and `cargo-nextest` from the repository root with `mise install`. Helm manifest checks also require system `ruby` with its standard YAML library, and Docker image builds require a running Docker daemon.
 
 ## Directory Layout
 
 | Path | Purpose |
 | --- | --- |
-| [`../.config/checks/README.md`](../.config/checks/README.md) | `build`, `test`, and `check` orchestration, affected-crate selection, and `deploy.py` |
+| [`checks/README.md`](checks/README.md) | `build`, `test`, and `check` orchestration, affected-crate selection, and `deploy.py` |
 | [`chaos/README.md`](chaos/README.md) | Deterministic RPO=0 fault-injection scenarios (`scenarios.json`, `run_chaos.sh`) |
 | [`compose/tests/README.md`](compose/tests/README.md) | Compose HTTPS, drain, WebDAV, and kernel NFS integration tests |
 | [`helm/tests/check.py`](helm/tests/check.py) | Helm template rendering and invalid-values rejection checks |
 | [`registry/tests/README.md`](registry/tests/README.md) | OCI Distribution client interoperability fixtures and tests |
 | [`benchmarks/README.md`](benchmarks/README.md) | Load generators, Linux cgroup/disk observer, and window merger |
-| [`verification/`](verification/) | Recorded measurement logs and raw instrumentation artifacts |
+| [`verification/`](verification/) | Reusable verification harnesses (`storage_control/`), CSI Kind reference notes, and patches |
 
 ## Unified Command Matrix (`build` / `test` / `check`)
 
-Every local workflow uses one of three top-level verbs (`build`, `test`, `check`) with a target scope (`affected`, `changed`, `<component|crate>`, or `all`), dispatched by `.config/checks/run.sh` (`bash .config/checks/run.sh --help`).
+Every local workflow uses one of three top-level verbs (`build`, `test`, `check`) with a target scope (`affected`, `changed`, `<component|crate>`, or `all`), dispatched by `dev/checks/run.sh` (`bash dev/checks/run.sh --help`).
 
 ### `build`
 
@@ -50,7 +50,7 @@ Every local workflow uses one of three top-level verbs (`build`, `test`, `check`
 | `mise run check changed` | `cargo fmt --all --check` + `clippy -D warnings` on directly modified crates |
 | `mise run check <component\|crate>` | `clippy --all-targets -- -D warnings` on one MSA alias or crate |
 | `mise run check:fmt` | Workspace formatting check (`cargo fmt --all --check`) |
-| `mise run check:lint` | 10-binary Cargo DAG isolation proof (`.config/checks/dag.sh`) + full workspace `clippy -D warnings` |
+| `mise run check:lint` | 10-binary Cargo DAG isolation proof (`dev/checks/dag.sh`) + full workspace `clippy -D warnings` |
 | `mise run check:deploy` | Build all 10 MSA binaries, render Compose + 3 Helm charts, and validate configs via each binary's `check-config` |
 | `mise run check:all` | Run `check:fmt`, `check:lint`, and `check:deploy` in order |
 
@@ -60,6 +60,6 @@ Every local workflow uses one of three top-level verbs (`build`, `test`, `check`
 
 ## Deployment Config Validation and CI
 
-Run `mise run check deploy` (or `mise run check deploy docker` / `mise run check deploy helm`) from the repository root. You can override the standalone Compose CLI with `GAMJA_COMPOSE_BIN` or pass prebuilt binaries via `GAMJA_BIN_DIR=/path/to/target/debug mise exec -- python3 .config/checks/deploy.py`. Render validation does not start containers or modify any Kubernetes cluster; live PVC attachment, failover, and Ingress behavior must be tested in a target cluster or Compose lab.
+Run `mise run check deploy` (or `mise run check deploy docker` / `mise run check deploy helm`) from the repository root. You can override the standalone Compose CLI with `GAMJA_COMPOSE_BIN` or pass prebuilt binaries via `GAMJA_BIN_DIR=/path/to/target/debug mise exec -- python3 dev/checks/deploy.py`. Render validation does not start containers or modify any Kubernetes cluster; live PVC attachment, failover, and Ingress behavior must be tested in a target cluster or Compose lab.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the full 6-stage pipeline (`check:fmt`, `check:lint`, `build + test:fast`, `crates/dashboard/tests/ui.mjs`, `test:durability`, `check:deploy`) inside a Linux ARM64 container on `m1pro-ci` backed by an ext4 `/tmp` volume for real `O_DIRECT`, `statx(DIOALIGN)`, and `io_uring` coverage.
