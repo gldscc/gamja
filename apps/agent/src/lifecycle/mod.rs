@@ -7,7 +7,7 @@ mod promote;
 mod workers;
 
 pub use approval::ApprovalWorkers;
-pub use cluster::ReplicationCluster;
+pub use cluster::{ReplicationCluster, ReplicationOpenParams};
 pub use promote::{
     AsyncPromotionReporter, BatchPromotionReport, GroupPromotionOutcome, promote_groups_parallel,
 };

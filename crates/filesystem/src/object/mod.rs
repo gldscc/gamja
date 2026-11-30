@@ -8,6 +8,7 @@ mod stage;
 pub(crate) use pinned::NativeReads;
 pub use pinned::{NativeObjectHead, PinnedFile, PinnedObject};
 pub(crate) use publish::check_condition;
+pub use read::VersionBaseFramesRequest;
 
 pub(crate) mod ledger;
 

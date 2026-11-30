@@ -198,16 +198,19 @@ impl AgentShieldRuntime {
         let compressed_bytes = committed_stored_bytes(&self.blob, info, sample);
         let bucket = self.resolve_bucket(dataset);
         let now_ms = unix_now_ms();
-        if let Some(alert) = self.detector.record_write(
-            principal,
-            &bucket,
-            key,
-            magic,
-            raw_bytes,
-            compressed_bytes,
-            is_overwrite,
-            now_ms,
-        ) {
+        if let Some(alert) = self
+            .detector
+            .record_write(contracts::shield::WriteObservation {
+                principal,
+                bucket: &bucket,
+                key,
+                magic,
+                raw_bytes,
+                compressed_bytes,
+                is_overwrite_or_delete: is_overwrite,
+                now_ms,
+            })
+        {
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
             let event_id = format!("shield-agent-{now_ms:013}-{seq:06}");
             let source = format!("gamja/agent/{}", self.node_id);

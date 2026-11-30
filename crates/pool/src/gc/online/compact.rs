@@ -103,17 +103,26 @@ pub(super) struct CompactStats {
     pub(super) skipped: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct RelocateRequest<'a> {
+    pub(super) candidate_set: &'a BTreeSet<SegmentRef>,
+    pub(super) max_batch_bytes: usize,
+    pub(super) deadline: Instant,
+    pub(super) check: &'a dyn Fn() -> Result<()>,
+}
+
 pub(super) fn relocate_candidates(
     engine: &OnlineGcEngine,
     snap_mark: &Snapshot,
     marks: &mut OnlineMarks,
-    candidate_set: &BTreeSet<SegmentRef>,
-    max_batch_bytes: usize,
     bucket: &mut TokenBucket,
-    deadline: Instant,
-    check: &dyn Fn() -> Result<()>,
+    req: RelocateRequest<'_>,
 ) -> Result<CompactStats> {
+    let RelocateRequest {
+        candidate_set,
+        max_batch_bytes,
+        deadline,
+        check,
+    } = req;
     let mut stats = CompactStats::default();
     let mut live_batch: Vec<(DatasetId, u64, native::Locator, Vec<u8>)> =
         Vec::with_capacity(engine.config.max_batch_chunks);

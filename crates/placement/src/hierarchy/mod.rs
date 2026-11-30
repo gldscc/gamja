@@ -111,11 +111,13 @@ impl ClusterMap {
             }
         }
         self.tree.select_disjoint_indices_into(
-            key,
-            count,
-            required_bytes,
-            &self.targets,
-            policy,
+            lookup::DisjointSelectRequest {
+                key,
+                count,
+                required_bytes,
+                targets: &self.targets,
+                policy,
+            },
             &mut state,
             out,
         )
@@ -188,17 +190,19 @@ impl ClusterMap {
         Ok(Some(indices))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_replacement_indices(
         &self,
-        key: ChunkId,
-        count: usize,
-        required_bytes: u64,
-        policy: &PlacementPolicy,
-        exclude_replicas: &BTreeSet<ReplicaId>,
-        surviving_nodes: &[&str],
-        surviving_replicas: &[ReplicaId],
+        req: ReplacementRequest<'_>,
     ) -> Result<Vec<usize>> {
+        let ReplacementRequest {
+            key,
+            count,
+            required_bytes,
+            policy,
+            exclude_replicas,
+            surviving_nodes,
+            surviving_replicas,
+        } = req;
         policy.validate()?;
         let mut state = SelectionState::new();
         for &rep in exclude_replicas {
@@ -226,14 +230,26 @@ impl ClusterMap {
         }
         let mut out = Vec::with_capacity(count);
         self.tree.select_disjoint_indices_into(
-            key,
-            count,
-            required_bytes,
-            &self.targets,
-            policy,
+            lookup::DisjointSelectRequest {
+                key,
+                count,
+                required_bytes,
+                targets: &self.targets,
+                policy,
+            },
             &mut state,
             &mut out,
         )?;
         Ok(out)
     }
+}
+
+pub(crate) struct ReplacementRequest<'a> {
+    pub(crate) key: ChunkId,
+    pub(crate) count: usize,
+    pub(crate) required_bytes: u64,
+    pub(crate) policy: &'a PlacementPolicy,
+    pub(crate) exclude_replicas: &'a BTreeSet<ReplicaId>,
+    pub(crate) surviving_nodes: &'a [&'a str],
+    pub(crate) surviving_replicas: &'a [ReplicaId],
 }

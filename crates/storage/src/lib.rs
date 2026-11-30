@@ -6,6 +6,7 @@
 pub mod config;
 mod decision;
 mod object;
+pub use object::ObjectCommitParams;
 mod read;
 mod recovery;
 mod upload;

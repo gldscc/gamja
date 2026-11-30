@@ -1,5 +1,5 @@
 use super::*;
-use contracts::security_shield::ShieldPolicy;
+use contracts::{security_shield::ShieldPolicy, shield::WriteObservation};
 use std::time::Instant;
 
 fn test_policy(min_burst_ops: u32, min_burst_bytes: u64) -> ShieldPolicy {
@@ -36,16 +36,16 @@ fn whitelisted_precompressed_formats_produce_zero_false_positives() {
     ];
     for i in 0..200 {
         let key = ext_keys[i % ext_keys.len()];
-        let alert = detector.record_write(
-            "user:data-eng",
-            "ml-lake",
+        let alert = detector.record_write(WriteObservation {
+            principal: "user:data-eng",
+            bucket: "ml-lake",
             key,
-            &[],
-            128 * 1024,
-            128 * 1024,
-            false,
-            1_000_000 + i as u64,
-        );
+            magic: &[],
+            raw_bytes: 128 * 1024,
+            compressed_bytes: 128 * 1024,
+            is_overwrite_or_delete: false,
+            now_ms: 1_000_000 + i as u64,
+        });
         assert!(alert.is_none(), "false positive on {key}");
     }
 
@@ -60,16 +60,16 @@ fn whitelisted_precompressed_formats_produce_zero_false_positives() {
         b"7z\xbc\xaf\x27\x1c",
     ];
     for (i, magic) in magic_samples.iter().enumerate() {
-        let alert = detector.record_write(
-            "user:data-eng",
-            "ml-lake",
-            "blobs/no-extension-blob",
+        let alert = detector.record_write(WriteObservation {
+            principal: "user:data-eng",
+            bucket: "ml-lake",
+            key: "blobs/no-extension-blob",
             magic,
-            128 * 1024,
-            128 * 1024,
-            true,
-            1_001_000 + i as u64,
-        );
+            raw_bytes: 128 * 1024,
+            compressed_bytes: 128 * 1024,
+            is_overwrite_or_delete: true,
+            now_ms: 1_001_000 + i as u64,
+        });
         assert!(alert.is_none(), "false positive on magic sample {i}");
     }
     assert_eq!(detector.suspected_alerts_total(), 0);
@@ -90,16 +90,16 @@ fn encrypted_rename_suffix_is_not_whitelisted_and_triggers_burst_with_cooldown()
     let mut emitted = None;
     for i in 0..10 {
         let key = format!("finance/doc-{i}.csv.locked");
-        let res = detector.record_write(
-            "user:mallory",
-            "finance",
-            &key,
-            b"\xa7\x41\x99\x03",
-            64 * 1024,
-            64 * 1024,
-            true,
-            1_000_000 + i * 10,
-        );
+        let res = detector.record_write(WriteObservation {
+            principal: "user:mallory",
+            bucket: "finance",
+            key: &key,
+            magic: b"\xa7\x41\x99\x03",
+            raw_bytes: 64 * 1024,
+            compressed_bytes: 64 * 1024,
+            is_overwrite_or_delete: true,
+            now_ms: 1_000_000 + i * 10,
+        });
         if i < 9 {
             assert!(res.is_none());
         } else {
@@ -120,16 +120,16 @@ fn encrypted_rename_suffix_is_not_whitelisted_and_triggers_burst_with_cooldown()
     for i in 10..20 {
         assert!(
             detector
-                .record_write(
-                    "user:mallory",
-                    "finance",
-                    "finance/extra.locked",
-                    b"\x01\x02\x03\x04",
-                    64 * 1024,
-                    64 * 1024,
-                    true,
-                    1_000_000 + i * 10,
-                )
+                .record_write(WriteObservation {
+                    principal: "user:mallory",
+                    bucket: "finance",
+                    key: "finance/extra.locked",
+                    magic: b"\x01\x02\x03\x04",
+                    raw_bytes: 64 * 1024,
+                    compressed_bytes: 64 * 1024,
+                    is_overwrite_or_delete: true,
+                    now_ms: 1_000_000 + i * 10,
+                })
                 .is_none()
         );
     }
@@ -138,16 +138,16 @@ fn encrypted_rename_suffix_is_not_whitelisted_and_triggers_burst_with_cooldown()
     // After window_secs elapses, a fresh burst emits again.
     let mut second_alert = None;
     for i in 0..10 {
-        second_alert = detector.record_write(
-            "user:mallory",
-            "finance",
-            "finance/wave2.enc",
-            b"\x12\x34\x56\x78",
-            64 * 1024,
-            64 * 1024,
-            true,
-            1_035_000 + i * 10,
-        );
+        second_alert = detector.record_write(WriteObservation {
+            principal: "user:mallory",
+            bucket: "finance",
+            key: "finance/wave2.enc",
+            magic: b"\x12\x34\x56\x78",
+            raw_bytes: 64 * 1024,
+            compressed_bytes: 64 * 1024,
+            is_overwrite_or_delete: true,
+            now_ms: 1_035_000 + i * 10,
+        });
     }
     assert!(second_alert.is_some());
     assert_eq!(detector.suspected_alerts_total(), 2);
@@ -158,16 +158,16 @@ fn hot_path_100k_compressible_writes_zero_alerts_and_fast() {
     let detector = ShieldDetector::with_defaults();
     let start = Instant::now();
     for i in 0..100_000u64 {
-        let alert = detector.record_write(
-            "user:etl",
-            "logs",
-            "app/events.json",
-            b"{\"ts\":1}",
-            65_536,
-            12_000,
-            false,
-            1_000_000 + i,
-        );
+        let alert = detector.record_write(WriteObservation {
+            principal: "user:etl",
+            bucket: "logs",
+            key: "app/events.json",
+            magic: b"{\"ts\":1}",
+            raw_bytes: 65_536,
+            compressed_bytes: 12_000,
+            is_overwrite_or_delete: false,
+            now_ms: 1_000_000 + i,
+        });
         assert!(alert.is_none());
     }
     let elapsed = start.elapsed();
@@ -191,16 +191,16 @@ fn bulk_new_encrypted_creates_restic_aes_yield_zero_false_positives() {
     ];
     for i in 0..200u64 {
         let key = keys[(i as usize) % keys.len()];
-        let alert = detector.record_write(
-            "svc:restic",
-            "backups",
+        let alert = detector.record_write(WriteObservation {
+            principal: "svc:restic",
+            bucket: "backups",
             key,
-            b"\x8f\x1a\xd3\x99",
-            128 * 1024,
-            128 * 1024,
-            false,
-            1_000_000 + i,
-        );
+            magic: b"\x8f\x1a\xd3\x99",
+            raw_bytes: 128 * 1024,
+            compressed_bytes: 128 * 1024,
+            is_overwrite_or_delete: false,
+            now_ms: 1_000_000 + i,
+        });
         assert!(
             alert.is_none(),
             "pure new encrypted Create must never trigger alert for {key}"
@@ -214,16 +214,16 @@ fn normal_compressible_document_and_json_overwrites_yield_zero_alerts() {
     let detector = ShieldDetector::new(test_policy(8, 256 * 1024)).unwrap();
 
     for i in 0..100u64 {
-        let alert = detector.record_write(
-            "user:editor",
-            "workspace",
-            &format!("docs/report-{i}.json"),
-            b"{\"doc\":1}",
-            128 * 1024,
-            24 * 1024,
-            true,
-            2_000_000 + i,
-        );
+        let alert = detector.record_write(WriteObservation {
+            principal: "user:editor",
+            bucket: "workspace",
+            key: &format!("docs/report-{i}.json"),
+            magic: b"{\"doc\":1}",
+            raw_bytes: 128 * 1024,
+            compressed_bytes: 24 * 1024,
+            is_overwrite_or_delete: true,
+            now_ms: 2_000_000 + i,
+        });
         assert!(alert.is_none());
     }
     assert_eq!(detector.suspected_alerts_total(), 0);
@@ -239,16 +239,16 @@ fn exempt_principals_and_buckets_bypass_even_ransomware_like_bursts() {
     for i in 0..20u64 {
         assert!(
             detector
-                .record_write(
-                    "svc:vault-sync",
-                    "finance",
-                    &format!("docs/item-{i}.csv.locked"),
-                    b"\x99\xaa\xbb\xcc",
-                    64 * 1024,
-                    64 * 1024,
-                    true,
-                    3_000_000 + i,
-                )
+                .record_write(WriteObservation {
+                    principal: "svc:vault-sync",
+                    bucket: "finance",
+                    key: &format!("docs/item-{i}.csv.locked"),
+                    magic: b"\x99\xaa\xbb\xcc",
+                    raw_bytes: 64 * 1024,
+                    compressed_bytes: 64 * 1024,
+                    is_overwrite_or_delete: true,
+                    now_ms: 3_000_000 + i,
+                })
                 .is_none()
         );
         detector.record_delete(
@@ -259,16 +259,16 @@ fn exempt_principals_and_buckets_bypass_even_ransomware_like_bursts() {
         );
         assert!(
             detector
-                .record_write(
-                    "user:other",
-                    "quarantine-exempt-bucket",
-                    &format!("orig-{i}.pdf.locked"),
-                    b"\x99\xaa\xbb\xcc",
-                    64 * 1024,
-                    64 * 1024,
-                    false,
-                    3_000_200 + i,
-                )
+                .record_write(WriteObservation {
+                    principal: "user:other",
+                    bucket: "quarantine-exempt-bucket",
+                    key: &format!("orig-{i}.pdf.locked"),
+                    magic: b"\x99\xaa\xbb\xcc",
+                    raw_bytes: 64 * 1024,
+                    compressed_bytes: 64 * 1024,
+                    is_overwrite_or_delete: false,
+                    now_ms: 3_000_200 + i,
+                })
                 .is_none()
         );
     }
@@ -278,16 +278,16 @@ fn exempt_principals_and_buckets_bypass_even_ransomware_like_bursts() {
     detector.update_policy(test_policy(4, 128 * 1024)).unwrap();
     let mut alert = None;
     for i in 0..4u64 {
-        alert = detector.record_write(
-            "svc:vault-sync",
-            "finance",
-            &format!("docs/after-{i}.csv.locked"),
-            b"\x99\xaa\xbb\xcc",
-            64 * 1024,
-            64 * 1024,
-            true,
-            3_010_000 + i,
-        );
+        alert = detector.record_write(WriteObservation {
+            principal: "svc:vault-sync",
+            bucket: "finance",
+            key: &format!("docs/after-{i}.csv.locked"),
+            magic: b"\x99\xaa\xbb\xcc",
+            raw_bytes: 64 * 1024,
+            compressed_bytes: 64 * 1024,
+            is_overwrite_or_delete: true,
+            now_ms: 3_010_000 + i,
+        });
     }
     let alert = alert.expect("non-exempt burst must emit alert");
     assert!(alert.has_definite_ransomware_signal());
@@ -324,16 +324,16 @@ fn definite_ransomware_delete_chain_plus_locked_and_ransom_note_detection() {
     }
     let mut alert = None;
     for i in 0..6u64 {
-        alert = detector.record_write(
-            "user:mallory",
-            "finance",
-            &format!("a-{i}.pdf.LOCKED"),
-            b"\x77\x88\x99\xaa",
-            64 * 1024,
-            64 * 1024,
-            false,
-            4_000_100 + i,
-        );
+        alert = detector.record_write(WriteObservation {
+            principal: "user:mallory",
+            bucket: "finance",
+            key: &format!("a-{i}.pdf.LOCKED"),
+            magic: b"\x77\x88\x99\xaa",
+            raw_bytes: 64 * 1024,
+            compressed_bytes: 64 * 1024,
+            is_overwrite_or_delete: false,
+            now_ms: 4_000_100 + i,
+        });
     }
     let alert = alert.expect("delete + .locked create chain must emit alert");
     assert_eq!(alert.delete_ops, 6);
@@ -345,32 +345,32 @@ fn definite_ransomware_delete_chain_plus_locked_and_ransom_note_detection() {
     // Case B: Overwrite burst followed by compressible ransom note escalates with ransom_note_detected.
     let mut first = None;
     for i in 0..6u64 {
-        first = detector.record_write(
-            "user:evil2",
-            "legal",
-            &format!("contract-{i}.docx"),
-            b"\x10\x20\x30\x40",
-            64 * 1024,
-            64 * 1024,
-            true,
-            4_100_000 + i,
-        );
+        first = detector.record_write(WriteObservation {
+            principal: "user:evil2",
+            bucket: "legal",
+            key: &format!("contract-{i}.docx"),
+            magic: b"\x10\x20\x30\x40",
+            raw_bytes: 64 * 1024,
+            compressed_bytes: 64 * 1024,
+            is_overwrite_or_delete: true,
+            now_ms: 4_100_000 + i,
+        });
     }
     let first = first.expect("overwrite burst emits initial alert");
     assert_eq!(first.overwrite_ops, 6);
     assert!(!first.has_definite_ransomware_signal());
 
     let escalated = detector
-        .record_write(
-            "user:evil2",
-            "legal",
-            "legal/README_DECRYPT.txt",
-            b"send bitcoin",
-            512,
-            256,
-            false,
-            4_100_050,
-        )
+        .record_write(WriteObservation {
+            principal: "user:evil2",
+            bucket: "legal",
+            key: "legal/README_DECRYPT.txt",
+            magic: b"send bitcoin",
+            raw_bytes: 512,
+            compressed_bytes: 256,
+            is_overwrite_or_delete: false,
+            now_ms: 4_100_050,
+        })
         .expect("ransom note must escalate to definite ransomware alert");
     assert!(escalated.ransom_note_detected);
     assert!(escalated.has_definite_ransomware_signal());

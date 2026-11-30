@@ -3,23 +3,33 @@ use contracts::{BlobPort, NamespacePort, NamespacePublication, ObjectPublication
 use model::*;
 use std::io::{Read, Write};
 
+pub struct ObjectCommitParams<'a> {
+    pub dataset: DatasetId,
+    pub key: &'a str,
+    pub condition: ObjectCondition,
+    pub metadata: &'a [u8],
+    pub current: Option<&'a ObjectInfo>,
+}
+
 impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
     /// Put an object using caller-supplied visibility for precondition checks
     /// and a caller-supplied commit hook around the final metadata publication.
     ///
     /// `begin_upload` and streaming `blob.prepare` execute before `commit`, while
     /// preserving private-upload abort and `OutcomeUnknown` recovery semantics.
-    #[allow(clippy::too_many_arguments)]
     pub fn put_object_committing(
         &self,
-        dataset: DatasetId,
-        key: &str,
+        params: ObjectCommitParams<'_>,
         input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-        current: Option<&ObjectInfo>,
         commit: impl FnOnce(&M, &UploadRequest, &PreparedReceipt) -> Result<CommittedObject>,
     ) -> Result<ObjectInfo> {
+        let ObjectCommitParams {
+            dataset,
+            key,
+            condition,
+            metadata,
+            current,
+        } = params;
         validate_application_metadata(metadata)?;
         match condition {
             ObjectCondition::Any => {}
@@ -166,12 +176,14 @@ where
             Err(error) => return Err(error),
         };
         self.put_object_committing(
-            dataset,
-            key,
+            ObjectCommitParams {
+                dataset,
+                key,
+                condition,
+                metadata,
+                current: current.as_ref(),
+            },
             input,
-            condition,
-            metadata,
-            current.as_ref(),
             |namespace, request, receipt| {
                 namespace.commit_object(request, receipt, condition, metadata)
             },

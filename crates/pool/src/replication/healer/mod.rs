@@ -142,10 +142,7 @@ impl SelfHealer {
     ) -> Result<ReconcileReport> {
         let mut report = ReconcileReport::default();
 
-        // -----------------------------------------------------------------
-        // Safety Brake #1: Max Down-Node Ratio Circuit Breaker
-        // Evaluated BEFORE any shard reads or repair traffic!
-        // -----------------------------------------------------------------
+        // Safety Brake #1: Max Down-Node Ratio Circuit Breaker (before any shard reads).
         let (unhealthy_nodes, total_nodes) = count_cluster_nodes(&cluster.targets);
         if self
             .policy
@@ -161,6 +158,34 @@ impl SelfHealer {
         }
 
         let now_ms = self.clock.now_ms();
+        let batch = self.fetch_next_manifest_batch(manifests, now_ms)?;
+        let mut ctx = SweepContext {
+            cluster,
+            target_by_replica: cluster.targets.iter().map(|t| (t.replica, t)).collect(),
+            reader: ErasureReader::borrowed(self.store.clone(), &cluster.stores),
+            cluster_map: None,
+            placement_policy: PlacementPolicy::default(),
+            now_ms,
+        };
+
+        for manifest in batch {
+            if manifest.state == StripeState::Retired {
+                continue;
+            }
+            if self.reconcile_stripe(&mut ctx, manifests, manifest, &mut report)? {
+                break;
+            }
+        }
+
+        self.record_last_report(&report);
+        Ok(report)
+    }
+
+    fn fetch_next_manifest_batch(
+        &self,
+        manifests: &dyn ManifestStore,
+        now_ms: u64,
+    ) -> Result<Vec<StripeManifest>> {
         let scan_after = {
             let mut state = self.state.lock().map_err(|_| poisoned())?;
             refill_tokens(&mut state, now_ms, self.policy.max_repair_bytes_per_sec);
@@ -176,332 +201,372 @@ impl SelfHealer {
         } else {
             batch.last().map(|m| m.segment)
         };
-        {
-            let mut state = self.state.lock().map_err(|_| poisoned())?;
-            state.scan_cursor = next_cursor;
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        state.scan_cursor = next_cursor;
+        Ok(batch)
+    }
+
+    fn reconcile_stripe(
+        &self,
+        ctx: &mut SweepContext<'_>,
+        manifests: &dyn ManifestStore,
+        manifest: StripeManifest,
+        report: &mut ReconcileReport,
+    ) -> Result<bool> {
+        report.stripes_scanned += 1;
+        let probe = probe_stripe(
+            &manifest,
+            ctx.cluster,
+            self.policy.verify_checksums_on_scrub,
+        );
+        self.clear_healthy_grace_windows(&manifest, &probe)?;
+
+        if probe.corrupt_online.is_empty() && probe.missing_or_unreachable.is_empty() {
+            report.stripes_healthy += 1;
+            return Ok(false);
+        }
+        if !is_recoverable(manifest.scheme, &probe.present)? {
+            report.stripes_unrecoverable += 1;
+            return Ok(false);
+        }
+        report.stripes_degraded += 1;
+
+        // Safety Brake #2: Grace Window (bypassed for confirmed online BLAKE3 bit-rot).
+        let (eligible_missing, grace_suppressed) =
+            self.filter_grace_window(&manifest, &probe.missing_or_unreachable, ctx.now_ms)?;
+        if probe.corrupt_online.is_empty() && eligible_missing.is_empty() {
+            if grace_suppressed && report.brake_triggered.is_none() {
+                report.brake_triggered = Some(BrakeReason::GraceWindowPending);
+            }
+            return Ok(false);
         }
 
-        let target_by_replica: BTreeMap<ReplicaId, &ReplicaTarget> =
-            cluster.targets.iter().map(|t| (t.replica, t)).collect();
-        let reader = ErasureReader::borrowed(self.store.clone(), &cluster.stores);
-        let mut cluster_map: Option<ClusterMap> = None;
-        let placement_policy = PlacementPolicy::default();
+        // Safety Brake #3: Repair Bandwidth Token Bucket.
+        let total_eligible = probe.corrupt_online.len() + eligible_missing.len();
+        let needed_bytes = (total_eligible as u64).saturating_mul(manifest.shard_bytes);
+        if !self.has_bandwidth_budget(needed_bytes)? {
+            report.brake_triggered = Some(BrakeReason::BandwidthBudgetExhausted);
+            return Ok(true);
+        }
 
-        for manifest in batch {
-            if manifest.state == StripeState::Retired {
-                continue;
-            }
-            report.stripes_scanned += 1;
-
-            let probe = probe_stripe(&manifest, cluster, self.policy.verify_checksums_on_scrub);
-
-            // Clear grace-window tracking for all currently healthy shards.
-            {
-                let mut state = self.state.lock().map_err(|_| poisoned())?;
-                for idx in 0..manifest.scheme.total_shards() {
-                    if probe.present[idx] {
-                        state.first_unhealthy_seen.remove(&ShardKey {
-                            segment: manifest.segment,
-                            shard_index: idx as u8,
-                        });
-                    }
+        let assignments = match self.plan_assignments(ctx, &manifest, &probe, &eligible_missing)? {
+            Ok(plan) => plan,
+            Err(brake) => {
+                if report.brake_triggered.is_none() {
+                    report.brake_triggered = Some(brake);
                 }
+                return Ok(false);
             }
+        };
+        if assignments.is_empty() {
+            return Ok(false);
+        }
 
-            if probe.corrupt_online.is_empty() && probe.missing_or_unreachable.is_empty() {
-                report.stripes_healthy += 1;
-                continue;
+        let Some(pushed) = self.reconstruct_and_push(ctx, &manifest, &probe, &assignments)? else {
+            return Ok(false);
+        };
+        let repaired_shards = pushed.repaired_shards;
+        let corrupt_healed = pushed.corrupt_healed;
+        let repaired_bytes = pushed.repaired_bytes;
+
+        self.commit_repaired_stripe(manifests, &manifest, &assignments, pushed)?;
+        report.stripes_repaired += 1;
+        report.shards_repaired += repaired_shards;
+        report.corrupt_shards_healed += corrupt_healed;
+        report.bytes_repaired = report.bytes_repaired.saturating_add(repaired_bytes);
+        Ok(false)
+    }
+
+    fn clear_healthy_grace_windows(
+        &self,
+        manifest: &StripeManifest,
+        probe: &probe::StripeProbe,
+    ) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        for idx in 0..manifest.scheme.total_shards() {
+            if probe.present[idx] {
+                state.first_unhealthy_seen.remove(&ShardKey {
+                    segment: manifest.segment,
+                    shard_index: idx as u8,
+                });
             }
+        }
+        Ok(())
+    }
 
-            if !is_recoverable(manifest.scheme, &probe.present)? {
-                report.stripes_unrecoverable += 1;
-                continue;
-            }
-
-            report.stripes_degraded += 1;
-
-            // -----------------------------------------------------------------
-            // Safety Brake #2: Grace Window (bypassed for confirmed online BLAKE3 bit-rot!)
-            // -----------------------------------------------------------------
-            let mut eligible_corrupt = probe.corrupt_online.clone();
-            let mut eligible_missing = Vec::new();
-            let mut grace_suppressed = false;
-            {
-                let mut state = self.state.lock().map_err(|_| poisoned())?;
-                for &idx in &probe.missing_or_unreachable {
-                    let key = ShardKey {
-                        segment: manifest.segment,
-                        shard_index: idx,
-                    };
-                    let first_seen = if let Some(&ts) = state.first_unhealthy_seen.get(&key) {
-                        ts
-                    } else {
-                        if state.first_unhealthy_seen.len() < MAX_TRACKED_UNHEALTHY {
-                            state.first_unhealthy_seen.insert(key, now_ms);
-                        }
-                        now_ms
-                    };
-                    let elapsed_secs = now_ms.saturating_sub(first_seen) / 1000;
-                    if elapsed_secs >= self.policy.grace_window_secs {
-                        eligible_missing.push(idx);
-                    } else {
-                        grace_suppressed = true;
-                    }
-                }
-            }
-
-            if eligible_corrupt.is_empty() && eligible_missing.is_empty() {
-                if grace_suppressed && report.brake_triggered.is_none() {
-                    report.brake_triggered = Some(BrakeReason::GraceWindowPending);
-                }
-                continue;
-            }
-
-            // -----------------------------------------------------------------
-            // Safety Brake #3: Repair Bandwidth Token Bucket
-            // -----------------------------------------------------------------
-            let total_eligible = eligible_corrupt.len() + eligible_missing.len();
-            let needed_bytes = (total_eligible as u64).saturating_mul(manifest.shard_bytes);
-            let allowed = {
-                let state = self.state.lock().map_err(|_| poisoned())?;
-                can_spend_tokens(
-                    state.tokens_bytes,
-                    needed_bytes,
-                    self.policy.max_repair_bytes_per_sec,
-                )
+    fn filter_grace_window(
+        &self,
+        manifest: &StripeManifest,
+        missing_or_unreachable: &[u8],
+        now_ms: u64,
+    ) -> Result<(Vec<u8>, bool)> {
+        let mut eligible_missing = Vec::new();
+        let mut grace_suppressed = false;
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        for &idx in missing_or_unreachable {
+            let key = ShardKey {
+                segment: manifest.segment,
+                shard_index: idx,
             };
-            if !allowed {
-                report.brake_triggered = Some(BrakeReason::BandwidthBudgetExhausted);
-                break;
-            }
-
-            // Decide destinations for corrupt (prefer in-place on online healthy target) vs missing.
-            let mut assignments = Vec::<(u8, ReplicaId, String, bool)>::new();
-            let mut need_relocation = Vec::<u8>::new();
-
-            for idx in eligible_corrupt.drain(..) {
-                let placement = &manifest.shards[usize::from(idx)];
-                let online_healthy = target_by_replica
-                    .get(&placement.replica)
-                    .is_some_and(|t| !t.unhealthy && !t.draining)
-                    && cluster.stores.contains_key(&placement.replica);
-                if online_healthy {
-                    assignments.push((idx, placement.replica, placement.node.clone(), true));
-                } else {
-                    need_relocation.push(idx);
+            let first_seen = if let Some(&ts) = state.first_unhealthy_seen.get(&key) {
+                ts
+            } else {
+                if state.first_unhealthy_seen.len() < MAX_TRACKED_UNHEALTHY {
+                    state.first_unhealthy_seen.insert(key, now_ms);
                 }
+                now_ms
+            };
+            let elapsed_secs = now_ms.saturating_sub(first_seen) / 1000;
+            if elapsed_secs >= self.policy.grace_window_secs {
+                eligible_missing.push(idx);
+            } else {
+                grace_suppressed = true;
             }
-            need_relocation.extend_from_slice(&eligible_missing);
+        }
+        Ok((eligible_missing, grace_suppressed))
+    }
 
-            if !need_relocation.is_empty() {
-                let mut exclude = BTreeSet::new();
-                for &idx in &need_relocation {
-                    exclude.insert(manifest.shards[usize::from(idx)].replica);
-                }
-                let cached_map = get_or_build_cluster_map(&mut cluster_map, &cluster.targets)?;
-                match cached_map.plan_replacement(
-                    &manifest,
-                    &need_relocation,
-                    &placement_policy,
-                    &exclude,
-                ) {
-                    Ok(planned) => {
-                        let mut missing_client = false;
-                        for p in &planned {
-                            if !cluster.stores.contains_key(&p.target.replica) {
-                                missing_client = true;
-                                break;
-                            }
-                        }
-                        if missing_client {
-                            if report.brake_triggered.is_none() {
-                                report.brake_triggered =
-                                    Some(BrakeReason::InsufficientHealthyTargets);
-                            }
-                            continue;
-                        }
-                        for p in planned {
-                            let was_corrupt = probe.corrupt_online.contains(&p.shard_index);
-                            assignments.push((
-                                p.shard_index,
-                                p.target.replica,
-                                p.target.node,
-                                was_corrupt,
-                            ));
-                        }
-                    }
-                    Err(Error::ResourceExhausted(_)) => {
-                        // If zero disjoint spare nodes exist, allow in-place rebuild ONLY if every
-                        // target is currently healthy, non-draining, and online (e.g. wiped disk on
-                        // a minimal 3-node RS(2,1) cluster) — preserving strict node disjointness.
-                        let all_online_inplace = need_relocation.iter().all(|&idx| {
-                            let placement = &manifest.shards[usize::from(idx)];
-                            target_by_replica
-                                .get(&placement.replica)
-                                .is_some_and(|t| !t.unhealthy && !t.draining)
-                                && cluster.stores.contains_key(&placement.replica)
-                                && probe.not_found_online.contains(&idx)
-                        });
-                        if all_online_inplace {
-                            for idx in need_relocation {
-                                let placement = &manifest.shards[usize::from(idx)];
-                                let was_corrupt = probe.corrupt_online.contains(&idx);
-                                assignments.push((
-                                    idx,
-                                    placement.replica,
-                                    placement.node.clone(),
-                                    was_corrupt,
-                                ));
-                            }
-                        } else {
-                            if report.brake_triggered.is_none() {
-                                report.brake_triggered =
-                                    Some(BrakeReason::InsufficientHealthyTargets);
-                            }
-                            continue;
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
+    fn has_bandwidth_budget(&self, needed_bytes: u64) -> Result<bool> {
+        let state = self.state.lock().map_err(|_| poisoned())?;
+        Ok(can_spend_tokens(
+            state.tokens_bytes,
+            needed_bytes,
+            self.policy.max_repair_bytes_per_sec,
+        ))
+    }
+
+    fn plan_assignments(
+        &self,
+        ctx: &mut SweepContext<'_>,
+        manifest: &StripeManifest,
+        probe: &probe::StripeProbe,
+        eligible_missing: &[u8],
+    ) -> Result<std::result::Result<Vec<HealAssignment>, BrakeReason>> {
+        let mut assignments = Vec::new();
+        let mut need_relocation = Vec::new();
+
+        for &idx in &probe.corrupt_online {
+            let placement = &manifest.shards[usize::from(idx)];
+            let online_healthy = ctx
+                .target_by_replica
+                .get(&placement.replica)
+                .is_some_and(|t| !t.unhealthy && !t.draining)
+                && ctx.cluster.stores.contains_key(&placement.replica);
+            if online_healthy {
+                assignments.push(HealAssignment {
+                    shard_idx: idx,
+                    replica: placement.replica,
+                    node: placement.node.clone(),
+                    was_corrupt: true,
+                });
+            } else {
+                need_relocation.push(idx);
             }
+        }
+        need_relocation.extend_from_slice(eligible_missing);
 
-            if assignments.is_empty() {
-                continue;
-            }
+        if need_relocation.is_empty() {
+            return Ok(Ok(assignments));
+        }
 
-            // Reconstruct, verify BLAKE3, push via PutShard, scrub via HeadShard(verify=true),
-            // and atomically CAS-update the StripeManifest at `manifest_epoch + 1`.
-            let next_epoch = manifest
-                .manifest_epoch
-                .checked_add(1)
-                .ok_or_else(|| Error::Conflict("stripe manifest epoch exhausted".into()))?;
-            let mut updated_manifest = manifest.clone();
-            updated_manifest.manifest_epoch = next_epoch;
-            updated_manifest.state = StripeState::Sealed;
-
-            let excluded_bad: BTreeSet<u8> = probe
-                .corrupt_online
-                .iter()
-                .chain(probe.missing_or_unreachable.iter())
-                .copied()
-                .collect();
-
-            let mut repaired_shards = 0u64;
-            let mut corrupt_healed = 0u64;
-            let mut repaired_bytes = 0u64;
-            let mut all_pushed = true;
-
-            for (shard_idx, dst_replica, dst_node, was_corrupt) in &assignments {
-                let Some(dst_store) = cluster.stores.get(dst_replica) else {
-                    all_pushed = false;
-                    break;
-                };
-                let mut buf = HealBuffer::new(&self.store, manifest.shard_bytes)?;
-                if reader
-                    .read_shard_repaired_excluding(&manifest, *shard_idx, &excluded_bad, &mut buf)
-                    .is_err()
+        let exclude: BTreeSet<ReplicaId> = need_relocation
+            .iter()
+            .map(|&idx| manifest.shards[usize::from(idx)].replica)
+            .collect();
+        let cached_map = get_or_build_cluster_map(&mut ctx.cluster_map, &ctx.cluster.targets)?;
+        match cached_map.plan_replacement(
+            manifest,
+            &need_relocation,
+            &ctx.placement_policy,
+            &exclude,
+        ) {
+            Ok(planned) => {
+                if planned
+                    .iter()
+                    .any(|p| !ctx.cluster.stores.contains_key(&p.target.replica))
                 {
-                    all_pushed = false;
-                    break;
+                    return Ok(Err(BrakeReason::InsufficientHealthyTargets));
                 }
-                let expected_digest = manifest.shards[usize::from(*shard_idx)].digest;
-                let meta = ShardMeta {
-                    key: ShardKey {
-                        segment: manifest.segment,
-                        shard_index: *shard_idx,
-                    },
-                    len: manifest.shard_bytes,
-                    digest: expected_digest,
-                    manifest_epoch: next_epoch,
-                };
-                let mut reader_view = buf.into_reader()?;
-                if dst_store.put_shard(meta, &mut reader_view).is_err() {
-                    all_pushed = false;
-                    break;
-                }
-                // Confirm durability and BLAKE3 integrity on the destination before updating Tier 1.
-                match dst_store.head_shard(meta.key, true) {
-                    Ok(verified)
-                        if verified.len == meta.len
-                            && verified.digest == meta.digest
-                            && verified.manifest_epoch == meta.manifest_epoch => {}
-                    _ => {
-                        all_pushed = false;
-                        break;
-                    }
-                }
-                updated_manifest.shards[usize::from(*shard_idx)] = ShardPlacement {
-                    shard_index: *shard_idx,
-                    replica: *dst_replica,
-                    node: dst_node.clone(),
-                    digest: expected_digest,
-                };
-                repaired_shards += 1;
-                if *was_corrupt {
-                    corrupt_healed += 1;
-                }
-                repaired_bytes = repaired_bytes.saturating_add(manifest.shard_bytes);
-            }
-
-            if !all_pushed || repaired_shards == 0 {
-                continue;
-            }
-
-            updated_manifest.validate()?;
-            manifests.commit_manifest(&updated_manifest, Some(manifest.manifest_epoch))?;
-
-            // Durably record relocated obsolete `(ShardKey, old_replica)` copies into
-            // `\x80repl/pending-shard-delete/v1/` with the configured grace window so
-            // in-flight readers referencing prior manifest epochs complete cleanly.
-            let enqueue_ms = self.clock.now_ms();
-            let grace_until_ms = enqueue_ms.saturating_add(self.orphan_delete_grace_ms);
-            let mut relocated = Vec::new();
-            for (shard_idx, dst_replica, _, _) in &assignments {
-                let old_replica = manifest.shards[usize::from(*shard_idx)].replica;
-                if *dst_replica != old_replica {
-                    relocated.push((
-                        PendingShardDelete {
-                            key: ShardKey {
-                                segment: manifest.segment,
-                                shard_index: *shard_idx,
-                            },
-                            target_replica: old_replica,
-                            enqueued_at_ms: enqueue_ms,
-                            grace_until_ms,
-                            reason: OrphanReason::HealerRelocated,
-                        },
-                        manifest.shard_bytes,
-                    ));
-                }
-            }
-            if !relocated.is_empty() {
-                ReplState::new(self.store.clone())
-                    .enqueue_pending_shard_deletes_with_bytes(&relocated)?;
-            }
-
-            {
-                let mut state = self.state.lock().map_err(|_| poisoned())?;
-                spend_tokens(
-                    &mut state,
-                    repaired_bytes,
-                    self.policy.max_repair_bytes_per_sec,
-                );
-                for (shard_idx, ..) in &assignments {
-                    state.first_unhealthy_seen.remove(&ShardKey {
-                        segment: manifest.segment,
-                        shard_index: *shard_idx,
+                for p in planned {
+                    assignments.push(HealAssignment {
+                        shard_idx: p.shard_index,
+                        replica: p.target.replica,
+                        node: p.target.node,
+                        was_corrupt: probe.corrupt_online.contains(&p.shard_index),
                     });
                 }
+                Ok(Ok(assignments))
             }
+            Err(Error::ResourceExhausted(_)) => {
+                // If zero disjoint spare nodes exist, allow in-place rebuild ONLY if every
+                // target is currently healthy, non-draining, and online — preserving node disjointness.
+                let all_online_inplace = need_relocation.iter().all(|&idx| {
+                    let placement = &manifest.shards[usize::from(idx)];
+                    ctx.target_by_replica
+                        .get(&placement.replica)
+                        .is_some_and(|t| !t.unhealthy && !t.draining)
+                        && ctx.cluster.stores.contains_key(&placement.replica)
+                        && probe.not_found_online.contains(&idx)
+                });
+                if !all_online_inplace {
+                    return Ok(Err(BrakeReason::InsufficientHealthyTargets));
+                }
+                for idx in need_relocation {
+                    let placement = &manifest.shards[usize::from(idx)];
+                    assignments.push(HealAssignment {
+                        shard_idx: idx,
+                        replica: placement.replica,
+                        node: placement.node.clone(),
+                        was_corrupt: probe.corrupt_online.contains(&idx),
+                    });
+                }
+                Ok(Ok(assignments))
+            }
+            Err(error) => Err(error),
+        }
+    }
 
-            report.stripes_repaired += 1;
-            report.shards_repaired += repaired_shards;
-            report.corrupt_shards_healed += corrupt_healed;
-            report.bytes_repaired = report.bytes_repaired.saturating_add(repaired_bytes);
+    fn reconstruct_and_push(
+        &self,
+        ctx: &SweepContext<'_>,
+        manifest: &StripeManifest,
+        probe: &probe::StripeProbe,
+        assignments: &[HealAssignment],
+    ) -> Result<Option<PushedStripe>> {
+        let next_epoch = manifest
+            .manifest_epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::Conflict("stripe manifest epoch exhausted".into()))?;
+        let mut updated_manifest = manifest.clone();
+        updated_manifest.manifest_epoch = next_epoch;
+        updated_manifest.state = StripeState::Sealed;
+
+        let excluded_bad: BTreeSet<u8> = probe
+            .corrupt_online
+            .iter()
+            .chain(probe.missing_or_unreachable.iter())
+            .copied()
+            .collect();
+
+        let mut repaired_shards = 0u64;
+        let mut corrupt_healed = 0u64;
+        let mut repaired_bytes = 0u64;
+
+        for assignment in assignments {
+            let Some(dst_store) = ctx.cluster.stores.get(&assignment.replica) else {
+                return Ok(None);
+            };
+            let mut buf = HealBuffer::new(&self.store, manifest.shard_bytes)?;
+            if ctx
+                .reader
+                .read_shard_repaired_excluding(
+                    manifest,
+                    assignment.shard_idx,
+                    &excluded_bad,
+                    &mut buf,
+                )
+                .is_err()
+            {
+                return Ok(None);
+            }
+            let expected_digest = manifest.shards[usize::from(assignment.shard_idx)].digest;
+            let meta = ShardMeta {
+                key: ShardKey {
+                    segment: manifest.segment,
+                    shard_index: assignment.shard_idx,
+                },
+                len: manifest.shard_bytes,
+                digest: expected_digest,
+                manifest_epoch: next_epoch,
+            };
+            let mut reader_view = buf.into_reader()?;
+            if dst_store.put_shard(meta, &mut reader_view).is_err() {
+                return Ok(None);
+            }
+            // Confirm durability and BLAKE3 integrity on the destination before updating Tier 1.
+            match dst_store.head_shard(meta.key, true) {
+                Ok(verified)
+                    if verified.len == meta.len
+                        && verified.digest == meta.digest
+                        && verified.manifest_epoch == meta.manifest_epoch => {}
+                _ => return Ok(None),
+            }
+            updated_manifest.shards[usize::from(assignment.shard_idx)] = ShardPlacement {
+                shard_index: assignment.shard_idx,
+                replica: assignment.replica,
+                node: assignment.node.clone(),
+                digest: expected_digest,
+            };
+            repaired_shards += 1;
+            if assignment.was_corrupt {
+                corrupt_healed += 1;
+            }
+            repaired_bytes = repaired_bytes.saturating_add(manifest.shard_bytes);
         }
 
-        self.record_last_report(&report);
-        Ok(report)
+        if repaired_shards == 0 {
+            return Ok(None);
+        }
+        Ok(Some(PushedStripe {
+            updated_manifest,
+            repaired_shards,
+            corrupt_healed,
+            repaired_bytes,
+        }))
+    }
+
+    fn commit_repaired_stripe(
+        &self,
+        manifests: &dyn ManifestStore,
+        old_manifest: &StripeManifest,
+        assignments: &[HealAssignment],
+        pushed: PushedStripe,
+    ) -> Result<()> {
+        pushed.updated_manifest.validate()?;
+        manifests.commit_manifest(&pushed.updated_manifest, Some(old_manifest.manifest_epoch))?;
+
+        // Durably record relocated obsolete `(ShardKey, old_replica)` copies into
+        // `\x80repl/pending-shard-delete/v1/` with the configured grace window so
+        // in-flight readers referencing prior manifest epochs complete cleanly.
+        let enqueue_ms = self.clock.now_ms();
+        let grace_until_ms = enqueue_ms.saturating_add(self.orphan_delete_grace_ms);
+        let mut relocated = Vec::new();
+        for assignment in assignments {
+            let old_replica = old_manifest.shards[usize::from(assignment.shard_idx)].replica;
+            if assignment.replica != old_replica {
+                relocated.push((
+                    PendingShardDelete {
+                        key: ShardKey {
+                            segment: old_manifest.segment,
+                            shard_index: assignment.shard_idx,
+                        },
+                        target_replica: old_replica,
+                        enqueued_at_ms: enqueue_ms,
+                        grace_until_ms,
+                        reason: OrphanReason::HealerRelocated,
+                    },
+                    old_manifest.shard_bytes,
+                ));
+            }
+        }
+        if !relocated.is_empty() {
+            ReplState::new(self.store.clone())
+                .enqueue_pending_shard_deletes_with_bytes(&relocated)?;
+        }
+
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        spend_tokens(
+            &mut state,
+            pushed.repaired_bytes,
+            self.policy.max_repair_bytes_per_sec,
+        );
+        for assignment in assignments {
+            state.first_unhealthy_seen.remove(&ShardKey {
+                segment: old_manifest.segment,
+                shard_index: assignment.shard_idx,
+            });
+        }
+        Ok(())
     }
 
     fn record_last_report(&self, report: &ReconcileReport) {
@@ -509,6 +574,29 @@ impl SelfHealer {
             state.last_report = Some(report.clone());
         }
     }
+}
+
+struct SweepContext<'a> {
+    cluster: &'a ClusterSnapshot,
+    target_by_replica: BTreeMap<ReplicaId, &'a ReplicaTarget>,
+    reader: ErasureReader<'a>,
+    cluster_map: Option<ClusterMap>,
+    placement_policy: PlacementPolicy,
+    now_ms: u64,
+}
+
+struct HealAssignment {
+    shard_idx: u8,
+    replica: ReplicaId,
+    node: String,
+    was_corrupt: bool,
+}
+
+struct PushedStripe {
+    updated_manifest: StripeManifest,
+    repaired_shards: u64,
+    corrupt_healed: u64,
+    repaired_bytes: u64,
 }
 
 fn get_or_build_cluster_map<'a>(

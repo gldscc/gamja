@@ -7,21 +7,35 @@ use model::{Error, Result};
 use serde::Deserialize;
 use std::net::IpAddr;
 
+pub(super) struct AuthRouteContext<'a> {
+    pub(super) peer: IpAddr,
+    pub(super) method: &'a http::Method,
+    pub(super) path: &'a str,
+    pub(super) query: &'a str,
+    pub(super) cookie: &'a str,
+    pub(super) pending: &'a str,
+    pub(super) saml_pending: &'a str,
+    pub(super) csrf: &'a str,
+    pub(super) console_navigation: bool,
+}
+
 impl Authority {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_auth_or_sts(
         &self,
         request: Request<Incoming>,
-        peer: IpAddr,
-        method: &http::Method,
-        path: &str,
-        query: &str,
-        cookie: &str,
-        pending: &str,
-        saml_pending: &str,
-        csrf: &str,
-        console_navigation: bool,
+        ctx: AuthRouteContext<'_>,
     ) -> Result<Response<Full<Bytes>>> {
+        let AuthRouteContext {
+            peer,
+            method,
+            path,
+            query,
+            cookie,
+            pending,
+            saml_pending,
+            csrf,
+            console_navigation,
+        } = ctx;
         match (method.as_str(), path) {
             ("GET", "/auth/rbac") => {
                 self.require_resource(cookie, None, "rbac", "get", "policy")

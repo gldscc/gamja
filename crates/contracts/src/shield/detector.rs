@@ -107,6 +107,18 @@ impl Default for ShieldDetector {
     }
 }
 
+/// Input parameters for [`ShieldDetector::record_write`].
+pub struct WriteObservation<'a> {
+    pub principal: &'a str,
+    pub bucket: &'a str,
+    pub key: &'a str,
+    pub magic: &'a [u8],
+    pub raw_bytes: u64,
+    pub compressed_bytes: u64,
+    pub is_overwrite_or_delete: bool,
+    pub now_ms: u64,
+}
+
 impl ShieldDetector {
     /// Create a detector initialized with validated [`ShieldPolicy`].
     pub fn new(policy: ShieldPolicy) -> Result<Self> {
@@ -237,18 +249,17 @@ impl ShieldDetector {
     /// Pure new object creations (`!is_overwrite_or_delete`, not a ransom note, and not a
     /// post-delete/post-overwrite extension-mutated write) are excluded from the burst counter.
     /// Performs zero heap allocations and zero mutex acquisitions on normal writes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_write(
-        &self,
-        principal: &str,
-        bucket: &str,
-        key: &str,
-        magic: &[u8],
-        raw_bytes: u64,
-        compressed_bytes: u64,
-        is_overwrite_or_delete: bool,
-        now_ms: u64,
-    ) -> Option<RansomwareAlertPayload> {
+    pub fn record_write(&self, obs: WriteObservation<'_>) -> Option<RansomwareAlertPayload> {
+        let WriteObservation {
+            principal,
+            bucket,
+            key,
+            magic,
+            raw_bytes,
+            compressed_bytes,
+            is_overwrite_or_delete,
+            now_ms,
+        } = obs;
         if !self.enabled.load(Ordering::Relaxed)
             || raw_bytes == 0
             || self.is_exempt(principal, bucket)

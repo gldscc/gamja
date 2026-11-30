@@ -73,28 +73,11 @@ impl GatewayShieldDetector {
         self.inner.record_delete(principal, bucket, key, now_ms);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record_write(
         &self,
-        principal: &str,
-        bucket: &str,
-        key: &str,
-        magic: &[u8],
-        raw_bytes: u64,
-        compressed_bytes_or_raw: u64,
-        is_overwrite_or_delete: bool,
-        now_ms: u64,
+        obs: contracts::shield::WriteObservation<'_>,
     ) -> Option<RansomwareAlertPayload> {
-        self.inner.record_write(
-            principal,
-            bucket,
-            key,
-            magic,
-            raw_bytes,
-            compressed_bytes_or_raw,
-            is_overwrite_or_delete,
-            now_ms,
-        )
+        self.inner.record_write(obs)
     }
 }
 
@@ -380,12 +363,14 @@ impl ShieldOutboxHook {
     ) {
         self.record(
             emitter,
-            dataset,
-            key,
-            probe.magic(),
-            probe.raw_bytes(),
-            probe.estimated_compressed_bytes(),
-            is_overwrite,
+            OutboxRecordRequest {
+                dataset,
+                key,
+                magic: probe.magic(),
+                raw_bytes: probe.raw_bytes(),
+                compressed_bytes: probe.estimated_compressed_bytes(),
+                is_overwrite_or_delete: is_overwrite,
+            },
         );
     }
 
@@ -401,12 +386,14 @@ impl ShieldOutboxHook {
         let compressed = estimate_compressed_bytes(raw_bytes, slice);
         self.record(
             emitter,
-            dataset,
-            key,
-            &slice[..slice.len().min(16)],
-            raw_bytes,
-            compressed,
-            is_overwrite,
+            OutboxRecordRequest {
+                dataset,
+                key,
+                magic: &slice[..slice.len().min(16)],
+                raw_bytes,
+                compressed_bytes: compressed,
+                is_overwrite_or_delete: is_overwrite,
+            },
         );
     }
 
@@ -421,39 +408,41 @@ impl ShieldOutboxHook {
             .record_delete(&principal, &bucket, key, now_ms);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record(
-        &self,
-        emitter: &S3OutboxEmitter,
-        dataset: DatasetId,
-        key: &str,
-        magic: &[u8],
-        raw_bytes: u64,
-        compressed_bytes: u64,
-        is_overwrite_or_delete: bool,
-    ) {
-        let bucket = emitter.bucket_name(dataset);
-        let principal = self.writers.take_or_fallback(&bucket, key);
+    fn record(&self, emitter: &S3OutboxEmitter, req: OutboxRecordRequest<'_>) {
+        let bucket = emitter.bucket_name(req.dataset);
+        let principal = self.writers.take_or_fallback(&bucket, req.key);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        if let Some(alert) = self.detector.record_write(
-            &principal,
-            &bucket,
-            key,
-            magic,
-            raw_bytes,
-            compressed_bytes,
-            is_overwrite_or_delete,
-            now_ms,
-        ) {
+        if let Some(alert) = self
+            .detector
+            .record_write(contracts::shield::WriteObservation {
+                principal: &principal,
+                bucket: &bucket,
+                key: req.key,
+                magic: req.magic,
+                raw_bytes: req.raw_bytes,
+                compressed_bytes: req.compressed_bytes,
+                is_overwrite_or_delete: req.is_overwrite_or_delete,
+                now_ms,
+            })
+        {
             let event_id = emitter.next_shield_event_id(alert.detected_at_ms);
             if let Ok(event) = alert.to_cloud_event(event_id, "gamja/gw-s3") {
                 emitter.try_emit_cloud_event(event);
             }
         }
     }
+}
+
+struct OutboxRecordRequest<'a> {
+    dataset: DatasetId,
+    key: &'a str,
+    magic: &'a [u8],
+    raw_bytes: u64,
+    compressed_bytes: u64,
+    is_overwrite_or_delete: bool,
 }
 
 #[cfg(test)]

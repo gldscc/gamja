@@ -279,16 +279,16 @@ fn agent_shield_boundaries_create_exclusion_exemptions_and_delete_locked_chain()
         for i in 0..8u64 {
             assert!(
                 node.shield_detector()
-                    .record_write(
-                        "svc:restic-agent",
-                        "finance",
-                        &format!("docs/exempt-{i}.csv.locked"),
-                        b"\xaa\xbb\xcc\xdd",
-                        32 * 1024,
-                        32 * 1024,
-                        true,
-                        1_700_000_000 + i,
-                    )
+                    .record_write(contracts::shield::WriteObservation {
+                        principal: "svc:restic-agent",
+                        bucket: "finance",
+                        key: &format!("docs/exempt-{i}.csv.locked"),
+                        magic: b"\xaa\xbb\xcc\xdd",
+                        raw_bytes: 32 * 1024,
+                        compressed_bytes: 32 * 1024,
+                        is_overwrite_or_delete: true,
+                        now_ms: 1_700_000_000 + i,
+                    })
                     .is_none()
             );
         }

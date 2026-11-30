@@ -338,16 +338,16 @@ fn end_to_end_shield_detection_worm_seal_and_lossless_pool_restore() {
             )
             .unwrap();
         if alert.is_none() {
-            alert = detector.record_write(
-                "user:attacker",
-                "docs",
+            alert = detector.record_write(contracts::shield::WriteObservation {
+                principal: "user:attacker",
+                bucket: "docs",
                 key,
-                &encrypted[..4],
-                encrypted.len() as u64,
-                encrypted.len() as u64,
-                true,
-                2_000_000 + idx as u64 * 5,
-            );
+                magic: &encrypted[..4],
+                raw_bytes: encrypted.len() as u64,
+                compressed_bytes: encrypted.len() as u64,
+                is_overwrite_or_delete: true,
+                now_ms: 2_000_000 + idx as u64 * 5,
+            });
         }
     }
     let alert = alert.expect("encrypted overwrite burst must trigger ransomware alert");
@@ -440,16 +440,16 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
         let encrypted = pseudo_random_bytes(64 * 1024, 10 + i);
         assert!(
             detector
-                .record_write(
-                    "user:backup-agent",
-                    "finance",
-                    &format!("restic/data/{i:02x}/chunk-{i}.bin"),
-                    &encrypted[..4],
-                    encrypted.len() as u64,
-                    encrypted.len() as u64,
-                    false,
-                    1_000_000 + i,
-                )
+                .record_write(contracts::shield::WriteObservation {
+                    principal: "user:backup-agent",
+                    bucket: "finance",
+                    key: &format!("restic/data/{i:02x}/chunk-{i}.bin"),
+                    magic: &encrypted[..4],
+                    raw_bytes: encrypted.len() as u64,
+                    compressed_bytes: encrypted.len() as u64,
+                    is_overwrite_or_delete: false,
+                    now_ms: 1_000_000 + i,
+                })
                 .is_none()
         );
     }
@@ -458,16 +458,16 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
     for (i, (key, body)) in clean_files.iter().enumerate() {
         assert!(
             detector
-                .record_write(
-                    "user:editor",
-                    "finance",
+                .record_write(contracts::shield::WriteObservation {
+                    principal: "user:editor",
+                    bucket: "finance",
                     key,
-                    &body[..4],
-                    64 * 1024,
-                    8 * 1024,
-                    true,
-                    1_010_000 + i as u64,
-                )
+                    magic: &body[..4],
+                    raw_bytes: 64 * 1024,
+                    compressed_bytes: 8 * 1024,
+                    is_overwrite_or_delete: true,
+                    now_ms: 1_010_000 + i as u64,
+                })
                 .is_none()
         );
     }
@@ -476,30 +476,30 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
     for i in 0..10u64 {
         assert!(
             detector
-                .record_write(
-                    "svc:restic-backup",
-                    "finance",
-                    &format!("vault/item-{i}.locked"),
-                    b"\xab\xcd\xef\x01",
-                    64 * 1024,
-                    64 * 1024,
-                    true,
-                    1_020_000 + i,
-                )
+                .record_write(contracts::shield::WriteObservation {
+                    principal: "svc:restic-backup",
+                    bucket: "finance",
+                    key: &format!("vault/item-{i}.locked"),
+                    magic: b"\xab\xcd\xef\x01",
+                    raw_bytes: 64 * 1024,
+                    compressed_bytes: 64 * 1024,
+                    is_overwrite_or_delete: true,
+                    now_ms: 1_020_000 + i,
+                })
                 .is_none()
         );
         assert!(
             detector
-                .record_write(
-                    "user:anyone",
-                    "cold-archives",
-                    &format!("snap-{i}.locked"),
-                    b"\xab\xcd\xef\x01",
-                    64 * 1024,
-                    64 * 1024,
-                    true,
-                    1_020_100 + i,
-                )
+                .record_write(contracts::shield::WriteObservation {
+                    principal: "user:anyone",
+                    bucket: "cold-archives",
+                    key: &format!("snap-{i}.locked"),
+                    magic: b"\xab\xcd\xef\x01",
+                    raw_bytes: 64 * 1024,
+                    compressed_bytes: 64 * 1024,
+                    is_overwrite_or_delete: true,
+                    now_ms: 1_020_100 + i,
+                })
                 .is_none()
         );
     }
@@ -525,16 +525,16 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
             )
             .unwrap();
         if alert.is_none() {
-            alert = detector.record_write(
-                "user:mallory",
-                "finance",
-                &locked_key,
-                &encrypted[..4],
-                encrypted.len() as u64,
-                encrypted.len() as u64,
-                false,
-                2_000_100 + idx as u64,
-            );
+            alert = detector.record_write(contracts::shield::WriteObservation {
+                principal: "user:mallory",
+                bucket: "finance",
+                key: &locked_key,
+                magic: &encrypted[..4],
+                raw_bytes: encrypted.len() as u64,
+                compressed_bytes: encrypted.len() as u64,
+                is_overwrite_or_delete: false,
+                now_ms: 2_000_100 + idx as u64,
+            });
         }
     }
 

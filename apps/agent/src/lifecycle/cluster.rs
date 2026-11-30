@@ -73,18 +73,29 @@ pub struct ReplicationCluster {
     pub(super) orphan_gc_lock: Mutex<()>,
 }
 
+pub struct ReplicationOpenParams<'a> {
+    pub node_id: &'a str,
+    pub rack: &'a str,
+    pub config: &'a ReplicationConfig,
+    pub ec: &'a EcSettings,
+    pub owner: &'a Owner,
+    pub tls: Option<(&'a [u8], &'a [u8], &'a [u8])>,
+    pub bearer: Option<&'a str>,
+    pub heartbeat_wake: ShutdownSignal,
+}
+
 impl ReplicationCluster {
-    #[allow(clippy::too_many_arguments)]
-    pub fn open(
-        node_id: &str,
-        rack: &str,
-        config: &ReplicationConfig,
-        ec: &EcSettings,
-        owner: &Owner,
-        tls: Option<(&[u8], &[u8], &[u8])>,
-        bearer: Option<&str>,
-        heartbeat_wake: ShutdownSignal,
-    ) -> Result<Arc<Self>> {
+    pub fn open(params: ReplicationOpenParams<'_>) -> Result<Arc<Self>> {
+        let ReplicationOpenParams {
+            node_id,
+            rack,
+            config,
+            ec,
+            owner,
+            tls,
+            bearer,
+            heartbeat_wake,
+        } = params;
         let runtime = owner.runtime().clone();
         let store = owner.raw_store();
         let pool_id_hex = encode_hex(&owner.id());

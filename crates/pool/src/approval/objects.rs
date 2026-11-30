@@ -122,12 +122,14 @@ impl SharedObjects {
             Err(error) => return Err(error),
         };
         self.runtime.bound.pool.objects.put_object_committing(
-            dataset,
-            key,
+            storage::ObjectCommitParams {
+                dataset,
+                key,
+                condition,
+                metadata,
+                current: current.as_ref(),
+            },
             input,
-            condition,
-            metadata,
-            current.as_ref(),
             |namespace, request, receipt| {
                 let footprint = self.runtime.object_footprint(dataset, key)?;
                 let _barrier = self.runtime.enter_barrier(footprint)?;
