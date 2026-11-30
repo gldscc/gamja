@@ -1,7 +1,8 @@
 use std::{sync::Arc, time::Instant};
 
 use super::{
-    Inner, Permit, PublishedView, SnapshotPin, Store, delta_overlay::OverlaySnapshot, fenced,
+    Inner, Permit, PublishedView, READ_VIEW_SHARDS, SnapshotPin, Store, current_view_shard,
+    delta_overlay::OverlaySnapshot, fenced, lock_error,
 };
 use crate::{
     Address, Error, PAGE_BYTES, Result,
@@ -76,8 +77,8 @@ impl Store {
     }
 
     /// Atomically load the published `(PublishedView, Arc<OverlaySnapshot>)` pair via wait-free
-    /// `ArcSwap` loads and record the pinned generation in `admission.active_views`. Because
-    /// publishers commit `published.store(new)` strictly before clearing `delta_overlay`, any
+    /// `ArcSwap` loads and record the pinned generation in the caller's `ReadViewRegistry` shard.
+    /// Because publishers commit `published.store(new)` strictly before clearing `delta_overlay`, any
     /// consistent `(overlay1, published, overlay2)` observation with `Arc::ptr_eq(&overlay1, &overlay2)`
     /// is linearizable and never misses flushed entries.
     #[allow(clippy::type_complexity)]
@@ -96,18 +97,20 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        let mut admission = self.inner.lock_admission()?;
-        if self.is_fenced() {
-            return Err(fenced());
+        if self.inner.admission.is_poisoned() {
+            self.inner
+                .fenced
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(lock_error());
         }
-        if admission.is_closed() {
-            return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
-        }
-        if admission.views >= self.limits().max_read_views {
-            return Err(Error::ResourceExhausted(
-                "raw read-view limit reached".to_owned(),
-            ));
-        }
+        let mut slot =
+            self.inner
+                .read_views
+                .acquire_slot(&self.inner, self.limits().max_read_views, false)?;
+        let shard_idx = current_view_shard();
+        let mut shard = self.inner.read_views.lock_shard(shard_idx);
+        // Load `(overlay, published, overlay)` and insert `SnapshotPin` under the shard lock so
+        // `min_active_reader_gen()` in `reclaim_eligible_segments` can never miss an admitted view.
         let (reader, filter, overlay) = loop {
             let overlay_before = self.inner.delta_overlay.snapshot();
             let published = self.inner.published.load();
@@ -122,8 +125,9 @@ impl Store {
         if overlay.is_empty() && skip_if_generation == Some(reader.generation()) {
             return Ok(None);
         }
-        let (view_id, pin) = admission.admit_view(reader.generation(), Instant::now());
-        drop(admission);
+        let (view_id, pin) = shard.insert(shard_idx, reader.generation(), Instant::now());
+        slot.disarm();
+        drop(shard);
         Ok(Some((
             reader,
             filter,
@@ -318,14 +322,17 @@ impl Snapshot {
 
     pub(super) fn from_reader(inner: Arc<Inner>, reader: SnapshotReader) -> Result<Self> {
         let memory = inner.reserve(VIEW_BYTES, Class::General)?;
-        let mut admission = inner.lock_admission()?;
-        if admission.views >= inner.budget.limits().max_read_views {
-            return Err(Error::ResourceExhausted(
-                "raw read-view limit reached".into(),
-            ));
-        }
-        let (view_id, pin) = admission.admit_view(reader.generation(), Instant::now());
-        drop(admission);
+        let mut slot =
+            inner
+                .read_views
+                .acquire_slot(&inner, inner.budget.limits().max_read_views, true)?;
+        let shard_idx = current_view_shard();
+        let (view_id, pin) =
+            inner
+                .read_views
+                .insert_in_shard(shard_idx, reader.generation(), Instant::now());
+        slot.disarm();
+        drop(slot);
         let overlay = inner.delta_overlay.snapshot();
         Ok(Self {
             tree: Tree::new(reader.root()),
@@ -338,21 +345,30 @@ impl Snapshot {
             inner,
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn view_id(&self) -> Option<u64> {
+        self._permit.view_id()
+    }
+
+    fn shard_idx(&self) -> usize {
+        self._permit
+            .view_id()
+            .map_or(0, |id| (id as usize) & (READ_VIEW_SHARDS - 1))
+    }
+
     /// Fork this exact protected root, including during an owner drain. Never admits a newer root.
     pub fn try_clone(&self) -> Result<Self> {
         self.check_pin()?;
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
         let _epoch = self.enter_read_epoch()?;
-        let mut admission = self.inner.lock_admission()?;
-        // Re-check under admission lock so a concurrent revocation cannot be bypassed by cloning.
-        self.check_pin()?;
-        if admission.views >= self.inner.budget.limits().max_read_views {
-            return Err(Error::ResourceExhausted(
-                "raw read-view limit reached".into(),
-            ));
-        }
-        let (view_id, pin) = admission.admit_view(self.reader.generation(), self.pin.created);
-        drop(admission);
+        let (view_id, pin) = self.inner.read_views.admit_clone_in_shard(
+            self.shard_idx(),
+            self.inner.budget.limits().max_read_views,
+            self.reader.generation(),
+            self.pin.created,
+            &self.pin,
+        )?;
         drop(_epoch);
         Ok(Self {
             reader: self.reader.clone(),

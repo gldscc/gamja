@@ -20,13 +20,21 @@ fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -
     let snap1 = store.snapshot()?;
     let snap2 = snap1.try_clone()?;
     {
-        let mut admission = store.inner.admission.lock().unwrap();
-        assert_eq!(admission.active_views.len(), 2);
-        let oldest_id = *admission.active_views.keys().next().unwrap();
+        let total_views: usize = store
+            .inner
+            .read_views
+            .shards
+            .iter()
+            .map(|s| s.lock().views.len())
+            .sum();
+        assert_eq!(total_views, 2);
+        let oldest_id = snap1.view_id().unwrap();
+        let shard_idx = (oldest_id as usize) & (READ_VIEW_SHARDS - 1);
+        let mut shard = store.inner.read_views.lock_shard(shard_idx);
         if let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(7)) {
-            let pinned_gen = admission.active_views[&oldest_id].generation;
-            admission
-                .active_views
+            let pinned_gen = shard.views[&oldest_id].generation;
+            shard
+                .views
                 .insert(oldest_id, Arc::new(SnapshotPin::new(pinned_gen, backdated)));
         }
     }
@@ -548,5 +556,120 @@ fn prefix_filter_zero_false_negatives_and_zero_page_read_empty_lookups() -> Resu
     );
     assert_eq!(crate::device::read_syscalls(), reads_before);
     assert_eq!(reopened.inner.cache.page_reads(), cache_before);
+    Ok(())
+}
+
+#[test]
+fn sharded_read_view_registry_contention_limits_and_drain_wakeup() -> Result<()> {
+    assert_eq!(READ_VIEW_SHARDS, 16);
+    assert_eq!(
+        std::mem::align_of::<model::CachePadded<parking_lot::Mutex<ReadViewShard>>>(),
+        model::CACHE_LINE_ALIGN
+    );
+    assert_eq!(
+        std::mem::align_of::<model::CachePadded<AtomicUsize>>(),
+        model::CACHE_LINE_ALIGN
+    );
+
+    // 1. High-contention multi-threaded snapshot open/clone/drop with max_read_views enforcement.
+    let dir = tempfile::tempdir()?;
+    let mut limits = Limits::for_memory_budget(4 * 1024 * 1024)?;
+    limits.max_read_views = 8;
+    let store = Store::new(
+        Group::create_image(dir.path().join("sharded-views.img"), 32 << 20)?,
+        limits,
+    )?;
+    store.transaction(|tx| tx.put(b"k1", b"v1"))?;
+    let gen_v1 = store.generation()?;
+
+    let threads = 16usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let store = store.clone();
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..100 {
+                match store.snapshot() {
+                    Ok(snap) => {
+                        assert!(snap.generation() >= gen_v1);
+                        if let Ok(cloned) = snap.try_clone() {
+                            assert_eq!(cloned.generation(), snap.generation());
+                        }
+                    }
+                    Err(Error::ResourceExhausted(_)) => {
+                        // Bounded `max_read_views = 8` contention is expected under 16 threads.
+                    }
+                    Err(other) => panic!("unexpected snapshot error: {other:?}"),
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(store.activity().read_views, 0);
+    assert_eq!(store.min_active_reader_gen(), None);
+
+    // Hold max_read_views exactly, verify 9th fails, and verify drop frees a slot.
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(store.snapshot()?);
+    }
+    assert_eq!(store.activity().read_views, 8);
+    assert_eq!(store.min_active_reader_gen(), Some(gen_v1));
+    assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+    drop(held.pop());
+    assert_eq!(store.activity().read_views, 7);
+    let replacement = store.snapshot()?;
+    assert_eq!(store.activity().read_views, 8);
+    drop(replacement);
+    drop(held);
+    assert_eq!(store.activity().read_views, 0);
+    assert_eq!(store.min_active_reader_gen(), None);
+
+    // 2. Concurrent drain wakeup regression: drain waits on last active view drop across shards
+    //    even without holding Admission on normal reads, and wakes immediately once views drop.
+    for round in 0..8usize {
+        let drain_store = Store::new(
+            Group::create_image(dir.path().join(format!("drain-{round}.img")), 16 << 20)?,
+            Limits::for_memory_budget(4 * 1024 * 1024)?,
+        )?;
+        drain_store.transaction(|tx| tx.put(b"k", b"v"))?;
+
+        let mut snaps = Vec::new();
+        for _ in 0..4 {
+            let s = drain_store.clone();
+            snaps.push(thread::spawn(move || s.snapshot().unwrap()).join().unwrap());
+        }
+        assert_eq!(drain_store.activity().read_views, 4);
+
+        let gate = Arc::new(Barrier::new(2));
+        let drain_handle = {
+            let drain_store = drain_store.clone();
+            let gate = gate.clone();
+            thread::spawn(move || {
+                gate.wait();
+                drain_store.drain(Duration::from_secs(5))
+            })
+        };
+        gate.wait();
+        while !drain_store.is_draining() {
+            thread::yield_now();
+        }
+        for snap in snaps {
+            thread::spawn(move || drop(snap)).join().unwrap();
+        }
+        let drained_gen = drain_handle.join().unwrap()?;
+        assert!(drained_gen >= 1);
+        assert!(drain_store.is_draining());
+        assert_eq!(drain_store.activity().read_views, 0);
+        assert!(matches!(
+            drain_store.snapshot(),
+            Err(Error::ResourceExhausted(_))
+        ));
+    }
+
     Ok(())
 }
