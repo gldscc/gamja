@@ -1,18 +1,17 @@
 //! Client-side persistent multiplexed `GJRPC01` TCP / TCP mTLS connection.
 
-use super::{READER_BACKPRESSURE_TIMEOUT, read_frame, run_writer};
+mod io;
+mod stream;
+
+use super::run_writer;
 use crate::rpc::{
     RpcResponse,
-    frame::{DEFAULT_WINDOW_BYTES, FLAG_ERROR, FLAG_FIN, FrameHeader, QosTier, STREAM_CHUNK_BYTES},
-    protocol::{
-        FrameParts, InlineRequest, ResponseOpen, alloc_stream_id, emit_inline_request,
-        forward_response_frame, next_upload_first_frame, open_response_stream,
-    },
+    frame::{DEFAULT_WINDOW_BYTES, FrameHeader, QosTier},
+    protocol::FrameParts,
     qos::{CreditGate, QosScheduler},
 };
-use bytes::{Bytes, BytesMut};
-use model::{Error, MutexExt, Result};
-use rustls::pki_types::ServerName;
+use bytes::Bytes;
+use model::{MutexExt, Result};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -24,10 +23,8 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
     sync::mpsc,
 };
-use tokio_rustls::TlsConnector;
 
 const ISOLATED_NONE: u8 = 0;
 const ISOLATED_BACKPRESSURE: u8 = 1;
@@ -49,53 +46,6 @@ struct TcpMuxInner {
     closed: AtomicBool,
 }
 
-/// RAII guard removing `stream_id` from `in_flight` across normal returns, early drops, and panics.
-struct InFlightGuard {
-    stream_id: u32,
-    inner: Arc<TcpMuxInner>,
-}
-
-impl InFlightGuard {
-    fn new(stream_id: u32, inner: Arc<TcpMuxInner>) -> Self {
-        Self { stream_id, inner }
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.inner
-            .in_flight
-            .lock_or_recover()
-            .remove(&self.stream_id);
-    }
-}
-
-/// RAII wrapper aborting a spawned `tokio::task::JoinHandle` on drop.
-struct AbortOnDropHandle<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDropHandle<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-fn fail_all_in_flight(inner: &TcpMuxInner, reason: &str) {
-    inner.closed.store(true, Ordering::Release);
-    inner.sched.close();
-    let drained: Vec<_> = {
-        let mut map = inner.in_flight.lock_or_recover();
-        map.drain().map(|(_, entry)| entry).collect()
-    };
-    for entry in drained {
-        entry
-            .isolated
-            .store(ISOLATED_WRITER_CLOSED, Ordering::Release);
-        let _ = entry
-            .tx
-            .try_send(Err(Error::OutcomeUnknown(reason.to_owned())));
-    }
-}
-
 /// Client-side persistent multiplexed `GJRPC01` TCP (or TCP mTLS) connection.
 pub(crate) struct TcpMuxClient {
     inner: Arc<TcpMuxInner>,
@@ -108,31 +58,9 @@ impl TcpMuxClient {
         tls: Option<Arc<rustls::ClientConfig>>,
         timeout: Duration,
     ) -> Result<Arc<Self>> {
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| Error::OutcomeUnknown("RPC TCP connect timed out".into()))?
-            .map_err(|_| Error::OutcomeUnknown("RPC TCP connect failed".into()))?;
-        let _ = tcp.set_nodelay(true);
-
+        let tcp = io::connect_tcp(addr, timeout).await?;
         if let Some(tls_cfg) = tls {
-            let server_name: ServerName<'static> =
-                if let Ok(ip) = server_name.parse::<std::net::IpAddr>() {
-                    ServerName::IpAddress(ip.into())
-                } else {
-                    ServerName::try_from(server_name.to_owned())
-                        .map_err(|_| Error::InvalidArgument("invalid RPC TLS server name"))?
-                };
-            let connector = TlsConnector::from(tls_cfg);
-            let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
-                .await
-                .map_err(|_| Error::OutcomeUnknown("RPC TCP mTLS handshake timed out".into()))?
-                .map_err(|err| {
-                    if err.get_ref().is_some_and(|e| e.is::<rustls::Error>()) {
-                        Error::Unauthorized
-                    } else {
-                        Error::OutcomeUnknown("RPC TCP mTLS handshake failed".into())
-                    }
-                })?;
+            let tls_stream = io::connect_tls(tcp, server_name, tls_cfg, timeout).await?;
             Ok(Self::spawn_parts(tls_stream, timeout))
         } else {
             Ok(Self::spawn_parts(tcp, timeout))
@@ -143,7 +71,7 @@ impl TcpMuxClient {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut reader, writer) = tokio::io::split(stream);
+        let (reader, writer) = tokio::io::split(stream);
         let sched = Arc::new(QosScheduler::<FrameParts>::new());
         let credit_gate = Arc::new(CreditGate::new(DEFAULT_WINDOW_BYTES, None));
         let inner = Arc::new(TcpMuxInner {
@@ -158,51 +86,12 @@ impl TcpMuxClient {
         let writer_timeout = timeout.max(Duration::from_secs(30));
         tokio::spawn(async move {
             run_writer(writer, sched, credit_gate, writer_timeout).await;
-            fail_all_in_flight(&w_inner, "GJRPC01 TCP mux writer terminated");
+            io::fail_all_in_flight(&w_inner, "GJRPC01 TCP mux writer terminated");
         });
 
         let r_inner = inner.clone();
         let idle_timeout = timeout.max(Duration::from_secs(30));
-        tokio::spawn(async move {
-            let mut read_buf = BytesMut::new();
-            loop {
-                if r_inner.closed.load(Ordering::Acquire) {
-                    break;
-                }
-                let frame = tokio::select! {
-                    _ = r_inner.sched.closed() => break,
-                    res = read_frame(&mut reader, &mut read_buf, idle_timeout) => res,
-                };
-                match frame {
-                    Ok((hdr, payload)) => {
-                        if hdr.credit_window > 0 {
-                            r_inner.credit_gate.grant_send_credit(hdr.credit_window);
-                        }
-                        if hdr.is_credit() {
-                            continue;
-                        }
-                        let is_fin = hdr.is_fin();
-                        let stream_id = hdr.stream_id;
-                        let entry = {
-                            let mut map = r_inner.in_flight.lock_or_recover();
-                            if is_fin {
-                                map.remove(&stream_id)
-                            } else {
-                                map.get(&stream_id).cloned()
-                            }
-                        };
-                        if let Some(entry) = entry {
-                            deliver_client_frame(&r_inner, stream_id, is_fin, entry, hdr, payload)
-                                .await;
-                        }
-                    }
-                    Err(err) => {
-                        fail_all_in_flight(&r_inner, &err.to_string());
-                        break;
-                    }
-                }
-            }
-        });
+        tokio::spawn(io::run_reader(reader, r_inner, idle_timeout));
 
         Arc::new(Self { inner })
     }
@@ -225,273 +114,28 @@ impl TcpMuxClient {
         inline_body: Option<Bytes>,
         timeout: Duration,
     ) -> Result<RpcResponse> {
-        let stream_id = alloc_stream_id(&self.inner.next_stream_id);
-        let (resp_tx, mut resp_rx) = mpsc::channel(8);
-        let isolated = Arc::new(AtomicU8::new(ISOLATED_NONE));
-        {
-            let mut map = self.inner.in_flight.lock_or_recover();
-            if self.is_closed() {
-                return Err(Error::OutcomeUnknown(
-                    "RPC TCP mux connection closed".into(),
-                ));
-            }
-            map.insert(
-                stream_id,
-                InFlightEntry {
-                    tx: resp_tx,
-                    isolated: isolated.clone(),
-                },
-            );
-        }
-        let guard = InFlightGuard::new(stream_id, self.inner.clone());
-
-        let upload_guard = self
-            .send_request(stream_id, opcode, qos, head_bytes, upload_rx, inline_body)
-            .await?;
-
-        let first = tokio::time::timeout(timeout, resp_rx.recv())
-            .await
-            .map_err(|_| Error::OutcomeUnknown("GJRPC01 response timed out".into()))?
-            .ok_or_else(|| {
-                if isolated.load(Ordering::Acquire) == ISOLATED_BACKPRESSURE {
-                    Error::ResourceExhausted("GJRPC01 stream consumer backpressure exceeded".into())
-                } else {
-                    Error::OutcomeUnknown("GJRPC01 stream closed before reply".into())
-                }
-            })??;
-
-        let (hdr, payload) = first;
-        match open_response_stream(hdr, payload, stream_id)? {
-            ResponseOpen::Buffered(resp) => Ok(resp),
-            ResponseOpen::Streaming { tx, response } => {
-                let inner = self.inner.clone();
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    let _upload_guard = upload_guard;
-                    loop {
-                        let next = tokio::select! {
-                            _ = tx.closed() => return,
-                            res = tokio::time::timeout(timeout, resp_rx.recv()) => res,
-                        };
-                        match next {
-                            Ok(Some(Ok((frame_hdr, data)))) => {
-                                let done = forward_response_frame(
-                                    &tx,
-                                    &frame_hdr,
-                                    data,
-                                    stream_id,
-                                    "mismatched GJRPC01 TCP response frame",
-                                )
-                                .await;
-                                let _ = inner.sched.push(
-                                    QosTier::P0,
-                                    FrameParts::empty(FrameHeader::credit(
-                                        inner.credit_gate.window_units(),
-                                    )),
-                                );
-                                if done {
-                                    return;
-                                }
-                            }
-                            Ok(Some(Err(err))) => {
-                                send_terminal_error(&tx, err, timeout).await;
-                                return;
-                            }
-                            Ok(None) => {
-                                let err = match isolated.load(Ordering::Acquire) {
-                                    ISOLATED_BACKPRESSURE => Error::ResourceExhausted(
-                                        "GJRPC01 stream consumer backpressure exceeded".into(),
-                                    ),
-                                    ISOLATED_WRITER_CLOSED => Error::OutcomeUnknown(
-                                        "GJRPC01 TCP mux writer terminated".into(),
-                                    ),
-                                    _ => Error::OutcomeUnknown(
-                                        "GJRPC01 TCP stream ended without FIN".into(),
-                                    ),
-                                };
-                                send_terminal_error(&tx, err, timeout).await;
-                                return;
-                            }
-                            Err(_) => {
-                                send_terminal_error(
-                                    &tx,
-                                    Error::OutcomeUnknown(
-                                        "GJRPC01 TCP response stream timed out".into(),
-                                    ),
-                                    timeout,
-                                )
-                                .await;
-                                return;
-                            }
-                        }
-                    }
-                });
-                Ok(response)
-            }
-        }
-    }
-
-    async fn send_request(
-        &self,
-        stream_id: u32,
-        opcode: u8,
-        qos: QosTier,
-        head_bytes: Bytes,
-        upload_rx: Option<mpsc::Receiver<Result<Bytes>>>,
-        inline_body: Option<Bytes>,
-    ) -> Result<Option<AbortOnDropHandle<()>>> {
-        if let Some(mut rx) = upload_rx {
-            let (first_parts, overflow, eof) = next_upload_first_frame(
-                qos,
-                opcode,
-                stream_id,
-                self.inner.credit_gate.window_units(),
-                head_bytes,
-                &mut rx,
-            )
-            .await?;
-            self.inner.sched.push(qos, first_parts)?;
-            if !eof {
-                let inner = self.inner.clone();
-                let handle = tokio::spawn(async move {
-                    if let Some(chunk) = overflow
-                        && !push_upload_chunk(&inner, qos, opcode, stream_id, chunk)
-                    {
-                        return;
-                    }
-                    while let Some(item) = rx.recv().await {
-                        let Ok(chunk) = item else {
-                            if let Ok(fin_err) = FrameHeader::new(
-                                qos,
-                                FLAG_FIN | FLAG_ERROR,
-                                opcode,
-                                stream_id,
-                                0,
-                                inner.credit_gate.window_units(),
-                            ) {
-                                let _ = inner.sched.push(qos, FrameParts::empty(fin_err));
-                            }
-                            return;
-                        };
-                        if !push_upload_chunk(&inner, qos, opcode, stream_id, chunk) {
-                            return;
-                        }
-                    }
-                    if let Ok(fin) = FrameHeader::new(
-                        qos,
-                        FLAG_FIN,
-                        opcode,
-                        stream_id,
-                        0,
-                        inner.credit_gate.window_units(),
-                    ) {
-                        let _ = inner.sched.push(qos, FrameParts::empty(fin));
-                    }
-                });
-                return Ok(Some(AbortOnDropHandle(handle)));
-            }
-            return Ok(None);
-        }
-
-        let body = inline_body.unwrap_or_default();
-        let mut sched = &*self.inner.sched;
-        emit_inline_request(
-            &mut sched,
-            InlineRequest {
-                qos,
-                opcode,
-                stream_id,
-                head_bytes,
-                body,
-            },
-            || self.inner.credit_gate.window_units(),
-        )
-        .await?;
-        Ok(None)
-    }
-}
-
-fn push_upload_chunk(
-    inner: &TcpMuxInner,
-    qos: QosTier,
-    opcode: u8,
-    stream_id: u32,
-    chunk: Bytes,
-) -> bool {
-    let mut offset = 0usize;
-    let total = chunk.len();
-    while offset < total {
-        let end = (offset + STREAM_CHUNK_BYTES).min(total);
-        let Ok(hdr) = FrameHeader::new(
-            qos,
-            0,
+        stream::execute(
+            &self.inner,
             opcode,
-            stream_id,
-            (end - offset) as u32,
-            inner.credit_gate.window_units(),
-        ) else {
-            return false;
-        };
-        if inner
-            .sched
-            .push(qos, FrameParts::single(hdr, chunk.slice(offset..end)))
-            .is_err()
-        {
-            return false;
-        }
-        offset = end;
+            qos,
+            head_bytes,
+            upload_rx,
+            inline_body,
+            timeout,
+        )
+        .await
     }
-    true
-}
-
-async fn deliver_client_frame(
-    inner: &TcpMuxInner,
-    stream_id: u32,
-    is_fin: bool,
-    entry: InFlightEntry,
-    hdr: FrameHeader,
-    payload: Bytes,
-) {
-    match entry.tx.try_send(Ok((hdr, payload))) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            if !is_fin {
-                inner.in_flight.lock_or_recover().remove(&stream_id);
-            }
-        }
-        Err(mpsc::error::TrySendError::Full(item)) => {
-            let sent = tokio::time::timeout(READER_BACKPRESSURE_TIMEOUT, entry.tx.send(item)).await;
-            match sent {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    if !is_fin {
-                        inner.in_flight.lock_or_recover().remove(&stream_id);
-                    }
-                }
-                Err(_) => {
-                    entry
-                        .isolated
-                        .store(ISOLATED_BACKPRESSURE, Ordering::Release);
-                    if !is_fin {
-                        inner.in_flight.lock_or_recover().remove(&stream_id);
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn send_terminal_error(tx: &mpsc::Sender<Result<Bytes>>, err: Error, timeout: Duration) {
-    let _ = tokio::select! {
-        _ = tx.closed() => Ok(()),
-        res = tokio::time::timeout(timeout, tx.send(Err(err))) => res.unwrap_or(Ok(())),
-    };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::frame::{FLAG_RESPONSE, RequestHead, ResponseHead, opcode};
+    use crate::rpc::{
+        frame::{FLAG_ERROR, FLAG_FIN, FLAG_RESPONSE, RequestHead, ResponseHead, opcode},
+        tcp_mux::read_frame,
+    };
+    use bytes::BytesMut;
+    use model::Error;
     use tokio::io::AsyncWriteExt;
 
     async fn write_wire_frame<W: AsyncWrite + Unpin>(

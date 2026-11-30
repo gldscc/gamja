@@ -17,6 +17,7 @@ pub mod controller;
 pub mod events;
 pub mod files;
 pub mod frames;
+pub mod iam_policy;
 mod local;
 pub mod object_meta;
 pub mod ops;
