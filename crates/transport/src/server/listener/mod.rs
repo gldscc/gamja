@@ -7,25 +7,20 @@ use super::{
     BlockServices, MultiplexServices, ObjectServices, ServerConfig, ServerState, auth, block,
 };
 use crate::{metrics::RpcMetrics, wire};
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     BlobPort, NamespacePort, ObjectService,
     block::{BlockOwner, ReadySectorPairing},
     replication::{QuorumReplica, ShardStore},
 };
 use model::{Error, Result};
-use std::{
-    io,
-    sync::{Arc, RwLock},
-    thread,
-    time::Duration,
-};
-use tls::{SharedQuicEndpoint, SharedTlsAcceptor};
+use std::{io, sync::Arc, thread, time::Duration};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub struct ServerHandle {
     address: std::net::SocketAddr,
-    tls: Option<SharedTlsAcceptor>,
-    quic: SharedQuicEndpoint,
+    tls: Option<Arc<ArcSwap<tokio_rustls::TlsAcceptor>>>,
+    quic: Arc<ArcSwapOption<quinn::Endpoint>>,
     request_timeout: Duration,
     allow_unauthenticated_client: bool,
     rpc_metrics: Arc<RpcMetrics>,
@@ -335,9 +330,9 @@ fn start_multiplex_internal_opts(
     let has_catalog = services.catalog.is_some();
     let keep_alive = services.wants_keep_alive();
     let rpc_metrics = RpcMetrics::new();
-    let shared_tls: Option<SharedTlsAcceptor> = tls.map(|t| Arc::new(RwLock::new(t)));
+    let shared_tls = tls.map(|t| Arc::new(ArcSwap::from_pointee(t)));
     let handle_tls = shared_tls.clone();
-    let shared_quic: SharedQuicEndpoint = Arc::new(RwLock::new(None));
+    let shared_quic = Arc::new(ArcSwapOption::empty());
     let handle_quic = shared_quic.clone();
     let handle_metrics = rpc_metrics.clone();
     let workers = Arc::new(Semaphore::new(config.max_workers));

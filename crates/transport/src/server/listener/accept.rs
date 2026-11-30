@@ -1,6 +1,7 @@
 use super::super::{ServerState, block};
-use super::tls::{SharedQuicEndpoint, SharedTlsAcceptor, accept_tls_connection};
+use super::tls::accept_tls_connection;
 use crate::rpc::{quic, tcp_mux};
+use arc_swap::{ArcSwap, ArcSwapOption};
 use model::Result;
 use std::{
     io,
@@ -16,8 +17,8 @@ pub(super) struct ServerLoopParams {
     pub(super) listener: TcpListener,
     pub(super) udp_socket: Option<UdpSocket>,
     pub(super) quic_tls: Option<Arc<rustls::ServerConfig>>,
-    pub(super) shared_tls: Option<SharedTlsAcceptor>,
-    pub(super) shared_quic: SharedQuicEndpoint,
+    pub(super) shared_tls: Option<Arc<ArcSwap<tokio_rustls::TlsAcceptor>>>,
+    pub(super) shared_quic: Arc<ArcSwapOption<quinn::Endpoint>>,
     pub(super) state: Arc<ServerState>,
     pub(super) stopped: oneshot::Receiver<()>,
     pub(super) shutdown_timeout: Duration,
@@ -83,9 +84,7 @@ pub(super) fn spawn_server_thread(
                     (Some(udp), Some(q_tls)) => {
                         match quic::bind_server_endpoint(udp, q_tls, state.config.request_timeout) {
                             Ok(ep) => {
-                                if let Ok(mut slot) = shared_quic.write() {
-                                    *slot = Some(ep.clone());
-                                }
+                                shared_quic.store(Some(Arc::new(ep.clone())));
                                 Some(ep)
                             }
                             Err(err) => {
@@ -163,9 +162,7 @@ pub(super) fn spawn_server_thread(
                             while tasks.try_join_next().is_some() {}
                             let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
                             let state = state.clone();
-                            let acceptor = shared_tls.as_ref().and_then(|slot| {
-                                slot.read().ok().map(|guard| guard.clone())
-                            });
+                            let acceptor = shared_tls.as_ref().map(|slot| (**slot.load()).clone());
                             tasks.spawn(async move {
                                 let _permit = permit;
                                 if let Some(tls) = acceptor {

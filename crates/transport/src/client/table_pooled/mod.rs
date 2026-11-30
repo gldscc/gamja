@@ -14,6 +14,7 @@ use crate::{
     server::TableSplitPort,
     wire::table::is_partition_moved_error,
 };
+use arc_swap::ArcSwap;
 use contracts::{
     controller::DiscoverRequest,
     table::{
@@ -28,21 +29,119 @@ use contracts::{
         VectorSearchPort,
     },
 };
-use model::{Error, Result};
+use model::{CachePadded, Error, MutexExt, Result};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
 };
 
 /// Default bounded LRU capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
+
+const TABLE_CACHE_SHARDS: usize = 16;
 
 /// Custom callback for refreshing a table's [`PartitionDirectorySnapshot`] on cache miss or
 /// `PartitionMoved` / `PartitionEpochMismatch`.
 pub type DirectoryFetcher = dyn Fn(TableId) -> Result<PartitionDirectorySnapshot> + Send + Sync;
 
 type CachedClientsByAddr = BTreeMap<SocketAddr, (u64, Arc<TableClient>)>;
+
+struct ShardedBoundedLru<V> {
+    total_capacity: usize,
+    shards: [CachePadded<Mutex<BoundedLru<TableId, V>>>; TABLE_CACHE_SHARDS],
+}
+
+impl<V> ShardedBoundedLru<V> {
+    fn new(total_capacity: usize) -> Self {
+        let total_capacity = total_capacity.max(1);
+        let shards = if total_capacity < TABLE_CACHE_SHARDS {
+            std::array::from_fn(|idx| {
+                let cap = if idx == 0 { total_capacity } else { 1 };
+                CachePadded::new(Mutex::new(BoundedLru::new(cap)))
+            })
+        } else {
+            let base = total_capacity / TABLE_CACHE_SHARDS;
+            let rem = total_capacity % TABLE_CACHE_SHARDS;
+            std::array::from_fn(|idx| {
+                let cap = base + usize::from(idx < rem);
+                CachePadded::new(Mutex::new(BoundedLru::new(cap)))
+            })
+        };
+        Self {
+            total_capacity,
+            shards,
+        }
+    }
+
+    #[inline]
+    fn active_shards(&self) -> usize {
+        if self.total_capacity < TABLE_CACHE_SHARDS {
+            1
+        } else {
+            TABLE_CACHE_SHARDS
+        }
+    }
+
+    #[inline]
+    fn shard_index(&self, table_id: TableId) -> usize {
+        if self.total_capacity < TABLE_CACHE_SHARDS {
+            0
+        } else {
+            (table_id.0 as usize) & (TABLE_CACHE_SHARDS - 1)
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.shards[..self.active_shards()]
+            .iter()
+            .map(|shard| shard.lock_or_recover().capacity())
+            .sum()
+    }
+
+    fn len(&self) -> usize {
+        self.shards[..self.active_shards()]
+            .iter()
+            .map(|shard| shard.lock_or_recover().len())
+            .sum()
+    }
+
+    fn get_cloned(&self, table_id: TableId) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.shards[self.shard_index(table_id)]
+            .lock_or_recover()
+            .get(&table_id)
+            .cloned()
+    }
+
+    fn insert(&self, table_id: TableId, value: V) {
+        self.shards[self.shard_index(table_id)]
+            .lock_or_recover()
+            .insert(table_id, value);
+    }
+
+    fn remove(&self, table_id: TableId) {
+        self.shards[self.shard_index(table_id)]
+            .lock_or_recover()
+            .remove(&table_id);
+    }
+}
+
+struct ClientCache {
+    map: ArcSwap<CachedClientsByAddr>,
+    write_lock: Mutex<()>,
+}
+
+impl ClientCache {
+    fn new() -> Self {
+        Self {
+            map: ArcSwap::from_pointee(BTreeMap::new()),
+            write_lock: Mutex::new(()),
+        }
+    }
+}
 
 fn is_partition_retryable_error(error: &Error) -> bool {
     if is_partition_moved_error(error) {
@@ -67,9 +166,9 @@ pub struct PooledTableClient {
     pool: AgentPool,
     controller: Option<ControllerClient>,
     directory_fetcher: Option<Arc<DirectoryFetcher>>,
-    directories: Arc<Mutex<BoundedLru<TableId, Arc<PartitionDirectorySnapshot>>>>,
-    schemas: Arc<Mutex<BoundedLru<TableId, Arc<TableSchema>>>>,
-    clients: Arc<RwLock<CachedClientsByAddr>>,
+    directories: Arc<ShardedBoundedLru<Arc<PartitionDirectorySnapshot>>>,
+    schemas: Arc<ShardedBoundedLru<Arc<TableSchema>>>,
+    clients: Arc<ClientCache>,
 }
 
 impl PooledTableClient {
@@ -87,16 +186,16 @@ impl PooledTableClient {
             pool,
             controller,
             directory_fetcher: None,
-            directories: Arc::new(Mutex::new(BoundedLru::new(cap))),
-            schemas: Arc::new(Mutex::new(BoundedLru::new(cap))),
-            clients: Arc::new(RwLock::new(BTreeMap::new())),
+            directories: Arc::new(ShardedBoundedLru::new(cap)),
+            schemas: Arc::new(ShardedBoundedLru::new(cap)),
+            clients: Arc::new(ClientCache::new()),
         }
     }
 
     pub fn with_cache_capacity(mut self, lru_capacity: usize) -> Self {
         let cap = lru_capacity.max(1);
-        self.directories = Arc::new(Mutex::new(BoundedLru::new(cap)));
-        self.schemas = Arc::new(Mutex::new(BoundedLru::new(cap)));
+        self.directories = Arc::new(ShardedBoundedLru::new(cap));
+        self.schemas = Arc::new(ShardedBoundedLru::new(cap));
         self
     }
 
@@ -111,64 +210,45 @@ impl PooledTableClient {
     }
 
     pub fn cache_capacity(&self) -> usize {
-        self.directories.lock().map_or(0, |guard| guard.capacity())
+        self.directories.capacity()
     }
 
     pub fn directory_cache_len(&self) -> usize {
-        self.directories.lock().map_or(0, |guard| guard.len())
+        self.directories.len()
     }
 
     pub fn schema_cache_len(&self) -> usize {
-        self.schemas.lock().map_or(0, |guard| guard.len())
+        self.schemas.len()
     }
 
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
-        self.directories
-            .lock()
-            .ok()
-            .and_then(|mut map| map.get(&table_id).cloned())
+        self.directories.get_cloned(table_id)
     }
 
     pub fn cached_schema(&self, table_id: TableId) -> Option<Arc<TableSchema>> {
-        self.schemas
-            .lock()
-            .ok()
-            .and_then(|mut map| map.get(&table_id).cloned())
+        self.schemas.get_cloned(table_id)
     }
 
     pub fn put_cached_directory(&self, directory: PartitionDirectorySnapshot) -> Result<()> {
         directory.validate()?;
-        let mut guard = self
-            .directories
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("directory cache lock poisoned".into()))?;
-        guard.insert(directory.table_id, Arc::new(directory));
+        self.directories
+            .insert(directory.table_id, Arc::new(directory));
         Ok(())
     }
 
     pub fn put_cached_schema(&self, schema: TableSchema) -> Result<()> {
         schema.validate()?;
-        let mut guard = self
-            .schemas
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("schema cache lock poisoned".into()))?;
-        guard.insert(schema.id, Arc::new(schema));
+        self.schemas.insert(schema.id, Arc::new(schema));
         Ok(())
     }
 
     pub fn invalidate_directory(&self, table_id: TableId) {
-        if let Ok(mut guard) = self.directories.lock() {
-            guard.remove(&table_id);
-        }
+        self.directories.remove(table_id);
     }
 
     pub fn invalidate_table(&self, table_id: TableId) {
-        if let Ok(mut guard) = self.directories.lock() {
-            guard.remove(&table_id);
-        }
-        if let Ok(mut guard) = self.schemas.lock() {
-            guard.remove(&table_id);
-        }
+        self.directories.remove(table_id);
+        self.schemas.remove(table_id);
     }
 
     /// Refresh ONLY `table_id`'s cached [`PartitionDirectorySnapshot`] on demand from the
@@ -196,11 +276,7 @@ impl PooledTableClient {
         };
         fresh.validate()?;
         let arc = Arc::new(fresh);
-        let mut guard = self
-            .directories
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("directory cache lock poisoned".into()))?;
-        guard.insert(table_id, arc.clone());
+        self.directories.insert(table_id, Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -223,9 +299,7 @@ impl PooledTableClient {
             self.primary_client()?.get_table_schema(table_id)?
         };
         let arc = Arc::new(fetched);
-        if let Ok(mut guard) = self.schemas.lock() {
-            guard.insert(table_id, arc.clone());
-        }
+        self.schemas.insert(table_id, Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -245,16 +319,22 @@ impl PooledTableClient {
 
     fn client_at(&self, addr: SocketAddr) -> Result<Arc<TableClient>> {
         let generation = self.pool.generation();
-        if let Ok(guard) = self.clients.read()
-            && let Some((cached_gen, client)) = guard.get(&addr)
+        if let Some((cached_gen, client)) = self.clients.map.load().get(&addr)
             && *cached_gen == generation
         {
-            return Ok(client.clone());
+            return Ok(Arc::clone(client));
         }
         let client = Arc::new(self.pool.table_client_at(addr)?);
-        if let Ok(mut guard) = self.clients.write() {
-            guard.insert(addr, (generation, client.clone()));
+        let _write = self.clients.write_lock.lock_or_recover();
+        let current = self.clients.map.load();
+        if let Some((cached_gen, existing)) = current.get(&addr)
+            && *cached_gen >= generation
+        {
+            return Ok(Arc::clone(existing));
         }
+        let mut next = (**current).clone();
+        next.insert(addr, (generation, Arc::clone(&client)));
+        self.clients.map.store(Arc::new(next));
         Ok(client)
     }
 
@@ -528,5 +608,77 @@ impl TableSplitPort for PooledTableClient {
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
         self.invalidate_table(table_id);
         self.primary_client()?.drop_table_schema(table_id)
+    }
+}
+
+#[cfg(test)]
+mod sharded_cache_tests {
+    use super::*;
+    use crate::{AgentEndpoint, AgentPoolConfig};
+    use std::{net::Ipv4Addr, sync::Barrier, thread};
+
+    #[test]
+    fn sharded_bounded_lru_distributes_across_16_shards_and_enforces_total_cap() {
+        let cache = ShardedBoundedLru::new(32);
+        assert_eq!(cache.capacity(), 32);
+
+        for id in 0..16u64 {
+            cache.insert(TableId(id), id * 10);
+        }
+        assert_eq!(cache.len(), 16);
+        for shard in &cache.shards {
+            assert_eq!(shard.lock_or_recover().len(), 1);
+        }
+
+        // Insert 32 more entries (2 per shard), evicting the initial 16 entries.
+        for id in 16..48u64 {
+            cache.insert(TableId(id), id * 10);
+        }
+        assert_eq!(cache.len(), 32);
+        for id in 0..16u64 {
+            assert!(cache.get_cloned(TableId(id)).is_none());
+        }
+        for id in 16..48u64 {
+            assert_eq!(cache.get_cloned(TableId(id)), Some(id * 10));
+        }
+    }
+
+    #[test]
+    fn pooled_table_client_arcswap_clients_cow_updates_and_concurrent_reads() -> Result<()> {
+        let addr1 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17001));
+        let addr2 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17002));
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(addr1),
+            AgentPoolConfig::loopback("table-pooled-arcswap-test-token-32b!"),
+        )?;
+        let table = pool.pooled_table();
+
+        let initial = table.client_at(addr1)?;
+        assert_eq!(table.clients.map.load().len(), 1);
+        assert!(Arc::ptr_eq(&initial, &table.client_at(addr1)?));
+
+        let barrier = Arc::new(Barrier::new(5));
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let table_c = table.clone();
+                let addr = addr1;
+                let b = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    for _ in 0..64 {
+                        let c = table_c.client_at(addr).unwrap();
+                        assert!(Arc::strong_count(&c) >= 1);
+                    }
+                });
+            }
+            barrier.wait();
+            pool.replace_endpoints(1, vec![AgentEndpoint::direct(addr2)])
+                .unwrap();
+        });
+
+        let rotated = table.client_at(addr1)?;
+        assert!(!Arc::ptr_eq(&initial, &rotated));
+        assert!(Arc::ptr_eq(&rotated, &table.client_at(addr1)?));
+        Ok(())
     }
 }

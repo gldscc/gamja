@@ -3,18 +3,13 @@ use crate::{
     pki::extract_peer_principal,
     rpc::{quic, tcp_mux},
 };
-use model::{Error, Result};
-use std::{
-    sync::{Arc, RwLock},
-    time::Duration,
-};
-
-pub(super) type SharedTlsAcceptor = Arc<RwLock<tokio_rustls::TlsAcceptor>>;
-pub(super) type SharedQuicEndpoint = Arc<RwLock<Option<quinn::Endpoint>>>;
+use arc_swap::{ArcSwap, ArcSwapOption};
+use model::Result;
+use std::{sync::Arc, time::Duration};
 
 pub(super) fn reload_tls(
-    slot: &SharedTlsAcceptor,
-    quic: &SharedQuicEndpoint,
+    slot: &ArcSwap<tokio_rustls::TlsAcceptor>,
+    quic: &ArcSwapOption<quinn::Endpoint>,
     request_timeout: Duration,
     allow_unauthenticated_client: bool,
     certificate_pem: &[u8],
@@ -27,11 +22,7 @@ pub(super) fn reload_tls(
         client_ca_pem,
         allow_unauthenticated_client,
     )?;
-    if let Some(ep) = quic
-        .read()
-        .map_err(|_| Error::ResourceExhausted("QUIC endpoint lock is poisoned".into()))?
-        .as_ref()
-    {
+    if let Some(ep) = quic.load().as_ref() {
         let rpc_cfg = crate::tls::server_rpc_config(
             certificate_pem,
             key_pem,
@@ -41,10 +32,7 @@ pub(super) fn reload_tls(
         let quinn_cfg = quic::build_server_config(rpc_cfg, request_timeout)?;
         ep.set_server_config(Some(quinn_cfg));
     }
-    let mut guard = slot
-        .write()
-        .map_err(|_| Error::ResourceExhausted("TLS acceptor lock is poisoned".into()))?;
-    *guard = next;
+    slot.store(Arc::new(next));
     Ok(())
 }
 
@@ -82,5 +70,81 @@ pub(super) async fn accept_tls_connection(
         serve_http_connection(stream, state, peer).await;
     } else {
         tcp_mux::serve_connection(stream, state, peer).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pki::{
+        CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, unix_now_secs,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn reload_tls_swaps_arcswap_acceptor_and_preserves_existing_on_error() -> Result<()> {
+        let now = unix_now_secs();
+        let (ca1_mat, ca1) = CaAuthority::generate("tls-reload-1", now)?;
+        let kp1 = generate_keypair_and_pop(|_| Vec::new())?;
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let leaf1 = ca1.sign_leaf(&LeafCertSpec {
+            serial: 1,
+            role: PeerRole::Agent,
+            node_id: "agent-1",
+            dns_names: &[],
+            ip_addrs: &ips,
+            pubkey_sec1: &kp1.pubkey_sec1,
+            ttl_secs: 3600,
+            now_unix_secs: now,
+        })?;
+
+        let (ca2_mat, ca2) = CaAuthority::generate("tls-reload-2", now)?;
+        let kp2 = generate_keypair_and_pop(|_| Vec::new())?;
+        let leaf2 = ca2.sign_leaf(&LeafCertSpec {
+            serial: 2,
+            role: PeerRole::Agent,
+            node_id: "agent-2",
+            dns_names: &[],
+            ip_addrs: &ips,
+            pubkey_sec1: &kp2.pubkey_sec1,
+            ttl_secs: 3600,
+            now_unix_secs: now,
+        })?;
+
+        let initial = crate::tls::server_with_client_auth(
+            leaf1.cert_pem.as_bytes(),
+            kp1.key_pem.as_bytes(),
+            ca1_mat.cert_pem.as_bytes(),
+            false,
+        )?;
+        let slot = ArcSwap::from_pointee(initial);
+        let quic = ArcSwapOption::empty();
+        let before = Arc::clone(&*slot.load());
+
+        assert!(
+            reload_tls(
+                &slot,
+                &quic,
+                Duration::from_secs(5),
+                false,
+                b"invalid",
+                b"invalid",
+                b"invalid",
+            )
+            .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &slot.load()));
+
+        reload_tls(
+            &slot,
+            &quic,
+            Duration::from_secs(5),
+            false,
+            leaf2.cert_pem.as_bytes(),
+            kp2.key_pem.as_bytes(),
+            ca2_mat.cert_pem.as_bytes(),
+        )?;
+        assert!(!Arc::ptr_eq(&before, &slot.load()));
+        Ok(())
     }
 }
