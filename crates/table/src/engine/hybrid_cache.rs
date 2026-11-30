@@ -17,17 +17,20 @@ use crate::{
 use contracts::table::{
     MultiVectorIndexSpec, SparseIndexSpec, SparseMetric, TableId, TableKey, TableSchema,
 };
-use model::Result;
+use model::{ClockCache, Result, RwLockExt};
 use parking_lot::RwLock;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
-use vector::{Bm25Params, MultiVectorIndex, PayloadIndex, PayloadValue, sparse::PostingList};
+use vector::{
+    Bm25Params, MultiVectorIndex, PayloadIndex, PayloadValue,
+    sparse::{PostingList, wand::DocLenTable},
+};
 use volume::Snapshot;
 
 /// Maximum number of decoded hot sparse buckets retained per [`CachedSparseIndex`].
-/// Bounds resident posting-list memory on large BM25 corpora via FIFO eviction.
+/// Bounds resident posting-list memory on large BM25 corpora via CLOCK (Second-Chance) eviction.
 pub(crate) const MAX_HOT_SPARSE_BUCKETS: usize = 16;
 
 pub(crate) struct CachedPayloadIndex {
@@ -37,14 +40,11 @@ pub(crate) struct CachedPayloadIndex {
     pub key_to_doc: HashMap<Vec<u8>, u32>,
 }
 
-struct HotSparseBucketsState {
-    max_buckets: usize,
-    buckets: HashMap<u32, Arc<BTreeMap<u32, Arc<PostingList>>>>,
-    order: VecDeque<u32>,
-}
+pub(crate) type HotSparseBucket = Arc<BTreeMap<u32, Arc<PostingList>>>;
 
 pub(crate) struct HotSparseBuckets {
-    inner: RwLock<HotSparseBucketsState>,
+    max_buckets: usize,
+    inner: std::sync::RwLock<ClockCache<u32, HotSparseBucket>>,
 }
 
 impl HotSparseBuckets {
@@ -54,49 +54,48 @@ impl HotSparseBuckets {
 
     pub(crate) fn with_capacity(max_buckets: usize) -> Self {
         Self {
-            inner: RwLock::new(HotSparseBucketsState {
-                max_buckets,
-                buckets: HashMap::with_capacity(max_buckets.min(16)),
-                order: VecDeque::with_capacity(max_buckets.min(16)),
-            }),
+            max_buckets,
+            inner: std::sync::RwLock::new(ClockCache::new(max_buckets)),
         }
     }
 
-    pub(crate) fn get(&self, bucket_id: u32) -> Option<Arc<BTreeMap<u32, Arc<PostingList>>>> {
-        self.inner.read().buckets.get(&bucket_id).cloned()
+    pub(crate) fn get(&self, bucket_id: u32) -> Option<HotSparseBucket> {
+        if self.max_buckets == 0 {
+            return None;
+        }
+        self.inner.read_or_recover().get(&bucket_id).cloned()
     }
 
     pub(crate) fn insert_if_absent(
         &self,
         bucket_id: u32,
-        bucket: Arc<BTreeMap<u32, Arc<PostingList>>>,
-    ) -> Arc<BTreeMap<u32, Arc<PostingList>>> {
-        let mut state = self.inner.write();
-        if let Some(existing) = state.buckets.get(&bucket_id) {
-            return Arc::clone(existing);
-        }
-        if state.max_buckets == 0 {
+        bucket: HotSparseBucket,
+    ) -> HotSparseBucket {
+        if self.max_buckets == 0 {
             return bucket;
         }
-        while state.buckets.len() >= state.max_buckets {
-            let Some(oldest) = state.order.pop_front() else {
-                break;
-            };
-            state.buckets.remove(&oldest);
+        let mut cache = self.inner.write_or_recover();
+        if let Some(existing) = cache.get(&bucket_id) {
+            return Arc::clone(existing);
         }
-        state.order.push_back(bucket_id);
-        state.buckets.insert(bucket_id, Arc::clone(&bucket));
+        cache.insert(bucket_id, Arc::clone(&bucket));
         bucket
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.inner.read().buckets.len()
+        if self.max_buckets == 0 {
+            return 0;
+        }
+        self.inner.read_or_recover().len()
     }
 
     #[cfg(test)]
     pub(crate) fn contains_bucket(&self, bucket_id: u32) -> bool {
-        self.inner.read().buckets.contains_key(&bucket_id)
+        if self.max_buckets == 0 {
+            return false;
+        }
+        self.inner.read_or_recover().get(&bucket_id).is_some()
     }
 }
 
@@ -106,7 +105,7 @@ pub(crate) struct CachedSparseIndex {
     pub params: Bm25Params,
     pub total_doc_len: u64,
     pub doc_count: u64,
-    pub doc_lens: HashMap<u64, u32>,
+    pub doc_lens: DocLenTable,
     pub cold_manifest: Option<Arc<ColdSparseManifest>>,
     hot_buckets: HotSparseBuckets,
 }
@@ -254,7 +253,7 @@ impl TableEngine {
 
         let params = to_bm25_params(spec.metric)?;
         let cold_manifest = load_cold_sparse_manifest_snap(snap, table_id, sidx_id)?.map(Arc::new);
-        let mut doc_lens = HashMap::with_capacity(meta.doc_count.min(4096) as usize);
+        let mut doc_lens = DocLenTable::new();
         let sdoc_prefix = keys::sparse_doc_prefix(table_id, sidx_id)?;
         scan_snapshot_prefix(snap, &sdoc_prefix, None, true, |k, v| {
             let doc_id = keys::decode_sparse_doc_id(table_id, sidx_id, k)?;
@@ -417,7 +416,7 @@ mod tests {
             params: Bm25Params::default(),
             total_doc_len: 10,
             doc_count: 1,
-            doc_lens: HashMap::from([(7, 10)]),
+            doc_lens: DocLenTable::from_iter([(7, 10)]),
             cold_manifest,
             hot_buckets: HotSparseBuckets::new(),
         }
@@ -458,7 +457,14 @@ mod tests {
     }
 
     #[test]
-    fn hot_sparse_buckets_enforces_capacity_and_fifo_eviction() {
+    fn hot_sparse_buckets_enforces_capacity_and_clock_eviction() {
+        let disabled = HotSparseBuckets::with_capacity(0);
+        let b_zero = Arc::new(BTreeMap::from([(0, Arc::new(sample_posting_list(1, 1.0)))]));
+        let inserted = disabled.insert_if_absent(0, Arc::clone(&b_zero));
+        assert!(Arc::ptr_eq(&inserted, &b_zero));
+        assert_eq!(disabled.len(), 0);
+        assert!(disabled.get(0).is_none());
+
         let small = HotSparseBuckets::with_capacity(2);
         let b0 = Arc::new(BTreeMap::from([(0, Arc::new(sample_posting_list(1, 1.0)))]));
         let b1 = Arc::new(BTreeMap::from([(1, Arc::new(sample_posting_list(2, 2.0)))]));
@@ -477,6 +483,19 @@ mod tests {
         assert!(small.contains_bucket(1));
         assert!(small.contains_bucket(2));
 
+        // Second-chance CLOCK eviction: accessing bucket 0 under read() keeps it alive
+        // when bucket 2 arrives, evicting unreferenced bucket 1 instead.
+        let clock = HotSparseBuckets::with_capacity(2);
+        clock.insert_if_absent(0, Arc::clone(&b0));
+        clock.insert_if_absent(1, Arc::clone(&b1));
+        let hit0 = clock.get(0).expect("hot bucket 0");
+        assert!(Arc::ptr_eq(&hit0, &b0));
+        clock.insert_if_absent(2, Arc::clone(&b2));
+        assert_eq!(clock.len(), 2);
+        assert!(clock.contains_bucket(0));
+        assert!(!clock.contains_bucket(1));
+        assert!(clock.contains_bucket(2));
+
         let bounded = HotSparseBuckets::new();
         let total = MAX_HOT_SPARSE_BUCKETS + 5;
         for bucket_id in 0..total as u32 {
@@ -493,6 +512,92 @@ mod tests {
         for retained in 5..total as u32 {
             assert!(bounded.contains_bucket(retained));
         }
+    }
+
+    #[test]
+    fn hot_sparse_buckets_concurrent_reads_pin_hot_entries() {
+        let buckets = HotSparseBuckets::with_capacity(4);
+        for id in 0..4u32 {
+            let bucket = Arc::new(BTreeMap::from([(
+                id,
+                Arc::new(sample_posting_list(u64::from(id) + 1, 1.0)),
+            )]));
+            buckets.insert_if_absent(id, bucket);
+        }
+
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let buckets_ref = &buckets;
+                let bar_ref = &barrier;
+                s.spawn(move || {
+                    bar_ref.wait();
+                    assert!(buckets_ref.get(0).is_some());
+                    assert!(buckets_ref.get(2).is_some());
+                });
+            }
+        });
+
+        for id in [10u32, 11] {
+            let bucket = Arc::new(BTreeMap::from([(
+                id,
+                Arc::new(sample_posting_list(u64::from(id) + 1, 1.0)),
+            )]));
+            buckets.insert_if_absent(id, bucket);
+        }
+        assert_eq!(buckets.len(), 4);
+        assert!(buckets.contains_bucket(0));
+        assert!(buckets.contains_bucket(2));
+        assert!(!buckets.contains_bucket(1));
+        assert!(!buckets.contains_bucket(3));
+    }
+
+    #[test]
+    fn open_sparse_index_builds_dense_doc_len_table() -> Result<()> {
+        let (_dir, store) = open_temp_store("hybrid-doclen-table.img")?;
+        let table_id = TableId(19);
+        let spec = SparseIndexSpec {
+            name: "bm25_body".into(),
+            attribute: "body".into(),
+            metric: SparseMetric::Bm25 {
+                k1_millis: 1200,
+                b_millis: 750,
+            },
+            tokenizer: contracts::table::SparseTokenizerMode::UnicodeWordCjk2Gram,
+        };
+        let sidx_id = keys::deterministic_index_id(&spec.name);
+
+        store.transaction_wait(Duration::from_secs(5), |tx| {
+            let meta = SparseIndexMeta {
+                version: 3,
+                total_doc_len: 42,
+                doc_count: 3,
+            };
+            tx.put(&keys::sparse_meta_key(table_id, sidx_id)?, &meta.encode())?;
+            for (doc_id, len) in [(0u32, 12u32), (1, 18), (2, 12)] {
+                let rec = SparseDocRecord {
+                    doc_len: len,
+                    term_ids: vec![1],
+                };
+                tx.put(
+                    &keys::sparse_doc_key(table_id, sidx_id, doc_id)?,
+                    &rec.encode()?,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        let engine = TableEngine::new(store.clone());
+        let snap = store.snapshot()?;
+        let cached = engine.get_or_open_sparse_index(&snap, table_id, &spec)?;
+        assert_eq!(cached.doc_count, 3);
+        assert_eq!(cached.doc_lens.len(), 3);
+        assert_eq!(cached.doc_lens.get(0), Some(12));
+        assert_eq!(cached.doc_lens.get(1), Some(18));
+        assert_eq!(cached.doc_lens.get(2), Some(12));
+        assert_eq!(cached.doc_lens.sparse_len(), 0);
+        assert_eq!(cached.doc_lens.dense_slice(), &[12, 18, 12]);
+        Ok(())
     }
 
     #[test]
