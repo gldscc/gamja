@@ -7,14 +7,19 @@ use model::{
         trace::{Span, Stage, Trace},
     },
 };
-#[cfg(feature = "async-admission")]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering, fence},
+    },
     time::Instant,
 };
 
 const FOREGROUND: [Class; 3] = [Class::Block, Class::S3, Class::Nfs];
+
+#[repr(align(64))]
+#[derive(Default)]
+struct Padded<T>(T);
 
 pub struct Credits {
     requests: usize,
@@ -22,12 +27,20 @@ pub struct Credits {
     enabled: [bool; FOREGROUND.len()],
     protected_requests: usize,
     protected_bytes: usize,
-    usage: Mutex<Usage>,
+    effective_requests: Padded<AtomicUsize>,
+    effective_bytes: Padded<AtomicUsize>,
+    total_requests: Padded<AtomicUsize>,
+    total_bytes: Padded<AtomicUsize>,
+    peak_requests: Padded<AtomicUsize>,
+    peak_bytes: Padded<AtomicUsize>,
+    classes: [Padded<ClassAtomics>; 6],
+    synchronous_waiters: Padded<AtomicUsize>,
+    sync_wait_mutex: Mutex<()>,
     changed: Condvar,
     #[cfg(feature = "async-admission")]
     released: tokio::sync::watch::Sender<()>,
     #[cfg(feature = "async-admission")]
-    async_waiters: AtomicUsize,
+    async_waiters: Padded<AtomicUsize>,
 }
 
 #[derive(Clone, Copy, Default, Debug, serde::Serialize)]
@@ -40,13 +53,12 @@ pub struct ClassStats {
 }
 
 #[derive(Default)]
-struct Usage {
-    classes: [ClassStats; 6],
-    requests: usize,
-    bytes: usize,
-    peak_requests: usize,
-    peak_bytes: usize,
-    synchronous_waiters: usize,
+struct ClassAtomics {
+    requests: AtomicUsize,
+    bytes: AtomicUsize,
+    accepted: AtomicU64,
+    denied: AtomicU64,
+    admission_wait_ns: AtomicU64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -70,25 +82,42 @@ impl Credits {
                 "node credit limits must be positive",
             ));
         }
-        let classes = enabled.iter().filter(|active| **active).count().max(1);
+        let enabled_count = enabled.iter().filter(|active| **active).count();
+        let classes = enabled_count.max(1);
+        let protected_requests = usize::from(requests >= classes);
+        let protected_bytes = start_bytes.min(bytes / classes);
         Ok(Arc::new(Self {
             requests,
             bytes,
             enabled,
-            protected_requests: usize::from(requests >= classes),
-            protected_bytes: start_bytes.min(bytes / classes),
-            usage: Mutex::new(Usage::default()),
+            protected_requests,
+            protected_bytes,
+            effective_requests: Padded(AtomicUsize::new(enabled_count * protected_requests)),
+            effective_bytes: Padded(AtomicUsize::new(enabled_count * protected_bytes)),
+            total_requests: Padded::default(),
+            total_bytes: Padded::default(),
+            peak_requests: Padded::default(),
+            peak_bytes: Padded::default(),
+            classes: Default::default(),
+            synchronous_waiters: Padded::default(),
+            sync_wait_mutex: Mutex::new(()),
             changed: Condvar::new(),
             #[cfg(feature = "async-admission")]
             released: tokio::sync::watch::Sender::new(()),
             #[cfg(feature = "async-admission")]
-            async_waiters: AtomicUsize::new(0),
+            async_waiters: Padded::default(),
         }))
     }
 
     /// Maximum simultaneous starts this class could occupy under the original gate.
     pub fn class_launch_capacity(&self, class: Class) -> usize {
-        self.available(&Usage::default(), class).0
+        let peer_floors = FOREGROUND
+            .into_iter()
+            .zip(self.enabled)
+            .filter(|&(peer, enabled)| enabled && peer != class)
+            .count()
+            * self.protected_requests;
+        self.requests.saturating_sub(peer_floors)
     }
 
     pub fn acquire(
@@ -126,28 +155,34 @@ impl Credits {
         bytes: usize,
         deadline: Instant,
     ) -> Result<Credit> {
-        let mut usage = self.usage.lock_or_recover();
-        if self.grant(&mut usage, class, requests, bytes) {
+        if self.grant(class, requests, bytes) {
             return Ok(self.lease(class, requests, bytes));
         }
-        let mut remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return deny(&mut usage, class);
+            return self.deny(class);
         }
         let start = Instant::now();
+        let mut guard = self.sync_wait_mutex.lock_or_recover();
+        let _waiter = WaiterGuard::enter(&self.synchronous_waiters.0);
+        // Ensure waiter registration is visible before the re-check loads freed credits.
+        fence(Ordering::SeqCst);
         loop {
-            usage.synchronous_waiters += 1;
-            (usage, _) = self.changed.wait_timeout(usage, remaining).recover();
-            usage.synchronous_waiters -= 1;
-            remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                account(&mut usage, class, start, false)?;
-            }
-            if self.grant(&mut usage, class, requests, bytes) {
-                account(&mut usage, class, start, true)?;
+            if self.grant(class, requests, bytes) {
+                self.record_wait(class, start);
                 return Ok(self.lease(class, requests, bytes));
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            (guard, _) = self.changed.wait_timeout(guard, remaining).recover();
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                break;
+            }
         }
+        self.record_wait(class, start);
+        self.deny(class)
     }
 
     #[cfg(feature = "async-admission")]
@@ -178,31 +213,32 @@ impl Credits {
         bytes: usize,
         deadline: tokio::time::Instant,
     ) -> Result<Credit> {
-        let mut released = {
-            let mut usage = self.usage.lock_or_recover();
-            if self.grant(&mut usage, class, requests, bytes) {
-                return Ok(self.lease(class, requests, bytes));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return deny(&mut usage, class);
-            }
-            self.async_waiters.fetch_add(1, Ordering::Relaxed);
-            // Subscribe before dropping the state lock, so no release can be missed.
-            self.released.subscribe()
-        };
-        let _waiter = AsyncWaiterGuard(&self.async_waiters);
+        if self.grant(class, requests, bytes) {
+            return Ok(self.lease(class, requests, bytes));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return self.deny(class);
+        }
         let start = Instant::now();
+        let _waiter = WaiterGuard::enter(&self.async_waiters.0);
+        // Subscribe after registering async_waiters and re-check after fence, so no release is missed.
+        let mut released = self.released.subscribe();
+        fence(Ordering::SeqCst);
         loop {
-            let _ = tokio::time::timeout_at(deadline, released.changed()).await;
-            let mut usage = self.usage.lock_or_recover();
-            if tokio::time::Instant::now() >= deadline {
-                account(&mut usage, class, start, false)?;
-            }
-            if self.grant(&mut usage, class, requests, bytes) {
-                account(&mut usage, class, start, true)?;
+            if self.grant(class, requests, bytes) {
+                self.record_wait(class, start);
                 return Ok(self.lease(class, requests, bytes));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let _ = tokio::time::timeout_at(deadline, released.changed()).await;
+            if tokio::time::Instant::now() >= deadline {
+                break;
             }
         }
+        self.record_wait(class, start);
+        self.deny(class)
     }
 
     fn lease(self: &Arc<Self>, class: Class, requests: usize, bytes: usize) -> Credit {
@@ -217,11 +253,10 @@ impl Credits {
     }
 
     fn take(&self, class: Class, requests: usize, bytes: usize) -> Result<()> {
-        let mut usage = self.usage.lock_or_recover();
-        if self.grant(&mut usage, class, requests, bytes) {
+        if self.grant(class, requests, bytes) {
             return Ok(());
         }
-        deny(&mut usage, class)
+        self.deny(class)
     }
 
     /// Speculative lookahead uses only available credits and reports no request rejection.
@@ -231,99 +266,331 @@ impl Credits {
         maximum: usize,
         bytes_per_request: usize,
     ) -> Option<(usize, Credit)> {
-        let mut usage = self.usage.lock_or_recover();
-        let (requests, bytes) = self.available(&usage, class);
-        let count = maximum
-            .min(requests)
-            .min(bytes.checked_div(bytes_per_request).unwrap_or(usize::MAX));
-        if count == 0 {
-            return None;
+        loop {
+            let (requests, bytes) = self.available_for(class);
+            let count = maximum
+                .min(requests)
+                .min(bytes.checked_div(bytes_per_request).unwrap_or(usize::MAX));
+            if count == 0 {
+                return None;
+            }
+            let total_bytes = count * bytes_per_request;
+            if self.try_reserve_inner(class, count, total_bytes, false) {
+                return Some((count, self.lease(class, count, total_bytes)));
+            }
         }
-        let bytes = count * bytes_per_request;
-        Self::reserve(&mut usage, class, count, bytes);
-        Some((count, self.lease(class, count, bytes)))
     }
 
     /// A queued frame can reuse the current connection's serial execution slot.
     pub fn try_reserve_bytes(self: &Arc<Self>, class: Class, bytes: usize) -> Option<Credit> {
-        let mut usage = self.usage.lock_or_recover();
-        self.grant(&mut usage, class, 0, bytes)
+        self.grant(class, 0, bytes)
             .then(|| self.lease(class, 0, bytes))
     }
 
-    fn available(&self, usage: &Usage, class: Class) -> (usize, usize) {
-        let (mut request_floor, mut byte_floor) = (0, 0);
-        for (peer, enabled) in FOREGROUND.into_iter().zip(self.enabled) {
-            if enabled && peer != class {
-                let peer = &usage.classes[peer as usize];
-                request_floor += self.protected_requests.saturating_sub(peer.requests);
-                byte_floor += self.protected_bytes.saturating_sub(peer.bytes);
-            }
-        }
-        (
-            self.requests
-                .saturating_sub(usage.requests.saturating_add(request_floor)),
-            self.bytes
-                .saturating_sub(usage.bytes.saturating_add(byte_floor)),
-        )
-    }
-
-    fn grant(&self, usage: &mut Usage, class: Class, requests: usize, bytes: usize) -> bool {
-        let (free_requests, free_bytes) = self.available(usage, class);
-        if requests > free_requests || bytes > free_bytes {
-            return false;
-        }
-        Self::reserve(usage, class, requests, bytes);
-        let row = &mut usage.classes[class as usize];
-        row.accepted = row.accepted.saturating_add(requests as u64);
-        true
-    }
-
-    fn reserve(usage: &mut Usage, class: Class, requests: usize, bytes: usize) {
-        usage.requests += requests;
-        usage.bytes += bytes;
-        usage.peak_requests = usage.peak_requests.max(usage.requests);
-        usage.peak_bytes = usage.peak_bytes.max(usage.bytes);
-        let row = &mut usage.classes[class as usize];
-        row.requests += requests;
-        row.bytes += bytes;
-    }
-
     pub fn stats(&self) -> CreditStats {
-        let usage = self.usage.lock_or_recover();
+        let mut classes = [ClassStats::default(); 6];
+        for (dst, src) in classes.iter_mut().zip(&self.classes) {
+            let row = &src.0;
+            *dst = ClassStats {
+                accepted: row.accepted.load(Ordering::Relaxed),
+                denied: row.denied.load(Ordering::Relaxed),
+                requests: row.requests.load(Ordering::Acquire),
+                bytes: row.bytes.load(Ordering::Acquire),
+                admission_wait_ns: row.admission_wait_ns.load(Ordering::Relaxed),
+            };
+        }
         CreditStats {
             max_requests: self.requests,
             max_bytes: self.bytes,
-            peak_requests: usage.peak_requests,
-            peak_bytes: usage.peak_bytes,
-            classes: usage.classes,
+            peak_requests: self.peak_requests.0.load(Ordering::Acquire),
+            peak_bytes: self.peak_bytes.0.load(Ordering::Acquire),
+            classes,
+        }
+    }
+
+    fn is_protected(&self, class: Class) -> bool {
+        FOREGROUND
+            .into_iter()
+            .zip(self.enabled)
+            .any(|(fg, active)| active && fg == class)
+    }
+
+    fn dim_requests(&self, class: Class) -> BudgetDim<'_> {
+        BudgetDim {
+            limit: self.requests,
+            protected: if self.is_protected(class) {
+                self.protected_requests
+            } else {
+                0
+            },
+            effective: &self.effective_requests.0,
+            class_used: &self.classes[class as usize].0.requests,
+            total_used: &self.total_requests.0,
+            peak: &self.peak_requests.0,
+        }
+    }
+
+    fn dim_bytes(&self, class: Class) -> BudgetDim<'_> {
+        BudgetDim {
+            limit: self.bytes,
+            protected: if self.is_protected(class) {
+                self.protected_bytes
+            } else {
+                0
+            },
+            effective: &self.effective_bytes.0,
+            class_used: &self.classes[class as usize].0.bytes,
+            total_used: &self.total_bytes.0,
+            peak: &self.peak_bytes.0,
+        }
+    }
+
+    fn available_for(&self, class: Class) -> (usize, usize) {
+        (
+            self.dim_requests(class).free(),
+            self.dim_bytes(class).free(),
+        )
+    }
+
+    fn grant(&self, class: Class, requests: usize, bytes: usize) -> bool {
+        self.try_reserve_inner(class, requests, bytes, true)
+    }
+
+    fn try_reserve_inner(
+        &self,
+        class: Class,
+        requests: usize,
+        bytes: usize,
+        record_accepted: bool,
+    ) -> bool {
+        let req_dim = self.dim_requests(class);
+        let bytes_dim = self.dim_bytes(class);
+        if requests > req_dim.free() || bytes > bytes_dim.free() {
+            return false;
+        }
+        let (req_ok, mut notify) = req_dim.try_reserve(requests);
+        if !req_ok {
+            if notify {
+                self.notify_waiters();
+            }
+            return false;
+        }
+        let (bytes_ok, bytes_notify) = bytes_dim.try_reserve(bytes);
+        notify |= bytes_notify;
+        if !bytes_ok {
+            req_dim.release_reservation(requests);
+            if requests != 0 || notify {
+                self.notify_waiters();
+            }
+            return false;
+        }
+        req_dim.commit_total(requests);
+        bytes_dim.commit_total(bytes);
+        if record_accepted && requests != 0 {
+            self.classes[class as usize]
+                .0
+                .accepted
+                .fetch_add(requests as u64, Ordering::Relaxed);
+        }
+        if notify {
+            self.notify_waiters();
+        }
+        true
+    }
+
+    fn notify_waiters(&self) {
+        // Pair with the waiter's fence(SeqCst) after waiter-count registration.
+        fence(Ordering::SeqCst);
+        if self.synchronous_waiters.0.load(Ordering::Acquire) != 0 {
+            let _guard = self.sync_wait_mutex.lock_or_recover();
+            self.changed.notify_all();
+        }
+        #[cfg(feature = "async-admission")]
+        if self.async_waiters.0.load(Ordering::Acquire) != 0 {
+            self.released.send_replace(());
+        }
+    }
+
+    fn deny<T>(&self, class: Class) -> Result<T> {
+        self.classes[class as usize]
+            .0
+            .denied
+            .fetch_add(1, Ordering::Relaxed);
+        Err(Error::ResourceExhausted(
+            "node request or byte credits are busy".into(),
+        ))
+    }
+
+    fn record_wait(&self, class: Class, since: Instant) {
+        let wait = since.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if wait != 0 {
+            self.classes[class as usize]
+                .0
+                .admission_wait_ns
+                .fetch_add(wait, Ordering::Relaxed);
         }
     }
 }
 
-fn deny<T>(usage: &mut Usage, class: Class) -> Result<T> {
-    let row = &mut usage.classes[class as usize];
-    row.denied = row.denied.saturating_add(1);
-    Err(Error::ResourceExhausted(
-        "node request or byte credits are busy".into(),
-    ))
+struct BudgetDim<'a> {
+    limit: usize,
+    protected: usize,
+    effective: &'a AtomicUsize,
+    class_used: &'a AtomicUsize,
+    total_used: &'a AtomicUsize,
+    peak: &'a AtomicUsize,
 }
 
-fn account(usage: &mut Usage, class: Class, since: Instant, granted: bool) -> Result<()> {
-    let wait = since.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    let row = &mut usage.classes[class as usize];
-    row.admission_wait_ns = row.admission_wait_ns.saturating_add(wait);
-    if granted {
-        return Ok(());
+impl BudgetDim<'_> {
+    fn free(&self) -> usize {
+        let eff = self.effective.load(Ordering::Acquire);
+        if self.protected == 0 {
+            return self.limit.saturating_sub(eff);
+        }
+        let used = self.class_used.load(Ordering::Acquire);
+        let shortfall = self.protected.saturating_sub(used);
+        self.limit.saturating_sub(eff.saturating_sub(shortfall))
     }
-    deny(usage, class)
+
+    fn try_reserve(&self, delta: usize) -> (bool, bool) {
+        if delta == 0 {
+            return (true, false);
+        }
+        if self.protected == 0 {
+            return (
+                self.try_reserve_effective(delta) && self.bump_class_used(delta),
+                false,
+            );
+        }
+        self.try_reserve_protected(delta)
+    }
+
+    fn bump_class_used(&self, delta: usize) -> bool {
+        self.class_used.fetch_add(delta, Ordering::AcqRel);
+        true
+    }
+
+    fn try_reserve_protected(&self, delta: usize) -> (bool, bool) {
+        let mut used = self.class_used.load(Ordering::Acquire);
+        let mut reserved_eff = 0usize;
+        loop {
+            let Some(new_used) = used.checked_add(delta) else {
+                let released = self.refund_effective(reserved_eff);
+                return (false, released);
+            };
+            let eff_needed = new_used.max(self.protected) - used.max(self.protected);
+            if eff_needed > reserved_eff {
+                let extra = eff_needed - reserved_eff;
+                if !self.try_reserve_effective(extra) {
+                    let released = self.refund_effective(reserved_eff);
+                    return (false, released);
+                }
+                reserved_eff += extra;
+            }
+            match self.class_used.compare_exchange_weak(
+                used,
+                new_used,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let released = self.refund_effective(reserved_eff - eff_needed);
+                    return (true, released);
+                }
+                Err(actual) => used = actual,
+            }
+        }
+    }
+
+    fn try_reserve_effective(&self, extra: usize) -> bool {
+        if extra == 0 {
+            return true;
+        }
+        let mut eff = self.effective.load(Ordering::Relaxed);
+        loop {
+            let Some(new_eff) = eff.checked_add(extra) else {
+                return false;
+            };
+            if new_eff > self.limit {
+                return false;
+            }
+            match self.effective.compare_exchange_weak(
+                eff,
+                new_eff,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => eff = actual,
+            }
+        }
+    }
+
+    fn refund_effective(&self, amount: usize) -> bool {
+        if amount != 0 {
+            self.effective.fetch_sub(amount, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    fn commit_total(&self, delta: usize) {
+        if delta != 0 {
+            let new_total = self.total_used.fetch_add(delta, Ordering::AcqRel) + delta;
+            if new_total > self.peak.load(Ordering::Relaxed) {
+                self.peak.fetch_max(new_total, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn release_committed(&self, delta: usize) {
+        if delta != 0 {
+            self.total_used.fetch_sub(delta, Ordering::Release);
+            self.release_reservation(delta);
+        }
+    }
+
+    fn release_reservation(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if self.protected == 0 {
+            self.class_used.fetch_sub(delta, Ordering::Release);
+            self.effective.fetch_sub(delta, Ordering::Release);
+            return;
+        }
+        let mut used = self.class_used.load(Ordering::Acquire);
+        loop {
+            let new_used = used.saturating_sub(delta);
+            let eff_release = used.max(self.protected) - new_used.max(self.protected);
+            match self.class_used.compare_exchange_weak(
+                used,
+                new_used,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if eff_release != 0 {
+                        self.effective.fetch_sub(eff_release, Ordering::Release);
+                    }
+                    return;
+                }
+                Err(actual) => used = actual,
+            }
+        }
+    }
 }
 
-#[cfg(feature = "async-admission")]
-struct AsyncWaiterGuard<'a>(&'a AtomicUsize);
+struct WaiterGuard<'a>(&'a AtomicUsize);
 
-#[cfg(feature = "async-admission")]
-impl Drop for AsyncWaiterGuard<'_> {
+impl<'a> WaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
@@ -359,14 +626,19 @@ impl Credit {
 
 impl Drop for Credit {
     fn drop(&mut self) {
-        let mut usage = self.owner.usage.lock_or_recover();
-        usage.requests -= self.requests;
-        usage.bytes -= self.bytes;
-        let row = &mut usage.classes[self.class as usize];
-        row.requests -= self.requests;
-        row.bytes -= self.bytes;
-        let blocked = usage.synchronous_waiters != 0;
-        drop(usage);
+        if self.requests != 0 {
+            self.owner
+                .dim_requests(self.class)
+                .release_committed(self.requests);
+        }
+        if self.bytes != 0 {
+            self.owner
+                .dim_bytes(self.class)
+                .release_committed(self.bytes);
+        }
+        if self.requests != 0 || self.bytes != 0 {
+            self.owner.notify_waiters();
+        }
         drop(self.held.take());
         if let Some(trace) = &self.trace {
             if self.requests != 0 {
@@ -376,23 +648,20 @@ impl Drop for Credit {
                 trace.mark(Stage::BytesReleased);
             }
         }
-        if blocked {
-            self.owner.changed.notify_all();
-        }
-        #[cfg(feature = "async-admission")]
-        if self.owner.async_waiters.load(Ordering::Acquire) != 0 {
-            self.owner.released.send_replace(());
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
 
     #[test]
     fn one_protocol_cannot_borrow_others_starting_credits() {
         let pool = Credits::new(4, 400, 100, [true; 3]).unwrap();
+        assert_eq!(pool.class_launch_capacity(Class::S3), 2);
+        assert_eq!(pool.class_launch_capacity(Class::Other), 1);
+
         let s3 = pool.acquire(Class::S3, 2, 200).unwrap();
         assert!(pool.acquire(Class::S3, 1, 0).is_err());
         let nfs = pool.acquire(Class::Nfs, 1, 100).unwrap();
@@ -407,6 +676,10 @@ mod tests {
                 .iter()
                 .all(|row| row.requests == 0 && row.bytes == 0)
         );
+        assert_eq!(pool.total_requests.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total_bytes.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.effective_requests.0.load(Ordering::Relaxed), 3);
+        assert_eq!(pool.effective_bytes.0.load(Ordering::Relaxed), 300);
     }
 
     #[test]
@@ -424,6 +697,8 @@ mod tests {
         assert_eq!(row.denied, 0);
         assert_eq!(row.admission_wait_ns, 0);
         drop((c1, c2, c3));
+        assert_eq!(pool.total_requests.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total_bytes.0.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -449,7 +724,7 @@ mod tests {
                 Instant::now() + std::time::Duration::from_secs(2),
             )
         });
-        while pool.usage.lock_or_recover().synchronous_waiters == 0 {
+        while pool.synchronous_waiters.0.load(Ordering::Acquire) == 0 {
             std::thread::yield_now();
         }
         #[allow(clippy::disallowed_methods)]
@@ -460,6 +735,150 @@ mod tests {
         assert_eq!(after_grant.accepted, 2);
         assert!(after_grant.admission_wait_ns > after_timeout.admission_wait_ns);
         drop(granted);
+        assert_eq!(pool.synchronous_waiters.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn multithreaded_contention_preserves_protected_floor_and_zero_leaks() {
+        let pool = Credits::new(6, 600, 100, [true; 3]).unwrap();
+        let workers = 8;
+        let iters = 600;
+        let barrier = Barrier::new(workers);
+
+        std::thread::scope(|scope| {
+            for tid in 0..workers {
+                let pool = &pool;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let class = Class::ALL[tid % Class::ALL.len()];
+                    for step in 0..iters {
+                        let bytes = 40 + (step % 4) * 30;
+                        if let Ok(mut credit) = pool.acquire(class, 1, bytes) {
+                            if step % 3 == 0 {
+                                let _ = credit.extend_bytes(bytes + 50);
+                            }
+                            let stats = pool.stats();
+                            assert!(stats.peak_requests <= 6);
+                            assert!(stats.peak_bytes <= 600);
+                        }
+                        if step % 5 == 0
+                            && let Some((count, extra)) = pool.reserve_available(class, 2, 50)
+                        {
+                            assert!((1..=2).contains(&count));
+                            drop(extra);
+                        }
+                        if step % 7 == 0 {
+                            drop(pool.try_reserve_bytes(class, 25));
+                        }
+                    }
+                });
+            }
+        });
+
+        let stats = pool.stats();
+        assert!(stats.peak_requests <= 6);
+        assert!(stats.peak_bytes <= 600);
+        assert!(
+            stats
+                .classes
+                .iter()
+                .all(|row| row.requests == 0 && row.bytes == 0)
+        );
+        assert_eq!(pool.total_requests.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total_bytes.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.effective_requests.0.load(Ordering::Relaxed), 3);
+        assert_eq!(pool.effective_bytes.0.load(Ordering::Relaxed), 300);
+    }
+
+    #[test]
+    fn protected_floor_never_starves_under_non_foreground_storm() {
+        let pool = Credits::new(4, 400, 100, [true; 3]).unwrap();
+        let workers = 6;
+        let iters = 800;
+        let barrier = Barrier::new(workers);
+
+        std::thread::scope(|scope| {
+            for tid in 0..workers {
+                let pool = &pool;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    if tid < 3 {
+                        // Foreground classes stay strictly within their protected 1-req/100B floor
+                        // and must never fail even while background/other classes hammer the pool.
+                        let fg = FOREGROUND[tid];
+                        for _ in 0..iters {
+                            let mut c = pool.acquire(fg, 1, 60).unwrap();
+                            c.extend_bytes(100).unwrap();
+                            drop(c);
+                        }
+                    } else {
+                        let non_fg = [Class::Background, Class::Control, Class::Other][tid - 3];
+                        for _ in 0..iters {
+                            if let Ok(c) = pool.acquire(non_fg, 1, 100) {
+                                // Non-foreground can never observe > 1 req or > 100B usable from shared pool.
+                                drop(c);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let stats = pool.stats();
+        for fg in FOREGROUND {
+            let row = stats.classes[fg as usize];
+            assert_eq!(row.denied, 0);
+            assert_eq!(row.accepted, iters as u64);
+            assert_eq!(row.requests, 0);
+            assert_eq!(row.bytes, 0);
+        }
+        assert!(stats.peak_requests <= 4);
+        assert!(stats.peak_bytes <= 400);
+        assert_eq!(pool.total_requests.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total_bytes.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.effective_requests.0.load(Ordering::Relaxed), 3);
+        assert_eq!(pool.effective_bytes.0.load(Ordering::Relaxed), 300);
+    }
+
+    #[test]
+    fn sync_waiters_never_miss_wakeup_under_rapid_contended_cycles() {
+        let pool = Credits::new(2, 200, 50, [false; 3]).unwrap();
+        let waiters = 6;
+        let cycles = 100;
+        let barrier = Barrier::new(waiters);
+
+        std::thread::scope(|scope| {
+            for tid in 0..waiters {
+                let pool = &pool;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let class = Class::ALL[tid % Class::ALL.len()];
+                    for _ in 0..cycles {
+                        let credit = pool
+                            .acquire_until(
+                                class,
+                                100,
+                                Instant::now() + std::time::Duration::from_secs(5),
+                            )
+                            .unwrap();
+                        std::thread::yield_now();
+                        drop(credit);
+                    }
+                });
+            }
+        });
+
+        let stats = pool.stats();
+        let total_accepted: u64 = stats.classes.iter().map(|row| row.accepted).sum();
+        let total_denied: u64 = stats.classes.iter().map(|row| row.denied).sum();
+        assert_eq!(total_accepted, (waiters * cycles) as u64);
+        assert_eq!(total_denied, 0);
+        assert_eq!(pool.synchronous_waiters.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total_requests.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total_bytes.0.load(Ordering::Relaxed), 0);
     }
 
     #[cfg(feature = "async-admission")]
@@ -475,7 +894,7 @@ mod tests {
 
         let credit = pool.acquire(Class::S3, 1, 256).unwrap();
         drop(credit);
-        assert_eq!(pool.async_waiters.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.async_waiters.0.load(Ordering::Relaxed), 0);
         assert!(
             !rx.has_changed().unwrap(),
             "Credit::drop must skip watch::Sender::send_replace when async_waiters == 0"
@@ -491,12 +910,26 @@ mod tests {
         let Poll::Ready(Ok(async_credit)) = poll else {
             panic!("expected immediate Poll::Ready on uncontended acquire_async");
         };
-        assert_eq!(pool.async_waiters.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.async_waiters.0.load(Ordering::Relaxed), 0);
         assert_eq!(
             pool.stats().classes[Class::S3 as usize].admission_wait_ns,
             0
         );
         drop(async_credit);
+        assert!(!rx.has_changed().unwrap());
+
+        let held = pool.acquire(Class::S3, 2, 1024).unwrap();
+        let expired = pin!(pool.reserve_bytes_async(
+            Class::S3,
+            128,
+            tokio::time::Instant::now() - std::time::Duration::from_millis(1),
+        ));
+        let Poll::Ready(Err(Error::ResourceExhausted(_))) = expired.poll(&mut cx) else {
+            panic!("expected immediate Err(ResourceExhausted) on expired async deadline");
+        };
+        assert_eq!(pool.async_waiters.0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.stats().classes[Class::S3 as usize].denied, 1);
+        drop(held);
         assert!(!rx.has_changed().unwrap());
     }
 }
