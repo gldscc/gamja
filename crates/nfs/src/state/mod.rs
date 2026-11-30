@@ -10,7 +10,6 @@ use control::{Control, random, validate_limits};
 pub use control::{copy_cold_identity, frozen_handoff, pending_handoff};
 pub use handoff::HandoffToken;
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     path::Path,
     sync::Arc,
@@ -20,6 +19,22 @@ pub(crate) use types::WritePins;
 pub use types::{
     Cached, Client, Denied, Lock, LockRange, Open, Owner, OwnerKey, range, write_lock,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServingLifecycle {
+    Active,
+    Frozen { id: [u8; 16], digest: [u8; 32] },
+    Fenced,
+}
+
+impl ServingLifecycle {
+    pub(crate) fn frozen_id(self) -> Option<[u8; 16]> {
+        match self {
+            Self::Frozen { id, .. } => Some(id),
+            Self::Active | Self::Fenced => None,
+        }
+    }
+}
 
 pub struct State {
     pub secret: [u8; 32],
@@ -47,9 +62,7 @@ pub struct State {
     export: [u8; 16],
     owner_instance: [u8; 16],
     handoff_sequence: u64,
-    frozen: Option<[u8; 16]>,
-    frozen_digest: Option<[u8; 32]>,
-    fenced: Cell<bool>,
+    lifecycle: ServingLifecycle,
 }
 
 impl State {
@@ -114,7 +127,7 @@ impl State {
             } else {
                 lease
             };
-        let state = Self {
+        let mut state = Self {
             secret,
             epoch,
             verifier,
@@ -138,9 +151,7 @@ impl State {
             export,
             owner_instance: random()?,
             handoff_sequence: 0,
-            frozen: None,
-            frozen_digest: None,
-            fenced: Cell::new(false),
+            lifecycle: ServingLifecycle::Active,
         };
         state.persist()?;
         if let Some(id) = stale_handoff {
@@ -155,24 +166,22 @@ impl State {
             epoch: self.epoch,
             sequence: self.handoff_sequence,
             owner: self.owner_instance,
-            frozen: self.frozen,
+            frozen: self.lifecycle.frozen_id(),
             identities: self.recovery.union(&self.confirmed).copied().collect(),
         }
     }
-    fn persist(&self) -> Result<()> {
+    fn persist(&mut self) -> Result<()> {
         let result = self.persistence.replace_control(&self.control().encode()?);
-        if result.is_err() {
-            self.fenced.set(true);
+        if result.is_err() && matches!(self.lifecycle, ServingLifecycle::Active) {
+            self.lifecycle = ServingLifecycle::Fenced;
         }
         result
     }
     pub(crate) fn ensure_serving(&self) -> Result<()> {
-        if self.fenced.get() {
-            Err(NfsError(IO))
-        } else if self.frozen.is_some() {
-            Err(NfsError(DELAY))
-        } else {
-            Ok(())
+        match self.lifecycle {
+            ServingLifecycle::Active => Ok(()),
+            ServingLifecycle::Frozen { .. } => Err(NfsError(DELAY)),
+            ServingLifecycle::Fenced => Err(NfsError(IO)),
         }
     }
     pub fn grace(&self) -> bool {
@@ -334,7 +343,7 @@ impl State {
             }
         }
         if failed {
-            self.fenced.set(true);
+            self.lifecycle = ServingLifecycle::Fenced;
         }
     }
 

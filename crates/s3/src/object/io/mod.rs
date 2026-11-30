@@ -113,7 +113,7 @@ impl Gateway {
         mut metadata: ObjectMeta,
         expected: ObjectCondition,
     ) -> S3Result<ObjectInfo> {
-        if let Some(session) = spool.prepared.take() {
+        if let Some(session) = spool.take_prepared() {
             metadata.modified = now();
             let input = contracts::puts::VerifiedPut {
                 condition: expected,
@@ -165,10 +165,8 @@ impl Gateway {
             spool.reserve_output(length)?;
             let mut writer = LimitedWriter {
                 inner: spool
-                    .file
-                    .as_mut()
-                    .ok_or_else(|| s3s::s3_error!(InternalError, "Missing download spool"))?
-                    .as_file_mut(),
+                    .file_mut()
+                    .ok_or_else(|| s3s::s3_error!(InternalError, "Missing download spool"))?,
                 remaining: length,
             };
             state

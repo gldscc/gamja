@@ -1,7 +1,8 @@
 use super::{
     AUDIT_LOG, CA_ROOT_KEY, CA_STATE, ISSUED_CERTS, JOIN_TOKENS, MAX_RECORDS,
+    apply::{ApplyRejection, ApplyResult},
     apply_autopilot::apply_gc_expired_state,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
     decode_guard, encode,
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
 };
@@ -9,13 +10,13 @@ use crate::{
     audit::{AuditInput, append_audit_entry},
     ca::{CaRootRecord, IssuedCertRecord, JoinTokenRecord},
 };
-use model::{Error, Result};
+use model::Error;
 
 pub(super) fn apply_init_ca(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     root: CaRootRecord,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     let mut ca_tbl = tx.open_table(CA_STATE)?;
     if ca_tbl.get(CA_ROOT_KEY)?.is_none() {
@@ -38,16 +39,10 @@ pub(super) fn apply_issue_join_token(
     meta: &mut RaftMeta,
     record: JoinTokenRecord,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(JOIN_TOKENS)?;
     if tbl.len()? >= MAX_RECORDS {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::ResourceExhausted,
-                message: "join_tokens table limit reached".into(),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::resource_exhausted("join_tokens table limit reached").into());
     }
     let bytes = encode(&record)?;
     tbl.insert(record.token_id.as_slice(), bytes.as_slice())?;
@@ -81,21 +76,13 @@ pub(super) fn apply_revoke_join_token(
     meta: &mut RaftMeta,
     token_id: [u8; 16],
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(JOIN_TOKENS)?;
-    let Some(mut rec) = decode_guard::<JoinTokenRecord>(
+    let mut rec = decode_guard::<JoinTokenRecord>(
         tbl.get(token_id.as_slice())?,
         "corrupt join_tokens record",
     )?
-    else {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::NotFound,
-                message: "join token not found".into(),
-            },
-            SnapshotDelta::default(),
-        ));
-    };
+    .ok_or_else(|| ApplyRejection::not_found("join token not found"))?;
     rec.revoked = true;
     let bytes = encode(&rec)?;
     tbl.insert(token_id.as_slice(), bytes.as_slice())?;
@@ -131,38 +118,18 @@ pub(super) fn apply_enroll_cert(
     now_ms: u64,
     cert_record: IssuedCertRecord,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tok_tbl = tx.open_table(JOIN_TOKENS)?;
-    let Some(mut tok) = decode_guard::<JoinTokenRecord>(
+    let mut tok = decode_guard::<JoinTokenRecord>(
         tok_tbl.get(token_id.as_slice())?,
         "corrupt join_tokens record",
     )?
-    else {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::Unauthorized,
-                message: "join token not found".into(),
-            },
-            SnapshotDelta::default(),
-        ));
-    };
+    .ok_or_else(|| ApplyRejection::unauthorized("join token not found"))?;
     if tok.revoked || now_ms >= tok.expires_at_ms {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::Unauthorized,
-                message: "join token revoked or expired".into(),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::unauthorized("join token revoked or expired").into());
     }
     if tok.used_count >= tok.max_uses {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::Conflict,
-                message: "join token already consumed".into(),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::conflict("join token already consumed").into());
     }
     tok.used_count = tok.used_count.saturating_add(1);
     let tok_bytes = encode(&tok)?;
@@ -184,7 +151,7 @@ pub(super) fn apply_renew_cert(
     meta: &mut RaftMeta,
     cert_record: IssuedCertRecord,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     record_issued_cert_in_tx(
         tx,
         meta,
@@ -202,7 +169,7 @@ fn record_issued_cert_in_tx(
     audit: AuditInput,
     consumed_token: Option<JoinTokenRecord>,
     missing_ca_msg: &'static str,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut ca_tbl = tx.open_table(CA_STATE)?;
     let mut ca = decode_guard::<CaRootRecord>(ca_tbl.get(CA_ROOT_KEY)?, "corrupt ca_state root")?
         .ok_or_else(|| Error::Corruption(missing_ca_msg.into()))?;
@@ -252,7 +219,7 @@ pub(super) fn apply_pki_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     match cmd {
         ControllerCommand::InitCa { root } => apply_init_ca(tx, meta, root),
         ControllerCommand::IssueJoinToken { record, audit } => {
@@ -271,12 +238,6 @@ pub(super) fn apply_pki_command(
             apply_renew_cert(tx, meta, cert_record, audit)
         }
         ControllerCommand::GcExpiredState { now_ms } => apply_gc_expired_state(tx, meta, now_ms),
-        _ => Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: "unexpected non-pki command".into(),
-            },
-            SnapshotDelta::default(),
-        )),
+        _ => Err(ApplyRejection::invalid_arg("unexpected non-pki command").into()),
     }
 }

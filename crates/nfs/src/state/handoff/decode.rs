@@ -3,7 +3,7 @@ use crate::{
     replay_log::{MAX_REPLAY_ENTRIES, ReplayLog},
     server::Config,
     state::{
-        Cached, Client, Control, Lock, LockRange, Open, Owner, OwnerKey, State,
+        Cached, Client, Control, Lock, LockRange, Open, Owner, OwnerKey, ServingLifecycle, State,
         persistence::Persistence,
     },
     wire::*,
@@ -97,9 +97,10 @@ pub(super) fn decode(
         export,
         owner_instance: header.control.owner,
         handoff_sequence: header.control.sequence,
-        frozen: Some(token.id),
-        frozen_digest: Some(token.digest),
-        fenced: std::cell::Cell::new(false),
+        lifecycle: ServingLifecycle::Frozen {
+            id: token.id,
+            digest: token.digest,
+        },
     };
     validate_decoded_state(&state, &header.control)?;
     expire_stale_clients(&mut state);

@@ -1,7 +1,8 @@
 use super::{
     AGENTS, AUDIT_LOG, ISSUED_CERTS, JOIN_TOKENS, PLACEMENT_POLICIES, REPLICA_GROUPS,
+    apply::{ApplyRejection, ApplyResult},
     apply_ops::append_outbox_event_in_tx,
-    commands::{ApplyOutcome, RaftMeta, RejectedKind},
+    commands::{ApplyOutcome, RaftMeta},
     decode_guard, encode,
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
 };
@@ -15,7 +16,6 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole, quorum_size},
 };
-use model::Result;
 use std::collections::BTreeSet;
 use transport::control::GroupPromotionResult;
 
@@ -26,7 +26,7 @@ pub(super) fn apply_advance_cluster_epoch(
     reason: String,
     now_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     meta.cluster_epoch = meta.cluster_epoch.saturating_add(1);
     let min_term = AuthorityTerm(meta.cluster_epoch.max(1));
@@ -157,7 +157,7 @@ pub(super) fn apply_record_promotion_audit(
     promotions: Vec<GroupPromotionResult>,
     reported_at_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let _ = epoch;
     let mut delta = SnapshotDelta::default();
     let mut agent_roles: std::collections::BTreeMap<ReplicaId, (ReplicaRole, AuthorityTerm, u64)> =
@@ -280,16 +280,8 @@ pub(super) fn apply_upsert_placement_policy(
     meta: &mut RaftMeta,
     policy: PlacementPolicyRecord,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = policy.validate() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: err.to_string(),
-            },
-            SnapshotDelta::default(),
-        ));
-    }
+) -> ApplyResult {
+    policy.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(PLACEMENT_POLICIES)?;
     let bytes = encode(&policy)?;
     tbl.insert(policy.policy_id.as_bytes(), bytes.as_slice())?;
@@ -324,7 +316,7 @@ pub(super) fn apply_set_agents_state(
     meta: &mut RaftMeta,
     updates: Vec<(ReplicaId, NodeState)>,
     audit: Option<AuditInput>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     let mut agents_tbl = tx.open_table(AGENTS)?;
     for (replica_id, new_state) in updates {
@@ -410,7 +402,7 @@ pub(super) fn apply_gc_expired_state(
     tx: &kv::WriteTransaction<'_>,
     meta: &RaftMeta,
     now_ms: u64,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
 
     // Evict expired join tokens.
@@ -466,7 +458,7 @@ pub(super) fn apply_admin_audit_and_state(
     audit: AuditInput,
     agent_state_update: Option<(ReplicaId, NodeState)>,
     group_update: Option<ReplicaGroupRecord>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     if let Some((replica_id, new_state)) = agent_state_update {
         let mut tbl = tx.open_table(AGENTS)?;

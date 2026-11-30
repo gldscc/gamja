@@ -1,6 +1,7 @@
 use super::{
     AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES, REPLICA_GROUPS, TABLE_CATALOG,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
+    apply::{ApplyRejection, ApplyResult},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
     decode_guard, encode,
     snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
@@ -9,7 +10,6 @@ use contracts::{
     controller::ReplicaGroupRecord,
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
-use model::Result;
 
 pub(super) fn apply_create_table(
     tx: &kv::WriteTransaction<'_>,
@@ -18,55 +18,35 @@ pub(super) fn apply_create_table(
     directory: PartitionDirectorySnapshot,
     replica_groups: Vec<ReplicaGroupRecord>,
     audit: Option<AuditInput>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = schema.validate() {
-        return Ok((invalid_arg(err.to_string()), SnapshotDelta::default()));
-    }
-    if let Err(err) = directory.validate() {
-        return Ok((invalid_arg(err.to_string()), SnapshotDelta::default()));
-    }
+) -> ApplyResult {
+    schema.validate().map_err(ApplyRejection::invalid)?;
+    directory.validate().map_err(ApplyRejection::invalid)?;
     if directory.table_id != schema.id {
-        return Ok((
-            invalid_arg("partition directory table_id mismatches table schema id"),
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::invalid_arg(
+            "partition directory table_id mismatches table schema id",
+        )
+        .into());
     }
     for group in &replica_groups {
-        if let Err(err) = group.validate() {
-            return Ok((invalid_arg(err.to_string()), SnapshotDelta::default()));
-        }
+        group.validate().map_err(ApplyRejection::invalid)?;
     }
 
     let mut tbl = tx.open_table(TABLE_CATALOG)?;
     if tbl.get(schema.name.as_bytes())?.is_some() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::Conflict,
-                message: format!("table '{}' already exists", schema.name),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(
+            ApplyRejection::conflict(format!("table '{}' already exists", schema.name)).into(),
+        );
     }
     if tbl.len()? >= MAX_RECORDS {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::ResourceExhausted,
-                message: "table_catalog limit reached".into(),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::resource_exhausted("table_catalog limit reached").into());
     }
 
     let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES)?;
     let dir_key = schema.id.get().to_be_bytes();
     if dir_tbl.get(dir_key.as_slice())?.is_some() {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::Conflict,
-                message: format!("table ID {} already exists", schema.id),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(
+            ApplyRejection::conflict(format!("table ID {} already exists", schema.id)).into(),
+        );
     }
 
     let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
@@ -76,13 +56,11 @@ pub(super) fn apply_create_table(
     }
     for part in &directory.partitions {
         if grp_tbl.get(part.group_id.as_bytes().as_slice())?.is_none() {
-            return Ok((
-                ApplyOutcome::Rejected {
-                    kind: RejectedKind::NotFound,
-                    message: format!("replica group {} not found for partition", part.group_id),
-                },
-                SnapshotDelta::default(),
-            ));
+            return Err(ApplyRejection::not_found(format!(
+                "replica group {} not found for partition",
+                part.group_id
+            ))
+            .into());
         }
     }
     drop(grp_tbl);
@@ -136,21 +114,13 @@ pub(super) fn apply_delete_table(
     meta: &mut RaftMeta,
     table_name: String,
     audit: Option<AuditInput>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     let mut tbl = tx.open_table(TABLE_CATALOG)?;
-    let Some(schema) = decode_guard::<TableSchema>(
+    let schema = decode_guard::<TableSchema>(
         tbl.get(table_name.as_bytes())?,
         "corrupt table_catalog record",
     )?
-    else {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::NotFound,
-                message: format!("table '{table_name}' not found"),
-            },
-            SnapshotDelta::default(),
-        ));
-    };
+    .ok_or_else(|| ApplyRejection::not_found(format!("table '{table_name}' not found")))?;
     tbl.remove(table_name.as_bytes())?;
     drop(tbl);
 
@@ -197,65 +167,45 @@ pub(super) fn apply_flip_partition_directory(
     directory: PartitionDirectorySnapshot,
     replica_groups: Vec<ReplicaGroupRecord>,
     audit: Option<AuditInput>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = table_id.validate() {
-        return Ok((invalid_arg(err.to_string()), SnapshotDelta::default()));
-    }
-    if let Err(err) = directory.validate() {
-        return Ok((invalid_arg(err.to_string()), SnapshotDelta::default()));
-    }
+) -> ApplyResult {
+    table_id.validate().map_err(ApplyRejection::invalid)?;
+    directory.validate().map_err(ApplyRejection::invalid)?;
     if directory.table_id != table_id {
-        return Ok((
-            invalid_arg("partition directory table_id mismatches command table_id"),
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::invalid_arg(
+            "partition directory table_id mismatches command table_id",
+        )
+        .into());
     }
     for group in &replica_groups {
-        if let Err(err) = group.validate() {
-            return Ok((invalid_arg(err.to_string()), SnapshotDelta::default()));
-        }
+        group.validate().map_err(ApplyRejection::invalid)?;
     }
 
     let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES)?;
     let dir_key = table_id.get().to_be_bytes();
-    let Some(current) = decode_guard::<PartitionDirectorySnapshot>(
+    let current = decode_guard::<PartitionDirectorySnapshot>(
         dir_tbl.get(dir_key.as_slice())?,
         "corrupt partition_directories record",
     )?
-    else {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::NotFound,
-                message: format!("partition directory for table {table_id} not found"),
-            },
-            SnapshotDelta::default(),
-        ));
-    };
+    .ok_or_else(|| {
+        ApplyRejection::not_found(format!(
+            "partition directory for table {table_id} not found"
+        ))
+    })?;
 
     if current.epoch != expected_epoch {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::Conflict,
-                message: format!(
-                    "partition directory epoch mismatch: expected {expected_epoch}, current {}",
-                    current.epoch
-                ),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::conflict(format!(
+            "partition directory epoch mismatch: expected {expected_epoch}, current {}",
+            current.epoch
+        ))
+        .into());
     }
     if directory.epoch != expected_epoch.saturating_add(1) {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::Conflict,
-                message: format!(
-                    "partition directory epoch must advance from {expected_epoch} to {}, got {}",
-                    expected_epoch.saturating_add(1),
-                    directory.epoch
-                ),
-            },
-            SnapshotDelta::default(),
-        ));
+        return Err(ApplyRejection::conflict(format!(
+            "partition directory epoch must advance from {expected_epoch} to {}, got {}",
+            expected_epoch.saturating_add(1),
+            directory.epoch
+        ))
+        .into());
     }
 
     let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
@@ -265,13 +215,11 @@ pub(super) fn apply_flip_partition_directory(
     }
     for part in &directory.partitions {
         if grp_tbl.get(part.group_id.as_bytes().as_slice())?.is_none() {
-            return Ok((
-                ApplyOutcome::Rejected {
-                    kind: RejectedKind::NotFound,
-                    message: format!("replica group {} not found for partition", part.group_id),
-                },
-                SnapshotDelta::default(),
-            ));
+            return Err(ApplyRejection::not_found(format!(
+                "replica group {} not found for partition",
+                part.group_id
+            ))
+            .into());
         }
     }
     drop(grp_tbl);
@@ -328,18 +276,11 @@ fn advance_table_counters(
     }
 }
 
-fn invalid_arg(message: impl Into<String>) -> ApplyOutcome {
-    ApplyOutcome::Rejected {
-        kind: RejectedKind::InvalidArgument,
-        message: message.into(),
-    }
-}
-
 pub(super) fn apply_tables_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     match cmd {
         ControllerCommand::CreateTable {
             schema,
@@ -365,9 +306,6 @@ pub(super) fn apply_tables_command(
             replica_groups,
             audit,
         ),
-        _ => Ok((
-            invalid_arg("unexpected non-tables command"),
-            SnapshotDelta::default(),
-        )),
+        _ => Err(ApplyRejection::invalid_arg("unexpected non-tables command").into()),
     }
 }

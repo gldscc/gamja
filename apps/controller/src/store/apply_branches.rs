@@ -1,5 +1,6 @@
 use super::{
     AUDIT_LOG, OPS_STATE,
+    apply::{ApplyRejection, ApplyResult},
     apply_ops::append_outbox_event_in_tx,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     decode_guard, encode,
@@ -43,16 +44,6 @@ pub(in crate::store) fn decode_branch_ts_ops_key(key: &[u8]) -> Option<(u64, u64
     Some((ts, rev))
 }
 
-fn rejected(kind: RejectedKind, message: impl Into<String>) -> (ApplyOutcome, SnapshotDelta) {
-    (
-        ApplyOutcome::Rejected {
-            kind,
-            message: message.into(),
-        },
-        SnapshotDelta::default(),
-    )
-}
-
 fn resolve_as_of_in_tx(
     tbl: &kv::Table<'_, '_, &[u8], &[u8]>,
     current_rev: u64,
@@ -94,17 +85,14 @@ pub(super) fn apply_create_branch(
     req: CreateBranchReq,
     now_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = req.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
+) -> ApplyResult {
+    req.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = branch_ops_key(&req.branch_id);
     if tbl.get(key.as_slice())?.is_some() {
-        return Ok(rejected(
-            RejectedKind::Conflict,
-            format!("branch '{}' already exists", req.branch_id),
-        ));
+        return Err(
+            ApplyRejection::conflict(format!("branch '{}' already exists", req.branch_id)).into(),
+        );
     }
 
     let mut parent_base_gen = None;
@@ -112,39 +100,30 @@ pub(super) fn apply_create_branch(
         && !parent.is_main()
     {
         let p_key = branch_ops_key(parent);
-        let Some(p_ref) = decode_guard::<BranchRef>(
+        let p_ref = decode_guard::<BranchRef>(
             tbl.get(p_key.as_slice())?,
             "corrupt ops_state parent branch record",
         )?
-        else {
-            return Ok(rejected(
-                RejectedKind::NotFound,
-                format!("parent branch '{}' not found", parent),
-            ));
-        };
+        .ok_or_else(|| ApplyRejection::not_found(format!("parent branch '{parent}' not found")))?;
         if p_ref.status != BranchStatus::Active {
-            return Ok(rejected(
-                RejectedKind::Conflict,
-                format!("parent branch '{}' is not active", parent),
-            ));
+            return Err(ApplyRejection::conflict(format!(
+                "parent branch '{parent}' is not active"
+            ))
+            .into());
         }
         parent_base_gen = Some(p_ref.base_generation);
     }
 
     let next_rev = meta.revision.saturating_add(1);
     let resolved_as_of_gen = match req.as_of {
-        Some(AsOfPoint::Generation(g)) => {
-            match resolve_as_of_in_tx(&tbl, meta.revision, AsOfPoint::Generation(g))? {
-                Ok(resolved) => Some(resolved),
-                Err(kind) => return Ok(rejected(kind, format!("generation {g} not found"))),
-            }
-        }
-        Some(AsOfPoint::TimestampMs(ts)) => {
-            match resolve_as_of_in_tx(&tbl, meta.revision, AsOfPoint::TimestampMs(ts))? {
-                Ok(resolved) => Some(resolved),
-                Err(kind) => return Ok(rejected(kind, format!("timestamp {ts} not found"))),
-            }
-        }
+        Some(AsOfPoint::Generation(g)) => Some(
+            resolve_as_of_in_tx(&tbl, meta.revision, AsOfPoint::Generation(g))?
+                .map_err(|kind| ApplyRejection::new(kind, format!("generation {g} not found")))?,
+        ),
+        Some(AsOfPoint::TimestampMs(ts)) => Some(
+            resolve_as_of_in_tx(&tbl, meta.revision, AsOfPoint::TimestampMs(ts))?
+                .map_err(|kind| ApplyRejection::new(kind, format!("timestamp {ts} not found")))?,
+        ),
         Some(AsOfPoint::Latest) | None => None,
     };
 
@@ -217,45 +196,39 @@ pub(super) fn apply_merge_branch(
     req: MergeBranchReq,
     now_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = req.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
+) -> ApplyResult {
+    req.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let src_key = branch_ops_key(&req.source_branch);
-    let Some(mut src_ref) = decode_guard::<BranchRef>(
+    let mut src_ref = decode_guard::<BranchRef>(
         tbl.get(src_key.as_slice())?,
         "corrupt ops_state source branch record",
     )?
-    else {
-        return Ok(rejected(
-            RejectedKind::NotFound,
-            format!("source branch '{}' not found", req.source_branch),
-        ));
-    };
+    .ok_or_else(|| {
+        ApplyRejection::not_found(format!("source branch '{}' not found", req.source_branch))
+    })?;
     if src_ref.status != BranchStatus::Active {
-        return Ok(rejected(
-            RejectedKind::Conflict,
-            format!("source branch '{}' is not active", req.source_branch),
-        ));
+        return Err(ApplyRejection::conflict(format!(
+            "source branch '{}' is not active",
+            req.source_branch
+        ))
+        .into());
     }
     if !req.target_branch.is_main() {
         let dst_key = branch_ops_key(&req.target_branch);
-        let Some(dst_ref) = decode_guard::<BranchRef>(
+        let dst_ref = decode_guard::<BranchRef>(
             tbl.get(dst_key.as_slice())?,
             "corrupt ops_state target branch record",
         )?
-        else {
-            return Ok(rejected(
-                RejectedKind::NotFound,
-                format!("target branch '{}' not found", req.target_branch),
-            ));
-        };
+        .ok_or_else(|| {
+            ApplyRejection::not_found(format!("target branch '{}' not found", req.target_branch))
+        })?;
         if dst_ref.status != BranchStatus::Active {
-            return Ok(rejected(
-                RejectedKind::Conflict,
-                format!("target branch '{}' is not active", req.target_branch),
-            ));
+            return Err(ApplyRejection::conflict(format!(
+                "target branch '{}' is not active",
+                req.target_branch
+            ))
+            .into());
         }
     }
 
@@ -313,17 +286,14 @@ pub(super) fn apply_delete_branch(
     meta: &mut RaftMeta,
     req: DeleteBranchReq,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = req.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
+) -> ApplyResult {
+    req.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = branch_ops_key(&req.branch_id);
     if tbl.get(key.as_slice())?.is_none() {
-        return Ok(rejected(
-            RejectedKind::NotFound,
-            format!("branch '{}' not found", req.branch_id),
-        ));
+        return Err(
+            ApplyRejection::not_found(format!("branch '{}' not found", req.branch_id)).into(),
+        );
     }
 
     let mut children: BTreeMap<String, BranchRef> = BTreeMap::new();
@@ -343,13 +313,11 @@ pub(super) fn apply_delete_branch(
             && other.status == BranchStatus::Active
             && other.parent_branch.as_ref() == Some(&req.branch_id)
         {
-            return Ok(rejected(
-                RejectedKind::Conflict,
-                format!(
-                    "cannot delete branch '{}' while child branch '{}' is active",
-                    req.branch_id, other.branch_id
-                ),
-            ));
+            return Err(ApplyRejection::conflict(format!(
+                "cannot delete branch '{}' while child branch '{}' is active",
+                req.branch_id, other.branch_id
+            ))
+            .into());
         }
     }
 
@@ -397,7 +365,7 @@ pub(super) fn apply_branches_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     match cmd {
         ControllerCommand::CreateBranch { req, now_ms, audit } => {
             apply_create_branch(tx, meta, req, now_ms, audit)
@@ -406,9 +374,6 @@ pub(super) fn apply_branches_command(
             apply_merge_branch(tx, meta, req, now_ms, audit)
         }
         ControllerCommand::DeleteBranch { req, audit } => apply_delete_branch(tx, meta, req, audit),
-        _ => Ok(rejected(
-            RejectedKind::InvalidArgument,
-            "unexpected non-branches command",
-        )),
+        _ => Err(ApplyRejection::invalid_arg("unexpected non-branches command").into()),
     }
 }

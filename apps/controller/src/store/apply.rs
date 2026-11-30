@@ -24,6 +24,105 @@ use kv::Database;
 use model::{Error, Result};
 use std::sync::Arc;
 
+impl ApplyOutcome {
+    pub(super) fn rejected(
+        kind: RejectedKind,
+        message: impl Into<String>,
+    ) -> (Self, SnapshotDelta) {
+        (
+            Self::Rejected {
+                kind,
+                message: message.into(),
+            },
+            SnapshotDelta::default(),
+        )
+    }
+
+    pub(super) fn invalid_arg(message: impl Into<String>) -> (Self, SnapshotDelta) {
+        Self::rejected(RejectedKind::InvalidArgument, message)
+    }
+
+    pub(super) fn from_model_error(err: Error) -> (Self, SnapshotDelta) {
+        let rejection = ApplyRejection::from_model_error(err);
+        Self::rejected(rejection.kind, rejection.message)
+    }
+}
+
+pub(super) struct ApplyRejection {
+    pub(super) kind: RejectedKind,
+    pub(super) message: String,
+}
+
+impl ApplyRejection {
+    pub(super) fn new(kind: RejectedKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn invalid_arg(message: impl Into<String>) -> Self {
+        Self::new(RejectedKind::InvalidArgument, message)
+    }
+
+    pub(super) fn invalid(err: impl std::fmt::Display) -> Self {
+        Self::invalid_arg(err.to_string())
+    }
+
+    pub(super) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(RejectedKind::NotFound, message)
+    }
+
+    pub(super) fn conflict(message: impl Into<String>) -> Self {
+        Self::new(RejectedKind::Conflict, message)
+    }
+
+    pub(super) fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(RejectedKind::Unauthorized, message)
+    }
+
+    pub(super) fn resource_exhausted(message: impl Into<String>) -> Self {
+        Self::new(RejectedKind::ResourceExhausted, message)
+    }
+
+    pub(super) fn from_model_error(err: Error) -> Self {
+        match err {
+            Error::NotFound => Self::not_found("not found"),
+            Error::Unauthorized => Self::unauthorized("unauthorized"),
+            Error::Conflict(msg) => Self::conflict(msg),
+            Error::ResourceExhausted(msg) => Self::resource_exhausted(msg),
+            other => Self::invalid_arg(other.to_string()),
+        }
+    }
+}
+
+pub(super) enum ApplyError {
+    Fatal(Error),
+    Rejected(ApplyRejection),
+}
+
+impl From<Error> for ApplyError {
+    fn from(err: Error) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+impl From<ApplyRejection> for ApplyError {
+    fn from(rej: ApplyRejection) -> Self {
+        Self::Rejected(rej)
+    }
+}
+
+pub(super) type ApplyResult<T = (ApplyOutcome, SnapshotDelta)> = std::result::Result<T, ApplyError>;
+
+fn finish_apply(res: ApplyResult) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    match res {
+        Ok(ok) => Ok(ok),
+        Err(ApplyError::Fatal(err)) => Err(err),
+        Err(ApplyError::Rejected(rej)) => Ok(ApplyOutcome::rejected(rej.kind, rej.message)),
+    }
+}
+
 pub(super) fn apply_locked(
     db: &Database,
     snapshot: &ArcSwap<ControllerReadSnapshot>,
@@ -83,22 +182,19 @@ fn apply_command_in_tx(
     if !matches!(cmd, ControllerCommand::Batch { .. })
         && let Err((kind, message)) = cmd.validate_payload()
     {
-        return Ok((
-            ApplyOutcome::Rejected { kind, message },
-            SnapshotDelta::default(),
-        ));
+        return Ok(ApplyOutcome::rejected(kind, message));
     }
 
     match cmd.domain() {
         CommandDomain::Control => apply_control_command(tx, meta, cmd),
-        CommandDomain::Pki => apply_pki_command(tx, meta, cmd),
-        CommandDomain::Topology => apply_topology_command(tx, meta, cmd),
-        CommandDomain::Tables => apply_tables_command(tx, meta, cmd),
-        CommandDomain::Ops => apply_ops_command(tx, meta, cmd),
-        CommandDomain::Branches => apply_branches_command(tx, meta, cmd),
-        CommandDomain::Projections => apply_projections_command(tx, meta, cmd),
-        CommandDomain::AutoRag => apply_autorag_command(tx, meta, cmd),
-        CommandDomain::Shield => apply_shield_command(tx, meta, cmd),
+        CommandDomain::Pki => finish_apply(apply_pki_command(tx, meta, cmd)),
+        CommandDomain::Topology => finish_apply(apply_topology_command(tx, meta, cmd)),
+        CommandDomain::Tables => finish_apply(apply_tables_command(tx, meta, cmd)),
+        CommandDomain::Ops => finish_apply(apply_ops_command(tx, meta, cmd)),
+        CommandDomain::Branches => finish_apply(apply_branches_command(tx, meta, cmd)),
+        CommandDomain::Projections => finish_apply(apply_projections_command(tx, meta, cmd)),
+        CommandDomain::AutoRag => finish_apply(apply_autorag_command(tx, meta, cmd)),
+        CommandDomain::Shield => finish_apply(apply_shield_command(tx, meta, cmd)),
     }
 }
 
@@ -125,13 +221,7 @@ fn apply_control_command(
             }
             Ok((ApplyOutcome::Batch(outcomes), combined_delta))
         }
-        _ => Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: "unexpected non-control command".into(),
-            },
-            SnapshotDelta::default(),
-        )),
+        _ => Ok(ApplyOutcome::invalid_arg("unexpected non-control command")),
     }
 }
 
@@ -139,7 +229,7 @@ fn apply_topology_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     match cmd {
         ControllerCommand::UpsertAgent { record } => apply_upsert_agent(tx, meta, record),
         ControllerCommand::UpsertReplicaGroup { record } => {
@@ -180,12 +270,6 @@ fn apply_topology_command(
         ControllerCommand::SetAgentsState { updates, audit } => {
             apply_set_agents_state(tx, meta, updates, audit)
         }
-        _ => Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::InvalidArgument,
-                message: "unexpected non-topology command".into(),
-            },
-            SnapshotDelta::default(),
-        )),
+        _ => Err(ApplyRejection::invalid_arg("unexpected non-topology command").into()),
     }
 }

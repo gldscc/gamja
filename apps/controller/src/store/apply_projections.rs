@@ -1,8 +1,9 @@
 use super::{
     AUDIT_LOG, OPS_STATE,
+    apply::{ApplyRejection, ApplyResult},
     apply_branches::branch_ops_key,
     apply_ops::append_outbox_event_in_tx,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
     decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
@@ -25,16 +26,6 @@ pub(in crate::store) fn projection_ops_key(projection_id: &ProjectionId) -> Vec<
     key.extend_from_slice(OPS_PROJECTION_PREFIX);
     key.extend_from_slice(projection_id.as_bytes());
     key
-}
-
-fn rejected(kind: RejectedKind, message: impl Into<String>) -> (ApplyOutcome, SnapshotDelta) {
-    (
-        ApplyOutcome::Rejected {
-            kind,
-            message: message.into(),
-        },
-        SnapshotDelta::default(),
-    )
 }
 
 fn compute_tree_stats(req: &CreateProjectionReq) -> Result<(u64, u64, u64)> {
@@ -65,22 +56,18 @@ pub(super) fn apply_create_projection(
     req: CreateProjectionReq,
     now_ms: u64,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = req.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
-    let stats = match compute_tree_stats(&req) {
-        Ok(s) => s,
-        Err(err) => return Ok(rejected(RejectedKind::InvalidArgument, err.to_string())),
-    };
+) -> ApplyResult {
+    req.validate().map_err(ApplyRejection::invalid)?;
+    let stats = compute_tree_stats(&req).map_err(ApplyRejection::invalid)?;
 
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = projection_ops_key(&req.spec.projection_id);
     if tbl.get(key.as_slice())?.is_some() {
-        return Ok(rejected(
-            RejectedKind::Conflict,
-            format!("projection '{}' already exists", req.spec.projection_id),
-        ));
+        return Err(ApplyRejection::conflict(format!(
+            "projection '{}' already exists",
+            req.spec.projection_id
+        ))
+        .into());
     }
 
     if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode {
@@ -90,10 +77,9 @@ pub(super) fn apply_create_projection(
             "corrupt ops_state branch record during projection create",
         )? && br_ref.status != BranchStatus::Active
         {
-            return Ok(rejected(
-                RejectedKind::Conflict,
-                format!("branch '{branch_id}' is not active"),
-            ));
+            return Err(
+                ApplyRejection::conflict(format!("branch '{branch_id}' is not active")).into(),
+            );
         }
     }
 
@@ -158,17 +144,16 @@ pub(super) fn apply_delete_projection(
     meta: &mut RaftMeta,
     req: DeleteProjectionReq,
     audit: AuditInput,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    if let Err(err) = req.validate() {
-        return Ok(rejected(RejectedKind::InvalidArgument, err.to_string()));
-    }
+) -> ApplyResult {
+    req.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = projection_ops_key(&req.projection_id);
     if tbl.get(key.as_slice())?.is_none() {
-        return Ok(rejected(
-            RejectedKind::NotFound,
-            format!("projection '{}' not found", req.projection_id),
-        ));
+        return Err(ApplyRejection::not_found(format!(
+            "projection '{}' not found",
+            req.projection_id
+        ))
+        .into());
     }
     let _ = tbl.remove(key.as_slice())?;
     drop(tbl);
@@ -215,7 +200,7 @@ pub(super) fn apply_projections_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
+) -> ApplyResult {
     match cmd {
         ControllerCommand::CreateProjection { req, now_ms, audit } => {
             apply_create_projection(tx, meta, req, now_ms, audit)
@@ -223,9 +208,6 @@ pub(super) fn apply_projections_command(
         ControllerCommand::DeleteProjection { req, audit } => {
             apply_delete_projection(tx, meta, req, audit)
         }
-        _ => Ok(rejected(
-            RejectedKind::InvalidArgument,
-            "unexpected non-projections command",
-        )),
+        _ => Err(ApplyRejection::invalid_arg("unexpected non-projections command").into()),
     }
 }
