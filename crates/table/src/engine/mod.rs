@@ -44,8 +44,8 @@ use contracts::table::{
     TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
     VectorQueryResp, VectorSearchPort, decode_table_schema, encode_table_schema,
 };
-use model::{Error, Result};
-use parking_lot::RwLock;
+use model::{CachePadded, Error, Result};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -74,6 +74,14 @@ pub(crate) type SpfreshGenMap =
 pub(crate) type VecDeltaTrackerMap =
     Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::VecDeltaTracker>>>>;
 
+pub(crate) const WRITE_LOCK_SHARDS: usize = 64;
+pub(crate) type WriteLockShards = [CachePadded<Mutex<()>>; WRITE_LOCK_SHARDS];
+
+#[inline]
+pub(crate) fn write_lock_shard_index(table_id: TableId) -> usize {
+    (table_id.0 as usize) & (WRITE_LOCK_SHARDS - 1)
+}
+
 #[derive(Clone)]
 struct CachedTableSchema {
     schema: Arc<TableSchema>,
@@ -89,8 +97,9 @@ pub struct TableEngine {
     pub(crate) default_partition_id: PartitionId,
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
-    pub(crate) write_lock: Arc<parking_lot::Mutex<()>>,
-    pub(crate) vector_maint_lock: Arc<parking_lot::Mutex<()>>,
+    pub(crate) write_locks: Arc<WriteLockShards>,
+    pub(crate) ddl_lock: Arc<Mutex<()>>,
+    pub(crate) vector_maint_lock: Arc<Mutex<()>>,
     schemas: Arc<RwLock<BTreeMap<TableId, CachedTableSchema>>>,
     schema_ddl_epoch: Arc<AtomicU64>,
     schema_ddl_gen: Arc<AtomicU64>,
@@ -125,8 +134,9 @@ impl TableEngine {
             default_partition_id: PartitionId(1),
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(system_now_ms),
-            write_lock: Arc::new(parking_lot::Mutex::new(())),
-            vector_maint_lock: Arc::new(parking_lot::Mutex::new(())),
+            write_locks: Arc::new(std::array::from_fn(|_| CachePadded::new(Mutex::new(())))),
+            ddl_lock: Arc::new(Mutex::new(())),
+            vector_maint_lock: Arc::new(Mutex::new(())),
             schemas: Arc::new(RwLock::new(BTreeMap::new())),
             schema_ddl_epoch: Arc::new(AtomicU64::new(0)),
             schema_ddl_gen: Arc::new(AtomicU64::new(0)),
@@ -226,6 +236,24 @@ impl TableEngine {
         &self.bridge
     }
 
+    pub(crate) fn lock_write_shard(&self, table_id: TableId) -> MutexGuard<'_, ()> {
+        self.write_locks[write_lock_shard_index(table_id)].lock()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn lock_write_shards(&self, table_ids: &[TableId]) -> Vec<MutexGuard<'_, ()>> {
+        let mut indices: Vec<usize> = table_ids
+            .iter()
+            .map(|&tid| write_lock_shard_index(tid))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .into_iter()
+            .map(|idx| self.write_locks[idx].lock())
+            .collect()
+    }
+
     /// Creates a new logical table and persists its validated `TableSchema`.
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
@@ -248,38 +276,45 @@ impl TableEngine {
         let counters_bytes = TableCounters::default().encode();
         let split_bytes = codec::SplitFenceState::default().encode()?;
 
-        self.execute_write_tx(schema.id, &ctx, |tx| {
-            if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
-                return Err(Error::Conflict("table id or name already exists".into()));
-            }
-            tx.put(&global_id_key, &encoded)?;
-            tx.put(&global_name_key, &id_bytes)?;
-            tx.put(&local_schema_key, &encoded)?;
-            tx.put(&cdc_seq_key, &zero_u64)?;
-            tx.put(&cdc_ack_key, &zero_u64)?;
-            tx.put(&counters_key, &counters_bytes)?;
-            tx.put(&split_key, &split_bytes)?;
-            Ok(())
-        })?;
-        let commit_gen = self.store.generation()?;
-        self.bridge.after_commit(&ctx, commit_gen)?;
+        let commit_gen = {
+            // Serialize global schema directory / name-pointer DDL across all tables while
+            // acquiring the target table's write shard inside `execute_write_tx` (`ddl_lock` -> shard).
+            let _ddl_guard = self.ddl_lock.lock();
+            self.execute_write_tx(schema.id, &ctx, |tx| {
+                if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
+                    return Err(Error::Conflict("table id or name already exists".into()));
+                }
+                tx.put(&global_id_key, &encoded)?;
+                tx.put(&global_name_key, &id_bytes)?;
+                tx.put(&local_schema_key, &encoded)?;
+                tx.put(&cdc_seq_key, &zero_u64)?;
+                tx.put(&cdc_ack_key, &zero_u64)?;
+                tx.put(&counters_key, &counters_bytes)?;
+                tx.put(&split_key, &split_bytes)?;
+                Ok(())
+            })?;
+            let commit_gen = self.store.generation()?;
 
-        let arc = Arc::new(schema.clone());
-        self.schema_ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
-        self.schema_known_gen.store(commit_gen, Ordering::Release);
-        let ddl_epoch = self
-            .schema_ddl_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.schemas.write().insert(
-            schema.id,
-            CachedTableSchema {
-                schema: arc,
-                verified_snap_gen: commit_gen,
-                ddl_epoch,
-            },
-        );
-        self.names.write().insert(schema.name.clone(), schema.id);
+            let arc = Arc::new(schema.clone());
+            self.schema_ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
+            self.schema_known_gen
+                .fetch_max(commit_gen, Ordering::AcqRel);
+            let ddl_epoch = self
+                .schema_ddl_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            self.schemas.write().insert(
+                schema.id,
+                CachedTableSchema {
+                    schema: arc,
+                    verified_snap_gen: commit_gen,
+                    ddl_epoch,
+                },
+            );
+            self.names.write().insert(schema.name.clone(), schema.id);
+            commit_gen
+        };
+        self.bridge.after_commit(&ctx, commit_gen)?;
         for vidx in &schema.vector_indexes {
             let vidx_id = keys::deterministic_index_id(&vidx.name);
             self.spfresh_gen_state(schema.id, vidx_id).bump();
@@ -297,8 +332,9 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let schema_name = {
-            let _guard = self.write_lock.lock();
+        {
+            let _ddl_guard = self.ddl_lock.lock();
+            let _write_guard = self.lock_write_shard(table_id);
             let snap = self.store.snapshot()?;
             let local_schema_key = keys::meta_key(table_id, b"schema")?;
             let raw_schema = snap.get(&local_schema_key)?.ok_or(Error::NotFound)?;
@@ -367,20 +403,19 @@ impl TableEngine {
                 if is_final_batch {
                     let commit_gen = self.store.generation()?;
                     self.schema_ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
-                    self.schema_known_gen.store(commit_gen, Ordering::Release);
+                    self.schema_known_gen
+                        .fetch_max(commit_gen, Ordering::AcqRel);
                     self.schema_ddl_epoch.fetch_add(1, Ordering::AcqRel);
                     self.schemas.write().remove(&table_id);
+                    self.names.write().remove(&schema.name);
                     break;
                 }
             }
             self.vector_perf
                 .adjust_hot_extent_bytes(0, deleted_extent_bytes);
-            schema.name
-        };
+        }
 
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        self.schemas.write().remove(&table_id);
-        self.names.write().remove(&schema_name);
         self.ops.write().remove(&table_id);
         self.spfresh_indexes
             .write()
@@ -439,7 +474,7 @@ impl TableEngine {
             pre_gen.is_some_and(|g| g <= known) && post_gen >= known
         };
         if safe_to_advance {
-            self.schema_known_gen.store(post_gen, Ordering::Release);
+            self.schema_known_gen.fetch_max(post_gen, Ordering::AcqRel);
         }
     }
 
@@ -848,6 +883,286 @@ mod schema_cache_tests {
             reopened.get_table_schema(tid),
             Err(Error::NotFound)
         ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod write_lock_shard_tests {
+    use super::*;
+    use contracts::table::{
+        AttributeType, AttributeValue, GetItemReq, KeyAttribute, KeySchema, ProvisionedThroughput,
+        PutItemReq, ReturnValues, UpdateItemReq,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use volume::{Limits, device::Group};
+
+    fn test_schema(id: TableId, name: &str) -> TableSchema {
+        TableSchema {
+            id,
+            name: name.into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1000,
+        }
+    }
+
+    struct RendezvousBridge {
+        store: Arc<Store>,
+        target_in_flight: usize,
+        armed: std::sync::atomic::AtomicBool,
+        state: StdMutex<(usize, usize)>,
+        cv: Condvar,
+    }
+
+    impl RendezvousBridge {
+        fn new(store: Arc<Store>, target_in_flight: usize) -> Self {
+            Self {
+                store,
+                target_in_flight,
+                armed: std::sync::atomic::AtomicBool::new(false),
+                state: StdMutex::new((0, 0)),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn arm(&self) {
+            self.armed.store(true, Ordering::Release);
+        }
+
+        fn peak_in_flight(&self) -> usize {
+            self.state.lock().unwrap().1
+        }
+    }
+
+    impl DurabilityBridge for RendezvousBridge {
+        fn commit_kv_ops(&self, table_id: TableId, encoded_ops: &[u8]) -> Result<bool> {
+            let _ = (table_id, encoded_ops);
+            if self.armed.load(Ordering::Acquire) {
+                let mut guard = self.state.lock().unwrap();
+                guard.0 += 1;
+                guard.1 = guard.1.max(guard.0);
+                if guard.0 >= self.target_in_flight {
+                    self.cv.notify_all();
+                } else {
+                    let deadline = Duration::from_secs(2);
+                    let (g, wait_res) = self
+                        .cv
+                        .wait_timeout_while(guard, deadline, |(_, peak)| {
+                            *peak < self.target_in_flight
+                        })
+                        .unwrap();
+                    guard = g;
+                    if wait_res.timed_out() && guard.1 < self.target_in_flight {
+                        guard.0 -= 1;
+                        return Err(Error::Conflict(
+                            "timed out waiting for concurrent multi-table commits".into(),
+                        ));
+                    }
+                }
+                guard.0 -= 1;
+                drop(guard);
+            }
+            let _ = self.store;
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn write_lock_shards_are_cache_line_padded_and_64_way_indexed() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<Mutex<()>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= 64);
+        assert_eq!(write_lock_shard_index(TableId(1)), 1);
+        assert_eq!(write_lock_shard_index(TableId(64)), 0);
+        assert_eq!(write_lock_shard_index(TableId(65)), 1);
+    }
+
+    #[test]
+    fn multi_table_concurrent_writes_proceed_in_parallel_without_serializing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("multi-table-concurrent.img");
+        let store = Arc::new(Store::new(
+            Group::create_image(&img, 32 << 20)?,
+            Limits::default(),
+        )?);
+        let table_count = 4usize;
+        let bridge = Arc::new(RendezvousBridge::new(Arc::clone(&store), table_count));
+        let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone());
+
+        for idx in 0..table_count {
+            let tid = TableId(100 + idx as u64);
+            engine.create_table(&test_schema(tid, &format!("tbl-{idx}")))?;
+        }
+        bridge.arm();
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(table_count);
+            for idx in 0..table_count {
+                let eng = engine.clone();
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let tid = TableId(100 + idx as u64);
+                    let mut item = BTreeMap::new();
+                    item.insert("pk".into(), AttributeValue::S(format!("row-{idx}")));
+                    item.insert("val".into(), AttributeValue::N("42".into()));
+                    eng.put_item(&PutItemReq {
+                        table_id: tid,
+                        item,
+                        condition: None,
+                        return_values: ReturnValues::None,
+                    })?;
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap()?;
+            }
+            Ok::<(), Error>(())
+        })?;
+
+        assert_eq!(bridge.peak_in_flight(), table_count);
+        for idx in 0..table_count {
+            let tid = TableId(100 + idx as u64);
+            let got = engine.get_item(&GetItemReq {
+                table_id: tid,
+                key: contracts::table::TableKey {
+                    pk: contracts::table::KeyScalar::String(format!("row-{idx}")),
+                    sk: None,
+                },
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+            })?;
+            assert!(got.item.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn per_table_serialization_ddl_serialization_and_sorted_shard_locking() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("per-table-and-ddl.img");
+        let store = Arc::new(Store::new(
+            Group::create_image(&img, 32 << 20)?,
+            Limits::default(),
+        )?);
+        let engine = TableEngine::new(Arc::clone(&store));
+
+        // 1) Same-table concurrent read-modify-write updates stay strictly serialized.
+        let tid = TableId(7);
+        engine.create_table(&test_schema(tid, "counters"))?;
+        let mut init = BTreeMap::new();
+        init.insert("pk".into(), AttributeValue::S("k".into()));
+        init.insert("cnt".into(), AttributeValue::N("0".into()));
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: init,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let eng = engine.clone();
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let mut names = BTreeMap::new();
+                    names.insert("#c".into(), "cnt".into());
+                    let mut values = BTreeMap::new();
+                    values.insert(":one".into(), AttributeValue::N("1".into()));
+                    for _ in 0..10 {
+                        eng.update_item(&UpdateItemReq {
+                            table_id: tid,
+                            key: contracts::table::TableKey {
+                                pk: contracts::table::KeyScalar::String("k".into()),
+                                sk: None,
+                            },
+                            update: contracts::table::UpdateExpr {
+                                expression: "SET #c = #c + :one".into(),
+                                expr_attr_names: names.clone(),
+                                expr_attr_values: values.clone(),
+                            },
+                            condition: None,
+                            return_values: ReturnValues::None,
+                        })?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().unwrap()?;
+            }
+            Ok::<(), Error>(())
+        })?;
+
+        let got = engine.get_item(&GetItemReq {
+            table_id: tid,
+            key: contracts::table::TableKey {
+                pk: contracts::table::KeyScalar::String("k".into()),
+                sk: None,
+            },
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+        })?;
+        assert_eq!(
+            got.item.unwrap().get("cnt"),
+            Some(&AttributeValue::N("40".into()))
+        );
+
+        // 2) Concurrent create_table with different TableIds & same TableName is serialized via ddl_lock.
+        let ok_count = AtomicUsize::new(0);
+        let conflict_count = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for offset in 0..2u64 {
+                let eng = engine.clone();
+                let ok_ref = &ok_count;
+                let conflict_ref = &conflict_count;
+                let bar = &barrier;
+                scope.spawn(move || {
+                    bar.wait();
+                    match eng.create_table(&test_schema(TableId(200 + offset), "shared-name")) {
+                        Ok(()) => {
+                            ok_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(Error::Conflict(_)) => {
+                            conflict_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(other) => panic!("unexpected create_table error: {other:?}"),
+                    }
+                });
+            }
+        });
+        assert_eq!(ok_count.load(Ordering::Relaxed), 1);
+        assert_eq!(conflict_count.load(Ordering::Relaxed), 1);
+        let resolved = engine.get_table_schema_by_name(
+            &TableName::parse("shared-name").expect("valid table name"),
+        )?;
+        assert!(resolved.id == TableId(200) || resolved.id == TableId(201));
+
+        // 3) Deterministic sorted & deduplicated multi-shard locking never self-deadlocks
+        // even when tables share a shard (TableId(1) & TableId(65)) or are passed out of order.
+        let guards = engine.lock_write_shards(&[TableId(65), TableId(10), TableId(1), TableId(10)]);
+        assert_eq!(guards.len(), 2);
+        drop(guards);
+
         Ok(())
     }
 }

@@ -387,7 +387,7 @@ impl TableEngine {
         ctx: &WriteContext,
         f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
     ) -> Result<T> {
-        let _guard = self.write_lock.lock();
+        let _guard = self.lock_write_shard(table_id);
         let snap = self.store.snapshot()?;
         let mut wtx = TableWriteTx::new(snap).with_cold_tier(self.cold_tier.clone());
         let out = f(&mut wtx)?;
