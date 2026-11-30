@@ -1,108 +1,40 @@
-# Gamja Linux Block 경로
+# Gamja Linux Block Path
 
-`apps/block-csi/src/kernel_map.rs`는 컨트롤러가 게시한 `PublishGrant`를
-커널용 맵으로 인코딩한다. 볼륨 레이아웃, writer generation, shard epoch의
-권위는 컨트롤러와 owner에 있다. `map.c`에서 맵을 검증하고 stripe shift와
-lane shift를 계산한다. 요청을 나눌 때는 맵 한 개를 고정하고 논리 오프셋을
-shift와 mask로 먼저 lane에 매핑한 뒤 해당 lane의 owner와 로컬 바이트 오프셋을
-얻는다. lane 배열의 순서는 배치 결과에 포함되며 shard ID 순서와 독립적이다.
+`apps/block-csi/src/kernel_map.rs` encodes the controller-published `PublishGrant` into a kernel map. Authority over volume layout, writer generation, and shard epochs resides with the controller and owners. `map.c` validates the map and computes the stripe shift and lane shift. When splitting a request, a single map is pinned; the logical offset is mapped to a lane via shift and mask first to obtain that lane's owner and local byte offset. The lane array order is part of the placement output and is independent of shard ID order.
 
-| 영역 | 길이 | 순서 |
+| Region | Length | Layout |
 | --- | ---: | --- |
-| 헤더 | 88 B | 매직 8 B, 버전 2 B, 예약 2 B, lane 수 2 B, 예약 2 B, 맵 epoch 8 B, attachment generation 8 B, 볼륨 바이트 8 B, stripe 바이트 8 B, 볼륨 ID 16 B, writer ID 16 B, 최대 전송 4 B, 예약 4 B |
-| lane | 56 B | shard ID 4 B, 포트 2 B, IP family 1 B, 예약 1 B, owner epoch 8 B, IP 16 B, Pool ID 16 B, IPv6 scope 4 B, IPv6 flowinfo 4 B |
+| Header | 88 B | magic 8 B, version 2 B, reserved 2 B, lane count 2 B, reserved 2 B, map epoch 8 B, attachment generation 8 B, volume bytes 8 B, stripe bytes 8 B, volume ID 16 B, writer ID 16 B, max transfer 4 B, reserved 4 B |
+| Lane | 56 B | shard ID 4 B, port 2 B, IP family 1 B, reserved 1 B, owner epoch 8 B, IP 16 B, Pool ID 16 B, IPv6 scope 4 B, IPv6 flowinfo 4 B |
 
-정수는 little-endian이며 IP는 네트워크 순서의 옥텟이다. IPv4는 앞의 4 B를
-사용한다. 버전 1은 2–64개의 2의 거듭제곱 lane 수를 지원한다. 예약 필드는
-0이며 맵 epoch는 현재 발행 규칙과 같은 lane epoch 합이다. `map_slot.c`는
-RCU로 맵을 게시하고 진행 중인 요청이 잡은 맵 참조를 보존한다. 후속 맵에서도
-레이아웃과 writer가 같아야 한다. 개별 lane의 epoch 역행과 epoch가 같은
-endpoint 변경은 거부한다. 큐를 멈춘 뒤 재연결하려면 더 높은 attachment
-generation이 필요하다.
+Integers are little-endian and IPs are in network byte order (IPv4 uses the first 4 B). Version 1 supports power-of-two lane counts from 2 to 64. Reserved fields are zero, and the map epoch equals the sum of lane epochs under the current publishing rule. `map_slot.c` publishes maps via RCU while preserving map references held by in-flight requests. Subsequent maps must keep the same layout and writer; individual lane epoch regressions and endpoint changes without an epoch bump are rejected. Reattaching after halting the queue requires a higher attachment generation.
 
-후속 맵을 게시하려면 호출자가 해당 범위의 큐를 정지해 진행 중인 I/O를
-정리하고, 이전 owner의 영속 writer 차단을 별도로 확인해야 한다.
-전체 맵 재연결은 볼륨 큐를 정지하고, 단일 샤드 이전은 이동 lane을 정지한다.
+Before publishing a subsequent map, the caller must quiesce the affected queue scope to drain in-flight I/O and separately verify persistent writer fencing on the previous owner. Full-map reattachment halts the volume queue, whereas single-shard relocation halts only the migrating lane.
 
-`device.c`는 워커의 모든 디스크가 공유하는 32개 `blk-mq` 요청 태그를
-사용하고, 인증된 owner 소켓으로 READ·WRITE·FLUSH를 보낸다. 각 디스크는
-기존 128 KiB 버퍼를 공유한다. 서로 다른 lane의 64 KiB 이하 요청 두 개는
-버퍼를 반씩 사용해 병렬로 진행한다. 더 큰 요청은 전체 버퍼를 사용한다.
-같은 lane을 사용하는 요청은 제출 순서를 유지한다. 전체 FLUSH는 앞선
-요청을 정리한 뒤 모든 활성 lane에서 완료되어야 한다. WRITE 본문 송신을
-시도한 뒤 결과를 확인하지 못하거나 owner가 `OutcomeUnknown`을 반환하면,
-현재 볼륨 grant의 해당 lane을 차단한다. 차단된 lane은 후속 I/O와 FLUSH를
-실패시키며 다른 lane의 독립 요청은 진행한다. 같은 커널 장치를 재연결할
-때는 더 높은 attachment generation의 grant가 owner FLUSH 검증을 통과한
-뒤 상태를 초기화한다.
-유휴 소켓은 기존 owner의 `LIMIT` 요청으로 유지한다. `control.c`는 권한 있는
-관리 프로세스가 전달한 kTLS 소켓을 검증·보존한다. TLS 핸드셰이크와 인증은
-소켓 인계 전에 관리 프로세스가 완료해야 한다. 연결 도구는 `TCP_NODELAY`를
-설정해 WRITE의 남은 TLS 조각이 앞선 조각의 지연 ACK를 기다리지 않게 한다.
+`device.c` uses 32 `blk-mq` request tags shared across all disks on a worker and sends `READ`, `WRITE`, and `FLUSH` over authenticated owner sockets. Each disk shares a `128 KiB` buffer: two `<= 64 KiB` requests targeting different lanes run in parallel using half of the buffer each, while larger requests use the entire buffer. Requests on the same lane preserve submission order. A full `FLUSH` drains prior requests and must complete across all active lanes. If sending a `WRITE` payload fails before its outcome is confirmed, or if the owner returns `OutcomeUnknown`, that lane is blocked for the current volume grant. A blocked lane fails subsequent I/O and `FLUSH` requests while independent requests on other lanes continue. When reattaching the same kernel device, state is reset only after a grant with a higher attachment generation passes owner `FLUSH` verification.
+Idle sockets are kept alive via `LIMIT` requests to the existing owner. `control.c` validates and retains kTLS sockets handed off by a privileged management process. TLS handshake and authentication must be completed by the management process prior to socket handoff. The connection helper sets `TCP_NODELAY` so trailing TLS fragments of a `WRITE` do not wait for delayed ACKs on preceding fragments.
 [Linux TLS handshake](https://docs.kernel.org/networking/tls-handshake.html) · [Linux blk-mq](https://docs.kernel.org/block/blk-mq.html)
 
-워커의 writer 권한을 교체할 때는 볼륨 큐를 멈추고, 이전 writer를 영속
-차단한 뒤 새 attachment generation과 owner 소켓을 함께 넘긴다.
+When replacing a worker's writer authority, halt the volume queue, persistently fence the previous writer, and then pass the new attachment generation together with the owner sockets.
 
-같은 writer로 샤드를 이전할 때는 `hold-lane`으로 해당 lane을 정지한다.
-정지 전에 접수한 해당 lane의 요청을 완료하고 이전 owner의 FLUSH를 확인한다.
-정지 이후 접수한 요청은 큐에서 대기하다 실행 시점에 현재 맵을 사용한다.
-정지 전에 접수된 전체 FLUSH는 기존 순서대로 실행하며, 새 전체 FLUSH나
-이동 lane에 걸친 요청의 순서 제약도 보존한다.
+When relocating a shard under the same writer, halt the target lane with `hold-lane`. Requests already admitted to that lane before the halt complete, and `FLUSH` is verified on the previous owner. Requests admitted after the halt wait in the queue and use the current map at execution time. Full `FLUSH` operations admitted before the halt execute in their existing order, and ordering constraints for new full `FLUSH` operations or requests spanning the migrating lane are preserved.
 
-이전 owner를 차단하고 새 owner에서 같은 writer를 활성화한 뒤
-`rebind-lane`으로 정확히 한 lane의 epoch와 인증된 소켓을 넘긴다.
-`resume-lane`이 해당 lane을 재개한다. 성공한 재연결은 다른 lane의
-소켓과 attachment generation을 유지한다. 실패 시 해당 lane은 정지 상태로 남는다.
+After fencing the previous owner and activating the same writer on the new owner, pass the single lane's epoch and authenticated socket with `rebind-lane`, then resume it with `resume-lane`. A successful rebind keeps the sockets and attachment generation of all other lanes intact; on failure, the target lane remains halted.
 
-CSI Node는 `hold-lane-relocation`으로 이동 lane을 볼륨 기록에 기록하고,
-이후 `resume-relocation`에 같은 writer generation의 후속 grant를 사용할
-수 있다. 커널 맵이 먼저 교체되고 노드 기록이 이전 맵을 가리키는 경우,
-노드가 정확한 후속 맵을 확인한 뒤 기록과 큐를 재개한다.
+The CSI Node records a migrating lane in the volume record via `hold-lane-relocation` and can subsequently supply a follow-up grant with the same writer generation to `resume-relocation`. If the kernel map was replaced first while the node record still points to an older map, the node verifies the matching follow-up map before updating its record and resuming the queue.
 
-Kubernetes에서 소켓의 네트워크 경로는 CSI Pod보다 오래 유지되어야 한다.
-시험에서는 CSI Node를 워커 네트워크에 두었다. Pod 네트워크에 연결한 소켓은
-커널이 참조를 보존해도 Pod 삭제 때 owner에 도달할 수 없었다.
+In Kubernetes, socket network paths must outlive the CSI Pod. In testing, the CSI Node ran on the host worker network; sockets connected on a Pod network could not reach the owner once the Pod was deleted even though the kernel retained the reference.
 
-CSI는 Linux 커널 블록 경로(`/dev/gamja-block-control`, `/dev/gamja{minor}`)만
-단일 경로로 사용한다. 커널 제어 장치나 kTLS를 사용할 수 없으면 즉시 실패한다(fail-closed).
-배포 이미지의 `gamja-kernel-attach`가 커널 연결을 설정한다. CSI Node 재시작 시 커널의 볼륨·writer·
-generation·route와 저장된 장치 번호를 함께 확인해 같은 장치를 인수한다. 해제도
-현재 커널 맵이 저장된 grant와 일치할 때만 수행한다.
+CSI uses the Linux kernel block path (`/dev/gamja-block-control`, `/dev/gamja{minor}`) exclusively and fails closed if the kernel control device or kTLS is unavailable. `gamja-kernel-attach` in the deployment image sets up the kernel attachment. On CSI Node restart, it verifies the kernel's volume, writer, generation, and route together with the stored device number to take over the same device. Detachment also proceeds only when the current kernel map matches the stored grant.
 
-실제 Kubernetes PVC에서 CSI Node 종료 후 같은 장치의 WRITE·FLUSH와 다른
-워커로의 재연결을 검증했다. 볼륨 전체 큐를 정지하는 shard 이전에서는
-열린 장치와 승인 데이터를 보존하고 이전 writer를 차단했다.
-[커널 I/O 검증](../../dev/verification/2026-11-22-kernel-block-direct-io.json) ·
-[PVC 이전 검증](../../dev/verification/2026-11-22-mounted-csi-relocation-and-lane-stall.json) ·
-[lane 병렬 실행 검증](../../dev/verification/2026-11-22-kernel-block-shard-dispatch.json) ·
-[이동 lane 정지와 CSI Node 재개 검증](../../dev/verification/2026-11-22-kernel-lane-relocation.json)
+On real Kubernetes PVCs, we verified `WRITE`/`FLUSH` on the same device after CSI Node termination as well as reattachment to another worker. During shard relocation with the volume queue halted, open devices and acknowledged data were preserved and the previous writer was fenced.
 
-`tests::kernel_decoder_matches_published_placement_and_relocated_lane`은
-Rust에서 발행한 맵으로 C 주소 계산기를 검사한다. 격리된 Linux 워커에서는
-`dev/benchmarks/block-csi/kernel-map/check-linux.sh`로 커널 모듈의
-map 교체와 기존 pin 보존을 검사할 수 있다. Linux arm64 6.8.0-117에서
-테스트 모듈을 로드해 이를 검증하고 언로드했다. 같은 환경에서 모듈을
-로드한 뒤 `sudo python3 dev/benchmarks/block-csi/write_outcome.py <attach-helper>`로
-TLS 테스트 owner의 응답에 따른 WRITE·FLUSH 차단과 grant 교체를 검사할 수 있다.
+`tests::kernel_decoder_matches_published_placement_and_relocated_lane` validates the C address calculator against maps published from Rust. On an isolated Linux worker, `dev/benchmarks/block-csi/kernel-map/check-linux.sh` verifies kernel map replacement and preservation of existing pins; this was verified by loading and unloading the test module on Linux arm64 6.8.0-117. In the same environment with the module loaded, `sudo python3 dev/benchmarks/block-csi/write_outcome.py <attach-helper>` tests `WRITE`/`FLUSH` blocking and grant replacement against responses from a TLS test owner.
 
-## 요청 지연 진단
+## Request Latency Diagnostics
 
-`gamja_block:gamja_block_request`는 요청 하나의 큐 대기, 워크큐 스케줄링,
-실행, 완료 준비 시간을 기록한다. `gamja_block:gamja_block_owner_rpc`는
-같은 요청 번호로 각 shard RPC의 순번, Pool ID, epoch, 소요 시간과 owner가
-보낸 `x-gamja-io-trace` 값을 기록한다. 여러 stripe를 지나는 요청과
-여러 lane에 보내는 FLUSH에는 RPC 기록이 여러 개 붙을 수 있다.
+`gamja_block:gamja_block_request` records a single request's queue wait, workqueue scheduling, execution, and completion-prep timestamps. `gamja_block:gamja_block_owner_rpc` records the sequence number, Pool ID, epoch, elapsed duration, and `x-gamja-io-trace` value returned by the owner for each shard RPC under the same request ID. Multi-stripe requests and multi-lane `FLUSH` operations may emit multiple RPC records.
 
-두 이벤트는 기본 비활성이다. 활성화한 요청에서만 추적 번호를 발급하고,
-owner RPC 이벤트가 활성일 때만 응답 ID를 파싱한다. ID가 없거나 중복 또는
-오류가 있으면 응답 자체의 성공·실패는 기존과 같고 진단 ID는 0이다.
+Both events are disabled by default. A trace ID is issued only for requests where tracing is enabled, and response IDs are parsed only when the owner RPC event is active. Missing, duplicated, or malformed IDs leave request success/failure unchanged and record a diagnostic ID of `0`.
 
-격리된 tracefs 인스턴스에서 두 이벤트를 켜고 요청 이벤트의
-`snapshot:1 if elapsed_ns > 50000000` 트리거를 사용하면 50 ms를 넘긴 첫
-요청의 직전 링을 보존할 수 있다. 캡처별로 Pool owner 로그를 분리하고
-`dev/benchmarks/block-csi/request_timing.py`에 snapshot, `--owner <pool>=<log>`,
-`--wall-offset-ns <min> <max>`를 넘겨 연결한다. 같은 캡처에서 커널 단조
-시각과 owner 벽시계 사이의 오프셋 범위를 측정해야 한다. 수집기는 RPC
-생존 구간 밖의 로그를 제외하고, 구간 안에서 중복되는 ID를 모호한 연결로
-보고한다. owner가 재시작하기 전과 후의 로그는 프로세스별로 분리한다.
+Enabling both events in an isolated `tracefs` instance with a `snapshot:1 if elapsed_ns > 50000000` trigger on the request event preserves the ring buffer leading up to the first request exceeding `50 ms`. Separate Pool owner logs per capture and pass the snapshot, `--owner <pool>=<log>`, and `--wall-offset-ns <min> <max>` to `dev/benchmarks/block-csi/request_timing.py` to correlate them. The offset range between kernel monotonic time and the owner wall clock must be measured in the same capture. The collector excludes logs outside the RPC lifetime window and reports duplicate IDs within the window as ambiguous correlations. Logs from before and after an owner restart must be separated per process.

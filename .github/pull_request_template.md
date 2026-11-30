@@ -1,35 +1,35 @@
-## 왜
+## Why
 
-<!-- 해결하려는 문제와 근거, 변경이 필요한 상황을 작성합니다. -->
+<!-- Describe the problem being solved, supporting evidence, and why the change is needed. -->
 
-## 무엇을
+## What
 
-<!-- 사용자나 운영자가 경험하는 변경 전후 동작과 주요 변경 사항을 작성합니다. -->
+<!-- Describe the before/after behavior seen by users or operators and the key changes made. -->
 
-## 어떻게
+## How
 
-<!-- 문제를 해결한 방법과 리뷰에 필요한 설계상 판단을 작성합니다. -->
+<!-- Explain the implementation approach and any design decisions relevant to review. -->
 
-## 검증
+## Verification
 
-<!-- 실제 수행한 검사와 결과, 수행하지 못한 검사 및 이유를 작성합니다. -->
+<!-- Record the checks actually run and their results, along with any checks not run and why. -->
 
-## 체크리스트
+## Checklist
 
-<!-- 실제 확인한 항목만 체크하고, 해당하지 않거나 미확인인 항목은 이유를 적습니다. 모든 품질·성능 점검은 이번 PR에서 수정·추가한 파일 범위를 기준으로 판단합니다. -->
+<!-- Check only items you have actually verified, and note reasons for any items that are N/A or unverified. All quality and performance checks apply to the files modified or added in this PR. -->
 
-### 아키텍처·책임 경계
-- [ ] 변경의 프로토콜·제어·저장·배포 계층과 각 책임의 소유 컴포넌트를 확인했다.
-- [ ] **클린아키텍처 (수정 범위 내)**: 각 책임을 소유 경계(`model` → `contracts` → 엔진·어댑터 → `apps`) 안에 두고, 내부 상태를 직접 수정·복제하지 않으며 경계를 넘는 연결은 명시적 계약을 사용했다.
-- [ ] 계약 변경의 생성 코드와 관련 소비자를 함께 반영했다. (해당 시)
+### Architecture & Responsibility Boundaries
+- [ ] Identified the protocol, control, storage, and deployment layers involved and the owning component for each responsibility.
+- [ ] **Clean Architecture (within modified scope)**: Kept each responsibility inside its owning boundary (`model` → `contracts` → engine/adapters → `apps`), avoided mutating or duplicating internal state, and used explicit contracts across boundaries.
+- [ ] Updated generated code and relevant consumers for any contract changes (if applicable).
 
-### 클린코드·SRP (수정 범위 내)
-- [ ] **클린코드**: 중복 로직·매직 값·불필요한 할당/복제·경고(`clippy`/lint)를 남기지 않고, 오류·경계 조건과 의도가 명확히 드러나게 작성했다.
-- [ ] **단일 파일·단일 함수·단일 책임(SRP)**: 수정·추가한 파일과 함수가 각각 하나의 명확한 책임만 갖도록 유지했으며, 역할이 섞인 비대 파일·장문 함수(God File/Function)를 만들지 않았다.
+### Clean Code & SRP (Within Modified Scope)
+- [ ] **Clean Code**: Left no duplicated logic, magic values, unnecessary allocations/clones, or lint/`clippy` warnings, and made error handling, boundary conditions, and intent clear.
+- [ ] **Single File, Single Function, Single Responsibility (SRP)**: Kept each modified or added file and function focused on a single clear responsibility without creating bloated God files or long God functions.
 
-### 스케일아웃 병목 점검 (수정 범위 내)
-- [ ] **멀티코어·멀티노드 병목**: 수정한 핫패스에서 요청당 전역 `Mutex` 직렬화, 비동기 리액터 스레드 내 동기 블로킹 I/O·`Drop` RPC, 무캐시 원격 RPC 증폭(N+1 조회 포함), 피어당 단일 연결 병목, 불필요한 대용량 복제를 유발하지 않음을 확인했다. (핫패스 비해당 시 사유 기록)
+### Scale-Out Bottleneck Review (Within Modified Scope)
+- [ ] **Multi-Core & Multi-Node Bottlenecks**: Verified that modified hot paths do not introduce per-request global `Mutex` serialization, synchronous blocking I/O or `Drop` RPCs on async reactor threads, uncached remote RPC amplification (including N+1 lookups), single-connection-per-peer bottlenecks, or unnecessary large-buffer clones. (If no hot paths were touched, state why.)
 
-### 검증·PR 문서
-- [ ] 실제 수행한 검증 결과와 미검증 사유를 위에 기록했다.
-- [ ] PR 제목과 본문이 최종 변경 내용과 일치하며 한국어로 작성되어 있다.
+### Verification & PR Documentation
+- [ ] Recorded actual verification results and any unverified reasons above.
+- [ ] PR title and description match the final changes and are written in English.

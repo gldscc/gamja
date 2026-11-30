@@ -1,159 +1,45 @@
-# Store 승인 경계
+# Store Approval Boundary
 
-`Schedule`은 이미 접수된 쓰기와 장벽의 실행 순서를 관리한다. 프로토콜은
-충돌 범위를 기존 요청 크레딧에 담아 접수하고, 본문을 별도 예산 안에서
-준비한다. 준비가 끝나면 같은 슬롯에 불변 본문 위치와 변경 설명을 넘긴다.
-실행기가 슬롯에서 이를 꺼내도 충돌 범위는 가시성 게시가 끝날 때까지 남는다.
-실행 전에 취소한 요청은 의존성을 해제한다. 실행 중 요청의 내구 결과가
-불확실하면 영향을 받는 권위를 차단하고 복구를 끝낼 때까지 해제하면 안 된다.
+`Schedule` orders the execution of already-admitted writes and barriers. Each protocol submits conflict footprints within existing request credits and prepares payloads under a separate budget. Once preparation finishes, it places an immutable payload location and mutation descriptor into the same slot. Even after the executor pops the entry from the slot, the conflict footprint remains active until visibility publication completes. A request canceled before execution releases its dependencies. If the durable outcome of an in-flight request is uncertain, the affected authority must be fenced and must not be released until recovery completes.
 
-공통 `Executor`가 고정 스케줄러와 승인 저널을 소유한다. 디스패치 스레드는
-준비가 끝난 변경에 레인을 확보한 뒤에만 큐에서 꺼낸다. 장벽은 레인 없이
-실행한다. 게시와 읽기 뷰 설치는 스케줄러 락 밖에서 수행한다. 실행기에
-넘긴 검증 함수는 물리 append를 준비한 뒤 영속 승인 직전에 writer 세대를
-확인한다. 디스패치 결과는 실행기가 등록 범위를 정리한 뒤에 응답에 사용한다.
-게시·체크포인트·재생 콜백에 전달하는 `Payload`는 그 결정의 레인과 범위를
-묶는다. 어댑터는 이 핸들로 본문을 검증해 읽거나 변경 위치를 체크포인트에
-참조로 남길 수 있다.
+A shared `Executor` owns the fixed scheduler and the approval journal. Dispatch threads dequeue a ready mutation only after acquiring a lane for it; barriers execute without a lane. Visibility publication and read-view installation occur outside the scheduler lock. The validation callback passed to the executor verifies the writer generation immediately before durable approval, after the physical append is prepared. Dispatch results are returned to callers only after the executor cleans up the registered footprints. The `Payload` passed to publish, checkpoint, and replay callbacks binds the decision's lane and footprints together, allowing adapters to verify and read the payload or reference the mutation location in a checkpoint.
 
-스케줄러는 충돌 순회 중 다른 스케줄러나 장치를 호출하지 않는다. 활성 요청 수가
-A, 요청의 범위 수 상한이 F일 때 충돌 판정 비용은 O(1 + A·F)다.
-준비된 요청 선택은 O(1)이고 완료는 직접 후속 요청 수에 비례한다. 취소는
-해당 슬롯의 선행과 후속 집합을 함께 갱신한다. 슬롯의 바이트 예산은 기존 요청
-크레딧에 포함하고, 슬롯에는 본문을 통째로 넣지 않고 기존 버퍼나 내구 위치를
-가리키는 핸들을 넣는 계약이다.
+The scheduler never invokes another scheduler or device while traversing conflicts. With `A` active requests and at most `F` footprints per request, conflict detection runs in `O(1 + A·F)` time. Selecting a ready request is `O(1)`, and completion scales with the number of direct successors. Cancellation updates both the predecessor and successor sets of the slot. Slot byte budgets are accounted for within existing request credits; slots hold handles pointing to existing buffers or durable locations rather than full payloads inline.
 
-접수 시 활성 선행 작업과 충돌하는 간선을 모두 기록한다. 완료와 취소는
-그 작업의 간선만 지운다. 따라서 남은 선행 작업이 없고 준비가 끝난 슬롯은
-준비 비트맵에 있다. 빈 레인이 있는 워커는 비트맵에서 즉시 작업을 고르며
-선택 시작점을 회전해 슬롯 재사용으로 인한 기아를 막는다. 레인 포화 중에도
-준비된 장벽은 별도 비트 마스크로 고를 수 있다. 디스패치 워커는 레인 해제,
-준비, 취소, 체크포인트 진행에 깨워진다.
+At admission, all edges conflicting with active predecessors are recorded. Completion and cancellation remove only that operation's edges, so any prepared slot with zero remaining predecessors sits in the ready bitmap. Workers with a free lane pick work immediately from the bitmap, rotating the starting index to prevent starvation from slot reuse. Ready barriers can be selected via a separate bitmask even while lanes are saturated. Dispatch workers wake on lane release, preparation, cancellation, and checkpoint progress.
 
-같은 볼륨의 FLUSH를 쓰기와 충돌 처리하지 않으면 본문 준비 중인 쓰기보다
-먼저 ACK할 수 있다. writer 전환을 승인 범위에 포함하지 않으면 세대 검증
-직후에 권위가 바뀌어 이전 writer가 기록을 남길 수 있다. 읽기 뷰 게시 전에
-범위를 해제하면 다음 조건부 갱신이 선행 쓰기를 보지 못해 잘못된 결정을
-영속화할 수 있다.
+Failing to treat a `FLUSH` as conflicting with writes on the same volume allows it to be acknowledged before a write still preparing its payload. Omitting writer transitions from approval footprints allows an authority change immediately after generation verification, letting an old writer commit records. Releasing footprints before publishing the read view allows a subsequent conditional update to miss the preceding write and persist an incorrect decision.
 
-## 영속 게시 연결
+## Connecting Durable Publication
 
-`ApprovalJournal`은 한 Store의 두 레인에 영속 결정을 쓰고, 재개방 시
-승인된 변경을 병합한다. 세 프로토콜을 이 승인 경계에 연결할 때 가시성,
-체크포인트, GC까지 같은 계약을 사용해야 한다.
+`ApprovalJournal` writes durable decisions across two lanes of a single Store and merges approved mutations on reopen. Connecting all three protocols to this approval boundary requires a unified contract across visibility, checkpointing, and GC:
 
-- 기존 `Shard::recover`는 물리 레인 하나에서 연속된 증거를 복구한다.
-  공유 승인 큐에서 미완료 접수 번호를 물리 레인에 미리 할당하면, 앞 요청을
-  기다려야 하거나 재개방에서 뒤 요청을 복구할 수 없게 된다. 슬롯 배정은
-  충돌이 풀리고 본문 준비가 끝난 후 한다. 접수 번호는 FLUSH 대상 및 충돌
-  순서에 사용하고, 증거 페이지는 담당 레인의 연속된 물리 순번을 사용한다.
-- 같은 Store의 두 레인에서 충돌하는 변경은 선행 변경의 결정과 가시성
-  게시가 끝난 뒤에만 승인한다. 레인 writer를 받은 요청에 원자 증가로
-  재생 순번을 배정한다. 다른 레인의 이전 번호가 영속화되기를 기다리지
-  않는다. 각 레인 안의 재생 순번은 증가하므로 복구는 레인별 다음 증거
-  한 건씩만 메모리에 두고 병합한다. 증거에는 승인 권한의 세대도 포함한다.
-  재개방 시 체크포인트와 복구된 증거에서 가장 큰 재생 번호를 복원한다.
-  복구 중 만든 뷰는 두 레인의 재생이 성공한 뒤 공개해야 한다.
-- 체크포인트는 가시성까지 완료된 레인별 순번을 두 번 읽어 두 관측에서
-  같을 때만 그 절단면을 잡는다. 레인에 가시성 게시 공백이 있으면 그 전
-  순번까지만 포함한다. 새 루트에는 논리 변경과 모든 레인의 위치를 한
-  트랜잭션으로 게시한다. 체크포인트가 반영한 최대 재생 번호도 그
-  트랜잭션에 기록한다. 독립 작업이 먼저 반영됐으면 재개방 시 그 번호보다
-  작은 미반영 승인도 재생한다. GC는 그 루트, 이후의 승인 증거, 준비
-  본문과 진행 중 읽기가 유지하는 참조를 모두 존중한다.
-- 루트를 영속화한 뒤 두 레인의 승인 뷰를 함께 정리하고 슬롯을 반환한다.
-  슬롯을 먼저 재사용하면 이전 레인의 오래된 범위가 새 루트에 반영된
-  값을 가릴 수 있다. 정리 콜백은 정확한 레인 incarnation과 내구 순번을
-  가진 `Checkpoint`를 받는다.
-- Block WRITE·DISCARD·FUA와 FLUSH는 볼륨 및 grant 경계를 공유한다.
-  NFS는 파일 범위와 truncate·EOF가 바꾸는 범위를 함께 등록하고, COMMIT는
-  선행 안정 쓰기의 결과를 확인한다. S3 PUT·같은 키의 버전 갱신·multipart
-  완료·삭제는 정확한 키와 조건을 사용한다. 여러 범위를 바꾸는 한 요청은
-  본문 검증과 영속 승인을 한 결정에서 마치고 프로토콜의 읽기 뷰에 반영한다.
+- Existing `Shard::recover` recovers contiguous evidence from a single physical lane. Pre-assigning uncommitted admission sequence numbers from a shared approval queue to physical lanes would force waiting on earlier requests or leave later requests unrecoverable on reopen. Slots are assigned only after conflicts clear and payload preparation completes. Admission sequence numbers define `FLUSH` targets and conflict ordering, while evidence pages use contiguous physical sequence numbers within each owning lane.
+- Conflicting mutations across the two lanes of the same Store are approved only after the preceding mutation's decision and visibility publication complete. Requests holding a lane writer receive a monotonically increasing replay sequence via an atomic increment without waiting for earlier sequence numbers on the other lane to become durable. Because replay sequence numbers increase within each lane, recovery merges the two lanes while holding only one next evidence record per lane in memory. Each evidence record also includes the approving authority's generation. On reopen, the highest replay sequence is restored from the checkpoint and recovered evidence, and any view built during recovery is exposed only after replay succeeds on both lanes.
+- Checkpoints read each lane's visibility-complete sequence twice and adopt a cut point only when both observations match. If a lane has a visibility publication gap, only sequences before the gap are included. The new root atomically publishes the logical mutations together with all lane positions in a single transaction, recording the maximum replay sequence reflected in the checkpoint. If an independent operation was reflected first, reopen still replays any unreflected approvals with sequence numbers lower than that maximum. GC respects that root, any subsequent approval evidence, prepared payloads, and references retained by in-flight reads.
+- After persisting the root, both lanes' approval views are pruned together and slots are returned. Reusing a slot prematurely could let a stale footprint from an earlier lane hide a value already reflected in the new root. The cleanup callback receives a `Checkpoint` carrying the exact lane incarnation and durable sequence numbers.
+- Block `WRITE`, `DISCARD`, `FUA`, and `FLUSH` share volume and grant boundaries. NFS registers file ranges together with ranges modified by truncate or EOF, and `COMMIT` verifies the outcome of preceding stable writes. S3 `PUT`, same-key version updates, multipart completions, and deletes use exact keys and conditions. Any request modifying multiple footprints completes payload verification and durable approval in a single decision and reflects it in the protocol's read view.
 
-Block의 Sector·wide COW, NFS의 Files 저널·COW, S3의 direct 저널·COW에
-대한 운영 전환과 배선 제거가 한 배포 경계를 이룬다. 그 변경에서 기존 승인
-경로를 선택하는 설정과 프로비저닝 동작도 정리한다. 이전 세대 데이터가 있으면
-전환 과정에서 승인 상태를 재생하고 검증하거나 지원하지 않는 포맷으로 명시적으로
-거절한다. 기존 제품 경로는 해당 브랜치에서 전환을 하기 전까지 유지된다.
+The operational cutover and removal of legacy wiring—Sector/wide COW for Block, Files journal/COW for NFS, and direct journal/COW for S3—form a single deployment boundary. That change also cleans up configuration and provisioning behavior that selects legacy approval paths. If prior-generation data exists, migration either replays and verifies approval state or explicitly rejects unsupported formats. Existing product paths remain active until cut over on that branch.
 
-저장 계층 검증은 `mise exec -- cargo test --locked --offline -p volume --lib journal::approval`로
-재현한다. 게시가 멈춘 레인의 재생 및 다른 레인의 체크포인트, Store I/O
-실패 후 두 레인의 원자 복구, 가득 찬 레인과 독립 레인의 진행을 다룬다.
-실행기 시험은 두 레인이 바쁠 때 장벽만 진행하고 변경이 큐에 남는지,
-논리 장벽이 앞선 쓰기의 본문 준비와 읽기 뷰 게시를 모두 기다리는지,
-오래된 writer와 결과가 불확실한 승인 뒤의 요청을 차단하는지도 검증한다.
+Storage-layer verification is reproduced with `mise exec -- cargo test --locked --offline -p volume --lib journal::approval`. It covers replay of a lane whose publication stalled alongside checkpointing of the other lane, atomic recovery of both lanes after a Store I/O failure, and forward progress on an independent lane when the other lane is full. Executor tests also verify that only barriers make progress while both lanes are busy and mutations remain queued, that logical barriers wait for both payload preparation and read-view publication of prior writes, and that stale writers and requests following an uncertain-outcome approval are fenced.
 
-Pool의 Block 코덱은 한 요청의 LBA 범위와 섹터 검증값을 한 결정에
-기록한다. 요청 헤더에서 범위를 등록할 수 있고, 본문 검증값은 레인
-할당 전에 계산한다. 체크포인트는 본문을 복사하지 않고 참조를 저장한다.
-정리 콜백은 Store·incarnation·순번이 일치하는 투영만 비운다.
-`mise exec -- cargo test --locked --offline -p pool --lib block::approval`은
-COW writer가 열린 상태에서 쓰기를 승인하고, writer 교체 뒤 오래된 승인
-요청을 거부한 후, DISCARD가 승인된 프로세스에 SIGKILL을 보내 재생을 검증한다.
-이 시험은 Block 코덱을 공통 실행기에 연결하며 서버 기본 경로 전환은 별도다.
+Pool's Block codec records a request's LBA range and sector checksums in a single decision. Footprints can be registered from the request header, and payload checksums are computed before lane assignment. Checkpoints store references without copying payloads, and cleanup callbacks clear only projections matching the Store, incarnation, and sequence number. `mise exec -- cargo test --locked --offline -p pool --lib block::approval` approves writes while a COW writer is open, rejects stale approval requests after writer replacement, sends `SIGKILL` to a process with an approved `DISCARD`, and verifies replay. This test wires the Block codec to the shared executor; switching the server default path is separate.
 
-Pool의 Files 코덱은 정렬된 64 KiB 덮어쓰기와 EOF append를 파일 범위와
-inode 변경으로 접수한다. 같은 inode의 바이트 범위가 떨어져 있어도
-`change`와 타임스탬프를 함께 갱신하므로 이 결정들은 순서가 필요하다.
-다른 inode와 Block 범위는 독립적이다. 읽기는 캡처한 루트의 레인별
-체크포인트를 확인한 뒤 그보다 새 결정만 inode와 본문에 투영한다.
-Files 체크포인트는 공통 writer를 잠시 typed namespace에 넘겨 기존 Blob
-참조와 inode 변경을 스테이징하고 같은 writer를 돌려준다.
-`mise exec -- cargo test --locked --offline -p pool --lib files_approval`은
-같은 Store에서 최종 검증을 멈춘 Files 결정과 독립 Block 승인, 혼합
-체크포인트, EOF append 승인 뒤 SIGKILL과 데이터·크기 복구를 확인한다.
+Pool's Files codec admits aligned `64 KiB` overwrites and EOF appends as file ranges and inode mutations. Even disjoint byte ranges on the same inode update `change` and timestamps together, so these decisions must be ordered; different inodes and Block ranges remain independent. Reads inspect the captured root's per-lane checkpoints and project only newer decisions onto inodes and payloads. Files checkpoints temporarily hand the shared writer to the typed namespace to stage existing Blob references and inode updates, then return the same writer. `mise exec -- cargo test --locked --offline -p pool --lib files_approval` verifies a Files decision paused at final validation alongside independent Block approvals on the same Store, mixed checkpoints, and `SIGKILL` recovery of data and size after an approved EOF append.
 
-S3 PUT은 버킷과 정확한 키를 접수 범위로 사용한다. 인코딩과 중복 청크
-확인은 레인 예약 전에 끝내고, 조건부 검사는 키의 선행 결정을 읽기 뷰에
-게시한 뒤 수행한다. 승인된 객체 버전은 해당 레인의 내구 순번에서 파생된
-Blob 작업 ID를 포함한다. 체크포인트는 같은 버전과 Blob 위치를 COW에
-반영한다.
-`mise exec -- cargo test --locked --offline -p pool --lib approval`은
-조건부 S3 PUT, Block·Files·S3 혼합 체크포인트 및 SIGKILL 후 복구를
-검증한다. Pool 공통 구성은 기존 저널 바인딩의 이전이 끝나기 전에
-두 승인 권위가 동시에 열리는 것을 거부한다.
+S3 `PUT` uses the bucket and exact key as admission footprints. Encoding and chunk deduplication checks finish before lane reservation, and conditional checks run after the key's preceding decision is published to the read view. Approved object versions embed a Blob operation ID derived from that lane's durable sequence number, and checkpoints apply the same version and Blob location to COW. `mise exec -- cargo test --locked --offline -p pool --lib approval` verifies conditional S3 `PUT`, mixed Block/Files/S3 checkpoints, and recovery after `SIGKILL`. Shared Pool configuration forbids opening two approval authorities concurrently before migrating an existing journal binding.
 
-## Pool 시작과 내구 바인딩
+## Pool Startup and Durable Binding
 
-`Pool::create`와 공유 승인 초기화는 새 인스턴스 번호, 두 승인 레인의 초기
-커서, Pool 포맷을 하나의 COW 루트에 기록한다. 실패한 인스턴스는 재시도에서
-재사용하지 않는다. 이미 바인딩된 Pool은 승인 레인의 신원과 커서를 정확히
-검증하고, 파일이 사라지면 운영자 복구 전까지 열기를 거부한다.
-`Pool::open_shared`가 재생한 실행기와 Pool을 한 소유 객체에 담는다.
+`Pool::create` and shared approval initialization write a new instance number, initial cursors for both approval lanes, and the Pool format into a single COW root. Failed instances are never reused on retry. An already-bound Pool verifies the exact identity and cursors of both approval lanes and refuses to open if a file is missing until an operator recovers it. `Pool::open_shared` holds the replayed executor and Pool inside a single owning object.
 
-공통 체크포인트는 두 레인의 가시 구간을 확정한 뒤 그 구간의 Files
-네임스페이스를 Store writer 획득 전에 연다. 열린 핸들만 writer에
-넘기므로 네임스페이스 등록 락과 Store writer 락의 순서가 뒤집히지
-않는다. 이 준비 중에 승인된 새 기록은 다음 체크포인트에서 처리한다.
+Shared checkpoints determine the visible range of both lanes and open the Files namespace for that range before acquiring the Store writer. Only open handles are passed to the writer, preventing lock-order inversion between namespace registration and the Store writer lock. New records approved during this preparation are processed in the next checkpoint.
 
-`gamja native gc`는 영속 포맷을 읽어 오프라인 Pool을 연다. 공통 승인
-Pool에서는 남은 승인을 먼저 체크포인트하고, 실행기가 비어 있고 Store
-admission이 닫힌 뒤에만 회수한다. Blob 도달성에 더해 Block의 내구 섹터
-참조로 세그먼트를 표시한다. Blob relocator는 Block 참조를 바꿀 수 없으므로
-해당 세그먼트를 건너뛴다. 새 루트를 게시한 뒤에만 참조 없는 승인 세그먼트를
-제거한다.
+`gamja native gc` reads the persistent format to open an offline Pool. On a shared-approval Pool, it checkpoints remaining approvals first and reclaims space only after the executor is empty and Store admission is closed. In addition to Blob reachability, segments are marked using Block's durable sector references; because the Blob relocator cannot rewrite Block references, it skips those segments. Unreferenced approval segments are removed only after publishing the new root.
 
-`pool::approval::Runtime`은 Pool을 단독 소유하고 서버가 제공하는
-제한된 워커에서 Block·Files·S3 승인 요청을 실행한다. 접수 시 충돌
-순서를 기록하며 제출된 본문은 기존 크레딧 안에서 유지한다. 게시와
-실행기 슬롯 정리가 끝나면 승인 결과를 전달한다. Block FLUSH와 writer
-변경은 같은 볼륨의 접수 순서를 따르고, Files COMMIT은 같은 inode에서
-먼저 접수된 쓰기의 영속 승인을 기다린다. 체크포인트는 별도 호출로
-진행한다. `approval_queue_us`는 제출 이후 실행기 대기이고 장치와 저널
-슬롯 대기는 기존 계측에서 확인한다.
+`pool::approval::Runtime` exclusively owns the Pool and executes Block, Files, and S3 approval requests on bounded server-provided workers. Conflict ordering is recorded at admission while submitted payloads stay within existing credits, and approval results are delivered after publication and executor slot cleanup complete. Block `FLUSH` and writer changes follow admission order on the same volume, and Files `COMMIT` waits for durable approval of writes previously admitted on the same inode. Checkpoints run via separate calls. `approval_queue_us` measures executor wait time after submission, while device and journal slot waits appear in existing instrumentation.
 
-Files 읽기 뷰는 같은 inode의 승인 레코드를 순서대로 적용해 크기와
-변경 세대를 구한다. 본문을 읽을 때 각 위치를 덮는 가장 최근 기록을
-선택하고, 더 최근 쓰기가 뒤에서 시작하면 그 경계까지만 현재 기록을
-읽는다. 덮는 기록이 없는 구간은 선택한 COW 루트에서 읽고 sparse
-구간은 0으로 반환한다. 전체 파일이나 겹친 쓰기의 본문을 메모리에
-합치지 않는다.
+The Files read view applies approval records for an inode in order to compute size and change generation. When reading data, it selects the most recent record covering each offset, reading the current record only up to the boundary where a newer write begins. Uncovered ranges are read from the selected COW root, and sparse regions return zeros. Neither full files nor overlapping write payloads are merged in memory.
 
-Files 범위 승인은 최대 1 MiB WRITE 한 건을 한 레코드로 기록하고
-실제 요청 바이트만 저널에 쓴다. 단일 조각은 기존 저널 본문 해시를
-재사용한다. 여러 조각은 블록 경계마다 해시를 기록하므로 부분 읽기도
-검증할 수 있다. 체크포인트는 완전히 덮인 블록을 저널 주소로 참조하고,
-최대 두 경계 블록만 기존 데이터와 합성한다. 같은 체크포인트에서 앞서
-합성한 블록은 해당 트랜잭션에서 읽어 다음 결정에 반영한다. 남은 쓰기
-예산에 다음 범위가 들어가지 않으면 직전까지의 레코드만 게시한다.
+Files range approval records a single `WRITE` up to `1 MiB` as one record, writing only the requested bytes to the journal. Single-extent writes reuse the existing journal payload hash; multi-extent writes record hashes at block boundaries so partial reads can also be verified. Checkpoints reference fully overwritten blocks by their journal address and merge at most two boundary blocks with existing data. Blocks merged earlier in the same checkpoint are read within that transaction for subsequent decisions. If the next range does not fit in the remaining write budget, only the preceding records are published.
