@@ -7,10 +7,9 @@ use auth::user::storage::{
 };
 use contracts::{
     FileProperty,
-    containers::Kind as ContainerKind,
     files::{EntryCondition, FileKind, FileSetAttributes, PropertyChange, TreeEditKind},
 };
-use model::{DatasetId, Error, Result};
+use model::{Error, Result};
 use std::{
     io::{Read, Write},
     sync::{Arc, atomic::AtomicBool},
@@ -100,15 +99,10 @@ impl Storage for RemoteFileShareStorage {
     }
 
     fn bind(&self, share: &str) -> Result<Binding> {
-        let (c, _) = self.lookup_share(share)?;
-        let lease = self.catalog.enter(DatasetId(c.dataset))?;
-        let (current, _) = self.lookup_share(share)?;
-        if current.dataset != c.dataset {
-            return Err(Error::Conflict("share changed".into()));
-        }
+        let entered = self.enter_share(share)?;
         Ok(Binding {
-            id: c.dataset.to_string(),
-            lease: Arc::from(lease),
+            id: entered.container.dataset.to_string(),
+            lease: Arc::from(entered.lease),
         })
     }
 
@@ -127,23 +121,25 @@ impl Storage for RemoteFileShareStorage {
     }
 
     fn shares(&self) -> Vec<Share> {
-        self.catalog
-            .containers(ContainerKind::Share)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| Share {
-                id: c.id,
-                name: c.name.clone(),
-                host: self.public_host.clone(),
-                port: self.public_port,
-                read_only: c.read_only,
-                export_path: if c.slot == 0 {
-                    "/".into()
-                } else {
-                    format!("/{}", c.name)
-                },
+        self.cached_shares()
+            .map(|(shares, _)| {
+                shares
+                    .iter()
+                    .map(|c| Share {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        host: self.public_host.clone(),
+                        port: self.public_port,
+                        read_only: c.read_only,
+                        export_path: if c.slot == 0 {
+                            "/".into()
+                        } else {
+                            format!("/{}", c.name)
+                        },
+                    })
+                    .collect()
             })
-            .collect()
+            .unwrap_or_default()
     }
 
     fn list(
