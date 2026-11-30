@@ -5,12 +5,16 @@ use contracts::{
     admission::{Credit, Credits},
     table::{ProvisionedThroughput, TableId},
 };
-use model::{MutexExt, io::Class};
+use model::{CachePadded, MutexExt, io::Class};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Instant,
 };
+
+const ADMISSION_SHARDS: usize = 16;
+
+type BucketShard = CachePadded<Mutex<BTreeMap<TableId, TableBucket>>>;
 
 #[derive(Clone, Debug)]
 struct TableBucket {
@@ -71,10 +75,10 @@ impl TableBucket {
     }
 }
 
-/// Admission guard combining `contracts::admission::Credits` and per-table RCU/WCU buckets.
+/// Admission guard combining `contracts::admission::Credits` and 16-sharded per-table RCU/WCU buckets.
 pub struct TableAdmissionController {
     credits: Arc<Credits>,
-    buckets: Mutex<BTreeMap<TableId, TableBucket>>,
+    shards: [BucketShard; ADMISSION_SHARDS],
     default_rcu: u64,
     default_wcu: u64,
     burst_seconds: u64,
@@ -96,11 +100,16 @@ impl TableAdmissionController {
         )?;
         Ok(Self {
             credits,
-            buckets: Mutex::new(BTreeMap::new()),
+            shards: std::array::from_fn(|_| CachePadded::new(Mutex::new(BTreeMap::new()))),
             default_rcu,
             default_wcu,
             burst_seconds: burst_seconds.max(1),
         })
+    }
+
+    #[inline]
+    fn shard_for(&self, table_id: TableId) -> &Mutex<BTreeMap<TableId, TableBucket>> {
+        &self.shards[(table_id.0 as usize) & (ADMISSION_SHARDS - 1)]
     }
 
     pub fn acquire_request_credit(&self, body_bytes: usize) -> Result<Credit, DynamoError> {
@@ -134,23 +143,7 @@ impl TableAdmissionController {
         rcu_cost: f64,
         now: Instant,
     ) -> Result<(), DynamoError> {
-        let rcu = effective_limit(throughput.read_capacity_units, self.default_rcu);
-        let wcu = effective_limit(throughput.write_capacity_units, self.default_wcu);
-        if rcu == 0 || rcu_cost <= 0.0 {
-            return Ok(());
-        }
-        let mut guard = self.buckets.lock_or_recover();
-        let bucket = guard
-            .entry(table_id)
-            .or_insert_with(|| TableBucket::new(rcu, wcu, self.burst_seconds, now));
-        bucket.sync_rates(rcu, wcu, self.burst_seconds, now);
-        if bucket.rcu_tokens + 1e-9 < rcu_cost {
-            return Err(DynamoError::throughput_exceeded(format!(
-                "read capacity exceeded for table {table_id} (rcu={rcu})"
-            )));
-        }
-        bucket.rcu_tokens = (bucket.rcu_tokens - rcu_cost).max(0.0);
-        Ok(())
+        self.admit_tokens(table_id, throughput, rcu_cost, false, now)
     }
 
     pub fn admit_write_at(
@@ -160,27 +153,49 @@ impl TableAdmissionController {
         wcu_cost: f64,
         now: Instant,
     ) -> Result<(), DynamoError> {
+        self.admit_tokens(table_id, throughput, wcu_cost, true, now)
+    }
+
+    fn admit_tokens(
+        &self,
+        table_id: TableId,
+        throughput: ProvisionedThroughput,
+        cost: f64,
+        is_write: bool,
+        now: Instant,
+    ) -> Result<(), DynamoError> {
         let rcu = effective_limit(throughput.read_capacity_units, self.default_rcu);
         let wcu = effective_limit(throughput.write_capacity_units, self.default_wcu);
-        if wcu == 0 || wcu_cost <= 0.0 {
+        let limit = if is_write { wcu } else { rcu };
+        if limit == 0 || cost <= 0.0 {
             return Ok(());
         }
-        let mut guard = self.buckets.lock_or_recover();
+        let mut guard = self.shard_for(table_id).lock_or_recover();
         let bucket = guard
             .entry(table_id)
             .or_insert_with(|| TableBucket::new(rcu, wcu, self.burst_seconds, now));
         bucket.sync_rates(rcu, wcu, self.burst_seconds, now);
-        if bucket.wcu_tokens + 1e-9 < wcu_cost {
+        let tokens = if is_write {
+            &mut bucket.wcu_tokens
+        } else {
+            &mut bucket.rcu_tokens
+        };
+        if *tokens + 1e-9 < cost {
+            let (op, unit) = if is_write {
+                ("write", "wcu")
+            } else {
+                ("read", "rcu")
+            };
             return Err(DynamoError::throughput_exceeded(format!(
-                "write capacity exceeded for table {table_id} (wcu={wcu})"
+                "{op} capacity exceeded for table {table_id} ({unit}={limit})"
             )));
         }
-        bucket.wcu_tokens = (bucket.wcu_tokens - wcu_cost).max(0.0);
+        *tokens = (*tokens - cost).max(0.0);
         Ok(())
     }
 
     pub fn invalidate(&self, table_id: TableId) {
-        let mut guard = self.buckets.lock_or_recover();
+        let mut guard = self.shard_for(table_id).lock_or_recover();
         guard.remove(&table_id);
     }
 }
@@ -212,4 +227,63 @@ pub fn write_cost_wcu(bytes: usize) -> f64 {
 pub fn transact_cost_wcu(items: usize, total_bytes: usize) -> f64 {
     let base = total_bytes.div_ceil(1024).max(items).max(1) as f64;
     base * 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        mem::{align_of, size_of},
+        sync::Barrier,
+    };
+
+    #[test]
+    fn sharded_buckets_are_cache_line_aligned_and_isolated() {
+        assert_eq!(align_of::<BucketShard>(), model::CACHE_LINE_ALIGN);
+        assert!(size_of::<BucketShard>() >= model::CACHE_LINE_ALIGN);
+
+        let controller = TableAdmissionController::new(32, 1024 * 1024, 0, 0, 1).unwrap();
+        let tp = ProvisionedThroughput {
+            read_capacity_units: 1,
+            write_capacity_units: 1,
+        };
+        let t0 = Instant::now();
+
+        // TableId(0) and TableId(16) map to the same shard index (0) yet stay isolated.
+        controller.admit_read_at(TableId(0), tp, 1.0, t0).unwrap();
+        assert!(controller.admit_read_at(TableId(0), tp, 1.0, t0).is_err());
+        controller.admit_read_at(TableId(16), tp, 1.0, t0).unwrap();
+
+        // Invalidating TableId(0) refills it on next admission without disturbing TableId(16).
+        controller.invalidate(TableId(0));
+        controller.admit_read_at(TableId(0), tp, 1.0, t0).unwrap();
+        assert!(controller.admit_read_at(TableId(16), tp, 1.0, t0).is_err());
+    }
+
+    #[test]
+    fn concurrent_multi_table_admission_across_shards() {
+        let controller =
+            Arc::new(TableAdmissionController::new(64, 4 * 1024 * 1024, 100, 100, 1).unwrap());
+        let tp = ProvisionedThroughput {
+            read_capacity_units: 10,
+            write_capacity_units: 10,
+        };
+        let barrier = Arc::new(Barrier::new(16));
+        let now = Instant::now();
+
+        std::thread::scope(|scope| {
+            for shard in 0..16u64 {
+                let ctrl = Arc::clone(&controller);
+                let bar = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    bar.wait();
+                    let tid = TableId(shard + 1);
+                    for _ in 0..10 {
+                        ctrl.admit_write_at(tid, tp, 1.0, now).unwrap();
+                    }
+                    assert!(ctrl.admit_write_at(tid, tp, 1.0, now).is_err());
+                });
+            }
+        });
+    }
 }
