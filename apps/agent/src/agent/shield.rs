@@ -4,15 +4,14 @@
 
 use super::shield_service::ShieldObjectService;
 use crate::catalog::Catalog;
+use arc_swap::ArcSwapOption;
 use contracts::{
     ObjectService, QuarantineSet,
     containers::{Directory, Kind as ContainerKind},
     events::CloudEvent,
     security_shield::{RANSOMWARE_SUSPECTED_EVENT_TYPE, ShieldStatusReply},
 };
-use model::{
-    DatasetId, Error, MutexExt, ObjectInfo, ObjectReference, Result, RwLockExt, time::unix_now_ms,
-};
+use model::{DatasetId, Error, MutexExt, ObjectInfo, ObjectReference, Result, time::unix_now_ms};
 use pool::{WormLockStore, blob::NativeBlob, shield::ShieldDetector};
 use std::{
     cell::RefCell,
@@ -82,7 +81,7 @@ pub struct AgentShieldRuntime {
     bucket_cache: RwLock<BTreeMap<DatasetId, String>>,
     events: Mutex<VecDeque<CloudEvent>>,
     broadcast_tx: broadcast::Sender<CloudEvent>,
-    external_sink: RwLock<Option<Arc<dyn ShieldEventSink>>>,
+    external_sink: ArcSwapOption<Arc<dyn ShieldEventSink>>,
     seq: AtomicU64,
 }
 
@@ -104,7 +103,7 @@ impl AgentShieldRuntime {
             bucket_cache: RwLock::new(initial_buckets),
             events: Mutex::new(VecDeque::with_capacity(64)),
             broadcast_tx,
-            external_sink: RwLock::new(None),
+            external_sink: ArcSwapOption::empty(),
             seq: AtomicU64::new(1),
         }
     }
@@ -126,7 +125,7 @@ impl AgentShieldRuntime {
     }
 
     pub fn attach_event_sink(&self, sink: Arc<dyn ShieldEventSink>) {
-        *self.external_sink.write_or_recover() = Some(sink);
+        self.external_sink.store(Some(Arc::new(sink)));
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CloudEvent> {
@@ -235,7 +234,7 @@ impl AgentShieldRuntime {
             guard.push_back(event.clone());
         }
         let _ = self.broadcast_tx.send(event.clone());
-        if let Some(sink) = self.external_sink.read_or_recover().as_ref().cloned() {
+        if let Some(sink) = self.external_sink.load().as_deref() {
             let _ = sink.emit(&event);
         }
     }
@@ -373,5 +372,50 @@ mod tests {
         assert_eq!(removed.incident_id, "inc-3");
         assert!(check_quarantine_write(&set, "user:mallory").is_ok());
         assert!(check_quarantine_read(&set, "user:mallory").is_ok());
+    }
+
+    #[test]
+    fn external_sink_arcswap_runtime_swap_and_concurrent_loads() {
+        struct CountingSink(Arc<std::sync::atomic::AtomicUsize>);
+        impl ShieldEventSink for CountingSink {
+            fn emit(&self, _event: &CloudEvent) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let slot: ArcSwapOption<Arc<dyn ShieldEventSink>> = ArcSwapOption::empty();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dummy_event = CloudEvent::new(
+            "evt-1",
+            "gamja/agent/test",
+            RANSOMWARE_SUSPECTED_EVENT_TYPE,
+            1_700_000_000_000,
+            "bucket/key",
+            contracts::events::EventSeverity::Critical,
+            serde_json::json!({}),
+        );
+
+        assert!(slot.load().is_none());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        if let Some(sink) = slot.load().as_deref() {
+                            let _ = sink.emit(&dummy_event);
+                        }
+                    }
+                });
+            }
+            for _ in 0..16 {
+                let sink: Arc<dyn ShieldEventSink> = Arc::new(CountingSink(hits.clone()));
+                slot.store(Some(Arc::new(sink)));
+            }
+        });
+        assert!(slot.load().is_some());
+        if let Some(sink) = slot.load().as_deref() {
+            assert!(sink.emit(&dummy_event).is_ok());
+        }
+        assert!(hits.load(Ordering::Relaxed) >= 1);
     }
 }

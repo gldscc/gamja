@@ -4,6 +4,7 @@
 
 use super::embedder::HttpChunkEmbedder;
 use crate::catalog::Catalog;
+use arc_swap::ArcSwapOption;
 use contracts::{
     ObjectService, StateMutation, StatePage, StateStore, StateValue,
     auto_rag::{
@@ -121,7 +122,7 @@ pub struct AutoRagRuntime {
     queue_capacity: usize,
     queue: Mutex<VecDeque<QueuedAutoRagItem>>,
     wake_signal: ShutdownSignal,
-    reader: RwLock<Option<Arc<dyn AutoRagObjectReader>>>,
+    reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
     process_lock: Mutex<()>,
     fastcdc: RwLock<FastCdcParams>,
     enqueued_total: AtomicU64,
@@ -137,7 +138,7 @@ impl AutoRagRuntime {
             queue_capacity: queue_capacity.max(1),
             queue: Mutex::new(VecDeque::new()),
             wake_signal: ShutdownSignal::new(),
-            reader: RwLock::new(None),
+            reader: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
             fastcdc: RwLock::new(FastCdcParams::default()),
             enqueued_total: AtomicU64::new(0),
@@ -152,9 +153,7 @@ impl AutoRagRuntime {
     }
 
     pub fn attach_object_reader(&self, reader: Arc<dyn AutoRagObjectReader>) {
-        if let Ok(mut guard) = self.reader.write() {
-            *guard = Some(reader);
-        }
+        self.reader.store(Some(Arc::new(reader)));
     }
 
     pub fn set_fastcdc_params(&self, params: FastCdcParams) {
@@ -402,8 +401,8 @@ impl AutoRagRuntime {
                         .map(|p| p.max_object_bytes)
                         .max()
                         .unwrap_or(contracts::auto_rag::MAX_AUTO_RAG_OBJECT_BYTES);
-                    let reader = self.reader.read().ok().and_then(|g| g.clone());
-                    match reader {
+                    let reader = self.reader.load();
+                    match reader.as_deref() {
                         Some(r) => r
                             .read_object(
                                 &meta_evt.bucket,
@@ -585,3 +584,62 @@ pub(crate) fn auto_rag_worker_interval(configured: Duration) -> Duration {
 
 #[allow(dead_code)]
 fn _keep_replay_resp(_: ReplayDlqResp) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct StaticReader {
+        tag: u8,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl AutoRagObjectReader for StaticReader {
+        fn read_object(
+            &self,
+            _bucket: &str,
+            _object_key: &str,
+            _dataset_hint: Option<DatasetId>,
+            _max_bytes: u64,
+        ) -> Result<Vec<u8>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![self.tag])
+        }
+    }
+
+    #[test]
+    fn object_reader_arcswap_runtime_swap_and_concurrent_loads() {
+        let reader_slot: ArcSwapOption<Arc<dyn AutoRagObjectReader>> = ArcSwapOption::empty();
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert!(reader_slot.load().is_none());
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        if let Some(r) = reader_slot.load().as_deref()
+                            && let Ok(bytes) = r.read_object("b", "k", None, 64)
+                        {
+                            assert_eq!(bytes.len(), 1);
+                        }
+                    }
+                });
+            }
+            for tag in 0..16u8 {
+                let r: Arc<dyn AutoRagObjectReader> = Arc::new(StaticReader {
+                    tag,
+                    calls: calls.clone(),
+                });
+                reader_slot.store(Some(Arc::new(r)));
+            }
+        });
+
+        let final_bytes = reader_slot
+            .load()
+            .as_deref()
+            .and_then(|r| r.read_object("b", "k", None, 64).ok());
+        assert_eq!(final_bytes, Some(vec![15]));
+        assert!(calls.load(Ordering::Relaxed) >= 1);
+    }
+}

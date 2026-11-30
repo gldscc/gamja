@@ -6,8 +6,9 @@ mod storage;
 
 use super::node::{AgentIdentity, AgentNode, DataPlaneHandles, RuntimeSupervision};
 use crate::config::AgentConfig;
+use arc_swap::ArcSwapOption;
 use model::Result;
-use std::{sync::RwLock, time::Duration};
+use std::{sync::Mutex, time::Duration};
 
 impl AgentNode {
     /// Open local storage without implicit formatting, enroll/load mTLS credentials, mount all
@@ -37,7 +38,8 @@ impl AgentNode {
             data: DataPlaneHandles {
                 pool: Some(storage.owner),
                 microstore_config: storage.microstore_config,
-                microstore: RwLock::new(storage.microstore_router),
+                microstore: ArcSwapOption::new(storage.microstore_router),
+                microstore_init: Mutex::new(()),
                 catalog: Some(data.catalog),
                 root_files: storage.root_files,
                 block_handle: data.block_handle,
