@@ -914,7 +914,17 @@ fn external_auth_persist_mask_secret_preserve_scim_rotate_and_reopen_parity() {
     assert!(!initial.oidc.enabled);
     assert!(!initial.saml.enabled);
     assert!(!initial.scim.enabled);
+    assert!(initial.workload_oidc_issuers.is_empty());
     assert_eq!(initial.updated_at_ms, 0);
+
+    let workload_issuer = contracts::ops::WorkloadOidcIssuerConfig {
+        name: "k8s-sa".into(),
+        issuer_url: "https://kubernetes.default.svc.cluster.local".into(),
+        audiences: vec!["sts.gamja.internal".into()],
+        allowed_algorithms: vec!["RS256".into(), "EdDSA".into()],
+        jwks_uri_override: Some("   ".into()),
+        enabled: true,
+    };
 
     let req1 = contracts::ops::ExternalAuthUpsertReq {
         oidc: contracts::ops::OidcExternalAuthUpsertReq {
@@ -933,6 +943,7 @@ fn external_auth_persist_mask_secret_preserve_scim_rotate_and_reopen_parity() {
             sp_entity_id: Some("urn:gamja:sp".into()),
         },
         scim: contracts::ops::ScimExternalAuthUpsertReq { enabled: true },
+        workload_oidc_issuers: vec![workload_issuer.clone()],
     };
     let stored1 = super::commands::StoredExternalAuthConfig::from_upsert(
         &req1,
@@ -953,6 +964,11 @@ fn external_auth_persist_mask_secret_preserve_scim_rotate_and_reopen_parity() {
     assert_eq!(view1.oidc.client_secret_masked.as_deref(), Some("****9999"));
     assert_eq!(view1.saml.sp_entity_id.as_deref(), Some("urn:gamja:sp"));
     assert!(view1.scim.enabled);
+    assert_eq!(
+        view1.workload_oidc_issuers,
+        vec![workload_issuer.normalized()]
+    );
+    assert_eq!(view1.workload_oidc_issuers[0].jwks_uri_override, None);
     let raw_dbg = format!("{:?}", store.external_auth_internal());
     assert!(!raw_dbg.contains("super-secret-oidc-key-9999"));
 
@@ -986,6 +1002,7 @@ fn external_auth_persist_mask_secret_preserve_scim_rotate_and_reopen_parity() {
         },
         saml: req1.saml.clone(),
         scim: req1.scim,
+        workload_oidc_issuers: req1.workload_oidc_issuers.clone(),
     };
     let stored2 = super::commands::StoredExternalAuthConfig::from_upsert(
         &req2,

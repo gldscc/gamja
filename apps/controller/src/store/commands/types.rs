@@ -4,7 +4,7 @@ use contracts::{
     events::{HookConfig, HookEventFilter, HookTargetPreset, HookUpsertRequest, mask_secret},
     ops::{
         ExternalAuthConfig, ExternalAuthUpsertReq, OidcExternalAuthConfig, OidcPreset,
-        SamlExternalAuthConfig, ScimExternalAuthConfig,
+        SamlExternalAuthConfig, ScimExternalAuthConfig, WorkloadOidcIssuerConfig,
     },
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
 };
@@ -165,6 +165,8 @@ pub struct StoredExternalAuthConfig {
     #[serde(default)]
     pub scim: StoredScimAuthConfig,
     #[serde(default)]
+    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
+    #[serde(default)]
     pub updated_at_ms: u64,
 }
 
@@ -214,6 +216,11 @@ impl StoredExternalAuthConfig {
                 token_hash: prev.scim.token_hash.clone(),
                 token_masked: prev.scim.token_masked.clone(),
             },
+            workload_oidc_issuers: req
+                .workload_oidc_issuers
+                .iter()
+                .map(WorkloadOidcIssuerConfig::normalized)
+                .collect(),
             updated_at_ms: now_ms,
         }
     }
@@ -235,6 +242,7 @@ impl StoredExternalAuthConfig {
                 token_masked: self.scim.token_masked.clone(),
                 scim_endpoint: None,
             },
+            workload_oidc_issuers: self.workload_oidc_issuers.clone(),
             updated_at_ms: self.updated_at_ms,
         }
     }

@@ -11,7 +11,7 @@ use contracts::{
     ops::{
         ExternalAuthConfig, ExternalAuthUpsertReq, OidcDiscoveryTestReq, OidcDiscoveryTestResp,
         OidcExternalAuthConfig, OidcPreset, SamlExternalAuthConfig, ScimExternalAuthConfig,
-        ScimRotateTokenResp,
+        ScimRotateTokenResp, WorkloadOidcIssuerConfig,
     },
 };
 use model::{Error, Result};
@@ -194,6 +194,7 @@ impl ConsoleAuthService {
             },
             saml: req.saml.clone(),
             scim: req.scim,
+            workload_oidc_issuers: req.workload_oidc_issuers.clone(),
         };
 
         let mut saved = if let Some(ctrl_saved) = ProxyTransport::run_with_ctrl(
@@ -232,6 +233,11 @@ impl ConsoleAuthService {
                     token_masked: guard.fallback.scim.token_masked.clone(),
                     scim_endpoint: None,
                 },
+                workload_oidc_issuers: req
+                    .workload_oidc_issuers
+                    .iter()
+                    .map(WorkloadOidcIssuerConfig::normalized)
+                    .collect(),
                 updated_at_ms: now_ms(),
             };
             guard.fallback = cfg.clone();
@@ -348,6 +354,7 @@ fn build_config_from_authority(
                 .map(|s| mask_secret(s)),
             scim_endpoint: Some(format!("{base}/scim/v2")),
         },
+        workload_oidc_issuers: Vec::new(),
         updated_at_ms: 0,
     }
 }

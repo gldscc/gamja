@@ -52,6 +52,17 @@ impl PolicyLimits {
         max_resources: 128,
         max_resource_bytes: 4096,
     };
+
+    /// Bounds enforced by STS session policies.
+    pub const SESSION: Self = Self {
+        max_json_bytes: 2048,
+        max_statements: 32,
+        max_sid_bytes: 128,
+        max_actions: 32,
+        max_action_bytes: 128,
+        max_resources: 32,
+        max_resource_bytes: 2048,
+    };
 }
 
 /// Action and resource namespace constraints enforced during policy compilation.
@@ -59,6 +70,8 @@ impl PolicyLimits {
 pub enum PolicyScope {
     /// Only S3 actions (`s3:*` or `*`) and S3 ARNs (`arn:aws:s3:::*` or `*`) are permitted.
     S3,
+    /// Actions and ARNs scoped to S3, DynamoDB tables, GamjaVector, STS AssumeRole/GetCallerIdentity, or IAM roles.
+    MultiService,
     /// Any non-empty action and resource patterns are permitted (e.g. DynamoDB / Vector).
     Any,
 }
@@ -258,6 +271,7 @@ fn compile_actions(
         action.make_ascii_lowercase();
         let valid_scope = match scope {
             PolicyScope::S3 => action.starts_with("s3:") || action == "*",
+            PolicyScope::MultiService => is_multi_service_action(&action),
             PolicyScope::Any => true,
         };
         if action.is_empty() || action.len() > limits.max_action_bytes || !valid_scope {
@@ -280,6 +294,7 @@ fn compile_resources(
     for resource in raw_resources {
         let valid_scope = match scope {
             PolicyScope::S3 => resource.starts_with("arn:aws:s3:::") || resource == "*",
+            PolicyScope::MultiService => is_multi_service_resource(&resource),
             PolicyScope::Any => true,
         };
         if resource.is_empty() || resource.len() > limits.max_resource_bytes || !valid_scope {
@@ -288,6 +303,23 @@ fn compile_resources(
         resources.push(GlobMatcher::compile(&resource));
     }
     Ok(resources)
+}
+
+fn is_multi_service_action(action: &str) -> bool {
+    action == "*"
+        || action.starts_with("s3:")
+        || action.starts_with("dynamodb:")
+        || action.starts_with("gamjavector:")
+        || action == "sts:assumerole"
+        || action == "sts:getcalleridentity"
+}
+
+fn is_multi_service_resource(resource: &str) -> bool {
+    resource == "*"
+        || resource.starts_with("arn:aws:s3:::")
+        || (resource.starts_with("arn:aws:dynamodb:") && resource.contains(":table/"))
+        || resource.starts_with("arn:aws:gamjavector:")
+        || (resource.starts_with("arn:aws:iam:") && resource.contains(":role/"))
 }
 
 impl GlobMatcher {
@@ -806,5 +838,124 @@ mod tests {
         )
         .unwrap();
         assert!(!prefix_star.covers_s3_bucket_objects("shared"));
+    }
+
+    #[test]
+    fn multi_service_scope_and_session_limits_enforce_strict_boundaries() {
+        let valid_json = r#"{
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["S3:GetObject", "DynamoDB:PutItem", "GamjaVector:Query", "STS:AssumeRole", "sts:GetCallerIdentity"],
+                    "Resource": [
+                        "arn:aws:s3:::data/*",
+                        "arn:aws:dynamodb:*:*:table/orders*",
+                        "arn:aws:gamjavector:*:*:index/docs",
+                        "arn:aws:iam::123456789012:role/app-role"
+                    ]
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "*",
+                    "Resource": "*"
+                },
+                {
+                    "Effect": "Deny",
+                    "Action": "s3:DeleteObject",
+                    "Resource": "arn:aws:s3:::data/locked/*"
+                }
+            ]
+        }"#;
+        let policy = CompiledIamPolicy::from_json(
+            valid_json,
+            PolicyLimits::SESSION,
+            PolicyScope::MultiService,
+        )
+        .unwrap();
+        assert!(policy.allows("s3:getobject", "arn:aws:s3:::data/a.txt"));
+        assert!(policy.allows(
+            "DYNAMODB:PUTITEM",
+            "arn:aws:dynamodb:us-east-1:0:table/orders_1"
+        ));
+        assert!(policy.allows(
+            "gamjavector:query",
+            "arn:aws:gamjavector:us-east-1:0:index/docs"
+        ));
+        assert!(policy.allows("sts:assumerole", "arn:aws:iam::123456789012:role/app-role"));
+        assert!(policy.allows("STS:GETCALLERIDENTITY", "*"));
+        assert!(!policy.allows("S3:DeleteObject", "arn:aws:s3:::data/locked/x"));
+
+        for bad_action in [
+            "ec2:*",
+            "ec2:DescribeInstances",
+            "iam:*",
+            "iam:CreateUser",
+            "sts:*",
+            "sts:foo",
+            "sts:AssumeRoleWithWebIdentity",
+            "",
+        ] {
+            let json = format!(
+                r#"{{"Statement":[{{"Effect":"Allow","Action":{bad_action:?},"Resource":"*"}}]}}"#
+            );
+            assert!(
+                CompiledIamPolicy::from_json(
+                    &json,
+                    PolicyLimits::SESSION,
+                    PolicyScope::MultiService
+                )
+                .is_err(),
+                "expected action {bad_action:?} to be rejected"
+            );
+        }
+
+        for bad_resource in [
+            "arn:aws:ec2:us-east-1:123:instance/i-1",
+            "arn:aws:iam::123:user/x",
+            "arn:aws:dynamodb:us-east-1:123:index/idx",
+            "arn:aws:s3:us-east-1:123:accesspoint/ap",
+            "bucket/key",
+            "",
+        ] {
+            let json = format!(
+                r#"{{"Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":{bad_resource:?}}}]}}"#
+            );
+            assert!(
+                CompiledIamPolicy::from_json(
+                    &json,
+                    PolicyLimits::SESSION,
+                    PolicyScope::MultiService
+                )
+                .is_err(),
+                "expected resource {bad_resource:?} to be rejected"
+            );
+        }
+
+        let prefix =
+            r#"{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::b/"#;
+        let suffix = r#""}]}"#;
+        let at_limit_fill = 2048 - prefix.len() - suffix.len();
+        let at_limit = format!("{prefix}{}{suffix}", "a".repeat(at_limit_fill));
+        assert_eq!(at_limit.len(), 2048);
+        assert!(
+            CompiledIamPolicy::from_json(
+                &at_limit,
+                PolicyLimits::SESSION,
+                PolicyScope::MultiService
+            )
+            .is_ok()
+        );
+
+        let over_limit = format!("{prefix}{}{suffix}", "a".repeat(at_limit_fill + 1));
+        assert_eq!(over_limit.len(), 2049);
+        assert!(
+            CompiledIamPolicy::from_json(
+                &over_limit,
+                PolicyLimits::SESSION,
+                PolicyScope::MultiService
+            )
+            .is_err()
+        );
     }
 }
