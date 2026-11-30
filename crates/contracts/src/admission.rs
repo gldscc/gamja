@@ -7,6 +7,8 @@ use model::{
         trace::{Span, Stage, Trace},
     },
 };
+#[cfg(feature = "async-admission")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     sync::{Arc, Condvar, Mutex},
     time::Instant,
@@ -24,6 +26,8 @@ pub struct Credits {
     changed: Condvar,
     #[cfg(feature = "async-admission")]
     released: tokio::sync::watch::Sender<()>,
+    #[cfg(feature = "async-admission")]
+    async_waiters: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Default, Debug, serde::Serialize)]
@@ -77,6 +81,8 @@ impl Credits {
             changed: Condvar::new(),
             #[cfg(feature = "async-admission")]
             released: tokio::sync::watch::Sender::new(()),
+            #[cfg(feature = "async-admission")]
+            async_waiters: AtomicUsize::new(0),
         }))
     }
 
@@ -120,20 +126,27 @@ impl Credits {
         bytes: usize,
         deadline: Instant,
     ) -> Result<Credit> {
-        let now = Instant::now();
         let mut usage = self.usage.lock_or_recover();
+        if self.grant(&mut usage, class, requests, bytes) {
+            return Ok(self.lease(class, requests, bytes));
+        }
+        let mut remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return deny(&mut usage, class);
+        }
+        let start = Instant::now();
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                account(&mut usage, class, now, false)?;
-            }
-            if self.grant(&mut usage, class, requests, bytes) {
-                account(&mut usage, class, now, true)?;
-                return Ok(self.lease(class, requests, bytes));
-            }
             usage.synchronous_waiters += 1;
             (usage, _) = self.changed.wait_timeout(usage, remaining).recover();
             usage.synchronous_waiters -= 1;
+            remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                account(&mut usage, class, start, false)?;
+            }
+            if self.grant(&mut usage, class, requests, bytes) {
+                account(&mut usage, class, start, true)?;
+                return Ok(self.lease(class, requests, bytes));
+            }
         }
     }
 
@@ -165,25 +178,29 @@ impl Credits {
         bytes: usize,
         deadline: tokio::time::Instant,
     ) -> Result<Credit> {
-        let now = Instant::now();
-        let mut released = None::<tokio::sync::watch::Receiver<()>>;
-        loop {
-            {
-                let mut usage = self.usage.lock_or_recover();
-                if tokio::time::Instant::now() >= deadline {
-                    account(&mut usage, class, now, false)?;
-                }
-                if self.grant(&mut usage, class, requests, bytes) {
-                    account(&mut usage, class, now, true)?;
-                    return Ok(self.lease(class, requests, bytes));
-                }
-                if released.is_none() {
-                    // Subscribe before dropping the state lock, so no release can be missed.
-                    released = Some(self.released.subscribe());
-                }
+        let mut released = {
+            let mut usage = self.usage.lock_or_recover();
+            if self.grant(&mut usage, class, requests, bytes) {
+                return Ok(self.lease(class, requests, bytes));
             }
-            if let Some(released) = &mut released {
-                let _ = tokio::time::timeout_at(deadline, released.changed()).await;
+            if tokio::time::Instant::now() >= deadline {
+                return deny(&mut usage, class);
+            }
+            self.async_waiters.fetch_add(1, Ordering::Relaxed);
+            // Subscribe before dropping the state lock, so no release can be missed.
+            self.released.subscribe()
+        };
+        let _waiter = AsyncWaiterGuard(&self.async_waiters);
+        let start = Instant::now();
+        loop {
+            let _ = tokio::time::timeout_at(deadline, released.changed()).await;
+            let mut usage = self.usage.lock_or_recover();
+            if tokio::time::Instant::now() >= deadline {
+                account(&mut usage, class, start, false)?;
+            }
+            if self.grant(&mut usage, class, requests, bytes) {
+                account(&mut usage, class, start, true)?;
+                return Ok(self.lease(class, requests, bytes));
             }
         }
     }
@@ -200,10 +217,11 @@ impl Credits {
     }
 
     fn take(&self, class: Class, requests: usize, bytes: usize) -> Result<()> {
-        let now = Instant::now();
         let mut usage = self.usage.lock_or_recover();
-        let granted = self.grant(&mut usage, class, requests, bytes);
-        account(&mut usage, class, now, granted)
+        if self.grant(&mut usage, class, requests, bytes) {
+            return Ok(());
+        }
+        deny(&mut usage, class)
     }
 
     /// Speculative lookahead uses only available credits and reports no request rejection.
@@ -283,6 +301,14 @@ impl Credits {
     }
 }
 
+fn deny<T>(usage: &mut Usage, class: Class) -> Result<T> {
+    let row = &mut usage.classes[class as usize];
+    row.denied = row.denied.saturating_add(1);
+    Err(Error::ResourceExhausted(
+        "node request or byte credits are busy".into(),
+    ))
+}
+
 fn account(usage: &mut Usage, class: Class, since: Instant, granted: bool) -> Result<()> {
     let wait = since.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     let row = &mut usage.classes[class as usize];
@@ -290,10 +316,17 @@ fn account(usage: &mut Usage, class: Class, since: Instant, granted: bool) -> Re
     if granted {
         return Ok(());
     }
-    row.denied = row.denied.saturating_add(1);
-    Err(Error::ResourceExhausted(
-        "node request or byte credits are busy".into(),
-    ))
+    deny(usage, class)
+}
+
+#[cfg(feature = "async-admission")]
+struct AsyncWaiterGuard<'a>(&'a AtomicUsize);
+
+#[cfg(feature = "async-admission")]
+impl Drop for AsyncWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 pub struct Credit {
@@ -347,7 +380,7 @@ impl Drop for Credit {
             self.owner.changed.notify_all();
         }
         #[cfg(feature = "async-admission")]
-        if self.owner.released.receiver_count() != 0 {
+        if self.owner.async_waiters.load(Ordering::Acquire) != 0 {
             self.owner.released.send_replace(());
         }
     }
@@ -374,5 +407,96 @@ mod tests {
                 .iter()
                 .all(|row| row.requests == 0 && row.bytes == 0)
         );
+    }
+
+    #[test]
+    fn fast_path_uncontended_records_zero_wait_ns() {
+        let pool = Credits::new(4, 4096, 1024, [true; 3]).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+
+        let mut c1 = pool.acquire(Class::S3, 1, 512).unwrap();
+        c1.extend_bytes(1024).unwrap();
+        let c2 = pool.acquire_until(Class::S3, 512, deadline).unwrap();
+        let c3 = pool.reserve_bytes_until(Class::S3, 256, deadline).unwrap();
+
+        let row = pool.stats().classes[Class::S3 as usize];
+        assert_eq!(row.accepted, 2);
+        assert_eq!(row.denied, 0);
+        assert_eq!(row.admission_wait_ns, 0);
+        drop((c1, c2, c3));
+    }
+
+    #[test]
+    fn contended_sync_wait_records_nonzero_wait_ns_and_timeout_denies() {
+        let pool = Credits::new(1, 1024, 1024, [false; 3]).unwrap();
+        let held = pool.acquire(Class::Block, 1, 1024).unwrap();
+
+        let timeout_err = pool.acquire_until(
+            Class::Block,
+            512,
+            Instant::now() + std::time::Duration::from_millis(10),
+        );
+        assert!(matches!(timeout_err, Err(Error::ResourceExhausted(_))));
+        let after_timeout = pool.stats().classes[Class::Block as usize];
+        assert_eq!(after_timeout.denied, 1);
+        assert!(after_timeout.admission_wait_ns > 0);
+
+        let pool_t = pool.clone();
+        let waiter = std::thread::spawn(move || {
+            pool_t.acquire_until(
+                Class::Block,
+                512,
+                Instant::now() + std::time::Duration::from_secs(2),
+            )
+        });
+        while pool.usage.lock_or_recover().synchronous_waiters == 0 {
+            std::thread::yield_now();
+        }
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drop(held);
+        let granted = waiter.join().unwrap().unwrap();
+        let after_grant = pool.stats().classes[Class::Block as usize];
+        assert_eq!(after_grant.accepted, 2);
+        assert!(after_grant.admission_wait_ns > after_timeout.admission_wait_ns);
+        drop(granted);
+    }
+
+    #[cfg(feature = "async-admission")]
+    #[test]
+    fn drop_skips_watch_notify_when_no_async_waiter_exists() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let pool = Credits::new(2, 1024, 512, [false; 3]).unwrap();
+        let rx = pool.released.subscribe();
+        assert!(!rx.has_changed().unwrap());
+
+        let credit = pool.acquire(Class::S3, 1, 256).unwrap();
+        drop(credit);
+        assert_eq!(pool.async_waiters.load(Ordering::Relaxed), 0);
+        assert!(
+            !rx.has_changed().unwrap(),
+            "Credit::drop must skip watch::Sender::send_replace when async_waiters == 0"
+        );
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let fut = pin!(pool.acquire_async(
+            Class::S3,
+            256,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        ));
+        let poll = fut.poll(&mut cx);
+        let Poll::Ready(Ok(async_credit)) = poll else {
+            panic!("expected immediate Poll::Ready on uncontended acquire_async");
+        };
+        assert_eq!(pool.async_waiters.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            pool.stats().classes[Class::S3 as usize].admission_wait_ns,
+            0
+        );
+        drop(async_credit);
+        assert!(!rx.has_changed().unwrap());
     }
 }

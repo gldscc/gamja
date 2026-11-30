@@ -149,6 +149,15 @@ async fn read_body_bytes(
     limit: usize,
     timeout: std::time::Duration,
 ) -> Result<Bytes> {
+    if let InboundBody::Inline(slot) = &mut body {
+        let bytes = slot.take().unwrap_or_default();
+        if bytes.len() > limit {
+            return Err(Error::ResourceExhausted(
+                "RPC request body exceeds limit".into(),
+            ));
+        }
+        return Ok(bytes);
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     let declared = body.size_hint_upper().and_then(|n| usize::try_from(n).ok());
     if declared.is_some_and(|bytes| bytes > limit) {
@@ -318,5 +327,104 @@ mod tests {
         )
         .await;
         assert!(matches!(over, Err(Error::ResourceExhausted(_))));
+    }
+
+    #[tokio::test]
+    async fn inbound_body_inline_avoids_channel_and_preserves_zero_copy() {
+        let empty_none = InboundBody::Inline(None);
+        assert!(empty_none.is_end_stream());
+        assert_eq!(empty_none.size_hint_upper(), Some(0));
+        assert!(
+            read_body_bytes(empty_none, 64, Duration::from_secs(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let empty_some = InboundBody::Inline(Some(Bytes::new()));
+        assert!(empty_some.is_end_stream());
+        assert_eq!(empty_some.size_hint_upper(), Some(0));
+        assert!(
+            limits::body(empty_some, 64, Duration::from_secs(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let original = Bytes::from(vec![0x5Au8; 2048]);
+        let expected_ptr = original.as_ptr();
+        let inline = InboundBody::Inline(Some(original));
+        assert!(!inline.is_end_stream());
+        assert_eq!(inline.size_hint_upper(), Some(2048));
+        let collected = read_body_bytes(inline, 4096, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(collected.len(), 2048);
+        assert_eq!(collected.as_ptr(), expected_ptr);
+
+        let over = read_body_bytes(
+            InboundBody::Inline(Some(Bytes::from(vec![1u8; 65]))),
+            64,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(over, Err(Error::ResourceExhausted(_))));
+
+        let (tx, rx) = mpsc::channel(4);
+        let reader_task = tokio::task::spawn_blocking(move || {
+            let mut reader = limits::InputReader::new(rx);
+            let mut pumped = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut pumped).unwrap();
+            pumped
+        });
+        limits::pump(
+            InboundBody::Inline(Some(Bytes::from_static(b"inline-pump"))),
+            tx,
+            64,
+            Duration::from_secs(1),
+        )
+        .await;
+        let pumped = reader_task.await.unwrap();
+        assert_eq!(pumped, b"inline-pump");
+    }
+
+    #[tokio::test]
+    async fn credits_async_waiter_wakes_on_drop_and_tracks_wait_ns() {
+        let credits = contracts::admission::Credits::new(1, 1024, 1024, [false; 3]).unwrap();
+        let held = credits.acquire(Class::S3, 1, 1024).unwrap();
+        assert_eq!(
+            credits.stats().classes[Class::S3 as usize].admission_wait_ns,
+            0
+        );
+
+        let timed_out = credits
+            .acquire_async(
+                Class::S3,
+                512,
+                tokio::time::Instant::now() + Duration::from_millis(10),
+            )
+            .await;
+        assert!(matches!(timed_out, Err(Error::ResourceExhausted(_))));
+        let after_timeout = credits.stats().classes[Class::S3 as usize];
+        assert_eq!(after_timeout.denied, 1);
+        assert!(after_timeout.admission_wait_ns > 0);
+
+        let credits_w = credits.clone();
+        let waiter = tokio::spawn(async move {
+            credits_w
+                .acquire_async(
+                    Class::S3,
+                    512,
+                    tokio::time::Instant::now() + Duration::from_secs(2),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(held);
+        let granted = waiter.await.unwrap().unwrap();
+        let after_grant = credits.stats().classes[Class::S3 as usize];
+        assert_eq!(after_grant.accepted, 2);
+        assert!(after_grant.admission_wait_ns > after_timeout.admission_wait_ns);
+        drop(granted);
     }
 }

@@ -505,8 +505,32 @@ async fn serve_connection_inner<R: AsyncRead + Unpin>(
             }
         };
 
-        let (tx, rx) = mpsc::channel(SERVER_STREAM_CHANNEL_CAPACITY);
         let first_body_empty = first_body.is_empty();
+        if hdr.is_fin()
+            && req_head
+                .declared_len
+                .is_none_or(|n| n == first_body.len() as u64)
+        {
+            drop(lease);
+            let body = InboundBody::Inline((!first_body_empty).then_some(first_body));
+            let state_c = state.clone();
+            let peer_c = peer.clone();
+            let sched_c = sched.clone();
+            let gate_c = credit_gate.clone();
+            request_tasks.spawn(async move {
+                let rpc_req = dispatch::RpcRequest {
+                    path: req_head.path,
+                    headers,
+                    peer: peer_c,
+                    body,
+                };
+                let response = dispatch::handle_rpc(rpc_req, state_c).await;
+                push_response_frames(&sched_c, &gate_c, &hdr, response).await;
+            });
+            continue;
+        }
+
+        let (tx, rx) = mpsc::channel(SERVER_STREAM_CHANNEL_CAPACITY);
         if !first_body_empty {
             let _ = tx.try_send(Ok(first_body));
         }
@@ -819,5 +843,97 @@ mod tests {
         write_frame_batch(&mut writer, &batch).await.unwrap();
         assert_eq!(writer.buf, expected);
         assert!(writer.vectored_calls > total_frames);
+    }
+
+    #[test]
+    fn tcp_mux_single_frame_fin_inline_rpc_roundtrip() -> Result<()> {
+        use crate::{
+            ServerConfig,
+            control::Request as ControlRequest,
+            rpc::{RpcClient, RpcRequestBody},
+            server::{MultiplexServices, ObjectServices},
+            start_multiplex, wire,
+        };
+        use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+        use std::num::NonZeroU64;
+
+        let token = "0123456789abcdef0123456789abcdef";
+        let digest = [0x3Cu8; 32];
+        let mut cfg = ServerConfig::loopback(0, token);
+        cfg.object_activation_digest = Some(digest);
+        let server = start_multiplex(
+            cfg,
+            MultiplexServices::default()
+                .with_objects(ObjectServices::default().with_epoch(NonZeroU64::new(7).unwrap()))
+                .with_control(Arc::new(|req| {
+                    assert!(matches!(req, ControlRequest::Probe));
+                    Ok(())
+                })),
+        )?;
+
+        let rpc = RpcClient::new(
+            server.address(),
+            "127.0.0.1".to_owned(),
+            None,
+            Duration::from_secs(5),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-gamja-rpc"),
+        );
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers.insert(
+            wire::OBJECT_OWNER_EPOCH_HEADER,
+            HeaderValue::from_static("7"),
+        );
+        headers.insert(wire::OBJECT_SCOPE_HEADER, HeaderValue::from_static("user"));
+
+        // 1. Empty single-frame FIN RPC (`InboundBody::Inline(None)`) -> activation returns 200.
+        let empty_resp = rpc.send(
+            wire::OBJECT_ACTIVATION_PATH,
+            &headers,
+            RpcRequestBody::Bytes(&[]),
+            Some(0),
+        )?;
+        assert_eq!(empty_resp.status, 200);
+        assert!(rpc.is_tcp_mux_active());
+
+        // 2. Non-empty single-frame FIN RPC (`InboundBody::Inline(Some(bytes))`) on activation -> 400.
+        let non_empty_activation = rpc.send(
+            wire::OBJECT_ACTIVATION_PATH,
+            &headers,
+            RpcRequestBody::Bytes(b"unexpected"),
+            Some(10),
+        )?;
+        assert_eq!(non_empty_activation.status, 400);
+
+        // 3. Non-empty single-frame FIN RPC (`InboundBody::Inline(Some(bytes))`) on `/v1/control` -> 200.
+        let probe_json = serde_json::to_vec(&ControlRequest::Probe).unwrap();
+        let mut enc = wire::Encoder::request(1);
+        enc.metadata(&probe_json)?;
+        let req_bytes = enc.finish()?;
+        let ctrl_resp = rpc.send(
+            crate::control::PATH,
+            &headers,
+            RpcRequestBody::Owned(Bytes::from(req_bytes.clone())),
+            Some(req_bytes.len() as u64),
+        )?;
+        assert_eq!(ctrl_resp.status, 200);
+
+        // 4. Single-frame FIN RPC without declared_len (`declared_len: None`) -> also hits Inline cleanly.
+        let no_len_resp = rpc.send(
+            crate::control::PATH,
+            &headers,
+            RpcRequestBody::Owned(Bytes::from(req_bytes)),
+            None,
+        )?;
+        assert_eq!(no_len_resp.status, 200);
+
+        server.shutdown()?;
+        Ok(())
     }
 }
