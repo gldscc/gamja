@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   schedule:
     # Nightly soak at 18:00 UTC (03:00 KST).
     - cron: "0 18 * * *"
@@ -12,41 +13,233 @@ on:
 permissions:
   contents: read
 
-# Serialize runs on the single shared M1 Pro self-hosted runner so concurrent PR
-# pushes never collide on the persistent local Cargo cache volume.
 concurrency:
-  group: gamja-m1pro-ci
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  ci:
-    name: CI (Linux ARM64 on m1pro-ci)
-    if: >-
-      github.event_name != 'schedule' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on:
-      group: m1pro-ci
-      labels: [macOS, ARM64, m1pro]
-    timeout-minutes: 45
+  fmt:
+    name: Format (cargo fmt)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run containerized Linux ARM64 CI pipeline
-        run: ./.github/ci/run.sh ci
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+  web:
+    name: Console Web (typecheck, build, test)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/dashboard/web/package-lock.json
+
+      - name: Install dashboard web dependencies
+        run: npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
+
+      - name: Typecheck dashboard web
+        run: npm --prefix crates/dashboard/web run typecheck
+
+      - name: Build dashboard web dist
+        run: npm --prefix crates/dashboard/web run build
+
+      - name: Run dashboard web Vitest suite
+        run: npm --prefix crates/dashboard/web run test
+
+      - name: Upload built dashboard UI assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-ui-dist
+          path: crates/dashboard/ui/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  lint:
+    name: Lint (DAG + clippy)
+    needs: [web]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built dashboard UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: dashboard-ui-dist
+          path: crates/dashboard/ui/dist
+
+      - name: Install lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+
+      - name: Verify 11-binary MSA Cargo DAG isolation
+        run: bash .config/checks/dag.sh
+
+      - name: Run workspace clippy (-D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  test-and-deploy:
+    name: Test & Deploy (fast, durability, helm, compose)
+    needs: [web]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Free preinstalled runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+
+      - name: Download built dashboard UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: dashboard-ui-dist
+          path: crates/dashboard/ui/dist
+
+      - name: Install system tools (lld, ruby)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld ruby
+
+      - name: Install Helm v4.3.1
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" \
+            | sudo tar -xz --strip-components=1 -C /usr/local/bin linux-amd64/helm
+          sudo chmod 0755 /usr/local/bin/helm
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Install cargo-nextest v0.9.152
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-and-deploy
+
+      - name: Environment diagnostics
+        run: |
+          uname -a
+          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          rustc --version
+          cargo nextest --version
+          helm version
+          docker compose version
+          ruby --version
+          python3 --version
+
+      - name: Build 11 MSA binaries
+        run: bash .config/checks/run.sh build bins
+
+      - name: Run fast workspace & MSA E2E test suite
+        run: |
+          rm -rf "$RUNNER_TEMP/gamja-fast" && mkdir -p "$RUNNER_TEMP/gamja-fast"
+          GAMJA_TEST_FAST_SYNC=1 TMPDIR="$RUNNER_TEMP/gamja-fast" \
+            cargo nextest run --locked --workspace --profile fast
+          rm -rf "$RUNNER_TEMP/gamja-fast"
+
+      - name: Run real-sync durability test suite
+        run: |
+          rm -rf "$RUNNER_TEMP/gamja-durability" && mkdir -p "$RUNNER_TEMP/gamja-durability"
+          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-durability" \
+            cargo nextest run --locked --workspace --profile durability
+          rm -rf "$RUNNER_TEMP/gamja-durability"
+
+      - name: Run MSA deploy render checks and CLI/profile smoke
+        run: |
+          bash .config/checks/run.sh --help >/dev/null
+          python3 .config/checks/affected.py list --json >/dev/null
+          cargo nextest list --locked -p gamja --profile e2e >/dev/null
+          python3 .config/checks/deploy.py
 
   heavy-nightly:
-    name: Heavy Nightly Soak & Real-Disk Durability (m1pro-ci)
-    needs: [ci]
-    if: >-
-      always() && !cancelled() &&
-      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && needs.ci.result == 'success')) &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on:
-      group: m1pro-ci
-      labels: [macOS, ARM64, m1pro]
+    name: Heavy Nightly Soak & Real-Disk Durability
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
+      - name: Free preinstalled runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@v4
 
-      - name: Run containerized Linux ARM64 nightly heavy soak
-        run: ./.github/ci/run.sh nightly
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/dashboard/web/package-lock.json
+
+      - name: Install lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Install cargo-nextest v0.9.152
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: heavy-nightly
+
+      - name: Build dashboard web dist
+        run: |
+          npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
+          npm --prefix crates/dashboard/web run build
+
+      - name: Build 11 MSA binaries
+        run: bash .config/checks/run.sh build bins
+
+      - name: Run heavy soak & throughput stress suite
+        run: |
+          rm -rf "$RUNNER_TEMP/gamja-heavy" && mkdir -p "$RUNNER_TEMP/gamja-heavy"
+          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy" \
+            cargo nextest run --locked --workspace --profile heavy --run-ignored only
+          rm -rf "$RUNNER_TEMP/gamja-heavy"
+
+      - name: Run real-disk durability soak suite
+        run: |
+          rm -rf "$RUNNER_TEMP/gamja-heavy-durability" && mkdir -p "$RUNNER_TEMP/gamja-heavy-durability"
+          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy-durability" \
+            cargo nextest run --locked --workspace --profile durability
+          rm -rf "$RUNNER_TEMP/gamja-heavy-durability"
