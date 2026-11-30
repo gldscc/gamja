@@ -1,9 +1,10 @@
 use contracts::table::TableId;
-use model::RwLockExt;
+use model::CachePadded;
+use parking_lot::RwLock;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -216,83 +217,156 @@ impl<V: Clone> S3FifoState<V> {
     }
 }
 
-/// Bounded S3-FIFO (Small FIFO + Main FIFO + Ghost queue) cache for Cold Tier 2 posting lists.
+const COLD_CACHE_SHARDS: usize = 16;
+const MIN_BYTES_PER_COLD_SHARD: usize = 4096;
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn cold_shard_index(key: &ColdCacheKey, mask: usize) -> usize {
+    if mask == 0 {
+        return 0;
+    }
+    let prefix = mix64(key.0.0) ^ mix64(u64::from(key.1)) ^ mix64(key.3);
+    let lid = key.2 ^ (key.2 >> 8) ^ (key.2 >> 16);
+    ((prefix as usize) ^ (lid as usize)) & mask
+}
+
+struct ShardedS3Fifo<V> {
+    shards: [CachePadded<RwLock<S3FifoState<V>>>; COLD_CACHE_SHARDS],
+    shard_mask: usize,
+}
+
+impl<V: Clone> ShardedS3Fifo<V> {
+    fn new(max_bytes: usize) -> Self {
+        let use_multi = max_bytes >= COLD_CACHE_SHARDS * MIN_BYTES_PER_COLD_SHARD;
+        let shard_mask = if use_multi { COLD_CACHE_SHARDS - 1 } else { 0 };
+        let shards = if use_multi {
+            let base = max_bytes / COLD_CACHE_SHARDS;
+            let rem = max_bytes % COLD_CACHE_SHARDS;
+            std::array::from_fn(|idx| {
+                CachePadded::new(RwLock::new(S3FifoState::new(base + usize::from(idx < rem))))
+            })
+        } else {
+            std::array::from_fn(|idx| {
+                let budget = if idx == 0 { max_bytes } else { 0 };
+                CachePadded::new(RwLock::new(S3FifoState::new(budget)))
+            })
+        };
+        Self { shards, shard_mask }
+    }
+
+    #[inline]
+    fn shard(&self, key: &ColdCacheKey) -> &RwLock<S3FifoState<V>> {
+        &self.shards[cold_shard_index(key, self.shard_mask)]
+    }
+
+    fn get(&self, key: &ColdCacheKey) -> Option<V> {
+        self.shard(key).read().get(key)
+    }
+
+    fn insert(&self, key: ColdCacheKey, value: V, approx_bytes: usize) {
+        self.shard(&key).write().insert(key, value, approx_bytes);
+    }
+
+    fn invalidate_index(&self, table_id: TableId, idx_id: u32) {
+        for idx in 0..=self.shard_mask {
+            self.shards[idx].write().invalidate_index(table_id, idx_id);
+        }
+    }
+
+    fn invalidate_table(&self, table_id: TableId) {
+        for idx in 0..=self.shard_mask {
+            self.shards[idx]
+                .write()
+                .invalidate_matching(|tid, _| tid == table_id);
+        }
+    }
+
+    fn cached_bytes(&self) -> usize {
+        (0..=self.shard_mask)
+            .map(|idx| self.shards[idx].read().total_bytes())
+            .sum()
+    }
+
+    fn cached_count(&self) -> usize {
+        (0..=self.shard_mask)
+            .map(|idx| self.shards[idx].read().entries.len())
+            .sum()
+    }
+}
+
+/// Bounded 16-shard S3-FIFO (Small FIFO + Main FIFO + Ghost queue) cache for Cold Tier 2 posting lists.
 pub struct ColdPostingCache {
-    state: RwLock<S3FifoState<Arc<PostingList>>>,
+    state: ShardedS3Fifo<Arc<PostingList>>,
 }
 
 impl ColdPostingCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            state: RwLock::new(S3FifoState::new(max_bytes)),
+            state: ShardedS3Fifo::new(max_bytes),
         }
     }
 
     pub fn get(&self, key: &ColdCacheKey) -> Option<Arc<PostingList>> {
-        self.state.read_or_recover().get(key)
+        self.state.get(key)
     }
 
     pub fn insert(&self, key: ColdCacheKey, list: Arc<PostingList>, approx_bytes: usize) {
-        self.state
-            .write_or_recover()
-            .insert(key, list, approx_bytes);
+        self.state.insert(key, list, approx_bytes);
     }
 
     pub fn invalidate_index(&self, table_id: TableId, vidx_id: u32) {
-        self.state
-            .write_or_recover()
-            .invalidate_index(table_id, vidx_id);
+        self.state.invalidate_index(table_id, vidx_id);
     }
 
     pub fn invalidate_table(&self, table_id: TableId) {
-        self.state
-            .write_or_recover()
-            .invalidate_matching(|tid, _| tid == table_id);
+        self.state.invalidate_table(table_id);
     }
 
     pub fn cached_bytes(&self) -> usize {
-        self.state.read_or_recover().total_bytes()
+        self.state.cached_bytes()
     }
 
     pub fn cached_count(&self) -> usize {
-        self.state.read_or_recover().entries.len()
+        self.state.cached_count()
     }
 }
 
 pub(crate) type CachedSparseBucket = Arc<BTreeMap<u32, Arc<SparsePostingList>>>;
 
-/// Bounded S3-FIFO cache for Cold Tier 2 sharded sparse posting buckets.
+/// Bounded 16-shard S3-FIFO cache for Cold Tier 2 sharded sparse posting buckets.
 pub(crate) struct ColdSparseCache {
-    state: RwLock<S3FifoState<CachedSparseBucket>>,
+    state: ShardedS3Fifo<CachedSparseBucket>,
 }
 
 impl ColdSparseCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            state: RwLock::new(S3FifoState::new(max_bytes)),
+            state: ShardedS3Fifo::new(max_bytes),
         }
     }
 
     pub fn get(&self, key: &ColdCacheKey) -> Option<CachedSparseBucket> {
-        self.state.read_or_recover().get(key)
+        self.state.get(key)
     }
 
     pub fn insert(&self, key: ColdCacheKey, bucket: CachedSparseBucket, approx_bytes: usize) {
-        self.state
-            .write_or_recover()
-            .insert(key, bucket, approx_bytes);
+        self.state.insert(key, bucket, approx_bytes);
     }
 
     pub fn invalidate_index(&self, table_id: TableId, sidx_id: u32) {
-        self.state
-            .write_or_recover()
-            .invalidate_index(table_id, sidx_id);
+        self.state.invalidate_index(table_id, sidx_id);
     }
 
     pub fn invalidate_table(&self, table_id: TableId) {
-        self.state
-            .write_or_recover()
-            .invalidate_matching(|tid, _| tid == table_id);
+        self.state.invalidate_table(table_id);
     }
 }
 
@@ -473,5 +547,60 @@ mod tests {
         sparse_cache.insert((tid, 2, 3, 1), dummy_sparse_bucket(3), 90);
         assert!(sparse_cache.get(&s_hot).is_some());
         assert!(sparse_cache.get(&s_cold).is_none());
+    }
+
+    #[test]
+    fn sharded_cold_caches_distribute_16_ways_and_enforce_byte_budgets() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<RwLock<S3FifoState<Arc<PostingList>>>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        let budget = COLD_CACHE_SHARDS * MIN_BYTES_PER_COLD_SHARD;
+        let posting_cache = Arc::new(ColdPostingCache::new(budget));
+        let sparse_cache = Arc::new(ColdSparseCache::new(budget));
+        assert_eq!(posting_cache.state.shard_mask, COLD_CACHE_SHARDS - 1);
+        assert_eq!(sparse_cache.state.shard_mask, COLD_CACHE_SHARDS - 1);
+
+        let tid = TableId(9);
+        for lid in 0..64u32 {
+            let p_key: ColdCacheKey = (tid, 1, lid, 1);
+            posting_cache.insert(p_key, dummy_posting_list(lid), 1536);
+            let s_key: ColdCacheKey = (tid, 2, lid, 1);
+            sparse_cache.insert(s_key, dummy_sparse_bucket(lid), 1536);
+        }
+
+        assert!(posting_cache.cached_bytes() <= budget);
+        assert!(sparse_cache.state.cached_bytes() <= budget);
+        for shard in &posting_cache.state.shards {
+            let guard = shard.read();
+            assert!(guard.total_bytes() <= MIN_BYTES_PER_COLD_SHARD);
+            assert!(!guard.entries.is_empty());
+        }
+
+        let barrier = Barrier::new(8);
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let p_ref = &posting_cache;
+                let s_ref = &sparse_cache;
+                let bar = &barrier;
+                s.spawn(move || {
+                    bar.wait();
+                    for lid in (t * 8)..(t * 8 + 32) {
+                        let _ = p_ref.get(&(tid, 1, lid % 64, 1));
+                        p_ref.insert((tid, 1, 1000 + lid, 1), dummy_posting_list(lid), 1024);
+                        let _ = s_ref.get(&(tid, 2, lid % 64, 1));
+                        s_ref.insert((tid, 2, 1000 + lid, 1), dummy_sparse_bucket(lid), 1024);
+                    }
+                });
+            }
+        });
+
+        assert!(posting_cache.cached_bytes() <= budget);
+        assert!(sparse_cache.state.cached_bytes() <= budget);
+        posting_cache.invalidate_index(tid, 1);
+        assert_eq!(posting_cache.cached_bytes(), 0);
+        assert_eq!(posting_cache.cached_count(), 0);
+        sparse_cache.invalidate_table(tid);
+        assert_eq!(sparse_cache.state.cached_bytes(), 0);
     }
 }

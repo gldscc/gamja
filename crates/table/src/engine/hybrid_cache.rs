@@ -2,7 +2,7 @@
 
 use crate::{
     engine::{
-        TableEngine,
+        CowMap, TableEngine,
         codec::corrupt,
         hybrid_codec::{
             ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_mv_doc_tokens,
@@ -17,7 +17,7 @@ use crate::{
 use contracts::table::{
     MultiVectorIndexSpec, SparseIndexSpec, SparseMetric, TableId, TableKey, TableSchema,
 };
-use model::{ClockCache, Result, RwLockExt};
+use model::{CachePadded, ClockCache, Result};
 use parking_lot::RwLock;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -32,6 +32,7 @@ use volume::Snapshot;
 /// Maximum number of decoded hot sparse buckets retained per [`CachedSparseIndex`].
 /// Bounds resident posting-list memory on large BM25 corpora via CLOCK (Second-Chance) eviction.
 pub(crate) const MAX_HOT_SPARSE_BUCKETS: usize = 16;
+const HOT_SPARSE_SHARDS: usize = 16;
 
 pub(crate) struct CachedPayloadIndex {
     pub version: u64,
@@ -42,9 +43,16 @@ pub(crate) struct CachedPayloadIndex {
 
 pub(crate) type HotSparseBucket = Arc<BTreeMap<u32, Arc<PostingList>>>;
 
+#[inline]
+fn hot_sparse_shard_index(bucket_id: u32, mask: usize) -> usize {
+    let mixed = bucket_id ^ (bucket_id >> 8) ^ (bucket_id >> 16);
+    (mixed as usize) & mask
+}
+
 pub(crate) struct HotSparseBuckets {
     max_buckets: usize,
-    inner: std::sync::RwLock<ClockCache<u32, HotSparseBucket>>,
+    shard_mask: usize,
+    shards: [CachePadded<RwLock<ClockCache<u32, HotSparseBucket>>>; HOT_SPARSE_SHARDS],
 }
 
 impl HotSparseBuckets {
@@ -53,17 +61,39 @@ impl HotSparseBuckets {
     }
 
     pub(crate) fn with_capacity(max_buckets: usize) -> Self {
+        let use_multi = max_buckets >= HOT_SPARSE_SHARDS;
+        let shard_mask = if use_multi { HOT_SPARSE_SHARDS - 1 } else { 0 };
+        let shards = if max_buckets == 0 {
+            std::array::from_fn(|_| CachePadded::new(RwLock::new(ClockCache::new(1))))
+        } else if use_multi {
+            let base = max_buckets / HOT_SPARSE_SHARDS;
+            let rem = max_buckets % HOT_SPARSE_SHARDS;
+            std::array::from_fn(|idx| {
+                CachePadded::new(RwLock::new(ClockCache::new(base + usize::from(idx < rem))))
+            })
+        } else {
+            std::array::from_fn(|idx| {
+                let cap = if idx == 0 { max_buckets } else { 1 };
+                CachePadded::new(RwLock::new(ClockCache::new(cap)))
+            })
+        };
         Self {
             max_buckets,
-            inner: std::sync::RwLock::new(ClockCache::new(max_buckets)),
+            shard_mask,
+            shards,
         }
+    }
+
+    #[inline]
+    fn shard(&self, bucket_id: u32) -> &RwLock<ClockCache<u32, HotSparseBucket>> {
+        &self.shards[hot_sparse_shard_index(bucket_id, self.shard_mask)]
     }
 
     pub(crate) fn get(&self, bucket_id: u32) -> Option<HotSparseBucket> {
         if self.max_buckets == 0 {
             return None;
         }
-        self.inner.read_or_recover().get(&bucket_id).cloned()
+        self.shard(bucket_id).read().get(&bucket_id).cloned()
     }
 
     pub(crate) fn insert_if_absent(
@@ -74,7 +104,7 @@ impl HotSparseBuckets {
         if self.max_buckets == 0 {
             return bucket;
         }
-        let mut cache = self.inner.write_or_recover();
+        let mut cache = self.shard(bucket_id).write();
         if let Some(existing) = cache.get(&bucket_id) {
             return Arc::clone(existing);
         }
@@ -87,7 +117,9 @@ impl HotSparseBuckets {
         if self.max_buckets == 0 {
             return 0;
         }
-        self.inner.read_or_recover().len()
+        (0..=self.shard_mask)
+            .map(|idx| self.shards[idx].read().len())
+            .sum()
     }
 
     #[cfg(test)]
@@ -95,7 +127,7 @@ impl HotSparseBuckets {
         if self.max_buckets == 0 {
             return false;
         }
-        self.inner.read_or_recover().get(&bucket_id).is_some()
+        self.shard(bucket_id).read().get(&bucket_id).is_some()
     }
 }
 
@@ -160,10 +192,9 @@ pub(crate) struct CachedMultiVectorIndex {
     pub index: MultiVectorIndex,
 }
 
-pub(crate) type PayloadIndexCache = Arc<RwLock<BTreeMap<TableId, Arc<CachedPayloadIndex>>>>;
-pub(crate) type SparseIndexCache = Arc<RwLock<BTreeMap<(TableId, u32), Arc<CachedSparseIndex>>>>;
-pub(crate) type MultiVectorIndexCache =
-    Arc<RwLock<BTreeMap<(TableId, u32), Arc<CachedMultiVectorIndex>>>>;
+pub(crate) type PayloadIndexCache = Arc<CowMap<TableId, Arc<CachedPayloadIndex>>>;
+pub(crate) type SparseIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedSparseIndex>>>;
+pub(crate) type MultiVectorIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedMultiVectorIndex>>>;
 
 impl TableEngine {
     pub(crate) fn get_or_open_payload_index(
@@ -177,7 +208,7 @@ impl TableEngine {
             Some(_) => return Err(corrupt("invalid payload_ver length")),
             None => 0,
         };
-        if let Some(cached) = self.payload_indexes.read().get(&schema.id)
+        if let Some(cached) = self.payload_indexes.load().get(&schema.id)
             && cached.version == disk_ver
         {
             return Ok(Arc::clone(cached));
@@ -223,14 +254,9 @@ impl TableEngine {
             doc_to_key,
             key_to_doc,
         });
-        let mut guard = self.payload_indexes.write();
-        if let Some(existing) = guard.get(&schema.id)
-            && existing.version == disk_ver
-        {
-            return Ok(Arc::clone(existing));
-        }
-        guard.insert(schema.id, Arc::clone(&opened));
-        Ok(opened)
+        Ok(self
+            .payload_indexes
+            .insert_unless(schema.id, opened, |existing| existing.version == disk_ver))
     }
 
     pub(crate) fn get_or_open_sparse_index(
@@ -245,7 +271,7 @@ impl TableEngine {
             Some(raw) => SparseIndexMeta::decode(&raw)?,
             None => SparseIndexMeta::default(),
         };
-        if let Some(cached) = self.sparse_indexes.read().get(&(table_id, sidx_id))
+        if let Some(cached) = self.sparse_indexes.load().get(&(table_id, sidx_id))
             && cached.version == meta.version
         {
             return Ok(Arc::clone(cached));
@@ -272,14 +298,11 @@ impl TableEngine {
             cold_manifest,
             hot_buckets: HotSparseBuckets::new(),
         });
-        let mut guard = self.sparse_indexes.write();
-        if let Some(existing) = guard.get(&(table_id, sidx_id))
-            && existing.version == meta.version
-        {
-            return Ok(Arc::clone(existing));
-        }
-        guard.insert((table_id, sidx_id), Arc::clone(&opened));
-        Ok(opened)
+        Ok(self
+            .sparse_indexes
+            .insert_unless((table_id, sidx_id), opened, |existing| {
+                existing.version == meta.version
+            }))
     }
 
     pub(crate) fn get_or_open_multivec_index(
@@ -295,7 +318,7 @@ impl TableEngine {
             Some(_) => return Err(corrupt("invalid mv_ver length")),
             None => 0,
         };
-        if let Some(cached) = self.multivec_indexes.read().get(&(table_id, mv_id))
+        if let Some(cached) = self.multivec_indexes.load().get(&(table_id, mv_id))
             && cached.version == disk_ver
         {
             return Ok(Arc::clone(cached));
@@ -318,14 +341,11 @@ impl TableEngine {
             version: disk_ver,
             index,
         });
-        let mut guard = self.multivec_indexes.write();
-        if let Some(existing) = guard.get(&(table_id, mv_id))
-            && existing.version == disk_ver
-        {
-            return Ok(Arc::clone(existing));
-        }
-        guard.insert((table_id, mv_id), Arc::clone(&opened));
-        Ok(opened)
+        Ok(self
+            .multivec_indexes
+            .insert_unless((table_id, mv_id), opened, |existing| {
+                existing.version == disk_ver
+            }))
     }
 }
 
@@ -713,5 +733,43 @@ mod tests {
         assert_eq!(perf.cold_cache_misses_total, 1);
         assert_eq!(perf.cold_cache_hits_total, 1);
         Ok(())
+    }
+
+    #[test]
+    fn hot_sparse_buckets_shard_across_16_padded_shards_and_bound_capacity() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<RwLock<ClockCache<u32, HotSparseBucket>>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        let sharded = HotSparseBuckets::with_capacity(64);
+        assert_eq!(sharded.shard_mask, HOT_SPARSE_SHARDS - 1);
+
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let cache = &sharded;
+                let bar = &barrier;
+                s.spawn(move || {
+                    bar.wait();
+                    for step in 0..64u32 {
+                        let id = t * 64 + step;
+                        let bucket = Arc::new(BTreeMap::from([(
+                            id,
+                            Arc::new(sample_posting_list(u64::from(id) + 1, 1.0)),
+                        )]));
+                        let inserted = cache.insert_if_absent(id, bucket);
+                        assert!(inserted.contains_key(&id));
+                        if let Some(hit) = cache.get(id) {
+                            assert!(hit.contains_key(&id));
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(sharded.len(), 64);
+        for shard in &sharded.shards {
+            assert_eq!(shard.read().len(), 4);
+        }
     }
 }

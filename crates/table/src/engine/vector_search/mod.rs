@@ -62,7 +62,7 @@ impl TableEngine {
         vidx_id: u32,
     ) -> Result<Option<Arc<CachedSpfreshIndex>>> {
         let snap_gen = snap.generation();
-        if let Some(cached) = self.spfresh_indexes.read().get(&(table_id, vidx_id))
+        if let Some(cached) = self.spfresh_indexes.load().get(&(table_id, vidx_id))
             && cached.is_valid_for(snap_gen)
         {
             return Ok(Some(Arc::clone(cached)));
@@ -86,13 +86,12 @@ impl TableEngine {
         if snap_gen >= gen_state.min_store_gen.load(AtomicOrdering::Acquire)
             && gen_state.epoch.load(AtomicOrdering::Acquire) == gen_before
         {
-            let mut cache = self.spfresh_indexes.write();
-            if let Some(existing) = cache.get(&(table_id, vidx_id))
-                && existing.is_valid_for(snap_gen)
-            {
-                return Ok(Some(Arc::clone(existing)));
-            }
-            cache.insert((table_id, vidx_id), Arc::clone(&opened));
+            let chosen =
+                self.spfresh_indexes
+                    .insert_unless((table_id, vidx_id), opened, |existing| {
+                        existing.is_valid_for(snap_gen)
+                    });
+            return Ok(Some(chosen));
         }
         Ok(Some(opened))
     }
