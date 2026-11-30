@@ -1,0 +1,226 @@
+use super::super::workers::{
+    maintenance_loop, online_gc_loop, scrubber_loop, spawn_controller_loops, telemetry_loop,
+};
+use super::{
+    services::{DataServices, ReplicationAndShield},
+    storage::StoragePlane,
+};
+use crate::{
+    config::AgentConfig,
+    lifecycle::{AutoSealWorker, HealerWorker, OrphanGcWorker},
+};
+use contracts::agent::{AgentAdmin, NodeState};
+use model::{Error, MutexExt, Result};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use transport::{
+    AuthMode, MetricsServerHandle, MetricsSnapshot, MultiplexServices, RpcMetrics, ServerConfig,
+    SupervisedWorker, TaskSupervisor, start_metrics_server, start_multiplex, start_multiplex_tls,
+};
+
+const ONLINE_GC_WORKER_STATE_BYTES: usize = 4096;
+
+pub(super) struct RpcAndMetrics {
+    pub(super) rpc_addr: SocketAddr,
+    pub(super) metrics: Option<MetricsServerHandle>,
+    pub(super) metrics_addr: Option<SocketAddr>,
+}
+
+pub(super) fn start_rpc_and_metrics(
+    config: &AgentConfig,
+    storage: &mut StoragePlane,
+    data: &DataServices,
+    repl_shield: &ReplicationAndShield,
+    services: MultiplexServices,
+) -> Result<RpcAndMetrics> {
+    let credits = storage.credits.take();
+    let tls_tuple = storage.tls_tuple();
+    let store_for_mem = storage.owner.raw_store();
+    let mut server_cfg =
+        if tls_tuple.is_some() {
+            let mut cfg = ServerConfig::mtls(config.rpc_bind);
+            if let Some(ref tok) = storage.bearer_token {
+                cfg.auth_mode = AuthMode::MtlsAndBearer;
+                cfg.token = tok.to_string();
+            }
+            cfg
+        } else {
+            let tok = storage.bearer_token.as_deref().map(String::as_str).ok_or(
+                Error::InvalidArgument("loopback gamja-agent requires bearer token"),
+            )?;
+            let mut cfg = ServerConfig::loopback(config.rpc_bind.port(), tok);
+            cfg.bind = config.rpc_bind;
+            cfg
+        };
+    server_cfg.allow_console_admin = config.allow_console_admin;
+    server_cfg.max_workers = (config.max_blocking_workers * 2)
+        .max(storage.zero_knob.background_worker_threads)
+        .clamp(4, 32);
+    server_cfg.max_connections = storage.zero_knob.max_connections.clamp(1, 1024);
+    server_cfg.node_credits = credits;
+    server_cfg.memory_reserve = Some(Arc::new(move |bytes| {
+        Ok(Box::new(store_for_mem.reserve_memory(bytes)?))
+    }));
+
+    if let Some(repl) = &repl_shield.replication {
+        repl.startup_follower_catchup()?;
+    }
+
+    let server = if let Some((ca, cert, key)) = tls_tuple {
+        start_multiplex_tls(server_cfg, services, cert, key, ca)?
+    } else {
+        start_multiplex(server_cfg, services)?
+    };
+    let rpc_addr = server.address();
+    let rpc_metrics: Arc<RpcMetrics> = server.rpc_metrics();
+    let advertised = config
+        .advertise_addr
+        .clone()
+        .unwrap_or_else(|| rpc_addr.to_string());
+    repl_shield.admin.set_rpc_addr(advertised);
+    *storage.server_slot.lock_or_recover() = Some(server);
+
+    let metrics = if let Some(metrics_bind) = config.metrics_bind {
+        let admin_for_metrics = repl_shield.admin.clone();
+        let store_for_metrics = storage.owner.raw_store();
+        let rpc_for_metrics = rpc_metrics.clone();
+        let table_for_metrics = data.table_runtime.clone();
+        let handle = start_metrics_server(
+            metrics_bind,
+            Arc::new(move || {
+                let telemetry = admin_for_metrics.telemetry().ok();
+                let fenced = store_for_metrics.is_fenced()
+                    || telemetry
+                        .as_ref()
+                        .and_then(|t| t.status.replication.as_ref())
+                        .is_some_and(|r| r.fenced);
+                let node_state = telemetry.as_ref().map_or_else(
+                    || admin_for_metrics.current_node_state(),
+                    |t| t.status.node_state,
+                );
+                let table =
+                    Some(table_for_metrics.telemetry_snapshot(rpc_for_metrics.table_snapshot()));
+                MetricsSnapshot {
+                    ready: !fenced && node_state != NodeState::Maintenance,
+                    fenced,
+                    node_state,
+                    telemetry,
+                    rpc: Some(rpc_for_metrics.snapshot()),
+                    table,
+                }
+            }),
+        )?;
+        let bound = handle.address();
+        repl_shield.admin.set_metrics_addr(Some(bound.to_string()));
+        Some(handle)
+    } else {
+        None
+    };
+    let metrics_addr = metrics.as_ref().map(MetricsServerHandle::address);
+
+    Ok(RpcAndMetrics {
+        rpc_addr,
+        metrics,
+        metrics_addr,
+    })
+}
+
+pub(super) fn spawn_background_workers(
+    config: &AgentConfig,
+    storage: &StoragePlane,
+    data: &DataServices,
+    repl_shield: &ReplicationAndShield,
+) -> Result<TaskSupervisor> {
+    let workers = TaskSupervisor::new();
+    let raw_store = storage.owner.raw_store();
+
+    if let Some(repl) = &repl_shield.replication {
+        if let Some(interval) = repl.sweep_interval() {
+            workers.register(
+                HealerWorker::start(repl.clone(), &raw_store, interval)?.into_supervised()?,
+            );
+        }
+        if let Some(interval) = repl.orphan_scrub_interval() {
+            workers.register(
+                OrphanGcWorker::start(repl.clone(), &raw_store, interval)?.into_supervised()?,
+            );
+        }
+        if let Some(interval) = repl.auto_seal_interval() {
+            workers.register(
+                AutoSealWorker::start(repl.clone(), &raw_store, interval)?.into_supervised()?,
+            );
+        }
+    }
+
+    // Bounded background non-blocking epoch-guarded online GC thread (`gamja-online-gc`).
+    if config.gc.interval_secs > 0 {
+        let gc_lease = raw_store.reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
+        let gc_engine = data.online_gc.clone();
+        let gc_for_stop = data.online_gc.clone();
+        let gc_maint = storage.maintenance.clone();
+        let interval = Duration::from_secs(config.gc.interval_secs);
+        let gc_worker = SupervisedWorker::spawn("gamja-online-gc", move |signal| {
+            online_gc_loop(gc_engine, gc_maint, signal, interval, gc_lease);
+            Ok(())
+        })?
+        .with_on_shutdown(move || gc_for_stop.request_stop());
+        workers.register(gc_worker);
+    }
+
+    // Bounded `P2` idle bit-rot scrubber worker (`gamja-scrubber`).
+    if config.gc.scrub_interval_secs > 0 {
+        let scrub_lease = raw_store.reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
+        let scrub_worker_ref = data.scrubber.clone();
+        let scrub_repl = repl_shield.replication.clone();
+        let scrub_maint = storage.maintenance.clone();
+        let scrub_interval = Duration::from_secs(config.gc.scrub_interval_secs);
+        let scrub_worker = SupervisedWorker::spawn("gamja-scrubber", move |signal| {
+            scrubber_loop(
+                scrub_worker_ref,
+                scrub_repl,
+                scrub_maint,
+                signal,
+                scrub_interval,
+                scrub_lease,
+            );
+            Ok(())
+        })?;
+        workers.register(scrub_worker);
+    }
+
+    // Background catalog retirement & share orphan maintenance thread.
+    let maint_catalog = data.catalog.clone();
+    let maint_root = storage.root_files.clone();
+    workers.spawn("gamja-agent-maint", move |signal| {
+        maintenance_loop(maint_catalog, maint_root, signal);
+        Ok(())
+    })?;
+
+    // Background `P2` telemetry sampling & `_gamja_ops` rollup worker (`gamja-telemetry`).
+    let telem_ref = data.telemetry_engine.clone();
+    workers.spawn("gamja-telemetry", move |signal| {
+        telemetry_loop(telem_ref, signal, Duration::from_secs(10));
+        Ok(())
+    })?;
+
+    // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).
+    data.table_runtime.spawn_workers(&workers)?;
+
+    // Background 5s heartbeat thread + k=32 tree topology sync when enrolled with gamja-controller.
+    if let Some(ctrl) = storage
+        .bootstrap_handle
+        .as_ref()
+        .and_then(|h| h.controller().cloned())
+    {
+        spawn_controller_loops(
+            ctrl,
+            &repl_shield.admin,
+            &storage.tree_state,
+            &repl_shield.replication,
+            &workers,
+            storage.heartbeat_wake.clone(),
+            config,
+        )?;
+    }
+
+    Ok(workers)
+}
