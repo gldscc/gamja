@@ -472,16 +472,16 @@ fn init_replication_and_shield(
         .replication
         .as_ref()
         .map(|repl_cfg| {
-            ReplicationCluster::open(
-                &config.node_id,
-                &config.rack,
-                repl_cfg,
-                &config.ec,
-                storage.owner.as_ref(),
-                tls_tuple,
-                storage.bearer_token.as_deref().map(String::as_str),
-                storage.heartbeat_wake.clone(),
-            )
+            ReplicationCluster::open(crate::lifecycle::ReplicationOpenParams {
+                node_id: &config.node_id,
+                rack: &config.rack,
+                config: repl_cfg,
+                ec: &config.ec,
+                owner: storage.owner.as_ref(),
+                tls: tls_tuple,
+                bearer: storage.bearer_token.as_deref().map(String::as_str),
+                heartbeat_wake: storage.heartbeat_wake.clone(),
+            })
         })
         .transpose()?;
     if let Some(repl) = &replication {

@@ -340,47 +340,20 @@ impl DecisionEngine {
         let prescription_id = self.allocate_prescription_id();
 
         let Some(rule) = matched else {
-            let audit_seq = audit
-                .append(
-                    now_ms,
-                    &actor,
-                    ActionTier::Tier0ReadOnly,
-                    format!("prescription:{prescription_id}:default-advisory"),
-                    "advisory_recorded",
-                )
-                .seq;
-            let prescription = DecisionPrescription {
+            return self.record_default_advisory(DefaultAdvisoryArgs {
                 prescription_id,
-                incident_id: incident_id.to_owned(),
-                rule_id: "builtin-default-advisory".to_owned(),
-                title: "No automated remediation rule matched".to_owned(),
-                root_cause: scrub_outbound(&alert.summary).sanitized,
-                confidence_pct: 50,
-                tier: ActionTier::Tier0ReadOnly,
-                recommended_action: "Monitor telemetry and inspect Tier-0 diagnostics via Pilot"
-                    .to_owned(),
-                rollback_hint: "Read-only advisory; no cluster mutation executed".to_owned(),
-                status: PrescriptionStatus::Advisory,
-                approval_card_id: None,
-                verification: Some(VerificationOutcome::NotRequired),
-                audit_seq,
-                created_at_ms: now_ms,
+                incident_id,
+                alert,
+                now_ms,
+                actor: &actor,
+                audit,
                 features,
-                dossier: None,
-                ai_review: None,
-            };
-            self.push_prescription(prescription.clone());
-            return DecisionEvalResult {
-                prescription,
-                executed_tier1: Vec::new(),
-                blocked_cards: Vec::new(),
                 evidence,
-                suppressed_by_maintenance: false,
                 maintenance_marker_id,
-            };
+            });
         };
 
-        let mut audit_seq = audit
+        let initial_seq = audit
             .append(
                 now_ms,
                 &actor,
@@ -390,177 +363,52 @@ impl DecisionEngine {
             )
             .seq;
 
-        let mut executed_tier1 = Vec::new();
-        let mut blocked_cards = Vec::new();
-        let mut approval_card_id = None;
-        let mut dossier: Option<Tier2EvidenceDossier> = None;
-        let mut verification = Some(VerificationOutcome::NotRequired);
-        let mut suppressed_by_maintenance = false;
-
-        let (recommended_action, rollback_hint, status) = match &rule.action {
+        let outcome = match &rule.action {
             RuleActionSpec::Tier1 {
                 action,
                 rollback_action,
                 verify_after_exec,
             } => {
-                let t1 = action.materialize(&features, incident_id);
-                let rb = rollback_action
-                    .as_ref()
-                    .map(|tpl| tpl.materialize(&features, incident_id))
-                    .or_else(|| default_compensatory_rollback(&t1));
-                let rec = format_tier1_action(&t1);
-                let rb_hint = if !rule.rollback_hint.is_empty() {
-                    rule.rollback_hint.clone()
-                } else {
-                    rb.as_ref()
-                        .map(format_tier1_action)
-                        .unwrap_or_else(|| "No compensatory action".to_owned())
-                };
-                let args = tier1_args_json(&t1);
-                let status = match PolicyGate::evaluate(t1.name(), &args, maintenance_active) {
-                    PolicyDecision::ExecuteTier1(gated) => {
-                        match dispatch_tier1_backend(backend, &gated).await {
-                            Ok(_) => {
-                                executed_tier1.push(gated.name().to_owned());
-                                audit_seq = audit
-                                    .append(
-                                        now_ms,
-                                        &actor,
-                                        ActionTier::Tier1SafeAutonomous,
-                                        gated.name(),
-                                        "executed",
-                                    )
-                                    .seq;
-                                if *verify_after_exec {
-                                    let (st, ver, seq) = verify_and_maybe_rollback(
-                                        backend,
-                                        &gated,
-                                        rb.as_ref(),
-                                        &features,
-                                        audit,
-                                        &actor,
-                                        now_ms,
-                                    )
-                                    .await;
-                                    verification = Some(ver);
-                                    audit_seq = seq;
-                                    st
-                                } else {
-                                    PrescriptionStatus::Executed
-                                }
-                            }
-                            Err(_) => {
-                                audit_seq = audit
-                                    .append(
-                                        now_ms,
-                                        &actor,
-                                        ActionTier::Tier1SafeAutonomous,
-                                        gated.name(),
-                                        "backend_error",
-                                    )
-                                    .seq;
-                                PrescriptionStatus::Failed
-                            }
-                        }
-                    }
-                    PolicyDecision::SuppressedByMaintenance { action_name, .. } => {
-                        suppressed_by_maintenance = true;
-                        audit_seq = audit
-                            .append(
-                                now_ms,
-                                &actor,
-                                ActionTier::Tier1SafeAutonomous,
-                                action_name,
-                                "suppressed_maintenance",
-                            )
-                            .seq;
-                        PrescriptionStatus::SuppressedByMaintenance
-                    }
-                    PolicyDecision::DeniedBounds { action_name, .. } => {
-                        audit_seq = audit
-                            .append(
-                                now_ms,
-                                &actor,
-                                ActionTier::Tier1SafeAutonomous,
-                                action_name,
-                                "denied_bounds",
-                            )
-                            .seq;
-                        PrescriptionStatus::DeniedByPolicy
-                    }
-                    PolicyDecision::ForbiddenDataRead { tool_name, .. } => {
-                        audit_seq = audit
-                            .append(
-                                now_ms,
-                                &actor,
-                                ActionTier::Tier0ReadOnly,
-                                tool_name,
-                                "rejected_forbidden_tool",
-                            )
-                            .seq;
-                        PrescriptionStatus::DeniedByPolicy
-                    }
-                    PolicyDecision::ExecuteTier0(_)
-                    | PolicyDecision::RequiresHumanApproval { .. } => {
-                        PrescriptionStatus::DeniedByPolicy
-                    }
-                };
-                (rec, rb_hint, status)
+                evaluate_tier1_rule(Tier1RuleArgs {
+                    action,
+                    rollback_action: rollback_action.as_ref(),
+                    verify_after_exec: *verify_after_exec,
+                    rule_rollback_hint: &rule.rollback_hint,
+                    incident_id,
+                    features: &features,
+                    maintenance_active,
+                    backend,
+                    audit,
+                    actor: &actor,
+                    now_ms,
+                })
+                .await
             }
             RuleActionSpec::Tier2 { action } => {
-                let t2 = action.materialize(&features);
-                let rec = format_tier2_action(&t2);
-                let rb_hint = if !rule.rollback_hint.is_empty() {
-                    rule.rollback_hint.clone()
-                } else {
-                    t2.rollback_hint()
-                };
-                if maintenance_active {
-                    suppressed_by_maintenance = true;
-                    audit_seq = audit
-                        .append(
-                            now_ms,
-                            &actor,
-                            ActionTier::Tier2HumanApprovalRequired,
-                            t2.name(),
-                            "suppressed_maintenance",
-                        )
-                        .seq;
-                    (rec, rb_hint, PrescriptionStatus::SuppressedByMaintenance)
-                } else {
-                    let card_outcome = issue_tier2_card(IssueTier2CardRequest {
-                        t2: &t2,
-                        rule: &rule,
-                        alert,
-                        incident_id,
-                        features: &features,
-                        evidence: evidence.as_ref(),
-                        maintenance,
-                        backend,
-                        audit,
-                        actor: &actor,
-                        now_ms,
-                        cards,
-                        next_card_seq,
-                    })
-                    .await;
-                    if let Some(card) = card_outcome.blocked_card {
-                        blocked_cards.push(card);
-                    }
-                    approval_card_id = card_outcome.approval_card_id;
-                    dossier = card_outcome.dossier;
-                    if let Some(seq) = card_outcome.audit_seq {
-                        audit_seq = seq;
-                    }
-                    (rec, rb_hint, card_outcome.status)
-                }
+                evaluate_tier2_rule(Tier2RuleArgs {
+                    action,
+                    rule: &rule,
+                    alert,
+                    incident_id,
+                    features: &features,
+                    evidence: evidence.as_ref(),
+                    maintenance,
+                    maintenance_active,
+                    backend,
+                    audit,
+                    actor: &actor,
+                    now_ms,
+                    cards,
+                    next_card_seq,
+                })
+                .await
             }
             RuleActionSpec::Tier1AndTier2 {
                 tier1_actions,
                 tier2_action,
                 verify_after_exec,
             } => {
-                let outcome = execute_tier1_and_tier2(TierExecutionRequest {
+                let tier_outcome = execute_tier1_and_tier2(TierExecutionRequest {
                     tier1_templates: tier1_actions,
                     tier2_template: tier2_action,
                     verify_after_exec: *verify_after_exec,
@@ -579,24 +427,23 @@ impl DecisionEngine {
                     next_card_seq,
                 })
                 .await;
-                executed_tier1.extend(outcome.executed_tier1);
-                blocked_cards.extend(outcome.blocked_cards);
-                approval_card_id = outcome.approval_card_id;
-                dossier = outcome.dossier;
-                if let Some(ver) = outcome.verification {
-                    verification = Some(ver);
+                RuleExecOutcome {
+                    recommended_action: tier_outcome.recommended_action,
+                    rollback_hint: tier_outcome.rollback_hint,
+                    status: tier_outcome.status,
+                    executed_tier1: tier_outcome.executed_tier1,
+                    blocked_cards: tier_outcome.blocked_cards,
+                    approval_card_id: tier_outcome.approval_card_id,
+                    dossier: tier_outcome.dossier,
+                    verification: tier_outcome
+                        .verification
+                        .or(Some(VerificationOutcome::NotRequired)),
+                    audit_seq: tier_outcome.audit_seq,
+                    suppressed_by_maintenance: false,
                 }
-                if let Some(seq) = outcome.audit_seq {
-                    audit_seq = seq;
-                }
-                (
-                    outcome.recommended_action,
-                    outcome.rollback_hint,
-                    outcome.status,
-                )
             }
             RuleActionSpec::Advisory { recommendation } => {
-                audit_seq = audit
+                let seq = audit
                     .append(
                         now_ms,
                         &actor,
@@ -610,11 +457,18 @@ impl DecisionEngine {
                 } else {
                     "Read-only advisory; no cluster mutation executed".to_owned()
                 };
-                (
-                    recommendation.clone(),
-                    rb_hint,
-                    PrescriptionStatus::Advisory,
-                )
+                RuleExecOutcome {
+                    recommended_action: recommendation.clone(),
+                    rollback_hint: rb_hint,
+                    status: PrescriptionStatus::Advisory,
+                    executed_tier1: Vec::new(),
+                    blocked_cards: Vec::new(),
+                    approval_card_id: None,
+                    dossier: None,
+                    verification: Some(VerificationOutcome::NotRequired),
+                    audit_seq: Some(seq),
+                    suppressed_by_maintenance: false,
+                }
             }
         };
 
@@ -626,26 +480,68 @@ impl DecisionEngine {
             root_cause: rule.root_cause,
             confidence_pct: rule.confidence_pct,
             tier: rule.action.action_tier(),
-            recommended_action,
-            rollback_hint,
-            status,
-            approval_card_id,
-            verification,
-            audit_seq,
+            recommended_action: outcome.recommended_action,
+            rollback_hint: outcome.rollback_hint,
+            status: outcome.status,
+            approval_card_id: outcome.approval_card_id,
+            verification: outcome.verification,
+            audit_seq: outcome.audit_seq.unwrap_or(initial_seq),
             created_at_ms: now_ms,
             features,
-            dossier,
+            dossier: outcome.dossier,
             ai_review: None,
         };
         self.push_prescription(prescription.clone());
 
         DecisionEvalResult {
             prescription,
-            executed_tier1,
-            blocked_cards,
+            executed_tier1: outcome.executed_tier1,
+            blocked_cards: outcome.blocked_cards,
             evidence,
-            suppressed_by_maintenance,
+            suppressed_by_maintenance: outcome.suppressed_by_maintenance,
             maintenance_marker_id,
+        }
+    }
+
+    fn record_default_advisory(&mut self, args: DefaultAdvisoryArgs<'_>) -> DecisionEvalResult {
+        let audit_seq = args
+            .audit
+            .append(
+                args.now_ms,
+                args.actor,
+                ActionTier::Tier0ReadOnly,
+                format!("prescription:{}:default-advisory", args.prescription_id),
+                "advisory_recorded",
+            )
+            .seq;
+        let prescription = DecisionPrescription {
+            prescription_id: args.prescription_id,
+            incident_id: args.incident_id.to_owned(),
+            rule_id: "builtin-default-advisory".to_owned(),
+            title: "No automated remediation rule matched".to_owned(),
+            root_cause: scrub_outbound(&args.alert.summary).sanitized,
+            confidence_pct: 50,
+            tier: ActionTier::Tier0ReadOnly,
+            recommended_action: "Monitor telemetry and inspect Tier-0 diagnostics via Pilot"
+                .to_owned(),
+            rollback_hint: "Read-only advisory; no cluster mutation executed".to_owned(),
+            status: PrescriptionStatus::Advisory,
+            approval_card_id: None,
+            verification: Some(VerificationOutcome::NotRequired),
+            audit_seq,
+            created_at_ms: args.now_ms,
+            features: args.features,
+            dossier: None,
+            ai_review: None,
+        };
+        self.push_prescription(prescription.clone());
+        DecisionEvalResult {
+            prescription,
+            executed_tier1: Vec::new(),
+            blocked_cards: Vec::new(),
+            evidence: args.evidence,
+            suppressed_by_maintenance: false,
+            maintenance_marker_id: args.maintenance_marker_id,
         }
     }
 
@@ -661,5 +557,256 @@ impl DecisionEngine {
             self.prescriptions.drain(0..drain_count);
         }
         self.prescriptions.push(prescription);
+    }
+}
+
+struct DefaultAdvisoryArgs<'a> {
+    prescription_id: String,
+    incident_id: &'a str,
+    alert: &'a AlertEvent,
+    now_ms: u64,
+    actor: &'a str,
+    audit: &'a mut AuditLog,
+    features: ClusterFeatureVector,
+    evidence: Option<EvidenceBundle>,
+    maintenance_marker_id: Option<String>,
+}
+
+struct RuleExecOutcome {
+    recommended_action: String,
+    rollback_hint: String,
+    status: PrescriptionStatus,
+    executed_tier1: Vec<String>,
+    blocked_cards: Vec<HumanApprovalCard>,
+    approval_card_id: Option<String>,
+    dossier: Option<Tier2EvidenceDossier>,
+    verification: Option<VerificationOutcome>,
+    audit_seq: Option<u64>,
+    suppressed_by_maintenance: bool,
+}
+
+struct Tier1RuleArgs<'a> {
+    action: &'a super::rules::Tier1Template,
+    rollback_action: Option<&'a super::rules::Tier1Template>,
+    verify_after_exec: bool,
+    rule_rollback_hint: &'a str,
+    incident_id: &'a str,
+    features: &'a ClusterFeatureVector,
+    maintenance_active: bool,
+    backend: &'a dyn ClusterBackend,
+    audit: &'a mut AuditLog,
+    actor: &'a str,
+    now_ms: u64,
+}
+
+struct Tier2RuleArgs<'a> {
+    action: &'a super::rules::Tier2Template,
+    rule: &'a super::rules::DecisionRule,
+    alert: &'a AlertEvent,
+    incident_id: &'a str,
+    features: &'a ClusterFeatureVector,
+    evidence: Option<&'a EvidenceBundle>,
+    maintenance: &'a MaintenanceConflictGuard,
+    maintenance_active: bool,
+    backend: &'a dyn ClusterBackend,
+    audit: &'a mut AuditLog,
+    actor: &'a str,
+    now_ms: u64,
+    cards: &'a mut Vec<HumanApprovalCard>,
+    next_card_seq: &'a mut u64,
+}
+
+async fn evaluate_tier1_rule(args: Tier1RuleArgs<'_>) -> RuleExecOutcome {
+    let t1 = args.action.materialize(args.features, args.incident_id);
+    let rb = args
+        .rollback_action
+        .map(|tpl| tpl.materialize(args.features, args.incident_id))
+        .or_else(|| default_compensatory_rollback(&t1));
+    let recommended_action = format_tier1_action(&t1);
+    let rollback_hint = if !args.rule_rollback_hint.is_empty() {
+        args.rule_rollback_hint.to_owned()
+    } else {
+        rb.as_ref()
+            .map(format_tier1_action)
+            .unwrap_or_else(|| "No compensatory action".to_owned())
+    };
+    let json_args = tier1_args_json(&t1);
+    let mut executed_tier1 = Vec::new();
+    let mut verification = Some(VerificationOutcome::NotRequired);
+    let mut suppressed_by_maintenance = false;
+    let mut audit_seq = None;
+
+    let status = match PolicyGate::evaluate(t1.name(), &json_args, args.maintenance_active) {
+        PolicyDecision::ExecuteTier1(gated) => {
+            match dispatch_tier1_backend(args.backend, &gated).await {
+                Ok(_) => {
+                    executed_tier1.push(gated.name().to_owned());
+                    let seq = args
+                        .audit
+                        .append(
+                            args.now_ms,
+                            args.actor,
+                            ActionTier::Tier1SafeAutonomous,
+                            gated.name(),
+                            "executed",
+                        )
+                        .seq;
+                    if args.verify_after_exec {
+                        let (st, ver, ver_seq) = verify_and_maybe_rollback(
+                            args.backend,
+                            &gated,
+                            rb.as_ref(),
+                            args.features,
+                            args.audit,
+                            args.actor,
+                            args.now_ms,
+                        )
+                        .await;
+                        verification = Some(ver);
+                        audit_seq = Some(ver_seq);
+                        st
+                    } else {
+                        audit_seq = Some(seq);
+                        PrescriptionStatus::Executed
+                    }
+                }
+                Err(_) => {
+                    audit_seq = Some(
+                        args.audit
+                            .append(
+                                args.now_ms,
+                                args.actor,
+                                ActionTier::Tier1SafeAutonomous,
+                                gated.name(),
+                                "backend_error",
+                            )
+                            .seq,
+                    );
+                    PrescriptionStatus::Failed
+                }
+            }
+        }
+        PolicyDecision::SuppressedByMaintenance { action_name, .. } => {
+            suppressed_by_maintenance = true;
+            audit_seq = Some(
+                args.audit
+                    .append(
+                        args.now_ms,
+                        args.actor,
+                        ActionTier::Tier1SafeAutonomous,
+                        action_name,
+                        "suppressed_maintenance",
+                    )
+                    .seq,
+            );
+            PrescriptionStatus::SuppressedByMaintenance
+        }
+        PolicyDecision::DeniedBounds { action_name, .. } => {
+            audit_seq = Some(
+                args.audit
+                    .append(
+                        args.now_ms,
+                        args.actor,
+                        ActionTier::Tier1SafeAutonomous,
+                        action_name,
+                        "denied_bounds",
+                    )
+                    .seq,
+            );
+            PrescriptionStatus::DeniedByPolicy
+        }
+        PolicyDecision::ForbiddenDataRead { tool_name, .. } => {
+            audit_seq = Some(
+                args.audit
+                    .append(
+                        args.now_ms,
+                        args.actor,
+                        ActionTier::Tier0ReadOnly,
+                        tool_name,
+                        "rejected_forbidden_tool",
+                    )
+                    .seq,
+            );
+            PrescriptionStatus::DeniedByPolicy
+        }
+        PolicyDecision::ExecuteTier0(_) | PolicyDecision::RequiresHumanApproval { .. } => {
+            PrescriptionStatus::DeniedByPolicy
+        }
+    };
+
+    RuleExecOutcome {
+        recommended_action,
+        rollback_hint,
+        status,
+        executed_tier1,
+        blocked_cards: Vec::new(),
+        approval_card_id: None,
+        dossier: None,
+        verification,
+        audit_seq,
+        suppressed_by_maintenance,
+    }
+}
+
+async fn evaluate_tier2_rule(args: Tier2RuleArgs<'_>) -> RuleExecOutcome {
+    let t2 = args.action.materialize(args.features);
+    let recommended_action = format_tier2_action(&t2);
+    let rollback_hint = if !args.rule.rollback_hint.is_empty() {
+        args.rule.rollback_hint.clone()
+    } else {
+        t2.rollback_hint()
+    };
+    if args.maintenance_active {
+        let seq = args
+            .audit
+            .append(
+                args.now_ms,
+                args.actor,
+                ActionTier::Tier2HumanApprovalRequired,
+                t2.name(),
+                "suppressed_maintenance",
+            )
+            .seq;
+        return RuleExecOutcome {
+            recommended_action,
+            rollback_hint,
+            status: PrescriptionStatus::SuppressedByMaintenance,
+            executed_tier1: Vec::new(),
+            blocked_cards: Vec::new(),
+            approval_card_id: None,
+            dossier: None,
+            verification: Some(VerificationOutcome::NotRequired),
+            audit_seq: Some(seq),
+            suppressed_by_maintenance: true,
+        };
+    }
+
+    let card_outcome = issue_tier2_card(IssueTier2CardRequest {
+        t2: &t2,
+        rule: args.rule,
+        alert: args.alert,
+        incident_id: args.incident_id,
+        features: args.features,
+        evidence: args.evidence,
+        maintenance: args.maintenance,
+        backend: args.backend,
+        audit: args.audit,
+        actor: args.actor,
+        now_ms: args.now_ms,
+        cards: args.cards,
+        next_card_seq: args.next_card_seq,
+    })
+    .await;
+    RuleExecOutcome {
+        recommended_action,
+        rollback_hint,
+        status: card_outcome.status,
+        executed_tier1: Vec::new(),
+        blocked_cards: card_outcome.blocked_card.into_iter().collect(),
+        approval_card_id: card_outcome.approval_card_id,
+        dossier: card_outcome.dossier,
+        verification: Some(VerificationOutcome::NotRequired),
+        audit_seq: card_outcome.audit_seq,
+        suppressed_by_maintenance: false,
     }
 }

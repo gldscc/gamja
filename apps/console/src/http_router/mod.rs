@@ -93,19 +93,32 @@ impl ConsoleHttpServer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn start_router(
-    bind: SocketAddr,
-    authority_addr: SocketAddr,
-    authority: Arc<Authority>,
-    auth_ops: Arc<ConsoleAuthService>,
-    autopilot: Arc<AutopilotProxy>,
-    ops: Arc<OpsProxyService>,
-    shield: Arc<ConsoleShieldService>,
-    user_ops: Arc<UserOpsService>,
-    cfg: RouterConfig,
-    drain_timeout: Duration,
-) -> Result<ConsoleHttpServer> {
+pub struct ConsoleRouterParams {
+    pub bind: SocketAddr,
+    pub authority_addr: SocketAddr,
+    pub authority: Arc<Authority>,
+    pub auth_ops: Arc<ConsoleAuthService>,
+    pub autopilot: Arc<AutopilotProxy>,
+    pub ops: Arc<OpsProxyService>,
+    pub shield: Arc<ConsoleShieldService>,
+    pub user_ops: Arc<UserOpsService>,
+    pub cfg: RouterConfig,
+    pub drain_timeout: Duration,
+}
+
+pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServer> {
+    let ConsoleRouterParams {
+        bind,
+        authority_addr,
+        authority,
+        auth_ops,
+        autopilot,
+        ops,
+        shield,
+        user_ops,
+        cfg,
+        drain_timeout,
+    } = params;
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|e| Error::Backend(Box::new(e)))?;

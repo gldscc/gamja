@@ -596,12 +596,14 @@ fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
     assert!(
         !files
             .read_version_base_frames(
-                edited_initial.inode,
-                projected.generation,
-                projected.change,
-                projected.size,
-                0,
-                projected.size,
+                crate::VersionBaseFramesRequest {
+                    inode: edited_initial.inode,
+                    generation: projected.generation,
+                    change: projected.change,
+                    size: projected.size,
+                    offset: 0,
+                    length: projected.size,
+                },
                 &mut sink,
             )
             .unwrap()
@@ -610,12 +612,14 @@ fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
     assert!(
         files
             .read_version_base_frames(
-                untouched_attrs.inode,
-                untouched_attrs.generation,
-                untouched_attrs.change,
-                untouched_attrs.size,
-                0,
-                untouched_attrs.size,
+                crate::VersionBaseFramesRequest {
+                    inode: untouched_attrs.inode,
+                    generation: untouched_attrs.generation,
+                    change: untouched_attrs.change,
+                    size: untouched_attrs.size,
+                    offset: 0,
+                    length: untouched_attrs.size,
+                },
                 &mut sink,
             )
             .unwrap()
@@ -1159,7 +1163,17 @@ fn fenced_approval_fails_closed_across_reads_and_mutations() {
         Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
     ));
     assert!(matches!(
-        files.read_version_base_frames(file, attrs.generation, attrs.change, 0, 0, 0, &mut sink),
+        files.read_version_base_frames(
+            crate::VersionBaseFramesRequest {
+                inode: file,
+                generation: attrs.generation,
+                change: attrs.change,
+                size: 0,
+                offset: 0,
+                length: 0,
+            },
+            &mut sink,
+        ),
         Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
     ));
     assert!(matches!(

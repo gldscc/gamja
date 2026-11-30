@@ -318,27 +318,27 @@ impl ConsoleNode {
             webdav: webdav_endpoint,
             nfs: Some(format!("{nfs_public_host}:{nfs_public_port}")),
         };
-        let user_ops = Arc::new(UserOpsService::new(
-            Arc::clone(&authority),
-            server.local_addr(),
-            Arc::clone(&ops_proxy),
+        let user_ops = Arc::new(UserOpsService::new(crate::user_ops::UserOpsParams {
+            authority: Arc::clone(&authority),
+            authority_addr: server.local_addr(),
+            ops: Arc::clone(&ops_proxy),
             bucket_storage,
             file_share_storage,
-            router_cfg.public_origin.clone(),
+            public_origin: router_cfg.public_origin.clone(),
             endpoints,
-        )?);
-        let router = start_router(
+        })?);
+        let router = start_router(crate::http_router::ConsoleRouterParams {
             bind,
-            server.local_addr(),
-            Arc::clone(&authority),
+            authority_addr: server.local_addr(),
+            authority: Arc::clone(&authority),
             auth_ops,
             autopilot,
-            ops_proxy,
+            ops: ops_proxy,
             shield,
             user_ops,
-            router_cfg,
+            cfg: router_cfg,
             drain_timeout,
-        )
+        })
         .await?;
         let http_addr = router.local_addr();
 

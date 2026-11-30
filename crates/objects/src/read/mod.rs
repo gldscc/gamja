@@ -138,12 +138,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync>
         if self
             .filesystem
             .read_version_base_frames(
-                reference.inode,
-                reference.generation,
-                reference.change,
-                object.size,
-                offset,
-                length,
+                filesystem::VersionBaseFramesRequest {
+                    inode: reference.inode,
+                    generation: reference.generation,
+                    change: reference.change,
+                    size: object.size,
+                    offset,
+                    length,
+                },
                 sink,
             )
             .map_err(map_error)?

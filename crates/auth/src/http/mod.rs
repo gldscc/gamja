@@ -412,15 +412,17 @@ impl Authority {
         }
         self.handle_auth_or_sts(
             request,
-            peer,
-            &method,
-            &path,
-            &query,
-            &cookie,
-            &pending,
-            &saml_pending,
-            &csrf,
-            console_navigation,
+            routes::AuthRouteContext {
+                peer,
+                method: &method,
+                path: &path,
+                query: &query,
+                cookie: &cookie,
+                pending: &pending,
+                saml_pending: &saml_pending,
+                csrf: &csrf,
+                console_navigation,
+            },
         )
         .await
     }

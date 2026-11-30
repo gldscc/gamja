@@ -19,7 +19,10 @@ pub use data::atomic::{
     AtomicBlockWriter, PreparedBatch, PreparedGroupError, WriteFragment, WriteSource,
 };
 pub use format::BLOCK_BYTES;
-pub use object::{NativeListing, NativeListingNode, NativeObjectHead, PinnedFile, PinnedObject};
+pub use object::{
+    NativeListing, NativeListingNode, NativeObjectHead, PinnedFile, PinnedObject,
+    VersionBaseFramesRequest,
+};
 pub use projection_port::ProjectedFilesAdapter;
 pub use store::{FileSystem, read_export_identity};
 

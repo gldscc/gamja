@@ -211,16 +211,16 @@ impl Authority {
                 (kept, list_cap_hit)
             } else {
                 // Fallback path already filters spaces and scans entries per caller permissions.
-                collect_fallback_spaces(
-                    user_catalog.as_deref(),
-                    user_files.as_deref(),
-                    user_registry.as_deref(),
-                    &access,
-                    identity.as_ref(),
+                collect_fallback_spaces(FallbackSpaceSources {
+                    user_catalog: user_catalog.as_deref(),
+                    user_files: user_files.as_deref(),
+                    user_registry: user_registry.as_deref(),
+                    access: &access,
+                    identity: identity.as_ref(),
                     can_catalog_registry,
-                    &bucket_read_only,
-                    &share_read_only,
-                )
+                    bucket_read_only: &bucket_read_only,
+                    share_read_only: &share_read_only,
+                })
             };
 
             sort_spaces(&mut filtered);
@@ -404,17 +404,28 @@ fn scan_share_filtered(
     (Some(logical_bytes), Some(item_count), truncated, latest_ms)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_fallback_spaces(
-    user_catalog: Option<&dyn UserCatalog>,
-    user_files: Option<&dyn UserStorage>,
-    user_registry: Option<&dyn crate::user::registry::Registry>,
-    access: &crate::user::Access,
-    identity: Option<&Identity>,
+struct FallbackSpaceSources<'a> {
+    user_catalog: Option<&'a dyn UserCatalog>,
+    user_files: Option<&'a dyn UserStorage>,
+    user_registry: Option<&'a dyn crate::user::registry::Registry>,
+    access: &'a crate::user::Access,
+    identity: Option<&'a Identity>,
     can_catalog_registry: bool,
-    bucket_read_only: &BTreeMap<String, bool>,
-    share_read_only: &BTreeMap<String, bool>,
-) -> (Vec<StorageSpaceUsage>, bool) {
+    bucket_read_only: &'a BTreeMap<String, bool>,
+    share_read_only: &'a BTreeMap<String, bool>,
+}
+
+fn collect_fallback_spaces(src: FallbackSpaceSources<'_>) -> (Vec<StorageSpaceUsage>, bool) {
+    let FallbackSpaceSources {
+        user_catalog,
+        user_files,
+        user_registry,
+        access,
+        identity,
+        can_catalog_registry,
+        bucket_read_only,
+        share_read_only,
+    } = src;
     let mut spaces = Vec::new();
     let mut list_truncated = false;
 

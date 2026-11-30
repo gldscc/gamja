@@ -2,8 +2,11 @@
 
 use super::{
     AdaptiveThresholdTier, OnlineGcConfig, OnlineGcSnapshot,
-    compact::{TokenBucket, relocate_candidates},
-    plan::{mark_roots_online, select_candidates, survey_online},
+    compact::{RelocateRequest, TokenBucket, relocate_candidates},
+    plan::{
+        CandidateSegment, CandidateSelectRequest, mark_roots_online, select_candidates,
+        survey_online,
+    },
     prune::prune_dead_metadata,
 };
 use crate::{
@@ -195,40 +198,20 @@ impl OnlineGcEngine {
             Ok(())
         };
 
-        // Pre-mark disk usage check & snapshot pin starvation guard (only when not dry_run).
-        let mut disk_usage_pct =
+        let initial_usage =
             disk_usage_override.unwrap_or_else(|| compute_store_disk_usage_pct(&self.store));
-        let mut tier = AdaptiveThresholdTier::for_disk_usage_pct(disk_usage_pct);
-        self.update_pressure_state(disk_usage_pct, tier);
+        let mut tier = AdaptiveThresholdTier::for_disk_usage_pct(initial_usage);
+        self.update_pressure_state(initial_usage, tier);
 
-        let mut reclaimed_segments_total = 0u64;
-        let mut reclaimed_bytes_total = 0u64;
-        let mut expired_this_run = 0u64;
+        let (mut reclaimed_segments_total, mut reclaimed_bytes_total, mut expired_this_run) =
+            self.pre_mark_reclaim(request.dry_run, initial_usage)?;
 
-        if !request.dry_run {
-            let expired = self.store.expire_stale_snapshot_pins(disk_usage_pct);
-            if expired > 0 {
-                expired_this_run = expired_this_run.saturating_add(expired);
-                self.expired_pins_total
-                    .fetch_add(expired, Ordering::Relaxed);
-            }
-            // Opportunistically reclaim any previously deferred segments whose readers dropped.
-            let pre_reclaim = self
-                .store
-                .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
-            reclaimed_segments_total =
-                reclaimed_segments_total.saturating_add(pre_reclaim.reclaimed_segments);
-            reclaimed_bytes_total =
-                reclaimed_bytes_total.saturating_add(pre_reclaim.reclaimed_bytes);
-        }
-
-        // ------------------------------------------------------------------
-        // Phase 1: Non-Blocking Mark (normal Snapshot(G_mark) + OnlineMarks)
-        // ------------------------------------------------------------------
+        // Phase 1: Non-Blocking Mark (normal Snapshot(G_mark) + OnlineMarks).
         check()?;
         let snap_mark = self.store.snapshot()?;
         let g_mark = snap_mark.generation();
         let active_cursors = snap_mark.active_cursor_segments();
+        let mut disk_usage_pct = initial_usage;
         if disk_usage_override.is_none()
             && let Ok(space) = snap_mark.space_stats()
         {
@@ -237,8 +220,112 @@ impl OnlineGcEngine {
             self.update_pressure_state(disk_usage_pct, tier);
         }
         let threshold_pct = tier.live_ratio_threshold_pct();
+        let (mut marks, candidates) =
+            self.run_mark_phase(&snap_mark, g_mark, &active_cursors, threshold_pct, &check)?;
 
-        let survey = survey_online(&snap_mark, &check)?;
+        if request.dry_run {
+            let report = self.build_dry_run_report(
+                &snap_mark,
+                &mut marks,
+                DryRunParams {
+                    g_mark,
+                    active_cursors: &active_cursors,
+                    tier,
+                    disk_usage_pct,
+                    threshold_pct,
+                    candidate_count: candidates.len(),
+                },
+            )?;
+            drop(marks);
+            drop(snap_mark);
+            return Ok(report);
+        }
+
+        // Phase 2: CAS Micro-Batch Compaction + Safe Dead-Metadata Pruning.
+        let compact_summary =
+            self.run_compaction_phase(&snap_mark, &mut marks, &candidates, tier, deadline, &check)?;
+
+        // CRITICAL: Drop `snap_mark` and `marks` BEFORE Phase 3 so our own mark snapshot never
+        // pins `min_active_reader_gen` and blocks reclaiming the segments we just retired!
+        drop(marks);
+        drop(snap_mark);
+
+        // Phase 3: Epoch-Deferred Reclamation.
+        let reclaim_summary = self.reclaim_unreachable_segments(g_mark, disk_usage_pct, &check)?;
+        expired_this_run = expired_this_run.saturating_add(reclaim_summary.expired_pins);
+        reclaimed_segments_total =
+            reclaimed_segments_total.saturating_add(reclaim_summary.reclaimed_segments);
+        reclaimed_bytes_total =
+            reclaimed_bytes_total.saturating_add(reclaim_summary.reclaimed_bytes);
+
+        if disk_usage_override.is_none() {
+            let refreshed = compute_store_disk_usage_pct(&self.store);
+            let refreshed_tier = AdaptiveThresholdTier::for_disk_usage_pct(refreshed);
+            self.update_pressure_state(refreshed, refreshed_tier);
+        }
+
+        self.runs_total.fetch_add(1, Ordering::Relaxed);
+        self.reclaimed_bytes_total
+            .fetch_add(reclaimed_bytes_total, Ordering::Relaxed);
+        self.compacted_bytes_total
+            .fetch_add(compact_summary.compacted_bytes, Ordering::Relaxed);
+        self.compacted_chunks_total
+            .fetch_add(compact_summary.compacted_chunks, Ordering::Relaxed);
+
+        let report = OnlineGcReport {
+            ran: true,
+            generation: reclaim_summary.final_gen,
+            free_segments: self.store.pending_free_segments(),
+            retained_segments: reclaim_summary.retained_segments,
+            reclaimed_bytes: reclaimed_bytes_total,
+            detail: format!(
+                "online GC tier={} usage={}% threshold={}% compacted_chunks={} compacted_bytes={} pruned_locators={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} expired_pins={}",
+                tier.as_str(),
+                disk_usage_pct,
+                threshold_pct,
+                compact_summary.compacted_chunks,
+                compact_summary.compacted_bytes,
+                compact_summary.pruned_locators,
+                reclaim_summary.newly_retired,
+                reclaimed_segments_total,
+                reclaimed_bytes_total,
+                compact_summary.cas_skipped,
+                expired_this_run,
+            ),
+        };
+        self.state.lock_or_recover().last_report = Some(report.clone());
+        Ok(report)
+    }
+
+    fn pre_mark_reclaim(&self, dry_run: bool, disk_usage_pct: u8) -> Result<(u64, u64, u64)> {
+        if dry_run {
+            return Ok((0, 0, 0));
+        }
+        let expired = self.store.expire_stale_snapshot_pins(disk_usage_pct);
+        if expired > 0 {
+            self.expired_pins_total
+                .fetch_add(expired, Ordering::Relaxed);
+        }
+        // Opportunistically reclaim any previously deferred segments whose readers dropped.
+        let pre_reclaim = self
+            .store
+            .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
+        Ok((
+            pre_reclaim.reclaimed_segments,
+            pre_reclaim.reclaimed_bytes,
+            expired,
+        ))
+    }
+
+    fn run_mark_phase(
+        &self,
+        snap_mark: &volume::Snapshot,
+        g_mark: u64,
+        active_cursors: &[SegmentRef],
+        threshold_pct: u8,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(OnlineMarks, Vec<CandidateSegment>)> {
+        let survey = survey_online(snap_mark, check)?;
         let maximum = survey
             .locators
             .checked_mul(4)
@@ -265,75 +352,88 @@ impl OnlineGcEngine {
         )?;
 
         // Mark all B+Tree pages reachable from G_mark.
-        Tree::new(snap_mark.root()).visit_pages(&snap_mark, &mut |address| {
+        Tree::new(snap_mark.root()).visit_pages(snap_mark, &mut |address| {
             check()?;
             marks.insert(&mark::tree_segment(address), 1)?;
             Ok(())
         })?;
 
         // Mark total indexed bytes per segment + all live roots / pending / prepared stages.
-        mark_roots_online(&snap_mark, &mut marks, survey.block_references != 0, &check)?;
+        mark_roots_online(snap_mark, &mut marks, survey.block_references != 0, check)?;
 
-        // Select up to `max_segments_per_run` candidate closed segments strictly below threshold.
         let candidates = select_candidates(
-            &snap_mark,
+            snap_mark,
             &mut marks,
-            g_mark,
-            &active_cursors,
-            threshold_pct,
-            survey.block_references != 0,
-            self.config.max_segments_per_run,
-            &check,
+            CandidateSelectRequest {
+                g_mark,
+                active_cursors,
+                threshold_pct,
+                has_block_references: survey.block_references != 0,
+                limit: self.config.max_segments_per_run,
+                check,
+            },
         )?;
+        Ok((marks, candidates))
+    }
 
-        if request.dry_run {
-            let branch_pin = crate::branch::max_active_pin_generation(&snap_mark)?;
-            let worm_pin = crate::backup::max_worm_pin_generation(&snap_mark)?;
-            let max_branch_pin = match (branch_pin, worm_pin) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
+    fn build_dry_run_report(
+        &self,
+        snap_mark: &volume::Snapshot,
+        marks: &mut OnlineMarks,
+        params: DryRunParams<'_>,
+    ) -> Result<OnlineGcReport> {
+        let branch_pin = crate::branch::max_active_pin_generation(snap_mark)?;
+        let worm_pin = crate::backup::max_worm_pin_generation(snap_mark)?;
+        let max_branch_pin = match (branch_pin, worm_pin) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let closed = snap_mark.allocated_closed_segments(params.g_mark)?;
+        let mut retained = params.active_cursors.len() as u64;
+        for seg in &closed {
+            let addr = Address {
+                device: seg.device,
+                segment: seg.segment,
+                generation: seg.generation,
+                offset: PAGE_BYTES as u32,
             };
-            let closed = snap_mark.allocated_closed_segments(g_mark)?;
-            let mut retained = active_cursors.len() as u64;
-            for seg in &closed {
-                let addr = Address {
-                    device: seg.device,
-                    segment: seg.segment,
-                    generation: seg.generation,
-                    offset: PAGE_BYTES as u32,
-                };
-                if max_branch_pin.is_some_and(|pin| seg.generation <= pin)
-                    || marks.get(&mark::tree_segment(addr))?.is_some()
-                    || marks.get(&mark::segment(addr))?.is_some()
-                {
-                    retained = retained.saturating_add(1);
-                }
+            if max_branch_pin.is_some_and(|pin| seg.generation <= pin)
+                || marks.get(&mark::tree_segment(addr))?.is_some()
+                || marks.get(&mark::segment(addr))?.is_some()
+            {
+                retained = retained.saturating_add(1);
             }
-            drop(marks);
-            drop(snap_mark);
-            return Ok(OnlineGcReport {
-                ran: false,
-                generation: g_mark,
-                free_segments: self.store.pending_free_segments(),
-                retained_segments: retained,
-                reclaimed_bytes: 0,
-                detail: format!(
-                    "dry_run: tier={} usage={}% threshold={}% candidates={}",
-                    tier.as_str(),
-                    disk_usage_pct,
-                    threshold_pct,
-                    candidates.len(),
-                ),
-            });
         }
+        Ok(OnlineGcReport {
+            ran: false,
+            generation: params.g_mark,
+            free_segments: self.store.pending_free_segments(),
+            retained_segments: retained,
+            reclaimed_bytes: 0,
+            detail: format!(
+                "dry_run: tier={} usage={}% threshold={}% candidates={}",
+                params.tier.as_str(),
+                params.disk_usage_pct,
+                params.threshold_pct,
+                params.candidate_count,
+            ),
+        })
+    }
 
-        // ------------------------------------------------------------------
-        // Phase 2: CAS Micro-Batch Compaction + Safe Dead-Metadata Pruning
-        // ------------------------------------------------------------------
-        let mut compacted_chunks = 0u64;
-        let mut compacted_bytes = 0u64;
-        let mut pruned_locators = 0u64;
-        let mut cas_skipped = 0u64;
+    fn run_compaction_phase(
+        &self,
+        snap_mark: &volume::Snapshot,
+        marks: &mut OnlineMarks,
+        candidates: &[CandidateSegment],
+        tier: AdaptiveThresholdTier,
+        deadline: Instant,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<CompactionSummary> {
+        let mut summary = CompactionSummary::default();
+        let candidate_set: BTreeSet<SegmentRef> = candidates.iter().map(|c| c.segment).collect();
+        if candidate_set.is_empty() {
+            return Ok(summary);
+        }
 
         let effective_bw = tier.effective_bandwidth_bytes_per_sec(self.config.max_bytes_per_sec);
         let max_batch_bytes = self
@@ -347,107 +447,58 @@ impl OnlineGcEngine {
             .min(effective_bw);
         let mut bucket = TokenBucket::new(effective_bw, burst_bytes);
 
-        let candidate_set: BTreeSet<SegmentRef> = candidates.iter().map(|c| c.segment).collect();
-
-        if !candidate_set.is_empty() {
-            // Phase 2A: Relocate surviving live chunks from candidate mixed segments in small
-            // bounded CAS micro-batches with token-bucket throttling (0ms read/write pause).
-            let compact_stats = relocate_candidates(
-                self,
-                &snap_mark,
-                &mut marks,
-                &candidate_set,
+        let compact_stats = relocate_candidates(
+            self,
+            snap_mark,
+            marks,
+            &mut bucket,
+            RelocateRequest {
+                candidate_set: &candidate_set,
                 max_batch_bytes,
-                &mut bucket,
                 deadline,
-                &check,
-            )?;
-            compacted_chunks = compacted_chunks.saturating_add(compact_stats.moved);
-            compacted_bytes = compacted_bytes.saturating_add(compact_stats.bytes);
-            cas_skipped = cas_skipped.saturating_add(compact_stats.skipped);
+                check,
+            },
+        )?;
+        summary.compacted_chunks = compact_stats.moved;
+        summary.compacted_bytes = compact_stats.bytes;
+        summary.cas_skipped = compact_stats.skipped;
 
-            // Phase 2B: Safely prune dead operations/manifests and dead candidate-segment locators
-            // using O(delta) `visit_prefix_changes` resurrection checks + exact-generation CAS.
-            let prune_stats = prune_dead_metadata(
-                self,
-                &snap_mark,
-                &mut marks,
-                &candidate_set,
-                &mut bucket,
-                deadline,
-                &check,
-            )?;
-            pruned_locators = prune_stats.pruned_locators;
-            compacted_chunks = compacted_chunks.saturating_add(prune_stats.relocated_resurrected);
-            compacted_bytes = compacted_bytes.saturating_add(prune_stats.relocated_bytes);
-            cas_skipped = cas_skipped.saturating_add(prune_stats.cas_skipped);
-        }
+        let prune_stats = prune_dead_metadata(
+            self,
+            snap_mark,
+            marks,
+            &candidate_set,
+            &mut bucket,
+            deadline,
+            check,
+        )?;
+        summary.pruned_locators = prune_stats.pruned_locators;
+        summary.compacted_chunks = summary
+            .compacted_chunks
+            .saturating_add(prune_stats.relocated_resurrected);
+        summary.compacted_bytes = summary
+            .compacted_bytes
+            .saturating_add(prune_stats.relocated_bytes);
+        summary.cas_skipped = summary.cas_skipped.saturating_add(prune_stats.cas_skipped);
+        Ok(summary)
+    }
 
-        // CRITICAL: Drop `snap_mark` and `marks` BEFORE Phase 3 so our own mark snapshot never
-        // pins `min_active_reader_gen` and blocks reclaiming the segments we just retired!
-        drop(marks);
-        drop(snap_mark);
-
-        // ------------------------------------------------------------------
-        // Phase 3: Epoch-Deferred Reclamation
-        // ------------------------------------------------------------------
+    fn reclaim_unreachable_segments(
+        &self,
+        g_mark: u64,
+        disk_usage_pct: u8,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ReclaimSummary> {
         check()?;
         let snap_verify = self.store.snapshot()?;
         let g_retire = snap_verify.generation();
         let verify_cursors = snap_verify.active_cursor_segments();
-        // Conservatively retain ALL segments allocated at/after G_mark AND all active cursors.
         let mut closed = snap_verify.allocated_closed_segments(g_mark)?;
         closed.sort_unstable();
         closed.dedup();
 
-        let (unreachable, retained_segments) = if closed.is_empty() {
-            (Vec::new(), verify_cursors.len() as u64)
-        } else {
-            let mut live_flags = vec![false; closed.len()];
-            let branch_pin = crate::branch::max_active_pin_generation(&snap_verify)?;
-            let worm_pin = crate::backup::max_worm_pin_generation(&snap_verify)?;
-            let max_pin = match (branch_pin, worm_pin) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some(max_branch_pin) = max_pin {
-                for (idx, seg) in closed.iter().enumerate() {
-                    if seg.generation <= max_branch_pin {
-                        live_flags[idx] = true;
-                    }
-                }
-            }
-            Tree::new(snap_verify.root()).visit_pages(&snap_verify, &mut |addr| {
-                check()?;
-                if let Ok(idx) = closed.binary_search(&SegmentRef::from_address(addr)) {
-                    live_flags[idx] = true;
-                }
-                Ok(())
-            })?;
-            crate::gc::visit_group_payloads_checked(
-                &snap_verify,
-                snap_verify.root(),
-                &check,
-                &mut |addr, _| {
-                    if !volume::journal::is_segment_address(addr)
-                        && let Ok(idx) = closed.binary_search(&SegmentRef::from_address(addr))
-                    {
-                        live_flags[idx] = true;
-                    }
-                    Ok(())
-                },
-            )?;
-            let mut unreachable = Vec::new();
-            let mut retained = verify_cursors.len() as u64;
-            for (seg, is_live) in closed.into_iter().zip(live_flags) {
-                if is_live {
-                    retained = retained.saturating_add(1);
-                } else {
-                    unreachable.push(seg);
-                }
-            }
-            (unreachable, retained)
-        };
+        let (unreachable, retained_segments) =
+            find_unreachable_segments(&snap_verify, closed, &verify_cursors, check)?;
         // Drop `snap_verify` BEFORE retiring & reclaiming so `snap_verify` never self-pins!
         drop(snap_verify);
 
@@ -457,11 +508,11 @@ impl OnlineGcEngine {
             0
         };
 
-        // Re-check high-pressure pin expiration before attempting final reclamation.
+        let mut expired_pins = 0u64;
         if disk_usage_pct >= HIGH_PRESSURE_DISK_USAGE_PCT {
             let expired = self.store.expire_stale_snapshot_pins(disk_usage_pct);
             if expired > 0 {
-                expired_this_run = expired_this_run.saturating_add(expired);
+                expired_pins = expired;
                 self.expired_pins_total
                     .fetch_add(expired, Ordering::Relaxed);
             }
@@ -470,55 +521,19 @@ impl OnlineGcEngine {
         let post_reclaim = self
             .store
             .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
-        reclaimed_segments_total =
-            reclaimed_segments_total.saturating_add(post_reclaim.reclaimed_segments);
-        reclaimed_bytes_total = reclaimed_bytes_total.saturating_add(post_reclaim.reclaimed_bytes);
-
         let final_gen = if post_reclaim.generation != 0 {
             post_reclaim.generation
         } else {
             self.store.generation()?
         };
-        let free_segments = self.store.pending_free_segments();
-
-        // Refresh disk pressure telemetry after reclamation.
-        if disk_usage_override.is_none() {
-            let refreshed = compute_store_disk_usage_pct(&self.store);
-            let refreshed_tier = AdaptiveThresholdTier::for_disk_usage_pct(refreshed);
-            self.update_pressure_state(refreshed, refreshed_tier);
-        }
-
-        self.runs_total.fetch_add(1, Ordering::Relaxed);
-        self.reclaimed_bytes_total
-            .fetch_add(reclaimed_bytes_total, Ordering::Relaxed);
-        self.compacted_bytes_total
-            .fetch_add(compacted_bytes, Ordering::Relaxed);
-        self.compacted_chunks_total
-            .fetch_add(compacted_chunks, Ordering::Relaxed);
-
-        let report = OnlineGcReport {
-            ran: true,
-            generation: final_gen,
-            free_segments,
+        Ok(ReclaimSummary {
+            newly_retired,
             retained_segments,
-            reclaimed_bytes: reclaimed_bytes_total,
-            detail: format!(
-                "online GC tier={} usage={}% threshold={}% compacted_chunks={} compacted_bytes={} pruned_locators={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} expired_pins={}",
-                tier.as_str(),
-                disk_usage_pct,
-                threshold_pct,
-                compacted_chunks,
-                compacted_bytes,
-                pruned_locators,
-                newly_retired,
-                reclaimed_segments_total,
-                reclaimed_bytes_total,
-                cas_skipped,
-                expired_this_run,
-            ),
-        };
-        self.state.lock_or_recover().last_report = Some(report.clone());
-        Ok(report)
+            reclaimed_segments: post_reclaim.reclaimed_segments,
+            reclaimed_bytes: post_reclaim.reclaimed_bytes,
+            expired_pins,
+            final_gen,
+        })
     }
 
     fn update_pressure_state(&self, disk_usage_pct: u8, tier: AdaptiveThresholdTier) {
@@ -526,6 +541,87 @@ impl OnlineGcEngine {
         state.disk_usage_pct = disk_usage_pct;
         state.adaptive_threshold_tier = tier;
     }
+}
+
+struct DryRunParams<'a> {
+    g_mark: u64,
+    active_cursors: &'a [SegmentRef],
+    tier: AdaptiveThresholdTier,
+    disk_usage_pct: u8,
+    threshold_pct: u8,
+    candidate_count: usize,
+}
+
+#[derive(Default)]
+struct CompactionSummary {
+    compacted_chunks: u64,
+    compacted_bytes: u64,
+    pruned_locators: u64,
+    cas_skipped: u64,
+}
+
+struct ReclaimSummary {
+    newly_retired: usize,
+    retained_segments: u64,
+    reclaimed_segments: u64,
+    reclaimed_bytes: u64,
+    expired_pins: u64,
+    final_gen: u64,
+}
+
+fn find_unreachable_segments(
+    snap_verify: &volume::Snapshot,
+    closed: Vec<SegmentRef>,
+    verify_cursors: &[SegmentRef],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(Vec<SegmentRef>, u64)> {
+    if closed.is_empty() {
+        return Ok((Vec::new(), verify_cursors.len() as u64));
+    }
+    let mut live_flags = vec![false; closed.len()];
+    let branch_pin = crate::branch::max_active_pin_generation(snap_verify)?;
+    let worm_pin = crate::backup::max_worm_pin_generation(snap_verify)?;
+    let max_pin = match (branch_pin, worm_pin) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(max_branch_pin) = max_pin {
+        for (idx, seg) in closed.iter().enumerate() {
+            if seg.generation <= max_branch_pin {
+                live_flags[idx] = true;
+            }
+        }
+    }
+    Tree::new(snap_verify.root()).visit_pages(snap_verify, &mut |addr| {
+        check()?;
+        if let Ok(idx) = closed.binary_search(&SegmentRef::from_address(addr)) {
+            live_flags[idx] = true;
+        }
+        Ok(())
+    })?;
+    crate::gc::visit_group_payloads_checked(
+        snap_verify,
+        snap_verify.root(),
+        check,
+        &mut |addr, _| {
+            if !volume::journal::is_segment_address(addr)
+                && let Ok(idx) = closed.binary_search(&SegmentRef::from_address(addr))
+            {
+                live_flags[idx] = true;
+            }
+            Ok(())
+        },
+    )?;
+    let mut unreachable = Vec::new();
+    let mut retained = verify_cursors.len() as u64;
+    for (seg, is_live) in closed.into_iter().zip(live_flags) {
+        if is_live {
+            retained = retained.saturating_add(1);
+        } else {
+            unreachable.push(seg);
+        }
+    }
+    Ok((unreachable, retained))
 }
 
 fn compute_space_usage_pct(space: volume::device::SpaceStats) -> u8 {

@@ -276,15 +276,15 @@ impl ClusterMap {
             surviving_nodes.push(placement.node.as_str());
         }
 
-        let indices = self.select_replacement_indices(
-            replacement_key(manifest.segment, manifest.manifest_epoch),
-            missing.len(),
-            manifest.shard_bytes,
+        let indices = self.select_replacement_indices(crate::hierarchy::ReplacementRequest {
+            key: replacement_key(manifest.segment, manifest.manifest_epoch),
+            count: missing.len(),
+            required_bytes: manifest.shard_bytes,
             policy,
             exclude_replicas,
-            &surviving_nodes,
-            &surviving_replicas,
-        )?;
+            surviving_nodes: &surviving_nodes,
+            surviving_replicas: &surviving_replicas,
+        })?;
 
         let targets = self.targets();
         Ok(missing

@@ -34,6 +34,16 @@ use tokio::{
     sync::{Semaphore, watch},
 };
 
+struct VectorPostRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: &'a str,
+    headers: &'a http::HeaderMap,
+    body_bytes: &'a Bytes,
+    kind: RestVectorKind,
+    req_id: &'a str,
+}
+
 /// Shared gateway request context used by the HTTP/1.1 listener and tests.
 pub struct GatewayApp {
     control: Arc<dyn TableControlPlane>,
@@ -100,15 +110,15 @@ impl GatewayApp {
                     .await
             }
             RouteKind::VectorPost(kind) => {
-                self.handle_vector_post(
+                self.handle_vector_post(VectorPostRequest {
                     method,
                     path,
                     query,
-                    &parts.headers,
-                    &body_bytes,
+                    headers: &parts.headers,
+                    body_bytes: &body_bytes,
                     kind,
-                    &req_id,
-                )
+                    req_id: &req_id,
+                })
                 .await
             }
         }
@@ -174,17 +184,19 @@ impl GatewayApp {
         map_blocking_result(result, DYNAMO_JSON_CONTENT_TYPE, req_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_vector_post(
         self: &Arc<Self>,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &http::HeaderMap,
-        body_bytes: &Bytes,
-        kind: RestVectorKind,
-        req_id: &str,
+        req: VectorPostRequest<'_>,
     ) -> Response<Full<Bytes>> {
+        let VectorPostRequest {
+            method,
+            path,
+            query,
+            headers,
+            body_bytes,
+            kind,
+            req_id,
+        } = req;
         let json_body = match parse_json_body(body_bytes) {
             Ok(v) => v,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),

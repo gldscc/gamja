@@ -367,12 +367,14 @@ fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
     ));
     assert!(matches!(
         hole_files.read_version_base_frames(
-            foreign_attrs.inode,
-            foreign_attrs.generation,
-            foreign_attrs.change,
-            foreign_attrs.size,
-            0,
-            foreign_attrs.size,
+            crate::VersionBaseFramesRequest {
+                inode: foreign_attrs.inode,
+                generation: foreign_attrs.generation,
+                change: foreign_attrs.change,
+                size: foreign_attrs.size,
+                offset: 0,
+                length: foreign_attrs.size,
+            },
             &mut NoRead,
         ),
         Err(Error::Storage(::model::Error::Corruption(_)))

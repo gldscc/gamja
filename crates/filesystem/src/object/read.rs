@@ -21,6 +21,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 }
 
+pub struct VersionBaseFramesRequest {
+    pub inode: u64,
+    pub generation: u64,
+    pub change: u64,
+    pub size: u64,
+    pub offset: u64,
+    pub length: u64,
+}
+
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Capability probe only; no inode/table IO on the HTTP runtime thread.
     pub fn has_verified_frames(&self) -> bool {
@@ -30,17 +39,19 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Immutable whole-base reads only. Unsupported overlays/holes return false before output.
     /// Capturing the version under its stripe linearizes this read before later inode writes;
     /// the Blob source pins its own immutable snapshot for the lifetime of emitted bytes.
-    #[allow(clippy::too_many_arguments)]
     pub fn read_version_base_frames(
         &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        size: u64,
-        offset: u64,
-        length: u64,
+        req: VersionBaseFramesRequest,
         sink: &mut dyn contracts::frames::FrameSink,
     ) -> Result<bool> {
+        let VersionBaseFramesRequest {
+            inode,
+            generation,
+            change,
+            size,
+            offset,
+            length,
+        } = req;
         self.require_approval_healthy()?;
         let Some(source) = self.blob.verified_frames() else {
             return Ok(false);

@@ -221,23 +221,19 @@ pub(crate) fn publish_upload(
     digest: &str,
 ) -> Result<Option<u64>> {
     let mut reader = PartReader::new(state, value);
-    let mut spans = Vec::new();
-    let mut offset = 0u64;
-    let mut newly_added_uses: Vec<String> = Vec::new();
-    let mut seen_chunks = BTreeSet::new();
+    let mut pub_ctx = ChunkPublishContext {
+        state,
+        repo,
+        digest,
+        offset: 0,
+        seen_chunks: BTreeSet::new(),
+        newly_added_uses: Vec::new(),
+        spans: Vec::new(),
+    };
 
     let mut wire_err: Option<Error> = None;
     let chunk_res = chunker::stream_chunks(&mut reader, |chunk| {
-        match publish_single_chunk(
-            state,
-            repo,
-            digest,
-            &mut offset,
-            chunk,
-            &mut seen_chunks,
-            &mut newly_added_uses,
-            &mut spans,
-        ) {
+        match publish_single_chunk(&mut pub_ctx, chunk) {
             Ok(()) => Ok(()),
             Err(err) => {
                 wire_err = Some(err);
@@ -247,6 +243,13 @@ pub(crate) fn publish_upload(
             }
         }
     });
+
+    let ChunkPublishContext {
+        offset,
+        newly_added_uses,
+        spans,
+        ..
+    } = pub_ctx;
 
     if let Err(err) = chunk_res {
         let _ = rollback_uses(state, &newly_added_uses);
@@ -266,17 +269,24 @@ pub(crate) fn publish_upload(
     Ok(Some(offset))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn publish_single_chunk(
-    state: &State,
-    repo: &str,
-    digest: &str,
-    offset: &mut u64,
-    chunk: &[u8],
-    seen_chunks: &mut BTreeSet<String>,
-    newly_added_uses: &mut Vec<String>,
-    spans: &mut Vec<CdcChunkSpan>,
-) -> Result<()> {
+struct ChunkPublishContext<'a> {
+    state: &'a State,
+    repo: &'a str,
+    digest: &'a str,
+    offset: u64,
+    seen_chunks: BTreeSet<String>,
+    newly_added_uses: Vec<String>,
+    spans: Vec<CdcChunkSpan>,
+}
+
+fn publish_single_chunk(ctx: &mut ChunkPublishContext<'_>, chunk: &[u8]) -> Result<()> {
+    let state = ctx.state;
+    let repo = ctx.repo;
+    let digest = ctx.digest;
+    let offset = &mut ctx.offset;
+    let seen_chunks = &mut ctx.seen_chunks;
+    let newly_added_uses = &mut ctx.newly_added_uses;
+    let spans = &mut ctx.spans;
     let chunk_hex = hex::encode(Sha256::digest(chunk));
     let len = chunk.len() as u64;
     let obj_key = chunk_object_key(&chunk_hex);

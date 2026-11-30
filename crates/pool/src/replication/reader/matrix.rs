@@ -5,6 +5,13 @@ use erasure::ShardHasher;
 use model::{ChunkId, Error, Result};
 use std::io::Write;
 
+struct GlobalPlanRequest<'a> {
+    manifest: &'a StripeManifest,
+    target_idx: usize,
+    read_indices: &'a [usize],
+    expected_hashes: &'a [ChunkId],
+}
+
 impl<'a> ErasureReader<'a> {
     pub(super) fn global_reconstruct_one(
         &self,
@@ -36,10 +43,12 @@ impl<'a> ErasureReader<'a> {
                     let plan = rs.plan_reconstruct(&present)?;
                     let read_indices = plan.shards_read().to_vec();
                     match self.run_global_plan_streaming(
-                        manifest,
-                        target_idx,
-                        &read_indices,
-                        &expected_hashes,
+                        GlobalPlanRequest {
+                            manifest,
+                            target_idx,
+                            read_indices: &read_indices,
+                            expected_hashes: &expected_hashes,
+                        },
                         &mut present,
                         tracker,
                         scratch,
@@ -58,10 +67,12 @@ impl<'a> ErasureReader<'a> {
                     let plan = lrc.plan_reconstruct(&present)?;
                     let read_indices = plan.shards_read().to_vec();
                     match self.run_global_plan_streaming(
-                        manifest,
-                        target_idx,
-                        &read_indices,
-                        &expected_hashes,
+                        GlobalPlanRequest {
+                            manifest,
+                            target_idx,
+                            read_indices: &read_indices,
+                            expected_hashes: &expected_hashes,
+                        },
                         &mut present,
                         tracker,
                         scratch,
@@ -85,18 +96,20 @@ impl<'a> ErasureReader<'a> {
         )))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_global_plan_streaming(
         &self,
-        manifest: &StripeManifest,
-        target_idx: usize,
-        read_indices: &[usize],
-        expected_hashes: &[ChunkId],
+        req: GlobalPlanRequest<'_>,
         present: &mut [bool],
         tracker: &mut ReportTracker,
         scratch: &mut ReaderScratch,
         reconstruct_chunk: impl Fn(&mut [Vec<u8>]) -> Result<()>,
     ) -> Result<Option<VerifiedShardBuffer>> {
+        let GlobalPlanRequest {
+            manifest,
+            target_idx,
+            read_indices,
+            expected_hashes,
+        } = req;
         let total = manifest.scheme.total_shards();
         let shard_bytes = manifest.shard_bytes;
         let _mem = self.store.reserve_memory(total * STRIPE_CHUNK_BYTES)?;

@@ -616,12 +616,14 @@ mod committing_hooks {
         // Precondition rejects Missing before allocating or preparing.
         assert!(matches!(
             storage.put_object_committing(
-                DatasetId(7),
-                "k",
+                crate::ObjectCommitParams {
+                    dataset: DatasetId(7),
+                    key: "k",
+                    condition: ObjectCondition::Missing,
+                    metadata: b"meta",
+                    current: Some(&previous),
+                },
                 &mut &b"body"[..],
-                ObjectCondition::Missing,
-                b"meta",
-                Some(&previous),
                 |_, _, _| unreachable!("condition should fail before commit"),
             ),
             Err(Error::Conflict(_))
@@ -631,12 +633,14 @@ mod committing_hooks {
         // Matching version passes expected_generation and runs commit strictly after prepare.
         let committed = storage
             .put_object_committing(
-                DatasetId(7),
-                "k",
+                crate::ObjectCommitParams {
+                    dataset: DatasetId(7),
+                    key: "k",
+                    condition: ObjectCondition::Version(previous.version),
+                    metadata: b"new-meta",
+                    current: Some(&previous),
+                },
                 &mut &b"new-body"[..],
-                ObjectCondition::Version(previous.version),
-                b"new-meta",
-                Some(&previous),
                 |namespace, upload, receipt| {
                     assert_eq!(upload.expected_generation, 4);
                     assert_eq!(receipt.logical_bytes, 8);
@@ -672,12 +676,14 @@ mod committing_hooks {
         state.lock().unwrap().commit_error = Some(|| Error::Conflict("generation changed".into()));
         assert!(matches!(
             storage.put_object_committing(
-                DatasetId(7),
-                "k",
+                crate::ObjectCommitParams {
+                    dataset: DatasetId(7),
+                    key: "k",
+                    condition: ObjectCondition::Any,
+                    metadata: b"meta",
+                    current: None,
+                },
                 &mut &b"body"[..],
-                ObjectCondition::Any,
-                b"meta",
-                None,
                 |ns, u, r| ns.commit_object(u, r, ObjectCondition::Any, b"meta"),
             ),
             Err(Error::Conflict(_))
@@ -688,12 +694,14 @@ mod committing_hooks {
         state.lock().unwrap().commit_error = Some(|| Error::OutcomeUnknown("interrupted".into()));
         assert!(matches!(
             storage.put_object_committing(
-                DatasetId(7),
-                "k",
+                crate::ObjectCommitParams {
+                    dataset: DatasetId(7),
+                    key: "k",
+                    condition: ObjectCondition::Any,
+                    metadata: b"meta",
+                    current: None,
+                },
                 &mut &b"body"[..],
-                ObjectCondition::Any,
-                b"meta",
-                None,
                 |ns, u, r| ns.commit_object(u, r, ObjectCondition::Any, b"meta"),
             ),
             Err(Error::OutcomeUnknown(_))
@@ -704,12 +712,14 @@ mod committing_hooks {
         state.lock().unwrap().commit_reply_lost = true;
         let resolved = storage
             .put_object_committing(
-                DatasetId(7),
-                "k",
+                crate::ObjectCommitParams {
+                    dataset: DatasetId(7),
+                    key: "k",
+                    condition: ObjectCondition::Any,
+                    metadata: b"meta",
+                    current: None,
+                },
                 &mut &b"body"[..],
-                ObjectCondition::Any,
-                b"meta",
-                None,
                 |ns, u, r| ns.commit_object(u, r, ObjectCondition::Any, b"meta"),
             )
             .unwrap();

@@ -76,17 +76,27 @@ pub struct UserOpsService {
     pub(crate) public_origin: String,
 }
 
+pub struct UserOpsParams {
+    pub authority: Arc<Authority>,
+    pub authority_addr: SocketAddr,
+    pub ops: Arc<OpsProxyService>,
+    pub bucket_storage: Arc<RemoteBucketStorage>,
+    pub file_share_storage: Arc<RemoteFileShareStorage>,
+    pub public_origin: String,
+    pub endpoints: UserEndpointsResponse,
+}
+
 impl UserOpsService {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        authority: Arc<Authority>,
-        authority_addr: SocketAddr,
-        ops: Arc<OpsProxyService>,
-        bucket_storage: Arc<RemoteBucketStorage>,
-        file_share_storage: Arc<RemoteFileShareStorage>,
-        public_origin: String,
-        endpoints: UserEndpointsResponse,
-    ) -> Result<Self> {
+    pub fn new(params: UserOpsParams) -> Result<Self> {
+        let UserOpsParams {
+            authority,
+            authority_addr,
+            ops,
+            bucket_storage,
+            file_share_storage,
+            public_origin,
+            endpoints,
+        } = params;
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|e| Error::Backend(Box::new(e)))?;
         let pool = ops.provider().agent_pool();
@@ -329,15 +339,15 @@ mod tests {
             webdav: None,
             nfs: None,
         };
-        UserOpsService::new(
+        UserOpsService::new(UserOpsParams {
             authority,
-            loopback,
+            authority_addr: loopback,
             ops,
             bucket_storage,
             file_share_storage,
-            "http://127.0.0.1:8080".into(),
+            public_origin: "http://127.0.0.1:8080".into(),
             endpoints,
-        )
+        })
         .unwrap()
         .with_state_store(Some(state))
     }

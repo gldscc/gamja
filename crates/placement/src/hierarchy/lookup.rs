@@ -15,18 +15,38 @@ const PREFERRED_SAMPLE_PROBES: usize = 4;
 
 type FallbackKey = (u8, Reverse<usize>, usize, usize, Reverse<u64>, ReplicaId);
 
+pub(super) struct DisjointSelectRequest<'a> {
+    pub(super) key: ChunkId,
+    pub(super) count: usize,
+    pub(super) required_bytes: u64,
+    pub(super) targets: &'a [ReplicaTarget],
+    pub(super) policy: &'a PlacementPolicy,
+}
+
+struct TreePassRequest<'a> {
+    slot_seed: u64,
+    tier_passes: &'a [u16],
+    ctx: ProbeCtx<'a>,
+    max_z: usize,
+    max_r: usize,
+    sample_preferred: bool,
+    salt_offset: u64,
+}
+
 impl HierarchicalTree {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn select_disjoint_indices_into(
         &self,
-        key: ChunkId,
-        count: usize,
-        required_bytes: u64,
-        targets: &[ReplicaTarget],
-        policy: &PlacementPolicy,
+        req: DisjointSelectRequest<'_>,
         state: &mut SelectionState,
         chosen: &mut Vec<usize>,
     ) -> Result<()> {
+        let DisjointSelectRequest {
+            key,
+            count,
+            required_bytes,
+            targets,
+            policy,
+        } = req;
         if count == 0 {
             return Ok(());
         }
@@ -83,14 +103,16 @@ impl HierarchicalTree {
                 (usize::MAX, usize::MAX, false, (MAX_TREE_RETRIES as u64) + 1),
             ] {
                 picked = self.try_tree_passes(
-                    slot_seed,
-                    &tier_passes[..tier_len],
-                    ctx,
-                    mz,
-                    mr,
-                    pref,
+                    TreePassRequest {
+                        slot_seed,
+                        tier_passes: &tier_passes[..tier_len],
+                        ctx,
+                        max_z: mz,
+                        max_r: mr,
+                        sample_preferred: pref,
+                        salt_offset: salt,
+                    },
                     state,
-                    salt,
                 );
                 if picked.is_some() {
                     break;
@@ -119,18 +141,16 @@ impl HierarchicalTree {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_tree_passes(
-        &self,
-        slot_seed: u64,
-        tier_passes: &[u16],
-        ctx: ProbeCtx<'_>,
-        max_z: usize,
-        max_r: usize,
-        sample_preferred: bool,
-        state: &SelectionState,
-        salt_offset: u64,
-    ) -> Option<usize> {
+    fn try_tree_passes(&self, req: TreePassRequest<'_>, state: &SelectionState) -> Option<usize> {
+        let TreePassRequest {
+            slot_seed,
+            tier_passes,
+            ctx,
+            max_z,
+            max_r,
+            sample_preferred,
+            salt_offset,
+        } = req;
         for &tier_mask in tier_passes {
             let mut best_pref: Option<(usize, usize)> = None;
             for attempt in 0..MAX_TREE_RETRIES {

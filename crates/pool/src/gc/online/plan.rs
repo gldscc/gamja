@@ -346,19 +346,30 @@ fn mark_operation_online(
     Ok(())
 }
 
+pub(super) struct CandidateSelectRequest<'a> {
+    pub(super) g_mark: u64,
+    pub(super) active_cursors: &'a [SegmentRef],
+    pub(super) threshold_pct: u8,
+    pub(super) has_block_references: bool,
+    pub(super) limit: usize,
+    pub(super) check: &'a dyn Fn() -> Result<()>,
+}
+
 /// Select up to `limit` closed payload segments strictly below `threshold_pct` live ratio,
 /// ranked lowest live ratio first in bounded `O(limit)` memory.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn select_candidates(
     source: &Snapshot,
     marks: &mut OnlineMarks,
-    g_mark: u64,
-    active_cursors: &[SegmentRef],
-    threshold_pct: u8,
-    has_block_references: bool,
-    limit: usize,
-    check: &dyn Fn() -> Result<()>,
+    req: CandidateSelectRequest<'_>,
 ) -> Result<Vec<CandidateSegment>> {
+    let CandidateSelectRequest {
+        g_mark,
+        active_cursors,
+        threshold_pct,
+        has_block_references,
+        limit,
+        check,
+    } = req;
     if threshold_pct == 0 || limit == 0 {
         return Ok(Vec::new());
     }
