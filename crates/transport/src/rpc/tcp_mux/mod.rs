@@ -28,6 +28,8 @@ use tokio::{
 };
 
 const MAX_COALESCED_FRAMES: usize = 16;
+const MAX_BATCH_FRAMES: usize = MAX_COALESCED_FRAMES + 1;
+const MAX_BATCH_IOVECS: usize = MAX_BATCH_FRAMES * 3;
 pub(crate) const MAX_CONCURRENT_STREAMS: usize = 1024;
 pub(crate) const MAX_DISCARDING_STREAMS: usize = 2048;
 pub(crate) const READER_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(50);
@@ -74,21 +76,29 @@ async fn write_frame_batch<W: AsyncWrite + Unpin>(
     writer: &mut W,
     batch: &[FrameParts],
 ) -> std::io::Result<()> {
-    let mut raw_headers = [[0u8; HEADER_BYTES]; MAX_COALESCED_FRAMES + 1];
-    let mut iovecs: Vec<IoSlice<'_>> = Vec::with_capacity(batch.len() * 3);
-    for (idx, frame) in batch.iter().enumerate() {
-        raw_headers[idx] = frame.header.encode();
-    }
-    for (idx, frame) in batch.iter().enumerate() {
-        iovecs.push(IoSlice::new(&raw_headers[idx]));
-        if !frame.head.is_empty() {
-            iovecs.push(IoSlice::new(&frame.head));
+    for chunk in batch.chunks(MAX_BATCH_FRAMES) {
+        let mut raw_headers = [[0u8; HEADER_BYTES]; MAX_BATCH_FRAMES];
+        let mut iovecs: [IoSlice<'_>; MAX_BATCH_IOVECS] =
+            std::array::from_fn(|_| IoSlice::new(&[]));
+        let mut iovec_len = 0usize;
+        for (idx, frame) in chunk.iter().enumerate() {
+            raw_headers[idx] = frame.header.encode();
         }
-        if !frame.body.is_empty() {
-            iovecs.push(IoSlice::new(&frame.body));
+        for (idx, frame) in chunk.iter().enumerate() {
+            iovecs[iovec_len] = IoSlice::new(&raw_headers[idx]);
+            iovec_len += 1;
+            if !frame.head.is_empty() {
+                iovecs[iovec_len] = IoSlice::new(&frame.head);
+                iovec_len += 1;
+            }
+            if !frame.body.is_empty() {
+                iovecs[iovec_len] = IoSlice::new(&frame.body);
+                iovec_len += 1;
+            }
         }
+        write_all_vectored(writer, &mut iovecs[..iovec_len]).await?;
     }
-    write_all_vectored(writer, &mut iovecs).await
+    Ok(())
 }
 
 pub(super) async fn run_writer<W: AsyncWrite + Unpin>(
@@ -707,5 +717,107 @@ mod tests {
         let res = deliver_server_stream_frame(&tx, Bytes::from(vec![9u8; 16])).await;
         assert_eq!(res, Err(true));
         assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    struct ChunkedVectoredWriter {
+        max_write: usize,
+        buf: Vec<u8>,
+        vectored_calls: usize,
+    }
+
+    impl AsyncWrite for ChunkedVectoredWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let n = buf.len().min(self.max_write);
+            self.buf.extend_from_slice(&buf[..n]);
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.vectored_calls += 1;
+            let mut remaining = self.max_write;
+            let mut written = 0usize;
+            for slice in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let take = slice.len().min(remaining);
+                self.buf.extend_from_slice(&slice[..take]);
+                written += take;
+                remaining -= take;
+            }
+            std::task::Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_frame_batch_handles_partial_vectored_writes_across_max_batch_and_chunks() {
+        let total_frames = MAX_BATCH_FRAMES + 3;
+        let mut batch = Vec::with_capacity(total_frames);
+        let mut expected = Vec::new();
+        for idx in 0..total_frames {
+            let head = if idx % 3 == 0 {
+                Bytes::new()
+            } else {
+                Bytes::from(vec![0xA0 + (idx as u8); (idx % 5) + 1])
+            };
+            let body = if idx % 2 == 0 {
+                Bytes::new()
+            } else {
+                Bytes::from(vec![0x50 + (idx as u8); (idx % 7) + 3])
+            };
+            let payload_len = (head.len() + body.len()) as u32;
+            let hdr = FrameHeader::new(
+                QosTier::P1,
+                FLAG_FIN,
+                opcode::TABLE_OP,
+                idx as u32 + 1,
+                payload_len,
+                0,
+            )
+            .unwrap();
+            expected.extend_from_slice(&hdr.encode());
+            expected.extend_from_slice(&head);
+            expected.extend_from_slice(&body);
+            batch.push(FrameParts {
+                header: hdr,
+                head,
+                body,
+            });
+        }
+
+        let mut writer = ChunkedVectoredWriter {
+            max_write: 5,
+            buf: Vec::new(),
+            vectored_calls: 0,
+        };
+        write_frame_batch(&mut writer, &batch).await.unwrap();
+        assert_eq!(writer.buf, expected);
+        assert!(writer.vectored_calls > total_frames);
     }
 }

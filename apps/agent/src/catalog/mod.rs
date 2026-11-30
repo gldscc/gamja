@@ -18,7 +18,7 @@ use contracts::{
     containers::{Container, Kind, UploadActivity},
     files::{FilesError, FilesMetaPort, FilesPort},
 };
-use model::{DatasetId, Error, MutexExt, Result, RwLockExt};
+use model::{DatasetId, Error, Result, RwLockExt};
 use state::{
     ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
     capacity_error, container_key, decode, encode, map_fs, map_port, put_state,
@@ -38,7 +38,7 @@ pub struct Catalog {
     pub(in crate::catalog) objects: Arc<dyn ObjectService>,
     pub(in crate::catalog) uploads: Arc<dyn UploadActivity>,
     pub(in crate::catalog) active: RwLock<ActiveSet>,
-    pub(in crate::catalog) files: Mutex<BTreeMap<u64, FileEntry>>,
+    pub(in crate::catalog) files: RwLock<BTreeMap<u64, FileEntry>>,
     pub(in crate::catalog) mutation: Mutex<()>,
     pub(in crate::catalog) gates: [Gate; 64],
     pub(in crate::catalog) epoch: AtomicU64,
@@ -95,7 +95,7 @@ impl Catalog {
             objects,
             uploads,
             active: RwLock::new(ActiveSet::default()),
-            files: Mutex::new(BTreeMap::new()),
+            files: RwLock::new(BTreeMap::new()),
             mutation: Mutex::new(()),
             gates: std::array::from_fn(|_| Gate::default()),
             epoch: AtomicU64::new(control.epoch),
@@ -106,7 +106,7 @@ impl Catalog {
         if let Some(f) = root_nfs_files {
             f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
             this.files
-                .lock_or_recover()
+                .write_or_recover()
                 .insert(f.dataset_id().0, FileEntry::new(f)?);
         }
         for (name, dataset) in &config.buckets {
@@ -233,7 +233,7 @@ impl Catalog {
             {
                 let root_files = self
                     .files
-                    .lock_or_recover()
+                    .read_or_recover()
                     .get(&dataset)
                     .map(|entry| entry.files.clone())
                     .ok_or(Error::NotFound)?;
@@ -271,7 +271,10 @@ impl Catalog {
         dataset: DatasetId,
         create: bool,
     ) -> Result<Arc<pool::Files>> {
-        let mut cache = self.files.lock_or_recover();
+        if let Some(entry) = self.files.read_or_recover().get(&dataset.0) {
+            return Ok(entry.files.clone());
+        }
+        let mut cache = self.files.write_or_recover();
         if let Some(entry) = cache.get(&dataset.0) {
             return Ok(entry.files.clone());
         }
@@ -308,7 +311,7 @@ impl Catalog {
             return Ok(None);
         }
         self.files
-            .lock_or_recover()
+            .read_or_recover()
             .get(&c.dataset)
             .map(|entry| Some(entry.objects.clone()))
             .ok_or_else(|| Error::Corruption("active share filesystem route missing".into()))
@@ -333,7 +336,7 @@ impl Catalog {
     }
 
     pub fn suspend_reclamation(&self) {
-        for entry in self.files.lock_or_recover().values() {
+        for entry in self.files.read_or_recover().values() {
             entry.files.suspend_reclamation();
         }
     }
@@ -361,5 +364,54 @@ impl Catalog {
 
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::containers::{Create, Directory};
+
+    #[test]
+    fn catalog_files_rwlock_allows_concurrent_shared_reads_and_delete_cleanup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("catalog-rwlock.img");
+        drop(pool::Pool::create_image(
+            &image,
+            16 << 20,
+            volume::Limits::default(),
+        )?);
+        let owner = Arc::new(pool::approval::Owner::open_for_serving(
+            &[image],
+            None,
+            volume::Limits::default(),
+        )?);
+        let cfg: AgentConfig = toml::from_str("devices = []").unwrap();
+        let uploads = StateUploadActivity::open(owner.as_ref())?;
+        let catalog = Catalog::open(owner, &cfg, None, uploads)?;
+
+        let share = catalog.create(Create {
+            kind: Kind::Share,
+            name: "docs".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?;
+        let dataset = DatasetId(share.dataset);
+
+        // Hold a shared read guard while calling files_port / filesystem_by_dataset on the hot path.
+        // Under the previous Mutex this would deadlock; with RwLock both share read access.
+        let held_read = catalog.files.read_or_recover();
+        assert!(held_read.contains_key(&share.dataset));
+        let port = catalog.files_port(dataset)?;
+        let fs = catalog.filesystem_by_dataset(dataset, false)?;
+        assert_eq!(port.export_info().map_err(map_port)?.root, fs.root());
+        drop(held_read);
+
+        catalog.delete(Kind::Share, "docs", share.revision)?;
+        assert!(!catalog.files.read_or_recover().contains_key(&share.dataset));
+        assert!(matches!(catalog.files_port(dataset), Err(Error::NotFound)));
+        Ok(())
     }
 }

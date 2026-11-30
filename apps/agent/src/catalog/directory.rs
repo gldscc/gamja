@@ -107,8 +107,12 @@ impl Directory for Catalog {
         if r.kind == Kind::Share
             && let Some(d) = self.root_nfs_dataset
         {
-            let cache = self.files.lock_or_recover();
-            let f = &cache.get(&d).ok_or(Error::NotFound)?.files;
+            let f = self
+                .files
+                .read_or_recover()
+                .get(&d)
+                .map(|entry| entry.files.clone())
+                .ok_or(Error::NotFound)?;
             match f.lookup(f.root(), &r.name) {
                 Err(FilesError::NotFound) => {}
                 Ok(_) => {
@@ -255,7 +259,7 @@ impl Directory for Catalog {
             if self.root_nfs_dataset == Some(c.dataset) {
                 let f = self
                     .files
-                    .lock_or_recover()
+                    .read_or_recover()
                     .get(&c.dataset)
                     .map(|entry| entry.files.clone())
                     .ok_or(Error::NotFound)?;
@@ -314,7 +318,7 @@ impl Directory for Catalog {
                 .get(&c.dataset)
                 .is_some_and(|d| d.share.is_some())
         {
-            self.files.lock_or_recover().remove(&c.dataset);
+            self.files.write_or_recover().remove(&c.dataset);
         }
         Ok(())
     }
