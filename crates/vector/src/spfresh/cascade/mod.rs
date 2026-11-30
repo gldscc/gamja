@@ -1,0 +1,166 @@
+//! Multi-stage RaBitQ 1-bit -> 4-bit cascade and provable error-bound early-stopping rerank.
+
+#![forbid(unsafe_code)]
+
+mod rerank;
+mod stage1;
+
+pub(crate) use rerank::{RerankContext, RerankScratch, rerank_with_early_stopping};
+pub(crate) use stage1::{
+    FastScanBlockSlice, Stage1Scratch, ensure_cos_table, fill_block_masks_from_s1,
+    scan_rabitq4_list_blocks, score_block_lanes, stage1_score_candidates, stage1_screen_list,
+};
+
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, hash_map::Entry},
+};
+
+use super::{PostingListId, VectorRecordId};
+use crate::{DistanceMetric, PreparedQuery};
+
+/// Minimum posting list length before Stage 1 (1-bit binary sign screening) activates.
+/// Smaller lists bypass Stage 1 directly to Stage 2 FastScan with zero overhead.
+pub(crate) const STAGE1_MIN_LIST_LEN: usize = 64;
+
+/// Telemetry counters produced by the RaBitQ 1-bit -> 4-bit -> exact rerank cascade.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CascadeStats {
+    pub stage1_screened: usize,
+    pub stage1_kept: usize,
+    pub stage2_scored: usize,
+    pub rerank_evaluated: usize,
+    pub rerank_early_stopped: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ApproxCandidate {
+    pub(crate) distance: f32,
+    pub(crate) list_id: PostingListId,
+    pub(crate) slot: usize,
+    pub(crate) id: VectorRecordId,
+}
+
+impl PartialEq for ApproxCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.distance.to_bits() == other.distance.to_bits() && self.id == other.id
+    }
+}
+
+impl Eq for ApproxCandidate {}
+
+impl Ord for ApproxCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for ApproxCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RerankCandidate {
+    pub(crate) distance: f32,
+    pub(crate) id: VectorRecordId,
+}
+
+impl PartialEq for RerankCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.distance.to_bits() == other.distance.to_bits() && self.id == other.id
+    }
+}
+
+impl Eq for RerankCandidate {}
+
+impl Ord for RerankCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for RerankCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrderedF32(pub(crate) f32);
+
+impl PartialEq for OrderedF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for OrderedF32 {}
+
+impl Ord for OrderedF32 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for OrderedF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShortlistEntry {
+    pub(crate) d_approx: f32,
+    pub(crate) d_lower: f32,
+    pub(crate) list_id: PostingListId,
+    pub(crate) slot: usize,
+    pub(crate) id: VectorRecordId,
+}
+
+/// Query- and centroid-level parameters shared across Stage 1 screening and Stage 2 FastScan.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CascadeListQuery<'a> {
+    pub(crate) prepared: &'a PreparedQuery,
+    pub(crate) metric: DistanceMetric,
+    pub(crate) query_norm_sq: f32,
+    pub(crate) centroid_dot_q: f32,
+}
+
+#[inline]
+pub(crate) fn record_latest_approx(
+    dedup_map: &mut HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    id: VectorRecordId,
+    rec_ver: u64,
+    approx_dist: f32,
+    list_id: PostingListId,
+    slot: usize,
+) {
+    match dedup_map.entry(id) {
+        Entry::Vacant(e) => {
+            e.insert((rec_ver, approx_dist, list_id, slot));
+        }
+        Entry::Occupied(mut e) => {
+            if rec_ver > e.get().0 {
+                e.insert((rec_ver, approx_dist, list_id, slot));
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn push_bounded<T: Ord>(heap: &mut BinaryHeap<T>, item: T, cap: usize) {
+    if heap.len() < cap {
+        heap.push(item);
+    } else if let Some(worst) = heap.peek()
+        && item < *worst
+    {
+        heap.pop();
+        heap.push(item);
+    }
+}
