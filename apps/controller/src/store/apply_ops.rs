@@ -1,7 +1,10 @@
 use super::{
     HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY,
     OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS, SNAPSHOT_SCHEDULES, TENANT_QUOTAS,
-    commands::{ApplyOutcome, RaftMeta, RejectedKind, StoredExternalAuthConfig, StoredHookConfig},
+    commands::{
+        ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind, StoredExternalAuthConfig,
+        StoredHookConfig,
+    },
     decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SecuritySnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
@@ -650,4 +653,57 @@ pub(super) fn apply_set_rebalance_throttle(
         },
         delta,
     ))
+}
+
+pub(super) fn apply_ops_command(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: ControllerCommand,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    match cmd {
+        ControllerCommand::RecordOutboxEvent {
+            event,
+            created_at_ms,
+        } => apply_record_outbox_event(tx, meta, event, created_at_ms),
+        ControllerCommand::UpsertHook { hook, audit } => apply_upsert_hook(tx, meta, hook, audit),
+        ControllerCommand::DeleteHook { hook_id, audit } => {
+            apply_delete_hook(tx, meta, hook_id, audit)
+        }
+        ControllerCommand::UpsertHookDlq { entry } => apply_upsert_hook_dlq(tx, meta, entry),
+        ControllerCommand::RemoveHookDlq { entry_id } => apply_remove_hook_dlq(tx, meta, entry_id),
+        ControllerCommand::UpsertTenantQuota { quota, audit } => {
+            apply_upsert_tenant_quota(tx, meta, quota, audit)
+        }
+        ControllerCommand::UpsertIlmPolicy { policy, audit } => {
+            apply_upsert_ilm_policy(tx, meta, policy, audit)
+        }
+        ControllerCommand::UpsertSnapshotSchedule { schedule, audit } => {
+            apply_upsert_snapshot_schedule(tx, meta, schedule, audit)
+        }
+        ControllerCommand::UpdateFeatureGate { gate, audit } => {
+            apply_update_feature_gate(tx, meta, gate, audit)
+        }
+        ControllerCommand::UpsertExternalAuth { config, audit } => {
+            apply_upsert_external_auth(tx, meta, config, audit)
+        }
+        ControllerCommand::RotateScimToken {
+            token_hash,
+            token_masked,
+            updated_at_ms,
+            audit,
+        } => apply_rotate_scim_token(tx, meta, token_hash, token_masked, updated_at_ms, audit),
+        ControllerCommand::SetScrubIops { config, audit } => {
+            apply_set_scrub_iops(tx, meta, config, audit)
+        }
+        ControllerCommand::SetRebalanceThrottle { config, audit } => {
+            apply_set_rebalance_throttle(tx, meta, config, audit)
+        }
+        _ => Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::InvalidArgument,
+                message: "unexpected non-ops command".into(),
+            },
+            SnapshotDelta::default(),
+        )),
+    }
 }

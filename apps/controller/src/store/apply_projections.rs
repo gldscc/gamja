@@ -2,7 +2,7 @@ use super::{
     AUDIT_LOG, OPS_STATE,
     apply_branches::branch_ops_key,
     apply_ops::append_outbox_event_in_tx,
-    commands::{ApplyOutcome, RaftMeta, RejectedKind},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
@@ -209,4 +209,23 @@ pub(super) fn apply_delete_projection(
         },
         delta,
     ))
+}
+
+pub(super) fn apply_projections_command(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: ControllerCommand,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    match cmd {
+        ControllerCommand::CreateProjection { req, now_ms, audit } => {
+            apply_create_projection(tx, meta, req, now_ms, audit)
+        }
+        ControllerCommand::DeleteProjection { req, audit } => {
+            apply_delete_projection(tx, meta, req, audit)
+        }
+        _ => Ok(rejected(
+            RejectedKind::InvalidArgument,
+            "unexpected non-projections command",
+        )),
+    }
 }
