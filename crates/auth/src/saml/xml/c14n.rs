@@ -1,4 +1,5 @@
 use super::{Element, Node};
+use model::encoding::{push_xml_attr_escaped, push_xml_text_escaped};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Canonicalize an XML element with Exclusive C14N without comments.
@@ -61,7 +62,7 @@ fn write_c14n(
             out.push_str(&p);
             out.push_str("=\"");
         }
-        push_attr_escaped(&uri, out);
+        push_xml_attr_escaped(&uri, out);
         out.push('"');
     }
 
@@ -89,14 +90,14 @@ fn write_c14n(
         out.push(' ');
         out.push_str(&attr.raw_name);
         out.push_str("=\"");
-        push_attr_escaped(&attr.value, out);
+        push_xml_attr_escaped(&attr.value, out);
         out.push('"');
     }
     out.push('>');
 
     for child in &el.children {
         match child {
-            Node::Text(text) => push_text_escaped(text, out),
+            Node::Text(text) => push_xml_text_escaped(text, out),
             Node::Element(child_el) => {
                 if skip_signature_child
                     && child_el.local == "Signature"
@@ -115,40 +116,6 @@ fn write_c14n(
     out.push('>');
 }
 
-fn push_attr_escaped(value: &str, out: &mut String) {
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '"' => out.push_str("&quot;"),
-            '\t' => out.push_str("&#x9;"),
-            '\n' => out.push_str("&#xA;"),
-            '\r' => out.push_str("&#xD;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn push_text_escaped(value: &str, out: &mut String) {
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\r' => out.push_str("&#xD;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-pub(crate) fn escape_xml_text(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    push_text_escaped(value, &mut out);
-    out
-}
-
-pub(crate) fn escape_xml_attr(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    push_attr_escaped(value, &mut out);
-    out
-}
+pub(crate) use model::encoding::{
+    xml_escape_attr as escape_xml_attr, xml_escape_text as escape_xml_text,
+};

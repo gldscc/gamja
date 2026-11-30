@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 model = { path = "../model" }
-contracts = { path = "../contracts" }
+contracts = { path = "../contracts", features = ["async-admission"] }
 streaming = { path = "../streaming" }
 blake3 = "1.8.7"
 bytes = "1.12.1"

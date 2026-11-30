@@ -16,8 +16,9 @@ use crate::{
     rabitq4::{binary_code_bytes, pack_binary_sign_code_from_blocks},
 };
 
+use model::binary::{seal_blake3_frame_with, verify_blake3_frame};
+
 const FORMAT_VERSION: u32 = 1;
-const BLAKE3_LEN: usize = 32;
 
 // Directory header: magic(8) + ver(4) + max(4) + min(4) + kneigh(4) + dim(4)
 //   + metric(1) + qkind(1) + raw(1) + pad(1) + seed(8) + next_id(4) + global_ver(8) + count(4) = 56 bytes
@@ -46,47 +47,44 @@ impl CentroidDirectory {
             .and_then(|v| v.checked_add(self.config.dim.checked_mul(4)?))
             .ok_or(Error::InvalidArgument("directory entry size overflow"))?;
         let body_len = DIR_HEADER_LEN
-            .checked_add(
-                self.entries
-                    .len()
-                    .checked_mul(entry_bytes)
-                    .ok_or(Error::InvalidArgument("directory byte size overflow"))?,
-            )
+            .checked_sub(DIRECTORY_MAGIC.len())
+            .and_then(|hdr| hdr.checked_add(self.entries.len().checked_mul(entry_bytes)?))
             .ok_or(Error::InvalidArgument("directory byte size overflow"))?;
-        let mut out = Vec::with_capacity(body_len + BLAKE3_LEN);
 
-        out.extend_from_slice(&DIRECTORY_MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.config.max_list_size as u32).to_le_bytes());
-        out.extend_from_slice(&(self.config.min_list_size as u32).to_le_bytes());
-        out.extend_from_slice(&(self.config.k_neighbors as u32).to_le_bytes());
-        out.extend_from_slice(&(self.config.dim as u32).to_le_bytes());
-        out.push(self.config.metric as u8);
-        out.push(self.config.quantizer_kind as u8);
-        out.push(self.config.raw_encoding as u8);
-        out.push(0);
-        out.extend_from_slice(&self.config.rotation_seed.to_le_bytes());
-        out.extend_from_slice(&self.next_list_id.to_le_bytes());
-        out.extend_from_slice(&self.global_version.to_le_bytes());
-        out.extend_from_slice(&entry_count.to_le_bytes());
+        seal_blake3_frame_with(&DIRECTORY_MAGIC, body_len, |out| {
+            out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+            out.extend_from_slice(&(self.config.max_list_size as u32).to_le_bytes());
+            out.extend_from_slice(&(self.config.min_list_size as u32).to_le_bytes());
+            out.extend_from_slice(&(self.config.k_neighbors as u32).to_le_bytes());
+            out.extend_from_slice(&(self.config.dim as u32).to_le_bytes());
+            out.push(self.config.metric as u8);
+            out.push(self.config.quantizer_kind as u8);
+            out.push(self.config.raw_encoding as u8);
+            out.push(0);
+            out.extend_from_slice(&self.config.rotation_seed.to_le_bytes());
+            out.extend_from_slice(&self.next_list_id.to_le_bytes());
+            out.extend_from_slice(&self.global_version.to_le_bytes());
+            out.extend_from_slice(&entry_count.to_le_bytes());
 
-        for entry in &self.entries {
-            out.extend_from_slice(&entry.list_id.to_le_bytes());
-            out.extend_from_slice(&entry.version.to_le_bytes());
-            out.extend_from_slice(&entry.count.to_le_bytes());
-            write_f32_slice(&entry.centroid, &mut out);
-        }
-
-        append_blake3_trailer(&mut out);
-        Ok(out)
+            for entry in &self.entries {
+                out.extend_from_slice(&entry.list_id.to_le_bytes());
+                out.extend_from_slice(&entry.version.to_le_bytes());
+                out.extend_from_slice(&entry.count.to_le_bytes());
+                write_f32_slice(&entry.centroid, out);
+            }
+            Ok(())
+        })
     }
 
     /// Decodes a `GJSPCD01` directory and verifies its 32-byte BLAKE3 checksum fail-closed.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let payload = verify_magic_and_trailer(bytes, &DIRECTORY_MAGIC, DIR_HEADER_LEN)?;
-        let mut cur = ByteCursor::new(payload);
+        let body = verify_blake3_frame(
+            bytes,
+            &DIRECTORY_MAGIC,
+            DIR_HEADER_LEN - DIRECTORY_MAGIC.len(),
+        )?;
+        let mut cur = ByteCursor::new(body);
 
-        cur.skip(8)?; // magic already checked
         let version = cur.read_u32()?;
         if version != FORMAT_VERSION {
             return Err(Error::Corruption(format!(
@@ -198,7 +196,7 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
 
     let (block_bytes, expected_blocks) = validate_posting_code_lengths(list, count)?;
 
-    let body_len = POSTING_HEADER_LEN
+    let body_len = (POSTING_HEADER_LEN - POSTING_MAGIC.len())
         + list.dim * 4
         + count * 24
         + expected_blocks * block_bytes
@@ -206,47 +204,48 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
         + list.std_codes.len()
         + list.std_metas.len()
         + list.raw_vecs.len();
-    let mut out = Vec::with_capacity(body_len + BLAKE3_LEN);
 
-    out.extend_from_slice(&POSTING_MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&list.list_id.to_le_bytes());
-    out.extend_from_slice(&list.version.to_le_bytes());
-    out.extend_from_slice(&(list.dim as u32).to_le_bytes());
-    out.push(list.metric as u8);
-    out.push(list.quantizer_kind as u8);
-    out.push(list.raw_encoding as u8);
-    out.push(0);
-    out.extend_from_slice(&list.rotation_seed.to_le_bytes());
-    out.extend_from_slice(&count_u32.to_le_bytes());
+    seal_blake3_frame_with(&POSTING_MAGIC, body_len, |out| {
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&list.list_id.to_le_bytes());
+        out.extend_from_slice(&list.version.to_le_bytes());
+        out.extend_from_slice(&(list.dim as u32).to_le_bytes());
+        out.push(list.metric as u8);
+        out.push(list.quantizer_kind as u8);
+        out.push(list.raw_encoding as u8);
+        out.push(0);
+        out.extend_from_slice(&list.rotation_seed.to_le_bytes());
+        out.extend_from_slice(&count_u32.to_le_bytes());
 
-    write_f32_slice(&list.centroid, &mut out);
-    for &id in &list.record_ids {
-        out.extend_from_slice(&id.to_le_bytes());
-    }
-    for &ver in &list.record_versions {
-        out.extend_from_slice(&ver.to_le_bytes());
-    }
-    for &pk in &list.pk_hashes {
-        out.extend_from_slice(&pk.to_le_bytes());
-    }
-    for block in &list.packed_fastscan {
-        block.write_bytes_to(&mut out);
-    }
-    out.extend_from_slice(&list.rabitq4_metas);
-    out.extend_from_slice(&list.std_codes);
-    out.extend_from_slice(&list.std_metas);
-    out.extend_from_slice(&list.raw_vecs);
-
-    append_blake3_trailer(&mut out);
-    Ok(out)
+        write_f32_slice(&list.centroid, out);
+        for &id in &list.record_ids {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        for &ver in &list.record_versions {
+            out.extend_from_slice(&ver.to_le_bytes());
+        }
+        for &pk in &list.pk_hashes {
+            out.extend_from_slice(&pk.to_le_bytes());
+        }
+        for block in &list.packed_fastscan {
+            block.write_bytes_to(out);
+        }
+        out.extend_from_slice(&list.rabitq4_metas);
+        out.extend_from_slice(&list.std_codes);
+        out.extend_from_slice(&list.std_metas);
+        out.extend_from_slice(&list.raw_vecs);
+        Ok(())
+    })
 }
 
 pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
-    let payload = verify_magic_and_trailer(bytes, &POSTING_MAGIC, POSTING_HEADER_LEN)?;
-    let mut cur = ByteCursor::new(payload);
+    let body = verify_blake3_frame(
+        bytes,
+        &POSTING_MAGIC,
+        POSTING_HEADER_LEN - POSTING_MAGIC.len(),
+    )?;
+    let mut cur = ByteCursor::new(body);
 
-    cur.skip(8)?; // magic already checked
     let version = cur.read_u32()?;
     if version != FORMAT_VERSION {
         return Err(Error::Corruption(format!(
@@ -448,33 +447,6 @@ fn expected_code_section_sizes(
     }
 }
 
-fn verify_magic_and_trailer<'a>(
-    bytes: &'a [u8],
-    expected_magic: &[u8; 8],
-    min_header_len: usize,
-) -> Result<&'a [u8]> {
-    if bytes.len() < min_header_len + BLAKE3_LEN {
-        return Err(Error::Corruption("truncated SPFresh payload".into()));
-    }
-    if &bytes[0..8] != expected_magic {
-        return Err(Error::Corruption("invalid SPFresh magic header".into()));
-    }
-    let split = bytes.len() - BLAKE3_LEN;
-    let (payload, trailer) = bytes.split_at(split);
-    let actual = blake3::hash(payload);
-    if actual.as_bytes() != trailer {
-        return Err(Error::Corruption(
-            "SPFresh BLAKE3 integrity check failed".into(),
-        ));
-    }
-    Ok(payload)
-}
-
-fn append_blake3_trailer(out: &mut Vec<u8>) {
-    let hash = blake3::hash(out);
-    out.extend_from_slice(hash.as_bytes());
-}
-
 fn write_f32_slice(src: &[f32], out: &mut Vec<u8>) {
     for &v in src {
         out.extend_from_slice(&v.to_le_bytes());
@@ -493,11 +465,6 @@ impl<'a> ByteCursor<'a> {
 
     fn remaining(&self) -> usize {
         self.data.len() - self.pos
-    }
-
-    fn skip(&mut self, len: usize) -> Result<()> {
-        let _ = self.read_bytes(len)?;
-        Ok(())
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {

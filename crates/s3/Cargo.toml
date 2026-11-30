@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-contracts = { path = "../contracts" }
+contracts = { path = "../contracts", features = ["async-admission"] }
 model = { path = "../model" }
 streaming = { path = "../streaming" }
 # The ordinary SigV4 PUT path relies on UploadStream verifying the literal body digest.

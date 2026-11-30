@@ -24,7 +24,6 @@ const SPARSE_BUCKET_MAGIC: &[u8; 6] = b"GJSB01";
 const COLD_SPARSE_MAGIC: &[u8; 6] = b"GJSCS1";
 const PAYLOAD_DOC_MAGIC: &[u8; 6] = b"GJPD01";
 const MV_DOC_MAGIC: &[u8; 6] = b"GJMV01";
-const BLAKE3_LEN: usize = 32;
 
 const TAG_KW: u8 = 1;
 const TAG_NUM: u8 = 2;
@@ -168,26 +167,12 @@ impl ColdSparseManifest {
         let json = serde_json::to_vec(self).map_err(|e| {
             Error::Corruption(format!("failed to serialize ColdSparseManifest: {e}"))
         })?;
-        let mut out = Vec::with_capacity(COLD_SPARSE_MAGIC.len() + json.len() + BLAKE3_LEN);
-        out.extend_from_slice(COLD_SPARSE_MAGIC);
-        out.extend_from_slice(&json);
-        let digest = blake3::hash(&out);
-        out.extend_from_slice(digest.as_bytes());
-        Ok(out)
+        Ok(model::binary::seal_blake3_frame(COLD_SPARSE_MAGIC, &json))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < COLD_SPARSE_MAGIC.len() + BLAKE3_LEN
-            || &bytes[..COLD_SPARSE_MAGIC.len()] != COLD_SPARSE_MAGIC
-        {
-            return Err(corrupt("invalid ColdSparseManifest magic header"));
-        }
-        let split = bytes.len() - BLAKE3_LEN;
-        let (payload, trailer) = bytes.split_at(split);
-        if blake3::hash(payload).as_bytes() != trailer {
-            return Err(corrupt("ColdSparseManifest BLAKE3 verification failed"));
-        }
-        serde_json::from_slice(&payload[COLD_SPARSE_MAGIC.len()..])
+        let body = model::binary::verify_blake3_frame(bytes, COLD_SPARSE_MAGIC, 0)?;
+        serde_json::from_slice(body)
             .map_err(|e| Error::Corruption(format!("failed to decode ColdSparseManifest: {e}")))
     }
 }
