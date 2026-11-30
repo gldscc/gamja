@@ -19,9 +19,10 @@ pub mod sts;
 pub mod user;
 pub mod webdav;
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
-use model::{Error, Result, RwLockExt};
+use model::{Error, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -169,8 +170,8 @@ impl Config {
 pub struct Authority {
     pub(crate) records: Arc<dyn StateStore>,
     pub(crate) config: Config,
-    pub(crate) rbac_runtime: std::sync::RwLock<Option<Arc<rbac::Policy>>>,
-    pub(crate) external_auth: std::sync::RwLock<Arc<ExternalAuthState>>,
+    pub(crate) rbac_runtime: ArcSwapOption<rbac::Policy>,
+    pub(crate) external_auth: ArcSwap<ExternalAuthState>,
     pub(crate) quarantine: Arc<quarantine::QuarantineSet>,
     pub(crate) master: Zeroizing<[u8; 32]>,
     pub(crate) requests: Arc<Semaphore>,
@@ -204,8 +205,8 @@ impl Authority {
         let this = Arc::new(Self {
             records,
             config,
-            rbac_runtime: std::sync::RwLock::new(initial_rbac),
-            external_auth: std::sync::RwLock::new(initial_external_auth),
+            rbac_runtime: ArcSwapOption::new(initial_rbac),
+            external_auth: ArcSwap::new(initial_external_auth),
             quarantine: Arc::new(quarantine::QuarantineSet::new()),
             master: Zeroizing::new(master),
             requests: Arc::new(Semaphore::new(8)),
@@ -225,7 +226,7 @@ impl Authority {
             .await?
         {
             let policy = Arc::new(rbac::Policy::new(settings)?);
-            *this.rbac_runtime.write_or_recover() = Some(policy);
+            this.rbac_runtime.store(Some(policy));
         }
         if let Some(password) = password {
             this.bootstrap_admin(password).await?;
@@ -307,7 +308,7 @@ impl Authority {
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
     pub(crate) fn active_rbac(&self) -> Option<Arc<rbac::Policy>> {
-        self.rbac_runtime.read_or_recover().clone()
+        self.rbac_runtime.load_full()
     }
 
     /// Quarantine a principal in the wait-free `ArcSwap` quarantine set.

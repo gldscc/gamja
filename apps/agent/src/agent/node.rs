@@ -9,18 +9,19 @@ use crate::{
     lifecycle::{ApprovalWorkers, OrphanGcTickReport, ReplicationCluster},
     table_runtime::TableRuntime,
 };
+use arc_swap::ArcSwapOption;
 use contracts::{
     agent::{MaintenanceKind, NodeState},
     controller::TreePosition,
     replication::{ErasureScheme, ReplicaId, SegmentId, StripeManifest},
 };
-use model::{Error, MutexExt, Result, RwLockExt};
+use model::{Error, MutexExt, Result};
 use pool::{
     BitRotScrubber, DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, ScrubReport,
 };
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use transport::{BootstrapHandle, MetricsServerHandle, ServerHandle, TaskSupervisor};
@@ -38,7 +39,8 @@ pub(super) struct AgentIdentity {
 pub(super) struct DataPlaneHandles {
     pub(super) pool: Option<Arc<pool::approval::Owner>>,
     pub(super) microstore_config: MicroStoreConfig,
-    pub(super) microstore: RwLock<Option<Arc<MicroStoreRouter>>>,
+    pub(super) microstore: ArcSwapOption<MicroStoreRouter>,
+    pub(super) microstore_init: Mutex<()>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_handle: Option<BlockHandle>,
@@ -302,18 +304,26 @@ impl AgentNode {
     }
 
     pub fn microstore_router(&self) -> Option<Arc<MicroStoreRouter>> {
-        self.data.microstore.read_or_recover().clone()
+        self.data.microstore.load_full()
     }
 
     pub fn microstore_shard_for_key(&self, key: &[u8]) -> Option<Arc<MicroStoreShard>> {
-        self.microstore_router().map(|r| r.shard_for_key(key))
+        self.data
+            .microstore
+            .load()
+            .as_ref()
+            .map(|r| r.shard_for_key(key))
     }
 
     pub fn microstore_shard_for_dataset(
         &self,
         id: model::DatasetId,
     ) -> Option<Arc<MicroStoreShard>> {
-        self.microstore_router().map(|r| r.shard_for_dataset(id))
+        self.data
+            .microstore
+            .load()
+            .as_ref()
+            .map(|r| r.shard_for_dataset(id))
     }
 
     /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.
@@ -321,8 +331,8 @@ impl AgentNode {
         if let Some(router) = self.microstore_router() {
             return router.add_disk(disk);
         }
-        let mut guard = self.data.microstore.write_or_recover();
-        if let Some(router) = guard.as_ref() {
+        let _init = self.data.microstore_init.lock_or_recover();
+        if let Some(router) = self.microstore_router() {
             return router.add_disk(disk);
         }
         let router = Arc::new(MicroStoreRouter::open(
@@ -330,7 +340,7 @@ impl AgentNode {
             vec![disk],
         )?);
         let ids = router.shards().iter().map(|s| s.shard_id).collect();
-        *guard = Some(router);
+        self.data.microstore.store(Some(router));
         Ok(ids)
     }
 
@@ -420,7 +430,7 @@ impl AgentNode {
         drop(self.data.root_files.take());
         drop(self.data.catalog.take());
 
-        if let Some(router) = self.data.microstore.write_or_recover().take() {
+        if let Some(router) = self.data.microstore.swap(None) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             for shard in router.shards().iter() {
                 let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));

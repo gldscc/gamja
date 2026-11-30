@@ -19,10 +19,10 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId},
     routing::ShardId,
 };
-use model::{MutexExt, Result};
+use model::{MutexExt, Result, RwLockExt};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
     time::Instant,
 };
 use transport::{
@@ -313,8 +313,8 @@ fn build_state_services(
     let shield_state: Arc<dyn StateStore> = Arc::new(ShieldStateHandler::new(shield.clone()));
 
     let state_owner = storage.owner.clone();
-    let state_cache: Arc<Mutex<BTreeMap<String, Arc<dyn StateStore>>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
+    let state_cache: Arc<RwLock<BTreeMap<String, Arc<dyn StateStore>>>> =
+        Arc::new(RwLock::new(BTreeMap::new()));
     StateServices::new().with_resolver(Arc::new(move |ns: &str| {
         if ns == crate::table_runtime::BRANCH_TABLE_STATE_NS {
             return Ok(branch_table_state.clone());
@@ -325,15 +325,122 @@ fn build_state_services(
         if ns == SHIELD_STATE_NS {
             return Ok(shield_state.clone());
         }
-        let mut cache = state_cache.lock_or_recover();
-        if let Some(existing) = cache.get(ns) {
-            return Ok(existing.clone());
-        }
-        let opened = state_owner.protocol_records(ns)?;
-        if cache.len() >= MAX_CACHED_STATE_NAMESPACES {
-            cache.clear();
-        }
-        cache.insert(ns.to_owned(), opened.clone());
-        Ok(opened)
+        resolve_cached_namespace(&state_cache, ns, |name| state_owner.protocol_records(name))
     }))
+}
+
+fn resolve_cached_namespace(
+    state_cache: &RwLock<BTreeMap<String, Arc<dyn StateStore>>>,
+    ns: &str,
+    open: impl FnOnce(&str) -> Result<Arc<dyn StateStore>>,
+) -> Result<Arc<dyn StateStore>> {
+    let cached = state_cache.read_or_recover().get(ns).cloned();
+    if let Some(existing) = cached {
+        return Ok(existing);
+    }
+    let mut cache = state_cache.write_or_recover();
+    if let Some(existing) = cache.get(ns) {
+        return Ok(existing.clone());
+    }
+    let opened = open(ns)?;
+    if cache.len() >= MAX_CACHED_STATE_NAMESPACES {
+        cache.clear();
+    }
+    cache.insert(ns.to_owned(), opened.clone());
+    Ok(opened)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{StateMutation, StatePage, StateValue, state::RecordVisit};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DummyStateStore {
+        ns: String,
+    }
+
+    impl StateStore for DummyStateStore {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            if key == "__ns" {
+                Ok(Some(StateValue::from(self.ns.as_bytes().to_vec())))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        fn remove(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn state_cache_rwlock_concurrent_reads_writes_and_eviction() -> Result<()> {
+        let state_cache: Arc<RwLock<BTreeMap<String, Arc<dyn StateStore>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+        let open_calls = Arc::new(AtomicUsize::new(0));
+
+        for idx in 0..8 {
+            let ns = format!("ns-{idx}");
+            let store = resolve_cached_namespace(&state_cache, &ns, |name| {
+                open_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Arc::new(DummyStateStore {
+                    ns: name.to_owned(),
+                }))
+            })?;
+            assert!(store.load("__ns")?.is_some());
+        }
+        assert_eq!(open_calls.load(Ordering::Relaxed), 8);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for iter in 0..200 {
+                        let ns = format!("ns-{}", iter % 16);
+                        if let Ok(store) = resolve_cached_namespace(&state_cache, &ns, |name| {
+                            open_calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(Arc::new(DummyStateStore {
+                                ns: name.to_owned(),
+                            }))
+                        }) && let Ok(Some(val)) = store.load("__ns")
+                        {
+                            assert_eq!(&val[..], ns.as_bytes());
+                        }
+                    }
+                });
+            }
+        });
+
+        assert!(open_calls.load(Ordering::Relaxed) <= 16);
+
+        for idx in 0..(MAX_CACHED_STATE_NAMESPACES + 10) {
+            let ns = format!("evict-{idx}");
+            let _ = resolve_cached_namespace(&state_cache, &ns, |name| {
+                Ok(Arc::new(DummyStateStore {
+                    ns: name.to_owned(),
+                }))
+            })?;
+        }
+        assert!(state_cache.read_or_recover().len() <= MAX_CACHED_STATE_NAMESPACES);
+        Ok(())
+    }
 }

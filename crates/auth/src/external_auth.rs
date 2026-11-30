@@ -8,7 +8,7 @@ use crate::{
     scim::ScimConfig,
 };
 use contracts::ops::OidcDiscoveryTestResp;
-use model::{Error, Result, RwLockExt};
+use model::{Error, Result};
 use std::sync::Arc;
 
 /// Snapshot of live external authentication providers held by [`Authority`].
@@ -46,14 +46,14 @@ impl ExternalAuthState {
 impl Authority {
     /// Return a wait-free clone of the current external auth configuration.
     pub fn active_external_auth(&self) -> Arc<ExternalAuthState> {
-        self.external_auth.read_or_recover().clone()
+        self.external_auth.load_full()
     }
 
     /// Validate and atomically swap live OIDC/SAML/SCIM configuration without restarting.
     pub async fn reload_external_auth(&self, next: ExternalAuthState) -> Result<()> {
         next.validate(self.config.allow_insecure_loopback)?;
         self.oidc_client.clear_caches().await;
-        *self.external_auth.write_or_recover() = Arc::new(next);
+        self.external_auth.store(Arc::new(next));
         Ok(())
     }
 
@@ -207,5 +207,145 @@ pub(crate) fn matches_admin_claim(
             .claims
             .get(other)
             .is_some_and(|vals| vals.iter().any(|v| v == expected)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, rbac};
+    use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
+    use model::{ChunkId, MutexExt};
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    #[derive(Default)]
+    struct MemoryStore(Mutex<BTreeMap<String, Vec<u8>>>);
+
+    impl StateStore for MemoryStore {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            Ok(self.0.lock_or_recover().get(key).cloned().map(Into::into))
+        }
+
+        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
+            self.0.lock_or_recover().insert(key.into(), value.into());
+            Ok(())
+        }
+
+        fn remove(&self, key: &str) -> Result<()> {
+            self.0.lock_or_recover().remove(key);
+            Ok(())
+        }
+
+        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+            let data = self.0.lock_or_recover();
+            let mut keys: Vec<_> = data
+                .keys()
+                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+                .take(limit + 1)
+                .cloned()
+                .collect();
+            let next_cursor = if keys.len() > limit {
+                keys.pop();
+                keys.last().cloned()
+            } else {
+                None
+            };
+            Ok(StatePage { keys, next_cursor })
+        }
+
+        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+            let mut data = self.0.lock_or_recover();
+            for change in changes {
+                let current = data.get(&change.key);
+                let ok = match change.condition {
+                    StateCondition::Any => true,
+                    StateCondition::Missing => current.is_none(),
+                    StateCondition::Revision(rev) => {
+                        current.is_some_and(|val| ChunkId::from_bytes(val) == rev)
+                    }
+                };
+                if !ok {
+                    return Err(Error::Conflict("CAS".into()));
+                }
+            }
+            for change in changes {
+                match &change.value {
+                    Some(v) => {
+                        data.insert(change.key.clone(), v.clone());
+                    }
+                    None => {
+                        data.remove(&change.key);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn waitfree_external_auth_and_rbac_concurrent_swap_consistency() -> Result<()> {
+        let mut cfg = Config::new("http://127.0.0.1:39001")?;
+        cfg.allow_insecure_loopback = true;
+        let authority = Authority::new(Arc::new(MemoryStore::default()), cfg).await?;
+        assert!(authority.active_rbac().is_none());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let auth_ref = authority.clone();
+        let stop_ref = stop.clone();
+
+        let readers = std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let mut seen_ext = 0usize;
+                        let mut seen_rbac = 0usize;
+                        while !stop_ref.load(Ordering::Acquire) {
+                            let ext = auth_ref.active_external_auth();
+                            if let Some((claim, val)) = &ext.admin_claim {
+                                assert_eq!(claim, "role");
+                                assert!(val.starts_with("gen-"));
+                                seen_ext += 1;
+                            }
+                            if let Some(policy) = auth_ref.active_rbac() {
+                                assert!(!policy.revision().is_empty());
+                                seen_rbac += 1;
+                            }
+                        }
+                        assert!(seen_ext > 0 || seen_rbac > 0);
+                    });
+                }
+            });
+        });
+
+        for rev in 0..16 {
+            let policy = Arc::new(rbac::Policy::new(rbac::Settings {
+                scopes: vec!["groups".into()],
+                default_role: Some(format!("role:reader-{rev}")),
+                policy_csv: format!("p, role:reader-{rev}, objects, get, data/team/*, allow"),
+            })?);
+            authority.rbac_runtime.store(Some(policy));
+            authority
+                .reload_external_auth(ExternalAuthState {
+                    scim: crate::scim::ScimConfig::new(),
+                    admin_claim: Some(("role".into(), format!("gen-{rev}"))),
+                    ..ExternalAuthState::default()
+                })
+                .await?;
+        }
+        stop.store(true, Ordering::Release);
+        let _ = readers.join();
+
+        assert_eq!(
+            authority.active_external_auth().admin_claim,
+            Some(("role".to_owned(), "gen-15".to_owned()))
+        );
+        assert!(authority.active_rbac().is_some());
+        Ok(())
     }
 }

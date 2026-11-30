@@ -3,6 +3,7 @@ use crate::{
     agent::ActiveMaintenanceTracker,
     config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole, encode_hex},
 };
+use arc_swap::ArcSwapOption;
 use contracts::{
     agent::MaintenanceKind,
     replication::{
@@ -66,7 +67,7 @@ pub struct ReplicationCluster {
     pub(super) tls: RwLock<Option<PeerTls>>,
     pub(super) bearer: Option<Zeroizing<String>>,
     pub(super) heartbeat_wake: ShutdownSignal,
-    pub(super) maintenance: RwLock<Option<Arc<ActiveMaintenanceTracker>>>,
+    pub(super) maintenance: ArcSwapOption<ActiveMaintenanceTracker>,
     pub(super) promote_lock: Mutex<()>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) auto_seal_lock: Mutex<()>,
@@ -256,7 +257,7 @@ impl ReplicationCluster {
             tls: RwLock::new(peer_tls),
             bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
             heartbeat_wake,
-            maintenance: RwLock::new(None),
+            maintenance: ArcSwapOption::empty(),
             promote_lock: Mutex::new(()),
             reconcile_lock: Mutex::new(()),
             auto_seal_lock: Mutex::new(()),
@@ -286,19 +287,14 @@ impl ReplicationCluster {
     }
 
     pub fn set_maintenance_tracker(&self, tracker: Arc<ActiveMaintenanceTracker>) {
-        if let Ok(mut guard) = self.maintenance.write() {
-            *guard = Some(tracker);
-        }
+        self.maintenance.store(Some(tracker));
     }
 
     pub(super) fn enter_maintenance(
         &self,
         kind: MaintenanceKind,
     ) -> Option<crate::agent::MaintenanceGuard> {
-        self.maintenance
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(|m| m.enter(kind)))
+        self.maintenance.load().as_ref().map(|m| m.enter(kind))
     }
 
     pub fn runtime(&self) -> &Arc<Runtime> {
@@ -533,5 +529,47 @@ impl ReplicationCluster {
         }
         self.runtime.require_healthy()?;
         Ok(coord)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_arcswap_runtime_swap_and_concurrent_enter() {
+        let slot: ArcSwapOption<ActiveMaintenanceTracker> = ArcSwapOption::empty();
+        assert!(slot.load().is_none());
+
+        let t1 = ActiveMaintenanceTracker::new();
+        let t2 = ActiveMaintenanceTracker::new();
+        slot.store(Some(t1.clone()));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        let guard = slot
+                            .load()
+                            .as_ref()
+                            .map(|m| m.enter(MaintenanceKind::Scrub));
+                        drop(guard);
+                    }
+                });
+            }
+            slot.store(Some(t2.clone()));
+        });
+
+        let g2 = slot
+            .load()
+            .as_ref()
+            .map(|m| m.enter(MaintenanceKind::Scrub));
+        assert!(g2.is_some());
+        assert!(t2.is_active(MaintenanceKind::Scrub));
+        drop(g2);
+        assert!(!t2.is_active(MaintenanceKind::Scrub));
+
+        assert!(slot.swap(None).is_some());
+        assert!(slot.load().is_none());
     }
 }
