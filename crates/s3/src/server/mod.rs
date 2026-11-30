@@ -12,7 +12,7 @@ use std::{
 
 use contracts::{ObjectService, StateStore};
 use model::{
-    DatasetId, Error, Result,
+    CachePadded, DatasetId, Error, Result,
     io::{
         Class,
         trace::{Operation, Stage, Trace, with_trace},
@@ -140,7 +140,7 @@ pub(crate) struct State {
     pub read_workers: Arc<Semaphore>,
     md5_queue: md5_batch::Queue,
     pub closing: std::sync::atomic::AtomicBool,
-    pub upload_locks: Vec<Arc<Mutex<()>>>,
+    pub upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
     pub create_lock: Arc<Mutex<()>>,
     pub native_cursors: std::sync::Mutex<(Option<String>, Option<String>, Option<String>)>,
     pub _workspace_lock: std::fs::File,
@@ -289,7 +289,9 @@ impl Gateway {
                 read_workers,
                 md5_queue: md5_batch::Queue::default(),
                 closing: std::sync::atomic::AtomicBool::new(false),
-                upload_locks: (0..64).map(|_| Arc::new(Mutex::new(()))).collect(),
+                upload_locks: (0..64)
+                    .map(|_| Arc::new(Mutex::new(CachePadded::new(()))))
+                    .collect(),
                 create_lock: Arc::new(Mutex::new(())),
                 native_cursors: std::sync::Mutex::new((None, None, None)),
                 _workspace_lock: lock,
@@ -584,4 +586,15 @@ fn timeout_response() -> http::Response<Body> {
         http::StatusCode::REQUEST_TIMEOUT,
         "<Error><Code>RequestTimeout</Code></Error>",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_locks_are_cache_line_padded() {
+        assert!(std::mem::align_of::<Mutex<CachePadded<()>>>() >= model::CACHE_LINE_ALIGN);
+        assert!(std::mem::size_of::<Mutex<CachePadded<()>>>() >= model::CACHE_LINE_ALIGN);
+    }
 }

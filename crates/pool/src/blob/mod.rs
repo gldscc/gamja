@@ -17,7 +17,7 @@ mod stats;
 pub use atomic::EncodedBlob;
 pub use format::{Locator, ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
-use model::{DatasetId, Error, OperationId, Result};
+use model::{CachePadded, DatasetId, Error, OperationId, Result};
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};
 pub use stage::Cleanup;
 pub use stats::{NativeBlobStats, StageInfo, StagePage, StagePageData};
@@ -45,7 +45,7 @@ pub(crate) struct Inner {
     pub store: Arc<Store>,
     active: AtomicUsize,
     journal_reuses: AtomicUsize,
-    stripes: [Mutex<()>; 64],
+    stripes: [CachePadded<Mutex<()>>; 64],
 }
 pub(crate) struct Active {
     inner: Arc<Inner>,
@@ -98,7 +98,7 @@ impl NativeBlob {
                 store,
                 active: AtomicUsize::new(0),
                 journal_reuses: AtomicUsize::new(0),
-                stripes: std::array::from_fn(|_| Mutex::new(())),
+                stripes: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
             }),
         })
     }
@@ -134,5 +134,19 @@ impl NativeBlob {
         self.inner.stripes[index]
             .try_lock()
             .map_err(|_| Error::ResourceExhausted("native Blob operation stripe is busy".into()))
+    }
+}
+
+#[cfg(test)]
+mod stripe_padding_tests {
+    use super::*;
+
+    #[test]
+    fn native_blob_stripes_are_cache_line_padded() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<Mutex<()>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= model::CACHE_LINE_ALIGN);
     }
 }

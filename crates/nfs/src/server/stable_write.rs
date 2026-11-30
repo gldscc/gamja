@@ -2,7 +2,10 @@
 use super::{Shared, operations, pair, state_io::Pin};
 use crate::{filesystem::routing::INODE_BITS, state::State};
 use bytes::Bytes;
-use model::io::trace::{Stage, Trace};
+use model::{
+    CachePadded,
+    io::trace::{Stage, Trace},
+};
 use std::{
     io,
     net::IpAddr,
@@ -11,11 +14,11 @@ use std::{
 
 const INODE_LOCKS: usize = 64;
 
-pub(super) struct Inodes([Mutex<()>; INODE_LOCKS]);
+pub(super) struct Inodes([CachePadded<Mutex<()>>; INODE_LOCKS]);
 
 impl Default for Inodes {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| Mutex::new(())))
+        Self(std::array::from_fn(|_| CachePadded::new(Mutex::new(()))))
     }
 }
 
@@ -116,4 +119,18 @@ pub(super) fn try_execute(
     };
     execute.remember(peer, [(digest, response.clone())])?;
     Ok(Some(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_write_inodes_are_cache_line_padded() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<Mutex<()>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= model::CACHE_LINE_ALIGN);
+    }
 }

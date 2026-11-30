@@ -120,13 +120,15 @@ impl Store {
                 if slot.seq.load(Ordering::Acquire) != seq {
                     return Err(pin_expired());
                 }
-                let overlay_before = self.inner.delta_overlay.snapshot();
+                let overlay_before = self.inner.delta_overlay.load();
                 let published = self.inner.published.load();
                 let view = published
                     .as_ref()
                     .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
-                let overlay_after = self.inner.delta_overlay.snapshot();
-                if !Arc::ptr_eq(&overlay_before, &overlay_after) {
+                let overlay_after = self.inner.delta_overlay.load();
+                let overlay_changed = !Arc::ptr_eq(&overlay_before, &overlay_after);
+                drop(overlay_after);
+                if overlay_changed {
                     continue;
                 }
                 let generation = view.reader.generation();
@@ -146,7 +148,11 @@ impl Store {
                     .as_ref()
                     .is_some_and(|recheck| Arc::ptr_eq(view, recheck))
                 {
-                    break Some((view.reader.clone(), view.filter.clone(), overlay_before));
+                    break Some((
+                        view.reader.clone(),
+                        view.filter.clone(),
+                        Arc::clone(&overlay_before),
+                    ));
                 }
             };
             if let Some((reader, filter, overlay)) = admitted {
@@ -165,19 +171,26 @@ impl Store {
         let shard_idx = current_view_shard();
         let mut shard = self.inner.read_views.lock_shard(shard_idx);
         let (reader, filter, overlay) = loop {
-            let overlay_before = self.inner.delta_overlay.snapshot();
+            let overlay_before = self.inner.delta_overlay.load();
             let published = self.inner.published.load();
             let view = published
                 .as_ref()
                 .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
-            let overlay_after = self.inner.delta_overlay.snapshot();
-            if Arc::ptr_eq(&overlay_before, &overlay_after) {
-                break (view.reader.clone(), view.filter.clone(), overlay_before);
+            let overlay_after = self.inner.delta_overlay.load();
+            let overlay_matches = Arc::ptr_eq(&overlay_before, &overlay_after);
+            drop(overlay_after);
+            if overlay_matches {
+                if overlay_before.is_empty() && skip_if_generation == Some(view.reader.generation())
+                {
+                    return Ok(None);
+                }
+                break (
+                    view.reader.clone(),
+                    view.filter.clone(),
+                    Arc::clone(&overlay_before),
+                );
             }
         };
-        if overlay.is_empty() && skip_if_generation == Some(reader.generation()) {
-            return Ok(None);
-        }
         let overflow_pin = shard.insert(shard_idx, reader.generation(), Instant::now());
         guard.disarm();
         drop(shard);

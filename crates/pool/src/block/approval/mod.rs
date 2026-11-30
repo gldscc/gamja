@@ -222,7 +222,7 @@ impl Mutation {
 /// A bounded read overlay keyed by physical proof slot. The journal cannot
 /// reuse a slot until the old decision is present in the checkpoint tree.
 pub struct View {
-    entries: SlotWindow<Published>,
+    entries: SlotWindow<Arc<Published>>,
     store: Arc<Store>,
 }
 
@@ -280,11 +280,11 @@ impl View {
         self.entries.insert(
             &payload,
             record,
-            Published {
+            Arc::new(Published {
                 incarnation: payload.incarnation(),
                 sequence: record.sequence(),
                 entry,
-            },
+            }),
         )
     }
 

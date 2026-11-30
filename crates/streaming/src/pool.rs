@@ -1,25 +1,48 @@
 use crate::Config;
 use bytes::Bytes;
-use model::{Error, LockExt, MutexExt, Result};
+use model::{CachePadded, Error, LockExt, MutexExt, Result};
 use std::{
     io,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
+    },
 };
 
+const POOL_SHARDS: usize = 16;
+const POOL_SHARD_MASK: usize = POOL_SHARDS - 1;
+
+static NEXT_POOL_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static POOL_SHARD: usize = NEXT_POOL_SHARD.fetch_add(1, Ordering::Relaxed) & POOL_SHARD_MASK;
+}
+
+#[inline]
+fn current_shard() -> usize {
+    POOL_SHARD.try_with(|&idx| idx).unwrap_or(0)
+}
+
+type FreeShard = CachePadded<Mutex<Vec<Option<Vec<u8>>>>>;
+
+struct LifetimeState {
+    producer_done: bool,
+    lifetime: Option<Box<dyn Send>>,
+}
+
 pub(crate) struct Pool {
-    state: Mutex<State>,
+    free_shards: [FreeShard; POOL_SHARDS],
+    free_mask: CachePadded<AtomicU16>,
+    closed: CachePadded<AtomicBool>,
+    outstanding: CachePadded<AtomicUsize>,
+    waiters: CachePadded<AtomicUsize>,
+    wait_lock: CachePadded<Mutex<()>>,
     available: Condvar,
+    lifetime: CachePadded<Mutex<LifetimeState>>,
     buffer_bytes: usize,
     count: usize,
     // The lease must be Sync behind this mutex, although its owner need only be Send.
     _reservation: Mutex<Option<Box<dyn Send>>>,
-}
-struct State {
-    free: Vec<Option<Vec<u8>>>,
-    closed: bool,
-    outstanding: usize,
-    producer_done: bool,
-    lifetime: Option<Box<dyn Send>>,
 }
 pub(crate) struct Buffer {
     pub(crate) data: Option<Vec<u8>>,
@@ -38,35 +61,42 @@ impl Pool {
         reservation: Option<Box<dyn Send>>,
         payload: bool,
     ) -> Result<Arc<Self>> {
-        let mut free = Vec::with_capacity(config.buffer_count);
-        for _ in 0..config.buffer_count {
-            if !payload {
-                free.push(None);
-                continue;
-            }
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(config.buffer_bytes)
-                .map_err(|_| Error::ResourceExhausted("stream buffer allocation failed".into()))?;
-            bytes.resize(config.buffer_bytes, 0);
-            free.push(Some(bytes));
+        let mut buckets: [Vec<Option<Vec<u8>>>; POOL_SHARDS] = std::array::from_fn(|_| Vec::new());
+        let mut initial_mask = 0u16;
+        for idx in 0..config.buffer_count {
+            let slot = if !payload {
+                None
+            } else {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(config.buffer_bytes).map_err(|_| {
+                    Error::ResourceExhausted("stream buffer allocation failed".into())
+                })?;
+                bytes.resize(config.buffer_bytes, 0);
+                Some(bytes)
+            };
+            let shard_idx = idx & POOL_SHARD_MASK;
+            buckets[shard_idx].push(slot);
+            initial_mask |= 1u16 << shard_idx;
         }
         Ok(Arc::new(Self {
-            state: Mutex::new(State {
-                free,
-                closed: false,
-                outstanding: 0,
+            free_shards: buckets.map(|bucket| CachePadded::new(Mutex::new(bucket))),
+            free_mask: CachePadded::new(AtomicU16::new(initial_mask)),
+            closed: CachePadded::new(AtomicBool::new(false)),
+            outstanding: CachePadded::new(AtomicUsize::new(0)),
+            waiters: CachePadded::new(AtomicUsize::new(0)),
+            wait_lock: CachePadded::new(Mutex::new(())),
+            available: Condvar::new(),
+            lifetime: CachePadded::new(Mutex::new(LifetimeState {
                 producer_done: false,
                 lifetime: None,
-            }),
-            available: Condvar::new(),
+            })),
             buffer_bytes: config.buffer_bytes,
             count: config.buffer_count,
             _reservation: Mutex::new(reservation),
         }))
     }
     pub fn retain(&self, lease: Box<dyn Send>) -> Result<()> {
-        let mut state = self.state.lock_or_recover();
+        let mut state = self.lifetime.lock_or_recover();
         if state.lifetime.is_some() || state.producer_done {
             return Err(Error::InvalidArgument(
                 "stream lifetime already attached or finished",
@@ -77,11 +107,15 @@ impl Pool {
     }
     pub fn producer_done(&self) {
         let lease = {
-            let mut state = self.state.lock_or_recover();
+            let mut state = self.lifetime.lock_or_recover();
             state.producer_done = true;
-            state.completed_lifetime()
+            if self.outstanding.load(Ordering::SeqCst) == 0 {
+                state.lifetime.take()
+            } else {
+                None
+            }
         };
-        // Semaphore wakeups/destructors never run while holding the credit-pool mutex.
+        // Semaphore wakeups/destructors never run while holding the lifetime mutex.
         drop(lease);
     }
     pub fn size(&self) -> usize {
@@ -90,31 +124,83 @@ impl Pool {
     pub fn count(&self) -> usize {
         self.count
     }
-    pub fn acquire(self: &Arc<Self>) -> io::Result<Buffer> {
-        let mut state = self.state.lock_or_recover();
+    fn pop_free(&self) -> Option<Option<Vec<u8>>> {
+        let start = current_shard();
         loop {
-            if state.closed {
+            let mask = self.free_mask.load(Ordering::Acquire);
+            if mask == 0 {
+                return None;
+            }
+            let offset = mask.rotate_right(start as u32).trailing_zeros() as usize;
+            let idx = (start + offset) & POOL_SHARD_MASK;
+            let mut shard = self.free_shards[idx].lock_or_recover();
+            if let Some(data) = shard.pop() {
+                if shard.is_empty() {
+                    self.free_mask.fetch_and(!(1u16 << idx), Ordering::AcqRel);
+                }
+                return Some(data);
+            }
+            self.free_mask.fetch_and(!(1u16 << idx), Ordering::AcqRel);
+        }
+    }
+    fn release_outstanding(&self) {
+        if self.outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let lease = {
+                let mut state = self.lifetime.lock_or_recover();
+                if state.producer_done && self.outstanding.load(Ordering::SeqCst) == 0 {
+                    state.lifetime.take()
+                } else {
+                    None
+                }
+            };
+            drop(lease);
+        }
+    }
+    pub fn acquire(self: &Arc<Self>) -> io::Result<Buffer> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "stream consumer closed",
                 ));
             }
-            if let Some(data) = state.free.pop() {
-                state.outstanding += 1;
+            if let Some(data) = self.pop_free() {
+                self.outstanding.fetch_add(1, Ordering::SeqCst);
+                if self.closed.load(Ordering::Acquire) {
+                    drop(data);
+                    self.release_outstanding();
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "stream consumer closed",
+                    ));
+                }
                 return Ok(Buffer {
                     data,
                     length: 0,
                     pool: self.clone(),
                 });
             }
-            state = self.available.wait(state).recover();
+            let mut wait_guard = self.wait_lock.lock_or_recover();
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            let should_wait =
+                !self.closed.load(Ordering::SeqCst) && self.free_mask.load(Ordering::SeqCst) == 0;
+            if should_wait {
+                wait_guard = self.available.wait(wait_guard).recover();
+            }
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
         }
     }
     pub fn close(&self) {
-        let mut state = self.state.lock_or_recover();
-        state.closed = true;
-        state.free.clear();
-        self.available.notify_all();
+        {
+            let _wait = self.wait_lock.lock_or_recover();
+            self.closed.store(true, Ordering::SeqCst);
+            self.available.notify_all();
+        }
+        for (idx, shard) in self.free_shards.iter().enumerate() {
+            let mut guard = shard.lock_or_recover();
+            guard.clear();
+            self.free_mask.fetch_and(!(1u16 << idx), Ordering::Release);
+        }
     }
 }
 impl Buffer {
@@ -158,27 +244,71 @@ impl AsRef<[u8]> for Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        let lease = {
-            let mut state = self.pool.state.lock_or_recover();
-            let data = self.data.take();
-            if !state.closed {
-                state.free.push(data);
-                self.pool.available.notify_one();
+        let data = self.data.take();
+        if !self.pool.closed.load(Ordering::Acquire) {
+            let idx = current_shard();
+            let mut shard = self.pool.free_shards[idx].lock_or_recover();
+            if !self.pool.closed.load(Ordering::Acquire) {
+                shard.push(data);
+                self.pool.free_mask.fetch_or(1u16 << idx, Ordering::SeqCst);
+                drop(shard);
+                if self.pool.waiters.load(Ordering::SeqCst) > 0 {
+                    let _wait = self.pool.wait_lock.lock_or_recover();
+                    self.pool.available.notify_one();
+                }
             } else {
+                drop(shard);
                 drop(data);
             }
-            state.outstanding -= 1;
-            state.completed_lifetime()
-        };
-        drop(lease);
+        } else {
+            drop(data);
+        }
+        self.pool.release_outstanding();
     }
 }
-impl State {
-    fn completed_lifetime(&mut self) -> Option<Box<dyn Send>> {
-        if self.producer_done && self.outstanding == 0 {
-            self.lifetime.take()
-        } else {
-            None
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn sharded_pool_recycles_across_threads_and_releases_completed_lifetime() {
+        assert_eq!(std::mem::align_of::<FreeShard>(), model::CACHE_LINE_ALIGN);
+        let cfg = Config {
+            buffer_bytes: 4096,
+            buffer_count: 4,
+        };
+        let pool = Pool::new(cfg, None).unwrap();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct Flag(Arc<AtomicUsize>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
         }
+        pool.retain(Box::new(Flag(dropped.clone()))).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p_prod = Arc::clone(&pool);
+        let producer = thread::spawn(move || {
+            for i in 0..24 {
+                let buf = p_prod.acquire().unwrap();
+                let bytes = buf.copy(&[i as u8; 64]).unwrap();
+                tx.send(bytes).unwrap();
+            }
+            p_prod.producer_done();
+        });
+        let p_cons = Arc::clone(&pool);
+        let consumer = thread::spawn(move || {
+            for bytes in rx {
+                assert_eq!(bytes.len(), 64);
+                drop(bytes);
+            }
+            drop(p_cons);
+        });
+        producer.join().unwrap();
+        consumer.join().unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 }

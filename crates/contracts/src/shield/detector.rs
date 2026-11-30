@@ -2,9 +2,10 @@
 //! Zero-ms lock-free ransomware burst detector consuming existing FastCDC/Zstd ratios.
 
 use super::types::{RansomwareAlertPayload, ShieldPolicy};
-use model::{Error, Result, RwLockExt};
+use arc_swap::ArcSwap;
+use model::{Error, MutexExt, Result};
 use std::sync::{
-    RwLock,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -89,7 +90,8 @@ impl AtomicSlot {
 /// with zero heap allocations and zero mutexes on the normal write path.
 pub struct ShieldDetector {
     slots: Box<[AtomicSlot; SLOT_TABLE_LEN]>,
-    policy: RwLock<ShieldPolicy>,
+    policy: ArcSwap<ShieldPolicy>,
+    policy_lock: Mutex<()>,
     enabled: AtomicBool,
     has_exemptions: AtomicBool,
     ratio_floor_ppm: AtomicU64,
@@ -165,7 +167,8 @@ impl ShieldDetector {
             min_burst_bytes: AtomicU64::new(policy.min_burst_bytes),
             window_secs: AtomicU64::new(policy.window_secs),
             window_ms: AtomicU64::new(window_ms),
-            policy: RwLock::new(policy),
+            policy: ArcSwap::from_pointee(policy),
+            policy_lock: Mutex::new(()),
             pre_infection_generation: AtomicU64::new(0),
             suspected_alerts_total: AtomicU64::new(0),
         }
@@ -178,12 +181,13 @@ impl ShieldDetector {
 
     /// Snapshot the current [`ShieldPolicy`].
     pub fn policy(&self) -> ShieldPolicy {
-        self.policy.read_or_recover().clone()
+        self.policy.load().as_ref().clone()
     }
 
     /// Atomically update the active [`ShieldPolicy`].
     pub fn update_policy(&self, policy: ShieldPolicy) -> Result<()> {
         policy.validate()?;
+        let _guard = self.policy_lock.lock_or_recover();
         let floor_ppm = ratio_to_ppm(policy.compression_ratio_floor);
         let window_ms = policy.window_secs.saturating_mul(1000).max(1);
         let has_exemptions =
@@ -197,19 +201,20 @@ impl ShieldDetector {
         self.window_secs
             .store(policy.window_secs, Ordering::Release);
         self.window_ms.store(window_ms, Ordering::Release);
-        *self.policy.write_or_recover() = policy;
+        self.policy.store(Arc::new(policy));
         self.has_exemptions.store(has_exemptions, Ordering::Release);
         Ok(())
     }
 
     /// Returns `true` when `principal` or `bucket` matches an explicit policy exemption.
     ///
-    /// Uses an atomic fast-path (`has_exemptions`) so unconfigured policies pay zero lock overhead.
+    /// Uses an atomic fast-path (`has_exemptions`) and wait-free `ArcSwap::load()` borrow so
+    /// unconfigured policies and steady-state checks pay zero lock overhead.
     pub fn is_exempt(&self, principal: &str, bucket: &str) -> bool {
         if !self.has_exemptions.load(Ordering::Acquire) {
             return false;
         }
-        self.policy.read_or_recover().is_exempt(principal, bucket)
+        self.policy.load().is_exempt(principal, bucket)
     }
 
     /// Update the latest known clean pre-infection store generation.
@@ -588,4 +593,56 @@ fn hash_principal_bucket(principal: &str, bucket: &str) -> u64 {
     h = h.wrapping_mul(0x94d049bb133111eb);
     h ^= h >> 31;
     if h == 0 { 1 } else { h }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Barrier, thread};
+
+    #[test]
+    fn concurrent_policy_updates_and_waitfree_exempt_reads_stay_consistent() {
+        let initial = ShieldPolicy {
+            exempt_principals: vec!["svc:initial".into()],
+            ..Default::default()
+        };
+        let detector = Arc::new(ShieldDetector::new(initial).unwrap());
+        let barrier = Barrier::new(5);
+
+        thread::scope(|scope| {
+            let writer_det = Arc::clone(&detector);
+            let b = &barrier;
+            scope.spawn(move || {
+                b.wait();
+                for step in 0..64u64 {
+                    let next = ShieldPolicy {
+                        enabled: step % 2 == 0,
+                        window_secs: 30 + (step % 10),
+                        exempt_principals: if step % 3 == 0 {
+                            vec!["svc:alpha".into()]
+                        } else {
+                            vec!["svc:beta".into()]
+                        },
+                        ..Default::default()
+                    };
+                    writer_det.update_policy(next).unwrap();
+                }
+            });
+
+            for _ in 0..4 {
+                let reader_det = Arc::clone(&detector);
+                let b = &barrier;
+                scope.spawn(move || {
+                    b.wait();
+                    for _ in 0..256 {
+                        let snap = reader_det.policy();
+                        assert!(snap.window_secs >= 30 && snap.window_secs < 40);
+                        let _ = reader_det.is_exempt("svc:alpha", "bkt");
+                        let _ = reader_det.is_exempt("svc:beta", "bkt");
+                        assert!(!reader_det.is_exempt("user:never", "bkt"));
+                    }
+                });
+            }
+        });
+    }
 }

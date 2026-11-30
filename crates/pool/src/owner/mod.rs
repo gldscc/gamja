@@ -1,10 +1,14 @@
 use crate::blob::NativeBlob;
 use metadata::MetadataStore;
-use model::{DatasetId, Error, Result, RwLockExt};
+use model::{CachePadded, DatasetId, Error, Result, RwLockExt};
 use std::{
+    borrow::Borrow,
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{
+        Arc, Mutex, RwLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use volume::{Limits, Store, device::Group};
@@ -31,6 +35,147 @@ pub(crate) fn checkpoint_batch_limit(store: &Store) -> usize {
         .max(1)
 }
 
+const REGISTRY_SHARDS: usize = 16;
+const REGISTRY_SHARD_MASK: usize = REGISTRY_SHARDS - 1;
+const MAX_REGISTERED_ENTRIES: usize = 128;
+
+#[inline]
+fn dataset_shard(dataset: DatasetId) -> usize {
+    ((dataset.0 as usize) ^ ((dataset.0 >> 16) as usize)) & REGISTRY_SHARD_MASK
+}
+
+#[inline]
+fn scope_shard(scope: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in scope.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & REGISTRY_SHARD_MASK
+}
+
+struct SlotReservation<'a> {
+    count: &'a AtomicUsize,
+    committed: bool,
+}
+
+impl SlotReservation<'_> {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SlotReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+type RegistryShard<K, V> = CachePadded<RwLock<BTreeMap<K, Weak<V>>>>;
+
+struct ShardedWeakRegistry<K, V> {
+    shards: [RegistryShard<K, V>; REGISTRY_SHARDS],
+    count: AtomicUsize,
+    limit: usize,
+}
+
+impl<K: Ord, V> ShardedWeakRegistry<K, V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
+            count: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    fn get_cached<Q>(&self, shard_idx: usize, key: &Q) -> Option<Arc<V>>
+    where
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
+    {
+        self.shards[shard_idx]
+            .read_or_recover()
+            .get(key)
+            .and_then(Weak::upgrade)
+    }
+
+    fn prune_shard(&self, shard: &mut BTreeMap<K, Weak<V>>) -> usize {
+        let before = shard.len();
+        shard.retain(|_, entry| entry.strong_count() != 0);
+        let pruned = before - shard.len();
+        if pruned > 0 {
+            self.count.fetch_sub(pruned, Ordering::AcqRel);
+        }
+        pruned
+    }
+
+    fn try_reserve_slot(&self) -> Option<SlotReservation<'_>> {
+        let mut current = self.count.load(Ordering::Acquire);
+        loop {
+            if current >= self.limit {
+                return None;
+            }
+            match self.count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(SlotReservation {
+                        count: &self.count,
+                        committed: false,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn sweep_dead_entries(&self) -> bool {
+        let mut pruned = 0usize;
+        for shard in &self.shards {
+            let mut guard = shard.write_or_recover();
+            pruned += self.prune_shard(&mut guard);
+        }
+        pruned > 0 || self.count.load(Ordering::Acquire) < self.limit
+    }
+
+    fn get_or_insert_with<Q>(
+        &self,
+        shard_idx: usize,
+        key: &Q,
+        to_owned: impl FnOnce(&Q) -> K,
+        limit_err: &'static str,
+        build: impl FnOnce() -> Result<Arc<V>>,
+    ) -> Result<Arc<V>>
+    where
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
+    {
+        let (mut shard, mut slot) = loop {
+            let mut shard = self.shards[shard_idx].write_or_recover();
+            if let Some(existing) = shard.get(key).and_then(Weak::upgrade) {
+                return Ok(existing);
+            }
+            self.prune_shard(&mut shard);
+            if let Some(slot) = self.try_reserve_slot() {
+                break (shard, slot);
+            }
+            drop(shard);
+            if !self.sweep_dead_entries() {
+                return Err(Error::ResourceExhausted(limit_err.into()));
+            }
+        };
+        let value = build()?;
+        shard.insert(to_owned(key), Arc::downgrade(&value));
+        slot.commit();
+        Ok(value)
+    }
+}
+
 /// One embedded owner. Every service role uses namespaces in this exact same raw COW root.
 pub struct Pool {
     pub(crate) store: Arc<Store>,
@@ -41,9 +186,9 @@ pub struct Pool {
     default_user_objects: Arc<dyn contracts::ObjectService>,
     zero_threshold_user_objects: Arc<dyn contracts::ObjectService>,
     protocol_service: Arc<dyn contracts::ObjectService>,
-    files: RwLock<BTreeMap<DatasetId, Weak<Files>>>,
+    files: ShardedWeakRegistry<DatasetId, Files>,
     files_approval: Mutex<Option<FilesApprovalFactory>>,
-    records: RwLock<BTreeMap<String, Weak<crate::protocol::Records>>>,
+    records: ShardedWeakRegistry<String, crate::protocol::Records>,
     explicit_approval_dir: Option<PathBuf>,
 }
 
@@ -237,9 +382,9 @@ impl Pool {
             default_user_objects,
             zero_threshold_user_objects,
             protocol_service,
-            files: RwLock::new(BTreeMap::new()),
+            files: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
             files_approval: Mutex::new(None),
-            records: RwLock::new(BTreeMap::new()),
+            records: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
             explicit_approval_dir,
         }
     }
@@ -369,30 +514,23 @@ impl Pool {
     }
 
     pub fn protocol_records(&self, scope: &str) -> Result<Arc<dyn contracts::StateStore>> {
-        if let Some(records) = self
-            .records
-            .read_or_recover()
-            .get(scope)
-            .and_then(Weak::upgrade)
-        {
+        let shard = scope_shard(scope);
+        if let Some(records) = self.records.get_cached(shard, scope) {
             return Ok(records);
         }
-        let mut registry = self.records.write_or_recover();
-        if let Some(records) = registry.get(scope).and_then(Weak::upgrade) {
-            return Ok(records);
-        }
-        registry.retain(|_, entry| entry.strong_count() != 0);
-        if registry.len() >= 128 {
-            return Err(Error::ResourceExhausted(
-                "protocol scope limit reached".into(),
-            ));
-        }
-        let records = Arc::new(crate::protocol::Records::new(
-            Arc::clone(&self.store),
-            self.protocol_objects(&format!("records-{scope}"))?,
+        let records = self.records.get_or_insert_with(
+            shard,
             scope,
-        )?);
-        registry.insert(scope.to_owned(), Arc::downgrade(&records));
+            str::to_owned,
+            "protocol scope limit reached",
+            || {
+                Ok(Arc::new(crate::protocol::Records::new(
+                    Arc::clone(&self.store),
+                    self.protocol_objects(&format!("records-{scope}"))?,
+                    scope,
+                )?))
+            },
+        )?;
         Ok(records)
     }
 
@@ -492,12 +630,8 @@ impl Pool {
             ));
         }
         self.check_files_move(dataset)?;
-        if let Some(existing) = self
-            .files
-            .read_or_recover()
-            .get(&dataset)
-            .and_then(Weak::upgrade)
-        {
+        let shard = dataset_shard(dataset);
+        if let Some(existing) = self.files.get_cached(shard, &dataset) {
             return Ok(existing);
         }
         let approval_factory = self
@@ -508,64 +642,60 @@ impl Pool {
             })?
             .as_ref()
             .map(Arc::clone);
-        let mut files = self.files.write_or_recover();
-        if let Some(existing) = files.get(&dataset).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
-        files.retain(|_, entry| entry.strong_count() != 0);
-        if files.len() >= 128 {
-            return Err(Error::ResourceExhausted(
-                "configured filesystem limit reached".into(),
-            ));
-        }
-        let namespace = crate::filesystem::namespace(dataset);
-        let key = crate::filesystem::catalogue_key(dataset);
-        let exists = self.contains_filesystem(dataset)?;
-        if !exists && !create {
-            return Err(Error::NotFound);
-        }
-        let database = kv::Database::raw(Arc::clone(&self.store), &namespace)?;
-        let filesystem = if exists {
-            Files::open_database(
-                database,
-                dataset,
-                Arc::clone(&self.metadata),
-                Arc::clone(&self.blob),
-            )
-        } else {
-            Files::initialize_with_commit(
-                database,
-                dataset,
-                Arc::clone(&self.metadata),
-                Arc::clone(&self.blob),
-                |tx| {
-                    tx.with_native(|raw| raw.put(&key, crate::filesystem::REGISTRATION))
-                        .map_err(filesystem::model::Error::from)
-                },
-            )
-        }
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-        let filesystem = filesystem
-            .with_atomic_writer(Arc::new(crate::filesystem::Blocks(Arc::clone(&self.blob))))
-            .map_err(|e| Error::Backend(Box::new(e)))?
-            .with_native_reads(
-                NativeBlob::read_range_at,
-                |blob, snapshot, receipt| {
-                    let head = blob
-                        .store()
-                        .reserve_memory(size_of::<filesystem::model::Attributes>())?;
-                    blob.pinned_body(snapshot, receipt, head, false)
-                },
-                NativeBlob::read_frames_at,
-            );
-        let filesystem = if let Some(factory) = approval_factory {
-            filesystem.with_approval(factory(dataset))
-        } else {
-            filesystem
-        };
-        let filesystem = Arc::new(filesystem);
-        files.insert(dataset, Arc::downgrade(&filesystem));
-        Ok(filesystem)
+        self.files.get_or_insert_with(
+            shard,
+            &dataset,
+            |&id| id,
+            "configured filesystem limit reached",
+            || {
+                let namespace = crate::filesystem::namespace(dataset);
+                let key = crate::filesystem::catalogue_key(dataset);
+                let exists = self.contains_filesystem(dataset)?;
+                if !exists && !create {
+                    return Err(Error::NotFound);
+                }
+                let database = kv::Database::raw(Arc::clone(&self.store), &namespace)?;
+                let filesystem = if exists {
+                    Files::open_database(
+                        database,
+                        dataset,
+                        Arc::clone(&self.metadata),
+                        Arc::clone(&self.blob),
+                    )
+                } else {
+                    Files::initialize_with_commit(
+                        database,
+                        dataset,
+                        Arc::clone(&self.metadata),
+                        Arc::clone(&self.blob),
+                        |tx| {
+                            tx.with_native(|raw| raw.put(&key, crate::filesystem::REGISTRATION))
+                                .map_err(filesystem::model::Error::from)
+                        },
+                    )
+                }
+                .map_err(|e| Error::Backend(Box::new(e)))?;
+                let filesystem = filesystem
+                    .with_atomic_writer(Arc::new(crate::filesystem::Blocks(Arc::clone(&self.blob))))
+                    .map_err(|e| Error::Backend(Box::new(e)))?
+                    .with_native_reads(
+                        NativeBlob::read_range_at,
+                        |blob, snapshot, receipt| {
+                            let head = blob
+                                .store()
+                                .reserve_memory(size_of::<filesystem::model::Attributes>())?;
+                            blob.pinned_body(snapshot, receipt, head, false)
+                        },
+                        NativeBlob::read_frames_at,
+                    );
+                let filesystem = if let Some(factory) = approval_factory {
+                    filesystem.with_approval(factory(dataset))
+                } else {
+                    filesystem
+                };
+                Ok(Arc::new(filesystem))
+            },
+        )
     }
 
     /// Install a `Weak<Runtime>`-backed factory so `Pool::filesystem` attaches `FilesApproval`
@@ -580,12 +710,7 @@ impl Pool {
 
     /// A live checkpoint checks the move fence inside its admitted writer.
     pub(crate) fn filesystem_for_checkpoint(&self, dataset: DatasetId) -> Result<Arc<Files>> {
-        let cached = self
-            .files
-            .read_or_recover()
-            .get(&dataset)
-            .and_then(Weak::upgrade);
-        match cached {
+        match self.files.get_cached(dataset_shard(dataset), &dataset) {
             Some(files) => Ok(files),
             None => self.filesystem(dataset, false),
         }
@@ -635,6 +760,67 @@ mod tests {
             }
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn sharded_weak_registry_aligns_shards_enforces_cap_and_sweeps_dropped_entries() -> Result<()> {
+        assert_eq!(
+            std::mem::align_of::<RegistryShard<DatasetId, Files>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert_eq!(
+            std::mem::align_of::<RegistryShard<String, crate::protocol::Records>>(),
+            model::CACHE_LINE_ALIGN
+        );
+
+        let registry: ShardedWeakRegistry<u64, u64> =
+            ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES);
+        let mut pinned = Vec::with_capacity(MAX_REGISTERED_ENTRIES);
+        let mut shards_hit = std::collections::BTreeSet::new();
+        for key in 0..MAX_REGISTERED_ENTRIES as u64 {
+            let shard = dataset_shard(DatasetId(key));
+            shards_hit.insert(shard);
+            let val = registry.get_or_insert_with(
+                shard,
+                &key,
+                |&k| k,
+                "registry limit reached",
+                || Ok(Arc::new(key)),
+            )?;
+            pinned.push(val);
+        }
+        assert_eq!(shards_hit.len(), REGISTRY_SHARDS);
+
+        // 129th simultaneous live entry must fail with ResourceExhausted.
+        let overflow_key = MAX_REGISTERED_ENTRIES as u64;
+        let err = registry
+            .get_or_insert_with(
+                dataset_shard(DatasetId(overflow_key)),
+                &overflow_key,
+                |&k| k,
+                "registry limit reached",
+                || Ok(Arc::new(overflow_key)),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)));
+
+        // Drop a few entries from different shards; sweep must reclaim capacity for new keys.
+        pinned.drain(0..4);
+        for extra in overflow_key..overflow_key + 4 {
+            let val = registry.get_or_insert_with(
+                dataset_shard(DatasetId(extra)),
+                &extra,
+                |&k| k,
+                "registry limit reached",
+                || Ok(Arc::new(extra)),
+            )?;
+            pinned.push(val);
+        }
+        assert_eq!(
+            registry.count.load(Ordering::Acquire),
+            MAX_REGISTERED_ENTRIES
+        );
         Ok(())
     }
 }

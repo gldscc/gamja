@@ -1,8 +1,9 @@
-//! Shared `RwLock`-backed bounded approval projection window with O(1) idle read fast-path.
+//! Wait-free `ArcSwapOption`-backed bounded approval projection window with O(1) idle read fast-path.
 
+use arc_swap::ArcSwapOption;
 use model::{Error, Result};
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use volume::{
@@ -35,12 +36,12 @@ impl<T: SlotEntry> SlotEntry for Arc<T> {
 
 struct AllocatedSlots<T> {
     slots: Vec<Option<T>>,
-    _memory: MemoryLease,
+    _memory: Arc<MemoryLease>,
 }
 
 impl<T> AllocatedSlots<T> {
     fn new(store: &Store, label: &str) -> Result<Self> {
-        let memory = store.reserve_memory(WINDOW * size_of::<Option<T>>())?;
+        let memory = Arc::new(store.reserve_memory(WINDOW * size_of::<Option<T>>())?);
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(WINDOW)
@@ -51,18 +52,34 @@ impl<T> AllocatedSlots<T> {
             _memory: memory,
         })
     }
+
+    fn clone_cow(&self, label: &str) -> Result<Self>
+    where
+        T: Clone,
+    {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(self.slots.len())
+            .map_err(|_| Error::ResourceExhausted(format!("{label} allocation failed")))?;
+        slots.extend(self.slots.iter().cloned());
+        Ok(Self {
+            slots,
+            _memory: Arc::clone(&self._memory),
+        })
+    }
 }
 
 /// Bounded read projection window indexed by `(lane, sequence)` physical proof slot.
 ///
-/// Read operations acquire a shared `RwLock::read()` guard for multi-core scalability
-/// and bypass locking and `O(WINDOW)` scanning whenever `occupied == 0`.
-/// Mutations (`insert`, `retire`) take `RwLock::write()` while preserving exact
-/// slot-replacement and `store.snapshot()` linearization invariants.
+/// Read operations borrow the published snapshot via wait-free `ArcSwapOption::load()`
+/// and bypass scanning whenever `occupied == 0`.
+/// Mutations (`insert`, `retire`) serialize under `write_lock` with CoW swaps while
+/// preserving exact slot-replacement and `store.snapshot()` linearization invariants.
 pub(crate) struct SlotWindow<T> {
     store: Arc<Store>,
     occupied: AtomicUsize,
-    inner: RwLock<Option<AllocatedSlots<T>>>,
+    inner: ArcSwapOption<AllocatedSlots<T>>,
+    write_lock: Mutex<()>,
     label: &'static str,
 }
 
@@ -73,7 +90,8 @@ impl<T> SlotWindow<T> {
         Ok(Self {
             store,
             occupied: AtomicUsize::new(0),
-            inner: RwLock::new(Some(allocated)),
+            inner: ArcSwapOption::from_pointee(allocated),
+            write_lock: Mutex::new(()),
             label,
         })
     }
@@ -83,7 +101,8 @@ impl<T> SlotWindow<T> {
         Self {
             store,
             occupied: AtomicUsize::new(0),
-            inner: RwLock::new(None),
+            inner: ArcSwapOption::empty(),
+            write_lock: Mutex::new(()),
             label,
         }
     }
@@ -100,38 +119,39 @@ impl<T> SlotWindow<T> {
     }
 
     /// Install or replace the entry at the physical slot for `(payload.lane(), record.sequence())`.
-    pub(crate) fn insert(&self, payload: &Payload<'_>, record: &Record, value: T) -> Result<()> {
+    pub(crate) fn insert(&self, payload: &Payload<'_>, record: &Record, value: T) -> Result<()>
+    where
+        T: Clone,
+    {
         self.check_payload(payload)?;
         let slot = slot_index(payload.lane(), record.sequence()).ok_or_else(|| {
             Error::Corruption(format!("{} lane is outside projection window", self.label))
         })?;
-        let mut guard = self.inner.write().map_err(|_| self.poisoned())?;
-        let table = match guard.as_mut() {
-            Some(table) => table,
-            None => {
-                let allocated = AllocatedSlots::new(&self.store, self.label)?;
-                guard.insert(allocated)
-            }
+        let _write = self.write_lock.lock().map_err(|_| self.poisoned())?;
+        let current = self.inner.load();
+        let mut next = match current.as_ref() {
+            Some(table) => table.clone_cow(self.label)?,
+            None => AllocatedSlots::new(&self.store, self.label)?,
         };
-        let target = table.slots.get_mut(slot).ok_or_else(|| {
+        drop(current);
+        let target = next.slots.get_mut(slot).ok_or_else(|| {
             Error::Corruption(format!("{} lane is outside projection window", self.label))
         })?;
         let was_empty = target.is_none();
         *target = Some(value);
+        let expected_occupied = self.occupied.load(Ordering::Relaxed) + usize::from(was_empty);
+        debug_assert_eq!(expected_occupied, next.slots.iter().flatten().count());
+        self.inner.store(Some(Arc::new(next)));
         if was_empty {
             self.occupied.fetch_add(1, Ordering::Release);
         }
-        debug_assert_eq!(
-            self.occupied.load(Ordering::Relaxed),
-            table.slots.iter().flatten().count()
-        );
         Ok(())
     }
 
     /// Retire all slots whose `(lane, incarnation, sequence)` are covered by `checkpoint`.
     pub(crate) fn retire(&self, checkpoint: &Checkpoint) -> Result<()>
     where
-        T: SlotEntry,
+        T: SlotEntry + Clone,
     {
         if !checkpoint.belongs_to(&self.store) {
             return Err(Error::Conflict(format!(
@@ -142,12 +162,23 @@ impl<T> SlotWindow<T> {
         if self.occupied.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        let mut guard = self.inner.write().map_err(|_| self.poisoned())?;
-        let Some(table) = guard.as_mut() else {
+        let _write = self.write_lock.lock().map_err(|_| self.poisoned())?;
+        let current = self.inner.load();
+        let Some(table) = current.as_ref() else {
             return Ok(());
         };
+        let has_match = table.slots.iter().enumerate().any(|(slot, entry)| {
+            entry.as_ref().is_some_and(|item| {
+                checkpoint.includes(lane_of(slot), item.incarnation(), item.sequence())
+            })
+        });
+        if !has_match {
+            return Ok(());
+        }
+        let mut next = table.clone_cow(self.label)?;
+        drop(current);
         let mut removed = 0usize;
-        for (slot, entry) in table.slots.iter_mut().enumerate() {
+        for (slot, entry) in next.slots.iter_mut().enumerate() {
             if entry.as_ref().is_some_and(|item| {
                 checkpoint.includes(lane_of(slot), item.incarnation(), item.sequence())
             }) {
@@ -156,28 +187,27 @@ impl<T> SlotWindow<T> {
             }
         }
         if removed > 0 {
+            let expected_occupied = self.occupied.load(Ordering::Relaxed) - removed;
+            debug_assert_eq!(expected_occupied, next.slots.iter().flatten().count());
+            self.inner.store(Some(Arc::new(next)));
             self.occupied.fetch_sub(removed, Ordering::Release);
         }
-        debug_assert_eq!(
-            self.occupied.load(Ordering::Relaxed),
-            table.slots.iter().flatten().count()
-        );
         Ok(())
     }
 
-    /// Return `true` if any occupied slot satisfies `predicate`, skipping lock acquisition when idle.
+    /// Return `true` if any occupied slot satisfies `predicate`, skipping loads when idle.
     pub(crate) fn any(&self, mut predicate: impl FnMut(&T) -> bool) -> Result<bool> {
         if self.occupied.load(Ordering::Acquire) == 0 {
             return Ok(false);
         }
-        let guard = self.inner.read().map_err(|_| self.poisoned())?;
+        let guard = self.inner.load();
         let Some(table) = guard.as_ref() else {
             return Ok(false);
         };
         Ok(table.slots.iter().flatten().any(&mut predicate))
     }
 
-    /// Read the slot array under a shared read lock, returning `empty()` without locking when idle.
+    /// Read the slot array via wait-free `ArcSwapOption::load()`, returning `empty()` when idle.
     pub(crate) fn read_slots<R>(
         &self,
         empty: impl FnOnce() -> R,
@@ -186,16 +216,16 @@ impl<T> SlotWindow<T> {
         if self.occupied.load(Ordering::Acquire) == 0 {
             return Ok(empty());
         }
-        let guard = self.inner.read().map_err(|_| self.poisoned())?;
+        let guard = self.inner.load();
         match guard.as_ref() {
             Some(table) => read(&table.slots),
             None => Ok(empty()),
         }
     }
 
-    /// Capture a `Store` snapshot linearized with a shared read over occupied slots.
+    /// Capture a `Store` snapshot linearized with a wait-free read over occupied slots.
     ///
-    /// When `occupied == 0`, skips the `RwLock` and `O(WINDOW)` scan and returns
+    /// When `occupied == 0`, skips the `ArcSwapOption` load and `O(WINDOW)` scan and returns
     /// `(store.snapshot()?, empty())`.
     pub(crate) fn snapshot_and_read<R>(
         &self,
@@ -204,10 +234,24 @@ impl<T> SlotWindow<T> {
     ) -> Result<(Snapshot, R)> {
         if self.occupied.load(Ordering::Acquire) == 0 {
             let snapshot = self.store.snapshot()?;
-            return Ok((snapshot, empty()));
+            if self.occupied.load(Ordering::Acquire) == 0 {
+                return Ok((snapshot, empty()));
+            }
         }
-        let guard = self.inner.read().map_err(|_| self.poisoned())?;
-        let snapshot = self.store.snapshot()?;
+        let (snapshot, guard) = loop {
+            let before = self.inner.load();
+            let snapshot = self.store.snapshot()?;
+            let after = self.inner.load();
+            let unchanged = match (before.as_ref(), after.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            drop(after);
+            if unchanged {
+                break (snapshot, before);
+            }
+        };
         let result = match guard.as_ref() {
             Some(table) => read(&table.slots)?,
             None => empty(),

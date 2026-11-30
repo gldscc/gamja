@@ -4,11 +4,15 @@
 
 use super::DIRECT_ALIGN;
 use crate::{Error, PAGE_BYTES, Result, Store, budget::MemoryLease};
+use model::CachePadded;
 use std::{
     alloc::{self, Layout},
     ops::{Deref, DerefMut},
     ptr::NonNull,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU16, AtomicUsize, Ordering},
+    },
 };
 
 /// 4 KiB-aligned single page buffer on the stack (zero heap allocation, zero `unsafe`).
@@ -201,17 +205,28 @@ impl Drop for AlignedBuf {
     }
 }
 
-/// Lazy bounded freelist of 4 KiB-aligned leased buffers (zero bytes allocated at construction).
+const POOL_SHARDS: usize = 16;
+const POOL_SHARD_MASK: usize = POOL_SHARDS - 1;
+
+static NEXT_POOL_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static POOL_SHARD: usize = NEXT_POOL_SHARD.fetch_add(1, Ordering::Relaxed) & POOL_SHARD_MASK;
+}
+
+#[inline]
+fn current_pool_shard() -> usize {
+    POOL_SHARD.try_with(|&idx| idx).unwrap_or(0)
+}
+
+/// Lazy bounded 16-shard freelist of 4 KiB-aligned leased buffers (zero bytes allocated at construction).
 pub(crate) struct AlignedPool {
     max_buffers: usize,
     max_bytes: usize,
-    state: Mutex<PoolState>,
-}
-
-#[derive(Default)]
-struct PoolState {
-    buffers: Vec<AlignedBuf>,
-    bytes: usize,
+    cached_buffers: CachePadded<AtomicUsize>,
+    cached_bytes: CachePadded<AtomicUsize>,
+    non_empty_mask: CachePadded<AtomicU16>,
+    shards: [CachePadded<Mutex<Vec<AlignedBuf>>>; POOL_SHARDS],
 }
 
 impl AlignedPool {
@@ -219,7 +234,10 @@ impl AlignedPool {
         Self {
             max_buffers,
             max_bytes,
-            state: Mutex::new(PoolState::default()),
+            cached_buffers: CachePadded::new(AtomicUsize::new(0)),
+            cached_bytes: CachePadded::new(AtomicUsize::new(0)),
+            non_empty_mask: CachePadded::new(AtomicU16::new(0)),
+            shards: std::array::from_fn(|_| CachePadded::new(Mutex::new(Vec::new()))),
         }
     }
 
@@ -228,46 +246,109 @@ impl AlignedPool {
             .max(DIRECT_ALIGN)
             .checked_next_multiple_of(DIRECT_ALIGN)
             .ok_or(Error::InvalidArgument("direct I/O buffer size overflow"))?;
-        if let Ok(mut state) = self.state.lock()
-            && let Some(pos) = state
-                .buffers
-                .iter()
-                .position(|buf| buf.capacity() >= needed)
-        {
-            let mut buf = state.buffers.swap_remove(pos);
-            state.bytes -= buf.capacity();
-            buf.set_len(needed)?;
-            return Ok(buf);
+        let mask = self.non_empty_mask.load(Ordering::Acquire);
+        if mask != 0 {
+            let start = current_pool_shard();
+            let mut remaining = mask.rotate_right(start as u32);
+            while remaining != 0 {
+                let offset = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let idx = (start + offset) & POOL_SHARD_MASK;
+                if let Ok(mut shard) = self.shards[idx].lock()
+                    && let Some(pos) = shard.iter().position(|buf| buf.capacity() >= needed)
+                {
+                    let mut buf = shard.swap_remove(pos);
+                    if shard.is_empty() {
+                        self.non_empty_mask
+                            .fetch_and(!(1u16 << idx), Ordering::Release);
+                    }
+                    let cap = buf.capacity();
+                    self.cached_buffers.fetch_sub(1, Ordering::AcqRel);
+                    self.cached_bytes.fetch_sub(cap, Ordering::AcqRel);
+                    drop(shard);
+                    buf.set_len(needed)?;
+                    return Ok(buf);
+                }
+            }
         }
         AlignedBuf::new_leased(store, needed)
     }
 
+    fn try_reserve_slot(&self, cap: usize) -> bool {
+        let mut cur_bufs = self.cached_buffers.load(Ordering::Acquire);
+        loop {
+            if cur_bufs >= self.max_buffers {
+                return false;
+            }
+            match self.cached_buffers.compare_exchange_weak(
+                cur_bufs,
+                cur_bufs + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_bufs = actual,
+            }
+        }
+        let mut cur_bytes = self.cached_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next_bytes) = cur_bytes.checked_add(cap) else {
+                self.cached_buffers.fetch_sub(1, Ordering::AcqRel);
+                return false;
+            };
+            if next_bytes > self.max_bytes {
+                self.cached_buffers.fetch_sub(1, Ordering::AcqRel);
+                return false;
+            }
+            match self.cached_bytes.compare_exchange_weak(
+                cur_bytes,
+                next_bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur_bytes = actual,
+            }
+        }
+    }
+
     pub(crate) fn checkin(&self, mut buf: AlignedBuf) {
         let cap = buf.capacity();
-        if cap > self.max_bytes || self.max_buffers == 0 {
+        if cap > self.max_bytes || self.max_buffers == 0 || !self.try_reserve_slot(cap) {
             return;
         }
-        if let Ok(mut state) = self.state.lock()
-            && state.buffers.len() < self.max_buffers
-            && state.bytes.saturating_add(cap) <= self.max_bytes
-        {
+        let idx = current_pool_shard();
+        if let Ok(mut shard) = self.shards[idx].lock() {
             let _ = buf.set_len(cap);
-            state.bytes += cap;
-            state.buffers.push(buf);
+            shard.push(buf);
+            self.non_empty_mask.fetch_or(1u16 << idx, Ordering::Release);
+        } else {
+            self.cached_bytes.fetch_sub(cap, Ordering::AcqRel);
+            self.cached_buffers.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn clear(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.buffers.clear();
-            state.bytes = 0;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            if let Ok(mut guard) = shard.lock()
+                && !guard.is_empty()
+            {
+                let removed_bufs = guard.len();
+                let removed_bytes: usize = guard.iter().map(AlignedBuf::capacity).sum();
+                guard.clear();
+                self.non_empty_mask
+                    .fetch_and(!(1u16 << idx), Ordering::Release);
+                self.cached_buffers
+                    .fetch_sub(removed_bufs, Ordering::AcqRel);
+                self.cached_bytes.fetch_sub(removed_bytes, Ordering::AcqRel);
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn cached_bytes(&self) -> usize {
-        self.state.lock().map_or(0, |state| state.bytes)
+        self.cached_bytes.load(Ordering::Acquire)
     }
 }
 
@@ -279,4 +360,59 @@ pub(crate) fn is_aligned_ptr(ptr: *const u8) -> bool {
 #[inline]
 pub(crate) fn is_aligned_range(offset: u64, len: usize) -> bool {
     offset.is_multiple_of(DIRECT_ALIGN as u64) && len.is_multiple_of(DIRECT_ALIGN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, device::Group};
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn aligned_pool_concurrent_16_shard_checkout_checkin_respects_bounds_and_clear() -> Result<()> {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<Mutex<Vec<AlignedBuf>>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::new(
+            Group::create_image(dir.path().join("aligned-mt.img"), 8 << 20)?,
+            Limits {
+                cache_bytes: 0,
+                ..Limits::default()
+            },
+        )?);
+        let baseline = store.budget_stats().used_bytes;
+        let pool = Arc::new(AlignedPool::new(4, 16 * PAGE_BYTES));
+        let barrier = Barrier::new(6);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let store = Arc::clone(&store);
+                let pool = Arc::clone(&pool);
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    barrier.wait();
+                    for _ in 0..32 {
+                        let buf = pool.checkout(&store, 2 * PAGE_BYTES)?;
+                        assert_eq!(buf.len(), 2 * PAGE_BYTES);
+                        pool.checkin(buf);
+                        assert!(pool.cached_bytes() <= 16 * PAGE_BYTES);
+                        assert!(pool.cached_buffers.load(Ordering::Acquire) <= 4);
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().expect("aligned pool worker panicked")?;
+            }
+            Ok(())
+        })?;
+        assert!(pool.cached_bytes() > 0);
+        pool.clear();
+        assert_eq!(pool.cached_bytes(), 0);
+        assert_eq!(pool.cached_buffers.load(Ordering::Acquire), 0);
+        assert_eq!(store.budget_stats().used_bytes, baseline);
+        Ok(())
+    }
 }

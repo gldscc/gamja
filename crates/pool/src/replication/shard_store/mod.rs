@@ -12,7 +12,7 @@ pub use header::LocalShardEntry;
 use contracts::replication::{ReplicaId, ShardKey};
 use header::{HEADER_BYTES, parse_shard_filename, read_header_and_check_len};
 use io::{ensure_dir, sweep_orphans};
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -28,7 +28,7 @@ pub struct LocalShardStore {
     pub(super) replica: ReplicaId,
     root: PathBuf,
     pub(super) store: Arc<Store>,
-    locks: [Mutex<()>; LOCK_STRIPES],
+    locks: [CachePadded<Mutex<()>>; LOCK_STRIPES],
 }
 
 impl LocalShardStore {
@@ -41,7 +41,7 @@ impl LocalShardStore {
             replica,
             root,
             store,
-            locks: std::array::from_fn(|_| Mutex::new(())),
+            locks: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
         })
     }
 
@@ -153,5 +153,19 @@ impl LocalShardStore {
         self.locks[idx]
             .lock()
             .map_err(|_| Error::OutcomeUnknown("local shard store lock poisoned".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_shard_store_locks_are_cache_line_padded() {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<Mutex<()>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= model::CACHE_LINE_ALIGN);
     }
 }
