@@ -4,35 +4,29 @@
 mod config_bootstrap;
 
 pub use config_bootstrap::BootstrapSettings;
-use config_bootstrap::{build_bootstrap_config, from_bootstrap_config};
+use config_bootstrap::build_bootstrap_config;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::Read,
-    net::{Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
-    str::FromStr,
 };
-use transport::BootstrapConfig;
+use transport::{
+    BootstrapConfig, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_connections,
+    default_drain_secs, default_metrics_bind, default_timeout_secs, default_true, loopback_addr,
+    read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
+    validate_distinct_metrics_port,
+};
 
-const MAX_CONFIG_BYTES: usize = 128 * 1024;
-
-fn default_bind() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 8000))
-}
-fn default_metrics_bind() -> Option<SocketAddr> {
-    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9090)))
+const fn default_bind() -> SocketAddr {
+    loopback_addr(8000)
 }
 fn default_work_dir() -> PathBuf {
     std::env::temp_dir().join("gamja-gw-table-spool")
 }
 fn default_region() -> String {
     "us-east-1".to_owned()
-}
-const fn default_connections() -> usize {
-    64
 }
 const fn default_active_requests() -> usize {
     32
@@ -43,15 +37,6 @@ const fn default_blocking_workers() -> usize {
 const fn default_max_body_bytes() -> usize {
     16 * 1024 * 1024
 }
-const fn default_timeout_secs() -> u64 {
-    30
-}
-const fn default_drain_secs() -> u64 {
-    30
-}
-const fn default_agent_wait_secs() -> u64 {
-    30
-}
 const fn default_clock_skew_secs() -> u64 {
     300
 }
@@ -60,9 +45,6 @@ const fn default_burst_secs() -> u64 {
 }
 const fn default_directory_cache_capacity() -> usize {
     crate::gateway::gateway_backend::DEFAULT_LRU_CAP
-}
-const fn default_true() -> bool {
-    true
 }
 
 /// Optional static SigV4 credential for direct/dev setups (in addition to `auth::Authority`).
@@ -168,23 +150,16 @@ impl Default for TableGatewayConfig {
 
 impl TableGatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
-        let mut raw = Vec::new();
-        File::open(path)?
-            .take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_CONFIG_BYTES {
-            return Err(Error::InvalidArgument(
-                "gamja-gw-table config exceeds 128 KiB",
-            ));
-        }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| Error::InvalidArgument("gamja-gw-table config must be UTF-8"))?;
-        let mut cfg: Self = toml::from_str(text)
+        let text = read_bounded_utf8_config(
+            path,
+            DEFAULT_CONFIG_BYTES,
+            "gamja-gw-table config exceeds 128 KiB",
+            "gamja-gw-table config must be UTF-8",
+        )?;
+        let mut cfg: Self = toml::from_str(&text)
             .map_err(|_| Error::InvalidArgument("invalid gamja-gw-table TOML config"))?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
-        if !cfg.work_directory.is_absolute() {
-            cfg.work_directory = base.join(&cfg.work_directory);
-        }
+        resolve_relative_path(base, &mut cfg.work_directory);
         cfg.apply_env_with(|k| std::env::var(k).ok())?;
         cfg.validate()?;
         Ok(cfg)
@@ -202,75 +177,50 @@ impl TableGatewayConfig {
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_BIND") {
-            self.bind = parse_env(&v, "invalid GAMJA_TABLE_BIND")?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_METRICS_BIND") {
-            self.metrics_bind = if matches!(v.as_str(), "off" | "none" | "disabled") {
-                None
-            } else {
-                Some(parse_env(&v, "invalid GAMJA_METRICS_BIND")?)
-            };
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_WORK_DIR") {
-            self.work_directory = PathBuf::from(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_REGION") {
-            self.region = v;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_PUBLIC_ORIGIN") {
-            self.auth.public_origin = v;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_ALLOW_INSECURE_LOOPBACK") {
-            self.auth.allow_insecure_loopback = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_IPS") {
-            self.auth.trusted_proxy_ips = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| parse_env(s, "invalid GAMJA_TRUSTED_PROXY_IPS"))
-                .collect::<Result<_>>()?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_CIDRS") {
-            self.auth.trusted_proxy_cidrs = v
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_MAX_CONNECTIONS") {
-            self.max_connections = parse_env(&v, "invalid GAMJA_TABLE_MAX_CONNECTIONS")?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_MAX_BLOCKING_WORKERS") {
-            self.max_blocking_workers = parse_env(&v, "invalid GAMJA_TABLE_MAX_BLOCKING_WORKERS")?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_DRAIN_TIMEOUT_SECS") {
-            self.drain_timeout_seconds = parse_env(&v, "invalid GAMJA_DRAIN_TIMEOUT_SECS")?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_AGENT_WAIT_SECS") {
-            self.agent_wait_seconds = parse_env(&v, "invalid GAMJA_AGENT_WAIT_SECS")?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_USE_IDENTITY") {
-            self.use_identity_authority = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_REQUIRE_SIGV4") {
-            self.require_sigv4 = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_LRU_CAP") {
-            self.directory_cache_capacity = parse_env(&v, "invalid GAMJA_TABLE_LRU_CAP")?;
-        }
+        let env = EnvReader::new(get);
+        env.set_parsed(
+            "GAMJA_TABLE_BIND",
+            &mut self.bind,
+            "invalid GAMJA_TABLE_BIND",
+        )?;
+        env.set_metrics_bind(&mut self.metrics_bind)?;
+        env.set_path("GAMJA_TABLE_WORK_DIR", &mut self.work_directory);
+        env.set_str("GAMJA_TABLE_REGION", &mut self.region);
+        env.apply_origin_security_env(
+            &["GAMJA_PUBLIC_ORIGIN"],
+            &mut self.auth.public_origin,
+            &mut self.auth.allow_insecure_loopback,
+            &mut self.auth.trusted_proxy_ips,
+            &mut self.auth.trusted_proxy_cidrs,
+        )?;
+        env.set_parsed(
+            "GAMJA_TABLE_MAX_CONNECTIONS",
+            &mut self.max_connections,
+            "invalid GAMJA_TABLE_MAX_CONNECTIONS",
+        )?;
+        env.set_parsed(
+            "GAMJA_TABLE_MAX_BLOCKING_WORKERS",
+            &mut self.max_blocking_workers,
+            "invalid GAMJA_TABLE_MAX_BLOCKING_WORKERS",
+        )?;
+        env.apply_drain_and_agent_wait(
+            &mut self.drain_timeout_seconds,
+            &mut self.agent_wait_seconds,
+        )?;
+        env.set_bool("GAMJA_TABLE_USE_IDENTITY", &mut self.use_identity_authority)?;
+        env.set_bool("GAMJA_TABLE_REQUIRE_SIGV4", &mut self.require_sigv4)?;
+        env.set_parsed(
+            "GAMJA_TABLE_LRU_CAP",
+            &mut self.directory_cache_capacity,
+            "invalid GAMJA_TABLE_LRU_CAP",
+        )?;
         if let (Some(ak), Some(sk)) = (
-            non_empty(&get, "GAMJA_TABLE_ACCESS_KEY"),
-            non_empty(&get, "GAMJA_TABLE_SECRET_KEY"),
+            env.get("GAMJA_TABLE_ACCESS_KEY"),
+            env.get("GAMJA_TABLE_SECRET_KEY"),
         ) {
-            let tables = non_empty(&get, "GAMJA_TABLE_STATIC_TABLES")
-                .map(|b| {
-                    b.split(',')
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
+            let tables = env
+                .get("GAMJA_TABLE_STATIC_TABLES")
+                .map(|b| split_csv_entries(&b))
                 .unwrap_or_else(|| vec!["*".to_owned()]);
             self.static_credentials.push(StaticTableCredential {
                 access_key: ak,
@@ -281,12 +231,7 @@ impl TableGatewayConfig {
                 policy_json: None,
             });
         }
-        if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
-        {
-            let boot = BootstrapConfig::from_env_with(&get)?;
-            self.bootstrap = Some(from_bootstrap_config(boot));
-        }
-        Ok(())
+        env.apply_bootstrap_settings(&mut self.bootstrap)
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
@@ -325,40 +270,15 @@ impl TableGatewayConfig {
                 "invalid gamja-gw-table resource limits",
             ));
         }
-        if let Some(metrics) = self.metrics_bind
-            && metrics.port() != 0
-            && self.bind.port() != 0
-            && metrics.port() == self.bind.port()
-            && (metrics.ip() == self.bind.ip()
-                || metrics.ip().is_unspecified()
-                || self.bind.ip().is_unspecified())
-        {
-            return Err(Error::InvalidArgument(
-                "table gateway bind and metrics_bind cannot share a port",
-            ));
-        }
+        validate_distinct_metrics_port(
+            self.bind,
+            self.metrics_bind,
+            "table gateway bind and metrics_bind cannot share a port",
+        )?;
         if self.bootstrap.is_some() {
             let _ = self.build_bootstrap_config()?;
         }
         Ok(())
-    }
-}
-
-fn parse_env<T: FromStr>(raw: &str, msg: &'static str) -> Result<T> {
-    raw.parse().map_err(|_| Error::InvalidArgument(msg))
-}
-
-fn non_empty(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-fn parse_bool(raw: &str) -> Result<bool> {
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(Error::InvalidArgument("invalid boolean env value")),
     }
 }
 

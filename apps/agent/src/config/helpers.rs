@@ -19,10 +19,6 @@ pub(super) const DEFAULT_RPC_TIMEOUT_MS: u64 = 5_000;
 pub(super) const DEFAULT_PEER_CAPACITY_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 const MAX_BACKING_DEVICES: usize = 64;
 
-pub(super) const fn default_true() -> bool {
-    true
-}
-
 pub fn parse_hex16(raw: &str) -> Result<[u8; 16]> {
     let out = model::hex::decode_array_exact::<16>(
         raw,
@@ -132,20 +128,6 @@ pub(super) fn validate_backing_devices(devices: &[String]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(super) fn non_empty(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-pub(super) fn parse_bool(raw: &str) -> Result<bool> {
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(Error::InvalidArgument("invalid boolean env value")),
-    }
 }
 
 #[cfg(test)]

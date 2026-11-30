@@ -4,24 +4,22 @@ use model::{DatasetId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::File,
-    io::Read,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
-use transport::BootstrapConfig;
+use transport::{
+    BootstrapConfig, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_drain_secs,
+    default_metrics_bind, default_spool_bytes, default_stream_bytes, default_stream_count,
+    default_workers, loopback_addr, read_bounded_utf8_config, resolve_relative_path,
+    validate_distinct_metrics_port,
+};
 
 /// Matches `pool::SYSTEM_DATASET` (`DatasetId(u64::MAX)`) required by `protocol:registry` scope.
 pub const REGISTRY_SYSTEM_DATASET: DatasetId = DatasetId(u64::MAX);
 
-const MAX_CONFIG_BYTES: usize = 128 * 1024;
-
-fn default_bind() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 5000))
-}
-fn default_metrics_bind() -> Option<SocketAddr> {
-    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9090)))
+const fn default_bind() -> SocketAddr {
+    loopback_addr(5000)
 }
 fn default_work_dir() -> PathBuf {
     std::env::temp_dir().join("gamja-gw-registry-spool")
@@ -35,20 +33,8 @@ const fn default_connections() -> usize {
 const fn default_active() -> usize {
     8
 }
-const fn default_workers() -> usize {
-    4
-}
-const fn default_stream_bytes() -> usize {
-    64 * 1024
-}
-const fn default_stream_count() -> usize {
-    2
-}
 const fn default_timeout_secs() -> u64 {
     60
-}
-const fn default_drain_secs() -> u64 {
-    30
 }
 const fn default_blob_bytes() -> u64 {
     5 * 1024 * 1024 * 1024
@@ -65,14 +51,8 @@ const fn default_manifest_memory() -> usize {
 const fn default_uploads() -> usize {
     1024
 }
-const fn default_spool_bytes() -> u64 {
-    16 * 1024 * 1024 * 1024
-}
 const fn default_ttl_secs() -> u64 {
     86_400
-}
-const fn default_agent_wait_secs() -> u64 {
-    30
 }
 const fn default_cdc_dedup_min_bytes() -> u64 {
     256 * 1024
@@ -215,23 +195,16 @@ impl Default for RegistryGatewayConfig {
 
 impl RegistryGatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
-        let mut raw = Vec::new();
-        File::open(path)?
-            .take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_CONFIG_BYTES {
-            return Err(Error::InvalidArgument(
-                "gamja-gw-registry config exceeds 128 KiB",
-            ));
-        }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| Error::InvalidArgument("gamja-gw-registry config must be UTF-8"))?;
-        let mut cfg: Self = toml::from_str(text)
+        let text = read_bounded_utf8_config(
+            path,
+            DEFAULT_CONFIG_BYTES,
+            "gamja-gw-registry config exceeds 128 KiB",
+            "gamja-gw-registry config must be UTF-8",
+        )?;
+        let mut cfg: Self = toml::from_str(&text)
             .map_err(|_| Error::InvalidArgument("invalid gamja-gw-registry TOML config"))?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
-        if !cfg.work_directory.is_absolute() {
-            cfg.work_directory = base.join(&cfg.work_directory);
-        }
+        resolve_relative_path(base, &mut cfg.work_directory);
         cfg.apply_env_with(|k| std::env::var(k).ok())?;
         cfg.validate()?;
         Ok(cfg)
@@ -249,75 +222,35 @@ impl RegistryGatewayConfig {
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        if let Some(v) = non_empty(&get, "GAMJA_REGISTRY_BIND") {
-            self.bind = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_REGISTRY_BIND"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_METRICS_BIND") {
-            if matches!(v.as_str(), "off" | "none" | "disabled") {
-                self.metrics_bind = None;
-            } else {
-                self.metrics_bind = Some(
-                    v.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND"))?,
-                );
-            }
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_REGISTRY_PUBLIC_ORIGIN")
-            .or_else(|| non_empty(&get, "GAMJA_PUBLIC_ORIGIN"))
-        {
-            self.public_origin = v;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_REGISTRY_WORK_DIR") {
-            self.work_directory = PathBuf::from(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_ALLOW_INSECURE_LOOPBACK") {
-            self.allow_insecure_loopback = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_IPS") {
-            self.trusted_proxy_ips = v
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    s.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS"))
-                })
-                .collect::<Result<_>>()?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_CIDRS") {
-            self.trusted_proxy_cidrs = v
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_REGISTRY_ROLES_JSON") {
+        let env = EnvReader::new(get);
+        env.set_parsed(
+            "GAMJA_REGISTRY_BIND",
+            &mut self.bind,
+            "invalid GAMJA_REGISTRY_BIND",
+        )?;
+        env.set_metrics_bind(&mut self.metrics_bind)?;
+        env.apply_origin_security_env(
+            &["GAMJA_REGISTRY_PUBLIC_ORIGIN", "GAMJA_PUBLIC_ORIGIN"],
+            &mut self.public_origin,
+            &mut self.allow_insecure_loopback,
+            &mut self.trusted_proxy_ips,
+            &mut self.trusted_proxy_cidrs,
+        )?;
+        env.set_path("GAMJA_REGISTRY_WORK_DIR", &mut self.work_directory);
+        if let Some(v) = env.get("GAMJA_REGISTRY_ROLES_JSON") {
             self.roles = serde_json::from_str(&v)
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_REGISTRY_ROLES_JSON"))?;
         }
-        if let Some(v) = non_empty(&get, "GAMJA_DRAIN_TIMEOUT_SECS") {
-            self.drain_timeout_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_DRAIN_TIMEOUT_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_AGENT_WAIT_SECS") {
-            self.agent_wait_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT_WAIT_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES") {
-            self.cdc_dedup_min_bytes = v.parse().map_err(|_| {
-                Error::InvalidArgument("invalid GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES")
-            })?;
-        }
-        if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
-        {
-            let boot = BootstrapConfig::from_env_with(&get)?;
-            self.bootstrap = Some(BootstrapSettings::from(boot));
-        }
-        Ok(())
+        env.apply_drain_and_agent_wait(
+            &mut self.drain_timeout_seconds,
+            &mut self.agent_wait_seconds,
+        )?;
+        env.set_parsed(
+            "GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",
+            &mut self.cdc_dedup_min_bytes,
+            "invalid GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",
+        )?;
+        env.apply_bootstrap_settings(&mut self.bootstrap)
     }
 
     pub fn origin(&self) -> Result<url::Url> {
@@ -434,36 +367,15 @@ impl RegistryGatewayConfig {
                 }
             }
         }
-        if let Some(metrics) = self.metrics_bind
-            && metrics.port() != 0
-            && self.bind.port() != 0
-            && metrics.port() == self.bind.port()
-            && (metrics.ip() == self.bind.ip()
-                || metrics.ip().is_unspecified()
-                || self.bind.ip().is_unspecified())
-        {
-            return Err(Error::InvalidArgument(
-                "registry bind and metrics_bind cannot share a port",
-            ));
-        }
+        validate_distinct_metrics_port(
+            self.bind,
+            self.metrics_bind,
+            "registry bind and metrics_bind cannot share a port",
+        )?;
         if self.bootstrap.is_some() {
             let _ = self.build_bootstrap_config()?;
         }
         Ok(())
-    }
-}
-
-fn non_empty(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-fn parse_bool(raw: &str) -> Result<bool> {
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(Error::InvalidArgument("invalid boolean env value")),
     }
 }
 

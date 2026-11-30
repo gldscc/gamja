@@ -1,25 +1,15 @@
 //! Configuration schema types and default values for `gamja-console`.
 
 use serde::{Deserialize, Serialize};
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
+use std::{net::SocketAddr, path::PathBuf};
+pub(super) use transport::{
+    default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_nfs_host,
+    default_nfs_port, default_public_origin,
 };
+use transport::{default_true, loopback_addr};
 
-pub(super) fn default_bind() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))
-}
-pub(super) fn default_metrics_bind() -> Option<SocketAddr> {
-    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9090)))
-}
-pub(super) fn default_public_origin() -> String {
-    "https://gamja.local".to_owned()
-}
-pub(super) fn default_nfs_host() -> String {
-    "localhost".to_owned()
-}
-pub(super) const fn default_nfs_port() -> u16 {
-    2049
+pub(super) const fn default_bind() -> SocketAddr {
+    loopback_addr(8080)
 }
 pub(super) fn default_upload_work_dir() -> PathBuf {
     std::env::temp_dir().join("gamja-console-uploads")
@@ -41,15 +31,6 @@ pub(super) const fn default_max_upload_sessions() -> usize {
 }
 pub(super) const fn default_upload_ttl_secs() -> u64 {
     86_400
-}
-pub(super) const fn default_drain_secs() -> u64 {
-    30
-}
-pub(super) const fn default_agent_wait_secs() -> u64 {
-    30
-}
-const fn default_true() -> bool {
-    true
 }
 
 pub type BootstrapSettings = transport::BootstrapSettings;

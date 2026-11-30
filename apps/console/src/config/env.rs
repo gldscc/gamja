@@ -2,101 +2,79 @@
 
 use super::{
     ConsoleConfig,
-    types::{BootstrapSettings, SamlSettings, ScimSettings},
+    types::{SamlSettings, ScimSettings},
 };
 use model::{Error, Result};
 use std::path::PathBuf;
-use transport::BootstrapConfig;
+use transport::{EnvReader, split_csv_entries};
 
 impl ConsoleConfig {
     pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        if let Some(v) = non_empty(&get, "GAMJA_CONSOLE_BIND") {
-            self.bind = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CONSOLE_BIND"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_METRICS_BIND") {
-            if matches!(v.as_str(), "off" | "none" | "disabled") {
-                self.metrics_bind = None;
-            } else {
-                self.metrics_bind = Some(
-                    v.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND"))?,
-                );
-            }
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_PUBLIC_ORIGIN") {
-            self.public_origin = v;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_ALLOW_INSECURE_LOOPBACK") {
-            self.allow_insecure_loopback = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_IPS") {
-            self.trusted_proxy_ips = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    s.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS"))
-                })
-                .collect::<Result<_>>()?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_CIDRS") {
-            self.trusted_proxy_cidrs = v
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_S3_ENDPOINT") {
-            self.s3_endpoint = Some(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_TABLE_ENDPOINT") {
-            self.table_endpoint = Some(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_WEBDAV_ENDPOINT") {
-            self.webdav_endpoint = Some(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_HOST") {
-            self.nfs_public_host = v;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_PORT") {
-            self.nfs_public_port = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_NFS_PORT"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_REGISTRY_ENDPOINT") {
-            self.registry_endpoint = Some(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_CONSOLE_UPLOAD_WORK_DIR") {
-            self.upload_work_directory = PathBuf::from(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_CONSOLE_ALLOW_DIRECT_ADMIN") {
-            self.allow_direct_admin = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_CONSOLE_INTERVAL_SECS") {
-            self.interval_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CONSOLE_INTERVAL_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_CONSOLE_HISTORY_SAMPLES") {
-            self.history_samples = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CONSOLE_HISTORY_SAMPLES"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_CONSOLE_REGISTRY_ROLES_JSON") {
+        let env = EnvReader::new(get);
+        env.set_parsed(
+            "GAMJA_CONSOLE_BIND",
+            &mut self.bind,
+            "invalid GAMJA_CONSOLE_BIND",
+        )?;
+        env.set_metrics_bind(&mut self.metrics_bind)?;
+        env.apply_origin_security_env(
+            &["GAMJA_PUBLIC_ORIGIN"],
+            &mut self.public_origin,
+            &mut self.allow_insecure_loopback,
+            &mut self.trusted_proxy_ips,
+            &mut self.trusted_proxy_cidrs,
+        )?;
+        env.set_opt_str("GAMJA_S3_ENDPOINT", &mut self.s3_endpoint);
+        env.set_opt_str("GAMJA_TABLE_ENDPOINT", &mut self.table_endpoint);
+        env.set_opt_str("GAMJA_WEBDAV_ENDPOINT", &mut self.webdav_endpoint);
+        env.set_str("GAMJA_NFS_HOST", &mut self.nfs_public_host);
+        env.set_parsed(
+            "GAMJA_NFS_PORT",
+            &mut self.nfs_public_port,
+            "invalid GAMJA_NFS_PORT",
+        )?;
+        env.set_opt_str("GAMJA_REGISTRY_ENDPOINT", &mut self.registry_endpoint);
+        env.set_path(
+            "GAMJA_CONSOLE_UPLOAD_WORK_DIR",
+            &mut self.upload_work_directory,
+        );
+        env.set_bool(
+            "GAMJA_CONSOLE_ALLOW_DIRECT_ADMIN",
+            &mut self.allow_direct_admin,
+        )?;
+        env.set_parsed(
+            "GAMJA_CONSOLE_INTERVAL_SECS",
+            &mut self.interval_seconds,
+            "invalid GAMJA_CONSOLE_INTERVAL_SECS",
+        )?;
+        env.set_parsed(
+            "GAMJA_CONSOLE_HISTORY_SAMPLES",
+            &mut self.history_samples,
+            "invalid GAMJA_CONSOLE_HISTORY_SAMPLES",
+        )?;
+        if let Some(v) = env.get("GAMJA_CONSOLE_REGISTRY_ROLES_JSON") {
             self.registry_roles = serde_json::from_str(&v)
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_CONSOLE_REGISTRY_ROLES_JSON"))?;
         }
-        if let Some(v) = non_empty(&get, "GAMJA_ADMIN_BOOTSTRAP_PASSWORD") {
-            if non_empty(&get, "GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE").is_some() {
+        self.apply_auth_env(&env)?;
+        env.apply_drain_and_agent_wait(
+            &mut self.drain_timeout_seconds,
+            &mut self.agent_wait_seconds,
+        )?;
+        env.set_opt_str("GAMJA_AUTOPILOT_URL", &mut self.autopilot_url);
+        env.set_opt_str("GAMJA_AUTOPILOT_API_TOKEN", &mut self.autopilot_api_token);
+        env.apply_bootstrap_settings(&mut self.bootstrap)
+    }
+
+    fn apply_auth_env<F: Fn(&str) -> Option<String>>(&mut self, env: &EnvReader<F>) -> Result<()> {
+        if let Some(v) = env.get("GAMJA_ADMIN_BOOTSTRAP_PASSWORD") {
+            if env.has("GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE") {
                 return Err(Error::InvalidArgument(
                     "GAMJA_ADMIN_BOOTSTRAP_PASSWORD and GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE are mutually exclusive",
                 ));
             }
             self.auth.bootstrap_admin_password = Some(v);
-        } else if let Some(v) = non_empty(&get, "GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE") {
+        } else if let Some(v) = env.get("GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE") {
             let path = PathBuf::from(v);
             if !path.is_absolute() {
                 return Err(Error::InvalidArgument(
@@ -105,84 +83,41 @@ impl ConsoleConfig {
             }
             self.auth.bootstrap_admin_password_file = Some(path);
         }
-        if let Some(v) = non_empty(&get, "GAMJA_RBAC_POLICY_CSV") {
-            let scopes = non_empty(&get, "GAMJA_RBAC_SCOPES")
-                .map(|s| {
-                    s.split(',')
-                        .map(|x| x.trim().to_owned())
-                        .filter(|x| !x.is_empty())
-                        .collect()
-                })
+        if let Some(v) = env.get("GAMJA_RBAC_POLICY_CSV") {
+            let scopes = env
+                .get("GAMJA_RBAC_SCOPES")
+                .map(|s| split_csv_entries(&s))
                 .unwrap_or_else(|| vec!["groups".to_owned()]);
-            let default_role = non_empty(&get, "GAMJA_RBAC_DEFAULT_ROLE");
             self.auth.rbac = Some(auth::rbac::Settings {
                 scopes,
-                default_role,
+                default_role: env.get("GAMJA_RBAC_DEFAULT_ROLE"),
                 policy_csv: v,
             });
         }
-        if let Some(entity_id) = non_empty(&get, "GAMJA_SAML_ENTITY_ID")
-            && let Some(sso_url) = non_empty(&get, "GAMJA_SAML_SSO_URL")
-        {
-            let cert_file = non_empty(&get, "GAMJA_SAML_IDP_CERT_FILE").map(PathBuf::from);
-            let cert_pem = non_empty(&get, "GAMJA_SAML_IDP_CERT_PEM");
+        if let (Some(entity_id), Some(sso_url)) = (
+            env.get("GAMJA_SAML_ENTITY_ID"),
+            env.get("GAMJA_SAML_SSO_URL"),
+        ) {
             self.auth.saml = Some(SamlSettings {
                 entity_id,
                 sso_url,
-                sp_entity_id: non_empty(&get, "GAMJA_SAML_SP_ENTITY_ID"),
-                idp_certificate_pem: cert_pem,
-                idp_certificate_file: cert_file,
-                groups_attribute: non_empty(&get, "GAMJA_SAML_GROUPS_ATTR"),
-                roles_attribute: non_empty(&get, "GAMJA_SAML_ROLES_ATTR"),
-                email_attribute: non_empty(&get, "GAMJA_SAML_EMAIL_ATTR"),
-                name_attribute: non_empty(&get, "GAMJA_SAML_NAME_ATTR"),
+                sp_entity_id: env.get("GAMJA_SAML_SP_ENTITY_ID"),
+                idp_certificate_pem: env.get("GAMJA_SAML_IDP_CERT_PEM"),
+                idp_certificate_file: env.get("GAMJA_SAML_IDP_CERT_FILE").map(PathBuf::from),
+                groups_attribute: env.get("GAMJA_SAML_GROUPS_ATTR"),
+                roles_attribute: env.get("GAMJA_SAML_ROLES_ATTR"),
+                email_attribute: env.get("GAMJA_SAML_EMAIL_ATTR"),
+                name_attribute: env.get("GAMJA_SAML_NAME_ATTR"),
                 clock_skew_seconds: None,
-                label: non_empty(&get, "GAMJA_SAML_LABEL"),
+                label: env.get("GAMJA_SAML_LABEL"),
             });
         }
-        if let Some(v) = non_empty(&get, "GAMJA_SCIM_ENABLED") {
-            let enabled = parse_bool(&v)?;
-            let env_name = non_empty(&get, "GAMJA_SCIM_BEARER_TOKEN_ENV");
+        if let Some(enabled) = env.get_bool("GAMJA_SCIM_ENABLED")? {
             self.auth.scim = Some(ScimSettings {
                 enabled,
-                bearer_token_env: env_name,
+                bearer_token_env: env.get("GAMJA_SCIM_BEARER_TOKEN_ENV"),
             });
         }
-        if let Some(v) = non_empty(&get, "GAMJA_DRAIN_TIMEOUT_SECS") {
-            self.drain_timeout_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_DRAIN_TIMEOUT_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_AGENT_WAIT_SECS") {
-            self.agent_wait_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT_WAIT_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_AUTOPILOT_URL") {
-            self.autopilot_url = Some(v);
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_AUTOPILOT_API_TOKEN") {
-            self.autopilot_api_token = Some(v);
-        }
-        if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
-        {
-            let boot = BootstrapConfig::from_env_with(&get)?;
-            self.bootstrap = Some(BootstrapSettings::from(boot));
-        }
         Ok(())
-    }
-}
-
-fn non_empty(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-fn parse_bool(raw: &str) -> Result<bool> {
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(Error::InvalidArgument("invalid boolean env value")),
     }
 }

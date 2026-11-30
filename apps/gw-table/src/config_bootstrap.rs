@@ -11,7 +11,3 @@ pub(super) fn build_bootstrap_config(
 ) -> Result<BootstrapConfig> {
     BootstrapSettings::resolve(bootstrap, "gamja-gw-table")
 }
-
-pub(super) fn from_bootstrap_config(boot: BootstrapConfig) -> BootstrapSettings {
-    BootstrapSettings::from(boot)
-}

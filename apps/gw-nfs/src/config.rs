@@ -4,32 +4,26 @@ use ipnet::IpNet;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
-    io::Read,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::Path,
 };
-use transport::BootstrapConfig;
-
-const MAX_CONFIG_BYTES: usize = 128 * 1024;
+use transport::{
+    BootstrapConfig, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_drain_secs,
+    default_metrics_bind, default_true, loopback_addr, read_bounded_utf8_config,
+    validate_distinct_metrics_port,
+};
 
 /// Parsed allowed peer lists: exact IP addresses and `(network, prefix_len)` CIDRs.
 pub type AllowedPeers = (Vec<IpAddr>, Vec<(IpAddr, u8)>);
 
-fn default_bind() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 2049))
-}
-fn default_metrics_bind() -> Option<SocketAddr> {
-    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9090)))
+const fn default_bind() -> SocketAddr {
+    loopback_addr(2049)
 }
 fn default_allowed_peers() -> Vec<String> {
     vec!["127.0.0.1/32".to_owned(), "::1/128".to_owned()]
 }
 const fn default_dataset() -> u64 {
     1
-}
-const fn default_true() -> bool {
-    true
 }
 const fn default_connections() -> usize {
     32
@@ -48,12 +42,6 @@ const fn default_replay_bytes() -> usize {
 }
 const fn default_lease_secs() -> u64 {
     90
-}
-const fn default_drain_secs() -> u64 {
-    30
-}
-const fn default_agent_wait_secs() -> u64 {
-    30
 }
 
 /// Optional TOML bootstrap settings (`GAMJA_CONTROLLER` / `GAMJA_AGENT` env takes precedence).
@@ -128,18 +116,13 @@ impl Default for NfsGatewayConfig {
 
 impl NfsGatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
-        let mut raw = Vec::new();
-        File::open(path)?
-            .take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_CONFIG_BYTES {
-            return Err(Error::InvalidArgument(
-                "gamja-gw-nfs config exceeds 128 KiB",
-            ));
-        }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| Error::InvalidArgument("gamja-gw-nfs config must be UTF-8"))?;
-        let mut cfg: Self = toml::from_str(text)
+        let text = read_bounded_utf8_config(
+            path,
+            DEFAULT_CONFIG_BYTES,
+            "gamja-gw-nfs config exceeds 128 KiB",
+            "gamja-gw-nfs config must be UTF-8",
+        )?;
+        let mut cfg: Self = toml::from_str(&text)
             .map_err(|_| Error::InvalidArgument("invalid gamja-gw-nfs TOML config"))?;
         cfg.apply_env_with(|k| std::env::var(k).ok())?;
         cfg.validate()?;
@@ -158,67 +141,31 @@ impl NfsGatewayConfig {
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_BIND") {
-            self.bind = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_NFS_BIND"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_METRICS_BIND") {
-            if matches!(v.as_str(), "off" | "none" | "disabled") {
-                self.metrics_bind = None;
-            } else {
-                self.metrics_bind = Some(
-                    v.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND"))?,
-                );
-            }
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_DATASET") {
-            let ds = v
-                .parse::<u64>()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_NFS_DATASET"))?;
+        let env = EnvReader::new(get);
+        env.set_parsed("GAMJA_NFS_BIND", &mut self.bind, "invalid GAMJA_NFS_BIND")?;
+        env.set_metrics_bind(&mut self.metrics_bind)?;
+        if let Some(ds) = env.parse::<u64>("GAMJA_NFS_DATASET", "invalid GAMJA_NFS_DATASET")? {
             self.state_dataset = ds;
             self.root_dataset = Some(ds);
         }
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_STATE_DATASET") {
-            self.state_dataset = v
-                .parse::<u64>()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_NFS_STATE_DATASET"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_ALLOWED_PEERS") {
-            self.allowed_peers = v
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_ROOT_SQUASH") {
-            self.root_squash = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_READ_ONLY") {
-            self.read_only = parse_bool(&v)?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_NFS_LEASE_SECS") {
-            self.lease_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_NFS_LEASE_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_DRAIN_TIMEOUT_SECS") {
-            self.drain_timeout_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_DRAIN_TIMEOUT_SECS"))?;
-        }
-        if let Some(v) = non_empty(&get, "GAMJA_AGENT_WAIT_SECS") {
-            self.agent_wait_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT_WAIT_SECS"))?;
-        }
-        if non_empty(&get, "GAMJA_CONTROLLER").is_some() || non_empty(&get, "GAMJA_AGENT").is_some()
-        {
-            let boot = BootstrapConfig::from_env_with(&get)?;
-            self.bootstrap = Some(BootstrapSettings::from(boot));
-        }
-        Ok(())
+        env.set_parsed(
+            "GAMJA_NFS_STATE_DATASET",
+            &mut self.state_dataset,
+            "invalid GAMJA_NFS_STATE_DATASET",
+        )?;
+        env.set_csv("GAMJA_NFS_ALLOWED_PEERS", &mut self.allowed_peers);
+        env.set_bool("GAMJA_NFS_ROOT_SQUASH", &mut self.root_squash)?;
+        env.set_bool("GAMJA_NFS_READ_ONLY", &mut self.read_only)?;
+        env.set_parsed(
+            "GAMJA_NFS_LEASE_SECS",
+            &mut self.lease_seconds,
+            "invalid GAMJA_NFS_LEASE_SECS",
+        )?;
+        env.apply_drain_and_agent_wait(
+            &mut self.drain_timeout_seconds,
+            &mut self.agent_wait_seconds,
+        )?;
+        env.apply_bootstrap_settings(&mut self.bootstrap)
     }
 
     pub fn parse_allowed_peers(&self) -> Result<AllowedPeers> {
@@ -266,35 +213,14 @@ impl NfsGatewayConfig {
         {
             return Err(Error::InvalidArgument("invalid gamja-gw-nfs limits"));
         }
-        if let Some(metrics) = self.metrics_bind
-            && metrics.port() != 0
-            && self.bind.port() != 0
-            && metrics.port() == self.bind.port()
-            && (metrics.ip() == self.bind.ip()
-                || metrics.ip().is_unspecified()
-                || self.bind.ip().is_unspecified())
-        {
-            return Err(Error::InvalidArgument(
-                "NFS bind and metrics_bind cannot share a port",
-            ));
-        }
+        validate_distinct_metrics_port(
+            self.bind,
+            self.metrics_bind,
+            "NFS bind and metrics_bind cannot share a port",
+        )?;
         if self.bootstrap.is_some() {
             let _ = self.build_bootstrap_config()?;
         }
         Ok(())
-    }
-}
-
-fn non_empty(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-fn parse_bool(raw: &str) -> Result<bool> {
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(Error::InvalidArgument("invalid boolean env value")),
     }
 }

@@ -1,6 +1,6 @@
 use super::helpers::{
     DEFAULT_PEER_CAPACITY_BYTES, DEFAULT_RPC_TIMEOUT_MS, MAX_CATCHUP_BYTES, MAX_RPC_TIMEOUT_MS,
-    MIN_CATCHUP_BYTES, MIN_RPC_TIMEOUT_MS, default_true, normalize_path, paths_overlap, resolve,
+    MIN_CATCHUP_BYTES, MIN_RPC_TIMEOUT_MS, normalize_path, paths_overlap, resolve,
     synthetic_peer_pool_id, valid_domain_id, valid_path, validate_backing_devices,
 };
 use contracts::replication::{
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use transport::{ClientConfig, ReplicationClient};
+use transport::{ClientConfig, ReplicationClient, default_true};
 
 const fn default_term() -> u64 {
     1
