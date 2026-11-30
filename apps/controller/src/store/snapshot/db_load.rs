@@ -32,7 +32,7 @@ use contracts::{
     table::{PartitionDirectorySnapshot, TableSchema},
     unified_view::ProjectionRef,
 };
-use kv::{Database, ReadTransaction, TableDefinition};
+use kv::{Database, ReadOnlyTable, ReadTransaction, TableDefinition};
 use model::{Error, Result};
 use serde::de::DeserializeOwned;
 use std::{
@@ -41,22 +41,72 @@ use std::{
 };
 use transport::control::{Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
-fn load_arc_map<T: DeserializeOwned>(
+fn load_optional_json<T: DeserializeOwned>(
+    tbl: &ReadOnlyTable<&[u8], &[u8]>,
+    key: &[u8],
+    err_msg: &'static str,
+) -> Result<Option<T>> {
+    tbl.get(key)?
+        .map(|val| {
+            serde_json::from_slice::<T>(val.value()).map_err(|_| Error::Corruption(err_msg.into()))
+        })
+        .transpose()
+}
+
+fn load_btree_map<K: Ord, T: DeserializeOwned>(
     tx: &ReadTransaction,
     table: TableDefinition<&[u8], &[u8]>,
     err_msg: &'static str,
-    key_fn: impl Fn(&T) -> &str,
-) -> Result<BTreeMap<Arc<str>, Arc<T>>> {
+    key_fn: impl Fn(&T) -> K,
+) -> Result<BTreeMap<K, Arc<T>>> {
     let tbl = tx.open_table(table)?;
     let mut out = BTreeMap::new();
     for row in tbl.iter()? {
         let (_, val) = row?;
         let rec: T =
             serde_json::from_slice(val.value()).map_err(|_| Error::Corruption(err_msg.into()))?;
-        let key: Arc<str> = Arc::from(key_fn(&rec));
+        let key = key_fn(&rec);
         out.insert(key, Arc::new(rec));
     }
     Ok(out)
+}
+
+fn load_arc_map<T: DeserializeOwned>(
+    tx: &ReadTransaction,
+    table: TableDefinition<&[u8], &[u8]>,
+    err_msg: &'static str,
+    key_fn: impl Fn(&T) -> &str,
+) -> Result<BTreeMap<Arc<str>, Arc<T>>> {
+    load_btree_map(tx, table, err_msg, |rec| Arc::from(key_fn(rec)))
+}
+
+fn insert_ops_entry<T: DeserializeOwned>(
+    map: &mut BTreeMap<Arc<str>, Arc<T>>,
+    raw: &[u8],
+    err_msg: &'static str,
+    key_fn: impl FnOnce(&T) -> String,
+) -> Result<()> {
+    let rec: T = serde_json::from_slice(raw).map_err(|_| Error::Corruption(err_msg.into()))?;
+    let id: Arc<str> = Arc::from(key_fn(&rec));
+    map.insert(id, Arc::new(rec));
+    Ok(())
+}
+
+struct OpsStateEntries {
+    branches: BTreeMap<Arc<str>, Arc<BranchRef>>,
+    branch_timestamps: BTreeMap<u64, u64>,
+    projections: BTreeMap<Arc<str>, Arc<ProjectionRef>>,
+    autorag_policies: BTreeMap<Arc<str>, Arc<AutoRagPolicy>>,
+    autorag_stats: BTreeMap<Arc<str>, Arc<AutoRagStats>>,
+    autorag_dlq: BTreeMap<Arc<str>, Arc<AutoRagDlqEntry>>,
+    scrub_iops_limits: BTreeMap<Arc<str>, Arc<ScrubIopsLimitRecord>>,
+    rebalance_throttles: BTreeMap<Arc<str>, Arc<RebalanceThrottleRecord>>,
+}
+
+struct LoadedOpsState {
+    feature_gate: ClusterFeatureGate,
+    entries: OpsStateEntries,
+    security: SecuritySnapshot,
 }
 
 pub(in crate::store) fn build_snapshot_from_db(
@@ -65,43 +115,46 @@ pub(in crate::store) fn build_snapshot_from_db(
     log: &CatchupLog,
 ) -> Result<ControllerReadSnapshot> {
     let tx = db.begin_read()?;
+    let ops_state = load_ops_state(&tx)?;
+    let topology = load_topology_snapshot(&tx, meta, log, ops_state.feature_gate)?;
+    let catalog = load_catalog_snapshot(&tx)?;
+    let ops = load_ops_snapshot(&tx, ops_state.entries)?;
 
+    Ok(ControllerReadSnapshot {
+        topology,
+        catalog,
+        ops,
+        security: ops_state.security,
+    })
+}
+
+fn load_topology_snapshot(
+    tx: &ReadTransaction,
+    meta: &RaftMeta,
+    log: &CatchupLog,
+    feature_gate: ClusterFeatureGate,
+) -> Result<TopologySnapshot> {
     let ca_tbl = tx.open_table(CA_STATE)?;
-    let ca_root = ca_tbl
-        .get(CA_ROOT_KEY)?
-        .map(|val| {
-            serde_json::from_slice::<CaRootRecord>(val.value())
-                .map(Arc::new)
-                .map_err(|_| Error::Corruption("corrupt ca_state root record".into()))
-        })
-        .transpose()?;
+    let ca_root =
+        load_optional_json::<CaRootRecord>(&ca_tbl, CA_ROOT_KEY, "corrupt ca_state root record")?
+            .map(Arc::new);
 
-    let tok_tbl = tx.open_table(JOIN_TOKENS)?;
-    let mut join_tokens = BTreeMap::new();
-    for row in tok_tbl.iter()? {
-        let (_, val) = row?;
-        let rec: JoinTokenRecord = serde_json::from_slice(val.value())
-            .map_err(|_| Error::Corruption("corrupt join_tokens record".into()))?;
-        join_tokens.insert(rec.token_id, Arc::new(rec));
-    }
-
-    let agents_tbl = tx.open_table(AGENTS)?;
-    let mut agents_by_replica = BTreeMap::new();
-    for row in agents_tbl.iter()? {
-        let (_, val) = row?;
-        let rec: AgentRecord = serde_json::from_slice(val.value())
-            .map_err(|_| Error::Corruption("corrupt agents record".into()))?;
-        agents_by_replica.insert(rec.replica_id, Arc::new(rec));
-    }
-
-    let grp_tbl = tx.open_table(REPLICA_GROUPS)?;
-    let mut replica_groups = BTreeMap::new();
-    for row in grp_tbl.iter()? {
-        let (_, val) = row?;
-        let rec: ReplicaGroupRecord = serde_json::from_slice(val.value())
-            .map_err(|_| Error::Corruption("corrupt replica_groups record".into()))?;
-        replica_groups.insert(rec.group_id, Arc::new(rec));
-    }
+    let join_tokens = load_btree_map(
+        tx,
+        JOIN_TOKENS,
+        "corrupt join_tokens record",
+        |rec: &JoinTokenRecord| rec.token_id,
+    )?;
+    let agents_by_replica =
+        load_btree_map(tx, AGENTS, "corrupt agents record", |rec: &AgentRecord| {
+            rec.replica_id
+        })?;
+    let replica_groups = load_btree_map(
+        tx,
+        REPLICA_GROUPS,
+        "corrupt replica_groups record",
+        |rec: &ReplicaGroupRecord| rec.group_id,
+    )?;
 
     let plc_tbl = tx.open_table(PLACEMENTS)?;
     let mut placements = BTreeMap::new();
@@ -119,6 +172,36 @@ pub(in crate::store) fn build_snapshot_from_db(
     let certs_tbl = tx.open_table(ISSUED_CERTS)?;
     let issued_certs_count = certs_tbl.len()? as usize;
 
+    let placement_policies = load_arc_map(
+        tx,
+        PLACEMENT_POLICIES,
+        "corrupt placement_policies record",
+        |p: &PlacementPolicyRecord| p.policy_id.as_str(),
+    )?;
+
+    let mut topology = TopologySnapshot {
+        meta: meta.clone(),
+        last_cursor: log.last_cursor(meta.applied_order, meta.applied_term),
+        earliest_order: log.earliest_order(),
+        ca_root,
+        join_tokens: Arc::new(join_tokens),
+        join_token_summaries: Arc::new(Vec::new()),
+        agents_by_replica: Arc::new(agents_by_replica),
+        agents_by_node: Arc::new(BTreeMap::new()),
+        agents_sorted: Arc::new(Vec::new()),
+        replica_groups: Arc::new(replica_groups),
+        placements: Arc::new(placements),
+        placement_policies: Arc::new(placement_policies),
+        issued_certs_count,
+        feature_gate: Arc::new(feature_gate),
+        delta_ring: EphemeralDeltaRing::default(),
+    };
+    topology.rebuild_join_token_summaries();
+    topology.rebuild_agent_projections();
+    Ok(topology)
+}
+
+fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
     let tables_tbl = tx.open_table(TABLE_CATALOG)?;
     let mut table_catalog = TableCatalog::default();
     for row in tables_tbl.iter()? {
@@ -140,13 +223,13 @@ pub(in crate::store) fn build_snapshot_from_db(
         partition_directory.partitions.insert(dir.table_id, dir);
     }
 
-    let placement_policies = load_arc_map(
-        &tx,
-        PLACEMENT_POLICIES,
-        "corrupt placement_policies record",
-        |p: &PlacementPolicyRecord| p.policy_id.as_str(),
-    )?;
+    Ok(CatalogSnapshot {
+        table_catalog: Arc::new(table_catalog),
+        partition_directory: Arc::new(partition_directory),
+    })
+}
 
+fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<OpsSnapshot> {
     let outbox_tbl = tx.open_table(OUTBOX_EVENTS)?;
     let mut outbox = VecDeque::new();
     for row in outbox_tbl.iter()? {
@@ -160,53 +243,81 @@ pub(in crate::store) fn build_snapshot_from_db(
     }
 
     let hooks = load_arc_map(
-        &tx,
+        tx,
         HOOK_CONFIGS,
         "corrupt hook_configs record",
         |h: &StoredHookConfig| h.id.as_str(),
     )?;
     let hook_dlq = load_arc_map(
-        &tx,
+        tx,
         HOOK_DLQ,
         "corrupt hook_dlq record",
         |e: &HookDlqEntry| e.entry_id.as_str(),
     )?;
     let quotas = load_arc_map(
-        &tx,
+        tx,
         TENANT_QUOTAS,
         "corrupt tenant_quotas record",
         |q: &TenantQuota| q.tenant_id.as_str(),
     )?;
     let ilm_policies = load_arc_map(
-        &tx,
+        tx,
         ILM_POLICIES,
         "corrupt ilm_policies record",
         |p: &IlmPolicy| p.policy_id.as_str(),
     )?;
     let snapshot_schedules = load_arc_map(
-        &tx,
+        tx,
         SNAPSHOT_SCHEDULES,
         "corrupt snapshot_schedules record",
         |s: &SnapshotSchedule| s.schedule_id.as_str(),
     )?;
 
+    Ok(OpsSnapshot {
+        outbox: Arc::new(outbox),
+        hooks: Arc::new(hooks),
+        hook_dlq: Arc::new(hook_dlq),
+        quotas: Arc::new(quotas),
+        ilm_policies: Arc::new(ilm_policies),
+        snapshot_schedules: Arc::new(snapshot_schedules),
+        branches: Arc::new(entries.branches),
+        branch_timestamps: Arc::new(entries.branch_timestamps),
+        projections: Arc::new(entries.projections),
+        autorag_policies: Arc::new(entries.autorag_policies),
+        autorag_stats: Arc::new(entries.autorag_stats),
+        autorag_dlq: Arc::new(entries.autorag_dlq),
+        scrub_iops_limits: Arc::new(entries.scrub_iops_limits),
+        rebalance_throttles: Arc::new(entries.rebalance_throttles),
+    })
+}
+
+fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
     let ops_tbl = tx.open_table(OPS_STATE)?;
-    let feature_gate = ops_tbl
-        .get(OPS_FEATURE_GATE_KEY)?
-        .map(|val| {
-            serde_json::from_slice::<ClusterFeatureGate>(val.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state feature_gate record".into()))
-        })
-        .transpose()?
-        .unwrap_or_else(default_cluster_feature_gate);
-    let external_auth = ops_tbl
-        .get(OPS_EXTERNAL_AUTH_KEY)?
-        .map(|val| {
-            serde_json::from_slice::<StoredExternalAuthConfig>(val.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state external_auth record".into()))
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let feature_gate = load_optional_json::<ClusterFeatureGate>(
+        &ops_tbl,
+        OPS_FEATURE_GATE_KEY,
+        "corrupt ops_state feature_gate record",
+    )?
+    .unwrap_or_else(default_cluster_feature_gate);
+    let external_auth = load_optional_json::<StoredExternalAuthConfig>(
+        &ops_tbl,
+        OPS_EXTERNAL_AUTH_KEY,
+        "corrupt ops_state external_auth record",
+    )?
+    .unwrap_or_default();
+    let shield_policy = load_optional_json::<ShieldPolicy>(
+        &ops_tbl,
+        OPS_SHIELD_POLICY_KEY,
+        "corrupt ops_state shield_policy record",
+    )?
+    .unwrap_or_default();
+    let shield_suspected_alerts_total = load_optional_json::<u64>(
+        &ops_tbl,
+        OPS_SHIELD_ALERTS_TOTAL_KEY,
+        "corrupt ops_state shield_alerts_total record",
+    )?
+    .unwrap_or(0);
+
     let mut branches = BTreeMap::new();
     let mut branch_timestamps = BTreeMap::new();
     let mut projections = BTreeMap::new();
@@ -217,74 +328,76 @@ pub(in crate::store) fn build_snapshot_from_db(
     let mut quarantined_principals = BTreeMap::new();
     let mut scrub_iops_limits = BTreeMap::new();
     let mut rebalance_throttles = BTreeMap::new();
-    let shield_policy = ops_tbl
-        .get(OPS_SHIELD_POLICY_KEY)?
-        .map(|val| {
-            serde_json::from_slice::<ShieldPolicy>(val.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state shield_policy record".into()))
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let shield_suspected_alerts_total = ops_tbl
-        .get(OPS_SHIELD_ALERTS_TOTAL_KEY)?
-        .map(|val| {
-            serde_json::from_slice::<u64>(val.value()).map_err(|_| {
-                Error::Corruption("corrupt ops_state shield_alerts_total record".into())
-            })
-        })
-        .transpose()?
-        .unwrap_or(0);
+
     for row in ops_tbl.iter()? {
         let (k, v) = row?;
         let key_bytes = k.value();
+        let val_bytes = v.value();
         if key_bytes.starts_with(OPS_BRANCH_PREFIX) {
-            let rec: BranchRef = serde_json::from_slice(v.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state branch record".into()))?;
-            let id: Arc<str> = Arc::from(rec.branch_id.as_str());
-            branches.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut branches,
+                val_bytes,
+                "corrupt ops_state branch record",
+                |rec: &BranchRef| rec.branch_id.as_str().to_owned(),
+            )?;
         } else if key_bytes.starts_with(OPS_PROJECTION_PREFIX) {
-            let rec: ProjectionRef = serde_json::from_slice(v.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state projection record".into()))?;
-            let id: Arc<str> = Arc::from(rec.projection_id.as_str());
-            projections.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut projections,
+                val_bytes,
+                "corrupt ops_state projection record",
+                |rec: &ProjectionRef| rec.projection_id.as_str().to_owned(),
+            )?;
         } else if key_bytes.starts_with(OPS_AUTORAG_POLICY_PREFIX) {
-            let rec: AutoRagPolicy = serde_json::from_slice(v.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state autorag policy record".into()))?;
-            let id: Arc<str> = Arc::from(rec.policy_id.as_str());
-            autorag_policies.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut autorag_policies,
+                val_bytes,
+                "corrupt ops_state autorag policy record",
+                |rec: &AutoRagPolicy| rec.policy_id.clone(),
+            )?;
         } else if key_bytes.starts_with(OPS_AUTORAG_STATS_PREFIX) {
-            let rec: AutoRagStats = serde_json::from_slice(v.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state autorag stats record".into()))?;
-            let id: Arc<str> = Arc::from(rec.policy_id.as_str());
-            autorag_stats.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut autorag_stats,
+                val_bytes,
+                "corrupt ops_state autorag stats record",
+                |rec: &AutoRagStats| rec.policy_id.clone(),
+            )?;
         } else if key_bytes.starts_with(OPS_AUTORAG_DLQ_PREFIX) {
-            let rec: AutoRagDlqEntry = serde_json::from_slice(v.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state autorag dlq record".into()))?;
-            let id: Arc<str> = Arc::from(autorag_dlq_storage_id(&rec.policy_id, &rec.entry_id));
-            autorag_dlq.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut autorag_dlq,
+                val_bytes,
+                "corrupt ops_state autorag dlq record",
+                |rec: &AutoRagDlqEntry| autorag_dlq_storage_id(&rec.policy_id, &rec.entry_id),
+            )?;
         } else if key_bytes.starts_with(OPS_WORM_LOCK_PREFIX) {
-            let rec: WormLockRecord = serde_json::from_slice(v.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state worm_lock record".into()))?;
-            let id: Arc<str> = Arc::from(rec.lock_id.as_str());
-            worm_locks.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut worm_locks,
+                val_bytes,
+                "corrupt ops_state worm_lock record",
+                |rec: &WormLockRecord| rec.lock_id.clone(),
+            )?;
         } else if key_bytes.starts_with(OPS_QUARANTINE_PREFIX) {
-            let rec: QuarantinedPrincipal = serde_json::from_slice(v.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state quarantine record".into()))?;
-            let id: Arc<str> = Arc::from(rec.principal_id.as_str());
-            quarantined_principals.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut quarantined_principals,
+                val_bytes,
+                "corrupt ops_state quarantine record",
+                |rec: &QuarantinedPrincipal| rec.principal_id.clone(),
+            )?;
         } else if key_bytes.starts_with(OPS_SCRUB_IOPS_PREFIX) {
-            let rec: ScrubIopsLimitRecord = serde_json::from_slice(v.value())
-                .map_err(|_| Error::Corruption("corrupt ops_state scrub_iops record".into()))?;
-            let id: Arc<str> = Arc::from(rec.target_node_id.as_str());
-            scrub_iops_limits.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut scrub_iops_limits,
+                val_bytes,
+                "corrupt ops_state scrub_iops record",
+                |rec: &ScrubIopsLimitRecord| rec.target_node_id.clone(),
+            )?;
         } else if key_bytes.starts_with(OPS_REBALANCE_THROTTLE_PREFIX) {
-            let rec: RebalanceThrottleRecord = serde_json::from_slice(v.value()).map_err(|_| {
-                Error::Corruption("corrupt ops_state rebalance_throttle record".into())
-            })?;
-            let id: Arc<str> = Arc::from(rec.target.as_str());
-            rebalance_throttles.insert(id, Arc::new(rec));
+            insert_ops_entry(
+                &mut rebalance_throttles,
+                val_bytes,
+                "corrupt ops_state rebalance_throttle record",
+                |rec: &RebalanceThrottleRecord| rec.target.clone(),
+            )?;
         } else if let Some((ts, _)) = decode_branch_ts_ops_key(key_bytes)
-            && let Ok(gen_bytes) = <[u8; 8]>::try_from(v.value())
+            && let Ok(gen_bytes) = <[u8; 8]>::try_from(val_bytes)
         {
             let gen_num = u64::from_be_bytes(gen_bytes);
             branch_timestamps
@@ -294,47 +407,17 @@ pub(in crate::store) fn build_snapshot_from_db(
         }
     }
 
-    let mut topology = TopologySnapshot {
-        meta: meta.clone(),
-        last_cursor: log.last_cursor(meta.applied_order, meta.applied_term),
-        earliest_order: log.earliest_order(),
-        ca_root,
-        join_tokens: Arc::new(join_tokens),
-        join_token_summaries: Arc::new(Vec::new()),
-        agents_by_replica: Arc::new(agents_by_replica),
-        agents_by_node: Arc::new(BTreeMap::new()),
-        agents_sorted: Arc::new(Vec::new()),
-        replica_groups: Arc::new(replica_groups),
-        placements: Arc::new(placements),
-        placement_policies: Arc::new(placement_policies),
-        issued_certs_count,
-        feature_gate: Arc::new(feature_gate),
-        delta_ring: EphemeralDeltaRing::default(),
-    };
-    topology.rebuild_join_token_summaries();
-    topology.rebuild_agent_projections();
-
-    Ok(ControllerReadSnapshot {
-        topology,
-        catalog: CatalogSnapshot {
-            table_catalog: Arc::new(table_catalog),
-            partition_directory: Arc::new(partition_directory),
-        },
-        ops: OpsSnapshot {
-            outbox: Arc::new(outbox),
-            hooks: Arc::new(hooks),
-            hook_dlq: Arc::new(hook_dlq),
-            quotas: Arc::new(quotas),
-            ilm_policies: Arc::new(ilm_policies),
-            snapshot_schedules: Arc::new(snapshot_schedules),
-            branches: Arc::new(branches),
-            branch_timestamps: Arc::new(branch_timestamps),
-            projections: Arc::new(projections),
-            autorag_policies: Arc::new(autorag_policies),
-            autorag_stats: Arc::new(autorag_stats),
-            autorag_dlq: Arc::new(autorag_dlq),
-            scrub_iops_limits: Arc::new(scrub_iops_limits),
-            rebalance_throttles: Arc::new(rebalance_throttles),
+    Ok(LoadedOpsState {
+        feature_gate,
+        entries: OpsStateEntries {
+            branches,
+            branch_timestamps,
+            projections,
+            autorag_policies,
+            autorag_stats,
+            autorag_dlq,
+            scrub_iops_limits,
+            rebalance_throttles,
         },
         security: SecuritySnapshot {
             external_auth: Arc::new(external_auth),

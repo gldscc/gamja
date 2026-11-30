@@ -24,19 +24,10 @@ pub(super) const fn default_true() -> bool {
 }
 
 pub fn parse_hex16(raw: &str) -> Result<[u8; 16]> {
-    if raw.len() != 32 || !raw.is_ascii() {
-        return Err(Error::InvalidArgument(
-            "16-byte identity must be 32 hexadecimal characters",
-        ));
-    }
-    let mut out = [0u8; 16];
-    let (chunks, _) = raw.as_bytes().as_chunks::<2>();
-    for (slot, chunk) in out.iter_mut().zip(chunks) {
-        let s = std::str::from_utf8(chunk)
-            .map_err(|_| Error::InvalidArgument("invalid hexadecimal identity"))?;
-        *slot = u8::from_str_radix(s, 16)
-            .map_err(|_| Error::InvalidArgument("invalid hexadecimal identity"))?;
-    }
+    let out = model::hex::decode_array_exact::<16>(
+        raw,
+        "16-byte identity must be 32 hexadecimal characters",
+    )?;
     if out == [0u8; 16] {
         return Err(Error::InvalidArgument("16-byte identity must be nonzero"));
     }
@@ -154,5 +145,45 @@ pub(super) fn parse_bool(raw: &str) -> Result<bool> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(Error::InvalidArgument("invalid boolean env value")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex16;
+    use model::Error;
+
+    #[test]
+    fn parse_hex16_validates_length_hex_and_nonzero() {
+        assert_eq!(
+            parse_hex16("00112233445566778899aabbccddeeff").unwrap(),
+            [
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ]
+        );
+        assert_eq!(
+            parse_hex16("00112233445566778899AABBCCDDEEFF").unwrap(),
+            [
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ]
+        );
+        assert!(matches!(
+            parse_hex16("00000000000000000000000000000000"),
+            Err(Error::InvalidArgument("16-byte identity must be nonzero"))
+        ));
+        assert!(matches!(
+            parse_hex16("0011"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_hex16("00112233445566778899aabbccddeefg"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_hex16(" 0112233445566778899aabbccddeeff"),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

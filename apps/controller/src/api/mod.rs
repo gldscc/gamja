@@ -44,6 +44,7 @@ use contracts::{
     },
     replication::{QuorumReplica, ReplicatedBatch},
 };
+use serde::de::DeserializeOwned;
 use std::sync::{Arc, Mutex};
 use transport::{
     ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
@@ -93,6 +94,82 @@ async fn handle_request(
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
+        "/v1/ctrl/consensus/vote"
+        | "/v1/ctrl/consensus/heartbeat"
+        | "/v1/ctrl/consensus/replicate" => handle_consensus_route(state, req).await,
+
+        "/v1/ctrl/enroll"
+        | "/v1/ctrl/renew"
+        | "/v1/ctrl/tokens/issue"
+        | "/v1/ctrl/tokens/list"
+        | "/v1/ctrl/tokens/revoke"
+        | "/v1/ctrl/audit" => handle_pki_and_audit_route(state, req).await,
+
+        "/v1/ctrl/discover" | "/v1/ctrl/watch-delta" | "/v1/ctrl/cluster/snapshot" => {
+            handle_discovery_route(state, req).await
+        }
+
+        "/v1/ctrl/tree-position"
+        | "/v1/ctrl/liveness-delta"
+        | "/v1/ctrl/promotion-audit"
+        | "/v1/ctrl/drain"
+        | "/v1/ctrl/placement-policy"
+        | "/v1/ctrl/placement-policy/get"
+        | "/v1/ctrl/erasure-status"
+        | "/v1/ctrl/events"
+        | "/v1/ctrl/heartbeat"
+        | "/v1/ctrl/admin/force-recover"
+        | "/v1/ctrl/force-recover" => handle_topology_and_autopilot_route(state, req).await,
+
+        "/v1/ctrl/admin/execute" | "/v1/owners" | "/v1/placements" | "/v1/authorize" => {
+            handle_admin_and_placement_route(state, req).await
+        }
+
+        path if path.starts_with("/v1/ctrl/tables/") => {
+            crate::table_api::handle_request(&state.consensus, req).await
+        }
+        path if is_ops_route(path) => crate::ops_api::handle_request(&state.consensus, req).await,
+        _ => error_json(404, "unknown controller API path"),
+    }
+}
+
+fn is_ops_route(path: &str) -> bool {
+    path == "/v1/events/stream"
+        || path.starts_with("/v1/events/stream?")
+        || path.starts_with("/v1/ctrl/events/")
+        || path.starts_with("/v1/ctrl/hooks/")
+        || path.starts_with("/v1/ctrl/ops/")
+}
+
+async fn dispatch_roles_only<F>(
+    req: ControllerHttpRequest,
+    allowed_roles: &[PeerRole],
+    worker_label: &'static str,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    F: FnOnce() -> ControllerHttpResponse + Send + 'static,
+{
+    if let Err(resp) = require_roles(req.peer.as_ref(), allowed_roles) {
+        return resp;
+    }
+    run_blocking(worker_label, handler).await
+}
+
+fn parse_authenticated_json<Req: DeserializeOwned>(
+    req: &ControllerHttpRequest,
+) -> std::result::Result<Req, ControllerHttpResponse> {
+    if req.peer.is_none() {
+        return Err(error_json(401, "mTLS SPIFFE peer certificate required"));
+    }
+    parse_json(&req.body)
+}
+
+async fn handle_consensus_route(
+    state: Arc<ApiState>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match req.path.as_str() {
         "/v1/ctrl/consensus/vote" => {
             dispatch_with_roles(
                 req,
@@ -129,6 +206,15 @@ async fn handle_request(
             )
             .await
         }
+        _ => error_json(404, "unknown controller API path"),
+    }
+}
+
+async fn handle_pki_and_audit_route(
+    state: Arc<ApiState>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match req.path.as_str() {
         "/v1/ctrl/enroll" => {
             let body: EnrollRequest = match parse_json(&req.body) {
                 Ok(v) => v,
@@ -137,9 +223,8 @@ async fn handle_request(
             run_blocking("enroll worker failed", move || handle_enroll(&state, body)).await
         }
         "/v1/ctrl/renew" => {
-            let peer = match req.peer {
-                Some(p) => p,
-                None => return error_json(401, "mTLS SPIFFE peer certificate required"),
+            let Some(peer) = req.peer else {
+                return error_json(401, "mTLS SPIFFE peer certificate required");
             };
             let body: RenewRequest = match parse_json(&req.body) {
                 Ok(v) => v,
@@ -150,26 +235,73 @@ async fn handle_request(
             })
             .await
         }
-        "/v1/ctrl/discover" => {
-            if req.peer.is_none() {
-                return error_json(401, "mTLS SPIFFE peer certificate required");
-            }
-            let body: DiscoverRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            discovery::handle_discover(state, body).await
+        "/v1/ctrl/tokens/issue" => {
+            dispatch_with_roles(
+                req,
+                ADMIN_ROLES,
+                "token issue worker failed",
+                move |peer, body: JoinTokenSpec| handle_issue_token(&state, peer, body),
+            )
+            .await
         }
+        "/v1/ctrl/tokens/list" => {
+            dispatch_roles_only(req, ADMIN_ROLES, "token list worker failed", move || {
+                handle_list_tokens(&state)
+            })
+            .await
+        }
+        "/v1/ctrl/tokens/revoke" => {
+            dispatch_with_roles(
+                req,
+                ADMIN_ROLES,
+                "token revoke worker failed",
+                move |peer, body: RevokeJoinTokenRequest| handle_revoke_token(&state, peer, body),
+            )
+            .await
+        }
+        "/v1/ctrl/audit" => {
+            dispatch_optional_with_roles(
+                req,
+                ADMIN_ROLES,
+                "audit list worker failed",
+                move |_, body: AuditListRequest| handle_list_audit(&state, body),
+            )
+            .await
+        }
+        _ => error_json(404, "unknown controller API path"),
+    }
+}
+
+async fn handle_discovery_route(
+    state: Arc<ApiState>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match req.path.as_str() {
+        "/v1/ctrl/discover" => match parse_authenticated_json::<DiscoverRequest>(&req) {
+            Ok(body) => discovery::handle_discover(state, body).await,
+            Err(resp) => resp,
+        },
         "/v1/ctrl/watch-delta" => {
-            if req.peer.is_none() {
-                return error_json(401, "mTLS SPIFFE peer certificate required");
+            match parse_authenticated_json::<WatchTopologyDeltaRequest>(&req) {
+                Ok(body) => discovery::handle_watch_delta(state, body).await,
+                Err(resp) => resp,
             }
-            let body: WatchTopologyDeltaRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            discovery::handle_watch_delta(state, body).await
         }
+        "/v1/ctrl/cluster/snapshot" => {
+            dispatch_roles_only(req, SNAPSHOT_ROLES, "snapshot worker failed", move || {
+                discovery::handle_cluster_snapshot(&state)
+            })
+            .await
+        }
+        _ => error_json(404, "unknown controller API path"),
+    }
+}
+
+async fn handle_topology_and_autopilot_route(
+    state: Arc<ApiState>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match req.path.as_str() {
         "/v1/ctrl/tree-position" => {
             dispatch_optional_with_roles(
                 req,
@@ -237,19 +369,16 @@ async fn handle_request(
             .await
         }
         "/v1/ctrl/erasure-status" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), READ_AND_AGENT_ROLES) {
-                return resp;
-            }
-            run_blocking("erasure-status worker failed", move || {
-                autopilot_ctrl::handle_erasure_status(&state.consensus)
-            })
+            dispatch_roles_only(
+                req,
+                READ_AND_AGENT_ROLES,
+                "erasure-status worker failed",
+                move || autopilot_ctrl::handle_erasure_status(&state.consensus),
+            )
             .await
         }
         "/v1/ctrl/events" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), ADMIN_ROLES) {
-                return resp;
-            }
-            run_blocking("events worker failed", move || {
+            dispatch_roles_only(req, ADMIN_ROLES, "events worker failed", move || {
                 autopilot_ctrl::handle_list_events(&state.consensus)
             })
             .await
@@ -265,57 +394,12 @@ async fn handle_request(
             )
             .await
         }
-        "/v1/ctrl/cluster/snapshot" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), SNAPSHOT_ROLES) {
-                return resp;
-            }
-            run_blocking("snapshot worker failed", move || {
-                discovery::handle_cluster_snapshot(&state)
-            })
-            .await
-        }
-        "/v1/ctrl/tokens/issue" => {
+        "/v1/ctrl/admin/force-recover" | "/v1/ctrl/force-recover" => {
             dispatch_with_roles(
                 req,
                 ADMIN_ROLES,
-                "token issue worker failed",
-                move |peer, body: JoinTokenSpec| handle_issue_token(&state, peer, body),
-            )
-            .await
-        }
-        "/v1/ctrl/tokens/list" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), ADMIN_ROLES) {
-                return resp;
-            }
-            run_blocking("token list worker failed", move || {
-                handle_list_tokens(&state)
-            })
-            .await
-        }
-        "/v1/ctrl/tokens/revoke" => {
-            dispatch_with_roles(
-                req,
-                ADMIN_ROLES,
-                "token revoke worker failed",
-                move |peer, body: RevokeJoinTokenRequest| handle_revoke_token(&state, peer, body),
-            )
-            .await
-        }
-        "/v1/ctrl/audit" => {
-            dispatch_optional_with_roles(
-                req,
-                ADMIN_ROLES,
-                "audit list worker failed",
-                move |_, body: AuditListRequest| handle_list_audit(&state, body),
-            )
-            .await
-        }
-        "/v1/ctrl/admin/execute" => {
-            dispatch_with_roles(
-                req,
-                ADMIN_ROLES,
-                "admin execute worker failed",
-                move |peer, body: AdminOpRequest| match admin_proxy::execute_admin_op(
+                "force-recover worker failed",
+                move |peer, body: ForceRecoverRequest| match failover::execute_force_recover(
                     &state.consensus,
                     &peer,
                     body,
@@ -326,12 +410,21 @@ async fn handle_request(
             )
             .await
         }
-        "/v1/ctrl/admin/force-recover" | "/v1/ctrl/force-recover" => {
+        _ => error_json(404, "unknown controller API path"),
+    }
+}
+
+async fn handle_admin_and_placement_route(
+    state: Arc<ApiState>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match req.path.as_str() {
+        "/v1/ctrl/admin/execute" => {
             dispatch_with_roles(
                 req,
                 ADMIN_ROLES,
-                "force-recover worker failed",
-                move |peer, body: ForceRecoverRequest| match failover::execute_force_recover(
+                "admin execute worker failed",
+                move |peer, body: AdminOpRequest| match admin_proxy::execute_admin_op(
                     &state.consensus,
                     &peer,
                     body,
@@ -368,17 +461,6 @@ async fn handle_request(
                 move |_, placement: Placement| handle_authorize_placement(&state, placement),
             )
             .await
-        }
-        path if path.starts_with("/v1/ctrl/tables/") => {
-            crate::table_api::handle_request(&state.consensus, req).await
-        }
-        path if path == "/v1/events/stream"
-            || path.starts_with("/v1/events/stream?")
-            || path.starts_with("/v1/ctrl/events/")
-            || path.starts_with("/v1/ctrl/hooks/")
-            || path.starts_with("/v1/ctrl/ops/") =>
-        {
-            crate::ops_api::handle_request(&state.consensus, req).await
         }
         _ => error_json(404, "unknown controller API path"),
     }

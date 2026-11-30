@@ -359,7 +359,10 @@ fn run_join_token_cli(sub: &OsString, rest: &[OsString]) -> Result<()> {
             let hex = token_id_hex
                 .to_str()
                 .ok_or(Error::InvalidArgument("invalid token_id hex"))?;
-            let token_id = parse_hex16(hex)?;
+            let token_id = model::hex::decode_array_lower::<16>(
+                hex,
+                "token_id must be 32 lowercase hex digits",
+            )?;
             client.revoke_join_token(token_id)?;
             println!("{{\"revoked\":true}}");
             Ok(())
@@ -380,31 +383,6 @@ fn connect_cli_client(seeds_raw: &OsString, pki_dir: &Path) -> Result<Controller
         .filter(|s| !s.is_empty())
         .collect();
     ControllerClient::connect_mtls_files(seeds, pki_dir)
-}
-
-fn parse_hex16(hex: &str) -> Result<[u8; 16]> {
-    let raw = hex.as_bytes();
-    if raw.len() != 32 {
-        return Err(Error::InvalidArgument(
-            "token_id must be 32 lowercase hex digits",
-        ));
-    }
-    let mut out = [0u8; 16];
-    let (pairs, _) = raw.as_chunks::<2>();
-    for (slot, pair) in out.iter_mut().zip(pairs) {
-        let hi = match pair[0] {
-            b'0'..=b'9' => pair[0] - b'0',
-            b'a'..=b'f' => pair[0] - b'a' + 10,
-            _ => return Err(Error::InvalidArgument("invalid hex digit")),
-        };
-        let lo = match pair[1] {
-            b'0'..=b'9' => pair[1] - b'0',
-            b'a'..=b'f' => pair[1] - b'a' + 10,
-            _ => return Err(Error::InvalidArgument("invalid hex digit")),
-        };
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
 }
 
 fn serve(path: &Path) -> Result<()> {
