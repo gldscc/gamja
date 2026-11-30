@@ -6,7 +6,14 @@ impl Files {
         let path = p.to_owned();
         self.0
             .state
-            .work(move || scope.state.files.properties(&scope.share, &path))
+            .work(move || {
+                scope
+                    .state
+                    .files
+                    .as_properties()
+                    .ok_or(model::Error::InvalidArgument("file properties unsupported"))?
+                    .properties(&scope.share, &path)
+            })
             .await
             .map_err(|e| error(&self.0, e))
     }
@@ -60,6 +67,8 @@ impl Files {
                 scope
                     .state
                     .files
+                    .as_properties()
+                    .ok_or(model::Error::InvalidArgument("file properties unsupported"))?
                     .patch_properties(&scope.share, &path, &node.version, &changes)
             })
             .await

@@ -9,8 +9,8 @@ use crate::{
     FileProperty,
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-        FilesExportInfo, FilesPort, FilesResult, MAX_WRITE_GROUP_OPS, PropertyChange,
-        TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
+        FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult, FilesTreePort,
+        MAX_WRITE_GROUP_OPS, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
     unified_view::{ProjectedInodeKind, ProjectionActor},
 };
@@ -19,7 +19,7 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-impl FilesPort for ProjectedFilesAdapter {
+impl FilesMetaPort for ProjectedFilesAdapter {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(FilesExportInfo {
             export_id: self.export_id,
@@ -243,15 +243,6 @@ impl FilesPort for ProjectedFilesAdapter {
         Ok(())
     }
 
-    fn commit(&self, inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-        self.ensure_writable()?;
-        let attrs = self.getattr(inode)?;
-        if attrs.kind != FileKind::File {
-            return Err(FilesError::IsDirectory);
-        }
-        Ok(())
-    }
-
     fn readlink(&self, inode: u64) -> FilesResult<String> {
         let _ = self.getattr(inode)?;
         Err(FilesError::invalid("projected inode is not a symlink"))
@@ -271,6 +262,17 @@ impl FilesPort for ProjectedFilesAdapter {
     }
 
     fn close(&self, _inode: u64) -> FilesResult<()> {
+        Ok(())
+    }
+}
+
+impl FilesIoPort for ProjectedFilesAdapter {
+    fn commit(&self, inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
+        self.ensure_writable()?;
+        let attrs = self.getattr(inode)?;
+        if attrs.kind != FileKind::File {
+            return Err(FilesError::IsDirectory);
+        }
         Ok(())
     }
 
@@ -496,7 +498,9 @@ impl FilesPort for ProjectedFilesAdapter {
         }
         Ok(written)
     }
+}
 
+impl FilesPropertyPort for ProjectedFilesAdapter {
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
         let _ = self.getattr(inode)?;
         Ok(Vec::new())
@@ -516,6 +520,23 @@ impl FilesPort for ProjectedFilesAdapter {
         ))
     }
 
+    fn metadata_for_version(
+        &self,
+        inode: u64,
+        generation: u64,
+        change: u64,
+    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+        let attrs = self.getattr(inode)?;
+        if attrs.generation != generation || attrs.change != change {
+            return Err(FilesError::Conflict {
+                message: "projected inode version changed".into(),
+            });
+        }
+        Ok((None, Vec::new()))
+    }
+}
+
+impl FilesTreePort for ProjectedFilesAdapter {
     fn tree_epoch(&self) -> FilesResult<u64> {
         let _ = self
             .port
@@ -538,20 +559,5 @@ impl FilesPort for ProjectedFilesAdapter {
         Err(FilesError::invalid(
             "tree_edit is not supported on projected overlays",
         ))
-    }
-
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        let attrs = self.getattr(inode)?;
-        if attrs.generation != generation || attrs.change != change {
-            return Err(FilesError::Conflict {
-                message: "projected inode version changed".into(),
-            });
-        }
-        Ok((None, Vec::new()))
     }
 }

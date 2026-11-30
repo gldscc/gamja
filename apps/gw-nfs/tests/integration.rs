@@ -5,8 +5,9 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     files::{
         DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty,
-        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesPort, FilesResult,
-        PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort,
+        FilesPropertyPort, FilesResult, FilesTreePort, PropertyChange, TreeEditRequest,
+        WriteGroupError, WriteOp,
     },
     state::RecordVisit,
     unified_view::{
@@ -86,7 +87,7 @@ impl MemFiles {
     }
 }
 
-impl FilesPort for MemFiles {
+impl FilesMetaPort for MemFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(self.info)
     }
@@ -234,9 +235,6 @@ impl FilesPort for MemFiles {
         attrs.change += 1;
         Ok(())
     }
-    fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-        Ok(())
-    }
     fn readlink(&self, _inode: u64) -> FilesResult<String> {
         Err(FilesError::Invalid {
             message: "not symlink".into(),
@@ -253,6 +251,12 @@ impl FilesPort for MemFiles {
         Ok(())
     }
     fn close(&self, _inode: u64) -> FilesResult<()> {
+        Ok(())
+    }
+}
+
+impl FilesIoPort for MemFiles {
+    fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
         Ok(())
     }
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
@@ -318,6 +322,9 @@ impl FilesPort for MemFiles {
         }
         Ok(counts)
     }
+}
+
+impl FilesPropertyPort for MemFiles {
     fn properties_get(&self, _inode: u64) -> FilesResult<Vec<FileProperty>> {
         Ok(Vec::new())
     }
@@ -332,14 +339,6 @@ impl FilesPort for MemFiles {
             message: "unsupported".into(),
         })
     }
-    fn tree_epoch(&self) -> FilesResult<u64> {
-        Ok(1)
-    }
-    fn tree_edit(&self, _r: &TreeEditRequest, _c: &AtomicBool) -> FilesResult<FileAttributes> {
-        Err(FilesError::Invalid {
-            message: "unsupported".into(),
-        })
-    }
     fn metadata_for_version(
         &self,
         _inode: u64,
@@ -347,6 +346,17 @@ impl FilesPort for MemFiles {
         _change: u64,
     ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
         Ok((None, Vec::new()))
+    }
+}
+
+impl FilesTreePort for MemFiles {
+    fn tree_epoch(&self) -> FilesResult<u64> {
+        Ok(1)
+    }
+    fn tree_edit(&self, _r: &TreeEditRequest, _c: &AtomicBool) -> FilesResult<FileAttributes> {
+        Err(FilesError::Invalid {
+            message: "unsupported".into(),
+        })
     }
 }
 

@@ -253,7 +253,8 @@ mod tests {
         containers::Create,
         files::{
             DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-            FilesError, FilesExportInfo, FilesResult, PropertyChange, TreeEditRequest,
+            FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
+            FilesResult, FilesTreePort, PropertyChange, TreeEditRequest,
             WriteGroupError as PortWriteGroupError, WriteOp,
         },
     };
@@ -293,7 +294,7 @@ mod tests {
             })
         }
     }
-    impl FilesPort for StubPort {
+    impl FilesMetaPort for StubPort {
         fn export_info(&self) -> FilesResult<FilesExportInfo> {
             Ok(self.0)
         }
@@ -345,9 +346,6 @@ mod tests {
         fn setattr(&self, _inode: u64, _a: &FileSetAttributes) -> FilesResult<()> {
             Err(FilesError::invalid("unused"))
         }
-        fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-            Err(FilesError::invalid("unused"))
-        }
         fn readlink(&self, _inode: u64) -> FilesResult<String> {
             Err(FilesError::invalid("unused"))
         }
@@ -358,6 +356,11 @@ mod tests {
             Err(FilesError::invalid("unused"))
         }
         fn close(&self, _inode: u64) -> FilesResult<()> {
+            Err(FilesError::invalid("unused"))
+        }
+    }
+    impl FilesIoPort for StubPort {
+        fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
             Err(FilesError::invalid("unused"))
         }
         fn read(&self, _inode: u64, _offset: u64, _output: &mut [u8]) -> FilesResult<usize> {
@@ -405,6 +408,8 @@ mod tests {
                 error: FilesError::invalid("unused"),
             })
         }
+    }
+    impl FilesPropertyPort for StubPort {
         fn properties_get(&self, _inode: u64) -> FilesResult<Vec<FileProperty>> {
             Err(FilesError::invalid("unused"))
         }
@@ -417,18 +422,20 @@ mod tests {
         ) -> FilesResult<FileAttributes> {
             Err(FilesError::invalid("unused"))
         }
-        fn tree_epoch(&self) -> FilesResult<u64> {
-            Err(FilesError::invalid("unused"))
-        }
-        fn tree_edit(&self, _r: &TreeEditRequest, _c: &AtomicBool) -> FilesResult<FileAttributes> {
-            Err(FilesError::invalid("unused"))
-        }
         fn metadata_for_version(
             &self,
             _i: u64,
             _g: u64,
             _c: u64,
         ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+            Err(FilesError::invalid("unused"))
+        }
+    }
+    impl FilesTreePort for StubPort {
+        fn tree_epoch(&self) -> FilesResult<u64> {
+            Err(FilesError::invalid("unused"))
+        }
+        fn tree_edit(&self, _r: &TreeEditRequest, _c: &AtomicBool) -> FilesResult<FileAttributes> {
             Err(FilesError::invalid("unused"))
         }
     }

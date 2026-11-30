@@ -2,7 +2,8 @@ use super::shares::{
     RemoteFileShareStorage, RemotePinnedReader, file_node, format_file_version, map_files_error,
 };
 use auth::user::storage::{
-    Binding, Collection, Directory as ListingDir, MoveOutcome, Node, Reader, Share, Storage,
+    Binding, Collection, CollectionStorage, Directory as ListingDir, MoveOutcome, Node,
+    PropertyStorage, Reader, Share, Storage,
 };
 use contracts::{
     FileProperty,
@@ -15,7 +16,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-impl Storage for RemoteFileShareStorage {
+impl CollectionStorage for RemoteFileShareStorage {
     fn tree_epoch(&self, share: &str) -> Result<u64> {
         self.with_share(share, |a, _, _| {
             a.files.tree_epoch().map_err(map_files_error)
@@ -38,7 +39,9 @@ impl Storage for RemoteFileShareStorage {
             source_removed: true,
         })
     }
+}
 
+impl PropertyStorage for RemoteFileShareStorage {
     fn properties(&self, share: &str, path: &str) -> Result<Vec<FileProperty>> {
         self.with_share(share, |a, _, _| {
             let inode = a.resolve(path)?;
@@ -84,6 +87,16 @@ impl Storage for RemoteFileShareStorage {
                 .map_err(map_files_error)?;
             Ok(file_node(name, next))
         })
+    }
+}
+
+impl Storage for RemoteFileShareStorage {
+    fn as_collection(&self) -> Option<&dyn CollectionStorage> {
+        Some(self)
+    }
+
+    fn as_properties(&self) -> Option<&dyn PropertyStorage> {
+        Some(self)
     }
 
     fn bind(&self, share: &str) -> Result<Binding> {

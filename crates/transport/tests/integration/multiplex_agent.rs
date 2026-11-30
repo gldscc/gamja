@@ -12,9 +12,9 @@ use contracts::{
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     containers::{Container, Create, Directory, Kind as ContainerKind, UploadActivity},
     files::{
-        EntryCondition, FileKind, FileProperty, FileSetAttributes, FilesError, FilesPort,
-        PropertyChange, TreeEditKind, TreeEditRequest, TreeEntrySpec, WriteGroupError, WriteOp,
-        WritePrecondition,
+        EntryCondition, FileKind, FileProperty, FileSetAttributes, FilesError, FilesIoPort,
+        FilesMetaPort, FilesPort, FilesPropertyPort, FilesTreePort, PropertyChange, TreeEditKind,
+        TreeEditRequest, TreeEntrySpec, WriteGroupError, WriteOp, WritePrecondition,
     },
     replication::{
         AuthorityTerm, FetchLogReply, FetchLogRequest, PeerStatus, QuorumReplica, ReadFenceReply,

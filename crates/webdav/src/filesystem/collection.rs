@@ -33,18 +33,23 @@ impl Files {
             .stack_size(1024 * 1024)
             .spawn(move || {
                 let _permit = permit;
-                let result = scope.state.files.copy_collection(
-                    auth::user::storage::Collection {
-                        share: &scope.share,
-                        source: &source,
-                        source_version: &node.version,
-                        target: &to,
-                        target_version: target.as_deref(),
-                        epoch,
-                        recursive: scope.recursive,
-                    },
-                    &scope.cancel,
-                );
+                let result = match scope.state.files.as_collection() {
+                    Some(collections) => collections.copy_collection(
+                        auth::user::storage::Collection {
+                            share: &scope.share,
+                            source: &source,
+                            source_version: &node.version,
+                            target: &to,
+                            target_version: target.as_deref(),
+                            epoch,
+                            recursive: scope.recursive,
+                        },
+                        &scope.cancel,
+                    ),
+                    None => Err(model::Error::InvalidArgument(
+                        "collection transactions unsupported",
+                    )),
+                };
                 if result.is_ok() {
                     scope.collection_done.store(true, Ordering::Release);
                 }

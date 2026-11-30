@@ -17,8 +17,8 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind, UploadActivity},
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-        FilesError, FilesExportInfo, FilesPort, FilesResult, PropertyChange, TreeEditRequest,
-        WriteGroupError, WriteOp,
+        FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult,
+        FilesTreePort, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
     },
     replication::{ReconcileReport, ReplicationStatus},
     state::RecordVisit,
@@ -224,7 +224,7 @@ impl PooledFilesClient {
     }
 }
 
-impl FilesPort for PooledFilesClient {
+impl FilesMetaPort for PooledFilesClient {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         self.current()?.export_info()
     }
@@ -313,10 +313,6 @@ impl FilesPort for PooledFilesClient {
         self.current()?.setattr(inode, attributes)
     }
 
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.current()?.commit(inode, offset, count)
-    }
-
     fn readlink(&self, inode: u64) -> FilesResult<String> {
         self.current()?.readlink(inode)
     }
@@ -331,6 +327,12 @@ impl FilesPort for PooledFilesClient {
 
     fn close(&self, inode: u64) -> FilesResult<()> {
         self.current()?.close(inode)
+    }
+}
+
+impl FilesIoPort for PooledFilesClient {
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+        self.current()?.commit(inode, offset, count)
     }
 
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
@@ -402,7 +404,9 @@ impl FilesPort for PooledFilesClient {
             .map_err(|error| WriteGroupError::Failed { error })?;
         client.write_group(ops)
     }
+}
 
+impl FilesPropertyPort for PooledFilesClient {
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
         self.current()?.properties_get(inode)
     }
@@ -418,6 +422,18 @@ impl FilesPort for PooledFilesClient {
             .properties_patch(parent, name, condition, changes)
     }
 
+    fn metadata_for_version(
+        &self,
+        inode: u64,
+        generation: u64,
+        change: u64,
+    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+        self.current()?
+            .metadata_for_version(inode, generation, change)
+    }
+}
+
+impl FilesTreePort for PooledFilesClient {
     fn tree_epoch(&self) -> FilesResult<u64> {
         self.current()?.tree_epoch()
     }
@@ -428,16 +444,6 @@ impl FilesPort for PooledFilesClient {
         cancel: &AtomicBool,
     ) -> FilesResult<FileAttributes> {
         self.current()?.tree_edit(request, cancel)
-    }
-
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        self.current()?
-            .metadata_for_version(inode, generation, change)
     }
 }
 

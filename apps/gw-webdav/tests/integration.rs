@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used)]
-use auth::user::storage::Storage;
+use auth::user::storage::{PropertyStorage, Storage};
 use bytes::Bytes;
 use contracts::{
     StateCondition, StateMutation, StatePage, StateStore, StateValue,
     containers::{Container, Create, Directory, Kind as ContainerKind},
     files::{
         DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty,
-        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesPort, FilesResult,
-        PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort,
+        FilesPort, FilesPropertyPort, FilesResult, FilesTreePort, PropertyChange, TreeEditRequest,
+        WriteGroupError, WriteOp,
     },
     state::RecordVisit,
 };
@@ -80,7 +81,7 @@ impl MemFiles {
     }
 }
 
-impl FilesPort for MemFiles {
+impl FilesMetaPort for MemFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(self.info)
     }
@@ -221,9 +222,6 @@ impl FilesPort for MemFiles {
     fn setattr(&self, _i: u64, _a: &FileSetAttributes) -> FilesResult<()> {
         Ok(())
     }
-    fn commit(&self, _i: u64, _o: u64, _c: u32) -> FilesResult<()> {
-        Ok(())
-    }
     fn readlink(&self, _i: u64) -> FilesResult<String> {
         Err(FilesError::Invalid {
             message: "not symlink".into(),
@@ -237,6 +235,12 @@ impl FilesPort for MemFiles {
         Ok(())
     }
     fn close(&self, _i: u64) -> FilesResult<()> {
+        Ok(())
+    }
+}
+
+impl FilesIoPort for MemFiles {
+    fn commit(&self, _i: u64, _o: u64, _c: u32) -> FilesResult<()> {
         Ok(())
     }
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
@@ -321,6 +325,9 @@ impl FilesPort for MemFiles {
     fn write_group(&self, _ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
         Ok(Vec::new())
     }
+}
+
+impl FilesPropertyPort for MemFiles {
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
         self.files
             .lock()
@@ -352,14 +359,6 @@ impl FilesPort for MemFiles {
         attrs.change += 1;
         Ok(attrs.clone())
     }
-    fn tree_epoch(&self) -> FilesResult<u64> {
-        Ok(1)
-    }
-    fn tree_edit(&self, _r: &TreeEditRequest, _c: &AtomicBool) -> FilesResult<FileAttributes> {
-        Err(FilesError::Invalid {
-            message: "unsupported".into(),
-        })
-    }
     fn metadata_for_version(
         &self,
         _i: u64,
@@ -367,6 +366,17 @@ impl FilesPort for MemFiles {
         _c: u64,
     ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
         Ok((None, Vec::new()))
+    }
+}
+
+impl FilesTreePort for MemFiles {
+    fn tree_epoch(&self) -> FilesResult<u64> {
+        Ok(1)
+    }
+    fn tree_edit(&self, _r: &TreeEditRequest, _c: &AtomicBool) -> FilesResult<FileAttributes> {
+        Err(FilesError::Invalid {
+            message: "unsupported".into(),
+        })
     }
 }
 

@@ -1,8 +1,8 @@
 use crate::ProjectedFilesAdapter;
 use contracts::{
     files::{
-        FileKind, FileSetAttributes, FilesError, FilesPort, WriteGroupError, WriteOp,
-        WritePrecondition,
+        FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort, WriteGroupError,
+        WriteOp, WritePrecondition,
     },
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,

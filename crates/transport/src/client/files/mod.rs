@@ -9,8 +9,9 @@ use super::{ClientConfig, Connection};
 use crate::wire::{Encoder, files as files_wire};
 use contracts::files::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
-    FilesExportInfo, FilesPort, FilesResult, MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS,
-    PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
+    FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult, FilesTreePort,
+    MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS, PropertyChange, TreeEditRequest, WriteGroupError,
+    WriteOp, WriteSlice,
 };
 use model::{DatasetId, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -84,7 +85,7 @@ impl FilesClient {
     }
 }
 
-impl FilesPort for FilesClient {
+impl FilesMetaPort for FilesClient {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         self.call_empty(files_wire::CMD_EXPORT_INFO)
     }
@@ -233,17 +234,6 @@ impl FilesPort for FilesClient {
         )
     }
 
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.call_json(
-            files_wire::CMD_COMMIT,
-            &files_wire::CommitReq {
-                inode,
-                offset,
-                count,
-            },
-        )
-    }
-
     fn readlink(&self, inode: u64) -> FilesResult<String> {
         self.call_u64(files_wire::CMD_READLINK, inode)
     }
@@ -265,6 +255,19 @@ impl FilesPort for FilesClient {
 
     fn close(&self, inode: u64) -> FilesResult<()> {
         self.call_u64(files_wire::CMD_CLOSE, inode)
+    }
+}
+
+impl FilesIoPort for FilesClient {
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+        self.call_json(
+            files_wire::CMD_COMMIT,
+            &files_wire::CommitReq {
+                inode,
+                offset,
+                count,
+            },
+        )
     }
 
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
@@ -487,7 +490,9 @@ impl FilesPort for FilesClient {
                 error: FilesError::from(e),
             })?
     }
+}
 
+impl FilesPropertyPort for FilesClient {
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
         self.call_u64(files_wire::CMD_PROPERTIES_GET, inode)
     }
@@ -510,6 +515,25 @@ impl FilesPort for FilesClient {
         )
     }
 
+    fn metadata_for_version(
+        &self,
+        inode: u64,
+        generation: u64,
+        change: u64,
+    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+        let reply: files_wire::MetadataForVersionReply = self.call_json(
+            files_wire::CMD_TREE_COPY_MOVE,
+            &files_wire::TreeOpReq::MetadataForVersion {
+                inode,
+                generation,
+                change,
+            },
+        )?;
+        Ok((reply.digest, reply.metadata))
+    }
+}
+
+impl FilesTreePort for FilesClient {
     fn tree_epoch(&self) -> FilesResult<u64> {
         self.call_json(
             files_wire::CMD_TREE_COPY_MOVE,
@@ -529,22 +553,5 @@ impl FilesPort for FilesClient {
             files_wire::CMD_TREE_COPY_MOVE,
             &files_wire::TreeOpReq::TreeEdit(request.clone()),
         )
-    }
-
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        let reply: files_wire::MetadataForVersionReply = self.call_json(
-            files_wire::CMD_TREE_COPY_MOVE,
-            &files_wire::TreeOpReq::MetadataForVersion {
-                inode,
-                generation,
-                change,
-            },
-        )?;
-        Ok((reply.digest, reply.metadata))
     }
 }

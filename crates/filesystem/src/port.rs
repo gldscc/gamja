@@ -8,9 +8,10 @@ use contracts::{
     BlobPort, NamespacePort,
     files::{
         DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty,
-        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesPort, FilesResult,
-        MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, MAX_WRITE_GROUP_OPS, PropertyChange,
-        TreeEditKind, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
+        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort,
+        FilesPropertyPort, FilesResult, FilesTreePort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES,
+        MAX_WRITE_GROUP_OPS, PropertyChange, TreeEditKind, TreeEditRequest, WriteGroupError,
+        WriteOp, WriteSlice,
     },
 };
 use std::{
@@ -127,7 +128,7 @@ fn map_condition(condition: EntryCondition) -> fs::EntryCondition {
     }
 }
 
-impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for FileSystem<M, B> {
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort for FileSystem<M, B> {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(FilesExportInfo {
             export_id: self.export_id().map_err(map_error)?,
@@ -234,10 +235,6 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
             .map_err(map_error)
     }
 
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.commit(inode, offset, count).map_err(map_error)
-    }
-
     fn readlink(&self, inode: u64) -> FilesResult<String> {
         self.readlink(inode).map_err(map_error)
     }
@@ -252,6 +249,12 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
 
     fn close(&self, inode: u64) -> FilesResult<()> {
         self.close_inode(inode).map_err(map_error)
+    }
+}
+
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for FileSystem<M, B> {
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+        self.commit(inode, offset, count).map_err(map_error)
     }
 
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
@@ -440,7 +443,11 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
         }
         Ok(written)
     }
+}
 
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPropertyPort
+    for FileSystem<M, B>
+{
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
         self.file_properties(inode).map_err(map_error)
     }
@@ -464,6 +471,20 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
             .map_err(map_error)
     }
 
+    fn metadata_for_version(
+        &self,
+        inode: u64,
+        generation: u64,
+        change: u64,
+    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+        let (digest, meta) = self
+            .metadata_for_version(inode, generation, change)
+            .map_err(map_error)?;
+        Ok((digest.map(|id| id.0), meta))
+    }
+}
+
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesTreePort for FileSystem<M, B> {
     fn tree_epoch(&self) -> FilesResult<u64> {
         self.live_epoch().map_err(map_error)
     }
@@ -509,17 +530,5 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
                     .map_err(map_error)
             }
         }
-    }
-
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        let (digest, meta) = self
-            .metadata_for_version(inode, generation, change)
-            .map_err(map_error)?;
-        Ok((digest.map(|id| id.0), meta))
     }
 }

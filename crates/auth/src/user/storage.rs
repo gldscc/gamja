@@ -40,41 +40,39 @@ pub struct Binding {
 pub trait Reader: Send + Sync {
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize>;
 }
-pub trait Storage: Send + Sync {
-    fn tree_epoch(&self, _share: &str) -> Result<u64> {
-        Err(Error::InvalidArgument(
-            "collection transactions unsupported",
-        ))
-    }
+/// Optional atomic directory-tree transaction capability for [`Storage`] backends.
+pub trait CollectionStorage: Send + Sync {
+    fn tree_epoch(&self, share: &str) -> Result<u64>;
     fn copy_collection(
         &self,
-        _edit: Collection<'_>,
-        _cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<Node> {
-        Err(Error::InvalidArgument(
-            "collection transactions unsupported",
-        ))
-    }
+        edit: Collection<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Node>;
     fn move_collection(
         &self,
-        _edit: Collection<'_>,
-        _cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<MoveOutcome> {
-        Err(Error::InvalidArgument(
-            "collection transactions unsupported",
-        ))
-    }
-    fn properties(&self, _share: &str, _path: &str) -> Result<Vec<FileProperty>> {
-        Err(Error::InvalidArgument("file properties unsupported"))
-    }
+        edit: Collection<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<MoveOutcome>;
+}
+
+/// Optional extended file-property capability for [`Storage`] backends.
+pub trait PropertyStorage: Send + Sync {
+    fn properties(&self, share: &str, path: &str) -> Result<Vec<FileProperty>>;
     fn patch_properties(
         &self,
-        _share: &str,
-        _path: &str,
-        _version: &str,
-        _changes: &[(bool, FileProperty)],
-    ) -> Result<Node> {
-        Err(Error::InvalidArgument("file properties unsupported"))
+        share: &str,
+        path: &str,
+        version: &str,
+        changes: &[(bool, FileProperty)],
+    ) -> Result<Node>;
+}
+
+pub trait Storage: Send + Sync {
+    fn as_collection(&self) -> Option<&dyn CollectionStorage> {
+        None
+    }
+    fn as_properties(&self) -> Option<&dyn PropertyStorage> {
+        None
     }
     fn bind(&self, share: &str) -> Result<Binding> {
         if !self.shares().iter().any(|s| s.id == share) {
@@ -192,4 +190,67 @@ pub struct Collection<'a> {
     pub target_version: Option<&'a str>,
     pub epoch: u64,
     pub recursive: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MinimalStorage;
+
+    impl Storage for MinimalStorage {
+        fn shares(&self) -> Vec<Share> {
+            Vec::new()
+        }
+        fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
+            Err(Error::NotFound)
+        }
+        fn stat(&self, _: &str, _: &str) -> Result<Node> {
+            Err(Error::NotFound)
+        }
+        fn download(&self, _: &str, _: &str, _: &str, _: &mut dyn Write) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn upload(&self, _: &str, _: &str, _: &mut dyn Read) -> Result<Node> {
+            Err(Error::NotFound)
+        }
+        fn replace(&self, _: &str, _: &str, _: &str, _: &mut dyn Read, _: &str) -> Result<Node> {
+            Err(Error::NotFound)
+        }
+        fn mkdir(&self, _: &str, _: &str) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn delete(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn copy(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> Result<Node> {
+            Err(Error::NotFound)
+        }
+        fn move_item(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> Result<MoveOutcome> {
+            Err(Error::NotFound)
+        }
+    }
+
+    #[test]
+    fn minimal_storage_declines_optional_collection_and_property_capabilities() {
+        let storage = MinimalStorage;
+        assert!(storage.as_collection().is_none());
+        assert!(storage.as_properties().is_none());
+    }
 }

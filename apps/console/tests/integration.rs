@@ -3470,8 +3470,8 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
         },
         files::{
             DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FileTime,
-            FilesError, FilesExportInfo, FilesPort, FilesResult, PropertyChange, TreeEditRequest,
-            WriteGroupError, WriteOp,
+            FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
+            FilesResult, FilesTreePort, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
         },
         ops::{IlmAction, IlmPolicy, IlmRule, TenantQuota},
         replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
@@ -3965,7 +3965,7 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
         }
     }
 
-    impl FilesPort for Wave25FilesService {
+    impl FilesMetaPort for Wave25FilesService {
         fn export_info(&self) -> FilesResult<FilesExportInfo> {
             Ok(FilesExportInfo {
                 export_id: [2; 16],
@@ -4043,9 +4043,6 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
         fn setattr(&self, _: u64, _: &FileSetAttributes) -> FilesResult<()> {
             Err(FilesError::ReadOnly)
         }
-        fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
-            Err(FilesError::ReadOnly)
-        }
         fn readlink(&self, _: u64) -> FilesResult<String> {
             Err(FilesError::NotFound)
         }
@@ -4057,6 +4054,12 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
         }
         fn close(&self, _: u64) -> FilesResult<()> {
             Ok(())
+        }
+    }
+
+    impl FilesIoPort for Wave25FilesService {
+        fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
         }
         fn read(&self, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
             Err(FilesError::NotFound)
@@ -4086,6 +4089,9 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
                 error: FilesError::ReadOnly,
             })
         }
+    }
+
+    impl FilesPropertyPort for Wave25FilesService {
         fn properties_get(&self, _: u64) -> FilesResult<Vec<contracts::FileProperty>> {
             Ok(Vec::new())
         }
@@ -4098,12 +4104,6 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
         ) -> FilesResult<FileAttributes> {
             Err(FilesError::ReadOnly)
         }
-        fn tree_epoch(&self) -> FilesResult<u64> {
-            Ok(1)
-        }
-        fn tree_edit(&self, _: &TreeEditRequest, _: &AtomicBool) -> FilesResult<FileAttributes> {
-            Err(FilesError::ReadOnly)
-        }
         fn metadata_for_version(
             &self,
             _: u64,
@@ -4111,6 +4111,15 @@ async fn console_wave25_user_space_routes_and_tenant_isolation() -> Result<()> {
             _: u64,
         ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
             Err(FilesError::NotFound)
+        }
+    }
+
+    impl FilesTreePort for Wave25FilesService {
+        fn tree_epoch(&self) -> FilesResult<u64> {
+            Ok(1)
+        }
+        fn tree_edit(&self, _: &TreeEditRequest, _: &AtomicBool) -> FilesResult<FileAttributes> {
+            Err(FilesError::ReadOnly)
         }
     }
 

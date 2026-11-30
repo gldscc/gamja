@@ -4,19 +4,18 @@ mod builtin;
 pub mod dossier;
 pub mod engine;
 pub mod features;
+mod history;
+mod pipeline;
 pub mod review;
 pub mod rules;
+pub mod types;
 mod verify;
 
 pub use dossier::{
     DossierAssembleInput, DossierClusterSummary, DossierMaintenanceStatus, DossierTargetMetrics,
     DossierTimelineEvent, Tier2EvidenceDossier,
 };
-pub use engine::{
-    CoalescedDecisionContext, CoalescedDecisionOutcome, DecisionEngine, DecisionEvalResult,
-    DecisionPrescription, EvaluateAlertContext, PrescriptionStatus, VerificationCheck,
-    VerificationOutcome,
-};
+pub use engine::DecisionEngine;
 pub use features::ClusterFeatureVector;
 pub use review::{
     CIRCUIT_BREAKER_WINDOW_MS, CircuitBreakerStatus, HourlyCircuitBreaker, ReviewVerdict,
@@ -25,5 +24,9 @@ pub use review::{
 pub use rules::{
     CompareOp, DecisionRule, FeatureMetric, RuleActionSpec, RuleCondition, RuleSet, Tier1Template,
     Tier2Template,
+};
+pub use types::{
+    CoalescedDecisionContext, CoalescedDecisionOutcome, DecisionEvalResult, DecisionPrescription,
+    EvaluateAlertContext, PrescriptionStatus, VerificationCheck, VerificationOutcome,
 };
 pub use verify::verify_post_action_snapshot;

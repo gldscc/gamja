@@ -4,9 +4,9 @@ use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
     files::{
         DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty,
-        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesPort, FilesResult,
-        PropertyChange, TreeEditRequest, WriteGroupError as PortWriteGroupError, WriteOp,
-        WriteSlice,
+        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort,
+        FilesPort, FilesPropertyPort, FilesResult, FilesTreePort, PropertyChange, TreeEditRequest,
+        WriteGroupError as PortWriteGroupError, WriteOp, WriteSlice,
     },
 };
 use model::DatasetId;
@@ -64,7 +64,7 @@ impl MemFilesPort {
     }
 }
 
-impl FilesPort for MemFilesPort {
+impl FilesMetaPort for MemFilesPort {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(self.info)
     }
@@ -214,10 +214,6 @@ impl FilesPort for MemFilesPort {
         attrs.change += 1;
         Ok(())
     }
-    fn commit(&self, inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-        self.getattr(inode)?;
-        Ok(())
-    }
     fn readlink(&self, _inode: u64) -> FilesResult<String> {
         Err(FilesError::invalid("not a symlink"))
     }
@@ -233,6 +229,13 @@ impl FilesPort for MemFilesPort {
         Ok(())
     }
     fn close(&self, inode: u64) -> FilesResult<()> {
+        self.getattr(inode)?;
+        Ok(())
+    }
+}
+
+impl FilesIoPort for MemFilesPort {
+    fn commit(&self, inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
         self.getattr(inode)?;
         Ok(())
     }
@@ -320,6 +323,9 @@ impl FilesPort for MemFilesPort {
         }
         Ok(counts)
     }
+}
+
+impl FilesPropertyPort for MemFilesPort {
     fn properties_get(&self, _inode: u64) -> FilesResult<Vec<FileProperty>> {
         Ok(Vec::new())
     }
@@ -332,12 +338,6 @@ impl FilesPort for MemFilesPort {
     ) -> FilesResult<FileAttributes> {
         Err(FilesError::invalid("unused"))
     }
-    fn tree_epoch(&self) -> FilesResult<u64> {
-        Ok(1)
-    }
-    fn tree_edit(&self, _r: &TreeEditRequest, _c: &AtomicBool) -> FilesResult<FileAttributes> {
-        Err(FilesError::invalid("unused"))
-    }
     fn metadata_for_version(
         &self,
         _i: u64,
@@ -345,6 +345,15 @@ impl FilesPort for MemFilesPort {
         _c: u64,
     ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
         Ok((None, Vec::new()))
+    }
+}
+
+impl FilesTreePort for MemFilesPort {
+    fn tree_epoch(&self) -> FilesResult<u64> {
+        Ok(1)
+    }
+    fn tree_edit(&self, _r: &TreeEditRequest, _c: &AtomicBool) -> FilesResult<FileAttributes> {
+        Err(FilesError::invalid("unused"))
     }
 }
 
@@ -471,7 +480,7 @@ fn remote_export_write_paths_stream_zero_copy_slices() {
         }
     }
 
-    impl FilesPort for ZeroCopySpyPort {
+    impl FilesMetaPort for ZeroCopySpyPort {
         fn export_info(&self) -> FilesResult<FilesExportInfo> {
             self.inner.export_info()
         }
@@ -529,9 +538,6 @@ fn remote_export_write_paths_stream_zero_copy_slices() {
         fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
             self.inner.setattr(inode, attributes)
         }
-        fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-            self.inner.commit(inode, offset, count)
-        }
         fn readlink(&self, inode: u64) -> FilesResult<String> {
             self.inner.readlink(inode)
         }
@@ -543,6 +549,12 @@ fn remote_export_write_paths_stream_zero_copy_slices() {
         }
         fn close(&self, inode: u64) -> FilesResult<()> {
             self.inner.close(inode)
+        }
+    }
+
+    impl FilesIoPort for ZeroCopySpyPort {
+        fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+            self.inner.commit(inode, offset, count)
         }
         fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
             self.inner.read(inode, offset, output)
@@ -618,6 +630,9 @@ fn remote_export_write_paths_stream_zero_copy_slices() {
                 .collect();
             self.inner.write_group(&owned)
         }
+    }
+
+    impl FilesPropertyPort for ZeroCopySpyPort {
         fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
             self.inner.properties_get(inode)
         }
@@ -630,12 +645,6 @@ fn remote_export_write_paths_stream_zero_copy_slices() {
         ) -> FilesResult<FileAttributes> {
             self.inner.properties_patch(p, n, c, ch)
         }
-        fn tree_epoch(&self) -> FilesResult<u64> {
-            self.inner.tree_epoch()
-        }
-        fn tree_edit(&self, r: &TreeEditRequest, c: &AtomicBool) -> FilesResult<FileAttributes> {
-            self.inner.tree_edit(r, c)
-        }
         fn metadata_for_version(
             &self,
             i: u64,
@@ -643,6 +652,15 @@ fn remote_export_write_paths_stream_zero_copy_slices() {
             c: u64,
         ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
             self.inner.metadata_for_version(i, g, c)
+        }
+    }
+
+    impl FilesTreePort for ZeroCopySpyPort {
+        fn tree_epoch(&self) -> FilesResult<u64> {
+            self.inner.tree_epoch()
+        }
+        fn tree_edit(&self, r: &TreeEditRequest, c: &AtomicBool) -> FilesResult<FileAttributes> {
+            self.inner.tree_edit(r, c)
         }
     }
 

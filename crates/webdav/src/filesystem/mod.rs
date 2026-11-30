@@ -338,19 +338,25 @@ impl Files {
             .spawn(move || {
                 let _permit = permit;
                 let result = if let Some(epoch) = collection_epoch {
-                    f.move_collection(
-                        auth::user::storage::Collection {
-                            share: &s,
-                            source: &from,
-                            source_version: &node.version,
-                            target: &to,
-                            target_version: target.as_deref(),
-                            epoch,
-                            recursive: true,
-                        },
-                        &scope.cancel,
-                    )
-                    .map(|_| ())
+                    match f.as_collection() {
+                        Some(collections) => collections
+                            .move_collection(
+                                auth::user::storage::Collection {
+                                    share: &s,
+                                    source: &from,
+                                    source_version: &node.version,
+                                    target: &to,
+                                    target_version: target.as_deref(),
+                                    epoch,
+                                    recursive: true,
+                                },
+                                &scope.cancel,
+                            )
+                            .map(|_| ()),
+                        None => Err(model::Error::InvalidArgument(
+                            "collection transactions unsupported",
+                        )),
+                    }
                 } else if moving {
                     f.move_conditional(
                         &s,
