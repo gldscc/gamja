@@ -2,8 +2,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod doc_lens;
 pub mod index;
 pub mod search;
+#[cfg(test)]
+mod tests;
 
 use std::{
     cmp::{Ordering, Reverse},
@@ -13,6 +16,7 @@ use std::{
 use super::bm25::{Bm25Params, PostingList, bm25_idf, bm25_tf};
 use crate::{Error, Result};
 
+pub use doc_lens::{DEFAULT_MAX_DENSE_DOCS, DocLenTable};
 pub use search::wand_search_lists_with_scratch;
 
 /// Execution counters collected during Block-Max WAND search.
@@ -26,8 +30,16 @@ pub struct SearchStats {
 /// Scoring mode for Block-Max WAND traversal over posting lists.
 #[derive(Debug, Clone, Copy)]
 pub enum SparseScoreMode<'a> {
+    /// Legacy `HashMap`-backed BM25 document-length lookup (kept for backward compatibility).
     Bm25 {
         doc_lens: &'a HashMap<u64, u32>,
+        avg_dl: f32,
+        params: Bm25Params,
+        num_docs: u64,
+    },
+    /// Zero-hash dense-slice fast-path + sparse-map fallback BM25 document-length lookup.
+    Bm25Table {
+        doc_lens: &'a DocLenTable,
         avg_dl: f32,
         params: Bm25Params,
         num_docs: u64,
@@ -170,6 +182,23 @@ impl BlockMaxWandIndex {
     /// Total number of postings across all inverted lists.
     pub fn total_postings(&self) -> usize {
         self.lists.values().map(PostingList::total_postings).sum()
+    }
+
+    /// Materializes a [`DocLenTable`] snapshot for zero-hash BM25 inner-loop lookups.
+    pub fn doc_len_table(&self) -> DocLenTable {
+        DocLenTable::from_map(&self.doc_lens)
+    }
+
+    /// Executes exact Top-K BM25 retrieval using Block-Max WAND and a prebuilt [`DocLenTable`].
+    pub fn search_bm25_with_table<F: FnMut(u64) -> bool>(
+        &self,
+        query_terms: &[(u32, u32)],
+        doc_lens: &DocLenTable,
+        top_k: usize,
+        filter: F,
+    ) -> Result<Vec<(u64, f32)>> {
+        let mut scratch = WandSearchScratch::new();
+        self.search_bm25_with_table_and_scratch(query_terms, doc_lens, top_k, filter, &mut scratch)
     }
 
     /// Executes exact Top-K BM25 retrieval using Block-Max WAND.
