@@ -228,22 +228,16 @@ impl TableEngine {
         let version = manifest.stripe_manifest.manifest_epoch;
         let cache_key = (table_id, sidx_id, bucket_id, version);
         if let Some(hit) = self.cold_sparse_cache.get(&cache_key) {
-            self.vector_perf
-                .cold_cache_hits_total
-                .fetch_add(1, Ordering::Relaxed);
+            self.vector_perf.cold_cache_hits_total.inc();
             return Ok(hit);
         }
 
-        self.vector_perf
-            .cold_cache_misses_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.vector_perf.cold_cache_misses_total.inc();
         let tier = self.cold_tier.as_deref().ok_or(Error::InvalidArgument(
             "cold vector tier port not configured on TableEngine",
         ))?;
         let (decoded, fetched) = load_cold_sparse_bucket_direct(tier, manifest, bucket_id)?;
-        self.vector_perf
-            .cold_lrc_range_bytes_total
-            .fetch_add(fetched, Ordering::Relaxed);
+        self.vector_perf.cold_lrc_range_bytes_total.add(fetched);
         let approx = approx_sparse_bucket_mem_bytes(&decoded);
         let wrapped: BTreeMap<u32, Arc<PostingList>> = decoded
             .into_iter()

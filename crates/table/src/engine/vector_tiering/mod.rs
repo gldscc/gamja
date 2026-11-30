@@ -21,7 +21,7 @@ use contracts::{
     replication::{ErasureScheme, SegmentId, StripeManifest},
     table::TableId,
 };
-use model::{Error, Result};
+use model::{Error, Result, ShardedCounter};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -106,22 +106,22 @@ pub struct ColdSealReport {
 #[derive(Debug, Default)]
 pub struct AtomicVectorPerfMetrics {
     pub hot_extent_bytes: AtomicU64,
-    pub cold_lrc_range_bytes_total: AtomicU64,
+    pub cold_lrc_range_bytes_total: ShardedCounter,
     pub cold_lrc_segment_bytes: AtomicU64,
-    pub cold_cache_hits_total: AtomicU64,
-    pub cold_cache_misses_total: AtomicU64,
-    pub spfresh_splits_total: AtomicU64,
-    pub spfresh_merges_total: AtomicU64,
-    pub rabitq4_fastscan_queries_total: AtomicU64,
-    pub cascade_stage1_screened_total: AtomicU64,
-    pub cascade_stage1_kept_total: AtomicU64,
-    pub cascade_stage2_scored_total: AtomicU64,
-    pub cascade_rerank_evaluated_total: AtomicU64,
-    pub cascade_rerank_early_stopped_total: AtomicU64,
-    pub(crate) retired_microbatch_fused_batches: AtomicU64,
-    pub(crate) retired_microbatch_fused_queries: AtomicU64,
-    pub(crate) retired_microbatch_bypassed: AtomicU64,
-    pub(crate) item_hydration_reads_total: AtomicU64,
+    pub cold_cache_hits_total: ShardedCounter,
+    pub cold_cache_misses_total: ShardedCounter,
+    pub spfresh_splits_total: ShardedCounter,
+    pub spfresh_merges_total: ShardedCounter,
+    pub rabitq4_fastscan_queries_total: ShardedCounter,
+    pub cascade_stage1_screened_total: ShardedCounter,
+    pub cascade_stage1_kept_total: ShardedCounter,
+    pub cascade_stage2_scored_total: ShardedCounter,
+    pub cascade_rerank_evaluated_total: ShardedCounter,
+    pub cascade_rerank_early_stopped_total: ShardedCounter,
+    pub(crate) retired_microbatch_fused_batches: ShardedCounter,
+    pub(crate) retired_microbatch_fused_queries: ShardedCounter,
+    pub(crate) retired_microbatch_bypassed: ShardedCounter,
+    pub(crate) item_hydration_reads_total: ShardedCounter,
 }
 
 /// Point-in-time snapshot of [`AtomicVectorPerfMetrics`].
@@ -149,33 +149,21 @@ impl AtomicVectorPerfMetrics {
     pub fn snapshot(&self) -> VectorPerfMetricsSnapshot {
         VectorPerfMetricsSnapshot {
             hot_extent_bytes: self.hot_extent_bytes.load(Ordering::Relaxed),
-            cold_lrc_range_bytes_total: self.cold_lrc_range_bytes_total.load(Ordering::Relaxed),
+            cold_lrc_range_bytes_total: self.cold_lrc_range_bytes_total.get(),
             cold_lrc_segment_bytes: self.cold_lrc_segment_bytes.load(Ordering::Relaxed),
-            cold_cache_hits_total: self.cold_cache_hits_total.load(Ordering::Relaxed),
-            cold_cache_misses_total: self.cold_cache_misses_total.load(Ordering::Relaxed),
-            spfresh_splits_total: self.spfresh_splits_total.load(Ordering::Relaxed),
-            spfresh_merges_total: self.spfresh_merges_total.load(Ordering::Relaxed),
-            rabitq4_fastscan_queries_total: self
-                .rabitq4_fastscan_queries_total
-                .load(Ordering::Relaxed),
-            cascade_stage1_screened_total: self
-                .cascade_stage1_screened_total
-                .load(Ordering::Relaxed),
-            cascade_stage1_kept_total: self.cascade_stage1_kept_total.load(Ordering::Relaxed),
-            cascade_stage2_scored_total: self.cascade_stage2_scored_total.load(Ordering::Relaxed),
-            cascade_rerank_evaluated_total: self
-                .cascade_rerank_evaluated_total
-                .load(Ordering::Relaxed),
-            cascade_rerank_early_stopped_total: self
-                .cascade_rerank_early_stopped_total
-                .load(Ordering::Relaxed),
-            microbatch_fused_batches_total: self
-                .retired_microbatch_fused_batches
-                .load(Ordering::Relaxed),
-            microbatch_fused_queries_total: self
-                .retired_microbatch_fused_queries
-                .load(Ordering::Relaxed),
-            microbatch_bypassed_total: self.retired_microbatch_bypassed.load(Ordering::Relaxed),
+            cold_cache_hits_total: self.cold_cache_hits_total.get(),
+            cold_cache_misses_total: self.cold_cache_misses_total.get(),
+            spfresh_splits_total: self.spfresh_splits_total.get(),
+            spfresh_merges_total: self.spfresh_merges_total.get(),
+            rabitq4_fastscan_queries_total: self.rabitq4_fastscan_queries_total.get(),
+            cascade_stage1_screened_total: self.cascade_stage1_screened_total.get(),
+            cascade_stage1_kept_total: self.cascade_stage1_kept_total.get(),
+            cascade_stage2_scored_total: self.cascade_stage2_scored_total.get(),
+            cascade_rerank_evaluated_total: self.cascade_rerank_evaluated_total.get(),
+            cascade_rerank_early_stopped_total: self.cascade_rerank_early_stopped_total.get(),
+            microbatch_fused_batches_total: self.retired_microbatch_fused_batches.get(),
+            microbatch_fused_queries_total: self.retired_microbatch_fused_queries.get(),
+            microbatch_bypassed_total: self.retired_microbatch_bypassed.get(),
         }
     }
 
@@ -183,23 +171,22 @@ impl AtomicVectorPerfMetrics {
     pub(crate) fn record_cascade(&self, stats: &vector::spfresh::CascadeStats) {
         if stats.stage1_screened > 0 {
             self.cascade_stage1_screened_total
-                .fetch_add(stats.stage1_screened as u64, Ordering::Relaxed);
+                .add(stats.stage1_screened as u64);
         }
         if stats.stage1_kept > 0 {
-            self.cascade_stage1_kept_total
-                .fetch_add(stats.stage1_kept as u64, Ordering::Relaxed);
+            self.cascade_stage1_kept_total.add(stats.stage1_kept as u64);
         }
         if stats.stage2_scored > 0 {
             self.cascade_stage2_scored_total
-                .fetch_add(stats.stage2_scored as u64, Ordering::Relaxed);
+                .add(stats.stage2_scored as u64);
         }
         if stats.rerank_evaluated > 0 {
             self.cascade_rerank_evaluated_total
-                .fetch_add(stats.rerank_evaluated as u64, Ordering::Relaxed);
+                .add(stats.rerank_evaluated as u64);
         }
         if stats.rerank_early_stopped > 0 {
             self.cascade_rerank_early_stopped_total
-                .fetch_add(stats.rerank_early_stopped as u64, Ordering::Relaxed);
+                .add(stats.rerank_early_stopped as u64);
         }
     }
 
@@ -207,15 +194,14 @@ impl AtomicVectorPerfMetrics {
     pub(crate) fn retire_microbatch(&self, stats: vector::spfresh::MicroBatchStats) {
         if stats.fused_batches > 0 {
             self.retired_microbatch_fused_batches
-                .fetch_add(stats.fused_batches, Ordering::Relaxed);
+                .add(stats.fused_batches);
         }
         if stats.fused_queries > 0 {
             self.retired_microbatch_fused_queries
-                .fetch_add(stats.fused_queries, Ordering::Relaxed);
+                .add(stats.fused_queries);
         }
         if stats.bypassed_count > 0 {
-            self.retired_microbatch_bypassed
-                .fetch_add(stats.bypassed_count, Ordering::Relaxed);
+            self.retired_microbatch_bypassed.add(stats.bypassed_count);
         }
     }
 
@@ -229,14 +215,13 @@ impl AtomicVectorPerfMetrics {
 
     #[inline]
     pub(crate) fn record_item_hydration_read(&self) {
-        self.item_hydration_reads_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.item_hydration_reads_total.inc();
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn item_hydration_reads(&self) -> u64 {
-        self.item_hydration_reads_total.load(Ordering::Relaxed)
+        self.item_hydration_reads_total.get()
     }
 }
 
@@ -437,15 +422,11 @@ impl TableEngine {
         let version = manifest.stripe_manifest.manifest_epoch;
         let cache_key = (table_id, vidx_id, list_id, version);
         if let Some(hit) = self.cold_cache.get(&cache_key) {
-            self.vector_perf
-                .cold_cache_hits_total
-                .fetch_add(1, Ordering::Relaxed);
+            self.vector_perf.cold_cache_hits_total.inc();
             return Ok(hit);
         }
 
-        self.vector_perf
-            .cold_cache_misses_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.vector_perf.cold_cache_misses_total.inc();
         let tier = self.cold_tier.as_deref().ok_or(Error::InvalidArgument(
             "cold vector tier port not configured on TableEngine",
         ))?;
@@ -457,9 +438,7 @@ impl TableEngine {
             Some(entry.digest),
             &mut buf,
         )?;
-        self.vector_perf
-            .cold_lrc_range_bytes_total
-            .fetch_add(fetched, Ordering::Relaxed);
+        self.vector_perf.cold_lrc_range_bytes_total.add(fetched);
         if buf.len() != entry.byte_len as usize {
             return Err(corrupt("Cold Tier 2 posting list range length mismatch"));
         }
@@ -517,9 +496,7 @@ impl TableEngine {
                 None,
                 &mut span_buf,
             )?;
-            self.vector_perf
-                .cold_lrc_range_bytes_total
-                .fetch_add(fetched, Ordering::Relaxed);
+            self.vector_perf.cold_lrc_range_bytes_total.add(fetched);
             if span_buf.len() != span_len {
                 return Err(corrupt("Cold Tier 2 raw vector range length mismatch"));
             }
@@ -551,5 +528,69 @@ pub(crate) fn decode_raw_slice_to_f32(encoding: RawEncoding, raw: &[u8], out: &m
             }
         }
         RawEncoding::Float16 => vector::f16::decode_f16_le(raw, out),
+    }
+}
+
+#[cfg(test)]
+mod perf_metrics_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn atomic_vector_perf_metrics_sharded_counters_concurrent_snapshot() {
+        let metrics = Arc::new(AtomicVectorPerfMetrics::default());
+        let threads = 8usize;
+        let iters = 250u64;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let m = Arc::clone(&metrics);
+                let b = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    for _ in 0..iters {
+                        m.cold_lrc_range_bytes_total.add(64);
+                        m.cold_cache_hits_total.inc();
+                        m.cold_cache_misses_total.inc();
+                        m.spfresh_splits_total.add(2);
+                        m.spfresh_merges_total.inc();
+                        m.rabitq4_fastscan_queries_total.inc();
+                        m.record_cascade(&vector::spfresh::CascadeStats {
+                            stage1_screened: 10,
+                            stage1_kept: 5,
+                            stage2_scored: 3,
+                            rerank_evaluated: 2,
+                            rerank_early_stopped: 1,
+                        });
+                        m.retire_microbatch(vector::spfresh::MicroBatchStats {
+                            total_queries: 4,
+                            bypassed_count: 1,
+                            fused_batches: 1,
+                            fused_queries: 3,
+                        });
+                        m.record_item_hydration_read();
+                    }
+                });
+            }
+        });
+
+        let total = threads as u64 * iters;
+        let snap = metrics.snapshot();
+        assert_eq!(snap.cold_lrc_range_bytes_total, total * 64);
+        assert_eq!(snap.cold_cache_hits_total, total);
+        assert_eq!(snap.cold_cache_misses_total, total);
+        assert_eq!(snap.spfresh_splits_total, total * 2);
+        assert_eq!(snap.spfresh_merges_total, total);
+        assert_eq!(snap.rabitq4_fastscan_queries_total, total);
+        assert_eq!(snap.cascade_stage1_screened_total, total * 10);
+        assert_eq!(snap.cascade_stage1_kept_total, total * 5);
+        assert_eq!(snap.cascade_stage2_scored_total, total * 3);
+        assert_eq!(snap.cascade_rerank_evaluated_total, total * 2);
+        assert_eq!(snap.cascade_rerank_early_stopped_total, total);
+        assert_eq!(snap.microbatch_fused_batches_total, total);
+        assert_eq!(snap.microbatch_fused_queries_total, total * 3);
+        assert_eq!(snap.microbatch_bypassed_total, total);
+        assert_eq!(metrics.item_hydration_reads(), total);
     }
 }

@@ -64,10 +64,7 @@ fn run_backend_writes<'a>(
         .batches
         .reacquire_total
         .fetch_add(waited, Ordering::Relaxed);
-    shared
-        .batches
-        .reacquire_max
-        .fetch_max(waited, Ordering::Relaxed);
+    shared.batches.reacquire_max.observe(waited);
     pin.finish(&mut state);
     // A concurrent read/maintenance persistence failure must not reopen a fenced server.
     let result = result.map(|outcome| {
@@ -92,10 +89,7 @@ fn timed_backend_write(
         .batches
         .backend_total
         .fetch_add(elapsed, Ordering::Relaxed);
-    shared
-        .batches
-        .backend_max
-        .fetch_max(elapsed, Ordering::Relaxed);
+    shared.batches.backend_max.observe(elapsed);
     result
 }
 
@@ -141,10 +135,7 @@ fn build_batch_replies(
             .batches
             .requests
             .fetch_add(writes.len() as u64, Ordering::Relaxed);
-        shared
-            .batches
-            .maximum
-            .fetch_max(writes.len() as u64, Ordering::Relaxed);
+        shared.batches.maximum.observe(writes.len() as u64);
     } else {
         shared.batches.failed.fetch_add(1, Ordering::Relaxed);
     }

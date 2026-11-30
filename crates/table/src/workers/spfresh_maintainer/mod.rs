@@ -20,7 +20,6 @@ use crate::{
 };
 use contracts::table::{CompactVectorsResp, TableId};
 use model::{Error, Result, io};
-use std::sync::atomic::Ordering;
 use vector::spfresh::{LireOutcome, SpfreshConfig};
 
 #[derive(Clone, Copy)]
@@ -168,13 +167,13 @@ impl<'a> SpfreshMaintainer<'a> {
             self.engine
                 .vector_perf
                 .spfresh_splits_total
-                .fetch_add(outcome.splits, Ordering::Relaxed);
+                .add(outcome.splits);
         }
         if outcome.merges > 0 {
             self.engine
                 .vector_perf
                 .spfresh_merges_total
-                .fetch_add(outcome.merges, Ordering::Relaxed);
+                .add(outcome.merges);
         }
     }
 }
