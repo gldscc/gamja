@@ -1,131 +1,57 @@
-//! Online GC engine orchestration across Phase 1 mark, Phase 2 compaction/prune, and Phase 3 reclamation.
+//! 3-phase online GC cycle execution: mark, compaction/prune, and epoch-deferred reclamation.
 
 use super::{
-    AdaptiveThresholdTier, OnlineGcConfig, OnlineGcSnapshot,
-    compact::{RelocateRequest, TokenBucket, relocate_candidates},
-    plan::{
-        CandidateSegment, CandidateSelectRequest, mark_roots_online, select_candidates,
-        survey_online,
-    },
-    prune::prune_dead_metadata,
+    OnlineGcEngine,
+    state::{compute_space_usage_pct, compute_store_disk_usage_pct},
 };
-use crate::{
-    Pool,
-    approval::Runtime,
-    blob::NativeBlob,
-    gc::mark::{self, OnlineMarks},
+use crate::gc::{
+    mark::{self, OnlineMarks},
+    online::{
+        AdaptiveThresholdTier,
+        compact::{RelocateRequest, TokenBucket, relocate_candidates},
+        plan::{
+            CandidateSegment, CandidateSelectRequest, mark_roots_online, select_candidates,
+            survey_online,
+        },
+        prune::prune_dead_metadata,
+    },
 };
 use contracts::agent::{OnlineGcReport, OnlineGcRequest};
 use model::{Error, MutexExt, Result, io};
 use std::{
     collections::BTreeSet,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use volume::{
-    Address, HIGH_PRESSURE_DISK_USAGE_PCT, PAGE_BYTES, SEGMENT_BYTES, SegmentRef, Store, tree::Tree,
-};
+use volume::{Address, HIGH_PRESSURE_DISK_USAGE_PCT, PAGE_BYTES, SegmentRef, tree::Tree};
 
-#[derive(Default)]
-struct EngineState {
-    adaptive_threshold_tier: AdaptiveThresholdTier,
+struct DryRunParams<'a> {
+    g_mark: u64,
+    active_cursors: &'a [SegmentRef],
+    tier: AdaptiveThresholdTier,
     disk_usage_pct: u8,
-    last_report: Option<OnlineGcReport>,
+    threshold_pct: u8,
+    candidate_count: usize,
 }
 
-/// Non-blocking 3-phase online background garbage collection engine.
-pub struct OnlineGcEngine {
-    pub(super) store: Arc<Store>,
-    pub(super) blob: Option<Arc<NativeBlob>>,
-    pub(super) runtime: Option<Arc<Runtime>>,
-    pub(super) config: OnlineGcConfig,
-    run_lock: Mutex<()>,
-    pub(super) stop: AtomicBool,
-    runs_total: AtomicU64,
-    reclaimed_bytes_total: AtomicU64,
-    compacted_bytes_total: AtomicU64,
-    compacted_chunks_total: AtomicU64,
-    expired_pins_total: AtomicU64,
-    state: Mutex<EngineState>,
+#[derive(Default)]
+struct CompactionSummary {
+    compacted_chunks: u64,
+    compacted_bytes: u64,
+    pruned_locators: u64,
+    cas_skipped: u64,
+}
+
+struct ReclaimSummary {
+    newly_retired: usize,
+    retained_segments: u64,
+    reclaimed_segments: u64,
+    reclaimed_bytes: u64,
+    expired_pins: u64,
+    final_gen: u64,
 }
 
 impl OnlineGcEngine {
-    /// Create a standalone engine attached directly to a raw `volume::Store`.
-    pub fn new(store: Arc<Store>, config: OnlineGcConfig) -> Result<Self> {
-        Self::build(store, None, None, config)
-    }
-
-    /// Create an engine attached to an embedded `Pool`.
-    pub fn for_pool(pool: &Pool, config: OnlineGcConfig) -> Result<Self> {
-        Self::build(pool.raw_store(), Some(pool.blob()), None, config)
-    }
-
-    /// Create an engine attached to a live serving shared-approval `Runtime` (e.g. `gamja-agent`).
-    pub fn for_runtime(runtime: Arc<Runtime>, config: OnlineGcConfig) -> Result<Self> {
-        let store = runtime.pool().raw_store();
-        let blob = runtime.pool().blob();
-        Self::build(store, Some(blob), Some(runtime), config)
-    }
-
-    fn build(
-        store: Arc<Store>,
-        blob: Option<Arc<NativeBlob>>,
-        runtime: Option<Arc<Runtime>>,
-        config: OnlineGcConfig,
-    ) -> Result<Self> {
-        config.validate()?;
-        store.set_snapshot_pin_policy(config.pin_policy())?;
-        let initial_pct = compute_store_disk_usage_pct(&store);
-        let initial_tier = AdaptiveThresholdTier::for_disk_usage_pct(initial_pct);
-        Ok(Self {
-            store,
-            blob,
-            runtime,
-            config,
-            run_lock: Mutex::new(()),
-            stop: AtomicBool::new(false),
-            runs_total: AtomicU64::new(0),
-            reclaimed_bytes_total: AtomicU64::new(0),
-            compacted_bytes_total: AtomicU64::new(0),
-            compacted_chunks_total: AtomicU64::new(0),
-            expired_pins_total: AtomicU64::new(0),
-            state: Mutex::new(EngineState {
-                adaptive_threshold_tier: initial_tier,
-                disk_usage_pct: initial_pct,
-                last_report: None,
-            }),
-        })
-    }
-
-    /// Signal any in-progress run to abort promptly (used during clean SIGTERM shutdown drain).
-    pub fn request_stop(&self) {
-        self.stop.store(true, Ordering::Release);
-    }
-
-    pub fn config(&self) -> &OnlineGcConfig {
-        &self.config
-    }
-
-    /// Live telemetry snapshot (never blocks on an active GC run or writer lock).
-    pub fn snapshot(&self) -> OnlineGcSnapshot {
-        let state = self.state.lock_or_recover();
-        OnlineGcSnapshot {
-            adaptive_threshold_tier: state.adaptive_threshold_tier,
-            disk_usage_pct: state.disk_usage_pct,
-            runs_total: self.runs_total.load(Ordering::Relaxed),
-            reclaimed_bytes_total: self.reclaimed_bytes_total.load(Ordering::Relaxed),
-            compacted_bytes_total: self.compacted_bytes_total.load(Ordering::Relaxed),
-            compacted_chunks_total: self.compacted_chunks_total.load(Ordering::Relaxed),
-            pending_free_segments: self.store.pending_free_segments(),
-            oldest_pinned_snapshot_age_secs: self.store.oldest_pinned_snapshot_age_secs(),
-            expired_pins_total: self.expired_pins_total.load(Ordering::Relaxed),
-            last_report: state.last_report.clone(),
-        }
-    }
-
     /// Execute one bounded 3-phase online GC cycle (blocking if another cycle is already running).
     pub fn run_once(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
         self.run_once_with_usage_override(request, None)
@@ -535,38 +461,6 @@ impl OnlineGcEngine {
             final_gen,
         })
     }
-
-    fn update_pressure_state(&self, disk_usage_pct: u8, tier: AdaptiveThresholdTier) {
-        let mut state = self.state.lock_or_recover();
-        state.disk_usage_pct = disk_usage_pct;
-        state.adaptive_threshold_tier = tier;
-    }
-}
-
-struct DryRunParams<'a> {
-    g_mark: u64,
-    active_cursors: &'a [SegmentRef],
-    tier: AdaptiveThresholdTier,
-    disk_usage_pct: u8,
-    threshold_pct: u8,
-    candidate_count: usize,
-}
-
-#[derive(Default)]
-struct CompactionSummary {
-    compacted_chunks: u64,
-    compacted_bytes: u64,
-    pruned_locators: u64,
-    cas_skipped: u64,
-}
-
-struct ReclaimSummary {
-    newly_retired: usize,
-    retained_segments: u64,
-    reclaimed_segments: u64,
-    reclaimed_bytes: u64,
-    expired_pins: u64,
-    final_gen: u64,
 }
 
 fn find_unreachable_segments(
@@ -622,42 +516,4 @@ fn find_unreachable_segments(
         }
     }
     Ok((unreachable, retained))
-}
-
-fn compute_space_usage_pct(space: volume::device::SpaceStats) -> u8 {
-    let usable = space
-        .allocated_extent_bytes
-        .saturating_add(space.reusable_extent_bytes)
-        .saturating_add(space.unallocated_extent_bytes);
-    if usable == 0 {
-        return 0;
-    }
-    let pct = (u128::from(space.allocated_extent_bytes) * 100) / u128::from(usable);
-    pct.min(100) as u8
-}
-
-fn compute_store_disk_usage_pct(store: &Store) -> u8 {
-    let Ok(stats) = store.stats() else {
-        return 0;
-    };
-    let mut usable = 0u64;
-    let mut tail_allocated = 0u64;
-    for d in &stats.devices {
-        let dev_usable = d.capacity.saturating_sub(volume::format::DATA_START);
-        let dev_high =
-            (d.committed_tail.saturating_sub(volume::format::DATA_START)).div_ceil(SEGMENT_BYTES);
-        let dev_alloc = (dev_high.saturating_mul(SEGMENT_BYTES)).min(dev_usable);
-        usable = usable.saturating_add(dev_usable);
-        tail_allocated = tail_allocated.saturating_add(dev_alloc);
-    }
-    if usable == 0 {
-        return 0;
-    }
-    let reusable = store
-        .reusable_free_segments()
-        .saturating_mul(SEGMENT_BYTES)
-        .min(tail_allocated);
-    let active_allocated = tail_allocated.saturating_sub(reusable);
-    let pct = (u128::from(active_allocated) * 100) / u128::from(usable);
-    pct.min(100) as u8
 }

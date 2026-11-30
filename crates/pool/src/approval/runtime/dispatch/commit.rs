@@ -1,0 +1,347 @@
+//! Phase 2 quorum acquisition, group commit, Tier 1 replication, projection, and finalization.
+
+use super::{
+    super::{Outcome, QuorumMode, Runtime},
+    BatchQuorum, PreparedContext, PreparedMutations, PreparedStage, replicate_batch_error,
+};
+use crate::replication::QuorumCoordinator;
+use bytes::Bytes;
+use contracts::replication::{AuthorityTerm, ReplicatedEntry};
+use model::{ChunkId, Error, Result, io};
+use volume::journal::{
+    PublishedRecord, Record,
+    approval::{BatchOutcomes, BatchPublication, BatchRecord, Decision, MAX_BATCH, Payload},
+};
+
+impl PreparedStage {
+    fn build_batch_record<'s, 'f>(
+        &'s mut self,
+        batch_index: usize,
+        frame_buf: &'f mut [&'s [u8]; crate::blob::journal::MAX_FRAMES],
+    ) -> BatchRecord<'f>
+    where
+        's: 'f,
+    {
+        match self {
+            Self::Block(stage) => {
+                let (epoch, encoded, body) = stage.batch_parts();
+                let frames = optional_single_frame(body, frame_buf);
+                BatchRecord {
+                    batch_index,
+                    epoch,
+                    encoded,
+                    descriptor: &[],
+                    frames,
+                }
+            }
+            Self::Files(stage) => {
+                let (epoch, encoded, body) = stage.batch_parts();
+                frame_buf[0] = body;
+                BatchRecord {
+                    batch_index,
+                    epoch,
+                    encoded,
+                    descriptor: &[],
+                    frames: &frame_buf[..1],
+                }
+            }
+            Self::Put(stage) => {
+                let (epoch, encoded, descriptor, frames_iter) = stage.batch_parts();
+                let mut frame_count = 0usize;
+                for frame in frames_iter {
+                    frame_buf[frame_count] = frame;
+                    frame_count += 1;
+                }
+                BatchRecord {
+                    batch_index,
+                    epoch,
+                    encoded,
+                    descriptor,
+                    frames: &frame_buf[..frame_count],
+                }
+            }
+            Self::Manifest(stage) => {
+                let (epoch, encoded, payload) = stage.batch_parts();
+                let frames = optional_single_frame(payload, frame_buf);
+                BatchRecord {
+                    batch_index,
+                    epoch,
+                    encoded,
+                    descriptor: &[],
+                    frames,
+                }
+            }
+            Self::TableKv(stage) => {
+                let (epoch, encoded, payload) = stage.batch_parts();
+                frame_buf[0] = payload;
+                BatchRecord {
+                    batch_index,
+                    epoch,
+                    encoded,
+                    descriptor: &[],
+                    frames: &frame_buf[..1],
+                }
+            }
+        }
+    }
+}
+
+impl Runtime {
+    pub(super) fn acquire_batch_quorum(
+        &self,
+        publication: &BatchPublication<'_>,
+    ) -> Result<BatchQuorum<impl Drop + use<>>> {
+        match self.quorum_mode() {
+            Ok(QuorumMode::Primary(coord)) => {
+                let (term, guard) = coord.begin_batch_guard()?;
+                Ok(BatchQuorum::Primary {
+                    coord,
+                    term,
+                    _guard: guard,
+                })
+            }
+            Ok(QuorumMode::Follower) => Err(Error::Conflict(
+                "Tier 1 replica is a Follower; writes must route to the active Primary".into(),
+            )),
+            Ok(QuorumMode::Standalone) => Ok(BatchQuorum::Standalone),
+            Err(error) => {
+                publication.fence();
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn commit_and_project_mutations<G>(
+        &self,
+        prepared: &mut PreparedMutations,
+        publication: BatchPublication<'_>,
+        active_quorum: BatchQuorum<G>,
+    ) {
+        if prepared.survivor_count == 0 {
+            return;
+        }
+        if let Err(fence_error) = publication.healthy() {
+            fail_survivors(prepared, &fence_error);
+            return;
+        }
+
+        let mut frame_storage: [[&[u8]; crate::blob::journal::MAX_FRAMES]; MAX_BATCH] =
+            [[&[]; crate::blob::journal::MAX_FRAMES]; MAX_BATCH];
+        let mut records = build_batch_records(
+            &mut prepared.stages[..prepared.survivor_count],
+            &prepared.survivor_indices[..prepared.survivor_count],
+            &mut frame_storage[..prepared.survivor_count],
+        );
+
+        let commit_result = io::with_class(prepared.batch_class, || {
+            self.execute_batch_commit(
+                publication,
+                active_quorum,
+                &mut records,
+                &mut prepared.contexts,
+            )
+        });
+        drop(records);
+
+        match commit_result {
+            Ok(_) => finalize_committed_survivors(prepared),
+            Err(error) => fail_survivors(prepared, &error),
+        }
+    }
+
+    fn execute_batch_commit<G>(
+        &self,
+        publication: BatchPublication<'_>,
+        active_quorum: BatchQuorum<G>,
+        records: &mut [BatchRecord<'_>],
+        contexts: &mut [Option<PreparedContext>; MAX_BATCH],
+    ) -> Result<(usize, Vec<PublishedRecord>)> {
+        let project_fn = |s_idx: usize, payload: Payload<'_>, record: &Record| {
+            self.project_survivor(contexts, s_idx, payload, record)
+        };
+        match active_quorum {
+            BatchQuorum::Primary {
+                coord,
+                term,
+                _guard: _quorum_guard,
+            } => self.commit_replicated_batch(publication, &coord, term, records, project_fn),
+            BatchQuorum::Standalone => publication.commit_batch(records, project_fn),
+        }
+    }
+
+    fn project_survivor(
+        &self,
+        contexts: &mut [Option<PreparedContext>; MAX_BATCH],
+        s_idx: usize,
+        payload: Payload<'_>,
+        record: &Record,
+    ) -> Result<()> {
+        let pool = &self.bound.pool;
+        let shared = &self.bound.shared;
+        let Some(ctx) = contexts[s_idx].as_mut() else {
+            return Err(Error::OutcomeUnknown("missing survivor context".into()));
+        };
+        match ctx {
+            PreparedContext::Block(_, ctx) => ctx.project(&shared.block, payload, record),
+            PreparedContext::Files(ctx) => ctx.project(&shared.files, payload, record),
+            PreparedContext::Put(ctx) => ctx.project(&shared.objects, payload, record),
+            PreparedContext::Manifest(ctx) => ctx.project(&shared.manifests, payload, record),
+            PreparedContext::TableKv(ctx) => ctx.project(&pool.store, payload, record),
+        }
+    }
+
+    fn commit_replicated_batch(
+        &self,
+        publication: BatchPublication<'_>,
+        coord: &QuorumCoordinator,
+        term: AuthorityTerm,
+        records: &mut [BatchRecord<'_>],
+        project_fn: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+    ) -> Result<(usize, Vec<PublishedRecord>)> {
+        // Snapshot contiguous payloads for quorum wire fan-out ONLY
+        // when Tier 1 replication is active (zero overhead when None).
+        let payload_bytes = replicated_payload_bytes(records);
+        let _repl_mem = self.bound.pool.store.reserve_memory(payload_bytes)?;
+        let wire_payloads = build_wire_payloads(records);
+        publication.commit_batch_replicated(
+            term.get(),
+            records,
+            |_lane, published| replicate_published_entries(coord, published, wire_payloads),
+            project_fn,
+        )
+    }
+}
+
+fn optional_single_frame<'s, 'f>(
+    slice: &'s [u8],
+    frame_buf: &'f mut [&'s [u8]; crate::blob::journal::MAX_FRAMES],
+) -> &'f [&'s [u8]]
+where
+    's: 'f,
+{
+    if slice.is_empty() {
+        &[]
+    } else {
+        frame_buf[0] = slice;
+        &frame_buf[..1]
+    }
+}
+
+fn build_batch_records<'s, 'f>(
+    stages: &'s mut [Option<PreparedStage>],
+    survivor_indices: &[usize],
+    frame_storage: &'f mut [[&'s [u8]; crate::blob::journal::MAX_FRAMES]],
+) -> Vec<BatchRecord<'f>>
+where
+    's: 'f,
+{
+    let mut records = Vec::with_capacity(stages.len());
+    for ((s_idx, stage_slot), frame_buf) in
+        stages.iter_mut().enumerate().zip(frame_storage.iter_mut())
+    {
+        let batch_index = survivor_indices[s_idx];
+        let Some(stage) = stage_slot.as_mut() else {
+            continue;
+        };
+        records.push(stage.build_batch_record(batch_index, frame_buf));
+    }
+    records
+}
+
+fn replicated_payload_bytes(records: &[BatchRecord<'_>]) -> usize {
+    let mut payload_bytes = 0usize;
+    for rec in records {
+        payload_bytes = payload_bytes.saturating_add(rec.descriptor.len());
+        for frame in rec.frames {
+            payload_bytes = payload_bytes.saturating_add(frame.len());
+        }
+    }
+    payload_bytes
+}
+
+fn build_wire_payloads(records: &[BatchRecord<'_>]) -> Vec<Bytes> {
+    let mut wire_payloads = Vec::with_capacity(records.len());
+    for rec in records {
+        let mut buf = Vec::with_capacity(
+            rec.descriptor.len() + rec.frames.iter().map(|f| f.len()).sum::<usize>(),
+        );
+        buf.extend_from_slice(rec.descriptor);
+        for frame in rec.frames {
+            buf.extend_from_slice(frame);
+        }
+        wire_payloads.push(Bytes::from(buf));
+    }
+    wire_payloads
+}
+
+fn replicate_published_entries(
+    coord: &QuorumCoordinator,
+    published: &[PublishedRecord],
+    wire_payloads: Vec<Bytes>,
+) -> Result<()> {
+    let mut entries = Vec::with_capacity(published.len());
+    for (record, payload) in published.iter().zip(wire_payloads) {
+        let decision = Decision::decode(record)?;
+        let (origin_incarnation, origin_sequence) = decision
+            .origin
+            .ok_or_else(|| Error::Corruption("replicated decision missing origin".into()))?;
+        entries.push(ReplicatedEntry {
+            order: decision.order,
+            epoch: decision.epoch,
+            origin_incarnation,
+            origin_sequence,
+            mutation: decision.mutation.to_vec(),
+            payload_hash: ChunkId(record.extent().hash()),
+            payload,
+        });
+    }
+    coord.replicate_entries(entries)
+}
+
+fn finalize_committed_survivors(prepared: &mut PreparedMutations) {
+    for (s_idx, &batch_index) in prepared.survivor_indices[..prepared.survivor_count]
+        .iter()
+        .enumerate()
+    {
+        let outcome = match prepared.contexts[s_idx].take() {
+            Some(PreparedContext::Block(owner, ctx)) => {
+                ctx.record_access(&owner);
+                Ok(Outcome::Complete)
+            }
+            Some(
+                PreparedContext::Files(_)
+                | PreparedContext::Manifest(_)
+                | PreparedContext::TableKv(_),
+            ) => Ok(Outcome::Complete),
+            Some(PreparedContext::Put(mut ctx)) => ctx
+                .take_object()
+                .map(|object| Outcome::Object(Box::new(object))),
+            None => Err(Error::OutcomeUnknown(
+                "missing committed survivor context".into(),
+            )),
+        };
+        prepared.outcomes[batch_index] = Some(outcome);
+    }
+}
+
+fn fail_survivors(prepared: &mut PreparedMutations, error: &Error) {
+    for &batch_index in &prepared.survivor_indices[..prepared.survivor_count] {
+        prepared.outcomes[batch_index] = Some(Err(replicate_batch_error(error)));
+    }
+}
+
+pub(super) fn collect_batch_outcomes(prepared: &mut PreparedMutations) -> BatchOutcomes<Outcome> {
+    let mut batch_outcomes = BatchOutcomes::new();
+    for idx in 0..prepared.count {
+        let Some(receipt) = prepared.receipts[idx] else {
+            continue;
+        };
+        let outcome = prepared.outcomes[idx].take().unwrap_or_else(|| {
+            Err(Error::OutcomeUnknown(
+                "approval batch item did not settle".into(),
+            ))
+        });
+        batch_outcomes.push((receipt, outcome));
+    }
+    batch_outcomes
+}
