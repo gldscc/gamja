@@ -10,6 +10,7 @@ pub(crate) const HEADER_COUNT: usize = 16;
 
 pub(crate) enum InboundBody {
     Hyper(Incoming),
+    Inline(Option<Bytes>),
     Mux {
         declared_len: Option<u64>,
         rx: mpsc::Receiver<Result<Bytes>>,
@@ -21,6 +22,7 @@ impl InboundBody {
     pub(crate) fn is_end_stream(&self) -> bool {
         match self {
             Self::Hyper(body) => body.is_end_stream(),
+            Self::Inline(bytes) => bytes.as_ref().is_none_or(Bytes::is_empty),
             Self::Mux {
                 declared_len, eof, ..
             } => *eof && declared_len.is_none_or(|n| n == 0),
@@ -30,6 +32,7 @@ impl InboundBody {
     pub(crate) fn size_hint_upper(&self) -> Option<u64> {
         match self {
             Self::Hyper(body) => body.size_hint().upper(),
+            Self::Inline(bytes) => Some(bytes.as_ref().map_or(0, |b| b.len() as u64)),
             Self::Mux { declared_len, .. } => *declared_len,
         }
     }
@@ -44,6 +47,7 @@ impl InboundBody {
                     Err(_) => Some(Err(Error::InvalidArgument("RPC trailers are unsupported"))),
                 },
             },
+            Self::Inline(slot) => slot.take().filter(|data| !data.is_empty()).map(Ok),
             Self::Mux { rx, eof, .. } => {
                 if *eof {
                     return None;
@@ -65,6 +69,15 @@ pub(crate) async fn body(
     limit: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    if let InboundBody::Inline(slot) = &mut body {
+        let data = slot.take().unwrap_or_default();
+        if data.len() > limit {
+            return Err(Error::ResourceExhausted(
+                "RPC request body exceeds limit".into(),
+            ));
+        }
+        return Ok(data.to_vec());
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     let declared = body.size_hint_upper().and_then(|n| usize::try_from(n).ok());
     if declared.is_some_and(|bytes| bytes > limit) {
@@ -156,6 +169,32 @@ pub(crate) async fn pump(
     limit: u64,
     timeout: Duration,
 ) {
+    if let InboundBody::Inline(slot) = &mut body {
+        if let Some(bytes) = slot.take()
+            && !bytes.is_empty()
+        {
+            if bytes.len() as u64 > limit {
+                let _ = sender
+                    .send(Input::Failed(std::io::ErrorKind::FileTooLarge))
+                    .await;
+                return;
+            }
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let end = (offset + crate::wire::FRAME_BYTES).min(bytes.len());
+                if sender
+                    .send(Input::Data(bytes.slice(offset..end)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                offset = end;
+            }
+        }
+        let _ = sender.send(Input::End).await;
+        return;
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut received = 0u64;
     loop {

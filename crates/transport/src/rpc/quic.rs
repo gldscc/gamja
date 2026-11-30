@@ -28,6 +28,9 @@ use std::{
 use tokio::sync::mpsc;
 
 const QUIC_HANDSHAKE_MAX_WAIT: Duration = Duration::from_millis(500);
+const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+const QUIC_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+const QUIC_SEND_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(crate) enum QuicConnectFailure {
     Unauthorized,
@@ -46,6 +49,10 @@ fn transport_config(idle_timeout: Duration) -> quinn::TransportConfig {
     let mut cfg = quinn::TransportConfig::default();
     cfg.max_concurrent_bidi_streams(1024u32.into());
     cfg.max_concurrent_uni_streams(0u32.into());
+    // Bound datacenter QUIC flow-control windows so high-BDP and concurrent streams avoid stalling.
+    cfg.stream_receive_window(quinn::VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW_BYTES));
+    cfg.receive_window(quinn::VarInt::from_u32(QUIC_RECEIVE_WINDOW_BYTES));
+    cfg.send_window(QUIC_SEND_WINDOW_BYTES);
     let bounded = idle_timeout.max(Duration::from_secs(30));
     if let Ok(idle) = quinn::IdleTimeout::try_from(bounded) {
         cfg.max_idle_timeout(Some(idle));
@@ -285,20 +292,38 @@ async fn serve_quic_stream(
         }
     };
 
-    let (tx, rx) = mpsc::channel(4);
     let first_body_empty = first_body.is_empty();
     let qos = tier_for_request(&req_head.path, &first_body);
     let _ = send.set_priority(quic_priority(qos));
 
-    let pump_handle = if first_hdr.is_fin() {
+    let (body, pump_handle) = if first_hdr.is_fin()
+        && req_head
+            .declared_len
+            .is_none_or(|n| n == first_body.len() as u64)
+    {
+        (
+            InboundBody::Inline((!first_body_empty).then_some(first_body)),
+            None,
+        )
+    } else if first_hdr.is_fin() {
+        let (tx, rx) = mpsc::channel(1);
         if !first_body_empty {
-            let _ = tx.send(Ok(first_body)).await;
+            let _ = tx.try_send(Ok(first_body));
         }
         drop(tx);
-        None
+        let eof = first_body_empty && req_head.declared_len.is_none_or(|n| n == 0);
+        (
+            InboundBody::Mux {
+                declared_len: req_head.declared_len,
+                rx,
+                eof,
+            },
+            None,
+        )
     } else {
+        let (tx, rx) = mpsc::channel(4);
         let gate = credit_gate.clone();
-        Some(tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if !first_body_empty && tx.send(Ok(first_body)).await.is_err() {
                 return;
             }
@@ -337,20 +362,22 @@ async fn serve_quic_stream(
                     }
                 }
             }
-        }))
+        });
+        (
+            InboundBody::Mux {
+                declared_len: req_head.declared_len,
+                rx,
+                eof: false,
+            },
+            Some(handle),
+        )
     };
 
-    let eof =
-        first_hdr.is_fin() && first_body_empty && req_head.declared_len.is_none_or(|n| n == 0);
     let rpc_req = dispatch::RpcRequest {
         path: req_head.path,
         headers,
         peer,
-        body: InboundBody::Mux {
-            declared_len: req_head.declared_len,
-            rx,
-            eof,
-        },
+        body,
     };
     let response = dispatch::handle_rpc(rpc_req, state).await;
     if let Some(h) = pump_handle {
@@ -514,5 +541,131 @@ async fn read_quic_response(
             });
             Ok(response)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CaAuthority, LeafCertSpec, PeerRole, ServerConfig,
+        control::Request as ControlRequest,
+        generate_keypair_and_pop,
+        rpc::{RpcClient, RpcRequestBody},
+        server::{MultiplexServices, ObjectServices},
+        start_multiplex_tls, unix_now_secs, wire,
+    };
+    use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn quic_single_frame_fin_inline_rpc_and_window_config() -> Result<()> {
+        // Verify datacenter bounded flow-control windows compile and validate on both configs.
+        let now = unix_now_secs();
+        let (ca_mat, ca) = CaAuthority::generate("quic-inline-test-ca", now)?;
+        let srv_kp = generate_keypair_and_pop(|_| Vec::new())?;
+        let srv_cert = ca.sign_leaf(&LeafCertSpec {
+            serial: 1,
+            role: PeerRole::Agent,
+            node_id: "quic-inline-srv",
+            pubkey_sec1: &srv_kp.pubkey_sec1,
+            dns_names: &["localhost".to_owned()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ttl_secs: 3600,
+            now_unix_secs: now,
+        })?;
+        let cli_kp = generate_keypair_and_pop(|_| Vec::new())?;
+        let cli_cert = ca.sign_leaf(&LeafCertSpec {
+            serial: 2,
+            role: PeerRole::Agent,
+            node_id: "quic-inline-cli",
+            pubkey_sec1: &cli_kp.pubkey_sec1,
+            dns_names: &[],
+            ip_addrs: &[],
+            ttl_secs: 3600,
+            now_unix_secs: now,
+        })?;
+
+        let mut srv_cfg = ServerConfig::mtls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        srv_cfg.request_timeout = Duration::from_secs(5);
+        srv_cfg.object_activation_digest = Some([0x77u8; 32]);
+        let server = start_multiplex_tls(
+            srv_cfg,
+            MultiplexServices::default()
+                .with_objects(ObjectServices::default().with_epoch(NonZeroU64::new(9).unwrap()))
+                .with_control(Arc::new(|req| {
+                    assert!(matches!(req, ControlRequest::Probe));
+                    Ok(())
+                })),
+            srv_cert.cert_pem.as_bytes(),
+            srv_kp.key_pem.as_bytes(),
+            ca_mat.cert_pem.as_bytes(),
+        )?;
+
+        let tls_cfg = crate::tls::client(
+            ca_mat.cert_pem.as_bytes(),
+            cli_cert.cert_pem.as_bytes(),
+            cli_kp.key_pem.as_bytes(),
+        )?;
+        let rpc = RpcClient::new(
+            server.address(),
+            "127.0.0.1".to_owned(),
+            Some(tls_cfg),
+            Duration::from_secs(5),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-gamja-rpc"),
+        );
+        headers.insert(
+            wire::OBJECT_OWNER_EPOCH_HEADER,
+            HeaderValue::from_static("9"),
+        );
+        headers.insert(wire::OBJECT_SCOPE_HEADER, HeaderValue::from_static("user"));
+
+        // 1. Empty single-frame FIN RPC over QUIC (`InboundBody::Inline(None)`).
+        let empty_resp = rpc.send(
+            wire::OBJECT_ACTIVATION_PATH,
+            &headers,
+            RpcRequestBody::Bytes(&[]),
+            Some(0),
+        )?;
+        assert_eq!(empty_resp.status, 200);
+        assert!(rpc.is_quic_active());
+
+        // 2. Non-empty single-frame FIN RPC (`InboundBody::Inline(Some(bytes))`) on activation -> 400.
+        let bad_activation = rpc.send(
+            wire::OBJECT_ACTIVATION_PATH,
+            &headers,
+            RpcRequestBody::Bytes(b"non-empty"),
+            Some(9),
+        )?;
+        assert_eq!(bad_activation.status, 400);
+
+        // 3. Non-empty single-frame FIN RPC (`InboundBody::Inline(Some(bytes))`) on `/v1/control` -> 200.
+        let probe_json = serde_json::to_vec(&ControlRequest::Probe).unwrap();
+        let mut enc = wire::Encoder::request(1);
+        enc.metadata(&probe_json)?;
+        let req_bytes = enc.finish()?;
+        let ok_resp = rpc.send(
+            crate::control::PATH,
+            &headers,
+            RpcRequestBody::Owned(Bytes::from(req_bytes.clone())),
+            Some(req_bytes.len() as u64),
+        )?;
+        assert_eq!(ok_resp.status, 200);
+
+        // 4. Single-frame FIN RPC with `declared_len: None` -> 200.
+        let no_len_resp = rpc.send(
+            crate::control::PATH,
+            &headers,
+            RpcRequestBody::Owned(Bytes::from(req_bytes)),
+            None,
+        )?;
+        assert_eq!(no_len_resp.status, 200);
+
+        server.shutdown()?;
+        Ok(())
     }
 }
