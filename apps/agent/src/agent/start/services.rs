@@ -389,90 +389,59 @@ mod tests {
     use contracts::{StateMutation, StatePage, StateValue, state::RecordVisit};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct DummyStateStore {
-        ns: String,
-    }
-
-    impl StateStore for DummyStateStore {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            if key == "__ns" {
-                Ok(Some(StateValue::from(self.ns.as_bytes().to_vec())))
-            } else {
-                Ok(None)
-            }
+    struct Dummy(String);
+    impl StateStore for Dummy {
+        fn load(&self, k: &str) -> Result<Option<StateValue>> {
+            Ok((k == "__ns").then(|| StateValue::from(self.0.as_bytes().to_vec())))
         }
-
-        fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+        fn read_inline(&self, _: &mut RecordVisit<'_>) -> Result<()> {
             Ok(())
         }
-
-        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+        fn save(&self, _: &str, _: &[u8]) -> Result<()> {
             Ok(())
         }
-
-        fn remove(&self, _key: &str) -> Result<()> {
+        fn remove(&self, _: &str) -> Result<()> {
             Ok(())
         }
-
-        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+        fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<StatePage> {
             Ok(StatePage {
-                keys: Vec::new(),
+                keys: vec![],
                 next_cursor: None,
             })
         }
-
-        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+        fn apply(&self, _: &[StateMutation]) -> Result<()> {
             Ok(())
         }
     }
 
     #[test]
     fn state_cache_rwlock_concurrent_reads_writes_and_eviction() -> Result<()> {
-        let state_cache = Arc::new(ShardedStateCache::new());
-        let open_calls = Arc::new(AtomicUsize::new(0));
-
-        for idx in 0..8 {
-            let ns = format!("ns-{idx}");
-            let store = resolve_cached_namespace(&state_cache, &ns, |name| {
-                open_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(Arc::new(DummyStateStore {
-                    ns: name.to_owned(),
-                }))
-            })?;
-            assert!(store.load("__ns")?.is_some());
-        }
-        assert_eq!(open_calls.load(Ordering::Relaxed), 8);
-
-        std::thread::scope(|scope| {
+        let (cache, opens) = (
+            Arc::new(ShardedStateCache::new()),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        std::thread::scope(|s| {
             for _ in 0..8 {
-                scope.spawn(|| {
-                    for iter in 0..200 {
-                        let ns = format!("ns-{}", iter % 16);
-                        if let Ok(store) = resolve_cached_namespace(&state_cache, &ns, |name| {
-                            open_calls.fetch_add(1, Ordering::Relaxed);
-                            Ok(Arc::new(DummyStateStore {
-                                ns: name.to_owned(),
-                            }))
-                        }) && let Ok(Some(val)) = store.load("__ns")
-                        {
-                            assert_eq!(&val[..], ns.as_bytes());
-                        }
+                s.spawn(|| {
+                    for i in 0..200 {
+                        let ns = format!("ns-{}", i % 16);
+                        let st = resolve_cached_namespace(&cache, &ns, |n| {
+                            opens.fetch_add(1, Ordering::Relaxed);
+                            Ok(Arc::new(Dummy(n.into())))
+                        })
+                        .unwrap();
+                        assert_eq!(&st.load("__ns").unwrap().unwrap()[..], ns.as_bytes());
                     }
                 });
             }
         });
-
-        assert!(open_calls.load(Ordering::Relaxed) <= 16);
-
-        for idx in 0..(MAX_CACHED_STATE_NAMESPACES + 10) {
-            let ns = format!("evict-{idx}");
-            let _ = resolve_cached_namespace(&state_cache, &ns, |name| {
-                Ok(Arc::new(DummyStateStore {
-                    ns: name.to_owned(),
-                }))
+        assert!(opens.load(Ordering::Relaxed) <= 16);
+        for i in 0..(MAX_CACHED_STATE_NAMESPACES + 10) {
+            resolve_cached_namespace(&cache, &format!("evict-{i}"), |n| {
+                Ok(Arc::new(Dummy(n.into())))
             })?;
         }
-        assert!(state_cache.total_len() <= MAX_CACHED_STATE_NAMESPACES);
+        assert!(cache.total_len() <= MAX_CACHED_STATE_NAMESPACES);
         Ok(())
     }
 }

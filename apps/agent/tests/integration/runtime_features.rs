@@ -1,0 +1,918 @@
+//! Consolidated `apps/agent` runtime feature tests:
+//! zero-knob tuning, telemetry ring, MicroStore, scrubber, parallel RPO=0 promotion,
+//! Object/Table/Block CoW branches, Ransomware Shield, and P2 Auto-RAG.
+
+use super::{base_cfg, free_addrs, j};
+use contracts::{
+    ObjectService, StateStore,
+    agent::{AgentAdmin, MaintenanceKind},
+    auto_rag::CreateAutoRagPolicyReq,
+    block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+    branch::{BranchId, BranchScope, BranchSelector, CreateBranchReq},
+    controller::ClusterMapEpoch,
+    events::{CloudEvent, EventSeverity},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
+    routing::{OwnerEpoch, ShardId},
+    security_shield::{
+        QUARANTINED_PRINCIPAL_MESSAGE, RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload,
+        ShieldStatusReply,
+    },
+    table::{
+        AttributeValue, FusionStrategy, HybridQueryReq, KeyScalar, PutItemReq, ReturnValues,
+        TableBranchContext, TableId, VectorSearchPort,
+    },
+};
+use gamja_agent::{
+    AgentConfig, AgentNode,
+    agent::{SHIELD_STATE_NS, ShieldEventSink, with_shield_principal},
+    config::{BlockConfig, MemoryLimits, MicroStoreDiskSettings, resolve_zero_knob_limits_from},
+    lifecycle::{AsyncPromotionReporter, promote_groups_parallel},
+    table_runtime::AUTO_RAG_STATE_NS,
+};
+use model::{DatasetId, Error, ObjectCondition, Result};
+use objects::encode_branch_object_key;
+use placement::MediaClass;
+use pool::{DiskSpec, Pool, TELEMETRY_RING_CAPACITY_BYTES};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Cursor, Read, Write},
+    net::{SocketAddr, TcpListener},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use table::auto_rag::FastCdcParams;
+use transport::{AgentClient, BlockClient, ClientConfig, ObjectClient, StateClient, TableClient};
+use volume::Limits;
+
+const TOK: &str = "gamja-agent-runtime-features-tok-32b";
+
+fn open_agent(
+    dir: &Path,
+    name: &str,
+    bucket: Option<(&str, u64)>,
+    block: bool,
+) -> Result<AgentNode> {
+    let img = dir.join(format!("{name}.img"));
+    drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
+    let mut cfg = base_cfg(&img, TOK, false);
+    if let Some((b, ds)) = bucket {
+        (cfg.buckets_enabled, cfg.buckets) = (true, BTreeMap::from([(b.into(), ds)]));
+    }
+    if block {
+        cfg.shares_enabled = true;
+        cfg.block = Some(BlockConfig {
+            shard: 1,
+            local_writer: Some("11".repeat(16)),
+            admin_identity: None,
+            cold: None,
+            standalone_attachment_recovery: false,
+        });
+    }
+    AgentNode::start(cfg)
+}
+
+fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let dl = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < dl {
+        if f() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    f()
+}
+
+fn prng(len: usize, seed: u64) -> Vec<u8> {
+    let (mut out, mut st) = (
+        Vec::with_capacity(len),
+        seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
+    );
+    while out.len() < len {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        let h = blake3::hash(&st.to_le_bytes());
+        out.extend_from_slice(&h.as_bytes()[..(len - out.len()).min(32)]);
+        st = st.wrapping_add(1);
+    }
+    out
+}
+
+fn hyb_q(
+    table_id: TableId,
+    dense: Option<(&str, Vec<f32>)>,
+    sparse: &str,
+    txt: &str,
+    cr: bool,
+) -> HybridQueryReq {
+    let nprobe = dense.as_ref().map(|_| 4);
+    let (dense_index, dense_vector) = match dense {
+        Some((i, v)) => (Some(i.into()), Some(v)),
+        None => (None, None),
+    };
+    HybridQueryReq {
+        table_id,
+        dense_index,
+        dense_vector,
+        sparse_index: Some(sparse.into()),
+        sparse_vector: None,
+        text_query: Some(txt.into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: None,
+        top_k: 5,
+        nprobe,
+        ef_search: None,
+        consistent_read: cr,
+        include_item: true,
+        explain: false,
+    }
+}
+
+#[test]
+fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("ops.img");
+    let lim = Limits::for_memory_budget(32 << 20)?;
+    drop(Pool::create_image(&img, 32 << 20, lim.clone())?);
+
+    let mut cfg = base_cfg(&img, TOK, false);
+    cfg.limits = MemoryLimits {
+        memory_bytes: Some(32 << 20),
+        ..MemoryLimits::default()
+    };
+    (cfg.buckets_enabled, cfg.buckets, cfg.gc.scrub_interval_secs) =
+        (true, BTreeMap::from([("ops".into(), 1)]), 1);
+    (
+        cfg.storage.media_class,
+        cfg.storage.nvme_shards_per_disk,
+        cfg.storage.microstore_shards_enabled,
+    ) = (MediaClass::Nvme, 3, true);
+    cfg.storage.microstore_disks = vec![
+        MicroStoreDiskSettings {
+            disk_id: "hdd-0".into(),
+            control_path: dir.path().join("hdd0.img"),
+            devices: vec![],
+            media_class: MediaClass::Hdd,
+            shards_override: Some(4),
+        },
+        MicroStoreDiskSettings {
+            disk_id: "nvme-0".into(),
+            control_path: dir.path().join("nvme0"),
+            devices: vec![],
+            media_class: MediaClass::Nvme,
+            shards_override: None,
+        },
+    ];
+    let res = resolve_zero_knob_limits_from(16 << 30, 8, 4, Some(8 << 30), &cfg, &lim);
+    assert!(
+        res.hardware.effective_ram_bytes == 8 << 30
+            && res.max_connections >= 64
+            && (res.scrub_iops_cap, res.background_worker_threads) == (2_000, 8)
+    );
+    let mut ovc = cfg.clone();
+    (
+        ovc.storage.max_connections,
+        ovc.storage.scrub_iops_cap,
+        ovc.storage.background_worker_threads,
+    ) = (Some(222), Some(444), Some(6));
+    let ov = resolve_zero_knob_limits_from(16 << 30, 8, 4, None, &ovc, &lim);
+    assert_eq!(
+        (
+            ov.max_connections,
+            ov.scrub_iops_cap,
+            ov.background_worker_threads
+        ),
+        (222, 444, 6)
+    );
+
+    let node = AgentNode::start(cfg)?;
+    let router = node.microstore_router().unwrap();
+    assert!(node.zero_knob_tuning().max_connections >= 64 && router.shards().len() == 4);
+    assert_eq!(
+        node.microstore_shard_for_key(b"k").unwrap().shard_id,
+        router.shard_for_key(b"k").shard_id
+    );
+    let added = node.add_microstore_disk(DiskSpec {
+        disk_id: "nvme-1".into(),
+        control_path: dir.path().join("nvme1"),
+        devices: vec![],
+        media_class: MediaClass::Nvme,
+        shards_override: None,
+    })?;
+    assert_eq!((added.len(), router.shards().len()), (3, 7));
+
+    assert!(
+        node.telemetry_ring().unwrap().capacity_bytes() == TELEMETRY_RING_CAPACITY_BYTES
+            && node.sample_telemetry_once()?.flushed_1m > 0
+    );
+    let admin = AgentClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+    {
+        let _g = node.maintenance_tracker().enter(MaintenanceKind::Scrub);
+        assert!(
+            admin
+                .status()?
+                .in_flight_maintenance
+                .contains(&MaintenanceKind::Scrub)
+        );
+    }
+    let srep = node.trigger_scrub()?;
+    assert!(
+        admin.status()?.in_flight_maintenance.is_empty()
+            && srep.corruptions_detected == 0
+            && srep
+                .events
+                .iter()
+                .any(|e| e.event_type == "scrub.pass_completed")
+    );
+    node.shutdown()
+}
+
+#[test]
+fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (lim, wid, whex) = (
+        Limits::for_memory_budget(32 << 20)?,
+        [0x11u8; 16],
+        "11".repeat(16),
+    );
+    let mk_rep = |i| {
+        let mut b = [0u8; 16];
+        (b[0], b[15]) = (1, i);
+        ReplicaId(b)
+    };
+    let grp = {
+        let mut b = [0u8; 16];
+        (b[0], b[15]) = (1, 1);
+        ReplicaGroupId(b)
+    };
+    let acc1 = Access {
+        volume: VolumeId([1; 16]),
+        shard: ShardId(1),
+        owner_epoch: OwnerEpoch(1),
+        attachment: Attachment {
+            generation: 1,
+            writer: wid,
+        },
+    };
+
+    let a = free_addrs(3);
+    let mut ns: Vec<(ReplicaId, SocketAddr, AgentNode)> = (1u8..=3).map(|i| {
+        let root = dir.path().join(format!("g1-n{i}"));
+        fs::create_dir_all(&root).unwrap();
+        let img = root.join("pool.img");
+        {
+            let blk = Pool::create_image(&img, 32 << 20, lim.clone()).unwrap().block_owner(ShardId(1));
+            blk.create(VolumeId([1; 16]), OwnerEpoch(1), (16 * SECTOR_BYTES) as u64).unwrap();
+            blk.grant(VolumeId([1; 16]), OwnerEpoch(1), Attachment { generation: 1, writer: wid }).unwrap();
+        }
+        let peers: String = (1u8..=3).filter(|&p| p != i).map(|p| format!("\n[[replication.peers]]\nreplica_id=\"{}\"\nnode=\"g1-node-{p}\"\nrack=\"rack-{p}\"\naddress=\"{}\"\nquorum=true\n", mk_rep(p).to_hex(), a[(p - 1) as usize])).collect();
+        let role = if i == 1 { "primary" } else { "follower" };
+        let mut cfg: AgentConfig = toml::from_str(&format!(
+            "node_id=\"g1-node-{i}\"\nrack=\"rack-{i}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\ntoken=\"{TOK}\"\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[limits]\nmemory_bytes={}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[block]\nshard=1\nlocal_writer=\"{whex}\"\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=1000\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n{peers}",
+            mk_rep(i).to_hex(), img.to_str().unwrap(), a[(i - 1) as usize], 32u64 << 20, mk_rep(i).to_hex(), grp.to_hex(), root.join("shards").to_str().unwrap(), root.join("catchup").to_str().unwrap(), 16u64 << 20
+        )).unwrap();
+        cfg.metrics_bind = None;
+        let n = AgentNode::start(cfg).unwrap();
+        (mk_rep(i), n.rpc_addr(), n)
+    }).collect();
+
+    let (cli, p) = (
+        BlockClient::with_config(ClientConfig::new(ns[0].1, TOK))?,
+        vec![0xA5; SECTOR_BYTES],
+    );
+    cli.write(acc1, 0, &p)?;
+    cli.write(acc1, SECTOR_BYTES as u64, &p)?;
+    cli.flush(acc1)?;
+    assert!(wait_for(3, || ns[1..].iter().all(|(_, _, n)| n
+        .agent_admin()
+        .status()
+        .unwrap()
+        .applied_order
+        >= 2)));
+
+    let old1 = ns.remove(0).2;
+    let (r1, a1) = (old1.replica_id(), old1.rpc_addr());
+    let epoch = ClusterMapEpoch {
+        epoch: 2,
+        revision: 10,
+        min_term: 2,
+        unavailable_replicas: vec![r1],
+        agents: vec![j(&format!(
+            r#"{{"replica_id":"{}","pool_id":"{}","node_id":"g1-node-1","rack":"rack-1","rpc_addr":"{a1}","role":"primary","node_state":"fenced","last_heartbeat_ms":1000}}"#,
+            r1.to_hex(),
+            "01".repeat(16)
+        ))],
+    };
+    assert!(
+        old1.replication_cluster()
+            .unwrap()
+            .promote_from_cluster_epoch(&epoch)?
+            .is_none()
+    );
+    assert!(matches!(
+        BlockClient::with_config(ClientConfig::new(a1, TOK))?.write(
+            acc1,
+            (2 * SECTOR_BYTES) as u64,
+            &vec![0x5A; SECTOR_BYTES]
+        ),
+        Err(Error::Conflict(_))
+    ));
+    old1.shutdown()?;
+
+    let (ba, bb) = (
+        vec![ns[0].2.replication_cluster().unwrap().clone()],
+        vec![ns[1].2.replication_cluster().unwrap().clone()],
+    );
+    let (ra, rb) = thread::scope(|s| {
+        (
+            s.spawn(|| promote_groups_parallel(&ba, &epoch))
+                .join()
+                .unwrap(),
+            s.spawn(|| promote_groups_parallel(&bb, &epoch))
+                .join()
+                .unwrap(),
+        )
+    });
+    assert!(ra.failures.is_empty() && rb.failures.is_empty());
+    let os: Vec<_> = ra.outcomes.iter().chain(&rb.outcomes).collect();
+    assert!(
+        os.len() == 2
+            && os.iter().filter(|o| o.promoted_locally).count() == 1
+            && os
+                .iter()
+                .all(|o| o.new_term == AuthorityTerm(2) && o.durable_order >= 2)
+    );
+    let reporter = AsyncPromotionReporter::new();
+    reporter.submit_async(ra).join().unwrap();
+    assert_eq!(reporter.drain_reports()[0].epoch, 2);
+
+    let np = ns
+        .iter()
+        .find(|(_, _, n)| n.agent_admin().status().unwrap().role == ReplicaRole::Primary)
+        .unwrap()
+        .1;
+    let ncli = BlockClient::with_config(ClientConfig::new(np, TOK))?;
+    let mut got = vec![0u8; SECTOR_BYTES];
+    ncli.read(acc1, 0, &mut got)?;
+    assert_eq!(got, vec![0xA5; SECTOR_BYTES]);
+    ncli.write(acc1, (2 * SECTOR_BYTES) as u64, &vec![0x7E; SECTOR_BYTES])?;
+    ncli.flush(acc1)?;
+    for (_, _, n) in ns {
+        n.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = open_agent(dir.path(), "branch", Some(("demo", 10)), true)?;
+    let (ds, tid) = (DatasetId(10), TableId(55));
+
+    // 1. Object branch isolation.
+    let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
+        .with_scope("user")?;
+    objs.put_object_bytes(ds, "a.txt", b"main-a", ObjectCondition::Any, b"")?;
+    objs.put_object_bytes(ds, "b.txt", b"main-b", ObjectCondition::Any, b"")?;
+    node.branch_store()?.create_branch(&CreateBranchReq {
+        branch_id: BranchId::parse("feat-obj")?,
+        parent_branch: None,
+        scope: BranchScope::Bucket("demo".into()),
+        as_of: None,
+    })?;
+    let sel = BranchSelector {
+        branch_name: Some("feat-obj".into()),
+        as_of_ms: None,
+    };
+    let (ea, eb, ec) = (
+        encode_branch_object_key(&sel, "a.txt")?,
+        encode_branch_object_key(&sel, "b.txt")?,
+        encode_branch_object_key(&sel, "c.txt")?,
+    );
+    objs.put_object_bytes(ds, &ea, b"branch-a-v2", ObjectCondition::Any, b"")?;
+    objs.put_object_bytes(ds, &ec, b"branch-c", ObjectCondition::Any, b"")?;
+    objs.delete_object(ds, &eb, ObjectCondition::Any)?;
+    let read_o = |k: &str| -> Result<Vec<u8>> {
+        let (h, mut b) = (objs.head_object(ds, k)?, vec![]);
+        objs.get_range(&h, 0, h.size, &mut b)?;
+        Ok(b)
+    };
+    assert!(
+        read_o("a.txt")? == b"main-a"
+            && read_o(&ea)? == b"branch-a-v2"
+            && objs.head_object(ds, "c.txt").is_err()
+            && objs.head_object(ds, &eb).is_err()
+    );
+    assert_eq!(
+        objs.list_objects(ds, &encode_branch_object_key(&sel, "")?, None, 16)?
+            .objects
+            .into_iter()
+            .map(|o| o.key)
+            .collect::<Vec<_>>(),
+        vec![ea, ec]
+    );
+
+    // 2. Table branch + remote `__gamja_table_branch` RPC + `as_of` + vector/hybrid branch queries.
+    let tr = node.table_runtime().unwrap();
+    tr.create_table(&j(r#"{"id":55,"name":"docs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"vec-idx","vector_attr":"emb","dimension":2,"metric":"Cosine","quantization":"Float32","nlist":2}],"sparse_indexes":[{"name":"bm25-idx","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#))?;
+    let mk_put = |sk: i64, body: &str, emb: [f32; 2]| PutItemReq {
+        table_id: tid,
+        item: BTreeMap::from([
+            ("pk".into(), AttributeValue::S("p1".into())),
+            ("sk".into(), AttributeValue::N(sk.to_string())),
+            ("body".into(), AttributeValue::S(body.into())),
+            ("emb".into(), AttributeValue::V(emb.to_vec())),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    };
+    tr.put_item_branch(&mk_put(1, "main initial", [1.0, 0.0]), None)?;
+    tr.record_branch_timestamp(10_000)?;
+    tr.put_item_branch(&mk_put(1, "main overwritten", [0.0, 1.0]), None)?;
+    tr.create_branch(&CreateBranchReq {
+        branch_id: BranchId::parse("feat-tbl")?,
+        parent_branch: None,
+        scope: BranchScope::Table("docs".into()),
+        as_of: None,
+    })?;
+
+    let rpc = StateClient::with_config(
+        ClientConfig::new(node.rpc_addr(), TOK),
+        "__gamja_table_branch",
+    )?;
+    let bctx = TableBranchContext {
+        branch_name: Some("feat-tbl".into()),
+        as_of_ms: None,
+    };
+    rpc.load(
+        &json!({"PutItem": {"req": mk_put(2, "branch consensus rust", [1.0, 0.0]), "ctx": bctx}})
+            .to_string(),
+    )?
+    .unwrap();
+    rpc.load(r#"{"DeleteItem":{"req":{"table_id":55,"key":{"pk":{"String":"p1"},"sk":{"Number":"1"}},"condition":null,"return_values":"None"},"ctx":{"branch_name":"feat-tbl","as_of_ms":null}}}"#)?.unwrap();
+    let sv: Value = serde_json::from_slice(&rpc.load(r#"{"Scan":{"req":{"table_id":55,"index_name":null,"filter":null,"projection_expr":null,"consistent_read":false,"segment":0,"total_segments":1,"limit":16,"exclusive_start_key":null},"ctx":{"branch_name":"feat-tbl","as_of_ms":null}}}"#)?.unwrap()).unwrap();
+    assert_eq!(
+        (
+            sv["Scan"]["items"].as_array().unwrap().len(),
+            &sv["Scan"]["items"][0]["body"]["S"]
+        ),
+        (1, &json!("branch consensus rust"))
+    );
+    let hist = tr.get_item_branch(&j(r#"{"table_id":55,"key":{"pk":{"String":"p1"},"sk":{"Number":"1"}},"consistent_read":false,"projection_expr":null,"expr_attr_names":{}}"#), Some(&TableBranchContext { branch_name: None, as_of_ms: Some(10_000) }))?;
+    assert_eq!(
+        hist.item.unwrap().get("body"),
+        Some(&AttributeValue::S("main initial".into()))
+    );
+    assert_eq!(tr.vector_query_branch(&j(r#"{"table_id":55,"index_name":"vec-idx","partition_key":null,"vector":[1.0,0.0],"top_k":4,"nprobe":null,"oversample":null,"filter":null,"consistent_read":false,"include_vector":false,"include_item":true}"#), Some(&bctx))?.hits.len(), 1);
+    assert!(
+        tr.hybrid_query_branch(
+            &hyb_q(
+                tid,
+                Some(("vec-idx", vec![1.0, 0.0])),
+                "bm25-idx",
+                "consensus",
+                false
+            ),
+            Some(&bctx)
+        )?
+        .items
+        .len()
+            == 1
+            && !tr.list_branches(None)?.is_empty()
+    );
+
+    // 3. Block CoW volume branch isolation.
+    let (adm, own, vol, att) = (
+        node.block_admin().unwrap(),
+        node.block_owner().unwrap(),
+        VolumeId([0x42; 16]),
+        Attachment {
+            generation: 1,
+            writer: [0x11; 16],
+        },
+    );
+    adm.create(vol, OwnerEpoch(1), (SECTOR_BYTES * 16) as u64)?;
+    adm.grant(vol, OwnerEpoch(1), att)?;
+    let acc = Access {
+        volume: vol,
+        shard: adm.shard(),
+        owner_epoch: OwnerEpoch(1),
+        attachment: att,
+    };
+    own.write(acc, 0, &vec![0xAA; SECTOR_BYTES])?;
+    own.flush(acc)?;
+    node.clone_volume_cow_branch(vol, BranchId::parse("csi-snap-1")?, None)?
+        .write(0, &vec![0xCC; SECTOR_BYTES])?;
+    let (mut mr, mut br) = (vec![0u8; SECTOR_BYTES], vec![0u8; SECTOR_BYTES]);
+    own.read(acc, 0, &mut mr)?;
+    node.open_volume_cow_branch(vol, BranchId::parse("csi-snap-1")?, None)?
+        .read(0, &mut br)?;
+    assert!(mr == vec![0xAA; SECTOR_BYTES] && br == vec![0xCC; SECTOR_BYTES]);
+    node.shutdown()
+}
+
+struct RecSink(Mutex<Vec<CloudEvent>>);
+impl ShieldEventSink for RecSink {
+    fn emit(&self, e: &CloudEvent) -> Result<()> {
+        self.0.lock().unwrap().push(e.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = open_agent(dir.path(), "shield", Some(("finance", 10)), false)?;
+    let sink = Arc::new(RecSink(Mutex::new(Vec::new())));
+    node.attach_shield_event_sink(sink.clone());
+    let mut rx = node.subscribe_shield_events();
+    node.shield_detector().update_policy(j(r#"{"enabled":true,"compression_ratio_floor":0.96,"min_burst_ops":6,"min_burst_bytes":131072,"window_secs":30,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":["svc:restic-agent"],"exempt_buckets":[]}"#))?;
+
+    let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
+        .with_scope("user")?;
+    let sh_st = StateClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), SHIELD_STATE_NS)?;
+    let put = |k: &str, d: &[u8], ct: &[u8]| {
+        objs.put_object(
+            DatasetId(10),
+            k,
+            &mut Cursor::new(d),
+            ObjectCondition::Missing,
+            ct,
+        )
+    };
+
+    for i in 0..8u64 {
+        put(
+            &format!("lake/p-{i:02}.parquet"),
+            &[&b"PAR1"[..], &prng(32 * 1024, 10 + i)].concat(),
+            b"application/octet-stream",
+        )?;
+        put(
+            &format!("assets/i-{i:02}.png"),
+            &[&b"\x89PNG\r\n\x1a\n"[..], &prng(32 * 1024, 200 + i)].concat(),
+            b"image/png",
+        )?;
+        put(
+            &format!("docs/r-{i:02}.csv"),
+            format!("row,acct,bal\n{i},core,{}\n", i * 50)
+                .repeat(512)
+                .as_bytes(),
+            b"text/csv",
+        )?;
+    }
+    with_shield_principal("svc:restic-agent", || {
+        for i in 0..8u64 {
+            assert!(
+                node.shield_detector()
+                    .record_write(contracts::shield::WriteObservation {
+                        principal: "svc:restic-agent",
+                        bucket: "finance",
+                        key: &format!("docs/e-{i}.csv.locked"),
+                        magic: b"\xaa\xbb\xcc\xdd",
+                        raw_bytes: 32 * 1024,
+                        compressed_bytes: 32 * 1024,
+                        is_overwrite_or_delete: true,
+                        now_ms: 1_700_000_000 + i
+                    })
+                    .is_none()
+            );
+        }
+    });
+    assert!(
+        node.shield_detector().suspected_alerts_total() == 0 && sink.0.lock().unwrap().is_empty()
+    );
+
+    for i in 0..6u64 {
+        objs.delete_object(
+            DatasetId(10),
+            &format!("docs/r-{i:02}.csv"),
+            ObjectCondition::Any,
+        )?;
+    }
+    for i in 0..6u64 {
+        put(
+            &format!("docs/r-{i:02}.csv.locked"),
+            &prng(32 * 1024, 900 + i),
+            b"application/octet-stream",
+        )?;
+    }
+    let em = sink.0.lock().unwrap().clone();
+    let alert = RansomwareAlertPayload::from_cloud_event(&em[0])?;
+    assert!(
+        em[0].event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE
+            && em[0].severity == EventSeverity::Critical
+            && alert.bucket == "finance"
+            && alert.delete_ops == 6
+            && alert.extension_mutated_ops == 6
+            && alert.has_definite_ransomware_signal()
+    );
+    assert!(
+        rx.try_recv().unwrap().event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE
+            && serde_json::from_slice::<ShieldStatusReply>(&sh_st.load("status")?.unwrap())
+                .unwrap()
+                .suspected_alerts_total
+                >= 1
+    );
+
+    let qjson = |id: &str| {
+        format!(
+            r#"{{"principal_id":"{id}","reason":"burst","incident_id":"inc-1","quarantined_at_ms":1700000500,"quarantined_by":"engine"}}"#
+        )
+    };
+    sh_st.save("quarantine", qjson("user:mallory").as_bytes())?;
+    assert!(node.is_quarantined("user:mallory"));
+    assert!(
+        matches!(with_shield_principal("user:mallory", || node.shield_runtime().check_write_allowed("user:mallory")), Err(Error::Conflict(ref m)) if m == QUARANTINED_PRINCIPAL_MESSAGE)
+    );
+    node.shield_runtime().quarantine().set_block_reads(true);
+    assert!(
+        matches!(node.shield_runtime().check_read_allowed("user:mallory"), Err(Error::Conflict(ref m)) if m == QUARANTINED_PRINCIPAL_MESSAGE)
+    );
+    node.shield_runtime().quarantine().set_block_reads(false);
+    sh_st.save("quarantine", qjson("agent:data-plane").as_bytes())?;
+    assert!(
+        matches!(objs.put_object(DatasetId(10), "docs/blk.csv", &mut Cursor::new(b"no"), ObjectCondition::Any, b"text/csv"), Err(Error::Conflict(ref m)) if m == QUARANTINED_PRINCIPAL_MESSAGE)
+    );
+    sh_st.remove("quarantine/agent:data-plane")?;
+    put("docs/ok.csv", b"ok", b"text/csv")?;
+    sh_st.remove("quarantine/user:mallory")?;
+    assert!(!node.is_quarantined("user:mallory"));
+    drop((objs, sh_st));
+    thread::sleep(Duration::from_millis(20));
+    node.shutdown()
+}
+
+#[test]
+fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = open_agent(dir.path(), "rag", Some(("kb", 10)), false)?;
+    let rt = node.table_runtime().unwrap();
+    rt.auto_rag()
+        .set_fastcdc_params(FastCdcParams::new(2048, 4096, 8192));
+    let cc = ClientConfig::new(node.rpc_addr(), TOK);
+    let (objs, rag_st, tbl) = (
+        ObjectClient::with_config(cc.clone(), 1)?.with_scope("user")?,
+        StateClient::with_config(cc.clone(), AUTO_RAG_STATE_NS)?,
+        TableClient::with_config(cc)?,
+    );
+    let push_evt = |id: &str, kind: &str, key: &str, etag: Option<&str>| -> Result<()> {
+        let mut d = json!({"bucket": "kb", "key": key, "dataset_id": 10});
+        if let Some(e) = etag {
+            (d["etag"], d["content_type"]) = (json!(e), json!("text/markdown"));
+        }
+        rag_st.save(
+            &format!("event/{id}"),
+            &CloudEvent::new(
+                id,
+                "gamja/gw-s3",
+                kind,
+                1_700_000_001_000,
+                format!("kb/{key}"),
+                EventSeverity::Info,
+                d,
+            )
+            .to_json()?
+            .into_bytes(),
+        )
+    };
+
+    // Mode 1: BM25 put, search, and atomic delete.
+    let p1 = j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bm25","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_bm25","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#).into_policy(1_700_000_000_000)?;
+    let s1 = rt.ensure_auto_rag_table(TableId(970), &p1)?;
+    rt.upsert_auto_rag_policy(&p1)?;
+    objs.put_object_bytes(
+        DatasetId(10),
+        "docs/seoul.md",
+        "서울역 고속철도 rust nvme storage 엔진".as_bytes(),
+        ObjectCondition::Any,
+        &[],
+    )?;
+    push_evt(
+        "e1",
+        "io.gamja.storage.object.put",
+        "docs/seoul.md",
+        Some("et1"),
+    )?;
+    assert!(wait_for(5, || rt
+        .auto_rag_status("bm25")
+        .is_ok_and(|s| s.stats.indexed_objects >= 1)));
+    assert_eq!(
+        tbl.hybrid_query(&hyb_q(
+            s1.id,
+            None,
+            "rag_bm25_idx",
+            "서울역 rust nvme",
+            true
+        ))?
+        .items[0]
+            .key
+            .pk,
+        KeyScalar::String("rag#kb#docs/seoul.md".into())
+    );
+    objs.delete_object(DatasetId(10), "docs/seoul.md", ObjectCondition::Any)?;
+    push_evt(
+        "e2",
+        "io.gamja.storage.object.delete",
+        "docs/seoul.md",
+        None,
+    )?;
+    assert!(wait_for(5, || rt
+        .auto_rag_status("bm25")
+        .is_ok_and(|s| s.stats.deleted_objects >= 1)));
+    assert!(
+        tbl.hybrid_query(&hyb_q(
+            s1.id,
+            None,
+            "rag_bm25_idx",
+            "서울역 rust nvme",
+            true
+        ))?
+        .items
+        .is_empty()
+    );
+
+    // Mode 2: Mock `/v1/embeddings` + incremental FastCDC diff + secret masking + DLQ replay.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let (fail, embedded, stop) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (fc, ec, sc) = (fail.clone(), embedded.clone(), stop.clone());
+    let srv = thread::spawn(move || {
+        while !sc.load(Ordering::Relaxed) {
+            let Ok((mut st, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = (
+                st.set_nonblocking(false),
+                st.set_read_timeout(Some(Duration::from_secs(2))),
+            );
+            let (mut raw, mut buf, mut end, mut clen) = (vec![], [0u8; 4096], None, 0usize);
+            while let Ok(n) = st.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if end.is_none()
+                    && let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    end = Some(p + 4);
+                    clen = String::from_utf8_lossy(&raw[..p])
+                        .split("\r\n")
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                }
+                if end.is_some_and(|e| raw.len() >= e + clen) {
+                    break;
+                }
+            }
+            let Some(e) = end else { continue };
+            assert!(
+                String::from_utf8_lossy(&raw[..e])
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer sk-rag-secret-9999")
+            );
+            if fc.load(Ordering::Relaxed) {
+                let _ = write!(
+                    st,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 22\r\nConnection: close\r\n\r\n503 sk-rag-secret-9999"
+                );
+                continue;
+            }
+            let req: Value = serde_json::from_slice(&raw[e..e + clen]).unwrap();
+            let inputs = req["input"].as_array().unwrap();
+            ec.fetch_add(inputs.len(), Ordering::Relaxed);
+            let data: Vec<Value> = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, _)| json!({"index": i, "embedding": [0.5, 0.5, 0.5, 0.5]}))
+                .collect();
+            let body = serde_json::to_vec(&json!({"data": data})).unwrap();
+            let _ = write!(
+                st,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = st.write_all(&body);
+        }
+    });
+
+    let p2 = j::<CreateAutoRagPolicyReq>(&format!(r#"{{"policy_id":"hybrid","source_bucket":"kb","prefix_filter":"guides/","target_table":"rag_hyb","vector_index_name":"rag_dense","sparse_index_name":"rag_bm25","chunk_tokens":512,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"http://{addr}/v1/embeddings","model":"nomic","api_key":"sk-rag-secret-9999","dimensions":4,"allow_local_loopback":true}},"max_object_bytes":16777216,"enabled":true}}"#)).into_policy(1_700_000_000_000)?;
+    let s2 = rt.ensure_auto_rag_table(TableId(971), &p2)?;
+    rt.upsert_auto_rag_policy(&p2)?;
+    assert_eq!(
+        rt.list_auto_rag_policies()?
+            .into_iter()
+            .find(|p| p.policy_id == "hybrid")
+            .unwrap()
+            .dense_embed
+            .unwrap()
+            .api_key
+            .as_deref(),
+        Some("****9999")
+    );
+
+    let mut paras: Vec<String> = (0..250).map(|i| format!("## Sec {i:03}\nParagraph {i:03} explains Gamja FastCDC and NVMe placement token_{i:04}.\n\n")).collect();
+    objs.put_object_bytes(
+        DatasetId(10),
+        "guides/m.md",
+        paras.concat().as_bytes(),
+        ObjectCondition::Any,
+        &[],
+    )?;
+    push_evt(
+        "m1",
+        "io.gamja.storage.object.put",
+        "guides/m.md",
+        Some("v1"),
+    )?;
+    assert!(wait_for(5, || rt
+        .auto_rag_status("hybrid")
+        .is_ok_and(|s| s.stats.indexed_objects >= 1)));
+    let v1_emb = embedded.load(Ordering::Relaxed);
+    assert!(v1_emb >= 4);
+
+    paras[120] = "## Sec 120\nUpdated paragraph adds Korean 감자 자동 색인 support.\n\n".into();
+    objs.put_object_bytes(
+        DatasetId(10),
+        "guides/m.md",
+        paras.concat().as_bytes(),
+        ObjectCondition::Any,
+        &[],
+    )?;
+    push_evt(
+        "m2",
+        "io.gamja.storage.object.put",
+        "guides/m.md",
+        Some("v2"),
+    )?;
+    assert!(wait_for(5, || rt
+        .auto_rag_status("hybrid")
+        .is_ok_and(|s| s.stats.indexed_objects >= 2)));
+    let delta = embedded.load(Ordering::Relaxed) - v1_emb;
+    assert!(
+        delta > 0
+            && delta < v1_emb
+            && rt.auto_rag_status("hybrid")?.stats.skipped_unchanged_chunks > 0
+    );
+    assert!(
+        !tbl.hybrid_query(&hyb_q(
+            s2.id,
+            Some(("rag_dense", vec![0.5; 4])),
+            "rag_bm25",
+            "감자 자동 색인",
+            true
+        ))?
+        .items
+        .is_empty()
+    );
+
+    fail.store(true, Ordering::Relaxed);
+    objs.put_object_bytes(
+        DatasetId(10),
+        "guides/fail.md",
+        b"dlq test payload",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    push_evt(
+        "m3",
+        "io.gamja.storage.object.put",
+        "guides/fail.md",
+        Some("vf"),
+    )?;
+    assert!(wait_for(5, || rt
+        .list_auto_rag_dlq(Some("hybrid"))
+        .is_ok_and(|d| !d.is_empty())));
+    let dlq = rt.list_auto_rag_dlq(Some("hybrid"))?;
+    assert!(
+        dlq.len() == 1
+            && dlq[0].object_key == "guides/fail.md"
+            && !dlq[0].error.contains("sk-rag-secret-9999")
+    );
+    fail.store(false, Ordering::Relaxed);
+    let rep = rt.replay_auto_rag_dlq(Some("hybrid"), 16)?;
+    assert!(
+        (rep.attempted, rep.recovered, rep.still_failing) == (1, 1, 0)
+            && rt.list_auto_rag_dlq(Some("hybrid"))?.is_empty()
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    node.shutdown()
+}

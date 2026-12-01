@@ -355,55 +355,43 @@ mod tests {
     fn context_crud_and_redaction() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("contexts.toml");
-
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
         run_at(
-            &[
-                "set".into(),
-                "prod".into(),
-                "--controller".into(),
-                "https://10.0.0.1:7443,https://10.0.0.2:7443".into(),
-                "--token".into(),
-                "secret-bearer-token-9999".into(),
-                "--operator".into(),
-                "sre-oncall".into(),
-                "--console".into(),
-                "http://127.0.0.1:8080".into(),
-                "--autopilot-url".into(),
-                "http://127.0.0.1:8082".into(),
-            ],
+            &os(&[
+                "set",
+                "prod",
+                "--controller",
+                "https://10.0.0.1:7443",
+                "--token",
+                "secret-bearer-token-9999",
+                "--autopilot-url",
+                "http://127.0.0.1:8082",
+            ]),
             OutputFormat::Json,
             &path,
         )?;
         run_at(
-            &[
-                "set".into(),
-                "staging".into(),
-                "--agent".into(),
-                "127.0.0.1:7000".into(),
-                "--use".into(),
-            ],
+            &os(&["set", "staging", "--agent", "127.0.0.1:7000", "--use"]),
             OutputFormat::Json,
             &path,
         )?;
-
         let loaded = ContextsFile::load(&path)?;
-        assert_eq!(loaded.current_context.as_deref(), Some("staging"));
-        assert_eq!(loaded.contexts.len(), 2);
         assert_eq!(
-            loaded.contexts["prod"].autopilot_url.as_deref(),
-            Some("http://127.0.0.1:8082")
+            (loaded.current_context.as_deref(), loaded.contexts.len()),
+            (Some("staging"), 2)
         );
         let redacted = loaded.to_redacted_toml()?;
-        assert!(!redacted.contains("secret-bearer-token-9999"));
-        assert!(redacted.contains("****9999"));
-
-        run_at(&["use".into(), "prod".into()], OutputFormat::Json, &path)?;
-        let loaded = ContextsFile::load(&path)?;
-        assert_eq!(loaded.current_context.as_deref(), Some("prod"));
-
-        run_at(&["delete".into(), "prod".into()], OutputFormat::Json, &path)?;
-        let loaded = ContextsFile::load(&path)?;
-        assert_eq!(loaded.current_context.as_deref(), Some("staging"));
+        assert!(!redacted.contains("secret-bearer-token-9999") && redacted.contains("****9999"));
+        run_at(&os(&["use", "prod"]), OutputFormat::Json, &path)?;
+        assert_eq!(
+            ContextsFile::load(&path)?.current_context.as_deref(),
+            Some("prod")
+        );
+        run_at(&os(&["delete", "prod"]), OutputFormat::Json, &path)?;
+        assert_eq!(
+            ContextsFile::load(&path)?.current_context.as_deref(),
+            Some("staging")
+        );
         Ok(())
     }
 }

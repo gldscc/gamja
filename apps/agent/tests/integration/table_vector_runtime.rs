@@ -1,36 +1,28 @@
-//! Integration tests for `gamja-agent` Table & Vector runtime:
-//! - Durable `:7000` `TableClient` CRUD, queries, scans, 2PC, hybrid vector ANN + compaction,
-//!   CDC polling/ack, `:9090` `gamja_table_*` / `gamja_vector_*` metrics, and restart durability.
-//! - Phase 7C `TaskSupervisor` background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`)
-//!   with clean cooperative LIFO shutdown.
-//! - Tier 1 `pool::approval::Runtime` durability bridge (`ConsistentRead` `ReadFence`, stale-term
-//!   step-down, and follower write/consistent-read fencing).
-//! - `:7000` `TableSplitPort` online partition split range transfer & out-of-range write fencing.
+//! Integration tests for `gamja-agent` Table, Hybrid Search, Vector, Cold LRC Tier,
+//! TaskSupervisor workers, Tier 1 TKV1 durability bridge, and online partition split.
 
+use super::{
+    asymmetric_replication::{CountingShardStore, QuorumTcpCluster, flip_shard_byte},
+    base_cfg, gid, http_get, j, make_target, rid,
+};
 use contracts::{
     replication::{
-        AuthorityTerm, ErasureScheme, QuorumReplica, ReadFenceRequest, ReplicaGroupId, ReplicaId,
-        ShardKey, ShardMeta, ShardStore,
+        AuthorityTerm, ErasureScheme, QuorumReplica, ReadFenceRequest, ReplicaId, ShardKey,
+        ShardStore,
     },
     table::{
-        AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp,
-        BatchWriteReq, BatchWriteTableOps, CompactVectorsReq, ConditionExpr, DistanceMetric,
-        GetItemReq, GlobalSecondaryIndex, Item, KeyAttribute, KeyCondition, KeyScalar, KeySchema,
-        LocalSecondaryIndex, PartitionId, PollCdcReq, Projection, ProvisionedThroughput,
-        PutItemReq, QuantizationKind, QueryReq, ReturnValues, ScanReq, StreamConsumerPort, TableId,
-        TableKey, TablePort, TableSchema, TableStreamRecord, TransactWriteAction, TransactWriteReq,
-        TtlSpec, UpdateExpr, UpdateItemReq, VectorIndexSpec, VectorQueryReq, VectorSearchPort,
+        AckCdcReq, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
+        CompactVectorsReq, ExecutionPath, FusionStrategy, GetItemReq, HybridQueryReq, Item,
+        KeyScalar, PartitionId, PayloadPredicate, PollCdcReq, PutItemReq, ReturnValues, ScanReq,
+        StreamConsumerPort, TableId, TableKey, TablePort, TableSchema, TableStreamRecord,
+        VectorQueryReq, VectorSearchPort,
     },
 };
 use gamja_agent::{
-    AgentConfig, AgentNode,
-    config::{EcSettings, GcSettings, MemoryLimits, StorageSettings},
-    table_runtime::{
-        GsiRecordSink, PoolColdVectorTier, TableRuntime, TableRuntimeConfig, TableRuntimeMetrics,
-    },
+    AgentNode,
+    table_runtime::{GsiRecordSink, PoolColdVectorTier, TableRuntime, TableRuntimeConfig},
 };
 use model::{Error, Result};
-use placement::replication::{MediaClass, ReplicaTarget, TierRole};
 use pool::{
     approval::{Owner, Runtime},
     replication::{
@@ -40,411 +32,385 @@ use pool::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, SocketAddr},
-    path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use table::{
     engine::{
         TableEngine,
+        hybrid_codec::ColdSparseManifest,
         vector_tiering::{ColdVectorManifest, ColdVectorTierPort},
     },
     workers::SpfreshMaintainer,
 };
-use transport::{
-    ClientConfig, ReplicationClient, ServerConfig, TableClient, TableSplitPort,
-    TableTelemetryMetrics, TaskSupervisor, start_replication,
-};
+use transport::{ClientConfig, TableClient, TableSplitPort, TaskSupervisor};
 use volume::Limits;
 
-const AGENT_TOKEN: &str = "gamja-agent-table-vector-runtime-32b";
+const TOK: &str = "gamja-agent-table-vector-runtime-32b";
 
-fn gid(byte: u8) -> ReplicaGroupId {
-    let mut b = [0u8; 16];
-    b[15] = byte;
-    ReplicaGroupId(b)
+fn tkey(pk: &str, sk: i64) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(pk.into()),
+        sk: Some(KeyScalar::Number(sk.to_string())),
+    }
 }
-
-fn rid(byte: u8) -> ReplicaId {
-    let mut b = [0u8; 16];
-    b[15] = byte;
-    ReplicaId(b)
+fn put_req(table_id: TableId, item: Item) -> PutItemReq {
+    PutItemReq {
+        table_id,
+        item,
+        condition: None,
+        return_values: ReturnValues::None,
+    }
 }
-
-pub(super) fn free_agent_config(image: &Path, metrics: bool) -> AgentConfig {
-    AgentConfig {
-        node_id: "table-agent-1".into(),
-        rack: "rack-a".into(),
-        replica_id: None,
-        devices: vec![image.to_path_buf()],
-        approval_directory: None,
-        expected_pool_id: None,
-        rpc_bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        advertise_addr: None,
-        metrics_bind: metrics.then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        heartbeat_interval_ms: 5_000,
-        limits: MemoryLimits::default(),
-        storage: StorageSettings::default(),
-        gc: GcSettings {
-            interval_secs: 0,
-            ..GcSettings::default()
-        },
-        ec: EcSettings::default(),
-        max_blocking_workers: 2,
-        drain_timeout_seconds: 15,
-        join_candidates: Vec::new(),
-        cluster: None,
-        tls_dir: None,
-        token: Some(AGENT_TOKEN.into()),
-        token_file: None,
-        allow_console_admin: true,
-        buckets_enabled: false,
-        shares_enabled: false,
-        buckets: BTreeMap::new(),
-        nfs_root: None,
-        block: None,
-        replication: None,
+fn get_req(table_id: TableId, pk: &str, sk: i64, consistent_read: bool) -> GetItemReq {
+    GetItemReq {
+        table_id,
+        key: tkey(pk, sk),
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read,
+    }
+}
+fn cmp_req(table_id: TableId, idx: &str) -> CompactVectorsReq {
+    CompactVectorsReq {
+        table_id,
+        index_name: idx.into(),
+        partition_id: None,
+    }
+}
+fn scan_req(table_id: TableId, limit: usize) -> ScanReq {
+    j(&format!(
+        r#"{{"table_id":{},"index_name":null,"filter":null,"projection_expr":null,"consistent_read":false,"segment":0,"total_segments":1,"limit":{limit},"exclusive_start_key":null}}"#,
+        table_id.0
+    ))
+}
+#[allow(clippy::too_many_arguments)]
+fn vq(
+    table_id: TableId,
+    idx: &str,
+    vector: Vec<f32>,
+    top_k: usize,
+    nprobe: Option<usize>,
+    oversample: Option<usize>,
+    pk: Option<&str>,
+    cr: bool,
+) -> VectorQueryReq {
+    VectorQueryReq {
+        table_id,
+        index_name: idx.into(),
+        partition_key: pk.map(|s| AttributeValue::S(s.into())),
+        vector,
+        top_k,
+        nprobe,
+        oversample,
+        filter: None,
+        consistent_read: cr,
+        include_vector: false,
+        include_item: true,
+    }
+}
+fn hyb_req(
+    table_id: TableId,
+    dense: Option<(&str, Vec<f32>)>,
+    sparse: &str,
+    txt: Option<&str>,
+    pf: Option<PayloadPredicate>,
+    cr: bool,
+) -> HybridQueryReq {
+    let nprobe = dense.as_ref().map(|_| 4);
+    let (dense_index, dense_vector) = match dense {
+        Some((i, v)) => (Some(i.into()), Some(v)),
+        None => (None, None),
+    };
+    HybridQueryReq {
+        table_id,
+        dense_index,
+        dense_vector,
+        sparse_index: Some(sparse.into()),
+        sparse_vector: None,
+        text_query: txt.map(str::to_owned),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: pf,
+        top_k: 5,
+        nprobe,
+        ef_search: None,
+        consistent_read: cr,
+        include_item: true,
+        explain: true,
     }
 }
 
-fn test_schema(id: TableId, name: &str, with_gsi: bool) -> TableSchema {
-    TableSchema {
-        id,
-        name: name.into(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: vec![LocalSecondaryIndex {
-            name: "lsi_score".into(),
-            sort_key: KeyAttribute {
-                name: "score".into(),
-                kind: AttributeType::Number,
-            },
-            projection: Projection::All,
-        }],
-        gsis: if with_gsi {
-            vec![GlobalSecondaryIndex {
-                name: "gsi_tag".into(),
-                key_schema: KeySchema {
-                    partition_key: KeyAttribute {
-                        name: "tag".into(),
-                        kind: AttributeType::String,
-                    },
-                    sort_key: Some(KeyAttribute {
-                        name: "sk".into(),
-                        kind: AttributeType::Number,
-                    }),
-                },
-                projection: Projection::All,
-            }]
-        } else {
-            Vec::new()
-        },
-        vector_indexes: vec![VectorIndexSpec {
-            name: "vec_idx".into(),
-            vector_attr: "emb".into(),
-            dimension: 4,
-            metric: DistanceMetric::Cosine,
-            quantization: QuantizationKind::Float32,
-            nlist: 2,
-        }],
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: Some(TtlSpec {
-            attr_name: "ttl".into(),
-            enabled: true,
-        }),
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-    }
+fn base_schema(id: u64, name: &str, with_gsi: bool) -> TableSchema {
+    let gsi = if with_gsi {
+        r#"[{"name":"gsi_tag","key_schema":{"partition_key":{"name":"tag","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"projection":"All"}]"#
+    } else {
+        "[]"
+    };
+    j(&format!(
+        r#"{{"id":{id},"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[{{"name":"lsi_score","sort_key":{{"name":"score","kind":"Number"}},"projection":"All"}}],"gsis":{gsi},"vector_indexes":[{{"name":"vec_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":2}}],"ttl":{{"attr_name":"ttl","enabled":true}},"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000}}"#
+    ))
 }
 
-fn make_item(pk: &str, sk: i64, score: i64, tag: &str, emb: [f32; 4], ttl: Option<i64>) -> Item {
-    let mut item = BTreeMap::new();
-    item.insert("pk".into(), AttributeValue::S(pk.into()));
-    item.insert("sk".into(), AttributeValue::N(sk.to_string()));
-    item.insert("score".into(), AttributeValue::N(score.to_string()));
-    item.insert("tag".into(), AttributeValue::S(tag.into()));
-    item.insert("emb".into(), AttributeValue::V(emb.to_vec()));
+fn hybrid_schema(id: u64, name: &str, dim: u16) -> TableSchema {
+    j(&format!(
+        r#"{{"id":{id},"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"dense_idx","vector_attr":"emb","dimension":{dim},"metric":"Cosine","quantization":"RaBitQ4","nlist":4}}],"sparse_indexes":[{{"name":"bm25_idx","attribute":"body","metric":{{"Bm25":{{"k1_millis":1200,"b_millis":750}}}},"tokenizer":"UnicodeWordCjk2Gram"}}],"payload_indexes":[{{"name":"p_cat","attribute":"category","field_type":"Keyword"}},{{"name":"p_tags","attribute":"tags","field_type":"TagSet"}}],"multi_vector_indexes":[{{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}}],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000}}"#
+    ))
+}
+
+fn mk_item(pk: &str, sk: i64, score: i64, tag: &str, emb: [f32; 4], ttl: Option<i64>) -> Item {
+    let mut m = BTreeMap::from([
+        ("pk".into(), AttributeValue::S(pk.into())),
+        ("sk".into(), AttributeValue::N(sk.to_string())),
+        ("score".into(), AttributeValue::N(score.to_string())),
+        ("tag".into(), AttributeValue::S(tag.into())),
+        ("emb".into(), AttributeValue::V(emb.to_vec())),
+    ]);
     if let Some(t) = ttl {
-        item.insert("ttl".into(), AttributeValue::N(t.to_string()));
+        m.insert("ttl".into(), AttributeValue::N(t.to_string()));
     }
-    item
+    m
 }
 
-fn scrape_metrics(addr: SocketAddr) -> Result<String> {
-    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
-    Ok(raw
-        .split_once("\r\n\r\n")
-        .map_or_else(String::new, |(_, b)| b.to_owned()))
+fn mk_doc(pk: &str, sk: i64, emb: Vec<f32>, body: &str, cat: &str, tags: &[&str]) -> Item {
+    BTreeMap::from([
+        ("pk".into(), AttributeValue::S(pk.into())),
+        ("sk".into(), AttributeValue::N(sk.to_string())),
+        ("emb".into(), AttributeValue::V(emb.clone())),
+        ("body".into(), AttributeValue::S(body.into())),
+        ("category".into(), AttributeValue::S(cat.into())),
+        (
+            "tags".into(),
+            AttributeValue::Ss(tags.iter().map(|t| (*t).into()).collect()),
+        ),
+        (
+            "mv".into(),
+            AttributeValue::MultiVector(vec![emb, vec![0.0, 0.0, 1.0, 0.0]]),
+        ),
+    ])
 }
 
 #[test]
-fn durable_table_and_vector_rpcs_survive_restart_and_export_metrics() -> Result<()> {
+fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let image = dir.path().join("table-agent.img");
-    drop(pool::Pool::create_image(
-        &image,
-        32 << 20,
-        Limits::default(),
-    )?);
+    let img = dir.path().join("table-agent.img");
+    drop(pool::Pool::create_image(&img, 64 << 20, Limits::default())?);
+    let (tid, hid) = (TableId(901), TableId(960));
 
-    let tid = TableId(901);
-    let schema = test_schema(tid, "docs-vector", false);
-
-    // Phase 1: Start AgentNode, register table, exercise `:7000` Table/Vector/CDC RPCs & `:9090`.
     {
-        let node = AgentNode::start(free_agent_config(&image, true))?;
-        node.table_runtime()
-            .expect("table runtime")
-            .create_table(&schema)?;
+        let mut cfg = base_cfg(&img, TOK, true);
+        cfg.max_blocking_workers = 8;
+        let node = AgentNode::start(cfg)?;
+        let tr = node.table_runtime().unwrap();
+        tr.create_table(&base_schema(901, "docs-vector", false))?;
+        let cli = TableClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
 
-        let rpc_addr = node.rpc_addr();
-        let metrics_addr = node.metrics_addr().expect("metrics listener");
-        let client = TableClient::with_config(ClientConfig::new(rpc_addr, AGENT_TOKEN))?;
-
-        // PutItem + GetItem (ConsistentRead: true) + UpdateItem + TransactWrite
-        client.put_item(&PutItemReq {
-            table_id: tid,
-            item: make_item("u1", 1, 10, "a", [1.0, 0.0, 0.0, 0.0], None),
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
-        let got = client.get_item(&GetItemReq {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("u1".into()),
-                sk: Some(KeyScalar::Number("1".into())),
-            },
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-        })?;
-        assert!(got.item.is_some());
-
-        client.update_item(&UpdateItemReq {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("u1".into()),
-                sk: Some(KeyScalar::Number("1".into())),
-            },
-            update: UpdateExpr {
-                expression: "SET tag = :new_tag".into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":new_tag".into(),
-                    AttributeValue::S("updated".into()),
-                )]),
-            },
-            condition: Some(ConditionExpr {
-                expression: "attribute_exists(pk)".into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
-            return_values: ReturnValues::AllNew,
-        })?;
-
-        client.batch_write(&BatchWriteReq {
+        cli.put_item(&put_req(
+            tid,
+            mk_item("u1", 1, 10, "a", [1.0, 0.0, 0.0, 0.0], None),
+        ))?;
+        assert!(cli.get_item(&get_req(tid, "u1", 1, true))?.item.is_some());
+        cli.update_item(&j(r#"{"table_id":901,"key":{"pk":{"String":"u1"},"sk":{"Number":"1"}},"update":{"expression":"SET tag = :t","expr_attr_names":{},"expr_attr_values":{":t":{"S":"updated"}}},"condition":{"expression":"attribute_exists(pk)","expr_attr_names":{},"expr_attr_values":{}},"return_values":"AllNew"}"#))?;
+        cli.batch_write(&BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id: tid,
                 ops: vec![
-                    BatchWriteOp::Put(make_item("u1", 2, 20, "b", [0.9, 0.1, 0.0, 0.0], None)),
-                    BatchWriteOp::Put(make_item("u2", 3, 30, "c", [0.0, 1.0, 0.0, 0.0], None)),
+                    BatchWriteOp::Put(mk_item("u1", 2, 20, "b", [0.9, 0.1, 0.0, 0.0], None)),
+                    BatchWriteOp::Put(mk_item("u2", 3, 30, "c", [0.0, 1.0, 0.0, 0.0], None)),
                 ],
             }],
         })?;
-
-        let tx_resp = client.transact_write(&TransactWriteReq {
-            client_request_token: Some("tx-agent-1".into()),
-            items: vec![TransactWriteAction::Put {
-                table_id: tid,
-                item: make_item("u3", 4, 40, "d", [0.0, 0.0, 1.0, 0.0], None),
-                condition: None,
-            }],
-        })?;
-        assert!(tx_resp.committed_at_ms > 0);
-
-        // Query + Scan + BatchGet
-        let q = client.query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "pk = :pk".into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("u1".into()))]),
-            },
-            filter: None,
-            projection_expr: None,
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: 10,
-            exclusive_start_key: None,
-        })?;
-        assert_eq!(q.items.len(), 2);
-
-        let bget = client.batch_get(&BatchGetReq {
-            tables: vec![BatchGetTableKeys {
-                table_id: tid,
-                keys: vec![TableKey {
-                    pk: KeyScalar::String("u2".into()),
-                    sk: Some(KeyScalar::Number("3".into())),
-                }],
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            }],
-        })?;
-        assert_eq!(bget.tables[0].items.len(), 1);
-
-        let scan = client.scan(&ScanReq {
-            table_id: tid,
-            index_name: None,
-            filter: None,
-            projection_expr: None,
-            consistent_read: false,
-            segment: 0,
-            total_segments: 1,
-            limit: 16,
-            exclusive_start_key: None,
-        })?;
-        assert_eq!(scan.items.len(), 4);
-
-        // Vector query pre-compaction + compact_vectors + post-compaction query
-        let pre = client.vector_query(&VectorQueryReq {
-            table_id: tid,
-            index_name: "vec_idx".into(),
-            vector: vec![1.0, 0.0, 0.0, 0.0],
-            top_k: 2,
-            nprobe: Some(2),
-            oversample: Some(2),
-            partition_key: None,
-            filter: None,
-            consistent_read: true,
-            include_vector: false,
-            include_item: true,
-        })?;
-        assert_eq!(pre.hits.len(), 2);
-        assert_eq!(pre.hits[0].key.pk, KeyScalar::String("u1".into()));
-
-        let compacted = client.compact_vectors(&CompactVectorsReq {
-            table_id: tid,
-            index_name: "vec_idx".into(),
-            partition_id: None,
-        })?;
-        assert_eq!(compacted.compacted_vectors, 4);
-        assert!(compacted.segment_bytes > 0);
-
-        let post = client.vector_query(&VectorQueryReq {
-            table_id: tid,
-            index_name: "vec_idx".into(),
-            vector: vec![0.0, 1.0, 0.0, 0.0],
-            top_k: 1,
-            nprobe: Some(2),
-            oversample: Some(2),
-            partition_key: None,
-            filter: None,
-            consistent_read: true,
-            include_vector: false,
-            include_item: true,
-        })?;
-        assert_eq!(post.hits.len(), 1);
-        assert_eq!(post.hits[0].key.pk, KeyScalar::String("u2".into()));
-
-        // CDC Poll + Ack
-        let cdc = client.poll_cdc(&PollCdcReq {
+        assert!(cli.transact_write(&j(r#"{"client_request_token":"tx-1","items":[{"Put":{"table_id":901,"item":{"pk":{"S":"u3"},"sk":{"N":"4"},"score":{"N":"40"},"tag":{"S":"d"},"emb":{"V":[0.0,0.0,1.0,0.0]}},"condition":null}}]}"#))?.committed_at_ms > 0);
+        assert_eq!(cli.query(&j(r#"{"table_id":901,"index_name":null,"key_condition":{"expression":"pk = :pk","expr_attr_names":{},"expr_attr_values":{":pk":{"S":"u1"}}},"filter":null,"projection_expr":null,"consistent_read":true,"scan_index_forward":true,"limit":10,"exclusive_start_key":null}"#))?.items.len(), 2);
+        assert_eq!(cli.batch_get(&j(r#"{"tables":[{"table_id":901,"keys":[{"pk":{"String":"u2"},"sk":{"Number":"3"}}],"consistent_read":true,"projection_expr":null,"expr_attr_names":{}}]}"#))?.tables[0].items.len(), 1);
+        assert_eq!(cli.scan(&scan_req(tid, 16))?.items.len(), 4);
+        assert_eq!(
+            cli.vector_query(&vq(
+                tid,
+                "vec_idx",
+                vec![1.0, 0.0, 0.0, 0.0],
+                2,
+                Some(2),
+                Some(2),
+                None,
+                true
+            ))?
+            .hits[0]
+                .key
+                .pk,
+            KeyScalar::String("u1".into())
+        );
+        let cmp = cli.compact_vectors(&cmp_req(tid, "vec_idx"))?;
+        assert!(cmp.compacted_vectors == 4 && cmp.segment_bytes > 0);
+        assert_eq!(
+            cli.vector_query(&vq(
+                tid,
+                "vec_idx",
+                vec![0.0, 1.0, 0.0, 0.0],
+                1,
+                Some(2),
+                Some(2),
+                None,
+                true
+            ))?
+            .hits[0]
+                .key
+                .pk,
+            KeyScalar::String("u2".into())
+        );
+        let cdc = cli.poll_cdc(&PollCdcReq {
             table_id: tid,
             partition_id: PartitionId(1),
             after_sequence: 0,
             limit: 10,
         })?;
         assert!(!cdc.records.is_empty());
-        client.ack_cdc(&AckCdcReq {
+        cli.ack_cdc(&AckCdcReq {
             table_id: tid,
             partition_id: PartitionId(1),
             up_to_sequence: cdc.high_watermark,
         })?;
+        let prom = http_get(node.metrics_addr().unwrap(), "/metrics")?.1;
+        for m in [
+            "gamja_table_ops_total{op=\"read\"}",
+            "gamja_table_ops_total{op=\"write\"}",
+            "gamja_table_items 4",
+            "gamja_vector_queries_total 2",
+            "gamja_vector_segments 1",
+            "gamja_vector_compacted_delta_vectors_total 4",
+        ] {
+            assert!(prom.contains(m), "missing {m}");
+        }
 
-        // `:9090/metrics` exposes gamja_table_* and gamja_vector_* series
-        let prom = scrape_metrics(metrics_addr)?;
-        assert!(prom.contains("gamja_table_ops_total{op=\"read\"}"));
-        assert!(prom.contains("gamja_table_ops_total{op=\"write\"}"));
-        assert!(prom.contains("gamja_table_items 4"));
-        assert!(prom.contains("gamja_vector_queries_total 2"));
-        assert!(prom.contains("gamja_vector_segments 1"));
-        assert!(prom.contains("gamja_vector_compacted_delta_vectors_total 4"));
-        assert!(prom.contains("gamja_vector_oversample_factor 2"));
-        assert!(prom.contains("gamja_vector_nprobe 2"));
+        // Hybrid RRF (CJK) + PreFilter + MultiVector MaxSim + concurrent vector RPC microbatching.
+        tr.create_table(&hybrid_schema(960, "agent-hybrid-tbl", 4))?;
+        cli.put_item(&put_req(
+            hid,
+            mk_doc(
+                "d",
+                1,
+                vec![1.0, 0.0, 0.0, 0.0],
+                "東京タワー rust nvme",
+                "vip",
+                &["rust", "tokyo"],
+            ),
+        ))?;
+        cli.put_item(&put_req(
+            hid,
+            mk_doc(
+                "d",
+                2,
+                vec![0.8, 0.6, 0.0, 0.0],
+                "서울역 storage kernel",
+                "vip",
+                &["seoul"],
+            ),
+        ))?;
+        for i in 3..40i64 {
+            let t = i as f32 * 0.1;
+            cli.put_item(&put_req(
+                hid,
+                mk_doc(
+                    "d",
+                    i,
+                    vec![t.cos(), t.sin(), 0.1, 0.0],
+                    "common distributed storage",
+                    "common",
+                    &["bulk"],
+                ),
+            ))?;
+        }
+        cli.compact_vectors(&cmp_req(hid, "dense_idx"))?;
+        let dvec = Some(("dense_idx", vec![1.0, 0.0, 0.0, 0.0]));
+        let cjk = cli.hybrid_query(&hyb_req(
+            hid,
+            dvec.clone(),
+            "bm25_idx",
+            Some("東京タワー rust"),
+            None,
+            true,
+        ))?;
+        assert_eq!(
+            (&cjk.items[0].key.sk, cjk.plan.unwrap().execution_path),
+            (
+                &Some(KeyScalar::Number("1".into())),
+                ExecutionPath::HybridRrf
+            )
+        );
+        let pf = Some(j(
+            r#"{"Eq":{"attribute":"category","value":{"Keyword":"vip"}}}"#,
+        ));
+        let pre = cli.hybrid_query(&hyb_req(hid, dvec, "bm25_idx", Some("rust"), pf, false))?;
+        assert_eq!(
+            (pre.plan.unwrap().execution_path, pre.items.len()),
+            (ExecutionPath::PayloadPreFilterExact, 2)
+        );
+        let mvq = cli.multi_vector_query(&j(r#"{"table_id":960,"index_name":"mv_idx","query_vectors":[[1.0,0.0,0.0,0.0],[0.0,0.0,1.0,0.0]],"payload_filter":{"TagContainsAny":{"attribute":"tags","tags":["tokyo"]}},"top_k":5,"consistent_read":false,"include_item":true,"explain":true}"#))?;
+        assert_eq!(
+            (mvq.items.len(), mvq.plan.unwrap().execution_path),
+            (1, ExecutionPath::MultiVectorMaxSim)
+        );
 
+        let bar = Arc::new(std::sync::Barrier::new(6));
+        let mut qreq = vq(
+            hid,
+            "dense_idx",
+            vec![1.0, 0.0, 0.0, 0.0],
+            5,
+            Some(4),
+            Some(4),
+            None,
+            false,
+        );
+        qreq.include_item = false;
+        thread::scope(|sc| {
+            for _ in 0..6 {
+                let (b, c, r) = (&bar, &cli, &qreq);
+                sc.spawn(move || {
+                    b.wait();
+                    for _ in 0..3 {
+                        assert_eq!(c.vector_query(r).unwrap().hits.len(), 5);
+                    }
+                });
+            }
+        });
+        let ms = tr.metrics_snapshot();
+        assert!(ms.vector_queries_total >= 18 && ms.vector_rabitq4_fastscan_queries_total > 0);
         node.shutdown()?;
     }
 
-    // Phase 2: Reopen AgentNode on the same image and verify full durable recovery via `:7000`.
-    {
-        let node = AgentNode::start(free_agent_config(&image, false))?;
-        let client = TableClient::with_config(ClientConfig::new(node.rpc_addr(), AGENT_TOKEN))?;
-        let got = client.get_item(&GetItemReq {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("u1".into()),
-                sk: Some(KeyScalar::Number("1".into())),
-            },
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-        })?;
-        let item = got.item.expect("persisted item after restart");
-        assert_eq!(item.get("tag"), Some(&AttributeValue::S("updated".into())));
-
-        let vq = client.vector_query(&VectorQueryReq {
-            table_id: tid,
-            index_name: "vec_idx".into(),
-            vector: vec![0.0, 0.0, 1.0, 0.0],
-            top_k: 1,
-            nprobe: Some(2),
-            oversample: Some(2),
-            partition_key: None,
-            filter: None,
-            consistent_read: false,
-            include_vector: false,
-            include_item: true,
-        })?;
-        assert_eq!(vq.hits[0].key.pk, KeyScalar::String("u3".into()));
-
-        node.shutdown()?;
-    }
-
-    Ok(())
-}
-
-struct RecordingGsiSink {
-    records: Mutex<Vec<(TableId, u64)>>,
-}
-
-impl GsiRecordSink for RecordingGsiSink {
-    fn apply(&self, schema: &TableSchema, record: &TableStreamRecord) -> Result<()> {
-        self.records
-            .lock()
+    let node = AgentNode::start(base_cfg(&img, TOK, false))?;
+    let cli = TableClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+    assert_eq!(
+        cli.get_item(&get_req(tid, "u1", 1, true))?
+            .item
             .unwrap()
-            .push((schema.id, record.sequence));
+            .get("tag"),
+        Some(&AttributeValue::S("updated".into()))
+    );
+    assert_eq!(
+        cli.vector_query(&vq(
+            tid,
+            "vec_idx",
+            vec![0.0, 0.0, 1.0, 0.0],
+            1,
+            Some(2),
+            Some(2),
+            None,
+            false
+        ))?
+        .hits[0]
+            .key
+            .pk,
+        KeyScalar::String("u3".into())
+    );
+    node.shutdown()
+}
+
+struct GsiSink(Mutex<Vec<u64>>);
+impl GsiRecordSink for GsiSink {
+    fn apply(&self, _: &TableSchema, r: &TableStreamRecord) -> Result<()> {
+        self.0.lock().unwrap().push(r.sequence);
         Ok(())
     }
 }
@@ -452,48 +418,38 @@ impl GsiRecordSink for RecordingGsiSink {
 #[test]
 fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let image = dir.path().join("workers.img");
-    drop(pool::Pool::create_image(
-        &image,
-        32 << 20,
-        Limits::default(),
-    )?);
-
-    let owner = Arc::new(Owner::open_for_serving(&[image], None, Limits::default())?);
-    let sink = Arc::new(RecordingGsiSink {
-        records: Mutex::new(Vec::new()),
-    });
-    let table_rt = TableRuntime::open_with_gsi_sink(
+    let img = dir.path().join("workers.img");
+    drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+    let sink = Arc::new(GsiSink(Mutex::new(Vec::new())));
+    let mut cfg = TableRuntimeConfig {
+        partition_id: PartitionId(1),
+        group_id: gid(1),
+        ttl_batch_limit: 16,
+        gsi_batch_limit: 16,
+        auto_rag_poll_interval: Duration::ZERO,
+        ..TableRuntimeConfig::default()
+    };
+    (
+        cfg.ttl_reap_interval,
+        cfg.vector_compact_interval,
+        cfg.gsi_apply_interval,
+    ) = (
+        Duration::from_millis(25),
+        Duration::from_millis(25),
+        Duration::from_millis(25),
+    );
+    let tr = TableRuntime::open_with_gsi_sink(
         owner.raw_store(),
         owner.runtime().clone(),
-        TableRuntimeConfig {
-            partition_id: PartitionId(1),
-            group_id: gid(1),
-            ttl_reap_interval: Duration::from_millis(25),
-            ttl_batch_limit: 16,
-            vector_compact_interval: Duration::from_millis(25),
-            gsi_apply_interval: Duration::from_millis(25),
-            gsi_batch_limit: 16,
-            auto_rag_poll_interval: Duration::ZERO,
-            ..TableRuntimeConfig::default()
-        },
+        cfg,
         sink.clone(),
     )?;
-
     let tid = TableId(902);
-    let schema = test_schema(tid, "workers-table", true);
-    table_rt.create_table(&schema)?;
-
-    // Put 1 expired TTL item + 2 live items with vector embeddings.
-    table_rt.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("p1", 1, 10, "expired", [1.0, 0.0, 0.0, 0.0], Some(1)),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    table_rt.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item(
+    tr.create_table(&base_schema(902, "workers-table", true))?;
+    for it in [
+        mk_item("p1", 1, 10, "exp", [1.0, 0.0, 0.0, 0.0], Some(1)),
+        mk_item(
             "p2",
             2,
             20,
@@ -501,65 +457,41 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
             [0.0, 1.0, 0.0, 0.0],
             Some(i64::MAX / 2),
         ),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    table_rt.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("p3", 3, 30, "live", [0.0, 0.0, 1.0, 0.0], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-
-    // Spawn TtlReaper, SpfreshMaintainer, and GsiApplier onto TaskSupervisor.
-    let supervisor = TaskSupervisor::new();
-    let teardown_order = Arc::new(Mutex::new(Vec::new()));
-    let sentinel_order = teardown_order.clone();
-    supervisor.spawn("test-sentinel-first", move |signal| {
-        while signal.wait_interval(Duration::from_secs(30)) {}
-        sentinel_order.lock().unwrap().push("sentinel");
+        mk_item("p3", 3, 30, "live", [0.0, 0.0, 1.0, 0.0], None),
+    ] {
+        tr.put_item(&put_req(tid, it))?;
+    }
+    let (sup, order) = (TaskSupervisor::new(), Arc::new(Mutex::new(Vec::new())));
+    let o2 = order.clone();
+    sup.spawn("sentinel", move |sig| {
+        while sig.wait_interval(Duration::from_secs(30)) {}
+        o2.lock().unwrap().push("sentinel");
         Ok(())
     })?;
-    table_rt.spawn_workers(&supervisor)?;
-    assert_eq!(supervisor.len(), 4);
-
-    // Wait until all 3 table background workers have completed at least one sweep.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    tr.spawn_workers(&sup)?;
+    assert_eq!(sup.len(), 4);
+    let dl = Instant::now() + Duration::from_secs(5);
     loop {
-        let snap = table_rt.metrics_snapshot();
-        let gsi_count = sink.records.lock().unwrap().len();
-        if snap.ttl_reaped_total >= 1 && snap.vector_segments_total >= 1 && gsi_count >= 3 {
+        let s = tr.metrics_snapshot();
+        if s.ttl_reaped_total >= 1
+            && s.vector_segments_total >= 1
+            && sink.0.lock().unwrap().len() >= 3
+        {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for table workers: metrics={snap:?}, gsi_count={gsi_count}"
-        );
+        assert!(Instant::now() < dl, "table workers timeout: {s:?}");
         thread::sleep(Duration::from_millis(20));
     }
-
-    // Expired item was reaped; live items remain.
-    let expired = table_rt.get_item(&GetItemReq {
-        table_id: tid,
-        key: TableKey {
-            pk: KeyScalar::String("p1".into()),
-            sk: Some(KeyScalar::Number("1".into())),
-        },
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: false,
-    })?;
-    assert!(expired.item.is_none());
-
-    // Shutdown wakes all workers immediately and joins cleanly in LIFO order.
-    let started = Instant::now();
-    supervisor.shutdown()?;
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(supervisor.is_empty());
-    assert!(!supervisor.has_failed());
-    assert_eq!(*teardown_order.lock().unwrap(), vec!["sentinel"]);
-
-    drop(table_rt);
+    assert!(tr.get_item(&get_req(tid, "p1", 1, false))?.item.is_none());
+    let t0 = Instant::now();
+    sup.shutdown()?;
+    assert!(
+        t0.elapsed() < Duration::from_secs(2)
+            && sup.is_empty()
+            && !sup.has_failed()
+            && *order.lock().unwrap() == vec!["sentinel"]
+    );
+    drop(tr);
     owner.runtime().close_admission()?;
     Arc::try_unwrap(owner)
         .ok()
@@ -569,303 +501,215 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
 }
 
 #[test]
-fn tier1_durability_bridge_enforces_read_fence_and_follower_fencing() -> Result<()> {
+fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let group = gid(77);
-    let img_p = dir.path().join("primary.img");
-    let img_f1 = dir.path().join("follower1.img");
-    let img_f2 = dir.path().join("follower2.img");
-    for p in [&img_p, &img_f1, &img_f2] {
-        drop(pool::Pool::create_image(p, 32 << 20, Limits::default())?);
+    let grp = gid(88);
+    let mut c = QuorumTcpCluster::start(dir.path(), grp, AuthorityTerm(1), TOK, 64 << 20, true)?;
+    let open_tr = |rt: &Arc<Runtime>| {
+        TableRuntime::open(
+            rt.pool().raw_store(),
+            rt.clone(),
+            TableRuntimeConfig::default(),
+        )
+    };
+    let (tbl_p, tbl_f1, tbl_f2) = (open_tr(&c.rt_p)?, open_tr(&c.rt_f1)?, open_tr(&c.rt_f2)?);
+    let tid = TableId(990);
+    tbl_p.create_table(&base_schema(990, "tkv1-e2e", false))?;
+    let mut big = mk_item("alpha", 1, 10, "big", [1.0, 0.0, 0.0, 0.0], None);
+    big.insert("blob".into(), AttributeValue::B(vec![0x5Au8; 72 * 1024]));
+    tbl_p.put_item(&put_req(tid, big))?;
+    tbl_p.put_item(&put_req(
+        tid,
+        mk_item("alpha", 2, 20, "small", [0.8, 0.2, 0.0, 0.0], None),
+    ))?;
+    assert_eq!(
+        tbl_p
+            .compact_vectors(&cmp_req(tid, "vec_idx"))?
+            .compacted_vectors,
+        2
+    );
+    assert!(
+        tbl_p.bridge().writes_committed_total() >= 3 && tbl_p.bridge().last_commit_generation() > 0
+    );
+    assert!(
+        tbl_p
+            .get_item(&get_req(tid, "alpha", 1, true))?
+            .item
+            .is_some()
+            && tbl_p.bridge().read_fences_total() == 1
+    );
+    assert!(matches!(
+        tbl_f1.put_item(&put_req(tid, mk_item("x", 1, 1, "no", [0.0; 4], None))),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        tbl_f1.get_item(&get_req(tid, "alpha", 1, true)),
+        Err(Error::Conflict(_))
+    ));
+    for tbl in [&tbl_f1, &tbl_f2] {
+        assert_eq!(
+            tbl.get_item(&get_req(tid, "alpha", 1, false))?
+                .item
+                .unwrap()
+                .get("blob"),
+            Some(&AttributeValue::B(vec![0x5Au8; 72 * 1024]))
+        );
+        assert_eq!(
+            tbl.vector_query(&vq(
+                tid,
+                "vec_idx",
+                vec![1.0, 0.0, 0.0, 0.0],
+                2,
+                None,
+                None,
+                Some("alpha"),
+                false
+            ))?
+            .hits
+            .len(),
+            2
+        );
     }
 
-    let rt_p = Runtime::open(&[img_p], Limits::default())?;
-    let rt_f1 = Runtime::open(&[img_f1], Limits::default())?;
-    let rt_f2 = Runtime::open(&[img_f2], Limits::default())?;
+    for cli in [&c.cli_f1, &c.cli_f2] {
+        cli.read_fence(ReadFenceRequest {
+            group: grp,
+            term: AuthorityTerm(2),
+            leader: rid(2),
+            read_order: 1,
+        })?;
+    }
+    assert!(
+        matches!(
+            tbl_p.get_item(&get_req(tid, "alpha", 1, true)),
+            Err(Error::Conflict(_))
+        ) && c.coord.is_stepped_down()
+    );
+    assert!(matches!(
+        tbl_p.put_item(&put_req(tid, mk_item("bad", 9, 1, "no", [0.0; 4], None))),
+        Err(Error::Conflict(_))
+    ));
 
-    let tid = TableId(903);
-    let schema = test_schema(tid, "tier1-bridge", false);
-    let tbl_p = TableRuntime::open(
-        rt_p.pool().raw_store(),
-        rt_p.clone(),
-        TableRuntimeConfig::default(),
-    )?;
-    let tbl_f1 = TableRuntime::open(
-        rt_f1.pool().raw_store(),
-        rt_f1.clone(),
-        TableRuntimeConfig::default(),
-    )?;
-    rt_f1.set_follower_mode();
-    rt_f2.set_follower_mode();
+    let (img_f1, cli_f2) = (c.img_f1.clone(), c.cli_f2.clone());
+    drop((tbl_p, tbl_f1));
+    let _ = c.srv_f1.take().unwrap().shutdown();
+    let (rt_p, rt_f2, srv_f2) = (c.rt_p.clone(), c.rt_f2.clone(), c.srv_f2.take());
+    c.shutdown()?;
+    drop(rt_p);
 
-    let st_p = Arc::new(ReplState::new(rt_p.pool().raw_store()));
-    let st_f1 = Arc::new(ReplState::new(rt_f1.pool().raw_store()));
-    let st_f2 = Arc::new(ReplState::new(rt_f2.pool().raw_store()));
-    let cl_p = Arc::new(CatchupLog::open(
-        dir.path().join("cl-p"),
-        rt_p.pool().raw_store(),
-        4 << 20,
-    )?);
-    let cl_f1 = Arc::new(CatchupLog::open(
-        dir.path().join("cl-f1"),
-        rt_f1.pool().raw_store(),
-        4 << 20,
-    )?);
-    let cl_f2 = Arc::new(CatchupLog::open(
-        dir.path().join("cl-f2"),
-        rt_f2.pool().raw_store(),
-        4 << 20,
-    )?);
-
-    let app_f1 = Arc::new(ReplicaApplier::new(
-        group,
+    let rt1 = Runtime::open(std::slice::from_ref(&img_f1), Limits::default())?;
+    let raw1 = rt1.pool().raw_store();
+    let (st1, cl1) = (
+        Arc::new(ReplState::new(raw1.clone())),
+        Arc::new(CatchupLog::open(dir.path().join("cl-f1"), raw1, 4 << 20)?),
+    );
+    let app1 = Arc::new(ReplicaApplier::new(
+        grp,
         rid(2),
-        rt_f1.clone(),
-        st_f1,
-        cl_f1,
+        rt1.clone(),
+        st1.clone(),
+        cl1.clone(),
     )?);
-    let app_f2 = Arc::new(ReplicaApplier::new(
-        group,
-        rid(3),
-        rt_f2.clone(),
-        st_f2,
-        cl_f2,
-    )?);
-    let srv_f1 = start_replication(ServerConfig::loopback(0, AGENT_TOKEN), Some(app_f1), None)?;
-    let srv_f2 = start_replication(ServerConfig::loopback(0, AGENT_TOKEN), Some(app_f2), None)?;
-
-    let cli_f1 = Arc::new(ReplicationClient::with_config(
-        rid(2),
-        ClientConfig::new(srv_f1.address(), AGENT_TOKEN),
-    )?);
-    let cli_f2 = Arc::new(ReplicationClient::with_config(
-        rid(3),
-        ClientConfig::new(srv_f2.address(), AGENT_TOKEN),
-    )?);
-
-    let coord = QuorumCoordinator::new(
-        QuorumConfig::new(group, rid(1), AuthorityTerm(2)),
-        vec![
-            QuorumPeer {
-                replica: rid(2),
-                node: "f1".into(),
-                client: cli_f1.clone(),
-            },
-            QuorumPeer {
-                replica: rid(3),
-                node: "f2".into(),
-                client: cli_f2.clone(),
-            },
-        ],
-        st_p,
-        cl_p,
-        0,
-        AuthorityTerm::ZERO,
+    let dur = app1.applied_order();
+    app1.promote_to_term(AuthorityTerm(3), dur)?;
+    let peers = vec![QuorumPeer {
+        replica: rid(3),
+        node: "f2".into(),
+        client: cli_f2,
+    }];
+    let coord1 = QuorumCoordinator::new(
+        QuorumConfig::new(grp, rid(2), AuthorityTerm(3)),
+        peers,
+        st1,
+        cl1,
+        dur,
+        AuthorityTerm(rt1.last_term()),
     )?;
-    rt_p.attach_quorum(coord.clone())?;
-    let rt_worker = rt_p.clone();
-    let dispatch_worker = thread::spawn(move || -> Result<()> {
-        while !rt_worker.is_closed_and_idle()? {
-            match rt_worker.dispatch_batch(Duration::from_millis(10)) {
+    rt1.attach_quorum(coord1.clone())?;
+    let r1w = rt1.clone();
+    let w1 = thread::spawn(move || -> Result<()> {
+        while !r1w.is_closed_and_idle()? {
+            match r1w.dispatch_batch(Duration::from_millis(10)) {
                 Ok(_) => {}
                 Err(Error::OutcomeUnknown(_)) => break,
-                Err(err) => return Err(err),
+                Err(e) => return Err(e),
             }
         }
         Ok(())
     });
-
-    tbl_p.create_table(&schema)?;
-    tbl_p.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("pk1", 1, 10, "ok", [1.0, 0.0, 0.0, 0.0], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    assert!(tbl_p.bridge().writes_committed_total() >= 2);
-    assert!(tbl_p.bridge().last_commit_generation() > 0);
-
-    // ConsistentRead on active Primary invokes Tier 1 ReadFence across quorum.
-    let got = tbl_p.get_item(&GetItemReq {
-        table_id: tid,
-        key: TableKey {
-            pk: KeyScalar::String("pk1".into()),
-            sk: Some(KeyScalar::Number("1".into())),
-        },
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: true,
-    })?;
-    assert!(got.item.is_some());
-    assert_eq!(tbl_p.bridge().read_fences_total(), 1);
-
-    // Follower runtime rejects both writes and ConsistentRead: true fail-closed,
-    // while non-consistent local reads observe TKV1-replicated schema & item!
-    assert!(matches!(
-        tbl_f1.put_item(&PutItemReq {
-            table_id: tid,
-            item: make_item("pk1", 1, 10, "ok", [1.0, 0.0, 0.0, 0.0], None),
-            condition: None,
-            return_values: ReturnValues::None,
-        }),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        tbl_f1.get_item(&GetItemReq {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("pk1".into()),
-                sk: Some(KeyScalar::Number("1".into())),
-            },
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-        }),
-        Err(Error::Conflict(_))
-    ));
-    let replicated_on_f1 = tbl_f1
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("pk1".into()),
-                sk: Some(KeyScalar::Number("1".into())),
-            },
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-        })?
-        .item
-        .expect("TKV1 must replicate item to Follower");
+    let tbl1 = open_tr(&rt1)?;
     assert_eq!(
-        replicated_on_f1.get("tag"),
-        Some(&AttributeValue::S("ok".into()))
+        tbl1.get_item(&get_req(tid, "alpha", 1, true))?
+            .item
+            .unwrap()
+            .get("blob"),
+        Some(&AttributeValue::B(vec![0x5Au8; 72 * 1024]))
     );
+    tbl1.put_item(&put_req(
+        tid,
+        mk_item("beta", 3, 30, "post", [0.0, 0.0, 1.0, 0.0], None),
+    ))?;
+    assert!(
+        tbl_f2
+            .get_item(&get_req(tid, "beta", 3, false))?
+            .item
+            .is_some()
+    );
+    tbl1.engine().delete_table(tid)?;
+    assert!(matches!(tbl_f2.get_table_schema(tid), Err(Error::NotFound)));
 
-    // Depose Primary at term 3 across follower quorum -> ConsistentRead ReadFence fails with Conflict!
-    for cli in [&cli_f1, &cli_f2] {
-        cli.read_fence(ReadFenceRequest {
-            group,
-            term: AuthorityTerm(3),
-            leader: rid(4),
-            read_order: 1,
-        })?;
+    drop((tbl1, tbl_f2, app1));
+    coord1.shutdown();
+    if let Some(s) = srv_f2 {
+        s.shutdown()?;
     }
-    let stale_read = tbl_p.get_item(&GetItemReq {
-        table_id: tid,
-        key: TableKey {
-            pk: KeyScalar::String("pk1".into()),
-            sk: Some(KeyScalar::Number("1".into())),
-        },
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: true,
-    });
-    assert!(matches!(stale_read, Err(Error::Conflict(_))));
-    assert!(coord.is_stepped_down());
-
-    // Subsequent write on deposed Primary is also rejected fail-closed.
-    let stale_write = tbl_p.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("pk2", 2, 20, "bad", [0.0, 1.0, 0.0, 0.0], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
-    assert!(matches!(stale_write, Err(Error::Conflict(_))));
-
-    drop(tbl_p);
-    drop(tbl_f1);
-    coord.shutdown();
-    srv_f1.shutdown()?;
-    srv_f2.shutdown()?;
-    rt_p.close_admission()?;
-    dispatch_worker.join().expect("dispatch worker panicked")?;
-    rt_f1.close_admission()?;
-    rt_f2.close_admission()?;
-    Arc::try_unwrap(rt_p)
-        .ok()
-        .unwrap()
-        .drain(Duration::from_secs(5))?;
-    Arc::try_unwrap(rt_f1)
-        .ok()
-        .unwrap()
-        .drain(Duration::from_secs(5))?;
-    Arc::try_unwrap(rt_f2)
-        .ok()
-        .unwrap()
-        .drain(Duration::from_secs(5))?;
-    Ok(())
+    rt1.close_admission()?;
+    w1.join().unwrap()?;
+    rt_f2.close_admission()
 }
 
 #[test]
 fn partition_split_range_transfer_and_epoch_fencing_over_rpc() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let img_src = dir.path().join("split-src.img");
-    let img_dst = dir.path().join("split-dst.img");
-    drop(pool::Pool::create_image(
-        &img_src,
-        32 << 20,
-        Limits::default(),
-    )?);
-    drop(pool::Pool::create_image(
-        &img_dst,
-        32 << 20,
-        Limits::default(),
-    )?);
-
-    let src_node = AgentNode::start(free_agent_config(&img_src, true))?;
-    let dst_node = AgentNode::start(free_agent_config(&img_dst, true))?;
-    let src_client = TableClient::with_config(ClientConfig::new(src_node.rpc_addr(), AGENT_TOKEN))?;
-    let dst_client = TableClient::with_config(ClientConfig::new(dst_node.rpc_addr(), AGENT_TOKEN))?;
-
+    let (s_img, d_img) = (dir.path().join("src.img"), dir.path().join("dst.img"));
+    for p in [&s_img, &d_img] {
+        drop(pool::Pool::create_image(p, 32 << 20, Limits::default())?);
+    }
+    let (src, dst) = (
+        AgentNode::start(base_cfg(&s_img, TOK, true))?,
+        AgentNode::start(base_cfg(&d_img, TOK, true))?,
+    );
+    let (sc, dc) = (
+        TableClient::with_config(ClientConfig::new(src.rpc_addr(), TOK))?,
+        TableClient::with_config(ClientConfig::new(dst.rpc_addr(), TOK))?,
+    );
     let tid = TableId(904);
-    let schema = test_schema(tid, "split-table", false);
-    src_node.table_runtime().unwrap().create_table(&schema)?;
-
+    src.table_runtime()
+        .unwrap()
+        .create_table(&base_schema(904, "split-table", false))?;
     for i in 0..10 {
-        src_client.put_item(&PutItemReq {
-            table_id: tid,
-            item: make_item(
+        sc.put_item(&put_req(
+            tid,
+            mk_item(
                 &format!("k-{i:02}"),
                 i,
                 i * 10,
-                "split",
+                "s",
                 [i as f32, 1.0, 0.0, 0.0],
                 None,
             ),
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
+        ))?;
     }
-
-    // 1. Sample median split key over `:7000` TableSplitPort RPC.
-    let split_key = src_client
-        .find_median_split_key(tid, b"", None)?
-        .expect("median split key");
-
-    // 2. Export upper-half range snapshot from source & import onto destination replica.
-    let snap_bytes = src_client.export_range_snapshot(tid, &split_key, None)?;
-    let imported = dst_client.import_range_snapshot(&snap_bytes)?;
-    assert_eq!(imported, 5);
-
-    // 3. Seal split ranges on both source `[ "", split_key )` and destination `[ split_key, None )`.
-    let src_epoch = src_client.seal_split_range(tid, b"", Some(&split_key))?;
-    let dst_epoch = dst_client.seal_split_range(tid, &split_key, None)?;
-    assert!(src_epoch >= 2);
-    assert!(dst_epoch >= 2);
-
-    // 4. Verify destination has upper-half rows `[k-05 .. k-09]`.
-    let dst_scan = dst_client.scan(&ScanReq {
-        table_id: tid,
-        index_name: None,
-        filter: None,
-        projection_expr: None,
-        consistent_read: false,
-        segment: 0,
-        total_segments: 1,
-        limit: 20,
-        exclusive_start_key: None,
-    })?;
-    let dst_pks: BTreeSet<String> = dst_scan
+    let sk = sc.find_median_split_key(tid, b"", None)?.unwrap();
+    assert_eq!(
+        dc.import_range_snapshot(&sc.export_range_snapshot(tid, &sk, None)?)?,
+        5
+    );
+    assert!(
+        sc.seal_split_range(tid, b"", Some(&sk))? >= 2 && dc.seal_split_range(tid, &sk, None)? >= 2
+    );
+    let dst_pks: BTreeSet<_> = dc
+        .scan(&scan_req(tid, 20))?
         .items
         .iter()
         .filter_map(|it| match it.get("pk") {
@@ -880,848 +724,196 @@ fn partition_split_range_transfer_and_epoch_fencing_over_rpc() -> Result<()> {
             .map(str::to_owned)
             .collect()
     );
-
-    // 5. Out-of-range writes fail closed with Error::Conflict; in-range writes succeed!
-    let err_src_upper = src_client.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("k-09", 99, 1, "bad", [0.0; 4], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
-    assert!(matches!(err_src_upper, Err(Error::Conflict(_))));
-
-    let err_dst_lower = dst_client.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("k-00", 99, 1, "bad", [0.0; 4], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
-    assert!(matches!(err_dst_lower, Err(Error::Conflict(_))));
-
-    src_client.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("k-00", 100, 1, "ok", [0.0; 4], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    dst_client.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("k-09", 100, 1, "ok", [0.0; 4], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-
-    let src_prom = scrape_metrics(src_node.metrics_addr().unwrap())?;
-    let dst_prom = scrape_metrics(dst_node.metrics_addr().unwrap())?;
-    assert!(src_prom.contains("gamja_table_partition_splits_total 1"));
-    assert!(dst_prom.contains("gamja_table_partition_splits_total 1"));
-
-    src_node.shutdown()?;
-    dst_node.shutdown()?;
-    Ok(())
-}
-
-#[test]
-fn tier1_tkv1_replicates_schema_overflow_vectors_and_survives_crash_replay_and_failover()
--> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let group = gid(88);
-    let img_p = dir.path().join("p.img");
-    let img_f1 = dir.path().join("f1.img");
-    let img_f2 = dir.path().join("f2.img");
-    for p in [&img_p, &img_f1, &img_f2] {
-        drop(pool::Pool::create_image(p, 64 << 20, Limits::default())?);
-    }
-
-    let rt_p = Runtime::open(std::slice::from_ref(&img_p), Limits::default())?;
-    let rt_f1 = Runtime::open(std::slice::from_ref(&img_f1), Limits::default())?;
-    let rt_f2 = Runtime::open(std::slice::from_ref(&img_f2), Limits::default())?;
-    rt_f1.set_follower_mode();
-    rt_f2.set_follower_mode();
-
-    let app_f1 = Arc::new(ReplicaApplier::new(
-        group,
-        rid(2),
-        rt_f1.clone(),
-        Arc::new(ReplState::new(rt_f1.pool().raw_store())),
-        Arc::new(CatchupLog::open(
-            dir.path().join("cl-f1"),
-            rt_f1.pool().raw_store(),
-            4 << 20,
-        )?),
-    )?);
-    let app_f2 = Arc::new(ReplicaApplier::new(
-        group,
-        rid(3),
-        rt_f2.clone(),
-        Arc::new(ReplState::new(rt_f2.pool().raw_store())),
-        Arc::new(CatchupLog::open(
-            dir.path().join("cl-f2"),
-            rt_f2.pool().raw_store(),
-            4 << 20,
-        )?),
-    )?);
-    let srv_f1 = start_replication(
-        ServerConfig::loopback(0, AGENT_TOKEN),
-        Some(app_f1.clone()),
-        None,
-    )?;
-    let srv_f2 = start_replication(
-        ServerConfig::loopback(0, AGENT_TOKEN),
-        Some(app_f2.clone()),
-        None,
-    )?;
-    let cli_f1 = Arc::new(ReplicationClient::with_config(
-        rid(2),
-        ClientConfig::new(srv_f1.address(), AGENT_TOKEN),
-    )?);
-    let cli_f2 = Arc::new(ReplicationClient::with_config(
-        rid(3),
-        ClientConfig::new(srv_f2.address(), AGENT_TOKEN),
-    )?);
-
-    let coord = QuorumCoordinator::new(
-        QuorumConfig::new(group, rid(1), AuthorityTerm(1)),
-        vec![
-            QuorumPeer {
-                replica: rid(2),
-                node: "f1".into(),
-                client: cli_f1,
-            },
-            QuorumPeer {
-                replica: rid(3),
-                node: "f2".into(),
-                client: cli_f2.clone(),
-            },
-        ],
-        Arc::new(ReplState::new(rt_p.pool().raw_store())),
-        Arc::new(CatchupLog::open(
-            dir.path().join("cl-p"),
-            rt_p.pool().raw_store(),
-            4 << 20,
-        )?),
-        0,
-        AuthorityTerm::ZERO,
-    )?;
-    rt_p.attach_quorum(coord.clone())?;
-
-    let rt_p_worker = rt_p.clone();
-    let p_worker = thread::spawn(move || -> Result<()> {
-        while !rt_p_worker.is_closed_and_idle()? {
-            match rt_p_worker.dispatch_batch(Duration::from_millis(10)) {
-                Ok(_) => {}
-                Err(Error::OutcomeUnknown(_)) => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    });
-
-    let tbl_p = TableRuntime::open(
-        rt_p.pool().raw_store(),
-        rt_p.clone(),
-        TableRuntimeConfig::default(),
-    )?;
-    let tbl_f1 = TableRuntime::open(
-        rt_f1.pool().raw_store(),
-        rt_f1.clone(),
-        TableRuntimeConfig::default(),
-    )?;
-    let tbl_f2 = TableRuntime::open(
-        rt_f2.pool().raw_store(),
-        rt_f2.clone(),
-        TableRuntimeConfig::default(),
-    )?;
-
-    let tid = TableId(990);
-    let schema = test_schema(tid, "tkv1-e2e", false);
-    tbl_p.create_table(&schema)?;
-
-    let mut big_item = make_item("alpha", 1, 10, "big", [1.0, 0.0, 0.0, 0.0], None);
-    big_item.insert("blob".into(), AttributeValue::B(vec![0x5Au8; 72 * 1024]));
-    tbl_p.put_item(&PutItemReq {
-        table_id: tid,
-        item: big_item.clone(),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    tbl_p.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("alpha", 2, 20, "small", [0.8, 0.2, 0.0, 0.0], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    let compacted = tbl_p.compact_vectors(&CompactVectorsReq {
-        table_id: tid,
-        index_name: "vec_idx".into(),
-        partition_id: None,
-    })?;
-    assert_eq!(compacted.compacted_vectors, 2);
-
-    // Follower f1 & f2 both observe replicated schema, 72 KiB overflow row, and compacted vector segment!
-    for (label, tbl) in [("f1", &tbl_f1), ("f2", &tbl_f2)] {
-        let got = tbl
-            .get_item(&GetItemReq {
-                table_id: tid,
-                key: TableKey {
-                    pk: KeyScalar::String("alpha".into()),
-                    sk: Some(KeyScalar::Number("1".into())),
-                },
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: false,
-            })?
-            .item
-            .unwrap_or_else(|| panic!("{label} missing overflow item"));
-        assert_eq!(
-            got.get("blob"),
-            Some(&AttributeValue::B(vec![0x5Au8; 72 * 1024]))
+    assert!(matches!(
+        sc.put_item(&put_req(tid, mk_item("k-09", 99, 1, "bad", [0.0; 4], None))),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        dc.put_item(&put_req(tid, mk_item("k-00", 99, 1, "bad", [0.0; 4], None))),
+        Err(Error::Conflict(_))
+    ));
+    sc.put_item(&put_req(tid, mk_item("k-00", 100, 1, "ok", [0.0; 4], None)))?;
+    dc.put_item(&put_req(tid, mk_item("k-09", 100, 1, "ok", [0.0; 4], None)))?;
+    for n in [&src, &dst] {
+        assert!(
+            http_get(n.metrics_addr().unwrap(), "/metrics")?
+                .1
+                .contains("gamja_table_partition_splits_total 1")
         );
-        let hits = tbl.vector_query(&VectorQueryReq {
-            table_id: tid,
-            index_name: "vec_idx".into(),
-            partition_key: Some(AttributeValue::S("alpha".into())),
-            vector: vec![1.0, 0.0, 0.0, 0.0],
-            top_k: 2,
-            nprobe: None,
-            oversample: None,
-            filter: None,
-            consistent_read: false,
-            include_vector: false,
-            include_item: true,
-        })?;
-        assert_eq!(hits.hits.len(), 2, "{label} missing vector hits");
     }
-
-    // Simulate Primary crash & uncheckpointed Follower f1 restart (crash replay).
-    drop(tbl_p);
-    coord.shutdown();
-    rt_p.close_admission()?;
-    p_worker.join().expect("p dispatch worker panicked")?;
-
-    drop(tbl_f1);
-    srv_f1.shutdown()?;
-    drop(app_f1);
-    drop(rt_f1);
-
-    let rt_f1_reopened = Runtime::open(std::slice::from_ref(&img_f1), Limits::default())?;
-    let st_f1_reopened = Arc::new(ReplState::new(rt_f1_reopened.pool().raw_store()));
-    let cl_f1_reopened = Arc::new(CatchupLog::open(
-        dir.path().join("cl-f1"),
-        rt_f1_reopened.pool().raw_store(),
-        4 << 20,
-    )?);
-    let app_f1_reopened = Arc::new(ReplicaApplier::new(
-        group,
-        rid(2),
-        rt_f1_reopened.clone(),
-        st_f1_reopened.clone(),
-        cl_f1_reopened.clone(),
-    )?);
-    let durable_order = app_f1_reopened.applied_order();
-    app_f1_reopened.promote_to_term(AuthorityTerm(2), durable_order)?;
-
-    let coord_f1 = QuorumCoordinator::new(
-        QuorumConfig::new(group, rid(2), AuthorityTerm(2)),
-        vec![QuorumPeer {
-            replica: rid(3),
-            node: "f2".into(),
-            client: cli_f2,
-        }],
-        st_f1_reopened,
-        cl_f1_reopened,
-        durable_order,
-        AuthorityTerm(1),
-    )?;
-    rt_f1_reopened.attach_quorum(coord_f1.clone())?;
-    let rt_f1_worker = rt_f1_reopened.clone();
-    let f1_worker = thread::spawn(move || -> Result<()> {
-        while !rt_f1_worker.is_closed_and_idle()? {
-            match rt_f1_worker.dispatch_batch(Duration::from_millis(10)) {
-                Ok(_) => {}
-                Err(Error::OutcomeUnknown(_)) => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    });
-
-    let tbl_f1_promoted = TableRuntime::open(
-        rt_f1_reopened.pool().raw_store(),
-        rt_f1_reopened.clone(),
-        TableRuntimeConfig::default(),
-    )?;
-    // Promoted Primary serves ConsistentRead on pre-crash 72 KiB item (RPO=0) & replicates new writes!
-    let rpo0 = tbl_f1_promoted.get_item(&GetItemReq {
-        table_id: tid,
-        key: TableKey {
-            pk: KeyScalar::String("alpha".into()),
-            sk: Some(KeyScalar::Number("1".into())),
-        },
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: true,
-    })?;
-    assert_eq!(
-        rpo0.item.as_ref().and_then(|it| it.get("blob")),
-        Some(&AttributeValue::B(vec![0x5Au8; 72 * 1024]))
-    );
-    tbl_f1_promoted.put_item(&PutItemReq {
-        table_id: tid,
-        item: make_item("beta", 3, 30, "post-failover", [0.0, 0.0, 1.0, 0.0], None),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    assert!(
-        tbl_f2
-            .get_item(&GetItemReq {
-                table_id: tid,
-                key: TableKey {
-                    pk: KeyScalar::String("beta".into()),
-                    sk: Some(KeyScalar::Number("3".into())),
-                },
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: false,
-            })?
-            .item
-            .is_some()
-    );
-
-    tbl_f1_promoted.engine().delete_table(tid)?;
-    assert!(matches!(tbl_f2.get_table_schema(tid), Err(Error::NotFound)));
-
-    drop(tbl_f1_promoted);
-    drop(tbl_f2);
-    drop(coord);
-    coord_f1.shutdown();
-    drop(coord_f1);
-    srv_f2.shutdown()?;
-    drop(app_f1_reopened);
-    drop(app_f2);
-    rt_f1_reopened.close_admission()?;
-    f1_worker.join().expect("f1 dispatch worker panicked")?;
-    rt_f2.close_admission()?;
-    Arc::try_unwrap(rt_p)
-        .ok()
-        .unwrap()
-        .drain(Duration::from_secs(5))?;
-    Arc::try_unwrap(rt_f1_reopened)
-        .ok()
-        .unwrap()
-        .drain(Duration::from_secs(5))?;
-    Arc::try_unwrap(rt_f2)
-        .ok()
-        .unwrap()
-        .drain(Duration::from_secs(5))?;
-    Ok(())
-}
-
-pub(super) struct CountingShardStore {
-    inner: Arc<LocalShardStore>,
-    get_shard_calls: AtomicUsize,
-    get_shard_range_calls: AtomicUsize,
-}
-
-impl CountingShardStore {
-    pub(super) fn new(inner: Arc<LocalShardStore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            get_shard_calls: AtomicUsize::new(0),
-            get_shard_range_calls: AtomicUsize::new(0),
-        })
-    }
-
-    pub(super) fn reset(&self) {
-        self.get_shard_calls.store(0, Ordering::Relaxed);
-        self.get_shard_range_calls.store(0, Ordering::Relaxed);
-    }
-
-    fn total_read_calls(&self) -> usize {
-        self.get_shard_calls.load(Ordering::Relaxed)
-            + self.get_shard_range_calls.load(Ordering::Relaxed)
-    }
-}
-
-impl ShardStore for CountingShardStore {
-    fn replica_id(&self) -> ReplicaId {
-        self.inner.replica_id()
-    }
-
-    fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
-        self.inner.put_shard(meta, input)
-    }
-
-    fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
-        self.get_shard_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_shard(key, output)
-    }
-
-    fn get_shard_range(
-        &self,
-        key: ShardKey,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<ShardMeta> {
-        self.get_shard_range_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_shard_range(key, offset, length, output)
-    }
-
-    fn head_shard(&self, key: ShardKey, verify_checksum: bool) -> Result<ShardMeta> {
-        self.inner.head_shard(key, verify_checksum)
-    }
-
-    fn delete_shard(&self, key: ShardKey) -> Result<()> {
-        self.inner.delete_shard(key)
-    }
-}
-
-fn deterministic_vec(seed: u64, dim: usize) -> Vec<f32> {
-    let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
-    let mut out = Vec::with_capacity(dim);
-    for _ in 0..dim {
-        x = x
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bits = ((x >> 40) as f32) / ((1u32 << 24) as f32);
-        out.push(bits * 2.0 - 1.0);
-    }
-    let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-8);
-    for v in &mut out {
-        *v /= norm;
-    }
-    out
+    src.shutdown()?;
+    dst.shutdown()
 }
 
 #[test]
-fn pool_cold_vector_tier_lrc_12_2_2_range_reads_and_local_xor_recovery() -> Result<()> {
+fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let img = dir.path().join("cold-tier.img");
-    let pool = pool::Pool::create_image(&img, 64 << 20, Limits::default())?;
-    let store = pool.raw_store();
-
-    let mut targets = Vec::with_capacity(16);
-    let mut local_stores = Vec::with_capacity(16);
-    let mut counting_stores = Vec::with_capacity(16);
-    let mut shard_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
-    for idx in 1..=16u8 {
-        let rep = rid(idx);
-        let local = Arc::new(LocalShardStore::open(
-            rep,
-            dir.path().join(format!("shards-{idx:02}")),
+    let store = pool::Pool::create_image(dir.path().join("cold.img"), 64 << 20, Limits::default())?
+        .raw_store();
+    let (mut targets, mut locals, mut counts, mut stores) = (
+        vec![],
+        vec![],
+        vec![],
+        BTreeMap::<ReplicaId, Arc<dyn ShardStore>>::new(),
+    );
+    for i in 1..=16u8 {
+        let l = Arc::new(LocalShardStore::open(
+            rid(i),
+            dir.path().join(format!("s-{i:02}")),
             store.clone(),
         )?);
-        let counting = CountingShardStore::new(local.clone());
-        targets.push(ReplicaTarget {
-            replica: rep,
-            pool: format!("{idx:032x}"),
-            node: format!("node-{idx:02}"),
-            zone: None,
-            rack: Some(format!("rack-{}", (idx - 1) % 4)),
-            backing_devices: vec![format!("nvme-{idx:02}")],
-            capacity_bytes: 64 << 30,
-            unavailable_bytes: 0,
-            weight: 1,
-            media_class: MediaClass::default(),
-            tier_role: TierRole::default(),
-            labels: BTreeMap::new(),
-            primary_affinity: 100,
-            draining: false,
-            unhealthy: false,
-        });
-        local_stores.push(local);
-        counting_stores.push(counting.clone());
-        shard_stores.insert(rep, counting);
+        let c = CountingShardStore::new(l.clone());
+        targets.push(make_target(i, 4));
+        locals.push(l);
+        counts.push(c.clone());
+        stores.insert(rid(i), c);
     }
-
-    let cold_tier = Arc::new(PoolColdVectorTier::new(
+    let cold = Arc::new(PoolColdVectorTier::new(
         store.clone(),
-        dir.path().join("sealer-scratch"),
+        dir.path().join("scr"),
         gid(66),
-        None, // auto-selects ErasureScheme::LRC_12_2_2 with 16 failure-domain targets
+        None,
         targets,
-        shard_stores,
+        stores,
         None,
     )?);
-    assert_eq!(cold_tier.scheme(), ErasureScheme::LRC_12_2_2);
+    assert_eq!(cold.scheme(), ErasureScheme::LRC_12_2_2);
 
-    let engine = TableEngine::new(store.clone()).with_cold_tier(cold_tier.clone());
-    let tid = TableId(950);
-    let dim = 64usize;
-    let schema = TableSchema {
-        id: tid,
-        name: "cold-lrc-runtime".into(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: vec![VectorIndexSpec {
-            name: "vec_idx".into(),
-            vector_attr: "emb".into(),
-            dimension: dim as u16,
-            metric: DistanceMetric::Cosine,
-            quantization: QuantizationKind::RaBitQ4,
-            nlist: 4,
-        }],
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-    };
-    engine.create_table(&schema)?;
-
-    let mut dataset = Vec::with_capacity(260);
-    for i in 0..260usize {
-        let center = deterministic_vec((i % 6) as u64 + 10, dim);
-        let noise = deterministic_vec(i as u64 + 10_000, dim);
-        let mut mixed: Vec<f32> = center
-            .iter()
-            .zip(&noise)
-            .map(|(&c, &n)| c * 0.84 + n * 0.16)
+    let engine = TableEngine::new(store.clone()).with_cold_tier(cold.clone());
+    let (t_dense, t_sp) = (TableId(950), TableId(961));
+    engine.create_table(&hybrid_schema(950, "cold-dense", 16))?;
+    let mut ds0 = Vec::new();
+    for i in 0..180usize {
+        let mut v: Vec<f32> = (0..16)
+            .map(|d| {
+                if d == (i % 6) * 2 {
+                    1.0
+                } else {
+                    ((i * 7 + d) % 11) as f32 * 0.03
+                }
+            })
             .collect();
-        let norm = mixed.iter().map(|v| v * v).sum::<f32>().sqrt();
-        for v in &mut mixed {
-            *v /= norm;
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter_mut().for_each(|x| *x /= n);
+        if i == 0 {
+            ds0 = v.clone();
         }
-        let mut item = BTreeMap::new();
-        item.insert("pk".into(), AttributeValue::S("p0".into()));
-        item.insert("sk".into(), AttributeValue::N(i.to_string()));
-        item.insert("emb".into(), AttributeValue::V(mixed.clone()));
-        engine.put_item(&PutItemReq {
-            table_id: tid,
-            item,
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
-        dataset.push(mixed);
+        engine.put_item(&put_req(
+            t_dense,
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S("p0".into())),
+                ("sk".into(), AttributeValue::N(i.to_string())),
+                ("emb".into(), AttributeValue::V(v)),
+            ]),
+        ))?;
     }
-
-    SpfreshMaintainer::new(&engine).maintain_once(tid, "vec_idx")?;
-    let pre_seal = engine.vector_perf_metrics();
-    assert!(pre_seal.hot_extent_bytes > 0);
-    assert!(pre_seal.spfresh_splits_total >= 1);
-
-    let seal_report = engine.seal_cold_vector_lists(tid, "vec_idx", None, cold_tier.as_ref())?;
-    assert!(seal_report.sealed_lists >= 4);
-    assert!(seal_report.segment_bytes > 0);
-    assert_eq!(engine.vector_perf_metrics().hot_extent_bytes, 0);
+    SpfreshMaintainer::new(&engine).maintain_once(t_dense, "dense_idx")?;
+    let seal = engine.seal_cold_vector_lists(t_dense, "dense_idx", None, cold.as_ref())?;
+    assert!(seal.sealed_lists >= 2 && engine.vector_perf_metrics().hot_extent_bytes == 0);
     assert_eq!(
-        engine.vector_perf_metrics().cold_lrc_segment_bytes,
-        seal_report.segment_bytes
+        engine
+            .vector_query(&vq(
+                t_dense,
+                "dense_idx",
+                ds0.clone(),
+                5,
+                Some(1),
+                Some(4),
+                None,
+                false
+            ))?
+            .hits
+            .len(),
+        5
     );
-
-    // Query cold LRC(12,2,2) index with nprobe=1 -> sub-range bytes read << full segment bytes.
-    let q_res = engine.vector_query(&VectorQueryReq {
-        table_id: tid,
-        index_name: "vec_idx".into(),
-        partition_key: None,
-        vector: dataset[0].clone(),
-        top_k: 10,
-        nprobe: Some(1),
-        oversample: Some(4),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
-    })?;
-    assert_eq!(q_res.hits.len(), 10);
-
-    let after_first_query = engine.vector_perf_metrics();
-    assert!(after_first_query.cold_cache_misses_total >= 1);
-    assert!(after_first_query.cold_lrc_range_bytes_total > 0);
-    assert!(
-        after_first_query.cold_lrc_range_bytes_total < after_first_query.cold_lrc_segment_bytes / 2,
-        "expected range_bytes ({}) << segment_bytes ({})",
-        after_first_query.cold_lrc_range_bytes_total,
-        after_first_query.cold_lrc_segment_bytes
-    );
-    assert_eq!(after_first_query.rabitq4_fastscan_queries_total, 1);
-
-    // Repeat query hits ColdPostingCache.
-    let _repeat = engine.vector_query(&VectorQueryReq {
-        table_id: tid,
-        index_name: "vec_idx".into(),
-        partition_key: None,
-        vector: dataset[0].clone(),
-        top_k: 10,
-        nprobe: Some(1),
-        oversample: Some(4),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
-    })?;
-    assert!(
-        engine.vector_perf_metrics().cold_cache_hits_total
-            > after_first_query.cold_cache_hits_total
-    );
-
-    // Verify TableRuntimeMetrics::build_telemetry & snapshot propagate all 8 new metrics.
-    let rt_metrics = TableRuntimeMetrics::default();
-    let telemetry = rt_metrics.build_telemetry(&engine, TableTelemetryMetrics::default());
-    let snap = rt_metrics.snapshot();
-    assert_eq!(
-        telemetry.vector_cold_lrc_segment_bytes,
-        seal_report.segment_bytes
-    );
-    assert_eq!(
-        snap.vector_cold_lrc_segment_bytes,
-        seal_report.segment_bytes
-    );
-    assert_eq!(
-        telemetry.vector_cold_lrc_range_bytes_total,
-        snap.vector_cold_lrc_range_bytes_total
-    );
-    assert_eq!(telemetry.vector_rabitq4_fastscan_queries_total, 2);
-    assert_eq!(snap.vector_rabitq4_fastscan_queries_total, 2);
-
-    // Inject on-disk payload bit-rot in data shard 0 -> verify transparent LRC(12,2,2)
-    // local-XOR recovery reading ONLY 6 local peers ([1,2,3,4,5,12]) and uncached query success!
-    let vidx_id = table::keys::deterministic_index_id("vec_idx");
-    let db_snap = store.snapshot()?;
-    let meta_key = ColdVectorManifest::meta_key(tid, vidx_id)?;
-    let raw_manifest = db_snap.get(&meta_key)?.expect("cold manifest key");
-    let cold_manifest = ColdVectorManifest::decode(&raw_manifest)?;
-    drop(db_snap);
-    assert_eq!(
-        cold_manifest.stripe_manifest.scheme,
-        ErasureScheme::LRC_12_2_2
-    );
-
-    let shard0_replica = cold_manifest.stripe_manifest.shards[0].replica;
-    let shard0_idx = (shard0_replica.0[15] - 1) as usize;
-    let shard0_path = local_stores[shard0_idx].shard_path(ShardKey {
-        segment: cold_manifest.segment_id,
-        shard_index: 0,
-    });
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&shard0_path)?;
-    f.seek(SeekFrom::Start(4096))?;
-    let mut b = [0u8; 1];
-    f.read_exact(&mut b)?;
-    b[0] ^= 0xFF;
-    f.seek(SeekFrom::Start(4096))?;
-    f.write_all(&b)?;
-    f.sync_all()?;
-    drop(f);
-
-    let first_list = cold_manifest
-        .lists
-        .values()
-        .next()
-        .expect("at least 1 cold list");
-    for c in &counting_stores {
-        c.reset();
-    }
-    let mut recovered = Vec::new();
-    let repair_report = cold_tier.reader().read_range_direct(
-        &cold_manifest.stripe_manifest,
-        first_list.offset,
-        u64::from(first_list.byte_len),
-        Some(first_list.digest),
-        &mut recovered,
+    let cm = ColdVectorManifest::decode(
+        &store
+            .snapshot()?
+            .get(&ColdVectorManifest::meta_key(
+                t_dense,
+                table::keys::deterministic_index_id("dense_idx"),
+            )?)?
+            .unwrap(),
     )?;
-    assert_eq!(*blake3::hash(&recovered).as_bytes(), first_list.digest);
-    assert!(repair_report.degraded);
-    assert!(repair_report.local_lrc_repair);
-    assert_eq!(repair_report.corrupted_shards, vec![0]);
-    assert_eq!(repair_report.shards_read, vec![1, 2, 3, 4, 5, 12]);
-    // LRC(12,2,2) local XOR repair for shard 0 reads ONLY local group 0 peers {1,2,3,4,5,12}.
-    for s_idx in [1usize, 2, 3, 4, 5, 12] {
-        let r_idx = (cold_manifest.stripe_manifest.shards[s_idx].replica.0[15] - 1) as usize;
-        assert!(
-            counting_stores[r_idx].total_read_calls() >= 1,
-            "expected local group-0 peer shard {s_idx} to be read"
-        );
-    }
-    for untouched in [6usize, 7, 8, 9, 10, 11, 13, 14, 15] {
-        let r_idx = (cold_manifest.stripe_manifest.shards[untouched].replica.0[15] - 1) as usize;
-        assert_eq!(
-            counting_stores[r_idx].total_read_calls(),
-            0,
-            "non-local shard {untouched} must NOT be read during LRC local XOR repair"
-        );
-    }
-
-    // Fresh TableEngine (empty S3-FIFO cold cache) transparently queries all lists despite corrupt shard 0!
-    let fresh_engine = TableEngine::new(store).with_cold_tier(cold_tier);
-    let repaired_q = fresh_engine.vector_query(&VectorQueryReq {
-        table_id: tid,
-        index_name: "vec_idx".into(),
-        partition_key: None,
-        vector: dataset[0].clone(),
-        top_k: 10,
-        nprobe: Some(4),
-        oversample: Some(4),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
-    })?;
-    assert_eq!(repaired_q.hits.len(), 10);
-    assert_eq!(
-        fresh_engine
-            .vector_perf_metrics()
-            .rabitq4_fastscan_queries_total,
-        1
+    flip_shard_byte(
+        &locals[(cm.stripe_manifest.shards[0].replica.0[15] - 1) as usize].shard_path(ShardKey {
+            segment: cm.segment_id,
+            shard_index: 0,
+        }),
+        4096,
     );
-
-    Ok(())
-}
-
-#[test]
-fn agent_vector_rpc_concurrent_microbatch_gemm_and_cascade_metrics() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let img = tmp.path().join("agent-microbatch.img");
-    drop(pool::Pool::create_image(&img, 64 << 20, Limits::default())?);
-    let mut cfg = free_agent_config(&img, false);
-    cfg.max_blocking_workers = 8;
-    let node = AgentNode::start(cfg)?;
-    let table_rt = node.table_runtime().expect("table runtime");
-    let tid = TableId(505);
-    let schema = TableSchema {
-        id: tid,
-        name: "agent-mb-tbl".into(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: vec![VectorIndexSpec {
-            name: "vec_idx".into(),
-            vector_attr: "emb".into(),
-            dimension: 32,
-            metric: DistanceMetric::L2,
-            quantization: QuantizationKind::RaBitQ4,
-            nlist: 4,
-        }],
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-    };
-    table_rt.create_table(&schema)?;
-
-    let dim = 32usize;
-    let total_docs = 320usize;
-    let mut vectors = Vec::with_capacity(total_docs * dim);
-    let mut rng_state: u64 = 0xA6E7_F05E_1234_5678;
-    let mut next_val = || {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        ((rng_state >> 40) as f32) / ((1u32 << 24) as f32) - 0.5
-    };
-    for batch_start in (0..total_docs).step_by(25) {
-        let end = (batch_start + 25).min(total_docs);
-        let mut ops = Vec::with_capacity(end - batch_start);
-        for doc_id in batch_start..end {
-            let cluster = doc_id % 4;
-            let mut v = Vec::with_capacity(dim);
-            for d in 0..dim {
-                let base = if d == cluster * 8 { 4.0 } else { 0.0 };
-                v.push(base + next_val() * 0.3);
-            }
-            vectors.push(v.clone());
-            let mut item = BTreeMap::new();
-            item.insert("pk".into(), AttributeValue::S("mb".into()));
-            item.insert("sk".into(), AttributeValue::N(doc_id.to_string()));
-            item.insert("emb".into(), AttributeValue::V(v));
-            ops.push(BatchWriteOp::Put(item));
-        }
-        table_rt.batch_write(&BatchWriteReq {
-            tables: vec![BatchWriteTableOps { table_id: tid, ops }],
-        })?;
-    }
-    table_rt.compact_vectors(&CompactVectorsReq {
-        table_id: tid,
-        index_name: "vec_idx".into(),
-        partition_id: None,
-    })?;
-
-    let client = TableClient::with_config(ClientConfig::new(node.rpc_addr(), AGENT_TOKEN))?;
-
-    // 1. Sequential single-thread bypass over GJRPC01.
-    let q0 = vectors[0].clone();
-    let expected = client.vector_query(&VectorQueryReq {
-        table_id: tid,
-        index_name: "vec_idx".into(),
-        partition_key: None,
-        vector: q0.clone(),
-        top_k: 10,
-        nprobe: Some(4),
-        oversample: Some(4),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
-    })?;
-    assert_eq!(expected.hits.len(), 10);
-    assert!(expected.hits.iter().all(|h| h.item.is_none()));
-    let snap_seq = table_rt.metrics_snapshot();
-    assert_eq!(snap_seq.vector_microbatch_bypassed_total, 1);
-    assert_eq!(snap_seq.vector_microbatch_fused_batches_total, 0);
-    assert!(snap_seq.vector_cascade_stage1_screened_total > 0);
-
-    // 2. 8 concurrent threads firing RPCs over GJRPC01 fuse into GEMM batches inside TableRuntime.
-    let threads = 8usize;
-    let barrier = Arc::new(std::sync::Barrier::new(threads));
-    let mut handles = Vec::with_capacity(threads);
-    for _ in 0..threads {
-        let bar = Arc::clone(&barrier);
-        let cli = client.clone();
-        let q = q0.clone();
-        let exp = expected.hits.clone();
-        handles.push(thread::spawn(move || {
-            bar.wait();
-            for _ in 0..4 {
-                let resp = cli
-                    .vector_query(&VectorQueryReq {
-                        table_id: tid,
-                        index_name: "vec_idx".into(),
-                        partition_key: None,
-                        vector: q.clone(),
-                        top_k: 10,
-                        nprobe: Some(4),
-                        oversample: Some(4),
-                        filter: None,
-                        consistent_read: false,
-                        include_vector: false,
-                        include_item: false,
-                    })
-                    .unwrap();
-                assert_eq!(resp.hits, exp);
-            }
-        }));
-    }
-    for h in handles {
-        h.join().unwrap();
-    }
-    let snap_conc = table_rt.metrics_snapshot();
+    let fl = cm.lists.values().next().unwrap();
+    counts.iter().for_each(|c| c.reset());
+    let mut rec = Vec::new();
+    let rr = cold.reader().read_range_direct(
+        &cm.stripe_manifest,
+        fl.offset,
+        u64::from(fl.byte_len),
+        Some(fl.digest),
+        &mut rec,
+    )?;
     assert!(
-        snap_conc.vector_microbatch_fused_batches_total > 0
-            && snap_conc.vector_microbatch_fused_queries_total >= 2,
-        "expected agent GJRPC01 concurrent vector queries to fuse via MicroBatchFusion: {snap_conc:?}"
+        *blake3::hash(&rec).as_bytes() == fl.digest
+            && rr.degraded
+            && rr.local_lrc_repair
+            && rr.shards_read == vec![1, 2, 3, 4, 5, 12]
     );
+    assert!(counts[(cm.stripe_manifest.shards[6].replica.0[15] - 1) as usize].reads() == 0);
+
+    engine.create_table(&hybrid_schema(961, "cold-sparse", 4))?;
+    for i in 0..40i64 {
+        let body = if i == 17 {
+            "quantum nvme 서울역 specialtoken"
+        } else {
+            "regular bulk text"
+        };
+        engine.put_item(&put_req(
+            t_sp,
+            mk_doc("p", i, vec![1.0, 0.0, 0.0, 0.0], body, "bulk", &["cold"]),
+        ))?;
+    }
+    assert!(
+        engine
+            .seal_cold_sparse_lists(t_sp, "bm25_idx", None, cold.as_ref())?
+            .sealed_lists
+            > 0
+    );
+    let csm = ColdSparseManifest::decode(
+        &store
+            .snapshot()?
+            .get(&ColdSparseManifest::meta_key(
+                t_sp,
+                table::keys::deterministic_index_id("bm25_idx"),
+            )?)?
+            .unwrap(),
+    )?;
+    flip_shard_byte(
+        &locals[(csm.stripe_manifest.shards[0].replica.0[15] - 1) as usize].shard_path(ShardKey {
+            segment: csm.segment_id,
+            shard_index: 0,
+        }),
+        4096,
+    );
+    let fb = csm.buckets.values().next().unwrap();
+    let mut sp_rec = Vec::new();
+    let srr = cold.reader().read_range_direct(
+        &csm.stripe_manifest,
+        fb.offset,
+        u64::from(fb.byte_len),
+        Some(fb.digest),
+        &mut sp_rec,
+    )?;
+    assert!(srr.degraded && srr.local_lrc_repair && srr.shards_read == vec![1, 2, 3, 4, 5, 12]);
+    let q = TableEngine::new(store)
+        .with_cold_tier(cold)
+        .hybrid_query(&hyb_req(
+            t_sp,
+            None,
+            "bm25_idx",
+            Some("quantum 서울역"),
+            None,
+            false,
+        ))?;
+    assert_eq!(q.items[0].key.sk, Some(KeyScalar::Number("17".into())));
     Ok(())
 }

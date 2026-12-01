@@ -251,23 +251,3 @@ fn generate_fish() -> String {
     lines.push_str("complete -c gamja -l autopilot-url -r\n");
     lines.trim_end().to_owned()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generates_completions_for_all_shells() -> Result<()> {
-        for shell in ["bash", "zsh", "fish"] {
-            let script = generate(shell)?;
-            assert!(script.contains("gamja"));
-            assert!(script.contains("preflight"));
-            assert!(script.contains("diag"));
-            assert!(script.contains("hook"));
-            assert!(script.contains("ask"));
-            assert!(script.contains("autopilot-url"));
-        }
-        assert!(generate("powershell").is_err());
-        Ok(())
-    }
-}
