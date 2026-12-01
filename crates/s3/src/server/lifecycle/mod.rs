@@ -131,7 +131,10 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = crate::Config::new(dir.path().to_owned());
+        let mut cfg = crate::Config::new(
+            dir.path().to_owned(),
+            crate::test_support::in_memory_persistent_state(),
+        );
         cfg.buckets.insert("test-bucket".into(), DatasetId(1));
         cfg.credentials.push(crate::Credential {
             access_key: "key".into(),

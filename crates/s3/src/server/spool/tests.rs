@@ -4,49 +4,16 @@ use sha2::Sha256;
 use std::sync::atomic::Ordering;
 
 #[test]
-fn quota_release_saturates_and_remove_handles_missing_and_concurrent_races() {
+fn quota_reserve_enforces_limit_and_release_saturates() {
     let dir = tempfile::tempdir().unwrap();
     let q = Quota::open(dir.path(), 1_000).unwrap();
     q.reserve(100).unwrap();
     q.release(500);
     assert_eq!(q.used.load(Ordering::Acquire), 0);
     q.reserve(1_000).unwrap();
+    assert!(q.reserve(1).is_err());
     q.release(1_000);
-
-    let (fa, fb, fc) = (
-        dir.path().join("a"),
-        dir.path().join("b"),
-        dir.path().join("c"),
-    );
-    for (f, n, b) in [(&fa, 200u64, b'a'), (&fb, 100, b'b')] {
-        q.reserve(n).unwrap();
-        fs::write(f, vec![b; n as usize]).unwrap();
-    }
-    assert_eq!(q.used.load(Ordering::Acquire), 300);
-    q.remove(&fa).unwrap();
-    q.remove(&fa).unwrap();
-    assert_eq!(q.used.load(Ordering::Acquire), 100);
-
-    q.reserve(200).unwrap();
-    fs::write(&fc, vec![b'c'; 200]).unwrap();
-    fs::remove_file(&fc).unwrap();
-    q.release(200);
-    q.remove(&fc).unwrap();
-    q.remove(&fb).unwrap();
     assert_eq!(q.used.load(Ordering::Acquire), 0);
-
-    let race = dir.path().join("race.bin");
-    for _ in 0..20 {
-        q.reserve(200).unwrap();
-        fs::write(&race, vec![b'x'; 200]).unwrap();
-        std::thread::scope(|s| {
-            let (a, b) = (s.spawn(|| q.remove(&race)), s.spawn(|| q.remove(&race)));
-            a.join().unwrap().unwrap();
-            b.join().unwrap().unwrap();
-        });
-        assert_eq!(q.used.load(Ordering::Acquire), 0);
-    }
-    q.reserve(1_000).unwrap();
 }
 
 #[tokio::test]

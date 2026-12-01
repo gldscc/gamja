@@ -43,11 +43,6 @@ impl Gateway {
         storage: Arc<dyn contracts::ObjectService>,
         config: Config,
     ) -> model::Result<Self> {
-        if config.persistent_state.is_none() {
-            return Err(model::Error::InvalidArgument(
-                "web uploads require native persistence",
-            ));
-        }
         Self::build(storage, config, true)
     }
     pub fn uploads(&self) -> Uploads {
@@ -186,7 +181,9 @@ impl Uploads {
                     next_part: None,
                 });
             }
-            let page = native(&state)?
+            let page = state
+                .config
+                .persistent_state
                 .records
                 .list(&format!("p/{id}/"), Some(&part_key(&id, after)), 64)
                 .map_err(error)?;
@@ -247,14 +244,18 @@ impl Uploads {
             {
                 return Err(s3s::s3_error!(InvalidArgument));
             }
-            let page = native(&state)?
+            let page = state
+                .config
+                .persistent_state
                 .records
                 .list(&prefix, after.as_deref(), 20)
                 .map_err(error)?;
             let mut sessions = Vec::new();
             for k in &page.keys {
                 let id = {
-                    let raw = native(&state)?
+                    let raw = state
+                        .config
+                        .persistent_state
                         .records
                         .load(k)
                         .map_err(error)?
@@ -431,8 +432,7 @@ impl Uploads {
     pub async fn cleanup(&self) -> S3Result<usize> {
         let g = self.gateway()?;
         let state = g.state.clone();
-        g.blocking(move || super::super::cleanup_state(&state))
-            .await
+        g.blocking(move || super::cleanup_state(&state)).await
     }
 }
 

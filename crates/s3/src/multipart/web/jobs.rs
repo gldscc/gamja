@@ -32,10 +32,7 @@ impl Uploads {
         let g = self.gateway()?;
         let state = g.state.clone();
         let id = id.to_owned();
-        let lock = state.upload_locks[super::super::super::session::stripe(&id)]
-            .clone()
-            .lock_owned()
-            .await;
+        let lock = state.upload_locks[stripe(&id)].clone().lock_owned().await;
         g.blocking(move || {
             let _lock = lock;
             let mut upload =
@@ -66,7 +63,9 @@ impl Uploads {
             )
             .or_else(|failure| {
                 // A retry observes the same durable checksum. Do not rewrite it with another value.
-                if native(&state)?
+                if state
+                    .config
+                    .persistent_state
                     .records
                     .load(&format!("w/{id}"))
                     .map_err(error)?
@@ -91,7 +90,8 @@ impl Uploads {
         let state = g.state.clone();
         let next = g
             .blocking(move || {
-                let page = native(&state)?.records.list("w/", None, 1).map_err(error)?;
+                let records = &state.config.persistent_state.records;
+                let page = records.list("w/", None, 1).map_err(error)?;
                 let Some(key) = page.keys.first() else {
                     return Ok(None);
                 };
@@ -100,15 +100,15 @@ impl Uploads {
                     .ok_or_else(|| s3s::s3_error!(InternalError))?
                     .to_owned();
                 let Some(u) = load::<Upload>(&state, &upload_key(&id))? else {
-                    native(&state)?.records.remove(key).map_err(error)?;
+                    records.remove(key).map_err(error)?;
                     return Ok(None);
                 };
                 let Some(checksum) = u.value.web.as_ref().and_then(|w| w.completion.clone()) else {
-                    native(&state)?.records.remove(key).map_err(error)?;
+                    records.remove(key).map_err(error)?;
                     return Ok(None);
                 };
                 if matches!(u.value.phase, Phase::Done | Phase::Aborting) {
-                    native(&state)?.records.remove(key).map_err(error)?;
+                    records.remove(key).map_err(error)?;
                     return Ok(None);
                 }
                 let target = Target {
@@ -141,7 +141,9 @@ impl Uploads {
                 let _result = g
                     .blocking(move || {
                         let Some(mut upload) = load::<Upload>(&state, &upload_key(&id))? else {
-                            native(&state)?
+                            state
+                                .config
+                                .persistent_state
                                 .records
                                 .remove(&format!("w/{id}"))
                                 .map_err(error)?;

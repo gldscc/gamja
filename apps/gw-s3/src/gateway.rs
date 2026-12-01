@@ -126,7 +126,13 @@ async fn build_s3_config(
     pipeline: &S3ObjectPipeline,
     authority: Option<Arc<auth::Authority>>,
 ) -> Result<s3::Config> {
-    let mut s3_cfg = s3::Config::new(config.work_directory.clone());
+    let mut s3_cfg = s3::Config::new(
+        config.work_directory.clone(),
+        s3::PersistentState {
+            records: Arc::clone(&pipeline.s3_state),
+            parts: Arc::clone(&pipeline.s3_parts),
+        },
+    );
     s3_cfg.buckets = config
         .buckets
         .iter()
@@ -151,10 +157,6 @@ async fn build_s3_config(
         pipeline.outbox.seed_buckets(&s3_cfg.buckets);
     }
     s3_cfg.bucket_directory = Some(Arc::clone(&pipeline.catalog));
-    s3_cfg.persistent_state = Some(s3::PersistentState {
-        records: Arc::clone(&pipeline.s3_state),
-        parts: Arc::clone(&pipeline.s3_parts),
-    });
     s3_cfg.credentials = config
         .static_credentials
         .iter()

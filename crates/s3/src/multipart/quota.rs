@@ -53,7 +53,7 @@ fn delete_data(
 ) -> S3Result<()> {
     crate::server::spool::safe_id(upload)?;
     crate::server::spool::safe_id(data)?;
-    match native(state)?.parts.delete_object(
+    match state.config.persistent_state.parts.delete_object(
         model::DatasetId(dataset),
         &data_key(upload, data),
         model::ObjectCondition::Any,
@@ -165,7 +165,9 @@ pub(super) fn reap_upload(
     if !matches!(upload.value.phase, Phase::Aborting | Phase::Done) {
         return Ok(false);
     }
-    let pending = native(state)?
+    let pending = state
+        .config
+        .persistent_state
         .records
         .list(&format!("q/{id}/"), None, 1)
         .map_err(error)?;
@@ -178,7 +180,9 @@ pub(super) fn reap_upload(
         return Ok(false);
     }
     let prefix = format!("p/{id}/");
-    let page = native(state)?
+    let page = state
+        .config
+        .persistent_state
         .records
         .list(&prefix, None, (*remaining).clamp(1, 128))
         .map_err(error)?;
@@ -213,7 +217,9 @@ pub(super) fn reap_upload(
         )?;
         state.quota.release(refund);
     }
-    if !native(state)?
+    if !state
+        .config
+        .persistent_state
         .records
         .list(&prefix, None, 1)
         .map_err(error)?

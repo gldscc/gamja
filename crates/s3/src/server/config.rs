@@ -40,7 +40,7 @@ pub struct Config {
     pub credential_provider: Option<Arc<dyn crate::CredentialProvider>>,
     pub policies: BTreeMap<String, crate::Policy>,
     pub multipart_dir: PathBuf,
-    pub persistent_state: Option<PersistentState>,
+    pub persistent_state: PersistentState,
     pub max_connections: usize,
     pub max_active_requests: usize,
     /// Bounded blocking publication/metadata work; standalone runtime capacity is caller-owned.
@@ -64,7 +64,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new(multipart_dir: PathBuf) -> Self {
+    pub fn new(multipart_dir: PathBuf, persistent_state: PersistentState) -> Self {
         Self {
             buckets: BTreeMap::new(),
             bucket_directory: None,
@@ -72,7 +72,7 @@ impl Config {
             credential_provider: None,
             policies: BTreeMap::new(),
             multipart_dir,
-            persistent_state: None,
+            persistent_state,
             max_connections: 64,
             max_active_requests: 4,
             storage_workers: 2,
@@ -165,9 +165,6 @@ fn validate_policies(config: &Config, access_keys: &BTreeSet<String>) -> Result<
 
 pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Quota>)> {
     std::fs::create_dir_all(config.multipart_dir.join("temporary"))?;
-    if config.persistent_state.is_none() {
-        std::fs::create_dir_all(config.multipart_dir.join("uploads"))?;
-    }
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -176,8 +173,7 @@ pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Q
         .open(config.multipart_dir.join(".gateway.lock"))?;
     lock.try_lock()
         .map_err(|_| Error::Conflict("S3 workspace is already in use".to_owned()))?;
-    if config.persistent_state.is_some()
-        && config.multipart_dir.join("uploads").exists()
+    if config.multipart_dir.join("uploads").exists()
         && std::fs::read_dir(config.multipart_dir.join("uploads"))?
             .next()
             .is_some()
@@ -194,11 +190,9 @@ pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Q
         }
     }
     let quota = Arc::new(Quota::open(&config.multipart_dir, config.max_spool_bytes)?);
-    if let Some(persistent) = &config.persistent_state {
-        let used = crate::multipart::native::initialize(persistent)?;
-        quota
-            .reserve(used)
-            .map_err(|error| model::Error::Backend(Box::new(error)))?;
-    }
+    let used = crate::multipart::initialize(&config.persistent_state)?;
+    quota
+        .reserve(used)
+        .map_err(|error| model::Error::Backend(Box::new(error)))?;
     Ok((lock, quota))
 }

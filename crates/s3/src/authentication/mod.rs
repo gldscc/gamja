@@ -546,7 +546,10 @@ mod tests {
 
     fn make_state(dir: Arc<TestDir>, prov: bool) -> (tempfile::TempDir, Arc<State>) {
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = crate::Config::new(tmp.path().to_owned());
+        let mut cfg = crate::Config::new(
+            tmp.path().to_owned(),
+            crate::test_support::in_memory_persistent_state(),
+        );
         cfg.bucket_directory = Some(dir);
         if prov {
             cfg.credential_provider = Some(Arc::new(DummyProv));

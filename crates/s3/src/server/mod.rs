@@ -68,7 +68,7 @@ pub(crate) struct State {
     pub closing: std::sync::atomic::AtomicBool,
     pub upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
     pub create_lock: Arc<Mutex<()>>,
-    pub native_cursors: std::sync::Mutex<(Option<String>, Option<String>, Option<String>)>,
+    pub cleanup_cursors: std::sync::Mutex<(Option<String>, Option<String>, Option<String>)>,
     pub _workspace_lock: std::fs::File,
 }
 
@@ -131,7 +131,7 @@ impl Gateway {
                     .map(|_| Arc::new(Mutex::new(CachePadded::new(()))))
                     .collect(),
                 create_lock: Arc::new(Mutex::new(())),
-                native_cursors: std::sync::Mutex::new((None, None, None)),
+                cleanup_cursors: std::sync::Mutex::new((None, None, None)),
                 _workspace_lock: lock,
             }),
         })

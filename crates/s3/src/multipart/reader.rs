@@ -83,8 +83,10 @@ impl Read for PartsReader {
                     return Err(io_error("part identity mismatch"));
                 }
                 crate::server::spool::safe_id(&record.part.data).map_err(io_error)?;
-                let object = native(&self.state)
-                    .map_err(io_error)?
+                let object = self
+                    .state
+                    .config
+                    .persistent_state
                     .parts
                     .head_object(
                         model::DatasetId(record.dataset),
@@ -106,8 +108,9 @@ impl Read for PartsReader {
                 .min(output.len() as u64)
                 .min(64 * 1024) as usize;
             let mut cursor = io::Cursor::new(&mut output[..size]);
-            native(&self.state)
-                .map_err(io_error)?
+            self.state
+                .config
+                .persistent_state
                 .parts
                 .get_range(&current.object, current.offset, size as u64, &mut cursor)
                 .map_err(io_error)?;

@@ -16,12 +16,14 @@ fn tgt(owner: &str, key: &str) -> Target {
     }
 }
 fn cfg(p: &pool::Pool, work: &std::path::Path) -> Config {
-    let mut c = Config::new(work.into());
+    let mut c = Config::new(
+        work.into(),
+        crate::PersistentState {
+            records: p.protocol_records("web-multipart").unwrap(),
+            parts: p.tenant_protocol_objects("web-multipart-parts").unwrap(),
+        },
+    );
     (c.max_object_bytes, c.max_spool_bytes) = (20 << 20, 50 << 20);
-    c.persistent_state = Some(crate::PersistentState {
-        records: p.protocol_records("web-multipart").unwrap(),
-        parts: p.tenant_protocol_objects("web-multipart-parts").unwrap(),
-    });
     c
 }
 fn src(name: &str, size: u64) -> Source {
@@ -164,7 +166,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
     put_part(&web, "owner", "cond.bin", &s2.id, 1, small, ck(small))
         .await
         .unwrap();
-    let pers = g.state.config.persistent_state.clone().unwrap();
+    let pers = g.state.config.persistent_state.clone();
     assert!(
         super::activity(pers.clone())
             .unwrap()

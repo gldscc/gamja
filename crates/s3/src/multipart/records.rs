@@ -98,7 +98,13 @@ pub(super) fn load<T: DeserializeOwned>(
     state: &crate::server::State,
     key: &str,
 ) -> S3Result<Option<Loaded<T>>> {
-    let Some(bytes) = native(state)?.records.load(key).map_err(error)? else {
+    let Some(bytes) = state
+        .config
+        .persistent_state
+        .records
+        .load(key)
+        .map_err(error)?
+    else {
         return Ok(None);
     };
     if bytes.len() > 60 * 1024 {
@@ -147,11 +153,7 @@ pub(super) fn apply(state: &crate::server::State, changes: &[StateMutation]) -> 
             "invalid native multipart batch",
         ));
     }
-    let persistent =
-        state.config.persistent_state.as_ref().ok_or_else(|| {
-            model::Error::InvalidArgument("native multipart backend not selected")
-        })?;
-    persistent.records.apply(changes)
+    state.config.persistent_state.records.apply(changes)
 }
 pub(super) fn error(error: model::Error) -> s3s::S3Error {
     match error {

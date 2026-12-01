@@ -1,13 +1,219 @@
-//! Persistent multipart sessions, part storage, completion, and bounded listings.
+//! Durable multipart sessions, part storage, completion, and bounded listings.
+//!
+//! All multipart state is owned by [`crate::PersistentState`]. Local files in
+//! `multipart_dir/temporary` are transient unacknowledged request input only.
+
 mod common;
 mod complete;
-pub use native::web;
 mod listing;
-pub(crate) mod native;
 mod part;
+mod quota;
+mod reader;
+mod records;
 mod session;
+pub mod web;
+
 pub(crate) use complete::complete;
 pub(crate) use listing::{parts, uploads};
 pub(crate) use part::upload;
-pub(crate) use session::cleanup_state;
-pub(crate) use session::{abort, create};
+pub(crate) use records::initialize;
+pub(crate) use session::{abort, cleanup_state, create};
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::object::ObjectMeta;
+
+const SESSION_CHARGE: u64 = 64 * 1024;
+const PART_CHARGE: u64 = 4096;
+const RETRIES: usize = 16;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Control {
+    version: u8,
+    #[serde(default)]
+    dataset_indexed: bool,
+    slots: u64,
+    bytes: u64,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            dataset_indexed: true,
+            slots: 0,
+            bytes: 0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Completion {
+    signature: String,
+    etag: String,
+    generation: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Session {
+    version: u8,
+    bucket: String,
+    key: String,
+    owner: String,
+    created: u64,
+    touched: u64,
+    metadata: ObjectMeta,
+    completed: Option<Completion>,
+    #[serde(default)]
+    checksum_algorithm: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredPart {
+    version: u8,
+    number: i32,
+    data: String,
+    bytes: u64,
+    etag: String,
+    modified: u64,
+    #[serde(default)]
+    checksums: HashMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Upload {
+    id: String,
+    #[serde(default)]
+    web: Option<web::Metadata>,
+    dataset: u64,
+    sequence: u64,
+    session: Session,
+    phase: Phase,
+    inflight: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Phase {
+    Open,
+    Completing {
+        signature: String,
+        condition: Frozen,
+        publication_signature: [u8; 32],
+    },
+    Done,
+    Aborting,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Frozen {
+    Missing,
+    Version([u8; 32]),
+}
+
+impl Frozen {
+    fn condition(&self) -> model::ObjectCondition {
+        match self {
+            Self::Missing => model::ObjectCondition::Missing,
+            Self::Version(version) => {
+                model::ObjectCondition::Version(model::ObjectVersion(*version))
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Intent {
+    id: String,
+    upload: String,
+    part: i32,
+    dataset: u64,
+    new_data: String,
+    new_charge: u64,
+    old_data: Option<String>,
+    old_charge: u64,
+    published: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PartRecord {
+    dataset: u64,
+    part: StoredPart,
+}
+
+struct Loaded<T> {
+    value: T,
+    bytes: contracts::StateValue,
+}
+
+fn stripe(id: &str) -> usize {
+    id.bytes().fold(0usize, |value, byte| {
+        value.wrapping_mul(31).wrapping_add(byte as usize)
+    }) % 64
+}
+
+fn data_key(upload: &str, data: &str) -> String {
+    format!("data/{upload}/{data}")
+}
+
+fn dataset_prefix(dataset: u64) -> String {
+    format!("d/{dataset:020}/")
+}
+
+fn dataset_key(upload: &Upload) -> String {
+    format!("{}{}", dataset_prefix(upload.dataset), upload.id)
+}
+
+fn upload_key(id: &str) -> String {
+    format!("u/{id}")
+}
+
+fn part_key(id: &str, number: i32) -> String {
+    format!("p/{id}/{number:05}")
+}
+
+fn intent_key(id: &str, intent: &str) -> String {
+    format!("q/{id}/{intent}")
+}
+
+fn ttl_key(upload: &Upload) -> String {
+    format!("t/{:020}/{}", upload.session.touched, upload.id)
+}
+
+fn index_prefix(bucket: &str, owner: &str) -> String {
+    use sha2::Digest;
+    format!(
+        "i/{bucket}/{}/",
+        hex::encode(sha2::Sha256::digest(owner.as_bytes()))
+    )
+}
+
+fn ordered_key(key: &str) -> String {
+    key.replace('\0', "\0\u{1}") + "\0\0"
+}
+
+fn web_index_prefix(bucket: &str, owner: &str) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update((bucket.len() as u64).to_be_bytes());
+    hash.update(bucket.as_bytes());
+    hash.update(owner.as_bytes());
+    format!("wi/{}/", hex::encode(hash.finalize()))
+}
+
+fn index_key(upload: &Upload) -> String {
+    if upload.web.is_some() {
+        return format!(
+            "{}{}",
+            web_index_prefix(&upload.session.bucket, &upload.session.owner),
+            upload.id
+        );
+    }
+    format!(
+        "{}{}{}",
+        index_prefix(&upload.session.bucket, &upload.session.owner),
+        ordered_key(&upload.session.key),
+        upload.id
+    )
+}

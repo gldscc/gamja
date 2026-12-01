@@ -1,13 +1,10 @@
 use std::{
     fs,
-    io::Write,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use s3s::S3Result;
-
-use super::{internal, sync_dir};
 
 pub(crate) struct Quota {
     pub(super) used: AtomicU64,
@@ -65,53 +62,5 @@ impl Quota {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_sub(bytes))
             });
-    }
-
-    pub fn remove(&self, path: &Path) -> S3Result<()> {
-        match fs::metadata(path) {
-            Ok(metadata) => match fs::remove_file(path) {
-                Ok(()) => {
-                    self.release(metadata.len());
-                    Ok(())
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(internal(error)),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(internal(error)),
-        }
-    }
-
-    pub fn save_json(&self, path: &Path, value: &impl serde::Serialize) -> S3Result<()> {
-        let bytes = serde_json::to_vec(value).map_err(internal)?;
-        if bytes.len() > 64 * 1024 {
-            return Err(s3s::s3_error!(InvalidRequest, "Metadata too large"));
-        }
-        let previous = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        self.reserve(bytes.len() as u64)?;
-        let parent = path.parent().ok_or_else(|| s3s::s3_error!(InternalError))?;
-        let mut published = false;
-        let result = (|| {
-            let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(internal)?;
-            temporary.write_all(&bytes).map_err(internal)?;
-            temporary.as_file().sync_all().map_err(internal)?;
-            temporary.persist(path).map_err(internal)?;
-            published = true;
-            sync_dir(parent)
-        })();
-        match result {
-            Ok(()) => {
-                self.release(previous);
-                Ok(())
-            }
-            Err(error) => {
-                self.release(if published {
-                    previous
-                } else {
-                    bytes.len() as u64
-                });
-                Err(error)
-            }
-        }
     }
 }

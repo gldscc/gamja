@@ -6,7 +6,10 @@ use super::{
     parse_branch_headers,
 };
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
-use contracts::{ObjectService, branch::BranchSelector};
+use contracts::{
+    ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
+    branch::BranchSelector,
+};
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage, Result,
 };
@@ -126,6 +129,71 @@ impl ObjectService for TestObjects {
         let (mut info, bytes) = m.remove(&(ds.0, src.into())).ok_or(Error::NotFound)?;
         info.key = dst.into();
         m.insert((ds.0, dst.into()), (info, bytes));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct TestStateStore(Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl StateStore for TestStateStore {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .map(StateValue::from))
+    }
+
+    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.0.lock().unwrap().insert(key.into(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        self.0.lock().unwrap().remove(key);
+        Ok(())
+    }
+
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+        let map = self.0.lock().unwrap();
+        let mut keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+            .take(limit + 1)
+            .cloned()
+            .collect();
+        let more = keys.len() > limit;
+        keys.truncate(limit);
+        let next_cursor = more.then(|| keys.last().cloned()).flatten();
+        Ok(StatePage { keys, next_cursor })
+    }
+
+    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+        let mut map = self.0.lock().unwrap();
+        for c in changes {
+            match &c.condition {
+                StateCondition::Any => {}
+                StateCondition::Missing if map.contains_key(&c.key) => {
+                    return Err(Error::Conflict("exists".into()));
+                }
+                StateCondition::Missing => {}
+                StateCondition::Revision(rev)
+                    if map.get(&c.key).map(|v| ChunkId::from_bytes(v)) != Some(*rev) =>
+                {
+                    return Err(Error::Conflict("revision".into()));
+                }
+                StateCondition::Revision(_) => {}
+            }
+        }
+        for c in changes {
+            match &c.value {
+                Some(v) => _ = map.insert(c.key.clone(), v.clone()),
+                None => _ = map.remove(&c.key),
+            }
+        }
         Ok(())
     }
 }
@@ -395,7 +463,13 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
     let dir = tempfile::tempdir().unwrap();
     let raw = Arc::new(TestObjects::default());
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw.clone()));
-    let mut cfg = s3::Config::new(dir.path().to_path_buf());
+    let mut cfg = s3::Config::new(
+        dir.path().to_path_buf(),
+        s3::PersistentState {
+            records: Arc::new(TestStateStore::default()),
+            parts: Arc::new(TestObjects::default()),
+        },
+    );
     cfg.buckets.insert("demo".into(), DatasetId(1));
     cfg.credentials.push(s3::Credential {
         access_key: "AKWRITE01".into(),

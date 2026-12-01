@@ -20,7 +20,10 @@ use std::{
 
 use ::hex;
 use bytes::Bytes;
-use contracts::{ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue};
+use contracts::{
+    ObjectPublication, ObjectService, StateCondition, StateMutation, StatePage, StateStore,
+    StateValue,
+};
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, Full};
 use md5::{Digest, Md5};
@@ -41,17 +44,22 @@ struct PutGate {
 }
 
 type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
+type PublicationMap = BTreeMap<(u64, [u8; 32]), (ChunkId, ObjectInfo)>;
 
 #[derive(Default)]
 struct MemoryStore {
     objects: Mutex<ObjectMap>,
     history: Mutex<BTreeMap<(u64, u128), Vec<u8>>>,
+    publications: Mutex<PublicationMap>,
     next: AtomicU64,
     buffered_puts: AtomicU64,
     put_gate: Mutex<Option<Arc<PutGate>>>,
 }
 
 impl ObjectService for MemoryStore {
+    fn publication(&self) -> Option<&dyn ObjectPublication> {
+        Some(self)
+    }
     fn head_object(&self, ds: DatasetId, k: &str) -> Result<ObjectInfo> {
         let g = self.objects.lock().unwrap();
         g.get(&(ds.0, k.into()))
@@ -173,6 +181,107 @@ impl ObjectService for MemoryStore {
     }
 }
 
+impl ObjectPublication for MemoryStore {
+    fn lookup_publication(&self, req: &PublicationRequest) -> Result<Option<ObjectInfo>> {
+        let pubs = self.publications.lock().unwrap();
+        let Some((sig, info)) = pubs.get(&(req.dataset_id.0, req.request_id.0)) else {
+            return Ok(None);
+        };
+        if *sig != req.signature {
+            return Err(Error::Conflict("publication signature mismatch".into()));
+        }
+        Ok(Some(info.clone()))
+    }
+
+    fn put_object_once(
+        &self,
+        req: &PublicationRequest,
+        input: &mut dyn Read,
+    ) -> Result<ObjectInfo> {
+        if let Some(info) = self.lookup_publication(req)? {
+            return Ok(info);
+        }
+        let info = self.put_object(
+            req.dataset_id,
+            &req.key,
+            input,
+            req.condition,
+            &req.application_metadata,
+        )?;
+        self.publications.lock().unwrap().insert(
+            (req.dataset_id.0, req.request_id.0),
+            (req.signature, info.clone()),
+        );
+        Ok(info)
+    }
+}
+
+#[derive(Default)]
+struct MemoryStateStore(Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl StateStore for MemoryStateStore {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        Ok(self.0.lock().unwrap().get(key).cloned().map(Bytes::from))
+    }
+
+    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.0.lock().unwrap().insert(key.into(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        self.0.lock().unwrap().remove(key);
+        Ok(())
+    }
+
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+        let map = self.0.lock().unwrap();
+        let mut keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+            .take(limit + 1)
+            .cloned()
+            .collect();
+        let more = keys.len() > limit;
+        keys.truncate(limit);
+        let next_cursor = more.then(|| keys.last().cloned()).flatten();
+        Ok(StatePage { keys, next_cursor })
+    }
+
+    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+        let mut map = self.0.lock().unwrap();
+        for c in changes {
+            match &c.condition {
+                StateCondition::Any => {}
+                StateCondition::Missing if map.contains_key(&c.key) => {
+                    return Err(Error::Conflict("exists".into()));
+                }
+                StateCondition::Missing => {}
+                StateCondition::Revision(rev)
+                    if map.get(&c.key).map(|v| ChunkId::from_bytes(v)) != Some(*rev) =>
+                {
+                    return Err(Error::Conflict("revision".into()));
+                }
+                StateCondition::Revision(_) => {}
+            }
+        }
+        for c in changes {
+            match &c.value {
+                Some(v) => _ = map.insert(c.key.clone(), v.clone()),
+                None => _ = map.remove(&c.key),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn memory_persistent_state() -> PersistentState {
+    PersistentState {
+        records: Arc::new(MemoryStateStore::default()),
+        parts: Arc::new(MemoryStore::default()),
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -201,14 +310,14 @@ impl Running {
     }
     async fn start_native(pool: &pool::Pool, path: &Path) -> Self {
         let st = native_state(pool);
-        Self::start_cfg(pool.user_objects(), path, |c| c.persistent_state = Some(st)).await
+        Self::start_cfg(pool.user_objects(), path, |c| c.persistent_state = st).await
     }
     async fn start_cfg(
         store: Arc<dyn ObjectService>,
         path: &Path,
         adj: impl FnOnce(&mut Config),
     ) -> Self {
-        let mut cfg = Config::new(path.to_owned());
+        let mut cfg = Config::new(path.to_owned(), memory_persistent_state());
         cfg.buckets.insert("test-bucket".into(), DatasetId(1));
         cfg.credentials.push(Credential {
             access_key: ACCESS.into(),
@@ -533,7 +642,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         records: recs.clone(),
         parts,
     };
-    let srv = Running::start_cfg(pool.user_objects(), &tr, |c| c.persistent_state = Some(st)).await;
+    let srv = Running::start_cfg(pool.user_objects(), &tr, |c| c.persistent_state = st).await;
     assert!(!tr.join("uploads").exists() && !tr.join("objects").exists());
 
     // 1. Failed part publication leaves recovery intent; retry + abort restore exact quota.
@@ -689,7 +798,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
             }),
             parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
         };
-        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.persistent_state = Some(st)).await;
+        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.persistent_state = st).await;
         let id = srv.init_mpu("replay", &[]).await;
         let etag = srv
             .part("replay", &id, 1, b"completed body", &[])
@@ -716,7 +825,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
         let be = open_be(&pool, false);
         let st = native_state(&pool);
-        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.persistent_state = Some(st)).await;
+        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.persistent_state = st).await;
         let rep = srv.done_mpu("replay", &id, &xml, &[]).await;
         assert!(rep.status == 200 && rep.tag("ETag") == orig_etag);
         assert_eq!(
