@@ -106,7 +106,7 @@ impl ContextsFile {
             return Err(Error::InvalidArgument("contexts.toml exceeds 256 KiB"));
         }
         let raw = fs::read_to_string(path)?;
-        toml::from_str(&raw).map_err(|_| Error::InvalidArgument("invalid contexts.toml"))
+        toml::from_str(&raw).map_err(|e| Error::invalid_input("invalid contexts.toml", e))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -445,6 +445,13 @@ mod tests {
         assert_eq!(resolved_name, "alpha");
         assert_eq!(resolved_profile.operator.as_deref(), Some("sre-1"));
         assert!(loaded.resolve(Some("missing")).is_err());
+
+        fs::write(&path, "current_context = 123\n")?;
+        let parse_err = ContextsFile::load(&path).unwrap_err();
+        assert!(matches!(parse_err, Error::InvalidInput(_)));
+        let parse_msg = parse_err.to_string();
+        assert!(parse_msg.contains("invalid contexts.toml:"), "{parse_msg}");
+        assert!(parse_msg.contains("current_context"), "{parse_msg}");
         Ok(())
     }
 }

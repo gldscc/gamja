@@ -196,6 +196,7 @@ pub fn shared_approval_error(error: &Error) -> Error {
         Error::Unauthorized => Error::Unauthorized,
         Error::NotFound => Error::NotFound,
         Error::InvalidArgument(message) => Error::InvalidArgument(message),
+        Error::InvalidInput(message) => Error::InvalidInput(message.clone()),
         Error::ResourceExhausted(message) => Error::ResourceExhausted(message.clone()),
         _ => Error::OutcomeUnknown(error.to_string()),
     }

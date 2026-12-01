@@ -29,7 +29,7 @@ pub const TEXT_PLAIN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub const fn rpc_error_status(error: &Error) -> u16 {
     match error {
         Error::Unauthorized => 401,
-        Error::InvalidArgument(_) => 400,
+        Error::InvalidArgument(_) | Error::InvalidInput(_) => 400,
         Error::NotFound => 404,
         Error::Conflict(_) => 409,
         Error::ResourceExhausted(_) | Error::OutcomeUnknown(_) => 503,
@@ -268,6 +268,10 @@ mod tests {
     fn rpc_error_status_and_status_from_u16_cover_all_variants() {
         assert_eq!(rpc_error_status(&Error::Unauthorized), 401);
         assert_eq!(rpc_error_status(&Error::InvalidArgument("bad")), 400);
+        assert_eq!(
+            rpc_error_status(&Error::invalid_input("invalid config", "line 2")),
+            400
+        );
         assert_eq!(rpc_error_status(&Error::NotFound), 404);
         assert_eq!(rpc_error_status(&Error::Conflict("dup".into())), 409);
         assert_eq!(
@@ -318,6 +322,13 @@ mod tests {
         );
         assert_eq!(
             denied.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from_static(b"request denied")
+        );
+
+        let bad_input = gateway_error_response(&Error::invalid_input("bad toml", "line 3"));
+        assert_eq!(bad_input.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_input.into_body().collect().await.unwrap().to_bytes(),
             Bytes::from_static(b"request denied")
         );
 

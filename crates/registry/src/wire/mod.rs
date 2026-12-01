@@ -86,7 +86,9 @@ impl From<model::Error> for Error {
             E::ResourceExhausted(_) => Self::busy(),
             E::NotFound => Self::new(404, "NAME_UNKNOWN", "repository or content unknown"),
             E::Conflict(_) => Self::new(409, "UNKNOWN", "concurrent registry state changed"),
-            E::InvalidArgument(_) => Self::new(400, "UNKNOWN", "invalid registry argument"),
+            E::InvalidArgument(_) | E::InvalidInput(_) => {
+                Self::new(400, "UNKNOWN", "invalid registry argument")
+            }
             E::OutcomeUnknown(_) => Self::new(
                 503,
                 "UNKNOWN",

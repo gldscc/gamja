@@ -160,7 +160,7 @@ impl ControllerConfig {
         }
         for ip in &self.cert_ip_addrs {
             ip.parse::<IpAddr>()
-                .map_err(|_| Error::InvalidArgument("invalid IP in cert_ip_addrs"))?;
+                .map_err(|e| Error::invalid_input("invalid IP in cert_ip_addrs", e))?;
         }
         if self.heartbeat_interval_ms == 0
             || self.election_timeout_min_ms <= self.heartbeat_interval_ms
@@ -198,7 +198,7 @@ impl ControllerConfig {
             self.failover_grace_ms = raw
                 .trim()
                 .parse::<u64>()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CTRL_FAILOVER_GRACE_MS"))?;
+                .map_err(|e| Error::invalid_input("invalid GAMJA_CTRL_FAILOVER_GRACE_MS", e))?;
         }
         if let Some(raw) = get("GAMJA_CTRL_FAILOVER_CHECK_MS")
             && !raw.trim().is_empty()
@@ -206,7 +206,7 @@ impl ControllerConfig {
             self.failover_check_interval_ms = raw
                 .trim()
                 .parse::<u64>()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CTRL_FAILOVER_CHECK_MS"))?;
+                .map_err(|e| Error::invalid_input("invalid GAMJA_CTRL_FAILOVER_CHECK_MS", e))?;
         }
         if let Some(raw) = get("GAMJA_CTRL_STATE_CAPACITY_BYTES")
             && !raw.trim().is_empty()
@@ -214,7 +214,7 @@ impl ControllerConfig {
             self.state_capacity_bytes = raw
                 .trim()
                 .parse::<u64>()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CTRL_STATE_CAPACITY_BYTES"))?;
+                .map_err(|e| Error::invalid_input("invalid GAMJA_CTRL_STATE_CAPACITY_BYTES", e))?;
         }
         self.validate()
     }
@@ -274,7 +274,7 @@ pub fn init_cluster(configs: &[ControllerConfig]) -> Result<ClusterInitOutput> {
         for raw in &cfg.cert_ip_addrs {
             ips.push(
                 raw.parse::<IpAddr>()
-                    .map_err(|_| Error::InvalidArgument("invalid IP SAN"))?,
+                    .map_err(|e| Error::invalid_input("invalid IP SAN", e))?,
             );
         }
         if !cfg.bind.ip().is_unspecified() && !ips.contains(&cfg.bind.ip()) {
@@ -391,4 +391,53 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
         fs::write(path, bytes)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_config_preserves_ip_and_env_parse_causes() {
+        let mut cfg = ControllerConfig {
+            cluster_id: "cluster-1".into(),
+            group_id: ReplicaGroupId([1; 16]),
+            replica_id: ReplicaId([1; 16]),
+            node_id: "ctrl-1".into(),
+            bind: "127.0.0.1:7443".parse().unwrap(),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: PathBuf::from("/tmp/ctrl-state"),
+            peers: Vec::new(),
+            cert_dns_names: Vec::new(),
+            cert_ip_addrs: vec!["not-an-ip".into()],
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+        };
+        let ip_err = cfg.validate().unwrap_err();
+        assert!(matches!(ip_err, Error::InvalidInput(_)));
+        assert!(
+            ip_err.to_string().contains("invalid IP in cert_ip_addrs:"),
+            "{ip_err}"
+        );
+
+        cfg.cert_ip_addrs.clear();
+        let env_err = cfg
+            .apply_env_with(|k| match k {
+                "GAMJA_CTRL_FAILOVER_GRACE_MS" => Some("not-a-number".into()),
+                _ => None,
+            })
+            .unwrap_err();
+        assert!(matches!(env_err, Error::InvalidInput(_)));
+        assert!(
+            env_err
+                .to_string()
+                .contains("invalid GAMJA_CTRL_FAILOVER_GRACE_MS:"),
+            "{env_err}"
+        );
+    }
 }

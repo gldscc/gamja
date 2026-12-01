@@ -352,7 +352,7 @@ fn build_auth_config_inner(
         .iter()
         .map(|c| {
             c.parse()
-                .map_err(|_| Error::InvalidArgument("invalid trusted proxy CIDR"))
+                .map_err(|e| Error::invalid_input("invalid trusted proxy CIDR", e))
         })
         .collect::<Result<_>>()?;
     if let Some(secs) = parts.session_ttl_seconds {
@@ -400,7 +400,7 @@ fn build_auth_config_inner(
             return Err(Error::InvalidArgument("identity mapping exceeds 60 KiB"));
         }
         let mapping: Mapping = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::InvalidArgument("invalid identity mapping JSON"))?;
+            .map_err(|e| Error::invalid_input("invalid identity mapping JSON", e))?;
         cfg.initial_mappings.push(mapping);
     }
     cfg.validate()?;
@@ -442,7 +442,7 @@ fn build_saml_config(saml: &SamlFileSettings) -> Result<SamlConfig> {
             return Err(Error::InvalidArgument("SAML certificate exceeds 32 KiB"));
         }
         String::from_utf8(raw)
-            .map_err(|_| Error::InvalidArgument("SAML certificate must be UTF-8"))?
+            .map_err(|e| Error::invalid_input("SAML certificate must be UTF-8", e))?
     } else {
         return Err(Error::InvalidArgument(
             "SAML requires idp_certificate_pem or idp_certificate_file",
@@ -631,6 +631,71 @@ mod tests {
             ..Default::default()
         };
         assert!(too_many.to_auth_config().is_err() && bad_alg.to_auth_config().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn config_parse_errors_preserve_underlying_causes() -> Result<()> {
+        let bad_mapping = std::env::temp_dir().join(format!(
+            "gamja-auth-bad-mapping-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&bad_mapping, b"{not json")?;
+
+        let settings = AuthFileSettings {
+            mapping_files: vec![bad_mapping.clone()],
+            ..Default::default()
+        };
+        let err = settings
+            .to_auth_config(AuthOriginContext {
+                public_origin: "http://127.0.0.1:8080",
+                allow_insecure_loopback: true,
+                s3_endpoint: None,
+                trusted_proxy_ips: &[],
+                trusted_proxy_cidrs: &[],
+            })
+            .err()
+            .expect("invalid mapping JSON must fail");
+        let _ = std::fs::remove_file(&bad_mapping);
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("invalid identity mapping JSON"), "{msg}");
+        assert!(msg.contains("line 1"), "{msg}");
+
+        let cidr_err = AuthFileSettings::default()
+            .to_auth_config(AuthOriginContext {
+                public_origin: "http://127.0.0.1:8080",
+                allow_insecure_loopback: true,
+                s3_endpoint: None,
+                trusted_proxy_ips: &[],
+                trusted_proxy_cidrs: &["not-a-cidr".into()],
+            })
+            .err()
+            .expect("invalid CIDR must fail");
+        assert!(matches!(cidr_err, Error::InvalidInput(_)));
+        assert!(
+            cidr_err.to_string().contains("invalid trusted proxy CIDR:"),
+            "{cidr_err}"
+        );
+
+        let saml_cfg = SamlConfig {
+            entity_id: "https://idp.example.com".into(),
+            sso_url: "://bad-url".into(),
+            sp_entity_id: None,
+            idp_certificate_pem: String::new(),
+            groups_attribute: "groups".into(),
+            roles_attribute: "roles".into(),
+            email_attribute: "email".into(),
+            name_attribute: "displayName".into(),
+            clock_skew_secs: 60,
+            label: None,
+        };
+        let saml_err = saml_cfg.validate(true).unwrap_err();
+        assert!(matches!(saml_err, Error::InvalidInput(_)));
+        assert!(
+            saml_err.to_string().contains("invalid SAML sso_url:"),
+            "{saml_err}"
+        );
         Ok(())
     }
 }

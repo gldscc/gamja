@@ -266,7 +266,8 @@ impl ConsoleConfig {
             path,
             &BASE_SPEC,
             |text| {
-                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+                toml::from_str(text)
+                    .map_err(|e| Error::invalid_input(BASE_SPEC.invalid_toml_err, e))
             },
             |base, cfg| {
                 resolve_relative_path(base, &mut cfg.upload_work_directory);

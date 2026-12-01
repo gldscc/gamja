@@ -108,6 +108,7 @@ pub fn parse_node_id(node: &str) -> Result<[u8; 16], Status> {
         .map(|identity| identity.writer)
         .map_err(|error| match error {
             Error::InvalidArgument(reason) => Status::invalid_argument(reason),
+            Error::InvalidInput(reason) => Status::invalid_argument(reason.as_ref()),
             _ => Status::invalid_argument("invalid CSI writer identity"),
         })
 }

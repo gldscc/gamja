@@ -158,7 +158,9 @@ pub(super) fn sts_error(error: &Error) -> Response<Full<Bytes>> {
     } else {
         let (status, code) = match error {
             Error::Unauthorized => (403, "AccessDenied"),
-            Error::InvalidArgument(_) => (error.http_status(), "ValidationError"),
+            Error::InvalidArgument(_) | Error::InvalidInput(_) => {
+                (error.http_status(), "ValidationError")
+            }
             Error::ResourceExhausted(_) => (error.http_status(), "Throttling"),
             _ => (503, "InternalFailure"),
         };
@@ -184,6 +186,12 @@ mod tests {
             (Error::Unauthorized, 403, "AccessDenied", "Request denied"),
             (
                 Error::InvalidArgument("bad"),
+                400,
+                "ValidationError",
+                "Request denied",
+            ),
+            (
+                Error::invalid_input("invalid config", "missing field"),
                 400,
                 "ValidationError",
                 "Request denied",

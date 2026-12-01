@@ -405,12 +405,15 @@ pub fn parse_as_of(raw: &str) -> Result<AsOfPoint> {
     if let Some(gen_str) = trimmed.strip_prefix("gen:") {
         let g = gen_str
             .parse::<u64>()
-            .map_err(|_| Error::InvalidArgument("invalid gen:<n> as-of value"))?;
+            .map_err(|e| Error::invalid_input("invalid gen:<n> as-of value", e))?;
         return Ok(AsOfPoint::Generation(g));
     }
     let ts_str = trimmed.strip_prefix("ts:").unwrap_or(trimmed);
-    let ts = ts_str.parse::<u64>().map_err(|_| {
-        Error::InvalidArgument("invalid as-of value (expected latest, gen:<n>, ts:<ms>, or <ms>)")
+    let ts = ts_str.parse::<u64>().map_err(|e| {
+        Error::invalid_input(
+            "invalid as-of value (expected latest, gen:<n>, ts:<ms>, or <ms>)",
+            e,
+        )
     })?;
     Ok(AsOfPoint::TimestampMs(ts))
 }

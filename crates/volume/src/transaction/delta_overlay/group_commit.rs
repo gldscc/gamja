@@ -40,6 +40,7 @@ impl OwnedOverlayOp {
 enum EpochError {
     ResourceExhausted(String),
     InvalidArgument(&'static str),
+    InvalidInput(Box<str>),
     Io(std::io::ErrorKind, String),
     Corruption(String),
     Conflict(String),
@@ -51,6 +52,7 @@ impl EpochError {
         match error {
             Error::Unauthorized => Self::Conflict("unauthorized".into()),
             Error::InvalidArgument(msg) => Self::InvalidArgument(msg),
+            Error::InvalidInput(msg) => Self::InvalidInput(msg.clone()),
             Error::NotFound => Self::Conflict("not found".into()),
             Error::Conflict(msg) => Self::Conflict(msg.clone()),
             Error::Corruption(msg) => Self::Corruption(msg.clone()),
@@ -65,6 +67,7 @@ impl EpochError {
         match self {
             Self::ResourceExhausted(msg) => Error::ResourceExhausted(msg.clone()),
             Self::InvalidArgument(msg) => Error::InvalidArgument(msg),
+            Self::InvalidInput(msg) => Error::InvalidInput(msg.clone()),
             Self::Io(kind, msg) => Error::Io(std::io::Error::new(*kind, msg.clone())),
             Self::Corruption(msg) => Error::Corruption(msg.clone()),
             Self::Conflict(msg) => Error::Conflict(msg.clone()),

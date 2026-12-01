@@ -84,17 +84,20 @@ pub fn map_proj_error(error: Error) -> FilesError {
                 FilesError::Conflict { message }
             }
         }
-        Error::InvalidArgument(message) => {
-            if message.contains("not a directory") {
-                FilesError::NotDirectory
-            } else if message.contains("directory inode") {
-                FilesError::IsDirectory
-            } else {
-                FilesError::Invalid {
-                    message: message.to_owned(),
-                }
-            }
-        }
+        Error::InvalidArgument(message) => map_invalid_proj_error(message),
+        Error::InvalidInput(message) => map_invalid_proj_error(&message),
         other => FilesError::from(other),
+    }
+}
+
+fn map_invalid_proj_error(message: &str) -> FilesError {
+    if message.contains("not a directory") {
+        FilesError::NotDirectory
+    } else if message.contains("directory inode") {
+        FilesError::IsDirectory
+    } else {
+        FilesError::Invalid {
+            message: message.to_owned(),
+        }
     }
 }

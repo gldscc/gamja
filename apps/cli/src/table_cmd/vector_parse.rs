@@ -265,14 +265,14 @@ fn parse_f32_vec(raw: &str) -> Result<Vec<f32>> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
         return serde_json::from_str(trimmed)
-            .map_err(|_| Error::InvalidArgument("invalid JSON dense vector"));
+            .map_err(|e| Error::invalid_input("invalid JSON dense vector", e));
     }
     trimmed
         .split(',')
         .map(|s| {
             s.trim()
                 .parse::<f32>()
-                .map_err(|_| Error::InvalidArgument("invalid float in dense vector"))
+                .map_err(|e| Error::invalid_input("invalid float in dense vector", e))
         })
         .collect()
 }
@@ -281,7 +281,7 @@ fn parse_sparse_vec(raw: &str) -> Result<Vec<(u32, f32)>> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
         return serde_json::from_str(trimmed)
-            .map_err(|_| Error::InvalidArgument("invalid JSON sparse vector"));
+            .map_err(|e| Error::invalid_input("invalid JSON sparse vector", e));
     }
     trimmed
         .split(',')
@@ -292,11 +292,11 @@ fn parse_sparse_vec(raw: &str) -> Result<Vec<(u32, f32)>> {
             let tid = id
                 .trim()
                 .parse::<u32>()
-                .map_err(|_| Error::InvalidArgument("invalid sparse term id"))?;
+                .map_err(|e| Error::invalid_input("invalid sparse term id", e))?;
             let weight = w
                 .trim()
                 .parse::<f32>()
-                .map_err(|_| Error::InvalidArgument("invalid sparse weight"))?;
+                .map_err(|e| Error::invalid_input("invalid sparse weight", e))?;
             Ok((tid, weight))
         })
         .collect()
@@ -306,14 +306,14 @@ fn parse_multivec_matrix(raw: &str) -> Result<Vec<Vec<f32>>> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
         return serde_json::from_str(trimmed)
-            .map_err(|_| Error::InvalidArgument("invalid JSON multi-vector matrix"));
+            .map_err(|e| Error::invalid_input("invalid JSON multi-vector matrix", e));
     }
     trimmed.split(';').map(parse_f32_vec).collect()
 }
 
 fn parse_filter_json(raw: &str) -> Result<PayloadPredicate> {
     let pred: PayloadPredicate = serde_json::from_str(raw)
-        .map_err(|_| Error::InvalidArgument("invalid PayloadPredicate JSON"))?;
+        .map_err(|e| Error::invalid_input("invalid PayloadPredicate JSON", e))?;
     pred.validate()?;
     Ok(pred)
 }

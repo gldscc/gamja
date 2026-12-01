@@ -123,22 +123,25 @@ impl BootstrapConfig {
                 let ip_addrs = split_csv(get("GAMJA_CERT_IPS"));
                 for ip in &ip_addrs {
                     ip.parse::<IpAddr>()
-                        .map_err(|_| Error::InvalidArgument("invalid IP in GAMJA_CERT_IPS"))?;
+                        .map_err(|e| Error::invalid_input("invalid IP in GAMJA_CERT_IPS", e))?;
                 }
                 let renew_before_secs = match get("GAMJA_RENEW_BEFORE_SECS") {
                     Some(v) if !v.trim().is_empty() => v
                         .trim()
                         .parse::<u64>()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_RENEW_BEFORE_SECS"))?,
+                        .map_err(|e| Error::invalid_input("invalid GAMJA_RENEW_BEFORE_SECS", e))?,
                     _ => DEFAULT_RENEW_BEFORE_SECS,
                 };
                 let discover_wait_ms = match get("GAMJA_DISCOVER_WAIT_MS") {
-                    Some(v) if !v.trim().is_empty() => v
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|&ms| ms <= MAX_DISCOVER_WAIT_MS)
-                        .ok_or(Error::InvalidArgument("invalid GAMJA_DISCOVER_WAIT_MS"))?,
+                    Some(v) if !v.trim().is_empty() => {
+                        let ms = v.trim().parse::<u64>().map_err(|e| {
+                            Error::invalid_input("invalid GAMJA_DISCOVER_WAIT_MS", e)
+                        })?;
+                        if ms > MAX_DISCOVER_WAIT_MS {
+                            return Err(Error::InvalidArgument("invalid GAMJA_DISCOVER_WAIT_MS"));
+                        }
+                        ms
+                    }
                     _ => 10_000,
                 };
                 Ok(Self {

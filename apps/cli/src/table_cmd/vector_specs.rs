@@ -37,7 +37,7 @@ pub(super) fn parse_dense_spec(raw: &str) -> Result<VectorIndexSpec> {
     }
     let dimension = parts[2]
         .parse::<u16>()
-        .map_err(|_| Error::InvalidArgument("dense spec dimension must be u16"))?;
+        .map_err(|e| Error::invalid_input("dense spec dimension must be u16", e))?;
     let metric = parts
         .get(3)
         .copied()
@@ -55,7 +55,7 @@ pub(super) fn parse_dense_spec(raw: &str) -> Result<VectorIndexSpec> {
         .copied()
         .map(|s| {
             s.parse::<u16>()
-                .map_err(|_| Error::InvalidArgument("invalid nlist"))
+                .map_err(|e| Error::invalid_input("invalid nlist", e))
         })
         .transpose()?
         .unwrap_or(16);
@@ -102,7 +102,7 @@ pub(super) fn parse_sparse_spec(raw: &str) -> Result<SparseIndexSpec> {
                 .copied()
                 .map(|s| {
                     s.parse::<u16>()
-                        .map_err(|_| Error::InvalidArgument("invalid k1_millis"))
+                        .map_err(|e| Error::invalid_input("invalid k1_millis", e))
                 })
                 .transpose()?
                 .unwrap_or(1200);
@@ -111,7 +111,7 @@ pub(super) fn parse_sparse_spec(raw: &str) -> Result<SparseIndexSpec> {
                 .copied()
                 .map(|s| {
                     s.parse::<u16>()
-                        .map_err(|_| Error::InvalidArgument("invalid b_millis"))
+                        .map_err(|e| Error::invalid_input("invalid b_millis", e))
                 })
                 .transpose()?
                 .unwrap_or(750);
@@ -169,7 +169,7 @@ pub(super) fn parse_multivec_spec(raw: &str) -> Result<MultiVectorIndexSpec> {
     }
     let dimensions = parts[2]
         .parse::<u16>()
-        .map_err(|_| Error::InvalidArgument("multivec dimensions must be u16"))?;
+        .map_err(|e| Error::invalid_input("multivec dimensions must be u16", e))?;
     let metric = parts
         .get(3)
         .copied()

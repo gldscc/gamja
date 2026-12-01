@@ -250,6 +250,7 @@ fn classify_cancel_reason(err: model::Error) -> (&'static str, String) {
             }
         }
         model::Error::InvalidArgument(msg) => ("ValidationError", (*msg).to_owned()),
+        model::Error::InvalidInput(msg) => ("ValidationError", msg.to_string()),
         _ => ("TransactionConflict", err.to_string()),
     }
 }

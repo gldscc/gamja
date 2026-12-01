@@ -221,7 +221,7 @@ pub struct BranchRpcError {
 impl BranchRpcError {
     pub fn from_model(err: &Error) -> Self {
         let kind = match err {
-            Error::InvalidArgument(_) => "invalid_argument",
+            Error::InvalidArgument(_) | Error::InvalidInput(_) => "invalid_argument",
             Error::NotFound => "not_found",
             Error::Conflict(_) => "conflict",
             Error::Unauthorized => "unauthorized",

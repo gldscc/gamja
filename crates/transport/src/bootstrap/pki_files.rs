@@ -85,7 +85,7 @@ pub(super) fn load_existing_pki(pki_dir: &Path) -> Result<Option<PkiMaterial>> {
     let cert_pem = read_file(&cert_path, 128 * 1024)?.to_vec();
     let key_pem = read_file(&key_path, 128 * 1024)?;
     let certs = parse_cert_chain(&cert_pem)
-        .map_err(|_| Error::InvalidArgument("persisted tls.crt is invalid PEM"))?;
+        .map_err(|e| Error::invalid_input("persisted tls.crt is invalid PEM", e))?;
     let expires_at_secs = cert_not_after_unix_secs(certs[0].as_ref())?;
     Ok(Some(PkiMaterial {
         pki_dir: pki_dir.to_path_buf(),

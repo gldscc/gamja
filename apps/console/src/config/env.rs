@@ -48,8 +48,9 @@ impl ConsoleConfig {
             "invalid GAMJA_CONSOLE_HISTORY_SAMPLES",
         )?;
         if let Some(v) = env.get("GAMJA_CONSOLE_REGISTRY_ROLES_JSON") {
-            self.registry_roles = serde_json::from_str(&v)
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CONSOLE_REGISTRY_ROLES_JSON"))?;
+            self.registry_roles = serde_json::from_str(&v).map_err(|e| {
+                Error::invalid_input("invalid GAMJA_CONSOLE_REGISTRY_ROLES_JSON", e)
+            })?;
         }
         self.apply_auth_env(&env)?;
         env.set_opt_str("GAMJA_AUTOPILOT_URL", &mut self.autopilot_url);

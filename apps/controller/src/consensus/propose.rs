@@ -411,6 +411,7 @@ fn clone_propose_error(err: &ProposeError) -> ProposeError {
             Error::OutcomeUnknown(m) => Error::OutcomeUnknown(m.clone()),
             Error::Corruption(m) => Error::Corruption(m.clone()),
             Error::InvalidArgument(m) => Error::InvalidArgument(m),
+            Error::InvalidInput(m) => Error::InvalidInput(m.clone()),
             other => Error::Backend(Box::new(std::io::Error::other(other.to_string()))),
         }),
     }

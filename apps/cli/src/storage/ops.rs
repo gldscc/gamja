@@ -28,7 +28,7 @@ pub(super) fn dispatch_live_device_op(request: DeviceOpRequest) -> Result<()> {
     if let Some(raw_addr) = env_non_empty("GAMJA_AGENT") {
         let addr = raw_addr
             .parse()
-            .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT socket address"))?;
+            .map_err(|e| Error::invalid_input("invalid GAMJA_AGENT socket address", e))?;
         let client = if let Some(dir) =
             env_non_empty("GAMJA_TLS_DIR").or_else(|| env_non_empty("GAMJA_PKI_DIR"))
         {

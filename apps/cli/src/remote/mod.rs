@@ -80,8 +80,8 @@ impl ConnectionFlags {
                 "--agent" => {
                     flags.agent_addr =
                         Some(cursor.next_parsed("--agent requires host:port", |s| {
-                            s.parse().map_err(|_| {
-                                Error::InvalidArgument("invalid --agent socket address")
+                            s.parse().map_err(|e| {
+                                Error::invalid_input("invalid --agent socket address", e)
                             })
                         })?);
                 }
@@ -120,7 +120,7 @@ impl ConnectionFlags {
         {
             self.agent_addr = Some(
                 raw.parse()
-                    .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT socket address"))?,
+                    .map_err(|e| Error::invalid_input("invalid GAMJA_AGENT socket address", e))?,
             );
         }
         if self.tls_dir.is_none() {
@@ -155,7 +155,7 @@ impl ConnectionFlags {
             self.agent_addr = Some(
                 addr_str
                     .parse()
-                    .map_err(|_| Error::InvalidArgument("invalid context agent address"))?,
+                    .map_err(|e| Error::invalid_input("invalid context agent address", e))?,
             );
         }
         if self.tls_dir.is_none() {

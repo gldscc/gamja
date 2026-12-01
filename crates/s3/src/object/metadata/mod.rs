@@ -59,7 +59,9 @@ impl From<WireObjectMeta> for ObjectMeta {
 pub(crate) fn storage_error(error: model::Error) -> s3s::S3Error {
     match error {
         model::Error::NotFound => s3s::s3_error!(NoSuchKey),
-        model::Error::InvalidArgument(_) => s3s::s3_error!(InvalidArgument),
+        model::Error::InvalidArgument(_) | model::Error::InvalidInput(_) => {
+            s3s::s3_error!(InvalidArgument)
+        }
         model::Error::Conflict(_) => s3s::s3_error!(PreconditionFailed),
         model::Error::ResourceExhausted(_) => s3s::s3_error!(SlowDown),
         model::Error::OutcomeUnknown(_) => s3s::s3_error!(ServiceUnavailable),
@@ -83,7 +85,9 @@ pub(crate) fn encode_meta(metadata: &ObjectMeta) -> S3Result<Vec<u8>> {
     }
     let wire = WireObjectMeta::from(metadata);
     object_meta::encode(&wire).map_err(|error| match error {
-        model::Error::InvalidArgument(_) => s3s::s3_error!(MetadataTooLarge),
+        model::Error::InvalidArgument(_) | model::Error::InvalidInput(_) => {
+            s3s::s3_error!(MetadataTooLarge)
+        }
         _ => s3s::s3_error!(InternalError),
     })
 }
