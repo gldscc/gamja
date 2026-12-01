@@ -407,3 +407,30 @@ formatJob:
 inspectionJob:
   enabled: false
   operationId: ""
+
+# Opt-in Prometheus Operator & Grafana sidecar auto-provisioning (all disabled by default so
+# clusters without Prometheus Operator CRDs stay 100% compatible).
+observability:
+  serviceMonitor:
+    enabled: false
+    namespace: "" # Optional override; defaults to Release.Namespace.
+    interval: 15s
+    scrapeTimeout: 10s
+    additionalLabels: {} # e.g. {release: kube-prometheus-stack}
+    annotations: {}
+    relabelings: []
+    metricRelabelings: []
+  prometheusRule:
+    enabled: false
+    namespace: "" # Optional override; defaults to Release.Namespace.
+    additionalLabels: {} # e.g. {release: kube-prometheus-stack}
+    annotations: {}
+  grafanaDashboards:
+    enabled: false
+    namespace: "" # Optional override; defaults to Release.Namespace.
+    label: grafana_dashboard
+    labelValue: "1"
+    folderAnnotation: "" # e.g. grafana_folder
+    folder: "" # e.g. Gamja
+    additionalLabels: {}
+    annotations: {}

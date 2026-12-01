@@ -73,7 +73,7 @@ spec:
               Committed storage space on {{ $labels.instance }} is at {{ $value | humanizePercentage }}
               of capacity. Verify online GC progress or expand pool capacity.
 
-        - alert: GamjaDiskHighUsage
+        - alert: GamjaDiskCriticalUsage
           expr: |
             (
               gamja_disk_bytes{kind="committed"}
@@ -179,3 +179,33 @@ spec:
               SPFresh LIRE posting-list splits/merges, table partition splits, or hot vec_delta
               compaction throughput is sustained at a high rate on {{ $labels.instance }}; check
               ingest burst rate and vector rebalancing load.
+
+    - name: gamja.autopilot
+      rules:
+        - alert: GamjaAutopilotAuditChainInvalid
+          expr: |
+            gamja_autopilot_audit_chain_valid == 0
+          for: 0m
+          labels:
+            severity: critical
+            component: autopilot
+          annotations:
+            summary: "Gamja Autopilot BLAKE3 audit hash chain corrupted on {{ $labels.instance }}"
+            description: >-
+              The Autopilot BLAKE3 audit chain verification reported invalid (0) on
+              {{ $labels.instance }}. Investigate audit log tampering or storage corruption
+              immediately.
+
+        - alert: GamjaAutopilotApprovalsBacklog
+          expr: |
+            gamja_autopilot_approvals_pending > 10
+          for: 15m
+          labels:
+            severity: warning
+            component: autopilot
+          annotations:
+            summary: "Gamja Autopilot Tier-2 approval backlog on {{ $labels.instance }}"
+            description: >-
+              More than 10 Tier-2 human approval cards ({{ $value }}) have remained pending for
+              over 15 minutes on {{ $labels.instance }}. Review pending remediation actions in
+              Gamja Console or Autopilot API.

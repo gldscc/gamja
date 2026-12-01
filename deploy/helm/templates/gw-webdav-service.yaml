@@ -6,6 +6,7 @@ metadata:
   name: {{ $fullname }}-gw-webdav
   labels:
     {{- include "gamja.componentLabels" (list . "gw-webdav") | nindent 4 }}
+    gamja.io/metrics: "true"
 spec:
   type: ClusterIP
   selector:

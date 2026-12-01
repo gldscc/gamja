@@ -6,6 +6,7 @@ metadata:
   name: {{ $fullname }}-gw-nfs
   labels:
     {{- include "gamja.componentLabels" (list . "gw-nfs") | nindent 4 }}
+    gamja.io/metrics: "true"
   {{- with .Values.nfs.serviceAnnotations }}
   annotations:
     {{- toYaml . | nindent 4 }}

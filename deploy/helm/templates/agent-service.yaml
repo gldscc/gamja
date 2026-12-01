@@ -6,6 +6,7 @@ metadata:
   name: {{ $fullname }}-agent-headless
   labels:
     {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
+    gamja.io/metrics: "true"
 spec:
   clusterIP: None
   publishNotReadyAddresses: true

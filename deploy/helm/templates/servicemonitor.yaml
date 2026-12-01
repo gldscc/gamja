@@ -1,0 +1,69 @@
+{{- if and .Values.daemon.enabled .Values.observability.serviceMonitor.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+{{- $sm := .Values.observability.serviceMonitor }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $fullname }}
+  {{- if $sm.namespace }}
+  namespace: {{ $sm.namespace }}
+  {{- end }}
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+    {{- with $sm.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $sm.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  jobLabel: app.kubernetes.io/component
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "gamja.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      gamja.io/metrics: "true"
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - agent
+          {{- if .Values.autopilot.enabled }}
+          - autopilot
+          {{- end }}
+          {{- if and .Values.console.enabled (not .Values.console.loopbackOnly) }}
+          - console
+          {{- end }}
+          {{- if .Values.s3.enabled }}
+          - gw-s3
+          {{- end }}
+          {{- if .Values.nfs.enabled }}
+          - gw-nfs
+          {{- end }}
+          {{- if .Values.registry.enabled }}
+          - gw-registry
+          {{- end }}
+          {{- if .Values.webdav.enabled }}
+          - gw-webdav
+          {{- end }}
+          {{- if .Values.table.enabled }}
+          - gw-table
+          {{- end }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $sm.interval }}
+      scrapeTimeout: {{ $sm.scrapeTimeout }}
+      {{- with $sm.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sm.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
