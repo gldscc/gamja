@@ -61,10 +61,13 @@ pub(crate) fn text(value: &OsString) -> Result<&str> {
         .ok_or(Error::InvalidArgument("argument must be UTF-8"))
 }
 
-pub(crate) fn number<T: FromStr>(value: &OsString) -> Result<T> {
+pub(crate) fn number<T: FromStr>(value: &OsString) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
     text(value)?
         .parse()
-        .map_err(|_| Error::InvalidArgument("invalid numeric argument"))
+        .map_err(|e| Error::invalid_input("invalid numeric argument", e))
 }
 
 /// Sequential CLI flag and option-value reader.
@@ -104,7 +107,10 @@ impl<'a> ArgCursor<'a> {
         Ok(PathBuf::from(self.next_os(err)?))
     }
 
-    pub(crate) fn next_num<T: FromStr>(&mut self, err: &'static str) -> Result<T> {
+    pub(crate) fn next_num<T: FromStr>(&mut self, err: &'static str) -> Result<T>
+    where
+        T::Err: std::fmt::Display,
+    {
         number(self.next_os(err)?)
     }
 

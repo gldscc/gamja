@@ -174,7 +174,7 @@ pub(crate) fn pinned_https_post_json(
     let tls_cfg = pinned_tls_client_config(ca_sha256_pin, true)?;
     let server_name = crate::tls::parse_server_name(&host)?;
     let conn = ClientConnection::new(tls_cfg, server_name)
-        .map_err(|_| Error::InvalidArgument("invalid controller TLS client setup"))?;
+        .map_err(|e| Error::invalid_input("invalid controller TLS client setup", e))?;
     let mut stream = StreamOwned::new(conn, tcp);
 
     let header = format!(
@@ -319,9 +319,10 @@ pub(crate) fn parse_https_origin(origin: &str) -> Result<(String, u16, String)> 
     };
     let port = port_str
         .parse::<u16>()
-        .ok()
-        .filter(|&p| p > 0)
-        .ok_or(Error::InvalidArgument("invalid controller port"))?;
+        .map_err(|e| Error::invalid_input("invalid controller port", e))?;
+    if port == 0 {
+        return Err(Error::InvalidArgument("invalid controller port"));
+    }
     if host.is_empty() {
         return Err(Error::InvalidArgument("empty controller host"));
     }
@@ -334,7 +335,7 @@ pub(crate) fn resolve_first_addr(host: &str, port: u16) -> Result<SocketAddr> {
     }
     (host, port)
         .to_socket_addrs()
-        .map_err(|_| Error::InvalidArgument("cannot resolve target address"))?
+        .map_err(|e| Error::invalid_input("cannot resolve target address", e))?
         .next()
         .ok_or(Error::InvalidArgument("target address resolved to no IPs"))
 }
@@ -363,9 +364,10 @@ pub fn parse_direct_agent_endpoint(raw: &str) -> Result<(String, u16)> {
     };
     let port = port_str
         .parse::<u16>()
-        .ok()
-        .filter(|&p| p > 0)
-        .ok_or(Error::InvalidArgument("invalid GAMJA_AGENT port"))?;
+        .map_err(|e| Error::invalid_input("invalid GAMJA_AGENT port", e))?;
+    if port == 0 {
+        return Err(Error::InvalidArgument("invalid GAMJA_AGENT port"));
+    }
     if host.is_empty()
         || !host
             .bytes()

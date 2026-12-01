@@ -260,7 +260,7 @@ impl AgentConfig {
                 .get("GAMJA_NFS_ROOT_MODE")
                 .map(|m| {
                     u32::from_str_radix(m.trim_start_matches("0o"), 8)
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_NFS_ROOT_MODE"))
+                        .map_err(|e| Error::invalid_input("invalid GAMJA_NFS_ROOT_MODE", e))
                 })
                 .transpose()?;
             self.nfs_root = Some(NfsRootConfig {

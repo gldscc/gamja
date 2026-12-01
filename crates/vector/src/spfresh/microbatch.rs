@@ -347,6 +347,7 @@ fn clone_error_lossy(err: &Error) -> Error {
     match err {
         Error::Unauthorized => Error::Unauthorized,
         Error::InvalidArgument(msg) => Error::InvalidArgument(msg),
+        Error::InvalidInput(msg) => Error::InvalidInput(msg.clone()),
         Error::NotFound => Error::NotFound,
         Error::Conflict(msg) => Error::Conflict(msg.clone()),
         Error::Corruption(msg) => Error::Corruption(msg.clone()),

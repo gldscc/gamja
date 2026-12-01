@@ -128,7 +128,7 @@ impl AgentConfig {
             "agent config must be valid UTF-8",
         )?;
         let mut cfg: Self = toml::from_str(&text)
-            .map_err(|_| Error::InvalidArgument("invalid gamja-agent TOML configuration"))?;
+            .map_err(|e| Error::invalid_input("invalid gamja-agent TOML configuration", e))?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         cfg.resolve_paths(base);
         cfg.apply_env_with(|k| std::env::var(k).ok())?;
@@ -412,5 +412,24 @@ mod tests {
         assert!(dbg.contains(REDACTED));
         assert!(!dbg.contains("agent-loopback-bearer-secret-7777"));
         assert!(!dbg.contains("gjt1.agent.join.secret.8888"));
+    }
+
+    #[test]
+    fn agent_config_read_preserves_toml_parse_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("agent.toml");
+        std::fs::write(
+            &cfg_path,
+            "devices = [\"/tmp/a.img\"]\nunknown_field = 42\n",
+        )
+        .unwrap();
+        let err = AgentConfig::read(&cfg_path).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid gamja-agent TOML configuration"),
+            "{msg}"
+        );
+        assert!(msg.contains("unknown_field"), "{msg}");
     }
 }

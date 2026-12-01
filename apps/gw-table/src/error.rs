@@ -138,6 +138,7 @@ impl DynamoErrorMapper {
     pub fn from_model_error(err: Error) -> DynamoError {
         match err {
             Error::InvalidArgument(msg) => DynamoError::validation(msg),
+            Error::InvalidInput(msg) => DynamoError::validation(msg.as_ref()),
             Error::NotFound => DynamoError::not_found("Requested resource not found"),
             Error::Unauthorized => DynamoError::access_denied("Access denied"),
             Error::Conflict(msg) => {
@@ -191,5 +192,21 @@ impl DynamoErrorMapper {
             resp.headers_mut().insert("x-amzn-requestid", val);
         }
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_input_maps_to_validation_exception_400() {
+        let mapped = DynamoErrorMapper::from_model_error(Error::invalid_input(
+            "invalid filter",
+            "line 1 column 5",
+        ));
+        assert_eq!(mapped.code, DynamoErrorCode::ValidationException);
+        assert_eq!(mapped.code.http_status(), StatusCode::BAD_REQUEST);
+        assert_eq!(mapped.message, "invalid filter: line 1 column 5");
     }
 }

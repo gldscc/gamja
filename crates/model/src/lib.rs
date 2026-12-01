@@ -103,6 +103,7 @@ pub struct NamespacePage {
 pub enum Error {
     Unauthorized,
     InvalidArgument(&'static str),
+    InvalidInput(Box<str>),
     NotFound,
     Conflict(String),
     Corruption(String),
@@ -115,6 +116,12 @@ pub enum Error {
 impl Error {
     const SEGMENT_RESERVE_MESSAGE: &str =
         "emergency collection segment reserve reached; drain/collect or grow";
+
+    /// Construct a client/operator input error that preserves the underlying
+    /// parse or validation cause alongside a static context label.
+    pub fn invalid_input(context: &'static str, cause: impl fmt::Display) -> Self {
+        Self::InvalidInput(format!("{context}: {cause}").into_boxed_str())
+    }
 
     pub fn segment_reserve_exhausted() -> Self {
         Self::ResourceExhausted(Self::SEGMENT_RESERVE_MESSAGE.into())
@@ -132,7 +139,7 @@ impl Error {
     pub const fn http_status(&self) -> u16 {
         match self {
             Self::Unauthorized => 401,
-            Self::InvalidArgument(_) => 400,
+            Self::InvalidArgument(_) | Self::InvalidInput(_) => 400,
             Self::NotFound => 404,
             Self::Conflict(_) => 409,
             Self::ResourceExhausted(_) => 429,
@@ -146,6 +153,7 @@ impl fmt::Display for Error {
         match self {
             Self::Unauthorized => f.write_str("unauthorized"),
             Self::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
+            Self::InvalidInput(message) => write!(f, "invalid input: {message}"),
             Self::NotFound => f.write_str("not found"),
             Self::Conflict(message) => write!(f, "conflict: {message}"),
             Self::Corruption(message) => write!(f, "corruption: {message}"),
@@ -198,6 +206,13 @@ mod tests {
     fn error_http_status_maps_all_variants() {
         assert_eq!(Error::Unauthorized.http_status(), 401);
         assert_eq!(Error::InvalidArgument("bad").http_status(), 400);
+        let input_err = Error::invalid_input("invalid config", "line 4: bad integer");
+        assert_eq!(input_err.http_status(), 400);
+        assert_eq!(
+            input_err.to_string(),
+            "invalid input: invalid config: line 4: bad integer"
+        );
+        assert!(matches!(input_err, Error::InvalidInput(_)));
         assert_eq!(Error::NotFound.http_status(), 404);
         assert_eq!(Error::Conflict("dup".into()).http_status(), 409);
         assert_eq!(Error::ResourceExhausted("busy".into()).http_status(), 429);

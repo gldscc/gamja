@@ -60,9 +60,9 @@ impl OfflineConfig {
     pub(super) fn read(path: &Path) -> Result<Self> {
         let raw = read_bounded(path, MAX_CONFIG_BYTES)?;
         let raw = std::str::from_utf8(&raw)
-            .map_err(|_| Error::InvalidArgument("storage configuration must be UTF-8"))?;
+            .map_err(|e| Error::invalid_input("storage configuration must be UTF-8", e))?;
         let mut cfg: Self = toml::from_str(raw)
-            .map_err(|_| Error::InvalidArgument("invalid storage TOML configuration"))?;
+            .map_err(|e| Error::invalid_input("invalid storage TOML configuration", e))?;
         if cfg.devices.is_empty() || cfg.devices.len() > 32 {
             return Err(Error::InvalidArgument(
                 "storage configuration requires 1..=32 devices",

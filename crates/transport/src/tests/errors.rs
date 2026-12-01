@@ -48,7 +48,7 @@ fn domain_errors_late_read_failures_and_bad_receipts_fail_closed() -> Result<()>
             .prepare(DatasetId(7), OperationId(kind), &mut std::io::empty())
             .unwrap_err();
         let got = match &err {
-            Error::InvalidArgument(_) => 1,
+            Error::InvalidArgument(_) | Error::InvalidInput(_) => 1,
             Error::NotFound => 2,
             Error::Conflict(_) => 3,
             Error::Corruption(_) => 4,

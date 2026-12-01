@@ -462,7 +462,7 @@ impl ClusterConfig {
         }
         for ip in &self.ip_addrs {
             ip.parse::<IpAddr>()
-                .map_err(|_| Error::InvalidArgument("invalid IP in cluster.ip_addrs"))?;
+                .map_err(|e| Error::invalid_input("invalid IP in cluster.ip_addrs", e))?;
         }
         Ok(())
     }

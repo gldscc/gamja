@@ -280,7 +280,7 @@ pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
             let policy = if let Some(path) = json_file {
                 let raw = fs::read(path)?;
                 let mut loaded: IlmPolicy = serde_json::from_slice(&raw)
-                    .map_err(|_| Error::InvalidArgument("invalid ILM policy JSON"))?;
+                    .map_err(|e| Error::invalid_input("invalid ILM policy JSON", e))?;
                 loaded.policy_id = policy_id;
                 if let Some(ds) = dataset {
                     loaded.dataset = ds;
@@ -325,7 +325,7 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
         ));
     }
     let parse_days = |raw: &str, err: &'static str| -> Result<u32> {
-        raw.parse().map_err(|_| Error::InvalidArgument(err))
+        raw.parse().map_err(|e| Error::invalid_input(err, e))
     };
     let action = if let Some(days) = parts[2].strip_prefix("cold=") {
         IlmAction::TransitionCold {
@@ -377,7 +377,7 @@ fn visit_dir(
         } else if ty.is_file() {
             let rel = path
                 .strip_prefix(root)
-                .map_err(|_| Error::InvalidArgument("invalid backup input path"))?;
+                .map_err(|e| Error::invalid_input("invalid backup input path", e))?;
             let key = rel.to_string_lossy().replace('\\', "/");
             let payload = fs::read(&path)?;
             out.push(BackupObjectInput {

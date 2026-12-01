@@ -387,9 +387,9 @@ fn read_devices_from_toml(path: &Path) -> Result<Vec<PathBuf>> {
         ));
     }
     let txt = std::str::from_utf8(&raw)
-        .map_err(|_| Error::InvalidArgument("storage configuration must be UTF-8"))?;
+        .map_err(|e| Error::invalid_input("storage configuration must be UTF-8", e))?;
     let cfg: LocalDevicesConfig = toml::from_str(txt)
-        .map_err(|_| Error::InvalidArgument("invalid storage TOML configuration"))?;
+        .map_err(|e| Error::invalid_input("invalid storage TOML configuration", e))?;
     if cfg.devices.is_empty() {
         return Err(Error::InvalidArgument(
             "storage configuration has no devices",

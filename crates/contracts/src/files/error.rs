@@ -96,6 +96,9 @@ impl From<Error> for FilesError {
             Error::InvalidArgument(message) => Self::Invalid {
                 message: message.into(),
             },
+            Error::InvalidInput(message) => Self::Invalid {
+                message: message.into_string(),
+            },
             Error::NotFound => Self::NotFound,
             Error::Conflict(message) => Self::Conflict { message },
             Error::ResourceExhausted(message) => Self::Resource { message },

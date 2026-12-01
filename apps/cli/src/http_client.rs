@@ -47,7 +47,7 @@ pub fn parse_http_url(url: &str) -> Result<ParsedHttpUrl> {
         let after = &authority[close + 1..];
         let port = if let Some(p) = after.strip_prefix(':') {
             p.parse::<u16>()
-                .map_err(|_| Error::InvalidArgument("invalid port in URL"))?
+                .map_err(|e| Error::invalid_input("invalid port in URL", e))?
         } else if after.is_empty() {
             80
         } else {
@@ -57,7 +57,7 @@ pub fn parse_http_url(url: &str) -> Result<ParsedHttpUrl> {
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         let port = p
             .parse::<u16>()
-            .map_err(|_| Error::InvalidArgument("invalid port in URL"))?;
+            .map_err(|e| Error::invalid_input("invalid port in URL", e))?;
         (h.to_owned(), port)
     } else {
         (authority.to_owned(), 80)

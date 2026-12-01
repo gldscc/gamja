@@ -171,5 +171,15 @@ mod tests {
         assert_eq!(err.status, 409);
         let err_val: serde_json::Value = http_json::parse_json_body(&err.body).unwrap();
         assert!(err_val["error"].as_str().unwrap().contains("dup"));
+
+        let bad = error_response(Error::invalid_input("invalid request", "line 2: bad field"));
+        assert_eq!(bad.status, 400);
+        let bad_val: serde_json::Value = http_json::parse_json_body(&bad.body).unwrap();
+        assert!(
+            bad_val["error"]
+                .as_str()
+                .unwrap()
+                .contains("line 2: bad field")
+        );
     }
 }

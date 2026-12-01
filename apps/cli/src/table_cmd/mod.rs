@@ -279,7 +279,7 @@ pub(super) fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(trimmed.len() / 2);
     for pair in trimmed.as_bytes().as_chunks::<2>().0 {
         let chunk_str = std::str::from_utf8(pair)
-            .map_err(|_| Error::InvalidArgument("invalid split key hex"))?;
+            .map_err(|e| Error::invalid_input("invalid split key hex", e))?;
         let byte = decode_hex::<1>(chunk_str, "invalid split key hex")?[0];
         out.push(byte);
     }

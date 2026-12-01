@@ -32,7 +32,7 @@ fn error(scope: &Scope, e: Error) -> FsError {
             scope.mark_conflict();
             FsError::Exists
         }
-        Error::InvalidArgument(_) => FsError::Forbidden,
+        Error::InvalidArgument(_) | Error::InvalidInput(_) => FsError::Forbidden,
         Error::ResourceExhausted(_) => FsError::InsufficientStorage,
         _ => FsError::GeneralFailure,
     }

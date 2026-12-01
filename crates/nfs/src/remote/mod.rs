@@ -49,7 +49,7 @@ pub(super) fn map_model_error(error: model::Error) -> NfsError {
         model::Error::Conflict(_) => DELAY,
         model::Error::ResourceExhausted(_) => RESOURCE,
         model::Error::Unauthorized => ACCESS,
-        model::Error::InvalidArgument(_) => INVAL,
+        model::Error::InvalidArgument(_) | model::Error::InvalidInput(_) => INVAL,
         _ => IO,
     })
 }

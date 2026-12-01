@@ -56,7 +56,7 @@ const fn default_skew() -> u64 {
 impl SamlConfig {
     pub fn validate(&self, allow_http: bool) -> Result<()> {
         let sso = url::Url::parse(&self.sso_url)
-            .map_err(|_| Error::InvalidArgument("invalid SAML sso_url"))?;
+            .map_err(|e| Error::invalid_input("invalid SAML sso_url", e))?;
         if self.entity_id.is_empty()
             || self.entity_id.len() > 2048
             || self.sso_url.len() > 2048
