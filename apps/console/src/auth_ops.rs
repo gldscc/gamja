@@ -20,7 +20,7 @@ use contracts::{
         ScimRotateTokenResp, WorkloadOidcIssuerConfig,
     },
 };
-use model::{Error, Result};
+use model::{Error, Result, cache::ShardedClockCache};
 use std::{
     fmt::Write as _,
     future::Future,
@@ -180,10 +180,57 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AuthSecretKey {
+    OidcClientSecret,
+    ScimBearerToken,
+}
+
+/// Bounded read-concurrent cache for live external-auth secrets, backed by
+/// [`model::cache::ShardedClockCache`].
 struct AuthSecretCache {
-    oidc_secret: Option<Zeroizing<String>>,
-    scim_token: Option<Zeroizing<String>>,
+    cache: ShardedClockCache<AuthSecretKey, Zeroizing<String>>,
+}
+
+impl AuthSecretCache {
+    fn new(oidc_secret: Option<Zeroizing<String>>, scim_token: Option<Zeroizing<String>>) -> Self {
+        let this = Self {
+            cache: ShardedClockCache::new(2),
+        };
+        this.set_oidc_secret(oidc_secret);
+        this.set_scim_token(scim_token);
+        this
+    }
+
+    fn oidc_secret(&self) -> Option<Zeroizing<String>> {
+        self.cache.get(&AuthSecretKey::OidcClientSecret)
+    }
+
+    fn scim_token(&self) -> Option<Zeroizing<String>> {
+        self.cache.get(&AuthSecretKey::ScimBearerToken)
+    }
+
+    fn set_oidc_secret(&self, secret: Option<Zeroizing<String>>) {
+        match secret {
+            Some(val) => {
+                self.cache.insert(AuthSecretKey::OidcClientSecret, val);
+            }
+            None => {
+                self.cache.remove(&AuthSecretKey::OidcClientSecret);
+            }
+        }
+    }
+
+    fn set_scim_token(&self, token: Option<Zeroizing<String>>) {
+        match token {
+            Some(val) => {
+                self.cache.insert(AuthSecretKey::ScimBearerToken, val);
+            }
+            None => {
+                self.cache.remove(&AuthSecretKey::ScimBearerToken);
+            }
+        }
+    }
 }
 
 /// Admin-only Console service managing live OIDC / SAML 2.0 / SCIM 2.0 settings.
@@ -192,7 +239,7 @@ pub struct ConsoleAuthService {
     backend: Arc<dyn AuthConfigBackend>,
     public_origin: String,
     allow_insecure_loopback: bool,
-    secrets: Mutex<AuthSecretCache>,
+    secrets: AuthSecretCache,
 }
 
 impl ConsoleAuthService {
@@ -227,10 +274,7 @@ impl ConsoleAuthService {
             backend,
             public_origin,
             allow_insecure_loopback,
-            secrets: Mutex::new(AuthSecretCache {
-                oidc_secret,
-                scim_token,
-            }),
+            secrets: AuthSecretCache::new(oidc_secret, scim_token),
         }
     }
 
@@ -267,18 +311,10 @@ impl ConsoleAuthService {
             .filter(|s| !s.is_empty())
             .map(Zeroizing::new);
 
-        let (effective_secret, current_scim_token) = {
-            let guard = self
-                .secrets
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("auth secret cache lock poisoned".into()))?;
-            (
-                incoming_secret
-                    .clone()
-                    .or_else(|| guard.oidc_secret.clone()),
-                guard.scim_token.clone(),
-            )
-        };
+        let effective_secret = incoming_secret
+            .clone()
+            .or_else(|| self.secrets.oidc_secret());
+        let current_scim_token = self.secrets.scim_token();
 
         let oidc_cfg = if req.oidc.enabled {
             let mut o = OidcConfig::new(req.oidc.issuer_url.trim(), req.oidc.client_id.trim());
@@ -363,13 +399,7 @@ impl ConsoleAuthService {
             .await?;
 
         self.authority.reload_external_auth(next_state).await?;
-        {
-            let mut guard = self
-                .secrets
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("auth secret cache lock poisoned".into()))?;
-            guard.oidc_secret = effective_secret;
-        }
+        self.secrets.set_oidc_secret(effective_secret);
         self.apply_endpoints(&mut saved);
         Ok(saved)
     }
@@ -390,11 +420,7 @@ impl ConsoleAuthService {
         next.scim.static_bearer_token = Some(new_token.clone());
         self.authority.reload_external_auth(next).await?;
 
-        let mut guard = self
-            .secrets
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("auth secret cache lock poisoned".into()))?;
-        guard.scim_token = Some(new_token);
+        self.secrets.set_scim_token(Some(new_token));
         Ok(resp)
     }
 
@@ -529,5 +555,41 @@ mod tests {
                 && svc.get_config().await?.workload_oidc_issuers.is_empty()
         );
         Ok(())
+    }
+
+    #[test]
+    fn auth_secret_cache_stores_updates_and_clears_both_secrets_independently() {
+        let cache = AuthSecretCache::new(
+            Some(Zeroizing::new("oidc-1".into())),
+            Some(Zeroizing::new("scim-1".into())),
+        );
+        assert_eq!(
+            cache.oidc_secret().as_deref().map(String::as_str),
+            Some("oidc-1")
+        );
+        assert_eq!(
+            cache.scim_token().as_deref().map(String::as_str),
+            Some("scim-1")
+        );
+
+        cache.set_oidc_secret(Some(Zeroizing::new("oidc-2".into())));
+        assert_eq!(
+            cache.oidc_secret().as_deref().map(String::as_str),
+            Some("oidc-2")
+        );
+        assert_eq!(
+            cache.scim_token().as_deref().map(String::as_str),
+            Some("scim-1")
+        );
+
+        cache.set_oidc_secret(None);
+        assert!(cache.oidc_secret().is_none());
+        assert_eq!(
+            cache.scim_token().as_deref().map(String::as_str),
+            Some("scim-1")
+        );
+
+        cache.set_scim_token(None);
+        assert!(cache.scim_token().is_none());
     }
 }

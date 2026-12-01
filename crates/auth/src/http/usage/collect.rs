@@ -1,9 +1,6 @@
-//! Permission-filtered storage usage collection (provider filtering and fallback assembly).
+//! Permission-filtered storage usage collection over rollup-backed telemetry providers.
 
-use super::PAGE_LIMIT;
-use super::scan::{
-    MAX_REGISTRY_REPOS_SCANNED, scan_bucket_filtered, scan_registry_repo, scan_share_filtered,
-};
+use super::scan::{scan_bucket_filtered, scan_share_filtered};
 use crate::{
     identity::Identity,
     user::{
@@ -32,14 +29,34 @@ pub(super) struct UsageCollectContext<'a> {
     pub(super) scope: &'a UsageScope,
 }
 
+/// Returns an explicit degraded empty report when no rollup-backed usage provider is wired.
+/// Missing measurements stay `None` rather than fabricating zeros or running unbounded O(N) scans.
+pub(super) fn unavailable_usage_report(captured_at_ms: u64) -> StorageUsageReport {
+    StorageUsageReport {
+        summary: StorageUsageSummary {
+            total_logical_bytes: None,
+            total_stored_bytes: None,
+            total_items: None,
+            bucket_logical_bytes: None,
+            share_logical_bytes: None,
+            registry_logical_bytes: None,
+            bucket_count: 0,
+            share_count: 0,
+            registry_count: 0,
+            truncated: true,
+            captured_at_ms,
+        },
+        spaces: Vec::new(),
+    }
+}
+
 pub(super) fn collect_usage_report(ctx: UsageCollectContext<'_>) -> Result<StorageUsageReport> {
     let captured_at_ms = unix_now_ms();
-    let (mut filtered, mut list_truncated) = if let Some(provider) = ctx.usage_provider {
-        filter_provider_spaces(provider, &ctx)?
-    } else {
-        // Fallback path already filters spaces and scans entries per caller permissions.
-        collect_fallback_spaces(&ctx)
+    let Some(provider) = ctx.usage_provider else {
+        return Ok(unavailable_usage_report(captured_at_ms));
     };
+
+    let (mut filtered, mut list_truncated) = filter_provider_spaces(provider, &ctx)?;
 
     sort_spaces(&mut filtered);
     if filtered.len() > MAX_USAGE_SPACES {
@@ -182,142 +199,6 @@ fn non_empty_name_or_id(space: &StorageSpaceUsage) -> &str {
     }
 }
 
-fn collect_fallback_spaces(ctx: &UsageCollectContext<'_>) -> (Vec<StorageSpaceUsage>, bool) {
-    let mut spaces = Vec::new();
-    let mut list_truncated = false;
-
-    if let Some(catalog) = ctx.user_catalog {
-        list_truncated |= collect_fallback_buckets(catalog, ctx, &mut spaces);
-    }
-    if let Some(files) = ctx.user_files {
-        list_truncated |= collect_fallback_shares(files, ctx, &mut spaces);
-    }
-    if ctx.can_catalog_registry
-        && let Some(registry) = ctx.user_registry
-    {
-        list_truncated |= collect_fallback_registries(registry, ctx, &mut spaces);
-    }
-
-    (spaces, list_truncated)
-}
-
-fn collect_fallback_buckets(
-    catalog: &dyn UserCatalog,
-    ctx: &UsageCollectContext<'_>,
-    spaces: &mut Vec<StorageSpaceUsage>,
-) -> bool {
-    let mut authorized_buckets = 0usize;
-    for bucket in catalog.buckets() {
-        if !ctx
-            .access
-            .allows("s3:ListBucket", &format!("arn:aws:s3:::{bucket}"))
-        {
-            continue;
-        }
-        if authorized_buckets >= MAX_USAGE_SPACES {
-            return true;
-        }
-        authorized_buckets += 1;
-        let (logical_bytes, item_count, truncated, updated_at_ms) =
-            scan_bucket_filtered(catalog, ctx.access, &bucket);
-        spaces.push(StorageSpaceUsage {
-            kind: StorageSpaceKind::Bucket,
-            id: bucket.clone(),
-            name: bucket.clone(),
-            dataset: None,
-            logical_bytes,
-            stored_bytes: None,
-            item_count,
-            truncated,
-            read_only: ctx.bucket_read_only.get(&bucket).copied().unwrap_or(true),
-            owner: None,
-            updated_at_ms,
-        });
-    }
-    false
-}
-
-fn collect_fallback_shares(
-    files: &dyn UserStorage,
-    ctx: &UsageCollectContext<'_>,
-    spaces: &mut Vec<StorageSpaceUsage>,
-) -> bool {
-    let mut authorized_shares = 0usize;
-    for share in files.shares() {
-        if !ctx.access.resource("shares", "get", &share.id) {
-            continue;
-        }
-        if authorized_shares >= MAX_USAGE_SPACES {
-            return true;
-        }
-        authorized_shares += 1;
-        let (logical_bytes, item_count, truncated, updated_at_ms) =
-            scan_share_filtered(files, ctx.access, &share.id);
-        spaces.push(StorageSpaceUsage {
-            kind: StorageSpaceKind::Share,
-            id: share.id.clone(),
-            name: share.name,
-            dataset: None,
-            logical_bytes,
-            stored_bytes: None,
-            item_count,
-            truncated,
-            read_only: share.read_only
-                || ctx.share_read_only.get(&share.id).copied().unwrap_or(true),
-            owner: None,
-            updated_at_ms,
-        });
-    }
-    false
-}
-
-fn collect_fallback_registries(
-    registry: &dyn UserRegistry,
-    ctx: &UsageCollectContext<'_>,
-    spaces: &mut Vec<StorageSpaceUsage>,
-) -> bool {
-    let mut after: Option<String> = None;
-    let mut scanned_raw = 0usize;
-    let mut authorized_repos = 0usize;
-    loop {
-        let Ok(page) = registry.repositories("", after.as_deref(), PAGE_LIMIT) else {
-            return true;
-        };
-        for (idx, repo) in page.items.iter().enumerate() {
-            scanned_raw += 1;
-            let (can_pull, can_write) =
-                registry_repo_access(Some(registry), ctx.access, ctx.identity, repo);
-            if can_pull {
-                if authorized_repos >= MAX_USAGE_SPACES {
-                    return true;
-                }
-                authorized_repos += 1;
-                let (logical_bytes, item_count, truncated) = scan_registry_repo(registry, repo);
-                spaces.push(StorageSpaceUsage {
-                    kind: StorageSpaceKind::Registry,
-                    id: repo.clone(),
-                    name: repo.clone(),
-                    dataset: None,
-                    logical_bytes,
-                    stored_bytes: None,
-                    item_count,
-                    truncated,
-                    read_only: !can_write,
-                    owner: None,
-                    updated_at_ms: None,
-                });
-            }
-            if scanned_raw >= MAX_REGISTRY_REPOS_SCANNED {
-                return idx + 1 < page.items.len() || page.next_cursor.is_some();
-            }
-        }
-        match page.next_cursor {
-            Some(cursor) if !page.items.is_empty() => after = Some(cursor),
-            _ => return false,
-        }
-    }
-}
-
 fn all_registry_grants() -> Grants {
     Grants {
         any_access: true,
@@ -375,5 +256,141 @@ fn registry_repo_access(
         (can_pull, can_write)
     } else {
         (access.is_admin, access.is_admin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PanicCatalog(AtomicUsize);
+    impl UserCatalog for PanicCatalog {
+        fn buckets(&self) -> Vec<String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            vec!["should-not-be-scanned".into()]
+        }
+        fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<crate::user::Page> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::user::Page {
+                objects: Vec::new(),
+                next_cursor: None,
+            })
+        }
+    }
+
+    struct StaticProvider(Vec<StorageSpaceUsage>);
+    impl StorageUsageProvider for StaticProvider {
+        fn collect_usage(&self, _: &UsageScope) -> Result<StorageUsageReport> {
+            Ok(StorageUsageReport {
+                summary: StorageUsageSummary::from_spaces(&self.0, false, 1_700_000_000_000),
+                spaces: self.0.clone(),
+            })
+        }
+    }
+
+    fn space(kind: StorageSpaceKind, id: &str, bytes: u64, items: u64) -> StorageSpaceUsage {
+        StorageSpaceUsage {
+            kind,
+            id: id.into(),
+            name: id.into(),
+            dataset: None,
+            logical_bytes: Some(bytes),
+            stored_bytes: None,
+            item_count: Some(items),
+            truncated: false,
+            read_only: false,
+            owner: None,
+            updated_at_ms: Some(1_700_000_000_000),
+        }
+    }
+
+    fn admin_access() -> Access {
+        Access {
+            is_admin: true,
+            principal: "local:admin".into(),
+            upload_owner: "local:admin".into(),
+            role: None,
+            policy: None,
+            rbac: None,
+            revision: None,
+        }
+    }
+
+    #[test]
+    fn missing_provider_returns_degraded_empty_report_without_scanning() {
+        let catalog = PanicCatalog(AtomicUsize::new(0));
+        let access = admin_access();
+        let empty = BTreeMap::new();
+        let scope = UsageScope::all();
+        let report = collect_usage_report(UsageCollectContext {
+            usage_provider: None,
+            user_catalog: Some(&catalog),
+            user_files: None,
+            user_registry: None,
+            access: &access,
+            identity: None,
+            can_catalog_registry: true,
+            bucket_read_only: &empty,
+            share_read_only: &empty,
+            scope: &scope,
+        })
+        .unwrap();
+
+        assert_eq!(catalog.0.load(Ordering::Relaxed), 0);
+        assert!(report.spaces.is_empty());
+        assert!(report.summary.truncated);
+        assert_eq!(report.summary.total_logical_bytes, None);
+        assert_eq!(report.summary.total_stored_bytes, None);
+        assert_eq!(report.summary.total_items, None);
+        assert_eq!(report.summary.bucket_logical_bytes, None);
+        assert_eq!(report.summary.share_logical_bytes, None);
+        assert_eq!(report.summary.registry_logical_bytes, None);
+        assert_eq!(
+            (
+                report.summary.bucket_count,
+                report.summary.share_count,
+                report.summary.registry_count
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn provider_backed_telemetry_sorts_and_caps_spaces() {
+        let spaces: Vec<StorageSpaceUsage> = (0..(MAX_USAGE_SPACES + 4))
+            .map(|i| {
+                space(
+                    StorageSpaceKind::Bucket,
+                    &format!("b-{i:03}"),
+                    (i as u64 + 1) * 100,
+                    1,
+                )
+            })
+            .collect();
+        let provider = StaticProvider(spaces);
+        let access = admin_access();
+        let empty = BTreeMap::new();
+        let scope = UsageScope::all();
+        let report = collect_usage_report(UsageCollectContext {
+            usage_provider: Some(&provider),
+            user_catalog: None,
+            user_files: None,
+            user_registry: None,
+            access: &access,
+            identity: None,
+            can_catalog_registry: true,
+            bucket_read_only: &empty,
+            share_read_only: &empty,
+            scope: &scope,
+        })
+        .unwrap();
+
+        assert_eq!(report.spaces.len(), MAX_USAGE_SPACES);
+        assert!(report.summary.truncated);
+        assert_eq!(
+            report.spaces[0].id,
+            format!("b-{:03}", MAX_USAGE_SPACES + 3)
+        );
     }
 }
