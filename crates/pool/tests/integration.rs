@@ -12,6 +12,8 @@ mod clone_objects;
 mod decision_outbox;
 #[path = "integration/device_evacuation.rs"]
 mod device_evacuation;
+#[path = "integration/fault_matrix.rs"]
+mod fault_matrix;
 #[path = "integration/gc.rs"]
 mod gc;
 #[path = "integration/native_blob_concurrency.rs"]
