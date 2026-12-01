@@ -34,6 +34,8 @@ pub mod shield;
 pub use shield::types as security_shield;
 pub mod state;
 pub mod table;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod unified_view;
 pub mod uploads;
 pub mod usage;

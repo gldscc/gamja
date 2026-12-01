@@ -4,6 +4,7 @@
 //! `gamja-agent` (backed locally by `pool::Files`), `transport::FilesClient`,
 //! `crates/nfs`, `crates/webdav`, and `gamja-console`.
 
+mod delegate;
 mod error;
 mod types;
 
@@ -193,197 +194,19 @@ pub trait FilesPort: FilesMetaPort + FilesIoPort + FilesPropertyPort + FilesTree
 impl<T: FilesMetaPort + FilesIoPort + FilesPropertyPort + FilesTreePort + ?Sized> FilesPort for T {}
 
 impl<T: FilesMetaPort + ?Sized> FilesMetaPort for Arc<T> {
-    fn export_info(&self) -> FilesResult<FilesExportInfo> {
-        (**self).export_info()
-    }
-    fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-        (**self).getattr(inode)
-    }
-    fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64> {
-        (**self).lookup(directory, name)
-    }
-    fn parent(&self, inode: u64) -> FilesResult<u64> {
-        (**self).parent(inode)
-    }
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        (**self).readdir(directory, after_cookie, limit)
-    }
-    fn readdir_names(
-        &self,
-        directory: u64,
-        after_name: Option<&str>,
-        limit: usize,
-    ) -> FilesResult<DirPage> {
-        (**self).readdir_names(directory, after_name, limit)
-    }
-    fn create(
-        &self,
-        directory: u64,
-        name: &str,
-        kind: FileKind,
-        attributes: &FileSetAttributes,
-        exclusive_verifier: Option<[u8; 8]>,
-    ) -> FilesResult<u64> {
-        (**self).create(directory, name, kind, attributes, exclusive_verifier)
-    }
-    fn remove(&self, directory: u64, name: &str) -> FilesResult<()> {
-        (**self).remove(directory, name)
-    }
-    fn remove_checked(
-        &self,
-        directory: u64,
-        name: &str,
-        condition: EntryCondition,
-    ) -> FilesResult<()> {
-        (**self).remove_checked(directory, name, condition)
-    }
-    fn rename(
-        &self,
-        source_directory: u64,
-        source: &str,
-        target_directory: u64,
-        target: &str,
-    ) -> FilesResult<()> {
-        (**self).rename(source_directory, source, target_directory, target)
-    }
-    fn rename_checked(
-        &self,
-        source_directory: u64,
-        source: &str,
-        target_directory: u64,
-        target: &str,
-        source_condition: EntryCondition,
-        target_condition: EntryCondition,
-    ) -> FilesResult<()> {
-        (**self).rename_checked(
-            source_directory,
-            source,
-            target_directory,
-            target,
-            source_condition,
-            target_condition,
-        )
-    }
-    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
-        (**self).setattr(inode, attributes)
-    }
-    fn readlink(&self, inode: u64) -> FilesResult<String> {
-        (**self).readlink(inode)
-    }
-    fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
-        (**self).link(inode, directory, name)
-    }
-    fn open(&self, inode: u64) -> FilesResult<()> {
-        (**self).open(inode)
-    }
-    fn close(&self, inode: u64) -> FilesResult<()> {
-        (**self).close(inode)
-    }
+    crate::delegate_files_meta_port!(self => **self; all);
 }
 
 impl<T: FilesIoPort + ?Sized> FilesIoPort for Arc<T> {
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        (**self).commit(inode, offset, count)
-    }
-    fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
-        (**self).read(inode, offset, output)
-    }
-    fn read_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        output: &mut [u8],
-    ) -> FilesResult<usize> {
-        (**self).read_version(inode, generation, change, offset, output)
-    }
-    fn read_stream(
-        &self,
-        inode: u64,
-        version: Option<(u64, u64)>,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> FilesResult<u64> {
-        (**self).read_stream(inode, version, offset, length, output)
-    }
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
-        (**self).write(inode, offset, input)
-    }
-    fn write_checked(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        input: &[u8],
-    ) -> FilesResult<usize> {
-        (**self).write_checked(inode, generation, change, offset, input)
-    }
-    fn replace_file(
-        &self,
-        parent: u64,
-        name: &str,
-        condition: EntryCondition,
-        application_metadata: &[u8],
-        properties: Option<&[FileProperty]>,
-        input: &mut dyn Read,
-    ) -> FilesResult<FileAttributes> {
-        (**self).replace_file(
-            parent,
-            name,
-            condition,
-            application_metadata,
-            properties,
-            input,
-        )
-    }
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        (**self).write_group(ops)
-    }
-    fn write_group_slices(
-        &self,
-        ops: &[WriteSlice<'_>],
-    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        (**self).write_group_slices(ops)
-    }
+    crate::delegate_files_io_port!(self => **self; all);
 }
 
 impl<T: FilesPropertyPort + ?Sized> FilesPropertyPort for Arc<T> {
-    fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
-        (**self).properties_get(inode)
-    }
-    fn properties_patch(
-        &self,
-        parent: u64,
-        name: &str,
-        condition: EntryCondition,
-        changes: &[PropertyChange],
-    ) -> FilesResult<FileAttributes> {
-        (**self).properties_patch(parent, name, condition, changes)
-    }
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        (**self).metadata_for_version(inode, generation, change)
-    }
+    crate::delegate_files_property_port!(self => **self; all);
 }
 
 impl<T: FilesTreePort + ?Sized> FilesTreePort for Arc<T> {
-    fn tree_epoch(&self) -> FilesResult<u64> {
-        (**self).tree_epoch()
-    }
-    fn tree_edit(
-        &self,
-        request: &TreeEditRequest,
-        cancel: &AtomicBool,
-    ) -> FilesResult<FileAttributes> {
-        (**self).tree_edit(request, cancel)
-    }
+    crate::delegate_files_tree_port!(self => **self; all);
 }
 
 #[cfg(test)]
