@@ -143,7 +143,7 @@ fn embedded_p256_ca_signs_valid_x509v3_certs_for_webpki_rustls_and_openssl() -> 
         kp.key_pem.as_bytes(),
     )?;
 
-    // Verify with OpenSSL CLI if installed (both macOS & m1pro-ci Linux have openssl).
+    // Verify with OpenSSL CLI if installed (both macOS & Ubuntu Linux CI runners have openssl).
     if Command::new("openssl").arg("version").output().is_ok() {
         let dir = tempfile::tempdir()?;
         let ca_path = dir.path().join("ca.crt");

@@ -1,6 +1,6 @@
 # Validation and Test Tiers
 
-Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clippy, Helm/Compose deployment checks, browser UI contracts, deterministic chaos scenarios, and multi-process durability suites via `.mise.toml`, `dev/checks/`, `dev/nextest.toml`, and `.github/ci/run.sh`.
+Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clippy, Helm/Compose deployment checks, Console Web Vitest/typecheck gates, deterministic chaos scenarios, and multi-process durability suites via `.mise.toml`, `dev/checks/`, `dev/nextest.toml`, and [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
 ## 1. Check and Test Matrix
 
@@ -20,13 +20,13 @@ Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clip
 
 `dev/checks/run.sh` routes `build`, `test`, and `check` across `affected` (default), `changed`, `web` (the React Console frontend in `crates/dashboard/web`), any MSA alias (`controller`, `agent`, `console`, `autopilot`, `gw-s3`, `gw-table`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`), or any workspace crate (`volume`, `pool`, `vector`, `table`, etc.). See [`dev/checks/README.md`](../dev/checks/README.md).
 
-## 2. CI Execution (`m1pro-ci`)
+## 2. CI Execution (`ubuntu-24.04`)
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on the self-hosted `m1pro-ci` runner (`macOS` host running a Colima Linux ARM64 Docker daemon) via [`.github/ci/run.sh`](../.github/ci/run.sh):
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on GitHub-hosted `ubuntu-24.04` cloud runners using `dev/checks/` and `dev/nextest.toml`:
 
-1. Every run mounts a fresh Docker volume at `/tmp` so tests execute on real Linux `ext4` (enabling `O_DIRECT`, `statx(DIOALIGN)`, and `io_uring`, avoiding `overlayfs`/`virtiofs` quirks).
-2. On PRs and `main` pushes, the `ci` job executes `check:fmt` → `console-web` (`npm ci`, `typecheck`, `build`, `test`) → `check:lint` → `build bins` + `test:fast` → `test:durability` → `check:deploy`.
-3. On the nightly schedule (`0 18 * * *` UTC), `heavy-nightly` executes `test:heavy` followed by `test:durability` with `GAMJA_TEST_FAST_SYNC=0`.
+1. Ephemeral `TMPDIR` workspaces under `$RUNNER_TEMP` on the Linux `ubuntu-24.04` runner filesystem back `fast`, `durability`, and `heavy` nextest runs.
+2. On PRs and `main` pushes, four jobs run: `fmt` (`cargo fmt --all --check`), `web` (`npm ci`, `typecheck`, `build`, `test` in `crates/dashboard/web`), `lint` (`dev/checks/dag.sh` + workspace `cargo clippy --locked --workspace --all-targets -- -D warnings`), and `test-and-deploy` (`bash dev/checks/run.sh build bins`, `--profile fast`, real-sync `--profile durability`, and `python3 dev/checks/deploy.py`).
+3. On the nightly schedule (`0 18 * * *` UTC) or manual `workflow_dispatch`, `heavy-nightly` executes `--profile heavy --run-ignored only` followed by `--profile durability` with `GAMJA_TEST_FAST_SYNC=0`.
 
 ## 3. Chaos Scenarios (`dev/chaos`)
 
@@ -60,5 +60,5 @@ On `aarch64` release builds (`seed=1`, `queries=100`, Recall@10 = `1.0`), PR #37
 ## 5. Explicit Validation Boundaries
 
 - **`GAMJA_TEST_FAST_SYNC=1` vs production**: Fast-sync skips OS `fsync`/`fdatasync` calls solely during `test:fast`, `test:e2e`, and `--quick` loops. `crates/volume/src/device/direct_io/mod.rs` forbids compiling `test-fast-sync` into release builds at compile time, and `test:durability` / `test:heavy` always run with `GAMJA_TEST_FAST_SYNC=0`.
-- **Simulated / VM vs bare-metal hardware**: `m1pro-ci` tests real Linux syscalls inside a single-host Linux ARM64 VM on ext4, and `dev/chaos --quick` runs local-process simulation. Multi-node bare-metal NVMe power-loss pull tests, multi-rack switch partitions, and external IR corpora (BEIR / MS MARCO / BigANN) are not covered by automated CI and require dedicated hardware qualification.
+- **Simulated / VM vs bare-metal hardware**: GitHub-hosted `ubuntu-24.04` cloud runners exercise single-host Linux syscalls in ephemeral cloud VMs, and `dev/chaos --quick` runs local-process simulation. Multi-node bare-metal NVMe power-loss pull tests, multi-rack switch partitions, and external IR corpora (BEIR / MS MARCO / BigANN) are not covered by automated CI and require dedicated hardware qualification.
 - **Process RSS vs `volume::Budget`**: Store memory limits (`32 MiB` default) meter requested Store allocations and S3-FIFO cache pages; total container/process RSS also includes TLS state, network buffers, allocator fragmentation, and OS page cache.

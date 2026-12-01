@@ -13,7 +13,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}-${{ inputs.tag || 'default' }}
@@ -30,7 +29,7 @@ jobs:
       is_latest: ${{ steps.resolve.outputs.is_latest }}
       owner: ${{ steps.resolve.outputs.owner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve and validate release version
         id: resolve
@@ -74,6 +73,9 @@ jobs:
     needs: [prepare]
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -102,13 +104,13 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
           df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -116,7 +118,7 @@ jobs:
 
       - name: Build and push ${{ matrix.component }} (${{ matrix.platform.docker_platform }})
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/${{ matrix.component }}/Dockerfile
@@ -143,7 +145,7 @@ jobs:
           printf '%s\n' "${digest}" > "${RUNNER_TEMP}/digests/${{ matrix.component }}-${{ matrix.platform.arch }}.digest"
 
       - name: Upload digest artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: digest-${{ matrix.component }}-${{ matrix.platform.arch }}
           path: ${{ runner.temp }}/digests/${{ matrix.component }}-${{ matrix.platform.arch }}.digest
@@ -155,19 +157,22 @@ jobs:
     needs: [prepare, build-images]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download per-architecture digest artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: digest-*
           path: ${{ runner.temp }}/digests
@@ -219,13 +224,20 @@ jobs:
     needs: [prepare, merge-manifests]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Helm v4.3.1
         run: |
-          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" \
-            | sudo tar -xz --strip-components=1 -C /usr/local/bin linux-amd64/helm
+          set -euo pipefail
+          helm_tar="${RUNNER_TEMP}/helm-v4.3.1-linux-amd64.tar.gz"
+          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" -o "${helm_tar}"
+          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  ${helm_tar}" | sha256sum -c -
+          sudo tar -xzf "${helm_tar}" --strip-components=1 -C /usr/local/bin linux-amd64/helm
+          rm -f "${helm_tar}"
           sudo chmod 0755 /usr/local/bin/helm
           helm version
 
