@@ -147,31 +147,25 @@ mod tests {
     };
 
     struct Input(Arc<Mutex<Vec<u8>>>);
-
     impl PreparingPut for Input {
-        fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-            self.0.lock().unwrap().extend(bytes);
+        fn feed(&mut self, b: &[u8]) -> Result<()> {
+            self.0.lock().unwrap().extend(b);
             Ok(())
         }
-
         fn publish<'a>(
             self: Box<Self>,
             _: VerifiedPut,
             _: &'a dyn PutWorker,
         ) -> PutFuture<'a, ObjectInfo> {
-            Box::pin(async {
-                Err(Error::InvalidArgument(
-                    "test preparation is never published",
-                ))
-            })
+            Box::pin(async { Err(Error::InvalidArgument("never published")) })
         }
     }
 
     #[tokio::test]
     async fn preparation_preserves_order_on_inline_fallback_and_releases_charge_on_cancel()
     -> S3Result<()> {
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let mut p = Preparation::new(Box::new(Input(received.clone())), Some(Box::new(())), false);
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut p = Preparation::new(Box::new(Input(got.clone())), Some(Box::new(())), false);
         p.feed(&Bytes::from_static(b"first")).await?;
         assert_eq!(
             p.task.as_ref().unwrap().sender.as_ref().unwrap().capacity(),
@@ -183,9 +177,11 @@ mod tests {
         p.feed(&large).await?;
         assert!(p.finish().await?.2);
         {
-            let data = received.lock().unwrap();
-            assert_eq!(&data[..11], b"firstsecond");
-            assert_eq!(&data[11..], large.as_ref());
+            let data = got.lock().unwrap();
+            assert_eq!(
+                (&data[..11], &data[11..]),
+                (b"firstsecond".as_slice(), large.as_ref())
+            );
         }
 
         struct Charge(Arc<AtomicBool>);
@@ -196,7 +192,7 @@ mod tests {
         }
         let released = Arc::new(AtomicBool::new(false));
         let mut p = Preparation::new(
-            Box::new(Input(Arc::new(Mutex::new(Vec::new())))),
+            Box::new(Input(Arc::default())),
             Some(Box::new(Charge(released.clone()))),
             false,
         );

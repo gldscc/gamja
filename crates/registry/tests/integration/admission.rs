@@ -1,71 +1,69 @@
-use crate::support::{self, Running, begin, client};
+use crate::support::*;
 use std::{path::Path, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn patch_prefix(
-    address: std::net::SocketAddr,
-    location: &str,
+    addr: std::net::SocketAddr,
+    loc: &str,
     full: &[u8],
-    prefix: usize,
+    n: usize,
 ) -> tokio::net::TcpStream {
-    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-    let request = format!(
-        "PATCH {} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer writer\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        client::path(location),
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "PATCH {} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer writer\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        path(loc),
         full.len()
     );
-    socket.write_all(request.as_bytes()).await.unwrap();
-    socket.write_all(&full[..prefix]).await.unwrap();
-    socket
+    sock.write_all(req.as_bytes()).await.unwrap();
+    sock.write_all(&full[..n]).await.unwrap();
+    sock
 }
-fn spools(path: &Path) -> Vec<std::fs::Metadata> {
-    std::fs::read_dir(path.join("temporary"))
+
+fn spools(p: &Path) -> Vec<std::fs::Metadata> {
+    std::fs::read_dir(p.join("temporary"))
         .unwrap()
-        .map(|entry| entry.unwrap().metadata().unwrap())
-        .filter(|meta| meta.is_file())
+        .map(|e| e.unwrap().metadata().unwrap())
+        .filter(|m| m.is_file())
         .collect()
 }
-async fn wait_spool(path: &Path) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    while !spools(path).iter().any(|meta| meta.len() == 1) {
-        assert!(tokio::time::Instant::now() < deadline);
+
+async fn wait_spool(p: &Path) {
+    let dl = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !spools(p).iter().any(|m| m.len() == 1) {
+        assert!(tokio::time::Instant::now() < dl);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fifo_admission_abandoned_cleanup_and_graceful_drain_survive_reopen() {
-    let directory = tempfile::tempdir().unwrap();
-    let pool = support::pool(&directory.path().join("pool"));
-    let spool = directory.path().join("spool");
-    let server = Running::configured(&pool, &spool, |config| {
-        config.max_active_requests = 1;
-        config.max_connections = 3;
-        config.request_timeout = Duration::from_secs(2);
+    let dir = tempfile::tempdir().unwrap();
+    let (p, spool) = (pool(&dir.path().join("pool")), dir.path().join("spool"));
+    let srv = Running::configured(&p, &spool, |c| {
+        (c.max_active_requests, c.max_connections, c.request_timeout) =
+            (1, 3, Duration::from_secs(2));
     })
     .await;
-    let first_location = begin(server.address, "test/first", "writer").await;
-    let second_location = begin(server.address, "test/second", "writer").await;
-    let drain_location = begin(server.address, "test/drain", "writer").await;
-
-    // 1. Contended requests queue in FIFO without premature spooling; abandoned partial & queued uploads release admission and spools.
-    let first = patch_prefix(server.address, &first_location, b"ab", 1).await;
-    wait_spool(&spool).await;
-    let abandoned = patch_prefix(server.address, &drain_location, b"xy", 1).await;
-    drop(abandoned);
-    let mut queued = patch_prefix(server.address, &second_location, b"cd", 2).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(
-        spools(&spool).len(),
-        1,
-        "queued request read its body before admission"
+    for _ in 0..3 {
+        drop(tokio::net::TcpStream::connect(srv.address).await.unwrap());
+    }
+    let (l1, l2, ld) = (
+        srv.begin("test/first").await,
+        srv.begin("test/second").await,
+        srv.begin("test/drain").await,
     );
-    let mut byte = [0; 1];
+
+    // 1. FIFO queue without premature spooling; abandoned uploads release admission & spools.
+    let first = patch_prefix(srv.address, &l1, b"ab", 1).await;
+    wait_spool(&spool).await;
+    drop(patch_prefix(srv.address, &ld, b"xy", 1).await);
+    let mut queued = patch_prefix(srv.address, &l2, b"cd", 2).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(spools(&spool).len(), 1);
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), queued.read(&mut byte))
+        tokio::time::timeout(Duration::from_millis(20), queued.read(&mut [0; 1]))
             .await
-            .is_err(),
-        "contended request was rejected immediately"
+            .is_err()
     );
     drop(first);
     let mut reply = Vec::new();
@@ -73,34 +71,21 @@ async fn fifo_admission_abandoned_cleanup_and_graceful_drain_survive_reopen() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        reply.starts_with(b"HTTP/1.1 202"),
-        "{}",
-        String::from_utf8_lossy(&reply)
-    );
-    for (loc, range) in [(&second_location, "0-1"), (&first_location, "0-0")] {
-        let status = client::call(
-            server.address,
-            "GET",
-            &client::path(loc),
-            &[],
-            &[],
-            Some("writer"),
-        )
-        .await;
-        assert_eq!(status.status, 204);
-        assert_eq!(status.headers["range"], range);
+    assert!(reply.starts_with(b"HTTP/1.1 202"));
+    for (loc, rng) in [(&l2, "0-1"), (&l1, "0-0")] {
+        let st = srv.req("GET", &path(loc), &[], &[], Some("writer")).await;
+        assert_eq!((st.status, st.hdr("range")), (204, rng));
     }
     assert!(spools(&spool).is_empty());
 
-    // 2. Graceful drain finishes an admitted body despite an idle socket and persists across reopen.
-    let address = server.address;
-    let mut active = patch_prefix(address, &drain_location, b"ab", 1).await;
+    // 2. Graceful drain finishes admitted body despite idle socket and persists across reopen.
+    let addr = srv.address;
+    let mut active = patch_prefix(addr, &ld, b"ab", 1).await;
     wait_spool(&spool).await;
-    let idle = tokio::net::TcpStream::connect(address).await.unwrap();
-    let stopped = tokio::spawn(server.stop());
+    let idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let stopped = tokio::spawn(srv.stop());
     tokio::time::sleep(Duration::from_millis(15)).await;
-    assert!(!stopped.is_finished(), "drain canceled an admitted body");
+    assert!(!stopped.is_finished());
     active.write_all(b"b").await.unwrap();
     let mut reply = Vec::new();
     active.read_to_end(&mut reply).await.unwrap();
@@ -110,17 +95,11 @@ async fn fifo_admission_abandoned_cleanup_and_graceful_drain_survive_reopen() {
         .unwrap()
         .unwrap();
     drop(idle);
-    let reopened = Running::start(&pool, &spool).await;
-    let status = client::call(
-        reopened.address,
-        "GET",
-        &client::path(&drain_location),
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(status.status, 204);
-    assert_eq!(status.headers["range"], "0-1");
+
+    let reopened = Running::start(&p, &spool).await;
+    let st = reopened
+        .req("GET", &path(&ld), &[], &[], Some("writer"))
+        .await;
+    assert_eq!((st.status, st.hdr("range")), (204, "0-1"));
     reopened.stop().await;
 }

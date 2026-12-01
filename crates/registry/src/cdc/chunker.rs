@@ -102,39 +102,28 @@ mod tests {
 
     #[test]
     fn fastcdc_boundaries_resynchronize_after_prefix_edit() {
-        let mut base = vec![0u8; 512 * 1024];
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for byte in &mut base {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            *byte = seed as u8;
-        }
-
-        let mut modified = Vec::with_capacity(base.len() + 4096);
-        modified.extend_from_slice(&[0x5A; 4096]);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let base: Vec<u8> = (0..512 * 1024)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as u8
+            })
+            .collect();
+        let mut modified = vec![0x5Au8; 4096];
         modified.extend_from_slice(&base);
-
-        let chunk_hashes = |data: &[u8]| -> Vec<[u8; 32]> {
+        let hashes = |data: &[u8]| -> Vec<[u8; 32]> {
             let mut out = Vec::new();
-            let mut cursor = std::io::Cursor::new(data);
-            stream_chunks(&mut cursor, |chunk| {
-                let d: [u8; 32] = Sha256::digest(chunk).into();
-                out.push(d);
+            stream_chunks(&mut std::io::Cursor::new(data), |c| {
+                out.push(Sha256::digest(c).into());
                 Ok(())
             })
             .unwrap();
             out
         };
-
-        let h_base = chunk_hashes(&base);
-        let h_mod = chunk_hashes(&modified);
-        let shared = h_mod.iter().filter(|h| h_base.contains(h)).count();
-        assert!(
-            shared >= h_base.len().saturating_sub(2),
-            "expected FastCDC resynchronization to share most chunks: base={} mod={} shared={shared}",
-            h_base.len(),
-            h_mod.len()
-        );
+        let (hb, hm) = (hashes(&base), hashes(&modified));
+        let shared = hm.iter().filter(|h| hb.contains(h)).count();
+        assert!(shared >= hb.len().saturating_sub(2));
     }
 }

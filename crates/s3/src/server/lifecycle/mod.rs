@@ -81,8 +81,12 @@ mod tests {
     use model::*;
     use std::{
         io::{Read, Write},
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
     };
+
     struct Empty;
     impl contracts::ObjectService for Empty {
         fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
@@ -117,45 +121,46 @@ mod tests {
             Err(Error::NotFound)
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn canceled_requests_keep_worker_lease_until_real_work_finishes() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct BytesLease(Arc<AtomicBool>);
-        impl Drop for BytesLease {
+        struct Lease(Arc<AtomicBool>);
+        impl Drop for Lease {
             fn drop(&mut self) {
                 self.0.store(false, Ordering::Release);
             }
         }
-
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::Config::new(dir.path().to_owned());
-        config.buckets.insert("test-bucket".into(), DatasetId(1));
-        config.credentials.push(crate::Credential {
+        let mut cfg = crate::Config::new(dir.path().to_owned());
+        cfg.buckets.insert("test-bucket".into(), DatasetId(1));
+        cfg.credentials.push(crate::Credential {
             access_key: "key".into(),
             secret_key: "secret".into(),
             buckets: vec!["test-bucket".into()],
             read: true,
             write: true,
         });
-        config.storage_workers = 1;
-        config.read_workers = 3;
-        let gateway = Gateway::new(Arc::new(Empty), config).unwrap();
-        assert_eq!(gateway.state.workers.available_permits(), 1);
-        assert_eq!(gateway.state.read_workers.available_permits(), 3);
-        let worker = gateway.clone();
+        (cfg.storage_workers, cfg.read_workers) = (1, 3);
+        let gw = Gateway::new(Arc::new(Empty), cfg).unwrap();
+        assert!(
+            gw.state.workers.available_permits() == 1
+                && gw.state.read_workers.available_permits() == 3
+        );
+
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let reserved = Arc::new(AtomicBool::new(true));
         let plan = contracts::puts::BufferedPut::new(
             Arc::new(Empty),
             DatasetId(1),
-            "prepared".into(),
+            "p".into(),
             3,
-            Box::new(BytesLease(reserved.clone())),
+            Box::new(Lease(reserved.clone())),
         );
-        let request = tokio::spawn(async move {
-            worker
-                .blocking(move || {
+        let req = tokio::spawn({
+            let w = gw.clone();
+            async move {
+                w.blocking(move || {
                     let _ = started.send(());
                     blocked.recv().unwrap();
                     assert!(matches!(
@@ -165,18 +170,21 @@ mod tests {
                     Ok(())
                 })
                 .await
+            }
         });
         ready.await.unwrap();
-        request.abort();
+        req.abort();
         assert!(reserved.load(Ordering::Acquire));
         assert!(matches!(
-            gateway.quiesce(Duration::from_millis(10)).await,
+            gw.quiesce(Duration::from_millis(10)).await,
             Err(Error::ResourceExhausted(_))
         ));
         release.send(()).unwrap();
-        gateway.quiesce(Duration::from_secs(2)).await.unwrap();
-        assert!(!reserved.load(Ordering::Acquire));
-        assert!(gateway.blocking(|| Ok(())).await.is_err());
-        assert!(gateway.acquire_worker(true).await.is_err());
+        gw.quiesce(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            !reserved.load(Ordering::Acquire)
+                && gw.blocking(|| Ok(())).await.is_err()
+                && gw.acquire_worker(true).await.is_err()
+        );
     }
 }

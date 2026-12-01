@@ -309,61 +309,58 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn deadlines_preserve_watchdogs_flush_permits_close_and_retirement() {
-        let deadlines = Deadlines::new(Duration::from_secs(1));
-        let first = deadlines.begin(None);
-        let second = deadlines.begin(None);
-        assert_eq!(*deadlines.changed.borrow(), Some(first.at));
+        let d = Deadlines::new(Duration::from_secs(1));
+        let (first, second) = (d.begin(None), d.begin(None));
+        assert_eq!(*d.changed.borrow(), Some(first.at));
         first.ended.store(true, Ordering::Release);
-        deadlines.flushed();
-        assert_eq!(*deadlines.changed.borrow(), Some(second.at));
-        let _third = deadlines.begin(None);
-        let _excess = deadlines.begin(None);
-        assert_eq!(deadlines.state.lock().unwrap().tokens.len(), 2);
-        tokio::time::timeout(Duration::from_millis(50), deadlines.expired())
+        d.flushed();
+        assert_eq!(*d.changed.borrow(), Some(second.at));
+        let (_t3, _t4) = (d.begin(None), d.begin(None));
+        assert_eq!(d.state.lock().unwrap().tokens.len(), 2);
+        tokio::time::timeout(Duration::from_millis(50), d.expired())
             .await
             .unwrap();
 
-        let deadlines = Deadlines::new(Duration::from_secs(1));
-        deadlines.retire();
+        let d = Deadlines::new(Duration::from_secs(1));
+        d.retire();
         assert!(
-            tokio::time::timeout(Duration::from_millis(5), deadlines.retired())
+            tokio::time::timeout(Duration::from_millis(5), d.retired())
                 .await
                 .is_err()
         );
-        let guard = deadlines.connection_guard();
+        let guard = d.connection_guard();
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let token = deadlines.begin(None);
-        deadlines.flushed();
+        let tok = d.begin(None);
+        d.flushed();
         assert!(
-            tokio::time::timeout(Duration::from_millis(5), deadlines.retired())
+            tokio::time::timeout(Duration::from_millis(5), d.retired())
                 .await
                 .is_err()
         );
         let body = ResponseBody::new(
             Body::empty(),
-            token,
+            tok,
             Some(slots.clone().acquire_owned().await.unwrap()),
             None,
         );
         assert!(body.is_end_stream());
         drop(body);
         assert_eq!(slots.available_permits(), 0);
-        deadlines.flushed();
+        d.flushed();
         assert_eq!(slots.available_permits(), 1);
-        tokio::time::timeout(Duration::from_millis(50), deadlines.retired())
+        tokio::time::timeout(Duration::from_millis(50), d.retired())
             .await
             .unwrap();
 
-        let token = deadlines.begin(None);
         let body = ResponseBody::new(
             Body::from("pending".to_owned()),
-            token,
+            d.begin(None),
             Some(slots.clone().acquire_owned().await.unwrap()),
             None,
         );
         drop(guard);
         assert_eq!(slots.available_permits(), 1);
         drop(body);
-        assert!(deadlines.is_closed());
+        assert!(d.is_closed());
     }
 }

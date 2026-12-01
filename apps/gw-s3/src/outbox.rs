@@ -480,79 +480,73 @@ mod tests {
     use contracts::auto_rag::{AutoRagEventKind, AutoRagObjectEvent};
     use std::time::Instant;
 
-    struct BlockingSink {
-        delay: Duration,
-        seen: std::sync::Mutex<Vec<CloudEvent>>,
-    }
-
+    struct SlowSink(Duration);
     #[async_trait::async_trait]
-    impl OutboxSink for BlockingSink {
-        async fn emit(&self, event: &CloudEvent) -> Result<()> {
-            tokio::time::sleep(self.delay).await;
-            self.seen.lock().unwrap().push(event.clone());
+    impl OutboxSink for SlowSink {
+        async fn emit(&self, _: &CloudEvent) -> Result<()> {
+            tokio::time::sleep(self.0).await;
             Ok(())
         }
     }
 
     #[tokio::test]
     async fn try_emit_is_zero_ms_non_blocking_under_slow_sink_and_full_queue() -> Result<()> {
-        let buckets = BTreeMap::from([("docs".to_owned(), DatasetId(42))]);
-        let sink = Arc::new(BlockingSink {
-            delay: Duration::from_millis(250),
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let emitter = S3OutboxEmitter::start(2, &buckets, None, sink.clone());
-        let mut rx = emitter.subscribe();
-
+        let buckets = BTreeMap::from([("docs".into(), DatasetId(42))]);
+        let em = S3OutboxEmitter::start(
+            2,
+            &buckets,
+            None,
+            Arc::new(SlowSink(Duration::from_millis(250))),
+        );
+        let mut rx = em.subscribe();
+        let meta = object_meta::encode(&object_meta::ObjectMeta {
+            checksums: BTreeMap::new(),
+            content_encoding: None,
+            content_type: "text/markdown".into(),
+            etag: "etag-1".into(),
+            metadata: BTreeMap::new(),
+            modified: 1_700_000_000,
+            version: object_meta::S3_METADATA_VERSION,
+        })?;
+        let f = model::FileReference {
+            export_id: [1; 16],
+            inode: 1,
+            generation: 1,
+            change: 1,
+        };
         let info = ObjectInfo::from_file(
             DatasetId(42),
-            "notes/readme.md".to_owned(),
-            model::FileReference {
-                export_id: [1; 16],
-                inode: 1,
-                generation: 1,
-                change: 1,
-            },
+            "notes/readme.md".into(),
+            f,
             12,
             None,
-            object_meta::encode(&object_meta::ObjectMeta {
-                checksums: BTreeMap::new(),
-                content_encoding: None,
-                content_type: "text/markdown".into(),
-                etag: "etag-1".into(),
-                metadata: BTreeMap::new(),
-                modified: 1_700_000_000,
-                version: object_meta::S3_METADATA_VERSION,
-            })?,
+            meta,
             Some(1_700_000_000),
         )?;
 
-        let started = Instant::now();
+        let t0 = Instant::now();
         for i in 0..20 {
-            emitter.try_emit_put(DatasetId(42), &format!("notes/doc-{i}.md"), &info);
+            em.try_emit_put(DatasetId(42), &format!("notes/doc-{i}.md"), &info);
         }
-        emitter.try_emit_delete(DatasetId(42), "notes/doc-0.md");
-        let elapsed = started.elapsed();
+        em.try_emit_delete(DatasetId(42), "notes/doc-0.md");
+        let st = em.stats();
         assert!(
-            elapsed < Duration::from_millis(20),
-            "try_emit burst must never block on slow sink: elapsed={elapsed:?}"
+            t0.elapsed() < Duration::from_millis(20)
+                && st.enqueued_total >= 2
+                && st.dropped_full_total > 0
         );
-
-        let stats = emitter.stats();
-        assert!(stats.enqueued_total >= 2);
-        assert!(stats.dropped_full_total > 0);
-
-        let first_evt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let evt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
-            .expect("broadcast event timeout")
-            .expect("broadcast event");
-        let decoded = AutoRagObjectEvent::from_cloud_event(&first_evt, None)?;
-        assert_eq!(decoded.kind, AutoRagEventKind::Put);
-        assert_eq!(decoded.bucket, "docs");
-        assert_eq!(decoded.object_key, "notes/doc-0.md");
-        assert_eq!(decoded.etag.as_deref(), Some("etag-1"));
-
-        emitter.shutdown(Duration::from_secs(2)).await;
+            .unwrap()
+            .unwrap();
+        let d = AutoRagObjectEvent::from_cloud_event(&evt, None)?;
+        assert!(
+            d.kind == AutoRagEventKind::Put
+                && d.bucket == "docs"
+                && d.object_key == "notes/doc-0.md"
+                && d.etag.as_deref() == Some("etag-1")
+        );
+        em.shutdown(Duration::from_secs(2)).await;
         Ok(())
     }
 }

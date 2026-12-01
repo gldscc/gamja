@@ -185,21 +185,20 @@ mod tests {
     #[tokio::test]
     async fn body_ingress_yields_when_pending_and_staged_credits_follow_detached_worker() {
         let gate = Arc::new(Semaphore::new(1));
-        let ingress = || BodyIngress {
+        let mk = || BodyIngress {
             gate: PollSemaphore::new(gate.clone()),
             permit: None,
             trace: None,
             waiting: None,
         };
-        let mut slow = ingress();
-        let mut fast = ingress();
+        let (mut slow, mut fast) = (mk(), mk());
         let cx = &mut Context::from_waker(futures_util::task::noop_waker_ref());
         assert!(matches!(
             slow.poll(cx, |_| Poll::Ready(Some(1))),
             Poll::Ready(Ok(Some(1)))
         ));
         assert!(
-            fast.poll::<()>(cx, |_| panic!("poll requires a permit"))
+            fast.poll::<()>(cx, |_| panic!("poll requires permit"))
                 .is_pending()
         );
         assert!(slow.poll::<()>(cx, |_| Poll::Pending).is_pending());
@@ -214,27 +213,29 @@ mod tests {
         assert_eq!(gate.available_permits(), 1);
 
         let credits = Credits::new(4, 16 * 1024, 1024, [true; 3]).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let response = admit(
+        let resp = admit(
             Some(credits.clone()),
             Some(gate.clone()),
             Some(4096),
             0,
-            deadline,
+            Instant::now() + Duration::from_secs(1),
             None,
         )
         .await
         .unwrap()
         .unwrap();
-        let usage = || credits.stats().classes[Class::S3 as usize];
-        assert_eq!((usage().requests, usage().bytes), (0, 4096));
+        let usage = || {
+            let r = credits.stats().classes[Class::S3 as usize];
+            (r.requests, r.bytes)
+        };
+        assert_eq!(usage(), (0, 4096));
 
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, finished) = mpsc::channel();
-        let task = tokio::spawn(IO.scope(response.clone(), async {
+        let task = tokio::spawn(IO.scope(resp.clone(), async {
             let slot = storage_slot().await.unwrap().unwrap();
             super::super::storage_task(move || {
-                let _slot = slot;
+                let _s = slot;
                 started.send(()).unwrap();
                 finished.recv().unwrap();
             })
@@ -244,15 +245,11 @@ mod tests {
         ready.await.unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        drop(response);
-        assert_eq!((usage().requests, usage().bytes), (1, 4096));
-        assert_eq!(gate.available_permits(), 1);
+        drop(resp);
+        assert_eq!((usage(), gate.available_permits()), ((1, 4096), 1));
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while {
-                let row = usage();
-                (row.requests, row.bytes, gate.available_permits()) != (0, 0, 1)
-            } {
+            while (usage(), gate.available_permits()) != ((0, 0), 1) {
                 tokio::task::yield_now().await;
             }
         })

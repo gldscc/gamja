@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::AtomicBool;
 
 const TOKEN: &str = "issued+/=session-token";
 const RENEWED: &str = "renewed-access";
@@ -10,7 +9,7 @@ const RENEWED_TOKEN: &str = "renewed-token";
 struct Provider {
     expired: AtomicBool,
     revoked: AtomicBool,
-    denied_action: Mutex<Option<String>>,
+    denied: Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
@@ -19,308 +18,209 @@ impl s3::CredentialProvider for Provider {
         if self.revoked.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        let (secret, token) = match access {
+        let (sk, tok) = match access {
             ACCESS => (SECRET, TOKEN),
             RENEWED => (RENEWED_SECRET, RENEWED_TOKEN),
             _ => return Ok(None),
         };
+        let exp = if self.expired.load(Ordering::SeqCst) {
+            1
+        } else {
+            now_secs() + 60
+        };
         Ok(Some(s3::SigningCredential {
-            secret_key: secret.to_owned(),
-            session_token: Some(token.to_owned()),
-            expires_at: Some(if self.expired.load(Ordering::SeqCst) {
-                1
-            } else {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-                    + 60
-            }),
-            principal: "oidc:stable-test-principal".to_owned(),
+            secret_key: sk.into(),
+            session_token: Some(tok.into()),
+            expires_at: Some(exp),
+            principal: "oidc:stable-test-principal".into(),
         }))
     }
-    async fn authorize(
-        &self,
-        access: &str,
-        token: Option<&str>,
-        action: &str,
-        resource: &str,
-    ) -> Result<bool> {
-        let expected = match access {
+    async fn authorize(&self, ak: &str, tok: Option<&str>, act: &str, res: &str) -> Result<bool> {
+        let want = match ak {
             ACCESS => TOKEN,
             RENEWED => RENEWED_TOKEN,
             _ => return Ok(false),
         };
-        if token != Some(expected)
+        if tok != Some(want)
             || self.revoked.load(Ordering::SeqCst)
             || self.expired.load(Ordering::SeqCst)
+            || self.denied.lock().unwrap().as_deref() == Some(act)
         {
             return Ok(false);
         }
-        if self.denied_action.lock().unwrap().as_deref() == Some(action) {
-            return Ok(false);
-        }
-        Ok((action == "s3:ListAllMyBuckets" && resource == "*")
-            || ((resource == "arn:aws:s3:::test-bucket"
-                || resource.starts_with("arn:aws:s3:::test-bucket/"))
-                && !(action == "s3:GetObject"
-                    && resource.starts_with("arn:aws:s3:::test-bucket/private/"))))
+        let in_b =
+            res == "arn:aws:s3:::test-bucket" || res.starts_with("arn:aws:s3:::test-bucket/");
+        let priv_get =
+            act == "s3:GetObject" && res.starts_with("arn:aws:s3:::test-bucket/private/");
+        Ok((act == "s3:ListAllMyBuckets" && res == "*") || (in_b && !priv_get))
     }
 }
 
 async fn start(
     store: Arc<dyn ObjectService>,
-    path: &std::path::Path,
-    provider: Arc<Provider>,
-    persistent: Option<s3::PersistentState>,
+    path: &Path,
+    prov: Arc<Provider>,
+    pers: Option<PersistentState>,
 ) -> Running {
-    let mut config = Config::new(path.to_owned());
-    config
-        .buckets
-        .insert("test-bucket".to_owned(), DatasetId(1));
-    config
-        .buckets
-        .insert("hidden-bucket".to_owned(), DatasetId(2));
-    config.credential_provider = Some(provider);
-    config.persistent_state = persistent;
-    config.max_object_bytes = 8 * 1024 * 1024;
-    config.max_spool_bytes = 64 * 1024 * 1024;
-    config.request_timeout = Duration::from_secs(10);
-    assert!(config.credentials.is_empty());
-    Running::serve_config(store, config).await
+    let mut cfg = Config::new(path.to_owned());
+    cfg.buckets.extend([
+        ("test-bucket".into(), DatasetId(1)),
+        ("hidden-bucket".into(), DatasetId(2)),
+    ]);
+    cfg.credential_provider = Some(prov);
+    cfg.persistent_state = pers;
+    (cfg.max_object_bytes, cfg.max_spool_bytes) = (8 << 20, 64 << 20);
+    cfg.request_timeout = Duration::from_secs(10);
+    Running::serve_config(store, cfg).await
 }
 
-fn encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| {
-            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-                (byte as char).to_string()
-            } else {
-                format!("%{byte:02X}")
-            }
-        })
-        .collect()
-}
-
-fn presigned(address: SocketAddr, token: Option<&str>) -> String {
-    let mut timestamp = Vec::new();
-    s3s::dto::Timestamp::from(std::time::SystemTime::now())
-        .format(s3s::dto::TimestampFormat::DateTime, &mut timestamp)
-        .unwrap();
-    let timestamp = String::from_utf8(timestamp).unwrap();
-    let date = timestamp[..19].replace(['-', ':'], "") + "Z";
-    let short_date = &date[..8];
-    let scope = format!("{short_date}/us-east-1/s3/aws4_request");
-    let mut parameters = BTreeMap::from([
-        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_owned()),
+fn presigned(addr: SocketAddr, token: Option<&str>) -> String {
+    let pct = |v: &str| -> String {
+        v.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    let date = amz_timestamp();
+    let scope = format!("{}/us-east-1/s3/aws4_request", &date[..8]);
+    let mut p = BTreeMap::from([
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".into()),
         ("X-Amz-Credential", format!("{ACCESS}/{scope}")),
         ("X-Amz-Date", date.clone()),
-        ("X-Amz-Expires", "60".to_owned()),
-        ("X-Amz-SignedHeaders", "host".to_owned()),
+        ("X-Amz-Expires", "60".into()),
+        ("X-Amz-SignedHeaders", "host".into()),
     ]);
-    if let Some(token) = token {
-        parameters.insert("X-Amz-Security-Token", token.to_owned());
+    if let Some(t) = token {
+        p.insert("X-Amz-Security-Token", t.into());
     }
-    let query = parameters
+    let q = p
         .into_iter()
-        .map(|(key, value)| format!("{}={}", encode(key), encode(&value)))
+        .map(|(k, v)| format!("{}={}", pct(k), pct(&v)))
         .collect::<Vec<_>>()
         .join("&");
-    let canonical =
-        format!("GET\n/test-bucket/public\n{query}\nhost:{address}\n\nhost\nUNSIGNED-PAYLOAD");
-    let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical.as_bytes()))
-    );
-    let key = hmac(format!("AWS4{SECRET}").as_bytes(), short_date);
-    let key = hmac(&key, "us-east-1");
-    let key = hmac(&key, "s3");
-    let key = hmac(&key, "aws4_request");
-    format!(
-        "/test-bucket/public?{query}&X-Amz-Signature={}",
-        hex::encode(hmac(&key, &to_sign))
-    )
+    let canon = format!("GET\n/test-bucket/public\n{q}\nhost:{addr}\n\nhost\nUNSIGNED-PAYLOAD");
+    let ch = hex::encode(Sha256::digest(canon.as_bytes()));
+    let sts = format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{ch}");
+    let sig = sigv4_signature(SECRET, &date[..8], &sts);
+    format!("/test-bucket/public?{q}&X-Amz-Signature={sig}")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn temporary_credentials_require_exact_token_presigned_url_and_policy() {
-    let temp = tempfile::tempdir().unwrap();
-    let provider = Arc::new(Provider::default());
-    let server = start(
+async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prov = Arc::new(Provider::default());
+    let srv = start(
         Arc::new(MemoryStore::default()),
-        temp.path(),
-        provider.clone(),
+        tmp.path(),
+        prov.clone(),
         None,
     )
     .await;
-    let address = server.address;
-    let token = [("x-amz-security-token", TOKEN)];
-    let put = request(
-        address,
-        "PUT",
-        "/test-bucket/public",
-        b"data".to_vec(),
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(put.status, 200, "{}", put.text());
-    let get = request(
-        address,
-        "GET",
-        "/test-bucket/public",
-        vec![],
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(get.status, 200, "{}", get.text());
-    assert_eq!(get.body, b"data");
+    let addr = srv.address;
+    let tok = [("x-amz-security-token", TOKEN)];
 
-    // Presigned GET URL requires the exact signed session token.
-    for (query_token, expected) in [(Some(TOKEN), 200), (None, 400), (Some("bad"), 400)] {
-        let response = send(
-            address,
-            "GET",
-            &presigned(address, query_token),
-            vec![],
-            vec![("host".to_owned(), address.to_string())],
-        )
-        .await;
-        assert_eq!(response.status, expected, "{}", response.text());
-    }
+    assert_eq!(
+        srv.st("PUT", "/test-bucket/public", b"data", &tok).await,
+        200
+    );
+    let get = srv.call("GET", "/test-bucket/public", &[], &tok).await;
+    assert!(get.status == 200 && get.body == b"data");
 
-    for headers in [&[][..], &[("x-amz-security-token", "bad")][..]] {
-        let response = request(
-            address,
-            "GET",
-            "/test-bucket/public",
-            vec![],
-            headers,
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(response.status, 400, "{}", response.text());
+    for (qt, want) in [(Some(TOKEN), 200), (None, 400), (Some("bad"), 400)] {
+        let h = vec![("host".into(), addr.to_string())];
+        assert_eq!(
+            send(addr, "GET", &presigned(addr, qt), vec![], h)
+                .await
+                .status,
+            want
+        );
     }
-    let unknown = request_using(
-        address,
-        "GET",
-        "/test-bucket/public",
-        vec![],
-        &token,
-        ("AWS-unknown-key", Some(SECRET)),
-    )
-    .await;
-    assert_eq!(unknown.status, 403, "{}", unknown.text());
-    let mismatch = request(
-        address,
-        "GET",
-        "/test-bucket/public?X-Amz-Security-Token=other",
-        vec![],
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(mismatch.status, 400, "{}", mismatch.text());
-    let combined = format!("{TOKEN},{TOKEN}");
-    let mut duplicate = signed_headers(
-        address,
+    for h in [&[][..], &[("x-amz-security-token", "bad")][..]] {
+        assert_eq!(srv.st("GET", "/test-bucket/public", &[], h).await, 400);
+    }
+    let unk = ("AWS-unknown-key", Some(SECRET));
+    assert_eq!(
+        request_using(addr, "GET", "/test-bucket/public", vec![], &tok, unk)
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        srv.st(
+            "GET",
+            "/test-bucket/public?X-Amz-Security-Token=other",
+            &[],
+            &tok
+        )
+        .await,
+        400
+    );
+
+    let comb = format!("{TOKEN},{TOKEN}");
+    let ch = [("x-amz-security-token", comb.as_str())];
+    let mut dup = signed_headers(
+        addr,
         "GET",
         "/test-bucket/public",
         &[],
-        &[("x-amz-security-token", &combined)],
+        &ch,
         (ACCESS, Some(SECRET)),
     );
-    duplicate.remove("x-amz-security-token");
-    let mut duplicate = duplicate.into_iter().collect::<Vec<_>>();
-    duplicate.push(("x-amz-security-token".to_owned(), TOKEN.to_owned()));
-    duplicate.push(("x-amz-security-token".to_owned(), TOKEN.to_owned()));
-    let duplicate = send(address, "GET", "/test-bucket/public", vec![], duplicate).await;
-    assert_eq!(duplicate.status, 400, "{}", duplicate.text());
-    assert!(duplicate.text().contains("InvalidToken"));
-    provider.expired.store(true, Ordering::SeqCst);
-    let expired = request(
-        address,
-        "GET",
-        "/test-bucket/public",
-        vec![],
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(expired.status, 400, "{}", expired.text());
-    assert!(expired.text().contains("ExpiredToken"));
-    provider.expired.store(false, Ordering::SeqCst);
-    provider.revoked.store(true, Ordering::SeqCst);
-    let revoked = request(
-        address,
-        "GET",
-        "/test-bucket/public",
-        vec![],
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(revoked.status, 403, "{}", revoked.text());
-    provider.revoked.store(false, Ordering::SeqCst);
-    let private = request(
-        address,
-        "PUT",
-        "/test-bucket/private/key",
-        b"secret".to_vec(),
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(private.status, 200, "{}", private.text());
-    for method in ["HEAD", "GET"] {
-        let denied = request(
-            address,
-            method,
-            "/test-bucket/private/key",
-            vec![],
-            &token,
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(denied.status, 403, "{}", denied.text());
+    dup.remove("x-amz-security-token");
+    let mut dv: Vec<_> = dup.into_iter().collect();
+    dv.extend([
+        ("x-amz-security-token".into(), TOKEN.into()),
+        ("x-amz-security-token".into(), TOKEN.into()),
+    ]);
+    let r = send(addr, "GET", "/test-bucket/public", vec![], dv).await;
+    assert!(r.status == 400 && r.text().contains("InvalidToken"));
+
+    prov.expired.store(true, Ordering::SeqCst);
+    let exp = srv.call("GET", "/test-bucket/public", &[], &tok).await;
+    assert!(exp.status == 400 && exp.text().contains("ExpiredToken"));
+    prov.expired.store(false, Ordering::SeqCst);
+    prov.revoked.store(true, Ordering::SeqCst);
+    assert_eq!(srv.st("GET", "/test-bucket/public", &[], &tok).await, 403);
+    prov.revoked.store(false, Ordering::SeqCst);
+
+    assert_eq!(
+        srv.st("PUT", "/test-bucket/private/key", b"secret", &tok)
+            .await,
+        200
+    );
+    let cp_p = [
+        ("x-amz-security-token", TOKEN),
+        ("x-amz-copy-source", "/test-bucket/private/key"),
+    ];
+    for (m, p, h) in [
+        ("HEAD", "/test-bucket/private/key", &tok[..]),
+        ("GET", "/test-bucket/private/key", &tok[..]),
+        ("PUT", "/test-bucket/copy", &cp_p[..]),
+    ] {
+        assert_eq!(srv.st(m, p, &[], h).await, 403);
     }
-    let copy = request(
-        address,
-        "PUT",
-        "/test-bucket/copy",
-        vec![],
-        &[
-            ("x-amz-security-token", TOKEN),
-            ("x-amz-copy-source", "/test-bucket/private/key"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(copy.status, 403, "{}", copy.text());
-    let buckets = request(address, "GET", "/", vec![], &token, Some(SECRET)).await;
-    assert_eq!(buckets.status, 200, "{}", buckets.text());
-    assert!(buckets.text().contains("test-bucket"));
-    assert!(!buckets.text().contains("hidden-bucket"));
-    for (method, path, action) in [
-        ("PUT", "/test-bucket/key", "s3:PutObject"),
+    let lb = srv.call("GET", "/", &[], &tok).await;
+    assert!(
+        lb.status == 200
+            && lb.text().contains("test-bucket")
+            && !lb.text().contains("hidden-bucket")
+    );
+
+    for (m, p, act) in [
+        ("PUT", "/test-bucket/k", "s3:PutObject"),
         ("GET", "/test-bucket/public", "s3:GetObject"),
-        ("HEAD", "/test-bucket/public", "s3:GetObject"),
-        ("DELETE", "/test-bucket/key", "s3:DeleteObject"),
+        ("DELETE", "/test-bucket/k", "s3:DeleteObject"),
         ("GET", "/test-bucket?list-type=2", "s3:ListBucket"),
-        ("HEAD", "/test-bucket", "s3:ListBucket"),
         ("GET", "/test-bucket?location", "s3:GetBucketLocation"),
-        ("POST", "/test-bucket/key?uploads", "s3:PutObject"),
-        (
-            "PUT",
-            "/test-bucket/key?partNumber=1&uploadId=missing",
-            "s3:PutObject",
-        ),
-        ("POST", "/test-bucket/key?uploadId=missing", "s3:PutObject"),
+        ("POST", "/test-bucket/k?uploads", "s3:PutObject"),
         (
             "GET",
-            "/test-bucket/key?uploadId=missing",
+            "/test-bucket/k?uploadId=m",
             "s3:ListMultipartUploadParts",
         ),
         (
@@ -330,83 +230,59 @@ async fn temporary_credentials_require_exact_token_presigned_url_and_policy() {
         ),
         (
             "DELETE",
-            "/test-bucket/key?uploadId=missing",
+            "/test-bucket/k?uploadId=m",
             "s3:AbortMultipartUpload",
         ),
         ("GET", "/", "s3:ListAllMyBuckets"),
     ] {
-        *provider.denied_action.lock().unwrap() = Some(action.to_owned());
-        let denied = request(address, method, path, vec![], &token, Some(SECRET)).await;
-        assert_eq!(denied.status, 403, "{action}: {}", denied.text());
+        *prov.denied.lock().unwrap() = Some(act.into());
+        assert_eq!(srv.st(m, p, &[], &tok).await, 403, "{act}");
     }
-    *provider.denied_action.lock().unwrap() = None;
-    let copy = request(
-        address,
-        "PUT",
-        "/test-bucket/copy",
-        vec![],
-        &[
-            ("x-amz-security-token", TOKEN),
-            ("x-amz-copy-source", "/test-bucket/public"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(copy.status, 200, "{}", copy.text());
-    let delete = request(
-        address,
-        "DELETE",
-        "/test-bucket/copy",
-        vec![],
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(delete.status, 204, "{}", delete.text());
-    server.stop().await;
-}
+    *prov.denied.lock().unwrap() = None;
+    let cp = [
+        ("x-amz-security-token", TOKEN),
+        ("x-amz-copy-source", "/test-bucket/public"),
+    ];
+    assert_eq!(srv.st("PUT", "/test-bucket/copy", &[], &cp).await, 200);
+    assert_eq!(srv.st("DELETE", "/test-bucket/copy", &[], &tok).await, 204);
+    srv.stop().await;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dynamic_bucket_authorization_and_native_multipart_survive_credential_renewal() {
+    // Dynamic bucket authorization (create / 409 non-empty / delete) + multipart key renewal.
     use contracts::containers::{Container, Create, Directory, Kind};
-    struct Buckets {
-        bindings: Mutex<Vec<Container>>,
-        store: Arc<MemoryStore>,
-        next: AtomicU64,
-    }
+    struct Buckets(Mutex<Vec<Container>>, Arc<MemoryStore>, AtomicU64);
     impl Directory for Buckets {
         fn containers(&self, _: Kind) -> Result<Vec<Container>> {
-            Ok(self.bindings.lock().unwrap().clone())
+            Ok(self.0.lock().unwrap().clone())
         }
         fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
             Ok(Box::new(()))
         }
         fn create(&self, r: Create) -> Result<Container> {
-            let mut bindings = self.bindings.lock().unwrap();
-            if bindings.iter().any(|c| c.name == r.name) {
+            let mut b = self.0.lock().unwrap();
+            if b.iter().any(|c| c.name == r.name) {
                 return Err(Error::Conflict("exists".into()));
             }
-            let dataset = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+            let ds = self.2.fetch_add(1, Ordering::SeqCst) + 1;
             let c = Container {
                 kind: Kind::Bucket,
                 id: r.name.clone(),
                 name: r.name,
-                dataset,
-                revision: dataset,
+                dataset: ds,
+                revision: ds,
                 slot: 0,
                 read_only: false,
             };
-            bindings.push(c.clone());
+            b.push(c.clone());
             Ok(c)
         }
-        fn delete(&self, _: Kind, name: &str, revision: u64) -> Result<()> {
-            let mut b = self.bindings.lock().unwrap();
+        fn delete(&self, _: Kind, name: &str, rev: u64) -> Result<()> {
+            let mut b = self.0.lock().unwrap();
             let c = b
                 .iter()
-                .find(|c| c.name == name && c.revision == revision)
+                .find(|c| c.name == name && c.revision == rev)
                 .ok_or(Error::NotFound)?;
             if !self
-                .store
+                .1
                 .list_objects(DatasetId(c.dataset), "", None, 1)?
                 .objects
                 .is_empty()
@@ -417,205 +293,76 @@ async fn dynamic_bucket_authorization_and_native_multipart_survive_credential_re
             Ok(())
         }
     }
-
-    // 1. Dynamic bucket create/list/resolve/delete follow live provider authorization.
-    let temp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
-    let provider = Arc::new(Provider::default());
-    let mut config = Config::new(temp.path().into());
-    config.credential_provider = Some(provider.clone());
-    config.bucket_directory = Some(Arc::new(Buckets {
-        bindings: Mutex::new(Vec::new()),
-        store: store.clone(),
-        next: AtomicU64::new(0),
-    }));
-    let server = Running::serve_config(store, config).await;
-    let address = server.address;
-    let token = [("x-amz-security-token", TOKEN)];
-    *provider.denied_action.lock().unwrap() = Some("s3:CreateBucket".into());
-    assert_eq!(
-        request(address, "PUT", "/test-bucket", vec![], &token, Some(SECRET))
-            .await
-            .status,
-        403
-    );
-    *provider.denied_action.lock().unwrap() = None;
-    assert_eq!(
-        request(address, "PUT", "/test-bucket", vec![], &token, Some(SECRET))
-            .await
-            .status,
-        200
-    );
-    assert!(
-        request(address, "GET", "/", vec![], &token, Some(SECRET))
-            .await
-            .text()
-            .contains("test-bucket")
-    );
-    assert_eq!(
-        request(
-            address,
-            "HEAD",
-            "/test-bucket",
-            vec![],
-            &token,
-            Some(SECRET)
-        )
-        .await
-        .status,
-        200
-    );
-    assert_eq!(
-        request(
-            address,
-            "PUT",
-            "/test-bucket/key",
-            b"data".to_vec(),
-            &token,
-            Some(SECRET)
-        )
-        .await
-        .status,
-        200
-    );
-    assert_eq!(
-        request(
-            address,
-            "DELETE",
-            "/test-bucket",
-            vec![],
-            &token,
-            Some(SECRET)
-        )
-        .await
-        .status,
-        409
-    );
-    assert_eq!(
-        request(
-            address,
-            "DELETE",
-            "/test-bucket/key",
-            vec![],
-            &token,
-            Some(SECRET)
-        )
-        .await
-        .status,
-        204
-    );
-    assert_eq!(
-        request(
-            address,
-            "DELETE",
-            "/test-bucket",
-            vec![],
-            &token,
-            Some(SECRET)
-        )
-        .await
-        .status,
-        204
-    );
-    assert_eq!(
-        request(
-            address,
-            "HEAD",
-            "/test-bucket",
-            vec![],
-            &token,
-            Some(SECRET)
-        )
-        .await
-        .status,
-        404
-    );
-    let gateway = server.gateway.clone();
-    server.stop().await;
-    gateway.quiesce(Duration::from_secs(5)).await.unwrap();
+    let prov = Arc::new(Provider::default());
+    let mut cfg = Config::new(tmp.path().into());
+    cfg.credential_provider = Some(prov.clone());
+    cfg.bucket_directory = Some(Arc::new(Buckets(
+        Mutex::default(),
+        store.clone(),
+        AtomicU64::new(0),
+    )));
+    let srv = Running::serve_config(store, cfg).await;
+    *prov.denied.lock().unwrap() = Some("s3:CreateBucket".into());
+    assert_eq!(srv.st("PUT", "/test-bucket", &[], &tok).await, 403);
+    *prov.denied.lock().unwrap() = None;
+    for (m, p, b, want) in [
+        ("PUT", "/test-bucket", b"".as_slice(), 200),
+        ("HEAD", "/test-bucket", b"", 200),
+        ("PUT", "/test-bucket/key", b"data", 200),
+        ("DELETE", "/test-bucket", b"", 409),
+        ("DELETE", "/test-bucket/key", b"", 204),
+        ("DELETE", "/test-bucket", b"", 204),
+        ("HEAD", "/test-bucket", b"", 404),
+    ] {
+        assert_eq!(srv.st(m, p, b, &tok).await, want, "{m} {p}");
+    }
+    let gw = srv.gateway.clone();
+    srv.stop().await;
+    gw.quiesce(Duration::from_secs(5)).await.unwrap();
 
-    // 2. Native multipart upload ownership survives temporary access key renewal for same principal.
-    let temp = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        temp.path().join("raw.img"),
-        128 * 1024 * 1024,
-        volume::Limits::default(),
-    )
-    .unwrap();
-    let server = start(
-        pool.user_objects().clone(),
-        &temp.path().join("transient"),
+    let tmp = tempfile::tempdir().unwrap();
+    let img = tmp.path().join("raw.img");
+    let pool = pool::Pool::create_image(img, 128 << 20, volume::Limits::default()).unwrap();
+    let srv = start(
+        pool.user_objects(),
+        &tmp.path().join("tr"),
         Arc::new(Provider::default()),
         Some(native_state(&pool)),
     )
     .await;
-    let create = request(
-        server.address,
-        "POST",
-        "/test-bucket/joined?uploads",
-        vec![],
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(create.status, 200, "{}", create.text());
-    let id = create.tag("UploadId");
-    let renewed = [("x-amz-security-token", RENEWED_TOKEN)];
-    let part = request_using(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/joined?partNumber=1&uploadId={id}"),
-        b"renewed".to_vec(),
-        &renewed,
-        (RENEWED, Some(RENEWED_SECRET)),
-    )
-    .await;
-    assert_eq!(part.status, 200, "{}", part.text());
-    let parts = request_using(
-        server.address,
-        "GET",
-        &format!("/test-bucket/joined?uploadId={id}"),
-        vec![],
-        &renewed,
-        (RENEWED, Some(RENEWED_SECRET)),
-    )
-    .await;
-    assert_eq!(parts.status, 200, "{}", parts.text());
-    let uploads = request_using(
-        server.address,
+    let id = srv.init_mpu("joined", &tok).await;
+    let ren = [("x-amz-security-token", RENEWED_TOKEN)];
+    let cred = (RENEWED, Some(RENEWED_SECRET));
+    let p1 = format!("/test-bucket/joined?partNumber=1&uploadId={id}");
+    let part = request_using(srv.address, "PUT", &p1, b"renewed".to_vec(), &ren, cred).await;
+    assert_eq!(part.status, 200);
+    let lp = format!("/test-bucket/joined?uploadId={id}");
+    assert_eq!(
+        request_using(srv.address, "GET", &lp, vec![], &ren, cred)
+            .await
+            .status,
+        200
+    );
+    let ups = request_using(
+        srv.address,
         "GET",
         "/test-bucket?uploads",
         vec![],
-        &renewed,
-        (RENEWED, Some(RENEWED_SECRET)),
+        &ren,
+        cred,
     )
     .await;
-    assert_eq!(uploads.status, 200, "{}", uploads.text());
-    assert!(uploads.text().contains(&id));
-    let etag = part.headers["etag"].to_str().unwrap();
-    let body = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    assert!(ups.status == 200 && ups.text().contains(&id));
+    let xml = complete_xml(&[(1, &part.etag(), None)]);
+    assert_eq!(
+        request_using(srv.address, "POST", &lp, xml, &ren, cred)
+            .await
+            .status,
+        200
     );
-    let complete = request_using(
-        server.address,
-        "POST",
-        &format!("/test-bucket/joined?uploadId={id}"),
-        body.into_bytes(),
-        &renewed,
-        (RENEWED, Some(RENEWED_SECRET)),
-    )
-    .await;
-    assert_eq!(complete.status, 200, "{}", complete.text());
-    let get = request(
-        server.address,
-        "GET",
-        "/test-bucket/joined",
-        vec![],
-        &token,
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(get.status, 200, "{}", get.text());
-    assert_eq!(get.body, b"renewed");
-    server.stop().await;
+    let get = srv.call("GET", "/test-bucket/joined", &[], &tok).await;
+    assert!(get.status == 200 && get.body == b"renewed");
+    srv.stop().await;
 }

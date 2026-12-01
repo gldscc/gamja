@@ -74,24 +74,16 @@ mod tests {
 
     #[test]
     fn runtime_for_config_selects_multithread() {
-        let mut cfg = RegistryGatewayConfig::default();
-        assert!(matches!(
-            runtime_for_config(&cfg),
-            GatewayRuntime::MultiThread {
-                worker_threads,
-                max_blocking_workers: Some(_),
-                ..
-            } if worker_threads >= 1
-        ));
-
-        cfg.io_worker_threads = Some(5);
-        assert!(matches!(
-            runtime_for_config(&cfg),
-            GatewayRuntime::MultiThread {
-                worker_threads: 5,
-                max_blocking_workers: Some(_),
-                ..
-            }
-        ));
+        for (override_n, check) in [(None, 1usize), (Some(5), 5)] {
+            let cfg = RegistryGatewayConfig {
+                io_worker_threads: override_n,
+                ..Default::default()
+            };
+            assert!(matches!(
+                runtime_for_config(&cfg),
+                GatewayRuntime::MultiThread { worker_threads, max_blocking_workers: Some(_), .. }
+                    if override_n.map_or(worker_threads >= check, |_| worker_threads == check)
+            ));
+        }
     }
 }

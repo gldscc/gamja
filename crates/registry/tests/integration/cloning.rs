@@ -1,5 +1,5 @@
-use crate::support::{self, DATASET, TestAuth, begin, client};
-use contracts::{ObjectCloning, ObjectService, StateStore};
+use crate::support::*;
+use contracts::{ObjectService, StateStore};
 use model::*;
 use std::{
     io::{Read, Seek, SeekFrom, Write},
@@ -7,358 +7,158 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 
-struct Observed {
-    inner: Arc<dyn ObjectService>,
-    lost_reply: AtomicBool,
+struct Counters {
     clones: AtomicUsize,
-    source_read_bytes: AtomicU64,
+    reads: AtomicU64,
+    lost: AtomicBool,
 }
-impl ObjectCloning for Observed {
-    fn domain_id(&self) -> [u8; 16] {
-        self.inner.cloning().unwrap().domain_id()
-    }
-    fn max_bytes(&self) -> u64 {
-        self.inner.cloning().unwrap().max_bytes()
-    }
-    fn clone_object(
-        &self,
-        domain: [u8; 16],
-        source: &ObjectInfo,
-        target: &str,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.clones.fetch_add(1, Ordering::Relaxed);
-        let object = self
-            .inner
-            .cloning()
-            .unwrap()
-            .clone_object(domain, source, target, condition, metadata)?;
-        if self.lost_reply.swap(false, Ordering::AcqRel) {
+
+async fn start_clone(
+    p: &pool::Pool,
+    spool: &std::path::Path,
+    lost: bool,
+) -> (
+    Running,
+    Arc<dyn ObjectService>,
+    Arc<dyn StateStore>,
+    Arc<Counters>,
+) {
+    let ctr = Arc::new(Counters {
+        clones: AtomicUsize::new(0),
+        reads: AtomicU64::new(0),
+        lost: AtomicBool::new(lost),
+    });
+    let mut h = HookObjects::new(p.tenant_protocol_objects("clone-blobs").unwrap());
+    let (c1, c2) = (ctr.clone(), ctr.clone());
+    h.on_read_before = Some(Box::new(move |o, n| {
+        if o.key.starts_with("upload-data/") {
+            c1.reads.fetch_add(n, Ordering::Relaxed);
+        }
+        Ok(())
+    }));
+    h.on_clone_after = Some(Box::new(move || {
+        c2.clones.fetch_add(1, Ordering::Relaxed);
+        if c2.lost.swap(false, Ordering::AcqRel) {
             return Err(Error::OutcomeUnknown("injected clone reply loss".into()));
         }
-        Ok(object)
-    }
-}
-impl ObjectService for Observed {
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        Some(self)
-    }
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.inner.head_object(dataset, key)
-    }
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.inner
-            .put_object(dataset, key, input, condition, metadata)
-    }
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        if object.key.starts_with("upload-data/") {
-            self.source_read_bytes.fetch_add(length, Ordering::Relaxed);
-        }
-        self.inner.get_range(object, offset, length, output)
-    }
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        self.inner.delete_object(dataset, key, condition)
-    }
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        self.inner.list_objects(dataset, prefix, after, limit)
-    }
-    fn rename_object(&self, dataset: DatasetId, source: &str, target: &str) -> Result<()> {
-        self.inner.rename_object(dataset, source, target)
-    }
-}
-struct Server {
-    address: std::net::SocketAddr,
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
-    objects: Arc<Observed>,
-    records: Arc<dyn StateStore>,
-}
-impl Server {
-    async fn start(pool: &pool::Pool, spool: std::path::PathBuf, lost: bool) -> Self {
-        let objects = Arc::new(Observed {
-            inner: pool.tenant_protocol_objects("clone-blobs").unwrap(),
-            lost_reply: AtomicBool::new(lost),
-            clones: AtomicUsize::new(0),
-            source_read_bytes: AtomicU64::new(0),
-        });
-        let records = pool.protocol_records("clone-state").unwrap();
-        let gateway = registry::Gateway::new(
-            objects.clone(),
-            records.clone(),
-            registry::Config::new(DATASET, spool),
-            Arc::new(TestAuth),
-        )
-        .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            gateway
-                .serve(listener, async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
-            gateway.quiesce(Duration::from_secs(5)).await.unwrap();
-        });
-        Self {
-            address,
-            stop,
-            task,
-            objects,
-            records,
-        }
-    }
-    async fn stop(self) {
-        let _ = self.stop.send(());
-        self.task.await.unwrap();
-    }
-    fn counts(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.records.load("control").unwrap().unwrap()).unwrap()
-    }
-}
-fn bytes(mut seed: u64) -> Vec<u8> {
-    (0..128 * 1024)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed as u8
-        })
-        .collect()
+        Ok(())
+    }));
+    let objs: Arc<dyn ObjectService> = Arc::new(h);
+    let recs = p.protocol_records("clone-state").unwrap();
+    let srv = Running::with_stores(objs.clone(), recs.clone(), spool, |_| {}).await;
+    (srv, objs, recs, ctr)
 }
 
 #[tokio::test]
 async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupted_source() {
     let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("pool.img");
-    let spool = dir.path().join("spool");
-    let body = bytes(17);
+    let (img, spool) = (dir.path().join("pool.img"), dir.path().join("spool"));
+    let body = pattern(128 * 1024, 17);
     let lost_target;
     {
-        let pool = support::pool(&image);
-        let server = Server::start(&pool, spool.clone(), true).await;
+        let p = pool(&img);
+        let (srv, objs, recs, ctr) = start_clone(&p, &spool, true).await;
 
-        // 1. Wrong digest must fail actual SHA read before calling clone, without quota leak on cancel.
-        let location = begin(server.address, "wrong", "writer").await;
+        // 1. Wrong digest fails SHA read before clone, without quota leak on cancel.
+        let loc = srv.begin("wrong").await;
         assert_eq!(
-            client::call(
-                server.address,
-                "PUT",
-                &client::parameter(&location, "digest", &client::digest(b"wrong")),
-                &body,
-                &[],
-                Some("writer"),
-            )
-            .await
-            .status,
+            srv.put(&param(&loc, "digest", &digest(b"wrong")), &body)
+                .await
+                .status,
             400
         );
-        assert_eq!(server.objects.clones.load(Ordering::Relaxed), 0);
         assert_eq!(
-            server.objects.source_read_bytes.load(Ordering::Relaxed),
-            body.len() as u64,
-            "actual source bytes must be SHA verified before clone"
+            (
+                ctr.clones.load(Ordering::Relaxed),
+                ctr.reads.load(Ordering::Relaxed)
+            ),
+            (0, body.len() as u64)
         );
-        assert_eq!(
-            client::call(
-                server.address,
-                "DELETE",
-                &client::path(&location),
-                &[],
-                &[],
-                Some("writer")
-            )
-            .await
-            .status,
-            204
-        );
-        assert_eq!(server.counts()["bytes"], 0);
+        assert_eq!(srv.del(&path(&loc)).await.status, 204);
+        assert_eq!(ctl(recs.as_ref()).1, 0);
 
         // 2. Lost clone reply is not auto-retried and preserves source + quota across reopen.
-        let location = begin(server.address, "lost", "writer").await;
-        lost_target = client::parameter(&location, "digest", &client::digest(&body));
+        let loc = srv.begin("lost").await;
+        lost_target = param(&loc, "digest", &digest(&body));
+        assert_eq!(srv.put(&lost_target, &body).await.status, 503);
         assert_eq!(
-            client::call(
-                server.address,
-                "PUT",
-                &lost_target,
-                &body,
-                &[],
-                Some("writer")
-            )
-            .await
-            .status,
-            503
+            (ctr.clones.load(Ordering::Relaxed), ctl(recs.as_ref())),
+            (1, (1, body.len() as u64))
         );
         assert_eq!(
-            server.objects.clones.load(Ordering::Relaxed),
-            1,
-            "unknown commit must not be automatically retried"
-        );
-        assert_eq!(server.counts()["uploads"], 1);
-        assert_eq!(server.counts()["bytes"], body.len());
-        assert_eq!(
-            server
-                .objects
-                .list_objects(DATASET, "upload-data/", None, 128)
+            objs.list_objects(DATASET, "upload-data/", None, 128)
                 .unwrap()
                 .objects
                 .len(),
-            1,
-            "source survives clone publication until terminal/cleanup"
+            1
         );
-        server.stop().await;
+        srv.stop().await;
     }
 
-    // 3. Reopen resolves lost clone reply on explicit final retry and cleans source/quota/GC.
-    let pool = pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-    let server = Server::start(&pool, spool, false).await;
-    let response = client::call(
-        server.address,
-        "PUT",
-        &lost_target,
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(response.status, 201);
+    // 3. Reopen resolves lost clone reply on explicit retry and cleans source/quota/GC.
+    let p = pool::Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
+    let (srv, objs, recs, ctr) = start_clone(&p, &spool, false).await;
+    let res = srv.put(&lost_target, &[]).await;
     assert_eq!(
-        server.objects.source_read_bytes.load(Ordering::Relaxed),
-        body.len() as u64
+        (res.status, ctr.reads.load(Ordering::Relaxed)),
+        (201, body.len() as u64)
     );
-    assert_eq!(server.counts()["uploads"], 0);
-    assert_eq!(server.counts()["bytes"], 0);
+    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert!(recs.list("gc/", None, 128).unwrap().keys.is_empty());
     assert!(
-        server
-            .records
-            .list("gc/", None, 128)
-            .unwrap()
-            .keys
-            .is_empty()
-    );
-    assert!(
-        server
-            .objects
-            .list_objects(DATASET, "upload-data/", None, 128)
+        objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()
             .objects
             .is_empty()
     );
-    assert_eq!(
-        client::call(
-            server.address,
-            "GET",
-            &client::path(&response.location()),
-            &[],
-            &[],
-            Some("reader")
-        )
-        .await
-        .body,
-        body
-    );
+    assert_eq!(srv.get(&path(&res.location())).await.body, body);
 
     // 4. Corrupted private source on disk fails actual read before clone publication.
-    let corrupt_body = bytes(99);
-    let location = begin(server.address, "corrupt", "writer").await;
+    let corrupt = pattern(128 * 1024, 99);
+    let loc = srv.begin("corrupt").await;
     assert_eq!(
-        client::call(
-            server.address,
-            "PATCH",
-            &client::path(&location),
-            &corrupt_body,
-            &[],
-            Some("writer")
-        )
-        .await
-        .status,
+        srv.req("PATCH", &path(&loc), &corrupt, &[], Some("writer"))
+            .await
+            .status,
         202
     );
-    let source = server
-        .objects
+    let src = objs
         .list_objects(DATASET, "upload-data/", None, 128)
         .unwrap()
         .objects
         .pop()
         .unwrap();
-    let ObjectReference::Blob(receipt) = source.reference else {
+    let ObjectReference::Blob(rcpt) = src.reference else {
         panic!()
     };
-    let mut cursor = pool.blob().manifest(&receipt).unwrap();
-    let entry = cursor.next_chunk().unwrap().unwrap();
-    let locator = cursor.locator(entry.handle).unwrap();
-    drop(cursor);
-    let mut file = std::fs::OpenOptions::new()
+    let loc_addr = {
+        let mut cur = p.blob().manifest(&rcpt).unwrap();
+        let entry = cur.next_chunk().unwrap().unwrap();
+        cur.locator(entry.handle).unwrap().address
+    };
+    let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&image)
+        .open(&img)
         .unwrap();
-    let offset = volume::format::physical(locator.address).unwrap();
-    file.seek(SeekFrom::Start(offset)).unwrap();
+    let off = volume::format::physical(loc_addr).unwrap();
+    f.seek(SeekFrom::Start(off)).unwrap();
     let mut byte = [0];
-    file.read_exact(&mut byte).unwrap();
+    f.read_exact(&mut byte).unwrap();
     byte[0] ^= 0x40;
-    file.seek(SeekFrom::Start(offset)).unwrap();
-    file.write_all(&byte).unwrap();
-    file.sync_all().unwrap();
-    let clones_before = server.objects.clones.load(Ordering::Relaxed);
-    let digest = client::digest(&corrupt_body);
+    f.seek(SeekFrom::Start(off)).unwrap();
+    f.write_all(&byte).unwrap();
+    f.sync_all().unwrap();
+
+    let before = ctr.clones.load(Ordering::Relaxed);
+    let d = digest(&corrupt);
+    assert_eq!(srv.put(&param(&loc, "digest", &d), &[]).await.status, 500);
+    assert_eq!(ctr.clones.load(Ordering::Relaxed), before);
     assert_eq!(
-        client::call(
-            server.address,
-            "PUT",
-            &client::parameter(&location, "digest", &digest),
-            &[],
-            &[],
-            Some("writer")
-        )
-        .await
-        .status,
-        500
-    );
-    assert_eq!(server.objects.clones.load(Ordering::Relaxed), clones_before);
-    assert_eq!(
-        client::call(
-            server.address,
-            "HEAD",
-            &format!("/v2/corrupt/blobs/{digest}"),
-            &[],
-            &[],
-            Some("reader")
-        )
-        .await
-        .status,
+        srv.head(&format!("/v2/corrupt/blobs/{d}")).await.status,
         404
     );
-    server.stop().await;
+    srv.stop().await;
 }

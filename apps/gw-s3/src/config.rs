@@ -267,28 +267,33 @@ mod tests {
 
     #[test]
     fn io_worker_threads_is_backward_compatible_and_validated() {
-        let legacy: S3GatewayConfig = toml::from_str("").expect("empty legacy TOML");
+        let legacy: S3GatewayConfig = toml::from_str("").unwrap();
         assert!(legacy.io_worker_threads.is_none());
-        legacy.validate().expect("default S3 config validates");
-
-        let from_json: S3GatewayConfig = serde_json::from_str("{}").expect("empty JSON");
-        assert!(from_json.io_worker_threads.is_none());
-
-        let with_override: S3GatewayConfig =
-            toml::from_str("io_worker_threads = 6\n").expect("TOML with io_worker_threads");
-        assert_eq!(with_override.io_worker_threads, Some(6));
-        with_override.validate().expect("override validates");
-
-        let json_override: S3GatewayConfig =
-            serde_json::from_str(r#"{"io_worker_threads": 4}"#).expect("JSON with override");
-        assert_eq!(json_override.io_worker_threads, Some(4));
-
-        for invalid in [0, 65] {
-            let bad = S3GatewayConfig {
-                io_worker_threads: Some(invalid),
-                ..S3GatewayConfig::default()
-            };
-            assert!(bad.validate().is_err());
+        legacy.validate().unwrap();
+        assert!(
+            serde_json::from_str::<S3GatewayConfig>("{}")
+                .unwrap()
+                .io_worker_threads
+                .is_none()
+        );
+        let over: S3GatewayConfig = toml::from_str("io_worker_threads = 6\n").unwrap();
+        assert_eq!(over.io_worker_threads, Some(6));
+        over.validate().unwrap();
+        assert_eq!(
+            serde_json::from_str::<S3GatewayConfig>(r#"{"io_worker_threads":4}"#)
+                .unwrap()
+                .io_worker_threads,
+            Some(4)
+        );
+        for bad in [0, 65] {
+            assert!(
+                S3GatewayConfig {
+                    io_worker_threads: Some(bad),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
         }
     }
 }

@@ -1,302 +1,235 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "http/admission.rs"]
 mod admission;
-#[path = "http/deadlines.rs"]
-mod deadlines;
+#[path = "http/authentication.rs"]
+mod authentication;
+#[path = "http/preflight.rs"]
+mod preflight;
+
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     net::SocketAddr,
+    path::Path,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ::hex;
 use bytes::Bytes;
-use contracts::ObjectService;
+use contracts::{ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue};
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, Full};
 use md5::{Digest, Md5};
 use model::*;
-use s3::{Config, Credential, Gateway};
+use s3::{Config, Credential, Gateway, PersistentState};
 use sha2::Sha256;
+use tokio::io::AsyncWriteExt;
 
 const ACCESS: &str = "test-access";
 const SECRET: &str = "test-secret";
 
 #[derive(Default)]
+struct PutGate {
+    started: AtomicBool,
+    released: Mutex<bool>,
+    changed: Condvar,
+    calls: AtomicU64,
+}
+
+type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
+
+#[derive(Default)]
 struct MemoryStore {
-    objects: Mutex<StoredObjects>,
+    objects: Mutex<ObjectMap>,
     history: Mutex<BTreeMap<(u64, u128), Vec<u8>>>,
     next: AtomicU64,
     buffered_puts: AtomicU64,
     put_gate: Mutex<Option<Arc<PutGate>>>,
 }
-#[derive(Default)]
-struct PutGate {
-    started: std::sync::atomic::AtomicBool,
-    released: Mutex<bool>,
-    changed: std::sync::Condvar,
-    calls: AtomicU64,
-}
-type StoredObjects = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
+
 impl ObjectService for MemoryStore {
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.objects
-            .lock()
-            .unwrap()
-            .get(&(dataset.0, key.to_owned()))
-            .map(|(object, _)| object.clone())
+    fn head_object(&self, ds: DatasetId, k: &str) -> Result<ObjectInfo> {
+        let g = self.objects.lock().unwrap();
+        g.get(&(ds.0, k.into()))
+            .map(|(o, _)| o.clone())
             .ok_or(Error::NotFound)
     }
     fn put_object(
         &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        application_metadata: &[u8],
+        ds: DatasetId,
+        k: &str,
+        r: &mut dyn Read,
+        c: ObjectCondition,
+        meta: &[u8],
     ) -> Result<ObjectInfo> {
-        if let Some(gate) = self.put_gate.lock().unwrap().clone() {
-            gate.calls.fetch_add(1, Ordering::Relaxed);
-            gate.started.store(true, Ordering::Release);
-            let mut released = gate.released.lock().unwrap();
-            while !*released {
-                released = gate.changed.wait(released).unwrap();
+        if let Some(g) = self.put_gate.lock().unwrap().clone() {
+            g.calls.fetch_add(1, Ordering::Relaxed);
+            g.started.store(true, Ordering::Release);
+            let mut rel = g.released.lock().unwrap();
+            while !*rel {
+                rel = g.changed.wait(rel).unwrap();
             }
         }
         let mut bytes = Vec::new();
-        input.read_to_end(&mut bytes)?;
-        let mut objects = self.objects.lock().unwrap();
-        let current = objects
-            .get(&(dataset.0, key.to_owned()))
-            .map_or(0, |(object, _)| object.generation);
-        let previous = objects
-            .get(&(dataset.0, key.to_owned()))
-            .map(|(object, _)| object);
-        if !matches_condition(condition, previous) {
-            return Err(Error::Conflict("version".to_owned()));
+        r.read_to_end(&mut bytes)?;
+        let mut objs = self.objects.lock().unwrap();
+        let prev = objs.get(&(ds.0, k.into())).map(|(o, _)| o);
+        if !matches_cond(c, prev) {
+            return Err(Error::Conflict("version".into()));
         }
-        let operation = OperationId(self.next.fetch_add(1, Ordering::Relaxed) as u128 + 1);
-        let object = CommittedObject {
-            dataset_id: dataset,
-            key: key.to_owned(),
-            generation: current + 1,
-            receipt: PreparedReceipt {
-                dataset_id: dataset,
-                operation_id: operation,
-                content_hash: ChunkId::from_bytes(&bytes),
-                logical_bytes: bytes.len() as u64,
-            },
+        let generation = prev.map_or(0, |o| o.generation) + 1;
+        let op = OperationId(self.next.fetch_add(1, Ordering::Relaxed) as u128 + 1);
+        let receipt = PreparedReceipt {
+            dataset_id: ds,
+            operation_id: op,
+            content_hash: ChunkId::from_bytes(&bytes),
+            logical_bytes: bytes.len() as u64,
         };
-        let mut object = ObjectInfo::from_blob(object, application_metadata.to_vec())?;
-        object.modified_unix_seconds = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        );
+        let co = CommittedObject {
+            dataset_id: ds,
+            key: k.into(),
+            generation,
+            receipt,
+        };
+        let mut obj = ObjectInfo::from_blob(co, meta.to_vec())?;
+        obj.modified_unix_seconds = Some(now_secs());
         self.history
             .lock()
             .unwrap()
-            .insert((dataset.0, operation.0), bytes.clone());
-        objects.insert((dataset.0, key.to_owned()), (object.clone(), bytes));
-        Ok(object)
+            .insert((ds.0, op.0), bytes.clone());
+        objs.insert((ds.0, k.into()), (obj.clone(), bytes));
+        Ok(obj)
     }
     fn put_object_bytes(
         &self,
-        dataset: DatasetId,
-        key: &str,
-        mut bytes: &[u8],
-        condition: ObjectCondition,
-        metadata: &[u8],
+        ds: DatasetId,
+        k: &str,
+        mut b: &[u8],
+        c: ObjectCondition,
+        m: &[u8],
     ) -> Result<ObjectInfo> {
         self.buffered_puts.fetch_add(1, Ordering::Relaxed);
-        self.put_object(dataset, key, &mut bytes, condition, metadata)
+        self.put_object(ds, k, &mut b, c, m)
     }
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        let history = self.history.lock().unwrap();
-        let ObjectReference::Blob(receipt) = &object.reference else {
-            return Err(Error::InvalidArgument("reference"));
+    fn get_range(&self, o: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
+        let ObjectReference::Blob(r) = &o.reference else {
+            return Err(Error::InvalidArgument("ref"));
         };
-        let bytes = history
-            .get(&(object.dataset_id.0, receipt.operation_id.0))
+        let hist = self.history.lock().unwrap();
+        let data = hist
+            .get(&(o.dataset_id.0, r.operation_id.0))
             .ok_or(Error::NotFound)?;
-        let end = offset
-            .checked_add(length)
+        let end = off
+            .checked_add(len)
             .ok_or(Error::InvalidArgument("range"))?;
-        let range = bytes
-            .get(offset as usize..end as usize)
+        let sl = data
+            .get(off as usize..end as usize)
             .ok_or(Error::InvalidArgument("range"))?;
-        output.write_all(range)?;
+        out.write_all(sl)?;
         Ok(())
     }
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        let mut objects = self.objects.lock().unwrap();
-        if !matches_condition(
-            condition,
-            objects
-                .get(&(dataset.0, key.to_owned()))
-                .map(|(object, _)| object),
-        ) {
-            return Err(Error::Conflict("version".to_owned()));
+    fn delete_object(&self, ds: DatasetId, k: &str, c: ObjectCondition) -> Result<()> {
+        let mut objs = self.objects.lock().unwrap();
+        if !matches_cond(c, objs.get(&(ds.0, k.into())).map(|(o, _)| o)) {
+            return Err(Error::Conflict("version".into()));
         }
-        objects.remove(&(dataset.0, key.to_owned()));
+        objs.remove(&(ds.0, k.into()));
         Ok(())
     }
     fn list_objects(
         &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
+        ds: DatasetId,
+        p: &str,
+        a: Option<&str>,
+        l: usize,
     ) -> Result<ObjectPage> {
-        let objects = self.objects.lock().unwrap();
-        let mut found = objects
+        let objs = self.objects.lock().unwrap();
+        let mut found: Vec<_> = objs
             .iter()
-            .filter(|((id, key), _)| {
-                *id == dataset.0
-                    && key.starts_with(prefix)
-                    && after.is_none_or(|after| key.as_str() > after)
+            .filter(|((id, k), _)| {
+                *id == ds.0 && k.starts_with(p) && a.is_none_or(|x| k.as_str() > x)
             })
-            .map(|(_, (object, _))| object.clone())
-            .take(limit + 1)
-            .collect::<Vec<_>>();
-        let more = found.len() > limit;
-        found.truncate(limit);
-        let next_cursor = if more {
-            found.last().map(|object| object.key.clone())
-        } else {
-            None
-        };
+            .map(|(_, (o, _))| o.clone())
+            .take(l + 1)
+            .collect();
+        let more = found.len() > l;
+        found.truncate(l);
+        let next_cursor = more.then(|| found.last().map(|o| o.key.clone())).flatten();
         Ok(ObjectPage {
             objects: found,
             next_cursor,
         })
     }
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        let mut objects = self.objects.lock().unwrap();
-        let (mut object, data) = objects
-            .remove(&(dataset.0, source.to_owned()))
-            .ok_or(Error::NotFound)?;
-        object.key = destination.to_owned();
-        objects.insert((dataset.0, destination.to_owned()), (object, data));
+    fn rename_object(&self, ds: DatasetId, s: &str, d: &str) -> Result<()> {
+        let mut objs = self.objects.lock().unwrap();
+        let (mut o, b) = objs.remove(&(ds.0, s.into())).ok_or(Error::NotFound)?;
+        o.key = d.into();
+        objs.insert((ds.0, d.into()), (o, b));
         Ok(())
     }
 }
 
-fn matches_condition(condition: ObjectCondition, previous: Option<&ObjectInfo>) -> bool {
-    match condition {
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn matches_cond(c: ObjectCondition, prev: Option<&ObjectInfo>) -> bool {
+    match c {
         ObjectCondition::Any => true,
-        ObjectCondition::Missing => previous.is_none(),
-        ObjectCondition::Version(version) => {
-            previous.is_some_and(|object| object.version == version)
-        }
+        ObjectCondition::Missing => prev.is_none(),
+        ObjectCondition::Version(v) => prev.is_some_and(|o| o.version == v),
     }
 }
+
 struct Running {
     gateway: Gateway,
     address: SocketAddr,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
+
 impl Running {
-    async fn start(store: Arc<dyn ObjectService>, path: &std::path::Path) -> Self {
-        Self::start_with_policy(store, path, None).await
+    async fn start(store: Arc<dyn ObjectService>, path: &Path) -> Self {
+        Self::start_cfg(store, path, |_| {}).await
     }
-    async fn start_with_policy(
-        store: Arc<dyn ObjectService>,
-        path: &std::path::Path,
-        policy: Option<s3::Policy>,
-    ) -> Self {
-        Self::start_with_state(store, path, policy, None).await
+    async fn start_native(pool: &pool::Pool, path: &Path) -> Self {
+        let st = native_state(pool);
+        Self::start_cfg(pool.user_objects(), path, |c| c.persistent_state = Some(st)).await
     }
-    async fn start_with_state(
+    async fn start_cfg(
         store: Arc<dyn ObjectService>,
-        path: &std::path::Path,
-        policy: Option<s3::Policy>,
-        persistent: Option<s3::PersistentState>,
+        path: &Path,
+        adj: impl FnOnce(&mut Config),
     ) -> Self {
-        Self::start_with_timeout(store, path, policy, persistent, Duration::from_secs(10)).await
-    }
-    async fn start_with_timeout(
-        store: Arc<dyn ObjectService>,
-        path: &std::path::Path,
-        policy: Option<s3::Policy>,
-        persistent: Option<s3::PersistentState>,
-        timeout: Duration,
-    ) -> Self {
-        Self::start_with_admission(store, path, policy, persistent, timeout, 4).await
-    }
-    async fn start_with_admission(
-        store: Arc<dyn ObjectService>,
-        path: &std::path::Path,
-        policy: Option<s3::Policy>,
-        persistent: Option<s3::PersistentState>,
-        timeout: Duration,
-        active: usize,
-    ) -> Self {
-        Self::start_with_limits(store, path, policy, persistent, timeout, active, 64).await
-    }
-    async fn start_with_limits(
-        store: Arc<dyn ObjectService>,
-        path: &std::path::Path,
-        policy: Option<s3::Policy>,
-        persistent: Option<s3::PersistentState>,
-        timeout: Duration,
-        active: usize,
-        connections: usize,
-    ) -> Self {
-        let mut config = Config::new(path.to_owned());
-        config
-            .buckets
-            .insert("test-bucket".to_owned(), DatasetId(1));
-        config.credentials.push(Credential {
-            access_key: ACCESS.to_owned(),
-            secret_key: SECRET.to_owned(),
-            buckets: vec!["test-bucket".to_owned()],
+        let mut cfg = Config::new(path.to_owned());
+        cfg.buckets.insert("test-bucket".into(), DatasetId(1));
+        cfg.credentials.push(Credential {
+            access_key: ACCESS.into(),
+            secret_key: SECRET.into(),
+            buckets: vec!["test-bucket".into()],
             read: true,
             write: true,
         });
-        config.max_object_bytes = 8 * 1024 * 1024;
-        config.max_spool_bytes = 64 * 1024 * 1024;
-        config.request_timeout = timeout;
-        config.max_active_requests = active;
-        config.max_connections = connections;
-        config.persistent_state = persistent;
-        if let Some(policy) = policy {
-            config.policies.insert(ACCESS.to_owned(), policy);
-        }
-        Self::serve_config(store, config).await
+        (cfg.max_object_bytes, cfg.max_spool_bytes) = (8 << 20, 64 << 20);
+        cfg.request_timeout = Duration::from_secs(10);
+        (cfg.max_active_requests, cfg.max_connections) = (4, 64);
+        adj(&mut cfg);
+        Self::serve_config(store, cfg).await
     }
-
-    async fn serve_config(store: Arc<dyn ObjectService>, config: Config) -> Self {
-        let gateway = Gateway::new(store, config).unwrap();
-        let handle = gateway.clone();
+    async fn serve_config(store: Arc<dyn ObjectService>, cfg: Config) -> Self {
+        let gw = Gateway::new(store, cfg).unwrap();
+        let handle = gw.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            gateway
-                .serve(listener, async {
-                    let _ = rx.await;
-                })
-                .await
-        });
+        let task = tokio::spawn(async move { gw.serve(listener, async { _ = rx.await }).await });
         Self {
             gateway: handle,
             address,
@@ -306,727 +239,134 @@ impl Running {
     }
     async fn stop(self) {
         let _ = self.stop.send(());
-        tokio::time::timeout(Duration::from_secs(12), self.task)
+        let r = tokio::time::timeout(Duration::from_secs(12), self.task).await;
+        r.unwrap().unwrap().unwrap();
+    }
+    async fn req(&self, m: &str, p: &str) -> Response {
+        request(self.address, m, p, vec![], &[], Some(SECRET)).await
+    }
+    async fn call(&self, m: &str, p: &str, b: &[u8], h: &[(&str, &str)]) -> Response {
+        request(self.address, m, p, b.to_vec(), h, Some(SECRET)).await
+    }
+    async fn st(&self, m: &str, p: &str, b: &[u8], h: &[(&str, &str)]) -> u16 {
+        self.call(m, p, b, h).await.status
+    }
+    async fn get(&self, p: &str) -> Response {
+        self.req("GET", p).await
+    }
+    async fn put(&self, p: &str, b: &[u8]) -> u16 {
+        self.st("PUT", p, b, &[]).await
+    }
+    async fn del(&self, p: &str) -> u16 {
+        self.st("DELETE", p, &[], &[]).await
+    }
+    async fn init_mpu(&self, k: &str, h: &[(&str, &str)]) -> String {
+        let r = self
+            .call("POST", &format!("/test-bucket/{k}?uploads"), &[], h)
+            .await;
+        assert_eq!(r.status, 200);
+        r.tag("UploadId")
+    }
+    async fn part(&self, k: &str, id: &str, n: u32, b: &[u8], h: &[(&str, &str)]) -> Response {
+        let p = format!("/test-bucket/{k}?uploadId={id}&partNumber={n}");
+        self.call("PUT", &p, b, h).await
+    }
+    async fn done_mpu(&self, k: &str, id: &str, xml: &[u8], h: &[(&str, &str)]) -> Response {
+        self.call("POST", &format!("/test-bucket/{k}?uploadId={id}"), xml, h)
             .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+    }
+    async fn write_head(
+        &self,
+        m: &str,
+        p: &str,
+        b: &[u8],
+        h: &[(&str, &str)],
+        extra_raw: &str,
+    ) -> tokio::net::TcpStream {
+        let mut sock = tokio::net::TcpStream::connect(self.address).await.unwrap();
+        let mut raw = format!("{m} {p} HTTP/1.1\r\n{extra_raw}");
+        for (k, v) in signed_headers(self.address, m, p, b, h, (ACCESS, Some(SECRET))) {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        raw.push_str("\r\n");
+        sock.write_all(raw.as_bytes()).await.unwrap();
+        sock
+    }
+}
+
+async fn wait_for(dur: Duration, mut pred: impl FnMut() -> bool) {
+    let dl = tokio::time::Instant::now() + dur;
+    while !pred() {
+        assert!(tokio::time::Instant::now() < dl);
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
 struct FailRecordBatch {
-    inner: Arc<dyn contracts::StateStore>,
+    inner: Arc<dyn StateStore>,
     prefix: &'static str,
     phase: Option<&'static str>,
-    armed: std::sync::atomic::AtomicBool,
+    armed: AtomicBool,
 }
-impl contracts::StateStore for FailRecordBatch {
-    fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
-        self.inner.load(key)
+
+impl StateStore for FailRecordBatch {
+    fn load(&self, k: &str) -> Result<Option<StateValue>> {
+        self.inner.load(k)
     }
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.inner.save(key, bytes)
+    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
+        self.inner.save(k, b)
     }
-    fn remove(&self, key: &str) -> Result<()> {
-        self.inner.remove(key)
+    fn remove(&self, k: &str) -> Result<()> {
+        self.inner.remove(k)
     }
-    fn list(
-        &self,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<contracts::StatePage> {
-        self.inner.list(prefix, after, limit)
+    fn list(&self, p: &str, a: Option<&str>, l: usize) -> Result<StatePage> {
+        self.inner.list(p, a, l)
     }
-    fn apply(&self, changes: &[contracts::StateMutation]) -> Result<()> {
-        let matches = changes.iter().any(|change| {
-            change.key.starts_with(self.prefix)
-                && change.value.as_ref().is_some_and(|bytes| {
-                    self.phase.is_none_or(|phase| {
-                        serde_json::from_slice::<serde_json::Value>(bytes)
-                            .ok()
-                            .and_then(|value| {
-                                value
-                                    .get("phase")
-                                    .and_then(|value| value.as_str())
-                                    .map(str::to_owned)
-                            })
-                            .as_deref()
-                            == Some(phase)
+    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+        let hit = changes.iter().any(|c| {
+            c.key.starts_with(self.prefix)
+                && c.value.as_ref().is_some_and(|b| {
+                    self.phase.is_none_or(|ph| {
+                        serde_json::from_slice::<serde_json::Value>(b)
+                            .is_ok_and(|v| v["phase"] == ph)
                     })
                 })
         });
-        if matches && self.armed.swap(false, Ordering::AcqRel) {
-            return Err(Error::Io(std::io::Error::other(
-                "injected state publication failure",
-            )));
+        if hit && self.armed.swap(false, Ordering::AcqRel) {
+            return Err(Error::Io(std::io::Error::other("injected state failure")));
         }
         self.inner.apply(changes)
     }
 }
 
-fn native_state(pool: &pool::Pool) -> s3::PersistentState {
-    s3::PersistentState {
+fn native_state(pool: &pool::Pool) -> PersistentState {
+    PersistentState {
         records: pool.protocol_records("s3-state").unwrap(),
         parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
+fn crc64nvme(data: &[u8]) -> String {
     use s3s::crypto::Checksum as _;
-
-    // 1. Failed part reference recovery without quota leak, ordered paged upload listing,
-    //    raw pool reopen with CRC64NVME FULL_OBJECT, idempotent replay, and TTL cleanup.
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("pool.img");
-    let transient = dir.path().join("transient");
-    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
-    let records: Arc<dyn contracts::StateStore> = Arc::new(FailRecordBatch {
-        inner: pool.protocol_records("s3-state").unwrap(),
-        prefix: "p/",
-        phase: None,
-        armed: std::sync::atomic::AtomicBool::new(true),
-    });
-    let persistent = s3::PersistentState {
-        records: records.clone(),
-        parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
-    };
-    let server =
-        Running::start_with_state(pool.user_objects(), &transient, None, Some(persistent)).await;
-    assert!(!transient.join("uploads").exists());
-    assert!(!transient.join("objects").exists());
-
-    // Failed part publication leaves a recovery intent and retry/abort restores exact quota.
-    let created = request(
-        server.address,
-        "POST",
-        "/test-bucket/retry?uploads",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    let retry_id = created.tag("UploadId");
-    let retry_body = b"retry payload";
-    let failed = request(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/retry?uploadId={retry_id}&partNumber=1"),
-        retry_body.to_vec(),
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(failed.status, 500, "{}", failed.text());
-    assert_eq!(records.list("q/", None, 128).unwrap().keys.len(), 1);
-    let retry = request(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/retry?uploadId={retry_id}&partNumber=1"),
-        retry_body.to_vec(),
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(retry.status, 200, "{}", retry.text());
-    let control: serde_json::Value =
-        serde_json::from_slice(&records.load("control").unwrap().unwrap()).unwrap();
-    assert_eq!(
-        control["bytes"].as_u64(),
-        Some(64 * 1024 + 4096 + retry_body.len() as u64)
-    );
-    assert_eq!(control["slots"].as_u64(), Some(1));
-    assert_eq!(
-        request(
-            server.address,
-            "DELETE",
-            &format!("/test-bucket/retry?uploadId={retry_id}"),
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await
-        .status,
-        204
-    );
-    let control: serde_json::Value =
-        serde_json::from_slice(&records.load("control").unwrap().unwrap()).unwrap();
-    assert_eq!(control["bytes"].as_u64(), Some(0));
-    assert_eq!(control["slots"].as_u64(), Some(0));
-
-    // Ordered paged upload listing via raw index.
-    let mut listing_ids = Vec::new();
-    for key in ["a/x", "a-", "b"] {
-        let created = request(
-            server.address,
-            "POST",
-            &format!("/test-bucket/{key}?uploads"),
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(created.status, 200, "{}", created.text());
-        listing_ids.push((key, created.tag("UploadId")));
-    }
-    let first = request(
-        server.address,
-        "GET",
-        "/test-bucket?uploads&max-uploads=1",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(first.status, 200, "{}", first.text());
-    assert!(first.text().contains("<Key>a-</Key>"), "{}", first.text());
-    let marker = first.tag("NextUploadIdMarker");
-    let second = request(
-        server.address,
-        "GET",
-        &format!("/test-bucket?uploads&max-uploads=1&key-marker=a-&upload-id-marker={marker}"),
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(second.status, 200, "{}", second.text());
-    assert!(
-        second.text().contains("<Key>a/x</Key>"),
-        "{}",
-        second.text()
-    );
-    for (key, id) in listing_ids {
-        assert_eq!(
-            request(
-                server.address,
-                "DELETE",
-                &format!("/test-bucket/{key}?uploadId={id}"),
-                vec![],
-                &[],
-                Some(SECRET),
-            )
-            .await
-            .status,
-            204
-        );
-    }
-
-    // 5 MiB part + CRC64NVME FULL_OBJECT survives raw reopen after transient directory deletion.
-    let payload = vec![7; 5 * 1024 * 1024];
-    let mut digest = s3s::checksum::ChecksumHasher {
+    let mut h = s3s::checksum::ChecksumHasher {
         crc64nvme: Some(s3s::crypto::Crc64Nvme::new()),
         ..Default::default()
     };
-    digest.update(&payload);
-    let checksum = digest.finalize().checksum_crc64nvme.unwrap();
-    let created = request(
-        server.address,
-        "POST",
-        "/test-bucket/raw-multi?uploads",
-        vec![],
-        &[
-            ("x-amz-checksum-algorithm", "CRC64NVME"),
-            ("x-amz-checksum-type", "FULL_OBJECT"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(created.status, 200, "{}", created.text());
-    let id = created.tag("UploadId");
-    let part = request(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/raw-multi?uploadId={id}&partNumber=1"),
-        payload.clone(),
-        &[("x-amz-checksum-crc64nvme", &checksum)],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(part.status, 200, "{}", part.text());
-    let etag = part.headers["etag"].to_str().unwrap().to_owned();
-    let listed = request(
-        server.address,
-        "GET",
-        "/test-bucket?list-type=2",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(listed.status, 200, "{}", listed.text());
-    assert!(
-        !listed.text().contains("<Key>"),
-        "private part leaked: {}",
-        listed.text()
-    );
-    server.stop().await;
-    drop(records);
-    drop(pool);
-    std::fs::remove_dir_all(&transient).unwrap();
-
-    let pool = pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &transient,
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    let listed = request(
-        server.address,
-        "GET",
-        &format!("/test-bucket/raw-multi?uploadId={id}"),
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(listed.status, 200, "{}", listed.text());
-    assert!(listed.text().contains("<PartNumber>1</PartNumber>"));
-    let xml = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag><ChecksumCRC64NVME>{checksum}</ChecksumCRC64NVME></Part></CompleteMultipartUpload>"
-    );
-    let completed = request(
-        server.address,
-        "POST",
-        &format!("/test-bucket/raw-multi?uploadId={id}"),
-        xml.clone().into_bytes(),
-        &[
-            ("x-amz-checksum-crc64nvme", &checksum),
-            ("x-amz-checksum-type", "FULL_OBJECT"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(completed.status, 200, "{}", completed.text());
-    assert!(completed.text().contains(&checksum));
-    let object = request(
-        server.address,
-        "GET",
-        "/test-bucket/raw-multi",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(object.status, 200, "{}", object.text());
-    assert_eq!(object.body.len(), payload.len());
-    assert!(object.body.iter().all(|byte| *byte == 7));
-    server.stop().await;
-    drop(pool);
-    std::fs::remove_dir_all(&transient).unwrap();
-
-    let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
-    let records = pool.protocol_records("s3-state").unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &transient,
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    let replay = request(
-        server.address,
-        "POST",
-        &format!("/test-bucket/raw-multi?uploadId={id}"),
-        xml.into_bytes(),
-        &[
-            ("x-amz-checksum-crc64nvme", &checksum),
-            ("x-amz-checksum-type", "FULL_OBJECT"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(replay.status, 200, "{}", replay.text());
-    assert_eq!(completed.tag("ETag"), replay.tag("ETag"));
-
-    // Expire completed upload record via raw records and verify cleanup preserves object.
-    let key = format!("u/{id}");
-    let old = records.load(&key).unwrap().unwrap();
-    let mut upload: serde_json::Value = serde_json::from_slice(&old).unwrap();
-    let touched = upload["session"]["touched"].as_u64().unwrap();
-    upload["session"]["touched"] = serde_json::Value::from(0);
-    records
-        .apply(&[
-            contracts::StateMutation {
-                key,
-                condition: contracts::StateCondition::Revision(ChunkId::from_bytes(&old)),
-                value: Some(serde_json::to_vec(&upload).unwrap()),
-            },
-            contracts::StateMutation {
-                key: format!("t/{touched:020}/{id}"),
-                condition: contracts::StateCondition::Any,
-                value: None,
-            },
-            contracts::StateMutation {
-                key: format!("t/{:020}/{id}", 0),
-                condition: contracts::StateCondition::Missing,
-                value: Some(id.as_bytes().to_vec()),
-            },
-        ])
-        .unwrap();
-    server.gateway.cleanup_multipart().await.unwrap();
-    assert!(records.load(&format!("u/{id}")).unwrap().is_none());
-    let control: serde_json::Value =
-        serde_json::from_slice(&records.load("control").unwrap().unwrap()).unwrap();
-    assert_eq!(control["slots"].as_u64(), Some(0));
-    assert_eq!(control["bytes"].as_u64(), Some(0));
-    assert_eq!(
-        request(
-            server.address,
-            "GET",
-            "/test-bucket/raw-multi",
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await
-        .body
-        .len(),
-        payload.len()
-    );
-    server.stop().await;
-    drop(pool);
-
-    // 2. Publication ledger replays original completion after crash + external overwrite/delete-recreate
-    //    across both native user_objects and shared FileObjects backends.
-    for shared in [false, true] {
-        for delete_first in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let image = dir.path().join("pool.img");
-            let transient = dir.path().join("tmp");
-            let pool =
-                pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
-            let backend: Arc<dyn ObjectService> = if shared {
-                Arc::new(
-                    objects::FileObjects::new(pool.filesystem(DatasetId(1), true).unwrap())
-                        .unwrap(),
-                )
-            } else {
-                pool.user_objects()
-            };
-            let persistent = s3::PersistentState {
-                records: Arc::new(FailRecordBatch {
-                    inner: pool.protocol_records("s3-state").unwrap(),
-                    prefix: "u/",
-                    phase: Some("Done"),
-                    armed: std::sync::atomic::AtomicBool::new(true),
-                }),
-                parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
-            };
-            let server =
-                Running::start_with_state(backend.clone(), &transient, None, Some(persistent))
-                    .await;
-            let created = request(
-                server.address,
-                "POST",
-                "/test-bucket/replay?uploads",
-                vec![],
-                &[],
-                Some(SECRET),
-            )
-            .await;
-            let id = created.tag("UploadId");
-            let part = request(
-                server.address,
-                "PUT",
-                &format!("/test-bucket/replay?uploadId={id}&partNumber=1"),
-                b"completed body".to_vec(),
-                &[],
-                Some(SECRET),
-            )
-            .await;
-            let etag = part.headers["etag"].to_str().unwrap();
-            let xml = format!(
-                "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
-            );
-            let failed = request(
-                server.address,
-                "POST",
-                &format!("/test-bucket/replay?uploadId={id}"),
-                xml.clone().into_bytes(),
-                &[],
-                Some(SECRET),
-            )
-            .await;
-            assert_eq!(failed.status, 500, "{}", failed.text());
-            let original = request(
-                server.address,
-                "HEAD",
-                "/test-bucket/replay",
-                vec![],
-                &[],
-                Some(SECRET),
-            )
-            .await;
-            assert_eq!(original.status, 200);
-            let original_etag = original.headers["etag"].to_str().unwrap().to_owned();
-            if delete_first {
-                let deleted = request(
-                    server.address,
-                    "DELETE",
-                    "/test-bucket/replay",
-                    vec![],
-                    &[],
-                    Some(SECRET),
-                )
-                .await;
-                assert_eq!(deleted.status, 204);
-            }
-            let overwritten = request(
-                server.address,
-                "PUT",
-                "/test-bucket/replay",
-                b"external replacement".to_vec(),
-                &[],
-                Some(SECRET),
-            )
-            .await;
-            assert_eq!(overwritten.status, 200, "{}", overwritten.text());
-            let version = backend.head_object(DatasetId(1), "replay").unwrap().version;
-            server.stop().await;
-            drop(backend);
-            drop(pool);
-            std::fs::remove_dir_all(&transient).unwrap();
-            let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
-            let backend: Arc<dyn ObjectService> = if shared {
-                Arc::new(
-                    objects::FileObjects::new(pool.filesystem(DatasetId(1), false).unwrap())
-                        .unwrap(),
-                )
-            } else {
-                pool.user_objects()
-            };
-            let server = Running::start_with_state(
-                backend.clone(),
-                &transient,
-                None,
-                Some(native_state(&pool)),
-            )
-            .await;
-            let replay = request(
-                server.address,
-                "POST",
-                &format!("/test-bucket/replay?uploadId={id}"),
-                xml.into_bytes(),
-                &[],
-                Some(SECRET),
-            )
-            .await;
-            assert_eq!(replay.status, 200, "{}", replay.text());
-            assert_eq!(replay.tag("ETag"), original_etag);
-            let visible = request(
-                server.address,
-                "GET",
-                "/test-bucket/replay",
-                vec![],
-                &[],
-                Some(SECRET),
-            )
-            .await;
-            assert_eq!(visible.body, b"external replacement");
-            assert_eq!(
-                backend.head_object(DatasetId(1), "replay").unwrap().version,
-                version
-            );
-            server.stop().await;
-        }
-    }
+    h.update(data);
+    h.finalize().checksum_crc64nvme.unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        dir.path().join("pool.img"),
-        32 << 20,
-        volume::Limits::default(),
-    )
-    .unwrap();
-    let filesystem = pool.filesystem(DatasetId(1), true).unwrap();
-    let objects = Arc::new(objects::FileObjects::new(filesystem.clone()).unwrap());
-    let server = Running::start(objects.clone(), &dir.path().join("gateway")).await;
-    let put = request(
-        server.address,
-        "PUT",
-        "/test-bucket/dir/file",
-        b"hello".to_vec(),
-        &[("content-type", "text/plain"), ("x-amz-meta-source", "s3")],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(put.status, 200, "{}", put.text());
-    let old_etag = put.headers["etag"].to_str().unwrap().to_owned();
-    let parent = filesystem.lookup(1, "dir").unwrap();
-    let inode = filesystem.lookup(parent, "file").unwrap();
-    let mut bytes = [0u8; 5];
-    filesystem.read(inode, 0, &mut bytes).unwrap();
-    assert_eq!(&bytes, b"hello");
-    assert_eq!(
-        objects
-            .head_object(DatasetId(1), "dir/file")
-            .unwrap()
-            .content_hash,
-        Some(ChunkId::from_bytes(b"hello"))
-    );
-    filesystem.write(inode, 0, b"world").unwrap();
-    let get = request(
-        server.address,
-        "GET",
-        "/test-bucket/dir/file",
-        vec![],
-        &[("x-amz-checksum-mode", "ENABLED")],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(get.status, 200, "{}", get.text());
-    assert_eq!(get.body, b"world");
-    assert!(get.headers["etag"].to_str().unwrap().starts_with("\"v1-"));
-    assert_ne!(get.headers["etag"], old_etag);
-    assert!(!get.headers.contains_key("x-amz-meta-source"));
-    assert!(!get.headers.contains_key("x-amz-checksum-sha256"));
-    assert_eq!(
-        objects
-            .head_object(DatasetId(1), "dir/file")
-            .unwrap()
-            .content_hash,
-        None
-    );
-    let conditional = request(
-        server.address,
-        "PUT",
-        "/test-bucket/dir/file",
-        b"stale".to_vec(),
-        &[("if-match", &old_etag)],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(conditional.status, 412, "{}", conditional.text());
-    let native = filesystem
-        .create_node(
-            1,
-            "native",
-            filesystem::model::Kind::File,
-            &Default::default(),
-            None,
-        )
-        .unwrap();
-    filesystem
-        .write(native, 0, b"from native filesystem")
-        .unwrap();
-    let get = request(
-        server.address,
-        "GET",
-        "/test-bucket/native",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(get.status, 200, "{}", get.text());
-    assert_eq!(get.body, b"from native filesystem");
-    let deleted = request(
-        server.address,
-        "DELETE",
-        "/test-bucket/dir/file",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(deleted.status, 204);
-    assert!(filesystem.lookup(parent, "file").is_err());
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn iam_explicit_prefix_deny_overrides_allow_including_copy_source() {
-    let dir = tempfile::tempdir().unwrap();
-    let policy=s3::Policy::from_json(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#).unwrap();
-    let server =
-        Running::start_with_policy(Arc::new(MemoryStore::default()), dir.path(), Some(policy))
-            .await;
-    assert_eq!(
-        request(
-            server.address,
-            "PUT",
-            "/test-bucket/private/secret",
-            b"secret".to_vec(),
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        200
-    );
-    assert_eq!(
-        request(
-            server.address,
-            "GET",
-            "/test-bucket/private/secret",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        403
-    );
-    assert_eq!(
-        request(
-            server.address,
-            "HEAD",
-            "/test-bucket/private/secret",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        403
-    );
-    assert_eq!(
-        request(
-            server.address,
-            "PUT",
-            "/test-bucket/public-copy",
-            vec![],
-            &[("x-amz-copy-source", "/test-bucket/private/secret")],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        403
-    );
-    assert_eq!(
-        request(
-            server.address,
-            "PUT",
-            "/test-bucket/public",
-            b"public".to_vec(),
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        200
-    );
-    assert_eq!(
-        request(
-            server.address,
-            "GET",
-            "/test-bucket/public",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        200
-    );
-    server.stop().await;
+fn complete_xml(parts: &[(u32, &str, Option<&str>)]) -> Vec<u8> {
+    let inner: String = parts
+        .iter()
+        .map(|(n, e, crc)| {
+            let ck = crc.map_or(String::new(), |c| {
+                format!("<ChecksumCRC64NVME>{c}</ChecksumCRC64NVME>")
+            });
+            format!("<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag>{ck}</Part>")
+        })
+        .collect();
+    format!("<CompleteMultipartUpload>{inner}</CompleteMultipartUpload>").into_bytes()
 }
 
 struct Response {
@@ -1034,19 +374,21 @@ struct Response {
     headers: http::HeaderMap,
     body: Vec<u8>,
 }
+
 impl Response {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+    fn hdr(&self, name: &str) -> &str {
+        self.headers[name].to_str().unwrap()
+    }
+    fn etag(&self) -> String {
+        self.hdr("etag").to_owned()
+    }
     fn tag(&self, name: &str) -> String {
-        let text = self.text();
-        text.split_once(&format!("<{name}>"))
-            .unwrap()
-            .1
-            .split_once(&format!("</{name}>"))
-            .unwrap()
-            .0
-            .to_owned()
+        let t = self.text();
+        let rest = t.split_once(&format!("<{name}>")).unwrap().1;
+        rest.split_once(&format!("</{name}>")).unwrap().0.to_owned()
     }
 }
 
@@ -1056,124 +398,118 @@ fn hmac(key: &[u8], data: &str) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+fn amz_timestamp() -> String {
+    let mut ts = Vec::new();
+    let fmt = s3s::dto::TimestampFormat::DateTime;
+    s3s::dto::Timestamp::from(SystemTime::now())
+        .format(fmt, &mut ts)
+        .unwrap();
+    String::from_utf8(ts).unwrap()[..19].replace(['-', ':'], "") + "Z"
+}
+
+fn sigv4_signature(sec: &str, date: &str, sts: &str) -> String {
+    let k1 = hmac(format!("AWS4{sec}").as_bytes(), date);
+    let k = hmac(&hmac(&hmac(&k1, "us-east-1"), "s3"), "aws4_request");
+    hex::encode(hmac(&k, sts))
+}
+
 async fn request(
-    address: SocketAddr,
-    method: &str,
-    path: &str,
-    body: Vec<u8>,
-    extra: &[(&str, &str)],
-    secret: Option<&str>,
+    addr: SocketAddr,
+    m: &str,
+    p: &str,
+    b: Vec<u8>,
+    h: &[(&str, &str)],
+    sec: Option<&str>,
 ) -> Response {
-    request_using(address, method, path, body, extra, (ACCESS, secret)).await
+    request_using(addr, m, p, b, h, (ACCESS, sec)).await
 }
 
 async fn request_using(
-    address: SocketAddr,
-    method: &str,
-    path: &str,
-    body: Vec<u8>,
-    extra: &[(&str, &str)],
-    credential: (&str, Option<&str>),
+    addr: SocketAddr,
+    m: &str,
+    p: &str,
+    b: Vec<u8>,
+    h: &[(&str, &str)],
+    cred: (&str, Option<&str>),
 ) -> Response {
-    let headers = signed_headers(address, method, path, &body, extra, credential);
-    send(address, method, path, body, headers.into_iter().collect()).await
+    let hdrs = signed_headers(addr, m, p, &b, h, cred);
+    send(addr, m, p, b, hdrs.into_iter().collect()).await
 }
 
 fn signed_headers(
-    address: SocketAddr,
-    method: &str,
+    addr: SocketAddr,
+    m: &str,
     path: &str,
     body: &[u8],
     extra: &[(&str, &str)],
-    credential: (&str, Option<&str>),
+    (ak, sec): (&str, Option<&str>),
 ) -> BTreeMap<String, String> {
-    let (access, secret) = credential;
-    let mut timestamp = Vec::new();
-    s3s::dto::Timestamp::from(std::time::SystemTime::now())
-        .format(s3s::dto::TimestampFormat::DateTime, &mut timestamp)
-        .unwrap();
-    let timestamp = String::from_utf8(timestamp).unwrap();
-    let amzdate = timestamp[..19].replace(['-', ':'], "") + "Z";
+    let amzdate = amz_timestamp();
     let date = &amzdate[..8];
-    let payload = hex::encode(Sha256::digest(body));
-    let mut headers = BTreeMap::new();
-    headers.insert("host".to_owned(), address.to_string());
-    headers.insert("x-amz-content-sha256".to_owned(), payload.clone());
-    headers.insert("x-amz-date".to_owned(), amzdate.clone());
-    for (name, value) in extra {
-        headers.insert(name.to_ascii_lowercase(), (*value).to_owned());
+    let mut hdrs = BTreeMap::from([
+        ("host".into(), addr.to_string()),
+        (
+            "x-amz-content-sha256".into(),
+            hex::encode(Sha256::digest(body)),
+        ),
+        ("x-amz-date".into(), amzdate.clone()),
+    ]);
+    for (k, v) in extra {
+        hdrs.insert(k.to_ascii_lowercase(), (*v).to_owned());
     }
-    if let Some(secret) = secret {
-        let (uri, query) = path.split_once('?').unwrap_or((path, ""));
-        let mut query = query
+    if let Some(sec) = sec {
+        let (uri, q) = path.split_once('?').unwrap_or((path, ""));
+        let mut qp: Vec<_> = q
             .split('&')
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                let (key, value) = part.split_once('=').unwrap_or((part, ""));
-                (key, value)
-            })
-            .collect::<Vec<_>>();
-        query.sort_unstable();
-        let query = query
+            .filter(|p| !p.is_empty())
+            .map(|p| p.split_once('=').unwrap_or((p, "")))
+            .collect();
+        qp.sort_unstable();
+        let qstr = qp
             .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
+            .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("&");
-        let signed = headers.keys().cloned().collect::<Vec<_>>().join(";");
-        let canonical_headers = headers
+        let signed = hdrs.keys().cloned().collect::<Vec<_>>().join(";");
+        let canon_h: String = hdrs
             .iter()
-            .map(|(key, value)| format!("{key}:{}\n", value.trim()))
-            .collect::<String>();
-        let canonical =
-            format!("{method}\n{uri}\n{query}\n{canonical_headers}\n{signed}\n{payload}");
+            .map(|(k, v)| format!("{k}:{}\n", v.trim()))
+            .collect();
+        let ph = &hdrs["x-amz-content-sha256"];
+        let canon = format!("{m}\n{uri}\n{qstr}\n{canon_h}\n{signed}\n{ph}");
         let scope = format!("{date}/us-east-1/s3/aws4_request");
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amzdate}\n{scope}\n{}",
-            hex::encode(Sha256::digest(canonical.as_bytes()))
+        let ch = hex::encode(Sha256::digest(canon.as_bytes()));
+        let sts = format!("AWS4-HMAC-SHA256\n{amzdate}\n{scope}\n{ch}");
+        let sig = sigv4_signature(sec, date, &sts);
+        let auth = format!(
+            "AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed}, Signature={sig}"
         );
-        let datekey = hmac(format!("AWS4{secret}").as_bytes(), date);
-        let regionkey = hmac(&datekey, "us-east-1");
-        let servicekey = hmac(&regionkey, "s3");
-        let signingkey = hmac(&servicekey, "aws4_request");
-        let signature = hex::encode(hmac(&signingkey, &string_to_sign));
-        headers.insert("authorization".to_owned(),format!("AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={signed}, Signature={signature}"));
+        hdrs.insert("authorization".into(), auth);
     }
-    headers
+    hdrs
 }
 
 async fn send(
-    address: SocketAddr,
-    method: &str,
+    addr: SocketAddr,
+    m: &str,
     path: &str,
     body: Vec<u8>,
-    headers: Vec<(String, String)>,
+    hdrs: Vec<(String, String)>,
 ) -> Response {
-    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
-    let io = hyper_util::rt::TokioIo::new(socket);
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let mut request = http::Request::builder()
-        .method(method)
+    let io = hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(async move { _ = conn.await });
+    let mut req = http::Request::builder()
+        .method(m)
         .uri(path)
         .header("connection", "close");
-    for (name, value) in headers {
-        request = request.header(name, value);
+    for (k, v) in hdrs {
+        req = req.header(k, v);
     }
-    let response = sender
-        .send_request(request.body(Full::new(Bytes::from(body))).unwrap())
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes()
-        .to_vec();
+    let body = Full::new(Bytes::from(body));
+    let res = sender.send_request(req.body(body).unwrap()).await.unwrap();
+    let (status, headers) = (res.status().as_u16(), res.headers().clone());
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
     Response {
         status,
         headers,
@@ -1182,444 +518,386 @@ async fn send(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn signed_http_objects_ranges_conditions_copy_and_default_deny() {
+async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Running::start(Arc::new(MemoryStore::default()), dir.path()).await;
-    let address = server.address;
+    let (img, tr) = (dir.path().join("pool.img"), dir.path().join("transient"));
+    let pool = pool::Pool::create_image(&img, 32 << 20, volume::Limits::default()).unwrap();
+    let recs: Arc<dyn StateStore> = Arc::new(FailRecordBatch {
+        inner: pool.protocol_records("s3-state").unwrap(),
+        prefix: "p/",
+        phase: None,
+        armed: AtomicBool::new(true),
+    });
+    let parts = pool.tenant_protocol_objects("s3-parts").unwrap();
+    let st = PersistentState {
+        records: recs.clone(),
+        parts,
+    };
+    let srv = Running::start_cfg(pool.user_objects(), &tr, |c| c.persistent_state = Some(st)).await;
+    assert!(!tr.join("uploads").exists() && !tr.join("objects").exists());
+
+    // 1. Failed part publication leaves recovery intent; retry + abort restore exact quota.
+    let rid = srv.init_mpu("retry", &[]).await;
+    let body = b"retry payload";
+    assert_eq!(srv.part("retry", &rid, 1, body, &[]).await.status, 500);
+    assert_eq!(recs.list("q/", None, 128).unwrap().keys.len(), 1);
+    assert_eq!(srv.part("retry", &rid, 1, body, &[]).await.status, 200);
+    let ctl = |r: &dyn StateStore| {
+        let raw = r.load("control").unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        (v["bytes"].as_u64(), v["slots"].as_u64())
+    };
     assert_eq!(
-        request(address, "GET", "/test-bucket/key", vec![], &[], None)
+        ctl(recs.as_ref()),
+        (Some(64 * 1024 + 4096 + body.len() as u64), Some(1))
+    );
+    assert_eq!(
+        srv.del(&format!("/test-bucket/retry?uploadId={rid}")).await,
+        204
+    );
+    assert_eq!(ctl(recs.as_ref()), (Some(0), Some(0)));
+
+    // 2. Ordered paged upload listing via raw index.
+    let mut ids = Vec::new();
+    for k in ["a/x", "a-", "b"] {
+        ids.push((k, srv.init_mpu(k, &[]).await));
+    }
+    let p1 = srv.get("/test-bucket?uploads&max-uploads=1").await;
+    assert!(p1.status == 200 && p1.text().contains("<Key>a-</Key>"));
+    let m1 = p1.tag("NextUploadIdMarker");
+    let u2 = format!("/test-bucket?uploads&max-uploads=1&key-marker=a-&upload-id-marker={m1}");
+    let p2 = srv.get(&u2).await;
+    assert!(p2.status == 200 && p2.text().contains("<Key>a/x</Key>"));
+    for (k, id) in ids {
+        assert_eq!(
+            srv.del(&format!("/test-bucket/{k}?uploadId={id}")).await,
+            204
+        );
+    }
+
+    // 3. 5 MiB part + CRC64NVME FULL_OBJECT survives raw reopen, idempotent replay, and TTL cleanup.
+    let payload = vec![7u8; 5 << 20];
+    let ck = crc64nvme(&payload);
+    let ck_h = [
+        ("x-amz-checksum-crc64nvme", ck.as_str()),
+        ("x-amz-checksum-type", "FULL_OBJECT"),
+    ];
+    let init_h = [
+        ("x-amz-checksum-algorithm", "CRC64NVME"),
+        ("x-amz-checksum-type", "FULL_OBJECT"),
+    ];
+    let id = srv.init_mpu("raw-multi", &init_h).await;
+    let p = srv
+        .part(
+            "raw-multi",
+            &id,
+            1,
+            &payload,
+            &[("x-amz-checksum-crc64nvme", &ck)],
+        )
+        .await;
+    assert_eq!(p.status, 200);
+    let etag = p.etag();
+    assert!(
+        !srv.get("/test-bucket?list-type=2")
             .await
-            .status,
-        403
+            .text()
+            .contains("<Key>")
+    );
+    srv.stop().await;
+    drop((recs, pool));
+    std::fs::remove_dir_all(&tr).unwrap();
+
+    let pool = pool::Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
+    let srv = Running::start_native(&pool, &tr).await;
+    let lp = srv
+        .get(&format!("/test-bucket/raw-multi?uploadId={id}"))
+        .await;
+    assert!(lp.text().contains("<PartNumber>1</PartNumber>"));
+    let xml = complete_xml(&[(1, &etag, Some(&ck))]);
+    let done = srv.done_mpu("raw-multi", &id, &xml, &ck_h).await;
+    assert!(done.status == 200 && done.text().contains(&ck));
+    let obj = srv.get("/test-bucket/raw-multi").await;
+    assert!(
+        obj.status == 200 && obj.body.len() == payload.len() && obj.body.iter().all(|b| *b == 7)
+    );
+    srv.stop().await;
+    drop(pool);
+    std::fs::remove_dir_all(&tr).unwrap();
+
+    let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
+    let recs = pool.protocol_records("s3-state").unwrap();
+    let srv = Running::start_native(&pool, &tr).await;
+    let rep = srv.done_mpu("raw-multi", &id, &xml, &ck_h).await;
+    assert!(rep.status == 200 && rep.tag("ETag") == done.tag("ETag"));
+
+    let key = format!("u/{id}");
+    let old = recs.load(&key).unwrap().unwrap();
+    let mut up: serde_json::Value = serde_json::from_slice(&old).unwrap();
+    let touched = up["session"]["touched"].as_u64().unwrap();
+    up["session"]["touched"] = 0.into();
+    let m = [
+        StateMutation {
+            key,
+            condition: StateCondition::Revision(ChunkId::from_bytes(&old)),
+            value: Some(serde_json::to_vec(&up).unwrap()),
+        },
+        StateMutation {
+            key: format!("t/{touched:020}/{id}"),
+            condition: StateCondition::Any,
+            value: None,
+        },
+        StateMutation {
+            key: format!("t/{:020}/{id}", 0),
+            condition: StateCondition::Missing,
+            value: Some(id.as_bytes().to_vec()),
+        },
+    ];
+    recs.apply(&m).unwrap();
+    srv.gateway.cleanup_multipart().await.unwrap();
+    assert!(
+        recs.load(&format!("u/{id}")).unwrap().is_none()
+            && ctl(recs.as_ref()) == (Some(0), Some(0))
     );
     assert_eq!(
-        request(
-            address,
-            "GET",
-            "/test-bucket/key",
-            vec![],
-            &[],
-            Some("wrong-secret")
-        )
-        .await
-        .status,
-        403
+        srv.get("/test-bucket/raw-multi").await.body.len(),
+        payload.len()
     );
+    srv.stop().await;
+    drop(pool);
+
+    // 4. Publication ledger replays original completion after crash + external overwrite / delete-recreate.
+    for (shared, del_first) in [(false, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (img, tmp) = (dir.path().join("pool.img"), dir.path().join("tmp"));
+        let pool = pool::Pool::create_image(&img, 32 << 20, volume::Limits::default()).unwrap();
+        let open_be = |p: &pool::Pool, init: bool| -> Arc<dyn ObjectService> {
+            if shared {
+                let fs = p.filesystem(DatasetId(1), init).unwrap();
+                Arc::new(objects::FileObjects::new(fs).unwrap())
+            } else {
+                p.user_objects()
+            }
+        };
+        let be = open_be(&pool, true);
+        let st = PersistentState {
+            records: Arc::new(FailRecordBatch {
+                inner: pool.protocol_records("s3-state").unwrap(),
+                prefix: "u/",
+                phase: Some("Done"),
+                armed: AtomicBool::new(true),
+            }),
+            parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
+        };
+        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.persistent_state = Some(st)).await;
+        let id = srv.init_mpu("replay", &[]).await;
+        let etag = srv
+            .part("replay", &id, 1, b"completed body", &[])
+            .await
+            .etag();
+        let xml = complete_xml(&[(1, &etag, None)]);
+        assert_eq!(srv.done_mpu("replay", &id, &xml, &[]).await.status, 500);
+        let orig = srv.req("HEAD", "/test-bucket/replay").await;
+        assert_eq!(orig.status, 200);
+        let orig_etag = orig.etag();
+        if del_first {
+            assert_eq!(srv.del("/test-bucket/replay").await, 204);
+        }
+        assert_eq!(
+            srv.put("/test-bucket/replay", b"external replacement")
+                .await,
+            200
+        );
+        let ver = be.head_object(DatasetId(1), "replay").unwrap().version;
+        srv.stop().await;
+        drop((be, pool));
+        std::fs::remove_dir_all(&tmp).unwrap();
+
+        let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
+        let be = open_be(&pool, false);
+        let st = native_state(&pool);
+        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.persistent_state = Some(st)).await;
+        let rep = srv.done_mpu("replay", &id, &xml, &[]).await;
+        assert!(rep.status == 200 && rep.tag("ETag") == orig_etag);
+        assert_eq!(
+            srv.get("/test-bucket/replay").await.body,
+            b"external replacement"
+        );
+        assert_eq!(be.head_object(DatasetId(1), "replay").unwrap().version, ver);
+        srv.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("pool.img");
+    let pool = pool::Pool::create_image(img, 32 << 20, volume::Limits::default()).unwrap();
+    let fs = pool.filesystem(DatasetId(1), true).unwrap();
+    let objs = Arc::new(objects::FileObjects::new(fs.clone()).unwrap());
+    let srv = Running::start(objs.clone(), &dir.path().join("gateway")).await;
+
+    let h = [("content-type", "text/plain"), ("x-amz-meta-source", "s3")];
+    let put = srv.call("PUT", "/test-bucket/dir/file", b"hello", &h).await;
+    assert_eq!(put.status, 200);
+    let old_etag = put.etag();
+    let parent = fs.lookup(1, "dir").unwrap();
+    let inode = fs.lookup(parent, "file").unwrap();
+    let mut buf = [0u8; 5];
+    fs.read(inode, 0, &mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+    let h1 = objs
+        .head_object(DatasetId(1), "dir/file")
+        .unwrap()
+        .content_hash;
+    assert_eq!(h1, Some(ChunkId::from_bytes(b"hello")));
+
+    fs.write(inode, 0, b"world").unwrap();
+    let ckm = [("x-amz-checksum-mode", "ENABLED")];
+    let get = srv.call("GET", "/test-bucket/dir/file", &[], &ckm).await;
+    assert!(get.status == 200 && get.body == b"world");
+    assert!(get.etag().starts_with("\"v1-") && get.etag() != old_etag);
+    assert!(!get.headers.contains_key("x-amz-meta-source"));
+    assert!(!get.headers.contains_key("x-amz-checksum-sha256"));
     assert_eq!(
-        request(
-            address,
-            "GET",
-            "/other-bucket/key",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        403
+        objs.head_object(DatasetId(1), "dir/file")
+            .unwrap()
+            .content_hash,
+        None
     );
-    let put = request(
-        address,
-        "PUT",
-        "/test-bucket/key",
-        b"hello world".to_vec(),
-        &[
-            ("content-type", "text/plain"),
-            ("x-amz-meta-origin", "integration"),
-        ],
-        Some(SECRET),
-    )
+    let im = [("if-match", old_etag.as_str())];
+    assert_eq!(
+        srv.st("PUT", "/test-bucket/dir/file", b"stale", &im).await,
+        412
+    );
+
+    let kind = filesystem::model::Kind::File;
+    let native = fs
+        .create_node(1, "native", kind, &Default::default(), None)
+        .unwrap();
+    fs.write(native, 0, b"from native filesystem").unwrap();
+    let ng = srv.get("/test-bucket/native").await;
+    assert!(ng.status == 200 && ng.body == b"from native filesystem");
+    assert_eq!(srv.del("/test-bucket/dir/file").await, 204);
+    assert!(fs.lookup(parent, "file").is_err());
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#;
+    let policy = s3::Policy::from_json(json).unwrap();
+    let srv = Running::start_cfg(store, dir.path(), |c| {
+        c.policies.insert(ACCESS.into(), policy);
+    })
     .await;
-    assert_eq!(put.status, 200, "{}", put.text());
-    let etag = put.headers["etag"].to_str().unwrap().to_owned();
+
+    for (p, sec) in [
+        ("/test-bucket/key", None),
+        ("/test-bucket/key", Some("wrong")),
+        ("/other-bucket/key", Some(SECRET)),
+    ] {
+        assert_eq!(
+            request(srv.address, "GET", p, vec![], &[], sec)
+                .await
+                .status,
+            403
+        );
+    }
+    let cp_priv = [("x-amz-copy-source", "/test-bucket/private/secret")];
+    for (m, p, b, h, want) in [
+        (
+            "PUT",
+            "/test-bucket/private/secret",
+            b"secret".as_slice(),
+            &[][..],
+            200,
+        ),
+        ("GET", "/test-bucket/private/secret", b"", &[], 403),
+        ("HEAD", "/test-bucket/private/secret", b"", &[], 403),
+        ("PUT", "/test-bucket/public-copy", b"", &cp_priv[..], 403),
+    ] {
+        assert_eq!(srv.st(m, p, b, h).await, want, "{m} {p}");
+    }
+
+    let h = [
+        ("content-type", "text/plain"),
+        ("x-amz-meta-origin", "integration"),
+    ];
+    let put = srv
+        .call("PUT", "/test-bucket/key", b"hello world", &h)
+        .await;
+    assert_eq!(put.status, 200);
+    let etag = put.etag();
     assert_eq!(
         etag,
         format!("\"{}\"", hex::encode(Md5::digest(b"hello world")))
     );
-    let head = request(
-        address,
-        "HEAD",
-        "/test-bucket/key",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(head.status, 200);
-    assert_eq!(head.headers["content-length"], "11");
-    assert_eq!(head.headers["x-amz-meta-origin"], "integration");
-    let get = request(
-        address,
-        "GET",
-        "/test-bucket/key",
-        vec![],
-        &[("range", "bytes=6-10")],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(get.status, 206, "{}", get.text());
-    assert_eq!(get.body, b"world");
-    assert_eq!(get.headers["content-range"], "bytes 6-10/11");
-    assert_eq!(
-        request(
-            address,
-            "GET",
-            "/test-bucket/key",
-            vec![],
-            &[("if-none-match", &etag)],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        304
-    );
-    assert_eq!(
-        request(
-            address,
+    let hd = srv.req("HEAD", "/test-bucket/key").await;
+    assert!(hd.status == 200 && hd.hdr("content-length") == "11");
+    assert_eq!(hd.hdr("x-amz-meta-origin"), "integration");
+    let rg = srv
+        .call("GET", "/test-bucket/key", &[], &[("range", "bytes=6-10")])
+        .await;
+    assert!(rg.status == 206 && rg.body == b"world" && rg.hdr("content-range") == "bytes 6-10/11");
+
+    let inm = [("if-none-match", etag.as_str())];
+    let cp = [("x-amz-copy-source", "/test-bucket/key")];
+    let bad_md5 = [("content-md5", "AAAAAAAAAAAAAAAAAAAAAA==")];
+    for (m, p, b, h, want) in [
+        ("GET", "/test-bucket/key", b"".as_slice(), &inm[..], 304),
+        (
             "PUT",
             "/test-bucket/key",
-            b"new".to_vec(),
-            &[("if-none-match", "*")],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        412
-    );
+            b"new",
+            &[("if-none-match", "*")][..],
+            412,
+        ),
+        ("PUT", "/test-bucket/bad", b"bad", &bad_md5[..], 400),
+        ("HEAD", "/test-bucket/bad", b"", &[], 404),
+        ("PUT", "/test-bucket/copy", b"", &cp[..], 200),
+    ] {
+        assert_eq!(srv.st(m, p, b, h).await, want, "{m} {p}");
+    }
+    assert_eq!(srv.get("/test-bucket/copy").await.body, b"hello world");
+    for _ in 0..2 {
+        assert_eq!(srv.del("/test-bucket/key").await, 204);
+    }
+    for k in ["a/one", "a/two", "b", "c"] {
+        assert_eq!(srv.put(&format!("/test-bucket/{k}"), &[1]).await, 200);
+    }
+    let list = srv
+        .get("/test-bucket?list-type=2&delimiter=%2F&max-keys=1")
+        .await;
+    assert!(list.status == 200 && list.text().contains("<Prefix>a/</Prefix>"));
+    let tok = list.tag("NextContinuationToken");
+    let nu = format!("/test-bucket?list-type=2&delimiter=%2F&max-keys=1&continuation-token={tok}");
+    let next = srv.get(&nu).await;
+    assert!(next.status == 200 && next.text().contains("<Key>b</Key>"));
+
+    let data = b"checksum payload";
+    let ck = crc64nvme(data);
+    let ckh = [("x-amz-checksum-crc64nvme", ck.as_str())];
+    let cput = srv.call("PUT", "/test-bucket/ck", data, &ckh).await;
+    assert!(cput.status == 200 && cput.hdr("x-amz-checksum-crc64nvme") == ck);
+    let ckm = [("x-amz-checksum-mode", "ENABLED")];
+    let chead = srv.call("HEAD", "/test-bucket/ck", &[], &ckm).await;
+    assert!(chead.status == 200 && chead.hdr("x-amz-checksum-crc64nvme") == ck);
+    let bad = [("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")];
+    assert_eq!(srv.st("PUT", "/test-bucket/bad-ck", data, &bad).await, 400);
+
+    let aid = srv.init_mpu("abort", &[]).await;
     assert_eq!(
-        request(
-            address,
-            "PUT",
-            "/test-bucket/bad",
-            b"bad".to_vec(),
-            &[("content-md5", "AAAAAAAAAAAAAAAAAAAAAA==")],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        request(
-            address,
-            "HEAD",
-            "/test-bucket/bad",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        404
-    );
-    let copied = request(
-        address,
-        "PUT",
-        "/test-bucket/copy",
-        vec![],
-        &[("x-amz-copy-source", "/test-bucket/key")],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(copied.status, 200, "{}", copied.text());
-    assert_eq!(
-        request(
-            address,
-            "GET",
-            "/test-bucket/copy",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .body,
-        b"hello world"
-    );
-    assert_eq!(
-        request(
-            address,
-            "DELETE",
-            "/test-bucket/key",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
+        srv.del(&format!("/test-bucket/abort?uploadId={aid}")).await,
         204
     );
     assert_eq!(
-        request(
-            address,
-            "DELETE",
-            "/test-bucket/key",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        204
-    );
-    for key in ["a/one", "a/two", "b", "c"] {
-        assert_eq!(
-            request(
-                address,
-                "PUT",
-                &format!("/test-bucket/{key}"),
-                vec![1],
-                &[],
-                Some(SECRET)
-            )
+        srv.get(&format!("/test-bucket/abort?uploadId={aid}"))
             .await
             .status,
-            200
-        );
-    }
-    let list = request(
-        address,
-        "GET",
-        "/test-bucket?list-type=2&delimiter=%2F&max-keys=1",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(list.status, 200, "{}", list.text());
-    assert!(list.text().contains("<Prefix>a/</Prefix>"));
-    let token = list.tag("NextContinuationToken");
-    let next = request(
-        address,
-        "GET",
-        &format!("/test-bucket?list-type=2&delimiter=%2F&max-keys=1&continuation-token={token}"),
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(next.status, 200, "{}", next.text());
-    assert!(next.text().contains("<Key>b</Key>"), "{}", next.text());
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multipart_survives_gateway_restart_completes_and_aborts() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
-    let server = Running::start(store.clone(), dir.path()).await;
-    let created = request(
-        server.address,
-        "POST",
-        "/test-bucket/multi?uploads",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(created.status, 200, "{}", created.text());
-    let id = created.tag("UploadId");
-    let first = request(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/multi?uploadId={id}&partNumber=1"),
-        vec![7; 5 * 1024 * 1024],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(first.status, 200, "{}", first.text());
-    let first_etag = first.headers["etag"].to_str().unwrap().to_owned();
-    server.stop().await;
-    let server = Running::start(store, dir.path()).await;
-    let parts = request(
-        server.address,
-        "GET",
-        &format!("/test-bucket/multi?uploadId={id}"),
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(parts.status, 200, "{}", parts.text());
-    assert!(parts.text().contains("<PartNumber>1</PartNumber>"));
-    let last = request(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/multi?uploadId={id}&partNumber=2"),
-        b"end".to_vec(),
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(last.status, 200, "{}", last.text());
-    let last_etag = last.headers["etag"].to_str().unwrap().to_owned();
-    let xml=format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{first_etag}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{last_etag}</ETag></Part></CompleteMultipartUpload>").into_bytes();
-    let completed = request(
-        server.address,
-        "POST",
-        &format!("/test-bucket/multi?uploadId={id}"),
-        xml.clone(),
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(completed.status, 200, "{}", completed.text());
-    let repeated = request(
-        server.address,
-        "POST",
-        &format!("/test-bucket/multi?uploadId={id}"),
-        xml,
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(repeated.status, 200, "{}", repeated.text());
-    assert_eq!(completed.tag("ETag"), repeated.tag("ETag"));
-    let get = request(
-        server.address,
-        "GET",
-        "/test-bucket/multi",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(get.status, 200, "{}", get.text());
-    assert_eq!(get.body.len(), 5 * 1024 * 1024 + 3);
-    assert_eq!(&get.body[get.body.len() - 3..], b"end");
-    let created = request(
-        server.address,
-        "POST",
-        "/test-bucket/abort?uploads",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    let abort_id = created.tag("UploadId");
-    assert_eq!(
-        request(
-            server.address,
-            "DELETE",
-            &format!("/test-bucket/abort?uploadId={abort_id}"),
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
-        204
-    );
-    assert_eq!(
-        request(
-            server.address,
-            "GET",
-            &format!("/test-bucket/abort?uploadId={abort_id}"),
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .status,
         404
     );
-    server.stop().await;
+    srv.stop().await;
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn crc64_full_object_checksums_are_verified_for_put_and_multipart() {
-    use s3s::crypto::Checksum as _;
-    let data = b"checksum payload";
-    let mut hasher = s3s::checksum::ChecksumHasher {
-        crc64nvme: Some(s3s::crypto::Crc64Nvme::new()),
-        ..Default::default()
-    };
-    hasher.update(data);
-    let checksum = hasher.finalize().checksum_crc64nvme.unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let server = Running::start(Arc::new(MemoryStore::default()), dir.path()).await;
-    let put = request(
-        server.address,
-        "PUT",
-        "/test-bucket/checksum",
-        data.to_vec(),
-        &[("x-amz-checksum-crc64nvme", &checksum)],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(put.status, 200, "{}", put.text());
-    assert_eq!(put.headers["x-amz-checksum-crc64nvme"], checksum);
-    let head = request(
-        server.address,
-        "HEAD",
-        "/test-bucket/checksum",
-        vec![],
-        &[("x-amz-checksum-mode", "ENABLED")],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(head.status, 200);
-    assert_eq!(head.headers["x-amz-checksum-crc64nvme"], checksum);
-    let bad = request(
-        server.address,
-        "PUT",
-        "/test-bucket/bad-checksum",
-        data.to_vec(),
-        &[("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(bad.status, 400, "{}", bad.text());
-    let created = request(
-        server.address,
-        "POST",
-        "/test-bucket/multi-checksum?uploads",
-        vec![],
-        &[
-            ("x-amz-checksum-algorithm", "CRC64NVME"),
-            ("x-amz-checksum-type", "FULL_OBJECT"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(created.status, 200, "{}", created.text());
-    let id = created.tag("UploadId");
-    let part = request(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/multi-checksum?uploadId={id}&partNumber=1"),
-        data.to_vec(),
-        &[("x-amz-checksum-crc64nvme", &checksum)],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(part.status, 200, "{}", part.text());
-    let etag = part.headers["etag"].to_str().unwrap();
-    let xml = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag><ChecksumCRC64NVME>{checksum}</ChecksumCRC64NVME></Part></CompleteMultipartUpload>"
-    );
-    let completed = request(
-        server.address,
-        "POST",
-        &format!("/test-bucket/multi-checksum?uploadId={id}"),
-        xml.into_bytes(),
-        &[
-            ("x-amz-checksum-crc64nvme", &checksum),
-            ("x-amz-checksum-type", "FULL_OBJECT"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(completed.status, 200, "{}", completed.text());
-    assert!(completed.text().contains(&checksum));
-    server.stop().await;
-}
-
-#[path = "http/authentication.rs"]
-mod authentication;
-
-#[path = "http/encoding.rs"]
-mod encoding;
-
-#[path = "http/preflight.rs"]
-mod preflight;
