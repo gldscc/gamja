@@ -14,7 +14,10 @@ pub use backfill::FetchSlice;
 
 use codec::{encode_batch, encode_frame_header};
 use contracts::replication::{MAX_REPLICATED_BATCH_PAYLOAD_BYTES, ReplicatedBatch};
-use log::{Inner, append_frame_to_active_segment, ensure_dir, load_segments_from_dir, poisoned};
+use log::{
+    EncodedFrame, Inner, SegmentAppendTarget, append_frame_to_active_segment, ensure_dir,
+    load_segments_from_dir, poisoned,
+};
 use model::{ChunkId, Error, MutexExt, Result};
 use retention::{
     evict_excess_segments, segment_target_bytes, unlink_evicted_segments, validate_max_bytes,
@@ -148,15 +151,19 @@ impl CatchupLog {
         }
 
         append_frame_to_active_segment(
-            &self.dir,
+            SegmentAppendTarget {
+                dir: &self.dir,
+                segment_target_bytes: self.segment_target_bytes,
+            },
             &mut inner,
-            self.segment_target_bytes,
-            first_order,
-            last_order,
-            batch.term,
-            digest,
-            &header,
-            &body,
+            EncodedFrame {
+                first_order,
+                last_order,
+                term: batch.term,
+                digest,
+                header: &header,
+                body: &body,
+            },
         )?;
 
         let evicted_paths = evict_excess_segments(&mut inner, self.max_bytes);
@@ -336,6 +343,46 @@ mod tests {
             (reopened.last_order(), reopened.earliest_retained_order()),
             (target_order, log.earliest_retained_order())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tail_recovery_policy_enforces_strict_sealed_vs_torn_tail_truncation() -> Result<()> {
+        use log::{TailRecoveryPolicy, recover_segment};
+        use std::io::Write;
+
+        assert_eq!(
+            TailRecoveryPolicy::for_segment_position(0, 2),
+            TailRecoveryPolicy::StrictSealed
+        );
+        assert_eq!(
+            TailRecoveryPolicy::for_segment_position(1, 2),
+            TailRecoveryPolicy::TruncateTornTail
+        );
+
+        let dir = tempfile::tempdir()?;
+        let store = Pool::create_image(dir.path().join("store.img"), 64 << 20, Limits::default())?
+            .raw_store();
+        let clog_dir = dir.path().join("clog-tail");
+        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+        log.append(&test_batch(1, 1024))?;
+        drop(log);
+
+        let seg_path = clog_dir.join("seg-00000000000000000001.clog");
+        let mut f = fs::OpenOptions::new().append(true).open(&seg_path)?;
+        f.write_all(&[0xde, 0xad, 0xbe, 0xef])?;
+        f.sync_data()?;
+        drop(f);
+
+        assert!(matches!(
+            recover_segment(&seg_path, &store, TailRecoveryPolicy::StrictSealed),
+            Err(Error::Corruption(_))
+        ));
+
+        let recovered = recover_segment(&seg_path, &store, TailRecoveryPolicy::TruncateTornTail)?;
+        assert_eq!(recovered.frames.len(), 1);
+        assert_eq!(recovered.first_order, 1);
+        assert_eq!(recovered.last_order, 1);
         Ok(())
     }
 }
