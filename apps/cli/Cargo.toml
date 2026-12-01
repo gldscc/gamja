@@ -27,7 +27,7 @@ jsonwebtoken = { version = "12", default-features = false, features = ["rust_cry
 nfs-v4 = "1.3.1"
 onc-xdr = "1.3.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
