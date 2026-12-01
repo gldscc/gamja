@@ -266,9 +266,8 @@ fn build_workload_mix(inp: &TelemetryInputs<'_>, io: &LiveIoAggregate) -> Worklo
         .table_telemetry
         .map(|t| {
             t.read_ops_total
-                .unwrap_or(0)
-                .saturating_add(t.write_ops_total.unwrap_or(0))
-                .saturating_add(t.vector_queries_total.unwrap_or(0))
+                .saturating_add(t.write_ops_total)
+                .saturating_add(t.vector_queries_total)
         })
         .unwrap_or(0);
     let s3 = inp

@@ -15,7 +15,7 @@ pub use encoder::{
 };
 pub use prometheus::render_prometheus;
 pub use server::{MetricsServerHandle, probe_loopback, start_metrics_server};
-pub use table::{TableRpcMetrics, TableTelemetryMetrics};
+pub use table::{TableRpcMetrics, TableTelemetryMetrics, TableTelemetrySummary};
 
 use contracts::agent::{AgentTelemetry, NodeState};
 use model::{CachePadded, ShardedCounter};
@@ -174,7 +174,7 @@ impl RpcMetrics {
         &self.table
     }
 
-    pub fn table_snapshot(&self) -> TableTelemetryMetrics {
+    pub fn table_snapshot(&self) -> TableTelemetrySummary {
         self.table.snapshot()
     }
 }
@@ -217,7 +217,7 @@ pub struct MetricsSnapshot {
     pub node_state: NodeState,
     pub telemetry: Option<AgentTelemetry>,
     pub rpc: Option<RpcMetricsSnapshot>,
-    pub table: Option<TableTelemetryMetrics>,
+    pub table: Option<TableTelemetrySummary>,
 }
 
 impl MetricsSnapshot {

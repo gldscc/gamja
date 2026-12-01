@@ -208,16 +208,18 @@ pub struct AgentStatus {
 }
 
 /// Full read-only telemetry payload returned by `/v1/agent/telemetry` for Console & Prometheus.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTelemetry {
     pub status: AgentStatus,
     pub io: IoTelemetryCounters,
     #[serde(default)]
     pub devices: Vec<DeviceTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<crate::table::TableTelemetrySummary>,
 }
 
-mod latency_histogram_serde {
+pub(crate) mod latency_histogram_serde {
     use super::*;
 
     pub fn serialize<S: Serializer>(

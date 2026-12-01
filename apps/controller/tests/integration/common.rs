@@ -496,6 +496,7 @@ impl AgentAdmin for MockAgentAdmin {
             status: self.status()?,
             io: IoTelemetryCounters::default(),
             devices: vec![],
+            table: None,
         })
     }
     fn trigger_online_gc(&self, _: OnlineGcRequest) -> Result<OnlineGcReport> {

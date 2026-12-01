@@ -259,6 +259,7 @@ impl MockAdmin {
                 ..Default::default()
             },
             devices: vec![],
+            table: None,
         }
     }
 }

@@ -38,7 +38,11 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
         render_rpc_metrics(&mut enc, rpc);
     }
 
-    if let Some(table) = &snapshot.table {
+    if let Some(table) = snapshot
+        .table
+        .as_ref()
+        .or_else(|| snapshot.telemetry.as_ref().and_then(|t| t.table.as_ref()))
+    {
         render_table_metrics(&mut enc, table);
     }
 
@@ -318,6 +322,7 @@ mod tests {
                 },
                 io,
                 devices: vec![],
+                table: None,
             }),
             rpc: Some(RpcMetricsSnapshot {
                 routes: vec![RpcRouteSnapshot {

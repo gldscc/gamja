@@ -1,11 +1,10 @@
 //! Read-only Table & Vector observability aggregation for `gamja-console`.
 //!
 //! Combines `ControllerClient` (`list_tables`, `describe_table`), `:7000` `TablePort::table_metrics`,
-//! and bounded `:9090/metrics` Prometheus scrapes into [`TableOverviewView`] and
-//! [`TableClusterTelemetry`]. Missing measurements remain `None` rather than fabricated zeros.
+//! and structured authenticated `AgentTelemetry::table` payloads into [`TableOverviewView`] and
+//! [`TableClusterTelemetry`].
 
 pub mod models;
-pub mod prometheus;
 pub mod query;
 #[cfg(test)]
 mod tests;
@@ -15,17 +14,19 @@ pub use models::{
     TableOverviewView, TablePartitionView, TablePayloadIndexView, TableSecondaryIndexView,
     TableSparseIndexView, TableVectorIndexView,
 };
-pub use prometheus::parse_prometheus_table_metrics;
 pub use query::{
     ConsoleHybridSearchRequest, ConsoleHybridSearchResponse, ConsoleMultiVecSearchRequest,
     ConsoleMultiVecSearchResponse, execute_hybrid_search, execute_multivec_search,
 };
 
-use contracts::table::{
-    PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableMetricsSnapshot, TablePort,
+use contracts::{
+    agent::AgentTelemetry,
+    table::{
+        PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableMetricsSnapshot,
+        TablePort, TableTelemetrySummary,
+    },
 };
 use models::build_table_view;
-use prometheus::scrape_agent_table_metrics;
 use std::collections::{BTreeMap, BTreeSet};
 use transport::{
     AgentPool, ControllerClient, DescribeTableRequest, ListTablesRequest, TableClient,
@@ -33,21 +34,44 @@ use transport::{
 
 const MAX_CONSOLE_TABLES: usize = 32;
 
-/// Collect bounded Table & Vector observability across controller, `:7000` TablePort, and `:9090`.
+/// Collect bounded Table & Vector observability across controller, `:7000` TablePort,
+/// and structured mTLS `AgentTelemetry` payloads already fetched from live agents.
 pub fn collect_table_observability(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
-    agent_metrics_addrs: &[String],
+    agent_telemetry: &[AgentTelemetry],
     group_leaders: &BTreeMap<String, String>,
 ) -> (Vec<TableOverviewView>, Option<TableClusterTelemetry>) {
-    let scraped = scrape_agent_table_metrics(agent_metrics_addrs);
+    let (summary, discovered_ids) = aggregate_agent_table_telemetry(agent_telemetry);
     let tables = if let Some(ctrl) = controller {
         collect_from_controller(pool, ctrl, group_leaders)
     } else {
-        collect_from_direct_agent(pool, &scraped.table_ids)
+        collect_from_direct_agent(pool, &discovered_ids)
     };
-    let telemetry = merge_telemetry(scraped.summary, &tables);
+    let telemetry = merge_telemetry(summary, &tables);
     (tables, telemetry)
+}
+
+/// Aggregates structured `AgentTelemetry::table` payloads across agents and extracts
+/// unique persisted table IDs for direct-agent schema discovery.
+pub(crate) fn aggregate_agent_table_telemetry(
+    agent_telemetry: &[AgentTelemetry],
+) -> (Option<TableClusterTelemetry>, Vec<u64>) {
+    let mut table_ids = BTreeSet::new();
+    let summaries: Vec<&TableTelemetrySummary> = agent_telemetry
+        .iter()
+        .filter_map(|tel| tel.table.as_ref())
+        .collect();
+    for summary in &summaries {
+        for row in &summary.tables {
+            let id = row.table_id.get();
+            if id > 0 {
+                table_ids.insert(id);
+            }
+        }
+    }
+    let aggregated = TableTelemetrySummary::aggregate_cluster(summaries);
+    (aggregated, table_ids.into_iter().collect())
 }
 
 fn collect_from_controller(
@@ -166,13 +190,13 @@ fn add_metrics(mut a: TableMetricsSnapshot, b: TableMetricsSnapshot) -> TableMet
 }
 
 fn merge_telemetry(
-    scraped: Option<TableClusterTelemetry>,
+    structured: Option<TableClusterTelemetry>,
     tables: &[TableOverviewView],
 ) -> Option<TableClusterTelemetry> {
-    if scraped.is_none() && tables.is_empty() {
+    if structured.is_none() && tables.is_empty() {
         return None;
     }
-    let mut out = scraped.unwrap_or_default();
+    let mut out = structured.unwrap_or_default();
     let mut has_rpc_metrics = false;
     let mut sum_items = 0u64;
     let mut sum_bytes = 0u64;
@@ -209,23 +233,23 @@ fn merge_telemetry(
     }
 
     if has_rpc_metrics {
-        if out.items_total.is_none() {
-            out.items_total = Some(sum_items);
+        if out.items_total == 0 {
+            out.items_total = sum_items;
         }
-        if out.total_bytes.is_none() {
-            out.total_bytes = Some(sum_bytes);
+        if out.total_bytes == 0 {
+            out.total_bytes = sum_bytes;
         }
-        if out.read_ops_total.is_none() {
-            out.read_ops_total = Some(sum_reads);
+        if out.read_ops_total == 0 {
+            out.read_ops_total = sum_reads;
         }
-        if out.write_ops_total.is_none() {
-            out.write_ops_total = Some(sum_writes);
+        if out.write_ops_total == 0 {
+            out.write_ops_total = sum_writes;
         }
-        if out.vector_queries_total.is_none() {
-            out.vector_queries_total = Some(sum_vqueries);
+        if out.vector_queries_total == 0 {
+            out.vector_queries_total = sum_vqueries;
         }
-        if out.cdc_events_pending.is_none() {
-            out.cdc_events_pending = Some(sum_cdc);
+        if out.cdc_events_pending == 0 {
+            out.cdc_events_pending = sum_cdc;
         }
     }
 

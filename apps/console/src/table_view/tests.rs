@@ -1,54 +1,167 @@
 use super::*;
-use contracts::table::*;
+use contracts::{
+    agent::{
+        AgentStatus, AgentTelemetry, DiskGcStats, ElasticMemoryStats, IoTelemetryCounters,
+        NodeState, StoreActivity,
+    },
+    replication::{AuthorityTerm, ReplicaId, ReplicaRole},
+    table::*,
+};
+
+fn mock_agent_telemetry(node_id: &str, table: Option<TableTelemetrySummary>) -> AgentTelemetry {
+    AgentTelemetry {
+        status: AgentStatus {
+            replica_id: ReplicaId([1; 16]),
+            pool_id: "pool-1".into(),
+            node_id: node_id.into(),
+            rack: "rack-a".into(),
+            node_state: NodeState::Active,
+            role: ReplicaRole::Primary,
+            group_id: None,
+            last_term: AuthorityTerm(1),
+            last_order: 1,
+            committed_order: 1,
+            applied_order: 1,
+            generation: 1,
+            uptime_secs: 10,
+            version: "0.1.0".into(),
+            disk: DiskGcStats::default(),
+            memory: ElasticMemoryStats::default(),
+            replication: None,
+            activity: StoreActivity::default(),
+            rpc_addr: "127.0.0.1:7000".into(),
+            metrics_addr: None,
+            in_flight_maintenance: Vec::new(),
+        },
+        io: IoTelemetryCounters::default(),
+        devices: Vec::new(),
+        table,
+    }
+}
 
 #[test]
-fn parses_prometheus_metrics_builds_view_and_parses_hybrid_inputs() {
-    let prom = "gamja_table_ops_total{op=\"read\"} 42\ngamja_table_ops_total{op=\"write\"} 17\ngamja_table_cdc_events_pending 3\ngamja_table_partition_items{table_id=\"9\"} 120\ngamja_vector_queries_total 15\ngamja_vector_recall_ratio 0.945000\ngamja_vector_oversample_factor 4\ngamja_vector_nprobe 8\ngamja_vector_segments 2\ngamja_vector_segment_bytes 16384\ngamja_vector_compacted_delta_vectors_total 100\ngamja_vector_hot_extent_bytes 12288\ngamja_vector_cold_lrc_range_bytes_total 2048\ngamja_vector_cold_lrc_segment_bytes 65536\ngamja_vector_cold_cache_hits_total 9\ngamja_vector_cold_cache_misses_total 2\ngamja_vector_spfresh_splits_total 4\ngamja_vector_spfresh_merges_total 1\ngamja_vector_rabitq4_fastscan_queries_total 13\n";
-    let mut ids = BTreeSet::new();
-    let p = parse_prometheus_table_metrics(prom, &mut ids).unwrap();
-    let got = [
-        p.read_ops_total,
-        p.write_ops_total,
-        p.cdc_events_pending,
-        p.vector_segments,
-        p.vector_segment_bytes,
-        p.vector_compacted_delta_total,
-        p.vector_hot_extent_bytes,
-        p.vector_cold_lrc_range_bytes_total,
-        p.vector_cold_lrc_segment_bytes,
-        p.vector_cold_cache_hits_total,
-        p.vector_cold_cache_misses_total,
-        p.vector_spfresh_splits_total,
-        p.vector_spfresh_merges_total,
-        p.vector_rabitq4_fastscan_queries_total,
-        p.vector_nprobe,
-        p.vector_oversample,
+fn aggregates_structured_agent_telemetry_builds_view_and_parses_hybrid_inputs() {
+    let a = TableTelemetrySummary {
+        read_ops_total: 42,
+        write_ops_total: 17,
+        cdc_events_pending: 3,
+        vector_queries_total: 15,
+        vector_recall_ratio: 0.945,
+        vector_oversample: 4,
+        vector_nprobe: 8,
+        vector_segments: 2,
+        vector_segment_bytes: 16_384,
+        vector_compacted_delta_total: 100,
+        vector_hot_extent_bytes: 12_288,
+        vector_cold_lrc_range_bytes_total: 2_048,
+        vector_cold_lrc_segment_bytes: 65_536,
+        vector_cold_cache_hits_total: 9,
+        vector_cold_cache_misses_total: 2,
+        vector_spfresh_splits_total: 4,
+        vector_spfresh_merges_total: 1,
+        vector_rabitq4_fastscan_queries_total: 13,
+        tables: vec![TableMetricsSnapshot {
+            table_id: TableId(9),
+            item_count: 120,
+            total_bytes: 4096,
+            read_ops_total: 42,
+            write_ops_total: 17,
+            vector_queries_total: 15,
+            cdc_events_pending: 3,
+            captured_at_ms: 1700000000000,
+        }],
+        ..Default::default()
+    };
+    let b = TableTelemetrySummary {
+        read_ops_total: 8,
+        write_ops_total: 3,
+        vector_queries_total: 5,
+        vector_recall_ratio: 0.995,
+        vector_oversample: 6,
+        vector_nprobe: 4,
+        vector_segments: 1,
+        tables: vec![TableMetricsSnapshot {
+            table_id: TableId(11),
+            item_count: 10,
+            total_bytes: 512,
+            read_ops_total: 8,
+            write_ops_total: 3,
+            vector_queries_total: 5,
+            cdc_events_pending: 0,
+            captured_at_ms: 1700000000000,
+        }],
+        ..Default::default()
+    };
+    let agents = [
+        mock_agent_telemetry("node-1", Some(a)),
+        mock_agent_telemetry("node-2", Some(b)),
+        mock_agent_telemetry("node-3", None),
     ];
-    let exp = [
-        42, 17, 3, 2, 16384, 100, 12288, 2048, 65536, 9, 2, 4, 1, 13, 8, 4,
-    ]
-    .map(Some);
-    assert!(
-        ids.into_iter().eq([9])
-            && got == exp
-            && (p.vector_recall_ratio.unwrap() - 0.945).abs() < 1e-6
+    let (agg, ids) = aggregate_agent_table_telemetry(&agents);
+    let p = agg.expect("cluster summary");
+    assert_eq!(ids, vec![9, 11]);
+    assert_eq!(
+        [
+            p.read_ops_total,
+            p.write_ops_total,
+            p.cdc_events_pending,
+            p.vector_queries_total,
+            p.vector_segments,
+            p.vector_segment_bytes,
+            p.vector_compacted_delta_total,
+            p.vector_hot_extent_bytes,
+            p.vector_cold_lrc_range_bytes_total,
+            p.vector_cold_lrc_segment_bytes,
+            p.vector_cold_cache_hits_total,
+            p.vector_cold_cache_misses_total,
+            p.vector_spfresh_splits_total,
+            p.vector_spfresh_merges_total,
+            p.vector_rabitq4_fastscan_queries_total,
+            p.vector_nprobe,
+            p.vector_oversample,
+        ],
+        [
+            50, 20, 3, 20, 3, 16_384, 100, 12_288, 2_048, 65_536, 9, 2, 4, 1, 13, 8, 6
+        ]
     );
+    assert!((p.vector_recall_ratio - 0.97).abs() < 1e-6);
 
-    let pt = parse_prometheus_table_metrics("gamja_vector_queries_total 1\n", &mut BTreeSet::new())
-        .unwrap();
-    assert!(
-        pt.vector_queries_total == Some(1)
-            && pt.vector_hot_extent_bytes.is_none()
-            && pt.vector_spfresh_splits_total.is_none()
-    );
+    let (none_agg, empty_ids) =
+        aggregate_agent_table_telemetry(&[mock_agent_telemetry("node-only", None)]);
+    assert!(none_agg.is_none() && empty_ids.is_empty());
 
     let schema: TableSchema = serde_json::from_str(r#"{"id":11,"name":"rag-docs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[{"name":"bm25_idx","attribute":"text","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"tag_idx","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_idx","attribute":"tokens","dimensions":128,"metric":"Dot","compression":"RaBitQ4"}],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":42}"#).unwrap();
-    let v = models::build_table_view(schema, None, None);
+    let v = models::build_table_view(
+        schema,
+        None,
+        Some(TableMetricsSnapshot {
+            table_id: TableId(11),
+            item_count: 55,
+            total_bytes: 2048,
+            read_ops_total: 12,
+            write_ops_total: 4,
+            vector_queries_total: 6,
+            cdc_events_pending: 1,
+            captured_at_ms: 42,
+        }),
+    );
     assert!(
         v.sparse_indexes[0].metric == "BM25"
             && v.sparse_indexes[0].k1_millis == Some(1200)
             && v.payload_indexes[0].field_type == "TagSet"
             && v.multi_vector_indexes[0].compression == "RaBitQ4"
+    );
+    let merged = merge_telemetry(None, &[v]).expect("fallback merge from TablePort metrics");
+    assert_eq!(
+        (
+            merged.items_total,
+            merged.total_bytes,
+            merged.read_ops_total,
+            merged.write_ops_total,
+            merged.vector_queries_total,
+            merged.cdc_events_pending
+        ),
+        (55, 2048, 12, 4, 6, 1)
     );
 
     let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();

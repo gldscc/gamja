@@ -141,10 +141,6 @@ impl ClusterProvider {
             .map(|g| build_replica_group_view(g, &by_replica))
             .collect();
 
-        let metrics_addrs: Vec<String> = agents
-            .iter()
-            .filter_map(|a| a.metrics_addr.clone())
-            .collect();
         let group_leaders: BTreeMap<String, String> = replica_groups
             .iter()
             .filter_map(|g| {
@@ -153,12 +149,8 @@ impl ClusterProvider {
                     .map(|n| (g.group_id.clone(), n.clone()))
             })
             .collect();
-        let (tables, table_telemetry) = collect_table_observability(
-            &self.pool,
-            Some(controller),
-            &metrics_addrs,
-            &group_leaders,
-        );
+        let (tables, table_telemetry) =
+            collect_table_observability(&self.pool, Some(controller), &live_io, &group_leaders);
         let analysis_guard = self.analysis.lock().ok().and_then(|g| g.clone());
         let usage_report = self.cached_usage();
         let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
@@ -249,9 +241,8 @@ impl ClusterProvider {
                 }]
             })
             .unwrap_or_default();
-        let direct_metrics: Vec<String> = s.metrics_addr.clone().into_iter().collect();
         let (tables, table_telemetry) =
-            collect_table_observability(&self.pool, None, &direct_metrics, &BTreeMap::new());
+            collect_table_observability(&self.pool, None, &live_io, &BTreeMap::new());
         let leader_addr = s.rpc_addr.clone();
         let last_term = s.last_term.0;
         let committed_order = s.committed_order;

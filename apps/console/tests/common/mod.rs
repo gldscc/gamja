@@ -41,9 +41,9 @@ use std::{
 };
 use transport::{
     CatalogServices, ControllerHandler, ControllerHttpResponse as Chr, CreateTableRequest,
-    DeleteTableRequest, DescribeTableRequest, FilesServices, ListTablesReply, MetricsSnapshot,
-    MetricsSource, MultiplexServices, ObjectServices, ServerConfig, ServerHandle, StateServices,
-    TableDirectoryRequest, TableServices, TableTelemetryMetrics,
+    DeleteTableRequest, DescribeTableRequest, FilesServices, ListTablesReply, MultiplexServices,
+    ObjectServices, ServerConfig, ServerHandle, StateServices, TableDirectoryRequest,
+    TableServices,
     pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, unix_now_secs},
     start_controller_tls, start_multiplex, start_multiplex_tls,
 };
@@ -269,6 +269,7 @@ impl Directory for MemCatalog {
 pub struct MockAgent {
     pub rpc_addr: Mutex<String>,
     pub metrics_addr: Option<String>,
+    pub table_telemetry: Option<TableTelemetrySummary>,
     pub node_state: Mutex<NodeState>,
     pub gc_runs: AtomicU64,
     pub reconcile_calls: AtomicU64,
@@ -277,9 +278,16 @@ pub struct MockAgent {
 }
 impl MockAgent {
     pub fn new(metrics_addr: Option<String>) -> Self {
+        Self::with_table_telemetry(metrics_addr, None)
+    }
+    pub fn with_table_telemetry(
+        metrics_addr: Option<String>,
+        table_telemetry: Option<TableTelemetrySummary>,
+    ) -> Self {
         Self {
             rpc_addr: Mutex::new("127.0.0.1:7000".into()),
             metrics_addr,
+            table_telemetry,
             node_state: Mutex::new(NodeState::Active),
             gc_runs: 0.into(),
             reconcile_calls: 0.into(),
@@ -308,6 +316,7 @@ impl AgentAdmin for MockAgent {
             devices: de(
                 r#"[{"id":0,"uuid":"abababababababababababababababab","path":"/var/lib/gamja/pool.img","error":null,"kind":"image","state":"ready","capacity_bytes":67108864,"observed_capacity_bytes":67108864,"committed_bytes":8388608,"pending_bytes":0,"logical_sector_bytes":4096,"physical_sector_bytes":4096}]"#,
             ),
+            table: self.table_telemetry.clone(),
         })
     }
     fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
@@ -569,20 +578,6 @@ impl PartitionDirectoryPort for MockTableService {
 }
 impl StreamConsumerPort for MockTableService {
     ret_stub! { fn poll_cdc(&PollCdcReq) -> Result<PollCdcResp> = PollCdcResp { records: vec![], high_watermark: 0 }; fn ack_cdc(&AckCdcReq) -> Result<()> = (); }
-}
-
-pub struct MockTableMetricsSource(pub TableTelemetryMetrics);
-impl MetricsSource for MockTableMetricsSource {
-    fn snapshot(&self) -> MetricsSnapshot {
-        MetricsSnapshot {
-            ready: true,
-            fenced: false,
-            node_state: NodeState::Active,
-            telemetry: None,
-            rpc: None,
-            table: Some(self.0.clone()),
-        }
-    }
 }
 
 pub fn principal_hook_tag(p: &str) -> String {
@@ -1039,13 +1034,13 @@ impl DirectHarness {
     pub async fn start(
         pw: &str,
         metrics_bind: Option<SocketAddr>,
-        agent_metrics: Option<String>,
+        table_telemetry: Option<TableTelemetrySummary>,
         table_svc: Option<Arc<MockTableService>>,
         ap: Option<(SocketAddr, &str)>,
     ) -> Result<Self> {
         let (dir, agent) = (
             tempfile::tempdir()?,
-            Arc::new(MockAgent::new(agent_metrics)),
+            Arc::new(MockAgent::with_table_telemetry(None, table_telemetry)),
         );
         let mut sc = ServerConfig::loopback(0, AGENT_TOKEN);
         (sc.allow_console_admin, sc.max_connections) = (true, 64);

@@ -1,12 +1,12 @@
-use super::{POW2_LATENCY_SHIFTS, PrometheusEncoder, TableTelemetryMetrics};
+use super::{POW2_LATENCY_SHIFTS, PrometheusEncoder, TableTelemetrySummary};
 
-pub(super) fn render_table_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMetrics) {
+pub(super) fn render_table_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetrySummary) {
     render_table_core_metrics(enc, tm);
     render_vector_index_metrics(enc, tm);
     render_vector_tier_and_lire_metrics(enc, tm);
 }
 
-fn render_table_core_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMetrics) {
+fn render_table_core_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetrySummary) {
     enc.counter("gamja_table_ops_total", "Total table operations by kind.")
         .sample(&[("op", "read")], tm.read_ops_total)
         .sample(&[("op", "write")], tm.write_ops_total);
@@ -60,7 +60,7 @@ fn render_table_core_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMet
     }
 }
 
-fn render_vector_index_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMetrics) {
+fn render_vector_index_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetrySummary) {
     enc.counter(
         "gamja_vector_queries_total",
         "Total hybrid vector ANN queries executed.",
@@ -109,7 +109,7 @@ fn render_vector_index_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryM
     .value(tm.vector_compacted_delta_total);
 }
 
-fn render_vector_tier_and_lire_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMetrics) {
+fn render_vector_tier_and_lire_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetrySummary) {
     enc.gauge(
         "gamja_vector_hot_extent_bytes",
         "Total bytes in hot 1-hop SPFresh posting list and raw vector extents.",
