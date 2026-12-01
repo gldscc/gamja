@@ -64,265 +64,378 @@ pub struct HierarchicalTree {
     pub(super) node_to_id: BTreeMap<String, u32>,
 }
 
-impl HierarchicalTree {
-    pub(super) fn build(targets: &[ReplicaTarget]) -> Self {
-        let mut zone_names = BTreeSet::<&str>::new();
-        let mut rack_keys = BTreeSet::<(&str, &str)>::new();
-        let mut node_names = BTreeSet::<&str>::new();
-        let mut device_names = BTreeSet::<&str>::new();
-        type LeafList = Vec<(ReplicaId, u32)>;
-        type Grouped<'a> = BTreeMap<
-            &'a str,
-            BTreeMap<&'a str, BTreeMap<(MediaClass, TierRole), BTreeMap<&'a str, LeafList>>>,
-        >;
-        let mut grouped: Grouped<'_> = BTreeMap::new();
+type LeafList = Vec<(ReplicaId, u32)>;
+type NodeMap<'a> = BTreeMap<&'a str, LeafList>;
+type BucketMap<'a> = BTreeMap<(MediaClass, TierRole), NodeMap<'a>>;
+type RackMap<'a> = BTreeMap<&'a str, BucketMap<'a>>;
+type GroupedTargets<'a> = BTreeMap<&'a str, RackMap<'a>>;
 
-        for (idx, t) in targets.iter().enumerate() {
-            let z = t.zone.as_deref().unwrap_or(DEFAULT_DOMAIN);
-            let r = t.rack.as_deref().unwrap_or(DEFAULT_DOMAIN);
-            zone_names.insert(z);
-            rack_keys.insert((z, r));
-            node_names.insert(t.node.as_str());
-            for dev in &t.backing_devices {
-                device_names.insert(dev.as_str());
-            }
-            grouped
-                .entry(z)
-                .or_default()
-                .entry(r)
-                .or_default()
-                .entry((t.media_class, t.tier_role))
-                .or_default()
-                .entry(t.node.as_str())
-                .or_default()
-                .push((t.replica, idx as u32));
+struct DomainTables<'a> {
+    zone_to_id: BTreeMap<&'a str, u32>,
+    rack_to_id: BTreeMap<(&'a str, &'a str), u32>,
+    node_to_id: BTreeMap<String, u32>,
+    dev_to_id: BTreeMap<&'a str, u32>,
+    total_zones: usize,
+    total_racks: usize,
+    grouped: GroupedTargets<'a>,
+}
+
+fn group_targets(targets: &[ReplicaTarget]) -> DomainTables<'_> {
+    let mut zone_names = BTreeSet::<&str>::new();
+    let mut rack_keys = BTreeSet::<(&str, &str)>::new();
+    let mut node_names = BTreeSet::<&str>::new();
+    let mut device_names = BTreeSet::<&str>::new();
+    let mut grouped: GroupedTargets<'_> = BTreeMap::new();
+
+    for (idx, t) in targets.iter().enumerate() {
+        let z = t.zone.as_deref().unwrap_or(DEFAULT_DOMAIN);
+        let r = t.rack.as_deref().unwrap_or(DEFAULT_DOMAIN);
+        zone_names.insert(z);
+        rack_keys.insert((z, r));
+        node_names.insert(t.node.as_str());
+        for dev in &t.backing_devices {
+            device_names.insert(dev.as_str());
+        }
+        grouped
+            .entry(z)
+            .or_default()
+            .entry(r)
+            .or_default()
+            .entry((t.media_class, t.tier_role))
+            .or_default()
+            .entry(t.node.as_str())
+            .or_default()
+            .push((t.replica, idx as u32));
+    }
+
+    let zone_to_id = zone_names
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (n, i as u32))
+        .collect();
+    let rack_to_id = rack_keys
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, i as u32))
+        .collect();
+    let node_to_id = node_names
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (n.to_owned(), i as u32))
+        .collect();
+    let dev_to_id = device_names
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (n, i as u32))
+        .collect();
+
+    DomainTables {
+        zone_to_id,
+        rack_to_id,
+        node_to_id,
+        dev_to_id,
+        total_zones: zone_names.len(),
+        total_racks: rack_keys.len(),
+        grouped,
+    }
+}
+
+struct TreeBuilder<'a> {
+    targets: &'a [ReplicaTarget],
+    zone_to_id: BTreeMap<&'a str, u32>,
+    rack_to_id: BTreeMap<(&'a str, &'a str), u32>,
+    node_to_id: BTreeMap<String, u32>,
+    dev_to_id: BTreeMap<&'a str, u32>,
+    zones: Vec<DomainNode>,
+    racks: Vec<DomainNode>,
+    buckets: Vec<DomainNode>,
+    nodes: Vec<DomainNode>,
+    leaves: Vec<LeafEntry>,
+    leaf_devices: Vec<u32>,
+    ring_entries: Vec<RingEntry>,
+    replica_to_leaf: Vec<(ReplicaId, u32)>,
+    root_meta: SubtreeMeta,
+}
+
+#[derive(Clone, Copy)]
+struct BucketCtx {
+    zone_id: u32,
+    rack_id: u32,
+    bucket_hash: u64,
+    media_class: MediaClass,
+    tier_role: TierRole,
+    tbit: u16,
+}
+
+impl<'a> TreeBuilder<'a> {
+    fn new(targets: &'a [ReplicaTarget], tables: &DomainTables<'a>) -> Self {
+        Self {
+            targets,
+            zone_to_id: tables.zone_to_id.clone(),
+            rack_to_id: tables.rack_to_id.clone(),
+            node_to_id: tables.node_to_id.clone(),
+            dev_to_id: tables.dev_to_id.clone(),
+            zones: Vec::with_capacity(tables.total_zones),
+            racks: Vec::with_capacity(tables.total_racks),
+            buckets: Vec::new(),
+            nodes: Vec::new(),
+            leaves: Vec::with_capacity(targets.len()),
+            leaf_devices: Vec::new(),
+            ring_entries: Vec::new(),
+            replica_to_leaf: Vec::with_capacity(targets.len()),
+            root_meta: SubtreeMeta::empty(0),
+        }
+    }
+
+    fn push_zone(&mut self, zone_name: &str, rack_map: RackMap<'a>) {
+        let zone_id = self.zone_to_id[zone_name];
+        let zone_hash = hash64_bytes(0x5a4f_4e45, zone_name.as_bytes());
+        let rack_start = self.racks.len() as u32;
+        let mut zone_meta = SubtreeMeta::empty(zone_hash);
+
+        for (rack_name, bucket_map) in rack_map {
+            let rack_meta = self.push_rack(zone_name, zone_id, zone_hash, rack_name, bucket_map);
+            zone_meta.absorb(&rack_meta);
         }
 
-        let zone_to_id: BTreeMap<_, u32> = zone_names
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| (n, i as u32))
-            .collect();
-        let rack_to_id: BTreeMap<_, u32> = rack_keys
-            .iter()
-            .enumerate()
-            .map(|(i, &k)| (k, i as u32))
-            .collect();
-        let node_to_id: BTreeMap<_, u32> = node_names
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| (n.to_owned(), i as u32))
-            .collect();
-        let dev_to_id: BTreeMap<_, u32> = device_names
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| (n, i as u32))
-            .collect();
-
-        let (total_zones, total_racks) = (zone_names.len(), rack_keys.len());
-        let (mut zones, mut racks, mut buckets, mut nodes) = (
-            Vec::with_capacity(total_zones),
-            Vec::with_capacity(total_racks),
-            Vec::new(),
-            Vec::new(),
+        let rack_end = self.racks.len() as u32;
+        zone_meta.ring = build_domain_ring(
+            &mut self.ring_entries,
+            &self.racks,
+            rack_start..rack_end,
+            zone_meta.total_weight,
+            RACK_VNODES_PER_WEIGHT,
+            MAX_RACK_VNODES,
         );
-        let (mut leaves, mut leaf_devices, mut ring_entries) =
-            (Vec::with_capacity(targets.len()), Vec::new(), Vec::new());
-        let mut replica_to_leaf = Vec::with_capacity(targets.len());
-        let mut root_meta = SubtreeMeta::empty(0);
+        self.root_meta.absorb(&zone_meta);
+        self.zones.push(DomainNode {
+            id: zone_id,
+            meta: zone_meta,
+            children: rack_start..rack_end,
+        });
+    }
 
-        for (zone_name, rack_map) in grouped {
-            let zone_id = zone_to_id[zone_name];
-            let zone_hash = hash64_bytes(0x5a4f_4e45, zone_name.as_bytes());
-            let rack_start = racks.len() as u32;
-            let mut zone_meta = SubtreeMeta::empty(zone_hash);
+    fn push_rack(
+        &mut self,
+        zone_name: &str,
+        zone_id: u32,
+        zone_hash: u64,
+        rack_name: &str,
+        bucket_map: BucketMap<'a>,
+    ) -> SubtreeMeta {
+        let rack_id = self.rack_to_id[&(zone_name, rack_name)];
+        let rack_hash = hash64_bytes(zone_hash ^ 0x5241_434b, rack_name.as_bytes());
+        let bucket_start = self.buckets.len() as u32;
+        let mut rack_meta = SubtreeMeta::empty(rack_hash);
 
-            for (rack_name, bucket_map) in rack_map {
-                let rack_id = rack_to_id[&(zone_name, rack_name)];
-                let rack_hash = hash64_bytes(zone_hash ^ 0x5241_434b, rack_name.as_bytes());
-                let bucket_start = buckets.len() as u32;
-                let mut rack_meta = SubtreeMeta::empty(rack_hash);
-
-                for ((media_class, tier_role), node_map) in bucket_map {
-                    let tbit = tier_bit(media_class, tier_role);
-                    let bucket_hash = splitmix64(
-                        rack_hash
-                            ^ (((media_class as u64) << 8) | (tier_role as u64))
-                                .wrapping_mul(0x9e37_79b9_7f4a_7c15),
-                    );
-                    let node_start = nodes.len() as u32;
-                    let mut bucket_meta = SubtreeMeta::empty(bucket_hash);
-
-                    for (node_name, mut rep_list) in node_map {
-                        rep_list.sort_unstable_by_key(|(rep, _)| *rep);
-                        let node_id = node_to_id[node_name];
-                        let node_hash =
-                            hash64_bytes(bucket_hash ^ 0x4e4f_4445, node_name.as_bytes());
-                        let leaf_start = leaves.len() as u32;
-                        let mut node_meta = SubtreeMeta::empty(node_hash);
-
-                        for (replica, target_idx) in rep_list {
-                            let target = &targets[target_idx as usize];
-                            let dev_start = leaf_devices.len() as u32;
-                            for dev in &target.backing_devices {
-                                leaf_devices.push(dev_to_id[dev.as_str()]);
-                            }
-                            let lbl_bloom = compute_label_bloom(&target.labels);
-                            let free_bytes = target.free_bytes();
-                            let eligible_base = !target.draining && !target.unhealthy;
-                            if eligible_base {
-                                node_meta.total_weight = node_meta
-                                    .total_weight
-                                    .saturating_add(u32::from(target.weight));
-                                node_meta.tier_mask |= tbit;
-                                node_meta.label_bloom |= lbl_bloom;
-                                node_meta.max_free_bytes = node_meta.max_free_bytes.max(free_bytes);
-                                node_meta.max_primary_affinity =
-                                    node_meta.max_primary_affinity.max(target.primary_affinity);
-                            }
-                            replica_to_leaf.push((replica, leaves.len() as u32));
-                            leaves.push(LeafEntry {
-                                replica,
-                                label_bloom: lbl_bloom,
-                                free_bytes,
-                                target_idx,
-                                zone_id,
-                                rack_id,
-                                node_id,
-                                dev_start,
-                                dev_len: u16::try_from(target.backing_devices.len())
-                                    .unwrap_or(u16::MAX),
-                                weight: target.weight,
-                                media_class,
-                                tier_role,
-                                primary_affinity: target.primary_affinity,
-                                eligible_base,
-                            });
-                        }
-
-                        let leaf_end = leaves.len() as u32;
-                        node_meta.ring = if leaf_end - leaf_start > 1 && node_meta.total_weight > 0
-                        {
-                            build_ring(&mut ring_entries, leaf_start..leaf_end, |l_idx| {
-                                let leaf = &leaves[l_idx as usize];
-                                if !leaf.eligible_base {
-                                    return (0, 0);
-                                }
-                                let lh = hash64_bytes(node_hash ^ 0x4c45_4146, &leaf.replica.0);
-                                (
-                                    lh,
-                                    (usize::from(leaf.weight) * LEAF_VNODES_PER_WEIGHT)
-                                        .min(MAX_LEAF_VNODES),
-                                )
-                            })
-                        } else {
-                            0..0
-                        };
-                        bucket_meta.absorb(&node_meta);
-                        nodes.push(DomainNode {
-                            id: node_id,
-                            meta: node_meta,
-                            children: leaf_start..leaf_end,
-                        });
-                    }
-
-                    let node_end = nodes.len() as u32;
-                    let all_single_leaf =
-                        (node_start..node_end).all(|ni| nodes[ni as usize].children.len() == 1);
-                    bucket_meta.ring =
-                        if node_end - node_start <= 1 || bucket_meta.total_weight == 0 {
-                            0..0
-                        } else if all_single_leaf {
-                            let first_leaf = nodes[node_start as usize].children.start;
-                            let last_leaf = nodes[(node_end - 1) as usize].children.end;
-                            build_ring(&mut ring_entries, first_leaf..last_leaf, |l_idx| {
-                                let m = &nodes[(node_start + (l_idx - first_leaf)) as usize].meta;
-                                if m.total_weight == 0 {
-                                    return (0, 0);
-                                }
-                                (
-                                    m.id_hash,
-                                    ((m.total_weight as usize) * NODE_VNODES_PER_WEIGHT)
-                                        .clamp(4, MAX_NODE_VNODES),
-                                )
-                            })
-                        } else {
-                            build_domain_ring(
-                                &mut ring_entries,
-                                &nodes,
-                                node_start..node_end,
-                                bucket_meta.total_weight,
-                                NODE_VNODES_PER_WEIGHT,
-                                MAX_NODE_VNODES,
-                            )
-                        };
-                    rack_meta.absorb(&bucket_meta);
-                    buckets.push(DomainNode {
-                        id: u32::from(all_single_leaf),
-                        meta: bucket_meta,
-                        children: node_start..node_end,
-                    });
-                }
-
-                let bucket_end = buckets.len() as u32;
-                rack_meta.ring = build_domain_ring(
-                    &mut ring_entries,
-                    &buckets,
-                    bucket_start..bucket_end,
-                    rack_meta.total_weight,
-                    BUCKET_VNODES_PER_WEIGHT,
-                    MAX_SUBTREE_VNODES,
-                );
-                zone_meta.absorb(&rack_meta);
-                racks.push(DomainNode {
-                    id: rack_id,
-                    meta: rack_meta,
-                    children: bucket_start..bucket_end,
-                });
-            }
-
-            let rack_end = racks.len() as u32;
-            zone_meta.ring = build_domain_ring(
-                &mut ring_entries,
-                &racks,
-                rack_start..rack_end,
-                zone_meta.total_weight,
-                RACK_VNODES_PER_WEIGHT,
-                MAX_RACK_VNODES,
+        for ((media_class, tier_role), node_map) in bucket_map {
+            let bucket_meta = self.push_bucket(
+                zone_id,
+                rack_id,
+                rack_hash,
+                media_class,
+                tier_role,
+                node_map,
             );
-            root_meta.absorb(&zone_meta);
-            zones.push(DomainNode {
-                id: zone_id,
-                meta: zone_meta,
-                children: rack_start..rack_end,
+            rack_meta.absorb(&bucket_meta);
+        }
+
+        let bucket_end = self.buckets.len() as u32;
+        rack_meta.ring = build_domain_ring(
+            &mut self.ring_entries,
+            &self.buckets,
+            bucket_start..bucket_end,
+            rack_meta.total_weight,
+            BUCKET_VNODES_PER_WEIGHT,
+            MAX_SUBTREE_VNODES,
+        );
+        self.racks.push(DomainNode {
+            id: rack_id,
+            meta: rack_meta.clone(),
+            children: bucket_start..bucket_end,
+        });
+        rack_meta
+    }
+
+    fn push_bucket(
+        &mut self,
+        zone_id: u32,
+        rack_id: u32,
+        rack_hash: u64,
+        media_class: MediaClass,
+        tier_role: TierRole,
+        node_map: NodeMap<'a>,
+    ) -> SubtreeMeta {
+        let tbit = tier_bit(media_class, tier_role);
+        let bucket_hash = splitmix64(
+            rack_hash
+                ^ (((media_class as u64) << 8) | (tier_role as u64))
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        );
+        let node_start = self.nodes.len() as u32;
+        let mut bucket_meta = SubtreeMeta::empty(bucket_hash);
+
+        let ctx = BucketCtx {
+            zone_id,
+            rack_id,
+            bucket_hash,
+            media_class,
+            tier_role,
+            tbit,
+        };
+        for (node_name, rep_list) in node_map {
+            let node_meta = self.push_node(ctx, node_name, rep_list);
+            bucket_meta.absorb(&node_meta);
+        }
+
+        let node_end = self.nodes.len() as u32;
+        let all_single_leaf =
+            (node_start..node_end).all(|ni| self.nodes[ni as usize].children.len() == 1);
+        bucket_meta.ring = if node_end - node_start <= 1 || bucket_meta.total_weight == 0 {
+            0..0
+        } else if all_single_leaf {
+            let first_leaf = self.nodes[node_start as usize].children.start;
+            let last_leaf = self.nodes[(node_end - 1) as usize].children.end;
+            build_ring(&mut self.ring_entries, first_leaf..last_leaf, |l_idx| {
+                let m = &self.nodes[(node_start + (l_idx - first_leaf)) as usize].meta;
+                if m.total_weight == 0 {
+                    return (0, 0);
+                }
+                (
+                    m.id_hash,
+                    ((m.total_weight as usize) * NODE_VNODES_PER_WEIGHT).clamp(4, MAX_NODE_VNODES),
+                )
+            })
+        } else {
+            build_domain_ring(
+                &mut self.ring_entries,
+                &self.nodes,
+                node_start..node_end,
+                bucket_meta.total_weight,
+                NODE_VNODES_PER_WEIGHT,
+                MAX_NODE_VNODES,
+            )
+        };
+        self.buckets.push(DomainNode {
+            id: u32::from(all_single_leaf),
+            meta: bucket_meta.clone(),
+            children: node_start..node_end,
+        });
+        bucket_meta
+    }
+
+    fn push_node(
+        &mut self,
+        ctx: BucketCtx,
+        node_name: &str,
+        mut rep_list: LeafList,
+    ) -> SubtreeMeta {
+        rep_list.sort_unstable_by_key(|(rep, _)| *rep);
+        let node_id = self.node_to_id[node_name];
+        let node_hash = hash64_bytes(ctx.bucket_hash ^ 0x4e4f_4445, node_name.as_bytes());
+        let leaf_start = self.leaves.len() as u32;
+        let mut node_meta = SubtreeMeta::empty(node_hash);
+
+        for (replica, target_idx) in rep_list {
+            let target = &self.targets[target_idx as usize];
+            let dev_start = self.leaf_devices.len() as u32;
+            for dev in &target.backing_devices {
+                self.leaf_devices.push(self.dev_to_id[dev.as_str()]);
+            }
+            let lbl_bloom = compute_label_bloom(&target.labels);
+            let free_bytes = target.free_bytes();
+            let eligible_base = !target.draining && !target.unhealthy;
+            if eligible_base {
+                node_meta.total_weight = node_meta
+                    .total_weight
+                    .saturating_add(u32::from(target.weight));
+                node_meta.tier_mask |= ctx.tbit;
+                node_meta.label_bloom |= lbl_bloom;
+                node_meta.max_free_bytes = node_meta.max_free_bytes.max(free_bytes);
+                node_meta.max_primary_affinity =
+                    node_meta.max_primary_affinity.max(target.primary_affinity);
+            }
+            self.replica_to_leaf
+                .push((replica, self.leaves.len() as u32));
+            self.leaves.push(LeafEntry {
+                replica,
+                label_bloom: lbl_bloom,
+                free_bytes,
+                target_idx,
+                zone_id: ctx.zone_id,
+                rack_id: ctx.rack_id,
+                node_id,
+                dev_start,
+                dev_len: u16::try_from(target.backing_devices.len()).unwrap_or(u16::MAX),
+                weight: target.weight,
+                media_class: ctx.media_class,
+                tier_role: ctx.tier_role,
+                primary_affinity: target.primary_affinity,
+                eligible_base,
             });
         }
 
+        let leaf_end = self.leaves.len() as u32;
+        node_meta.ring = if leaf_end - leaf_start > 1 && node_meta.total_weight > 0 {
+            build_ring(&mut self.ring_entries, leaf_start..leaf_end, |l_idx| {
+                let leaf = &self.leaves[l_idx as usize];
+                if !leaf.eligible_base {
+                    return (0, 0);
+                }
+                let lh = hash64_bytes(node_hash ^ 0x4c45_4146, &leaf.replica.0);
+                (
+                    lh,
+                    (usize::from(leaf.weight) * LEAF_VNODES_PER_WEIGHT).min(MAX_LEAF_VNODES),
+                )
+            })
+        } else {
+            0..0
+        };
+        self.nodes.push(DomainNode {
+            id: node_id,
+            meta: node_meta.clone(),
+            children: leaf_start..leaf_end,
+        });
+        node_meta
+    }
+
+    fn finish(mut self, total_zones: usize, total_racks: usize) -> HierarchicalTree {
         let zone_ring = build_domain_ring(
-            &mut ring_entries,
-            &zones,
-            0..zones.len() as u32,
-            root_meta.total_weight,
+            &mut self.ring_entries,
+            &self.zones,
+            0..self.zones.len() as u32,
+            self.root_meta.total_weight,
             ZONE_VNODES_PER_WEIGHT,
             MAX_SUBTREE_VNODES,
         );
-        replica_to_leaf.sort_unstable_by_key(|(rep, _)| *rep);
-
-        Self {
-            zones,
-            racks,
-            buckets,
-            nodes,
-            leaves,
-            leaf_devices,
-            ring_entries,
+        self.replica_to_leaf.sort_unstable_by_key(|(rep, _)| *rep);
+        HierarchicalTree {
+            zones: self.zones,
+            racks: self.racks,
+            buckets: self.buckets,
+            nodes: self.nodes,
+            leaves: self.leaves,
+            leaf_devices: self.leaf_devices,
+            ring_entries: self.ring_entries,
             zone_ring,
-            root_meta,
+            root_meta: self.root_meta,
             total_zones,
             total_racks,
-            replica_to_leaf,
-            node_to_id,
+            replica_to_leaf: self.replica_to_leaf,
+            node_to_id: self.node_to_id,
         }
+    }
+}
+
+impl HierarchicalTree {
+    pub(super) fn build(targets: &[ReplicaTarget]) -> Self {
+        let mut tables = group_targets(targets);
+        let grouped = std::mem::take(&mut tables.grouped);
+        let mut builder = TreeBuilder::new(targets, &tables);
+        for (zone_name, rack_map) in grouped {
+            builder.push_zone(zone_name, rack_map);
+        }
+        builder.finish(tables.total_zones, tables.total_racks)
     }
 
     #[inline]

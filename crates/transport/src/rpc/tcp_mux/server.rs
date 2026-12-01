@@ -1,0 +1,594 @@
+//! Server-side `GJRPC01` multiplexed TCP connection handler and stream table.
+
+use super::{
+    MAX_CONCURRENT_STREAMS, MAX_DISCARDING_STREAMS, READER_BACKPRESSURE_TIMEOUT, read_frame,
+    run_writer,
+};
+use crate::{
+    rpc::{
+        frame::{DEFAULT_WINDOW_BYTES, FrameHeader},
+        protocol::{FrameEmit, FrameParts, decode_inbound_request, stream_response_frames},
+        qos::{CreditGate, QosScheduler},
+    },
+    server::{PeerConnection, ServerState, dispatch, limits::InboundBody},
+};
+use bytes::{Bytes, BytesMut};
+use hyper::Response;
+use model::{Error, Result};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+};
+
+/// Per-stream server ingress buffer capacity (`128 * 64 KiB = 8 MiB`, matching `MAX_WRITE_GROUP_BYTES`),
+/// large enough to absorb disk `fsync` bursts on active uploads without hitting `READER_BACKPRESSURE_TIMEOUT`
+/// while still bounding per-stream memory and isolating genuinely stalled consumers.
+const SERVER_STREAM_CHANNEL_CAPACITY: usize = 128;
+
+/// Server-side `GJRPC01` multiplexed TCP connection loop.
+pub(crate) async fn serve_connection<S>(
+    stream: S,
+    state: Arc<ServerState>,
+    peer: Option<PeerConnection>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let timeout = state.config.request_timeout;
+    let (reader, writer) = tokio::io::split(stream);
+    let sched = Arc::new(QosScheduler::<FrameParts>::new());
+    let credit_gate = Arc::new(CreditGate::new(
+        DEFAULT_WINDOW_BYTES,
+        state.config.memory_reserve.clone(),
+    ));
+
+    let writer_sched = sched.clone();
+    let writer_gate = credit_gate.clone();
+    let writer_task = tokio::spawn(async move {
+        run_writer(writer, writer_sched, writer_gate, timeout).await;
+    });
+
+    let mut conn = ServerMuxConn {
+        sched,
+        credit_gate,
+        state,
+        peer: peer.map(Arc::new),
+        active_streams: ServerStreams::new(),
+        request_tasks: tokio::task::JoinSet::new(),
+    };
+    conn.run_reader_loop(reader, timeout).await;
+    conn.shutdown(writer_task).await;
+}
+
+#[derive(Clone)]
+enum StreamSink {
+    Open {
+        tx: mpsc::Sender<Result<Bytes>>,
+        abort: tokio::task::AbortHandle,
+    },
+    Discarding,
+}
+
+struct ServerStreams {
+    entries: HashMap<u32, StreamSink>,
+    open_count: usize,
+    discarding_count: usize,
+}
+
+impl ServerStreams {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            open_count: 0,
+            discarding_count: 0,
+        }
+    }
+
+    fn open_len(&self) -> usize {
+        self.open_count
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn discarding_len(&self) -> usize {
+        self.discarding_count
+    }
+
+    fn get(&self, stream_id: u32) -> Option<StreamSink> {
+        self.entries.get(&stream_id).cloned()
+    }
+
+    fn insert_open(
+        &mut self,
+        stream_id: u32,
+        tx: mpsc::Sender<Result<Bytes>>,
+        abort: tokio::task::AbortHandle,
+    ) {
+        if let Some(prev) = self
+            .entries
+            .insert(stream_id, StreamSink::Open { tx, abort })
+        {
+            if matches!(prev, StreamSink::Discarding) {
+                self.discarding_count -= 1;
+                self.open_count += 1;
+            }
+        } else {
+            self.open_count += 1;
+        }
+    }
+
+    fn mark_discarding(&mut self, stream_id: u32) -> bool {
+        match self.entries.get_mut(&stream_id) {
+            Some(StreamSink::Discarding) => true,
+            Some(slot @ StreamSink::Open { .. }) => {
+                if self.discarding_count >= MAX_DISCARDING_STREAMS {
+                    self.entries.remove(&stream_id);
+                    self.open_count -= 1;
+                    return false;
+                }
+                *slot = StreamSink::Discarding;
+                self.open_count -= 1;
+                self.discarding_count += 1;
+                true
+            }
+            None => {
+                if self.discarding_count >= MAX_DISCARDING_STREAMS {
+                    return false;
+                }
+                self.entries.insert(stream_id, StreamSink::Discarding);
+                self.discarding_count += 1;
+                true
+            }
+        }
+    }
+
+    fn remove(&mut self, stream_id: u32) {
+        if let Some(prev) = self.entries.remove(&stream_id) {
+            match prev {
+                StreamSink::Open { .. } => self.open_count -= 1,
+                StreamSink::Discarding => self.discarding_count -= 1,
+            }
+        }
+    }
+
+    fn reap_closed_open(&mut self) -> bool {
+        let closed_ids: Vec<u32> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, sink)| match sink {
+                StreamSink::Open { tx, .. } if tx.is_closed() => Some(id),
+                _ => None,
+            })
+            .collect();
+        for id in closed_ids {
+            if !self.mark_discarding(id) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.open_count = 0;
+        self.discarding_count = 0;
+    }
+}
+
+async fn deliver_server_stream_frame(
+    tx: &mpsc::Sender<Result<Bytes>>,
+    payload: Bytes,
+) -> std::result::Result<(), bool> {
+    match tx.try_send(Ok(payload)) {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(false),
+        Err(mpsc::error::TrySendError::Full(item)) => {
+            match tokio::time::timeout(READER_BACKPRESSURE_TIMEOUT, tx.send(item)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(false),
+                Err(_) => Err(true),
+            }
+        }
+    }
+}
+
+struct ServerMuxConn {
+    sched: Arc<QosScheduler<FrameParts>>,
+    credit_gate: Arc<CreditGate>,
+    state: Arc<ServerState>,
+    peer: Option<Arc<PeerConnection>>,
+    active_streams: ServerStreams,
+    request_tasks: tokio::task::JoinSet<()>,
+}
+
+impl ServerMuxConn {
+    async fn run_reader_loop<R: AsyncRead + Unpin>(&mut self, mut reader: R, timeout: Duration) {
+        let mut read_buf = BytesMut::new();
+        loop {
+            if !self.reap_finished_tasks() || self.sched.is_closed() {
+                break;
+            }
+            let frame = tokio::select! {
+                _ = self.sched.closed() => break,
+                res = read_frame(&mut reader, &mut read_buf, timeout) => match res {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                }
+            };
+            let (hdr, payload) = frame;
+            if hdr.credit_window > 0 {
+                self.credit_gate.grant_send_credit(hdr.credit_window);
+            }
+            if hdr.is_credit() {
+                continue;
+            }
+            if hdr.is_response() {
+                break;
+            }
+            let Ok(lease) = self.credit_gate.try_reserve(payload.len()) else {
+                if !self.handle_window_exhausted(&hdr).await {
+                    break;
+                }
+                continue;
+            };
+            let keep_open = if let Some(sink) = self.active_streams.get(hdr.stream_id) {
+                self.handle_existing_stream_frame(sink, &hdr, payload, lease)
+                    .await
+            } else {
+                self.handle_new_stream_frame(hdr, payload, lease).await
+            };
+            if !keep_open {
+                break;
+            }
+        }
+    }
+
+    fn reap_finished_tasks(&mut self) -> bool {
+        let mut reaped = false;
+        while self.request_tasks.try_join_next().is_some() {
+            reaped = true;
+        }
+        if reaped && self.active_streams.open_len() > 0 {
+            return self.active_streams.reap_closed_open();
+        }
+        true
+    }
+
+    async fn handle_window_exhausted(&mut self, hdr: &FrameHeader) -> bool {
+        match self.active_streams.get(hdr.stream_id) {
+            None => {
+                if !hdr.is_fin() && !self.active_streams.mark_discarding(hdr.stream_id) {
+                    return false;
+                }
+                let resp = crate::server::reply_error(Error::ResourceExhausted(
+                    "GJRPC01 receive window exhausted".into(),
+                ));
+                push_response_frames(&self.sched, &self.credit_gate, hdr, resp).await;
+            }
+            Some(StreamSink::Open { abort, .. }) => {
+                abort.abort();
+                if hdr.is_fin() {
+                    self.active_streams.remove(hdr.stream_id);
+                } else if !self.active_streams.mark_discarding(hdr.stream_id) {
+                    return false;
+                }
+                let resp = crate::server::reply_error(Error::ResourceExhausted(
+                    "GJRPC01 receive window exhausted".into(),
+                ));
+                push_response_frames(&self.sched, &self.credit_gate, hdr, resp).await;
+            }
+            Some(StreamSink::Discarding) => {
+                if hdr.is_fin() {
+                    self.active_streams.remove(hdr.stream_id);
+                }
+            }
+        }
+        true
+    }
+
+    async fn handle_existing_stream_frame<L>(
+        &mut self,
+        sink: StreamSink,
+        hdr: &FrameHeader,
+        payload: Bytes,
+        lease: L,
+    ) -> bool {
+        match sink {
+            StreamSink::Discarding => {
+                drop(lease);
+                if hdr.is_fin() {
+                    self.active_streams.remove(hdr.stream_id);
+                }
+            }
+            StreamSink::Open { tx, abort } => {
+                if hdr.is_error() {
+                    drop(lease);
+                    abort.abort();
+                    if hdr.is_fin() {
+                        self.active_streams.remove(hdr.stream_id);
+                    } else if !self.active_streams.mark_discarding(hdr.stream_id) {
+                        return false;
+                    }
+                } else if !payload.is_empty() {
+                    let delivered = deliver_server_stream_frame(&tx, payload).await;
+                    drop(lease);
+                    match delivered {
+                        Ok(()) => {
+                            if hdr.is_fin() {
+                                self.active_streams.remove(hdr.stream_id);
+                            }
+                        }
+                        Err(timed_out) => {
+                            if timed_out {
+                                abort.abort();
+                            }
+                            if hdr.is_fin() {
+                                self.active_streams.remove(hdr.stream_id);
+                            } else if !self.active_streams.mark_discarding(hdr.stream_id) {
+                                return false;
+                            }
+                            if timed_out {
+                                push_response_frames(
+                                    &self.sched,
+                                    &self.credit_gate,
+                                    hdr,
+                                    crate::server::reply_error(Error::ResourceExhausted(
+                                        "GJRPC01 stream consumer backpressure timed out".into(),
+                                    )),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                } else {
+                    drop(lease);
+                    if hdr.is_fin() {
+                        self.active_streams.remove(hdr.stream_id);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    async fn handle_new_stream_frame<L>(
+        &mut self,
+        hdr: FrameHeader,
+        payload: Bytes,
+        lease: L,
+    ) -> bool {
+        if self.request_tasks.len() >= MAX_CONCURRENT_STREAMS
+            || self.active_streams.open_len() >= MAX_CONCURRENT_STREAMS
+        {
+            drop(lease);
+            if !hdr.is_fin() && !self.active_streams.mark_discarding(hdr.stream_id) {
+                return false;
+            }
+            push_response_frames(
+                &self.sched,
+                &self.credit_gate,
+                &hdr,
+                crate::server::reply_error(Error::ResourceExhausted(
+                    "GJRPC01 concurrent stream limit exceeded".into(),
+                )),
+            )
+            .await;
+            return true;
+        }
+
+        let (req_head, headers, first_body) = match decode_inbound_request(&payload) {
+            Ok(parts) => parts,
+            Err(err) => {
+                drop(lease);
+                if !hdr.is_fin() && !self.active_streams.mark_discarding(hdr.stream_id) {
+                    return false;
+                }
+                push_response_frames(
+                    &self.sched,
+                    &self.credit_gate,
+                    &hdr,
+                    crate::server::reply_error(err),
+                )
+                .await;
+                return true;
+            }
+        };
+
+        let first_body_empty = first_body.is_empty();
+        if hdr.is_fin()
+            && req_head
+                .declared_len
+                .is_none_or(|n| n == first_body.len() as u64)
+        {
+            drop(lease);
+            let body = InboundBody::Inline((!first_body_empty).then_some(first_body));
+            self.spawn_rpc_task(hdr, req_head.path, headers, body);
+            return true;
+        }
+
+        let (tx, rx) = mpsc::channel(SERVER_STREAM_CHANNEL_CAPACITY);
+        if !first_body_empty {
+            let _ = tx.try_send(Ok(first_body));
+        }
+        drop(lease);
+
+        let eof = hdr.is_fin() && first_body_empty && req_head.declared_len.is_none_or(|n| n == 0);
+        let abort = self.spawn_rpc_task(
+            hdr,
+            req_head.path,
+            headers,
+            InboundBody::Mux {
+                declared_len: req_head.declared_len,
+                rx,
+                eof,
+            },
+        );
+        if !hdr.is_fin() {
+            self.active_streams.insert_open(hdr.stream_id, tx, abort);
+        } else {
+            drop(tx);
+        }
+        true
+    }
+
+    fn spawn_rpc_task(
+        &mut self,
+        hdr: FrameHeader,
+        path: String,
+        headers: hyper::HeaderMap,
+        body: InboundBody,
+    ) -> tokio::task::AbortHandle {
+        let state_c = self.state.clone();
+        let peer_c = self.peer.clone();
+        let sched_c = self.sched.clone();
+        let gate_c = self.credit_gate.clone();
+        self.request_tasks.spawn(async move {
+            let rpc_req = dispatch::RpcRequest {
+                path,
+                headers,
+                peer: peer_c,
+                body,
+            };
+            let response = dispatch::handle_rpc(rpc_req, state_c).await;
+            push_response_frames(&sched_c, &gate_c, &hdr, response).await;
+        })
+    }
+
+    async fn shutdown(mut self, writer_task: tokio::task::JoinHandle<()>) {
+        // Abort and join in-flight request tasks before dropping active stream senders so
+        // truncated/timed-out uploads cannot observe a spurious clean EOF (`rx.recv() == None`).
+        self.request_tasks.abort_all();
+        while self.request_tasks.join_next().await.is_some() {}
+        self.active_streams.clear();
+        self.sched.close();
+        let _ = writer_task.await;
+    }
+}
+
+impl FrameEmit for &QosScheduler<FrameParts> {
+    async fn emit(&mut self, parts: FrameParts) -> Result<()> {
+        let qos = parts.header.qos;
+        self.push(qos, parts)
+    }
+}
+
+async fn push_response_frames(
+    mut sched: &QosScheduler<FrameParts>,
+    credit_gate: &CreditGate,
+    req_hdr: &FrameHeader,
+    response: Response<crate::server::ResponseBody>,
+) {
+    let _ = stream_response_frames(&mut sched, req_hdr, response, credit_gate).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn server_streams_bounds_and_backpressure_isolation() {
+        let mut streams = ServerStreams::new();
+        for id in 1..=MAX_DISCARDING_STREAMS as u32 {
+            assert!(streams.mark_discarding(id));
+        }
+        assert_eq!(streams.discarding_len(), MAX_DISCARDING_STREAMS);
+        assert!(!streams.mark_discarding(MAX_DISCARDING_STREAMS as u32 + 1));
+        streams.remove(1);
+        assert!(streams.mark_discarding(MAX_DISCARDING_STREAMS as u32 + 1));
+
+        let (tx, _rx) = mpsc::channel(4);
+        for i in 0..4u8 {
+            assert!(
+                deliver_server_stream_frame(&tx, Bytes::from(vec![i; 16]))
+                    .await
+                    .is_ok()
+            );
+        }
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(
+            deliver_server_stream_frame(&tx, Bytes::from(vec![9u8; 16])).await,
+            Err(true)
+        );
+        assert!(t0.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn tcp_mux_single_frame_fin_inline_rpc_roundtrip() -> Result<()> {
+        use crate::{
+            ServerConfig,
+            control::Request as Ctrl,
+            rpc::{RpcClient, RpcRequestBody},
+            server::{MultiplexServices, ObjectServices},
+            start_multiplex, wire,
+        };
+        use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+        use std::num::NonZeroU64;
+
+        let tok = "0123456789abcdef0123456789abcdef";
+        let mut cfg = ServerConfig::loopback(0, tok);
+        cfg.object_activation_digest = Some([0x3Cu8; 32]);
+        let srv = start_multiplex(
+            cfg,
+            MultiplexServices::default()
+                .with_objects(ObjectServices::default().with_epoch(NonZeroU64::new(7).unwrap()))
+                .with_control(Arc::new(|r| {
+                    assert!(matches!(r, Ctrl::Probe));
+                    Ok(())
+                })),
+        )?;
+        let rpc = RpcClient::new(
+            srv.address(),
+            "127.0.0.1".into(),
+            None,
+            Duration::from_secs(5),
+        );
+        let mut hdrs = HeaderMap::new();
+        for (k, v) in [
+            (CONTENT_TYPE.as_str(), "application/x-gamja-rpc"),
+            (AUTHORIZATION.as_str(), &format!("Bearer {tok}")),
+            (wire::OBJECT_OWNER_EPOCH_HEADER, "7"),
+            (wire::OBJECT_SCOPE_HEADER, "user"),
+        ] {
+            hdrs.insert(
+                hyper::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        assert_eq!(
+            rpc.send(
+                wire::OBJECT_ACTIVATION_PATH,
+                &hdrs,
+                RpcRequestBody::Bytes(&[]),
+                Some(0)
+            )?
+            .status,
+            200
+        );
+        assert!(rpc.is_tcp_mux_active());
+        assert_eq!(
+            rpc.send(
+                wire::OBJECT_ACTIVATION_PATH,
+                &hdrs,
+                RpcRequestBody::Bytes(b"x"),
+                Some(1)
+            )?
+            .status,
+            400
+        );
+        let mut enc = wire::Encoder::request(1);
+        enc.metadata(&serde_json::to_vec(&Ctrl::Probe).unwrap())?;
+        let req = Bytes::from(enc.finish()?);
+        for decl in [Some(req.len() as u64), None] {
+            assert_eq!(
+                rpc.send(
+                    crate::control::PATH,
+                    &hdrs,
+                    RpcRequestBody::Owned(req.clone()),
+                    decl
+                )?
+                .status,
+                200
+            );
+        }
+        srv.shutdown()
+    }
+}

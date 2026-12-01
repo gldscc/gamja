@@ -1,95 +1,33 @@
 //! Remote `auth::user::storage::Storage` adapter over `contracts::files::FilesPort` +
 //! `contracts::containers::Directory` (with ZERO `pool`, `filesystem`, or `s3` dependency).
 
+mod cache;
+mod collection;
 mod io;
+mod properties;
 
-use arc_swap::{ArcSwap, ArcSwapOption};
 use auth::user::storage::{
-    Binding, Collection, CollectionStorage, Directory as ListingDir, MoveOutcome, Node,
-    PropertyStorage, Reader, Share, Storage,
+    Binding, CollectionStorage, Directory as ListingDir, MoveOutcome, Node, PropertyStorage,
+    Reader, Share, Storage,
 };
+use cache::{ExportInfoCache, SHARE_CACHE_TTL, SharesCache};
 use contracts::{
-    FileProperty,
-    containers::{Container, Directory as CatalogDirectory, Kind as ContainerKind},
-    files::{
-        EntryCondition, FileKind, FileSetAttributes, FilesError, FilesExportInfo, FilesPort,
-        PropertyChange, TreeEditKind, TreeEditRequest, TreeEntrySpec,
-    },
+    containers::Directory as CatalogDirectory,
+    files::{EntryCondition, FileKind, FileSetAttributes, FilesError, FilesPort},
     object_meta::encode_upload_metadata,
 };
-use io::{
-    RemotePinnedReader, RemoteVersionReader, SingleShareAdapter, format_version, map_files_error,
-    to_node,
-};
-use model::{DatasetId, Error, MutexExt, Result};
+use io::{RemotePinnedReader, RemoteVersionReader, format_version, map_files_error, to_node};
+use model::{DatasetId, Error, Result};
 use std::{
-    collections::HashMap,
     io::{Read, Write},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
-
-const SHARE_CACHE_TTL: Duration = Duration::from_secs(3);
 
 /// Factory producing a [`FilesPort`] scoped to a share's [`DatasetId`].
 pub type FilesPortFactory = dyn Fn(DatasetId) -> Arc<dyn FilesPort> + Send + Sync;
-
-struct CachedShares {
-    shares: Arc<[Container]>,
-    cached_at: Instant,
-}
-
-struct SharesCache {
-    ttl_ms: AtomicU64,
-    epoch: AtomicU64,
-    entry: ArcSwapOption<CachedShares>,
-    write_lock: Mutex<()>,
-}
-
-impl SharesCache {
-    fn new(ttl: Duration) -> Self {
-        Self {
-            ttl_ms: AtomicU64::new(ttl.as_millis() as u64),
-            epoch: AtomicU64::new(0),
-            entry: ArcSwapOption::empty(),
-            write_lock: Mutex::new(()),
-        }
-    }
-
-    fn get_or_load(&self, catalog: &dyn CatalogDirectory) -> Result<(Arc<[Container]>, bool)> {
-        let ttl = Duration::from_millis(self.ttl_ms.load(Ordering::Acquire));
-        if !ttl.is_zero() {
-            let guard = self.entry.load();
-            if let Some(cached) = guard.as_ref().filter(|c| c.cached_at.elapsed() < ttl) {
-                return Ok((Arc::clone(&cached.shares), true));
-            }
-        }
-        let start_epoch = self.epoch.load(Ordering::Acquire);
-        let shares: Arc<[Container]> = catalog.containers(ContainerKind::Share)?.into();
-        let _guard = self.write_lock.lock_or_recover();
-        if self.epoch.load(Ordering::Acquire) == start_epoch {
-            self.entry.store(Some(Arc::new(CachedShares {
-                shares: Arc::clone(&shares),
-                cached_at: Instant::now(),
-            })));
-        }
-        Ok((shares, false))
-    }
-
-    fn invalidate(&self) {
-        let _guard = self.write_lock.lock_or_recover();
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.entry.store(None);
-    }
-
-    #[cfg(test)]
-    fn set_ttl(&self, ttl: Duration) {
-        self.ttl_ms.store(ttl.as_millis() as u64, Ordering::Release);
-    }
-}
 
 /// Remote file-share adapter bridging `CatalogClient` + `FilesClient` into `webdav::Gateway`.
 pub struct RemoteFilesStorage {
@@ -99,22 +37,7 @@ pub struct RemoteFilesStorage {
     public_port: u16,
     read_only: bool,
     shares_cache: SharesCache,
-    export_info_cache: ArcSwap<HashMap<DatasetId, FilesExportInfo>>,
-    export_info_lock: Mutex<()>,
-}
-
-struct EnteredShare {
-    container: Container,
-    shares: Arc<[Container]>,
-    lease: Box<dyn Send + Sync>,
-    from_cache: bool,
-}
-
-struct OpenedShare {
-    container: Container,
-    shares: Arc<[Container]>,
-    _lease: Box<dyn Send + Sync>,
-    adapter: SingleShareAdapter,
+    export_info_cache: ExportInfoCache,
 }
 
 impl RemoteFilesStorage {
@@ -132,311 +55,8 @@ impl RemoteFilesStorage {
             public_port,
             read_only,
             shares_cache: SharesCache::new(SHARE_CACHE_TTL),
-            export_info_cache: ArcSwap::from_pointee(HashMap::new()),
-            export_info_lock: Mutex::new(()),
+            export_info_cache: ExportInfoCache::new(),
         }
-    }
-
-    /// Invalidates the cached share list so the next lookup refreshes from the catalog.
-    pub fn invalidate_cache(&self) {
-        self.shares_cache.invalidate();
-    }
-
-    fn refresh_shares(&self) -> Result<Arc<[Container]>> {
-        self.shares_cache.invalidate();
-        let (shares, _) = self.shares_cache.get_or_load(self.catalog.as_ref())?;
-        Ok(shares)
-    }
-
-    fn lookup_share(&self, share: &str) -> Result<(Container, Arc<[Container]>, bool)> {
-        let (shares, from_cache) = self.shares_cache.get_or_load(self.catalog.as_ref())?;
-        if let Some(found) = shares
-            .iter()
-            .find(|c| c.id == share || c.name == share)
-            .cloned()
-        {
-            return Ok((found, shares, from_cache));
-        }
-        if from_cache {
-            let fresh = self.refresh_shares()?;
-            if let Some(found) = fresh
-                .iter()
-                .find(|c| c.id == share || c.name == share)
-                .cloned()
-            {
-                return Ok((found, fresh, false));
-            }
-        }
-        Err(Error::NotFound)
-    }
-
-    fn enter_share(&self, share: &str) -> Result<EnteredShare> {
-        let (container, shares, from_cache) = self.lookup_share(share)?;
-        match self.catalog.enter(DatasetId(container.dataset)) {
-            Ok(lease) => Ok(EnteredShare {
-                container,
-                shares,
-                lease,
-                from_cache,
-            }),
-            Err(Error::NotFound | Error::Conflict(_)) if from_cache => {
-                self.shares_cache.invalidate();
-                let (fresh, fresh_shares, _) = self.lookup_share(share)?;
-                let lease = self.catalog.enter(DatasetId(fresh.dataset))?;
-                Ok(EnteredShare {
-                    container: fresh,
-                    shares: fresh_shares,
-                    lease,
-                    from_cache: false,
-                })
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    fn export_info(
-        &self,
-        dataset: DatasetId,
-        files: &Arc<dyn FilesPort>,
-    ) -> Result<FilesExportInfo> {
-        if let Some(info) = self.export_info_cache.load().get(&dataset).copied() {
-            return Ok(info);
-        }
-        let info = files.export_info().map_err(map_files_error)?;
-        let _guard = self.export_info_lock.lock_or_recover();
-        let current = self.export_info_cache.load();
-        if let Some(existing) = current.get(&dataset).copied() {
-            return Ok(existing);
-        }
-        let mut next = (**current).clone();
-        next.insert(dataset, info);
-        self.export_info_cache.store(Arc::new(next));
-        Ok(info)
-    }
-
-    fn open_share_adapter(&self, share: &str) -> Result<OpenedShare> {
-        let entered = self.enter_share(share)?;
-        let dataset = DatasetId(entered.container.dataset);
-        let files = (self.open_files)(dataset);
-        match self.export_info(dataset, &files) {
-            Ok(info) => {
-                let read_only = self.read_only || entered.container.read_only;
-                Ok(OpenedShare {
-                    container: entered.container,
-                    shares: entered.shares,
-                    _lease: entered.lease,
-                    adapter: SingleShareAdapter {
-                        files,
-                        root: info.root,
-                        read_only,
-                    },
-                })
-            }
-            Err(Error::NotFound | Error::Conflict(_)) if entered.from_cache => {
-                drop(entered.lease);
-                {
-                    let _guard = self.export_info_lock.lock_or_recover();
-                    let current = self.export_info_cache.load();
-                    if current.contains_key(&dataset) {
-                        let mut next = (**current).clone();
-                        next.remove(&dataset);
-                        self.export_info_cache.store(Arc::new(next));
-                    }
-                }
-                self.shares_cache.invalidate();
-                let fresh = self.enter_share(share)?;
-                let fresh_dataset = DatasetId(fresh.container.dataset);
-                let fresh_files = (self.open_files)(fresh_dataset);
-                let info = self.export_info(fresh_dataset, &fresh_files)?;
-                let read_only = self.read_only || fresh.container.read_only;
-                Ok(OpenedShare {
-                    container: fresh.container,
-                    shares: fresh.shares,
-                    _lease: fresh.lease,
-                    adapter: SingleShareAdapter {
-                        files: fresh_files,
-                        root: info.root,
-                        read_only,
-                    },
-                })
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    fn with_share<T>(
-        &self,
-        share: &str,
-        run: impl FnOnce(&SingleShareAdapter, &Container, &[Container]) -> Result<T>,
-    ) -> Result<T> {
-        let opened = self.open_share_adapter(share)?;
-        let result = run(&opened.adapter, &opened.container, &opened.shares);
-        if matches!(result, Err(Error::Conflict(_))) {
-            self.shares_cache.invalidate();
-        }
-        result
-    }
-
-    fn check_writable_path(
-        &self,
-        current: &Container,
-        all_shares: &[Container],
-        path: &str,
-    ) -> Result<()> {
-        if self.read_only || current.read_only {
-            return Err(Error::Unauthorized);
-        }
-        if current.slot == 0 {
-            let first = path.split('/').next().unwrap_or("");
-            if !first.is_empty() && all_shares.iter().any(|s| s.slot != 0 && s.name == first) {
-                let fresh = self.refresh_shares()?;
-                if fresh.iter().any(|s| s.slot != 0 && s.name == first) {
-                    return Err(Error::Conflict("path is an NFS share mountpoint".into()));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl CollectionStorage for RemoteFilesStorage {
-    fn tree_epoch(&self, share: &str) -> Result<u64> {
-        self.with_share(share, |a, _, _| {
-            a.files.tree_epoch().map_err(map_files_error)
-        })
-    }
-
-    fn copy_collection(&self, edit: Collection<'_>, cancel: &AtomicBool) -> Result<Node> {
-        self.with_share(edit.share, |a, c, shares| {
-            self.check_writable_path(c, shares, edit.target)?;
-            a.writable()?;
-            let source = a.version(edit.source, edit.source_version)?;
-            let target_cond = a.target_condition(edit.target, edit.target_version)?;
-            let (from, name) = a.parent(edit.source)?;
-            let (to, target) = a.parent(edit.target)?;
-            let kind = if !edit.recursive && edit.target_version.is_some() {
-                TreeEditKind::CopyDirectoryProperties
-            } else {
-                TreeEditKind::CopyTree
-            };
-            let attrs = a
-                .files
-                .tree_edit(
-                    &TreeEditRequest {
-                        kind,
-                        source: TreeEntrySpec {
-                            parent: from,
-                            name,
-                            condition: EntryCondition::Version {
-                                inode: source.inode,
-                                generation: source.generation,
-                                change: source.change,
-                            },
-                        },
-                        target: TreeEntrySpec {
-                            parent: to,
-                            name: target.clone(),
-                            condition: target_cond,
-                        },
-                        epoch: edit.epoch,
-                        recursive: edit.recursive,
-                    },
-                    cancel,
-                )
-                .map_err(map_files_error)?;
-            Ok(to_node(target, attrs))
-        })
-    }
-
-    fn move_collection(&self, edit: Collection<'_>, cancel: &AtomicBool) -> Result<MoveOutcome> {
-        self.with_share(edit.share, |a, c, shares| {
-            self.check_writable_path(c, shares, edit.source)?;
-            self.check_writable_path(c, shares, edit.target)?;
-            a.writable()?;
-            if cancel.load(Ordering::Acquire) {
-                return Err(Error::Conflict("move cancelled".into()));
-            }
-            let source = a.version(edit.source, edit.source_version)?;
-            let target_cond = a.target_condition(edit.target, edit.target_version)?;
-            let (from, name) = a.parent(edit.source)?;
-            let (to, target) = a.parent(edit.target)?;
-            a.files
-                .tree_edit(
-                    &TreeEditRequest {
-                        kind: TreeEditKind::MoveTree,
-                        source: TreeEntrySpec {
-                            parent: from,
-                            name,
-                            condition: EntryCondition::Version {
-                                inode: source.inode,
-                                generation: source.generation,
-                                change: source.change,
-                            },
-                        },
-                        target: TreeEntrySpec {
-                            parent: to,
-                            name: target,
-                            condition: target_cond,
-                        },
-                        epoch: edit.epoch,
-                        recursive: true,
-                    },
-                    cancel,
-                )
-                .map_err(map_files_error)?;
-            Ok(MoveOutcome {
-                source_removed: true,
-            })
-        })
-    }
-}
-
-impl PropertyStorage for RemoteFilesStorage {
-    fn properties(&self, share: &str, path: &str) -> Result<Vec<FileProperty>> {
-        self.with_share(share, |a, _, _| {
-            let inode = a.resolve(path)?;
-            a.files.properties_get(inode).map_err(map_files_error)
-        })
-    }
-
-    fn patch_properties(
-        &self,
-        share: &str,
-        path: &str,
-        version: &str,
-        changes: &[(bool, FileProperty)],
-    ) -> Result<Node> {
-        self.with_share(share, |a, c, shares| {
-            self.check_writable_path(c, shares, path)?;
-            a.writable()?;
-            let attrs = a.version(path, version)?;
-            let (parent, name) = if path.is_empty() {
-                (a.root, ".".to_owned())
-            } else {
-                a.parent(path)?
-            };
-            let wire_changes: Vec<PropertyChange> = changes
-                .iter()
-                .map(|(set, prop)| PropertyChange {
-                    set: *set,
-                    property: prop.clone(),
-                })
-                .collect();
-            let next = a
-                .files
-                .properties_patch(
-                    parent,
-                    &name,
-                    EntryCondition::Version {
-                        inode: attrs.inode,
-                        generation: attrs.generation,
-                        change: attrs.change,
-                    },
-                    &wire_changes,
-                )
-                .map_err(map_files_error)?;
-            Ok(to_node(name, next))
-        })
     }
 }
 
@@ -818,14 +438,19 @@ impl Storage for RemoteFilesStorage {
 mod tests {
     use super::*;
     use contracts::{
-        containers::Create,
+        FileProperty,
+        containers::{Container, Create, Kind as ContainerKind},
         files::{
-            DirPage, FileAttributes, FileTime, FilesIoPort, FilesMetaPort, FilesPropertyPort,
-            FilesResult, FilesTreePort, WriteGroupError, WriteOp,
+            DirPage, FileAttributes, FileTime, FilesExportInfo, FilesIoPort, FilesMetaPort,
+            FilesPropertyPort, FilesResult, FilesTreePort, PropertyChange, TreeEditRequest,
+            WriteGroupError, WriteOp,
         },
     };
     use model::RwLockExt;
-    use std::sync::{RwLock, atomic::AtomicUsize};
+    use std::{
+        sync::{RwLock, atomic::AtomicUsize},
+        time::Duration,
+    };
 
     macro_rules! stubs {
         ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {

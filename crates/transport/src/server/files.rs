@@ -25,26 +25,51 @@ pub(super) async fn call(
 }
 
 fn dispatch(port: &dyn FilesPort, bytes: &[u8]) -> Result<Vec<u8>> {
-    let (cmd, mut d) = Decoder::request(bytes)?;
+    let (cmd, d) = Decoder::request(bytes)?;
     match cmd {
-        files_wire::CMD_EXPORT_INFO => {
-            d.finish()?;
-            files_wire::encode_files_result(port.export_info())
+        files_wire::CMD_GETATTR
+        | files_wire::CMD_PARENT
+        | files_wire::CMD_READLINK
+        | files_wire::CMD_OPEN
+        | files_wire::CMD_CLOSE
+        | files_wire::CMD_PROPERTIES_GET => dispatch_inode_op(port, cmd, d),
+        files_wire::CMD_LOOKUP
+        | files_wire::CMD_READDIR
+        | files_wire::CMD_CREATE
+        | files_wire::CMD_REMOVE
+        | files_wire::CMD_RENAME
+        | files_wire::CMD_LINK => dispatch_directory_op(port, cmd, d),
+        files_wire::CMD_EXPORT_INFO
+        | files_wire::CMD_SETATTR
+        | files_wire::CMD_COMMIT
+        | files_wire::CMD_PROPERTIES_PATCH
+        | files_wire::CMD_TREE_COPY_MOVE => dispatch_meta_and_tree_op(port, cmd, d),
+        _ => Err(Error::InvalidArgument("unknown files RPC command")),
+    }
+}
+
+fn dispatch_inode_op(port: &dyn FilesPort, cmd: u8, mut d: Decoder<'_>) -> Result<Vec<u8>> {
+    let inode = d.u64()?;
+    d.finish()?;
+    match cmd {
+        files_wire::CMD_GETATTR => files_wire::encode_files_result(port.getattr(inode)),
+        files_wire::CMD_PARENT => files_wire::encode_files_result(port.parent(inode)),
+        files_wire::CMD_READLINK => files_wire::encode_files_result(port.readlink(inode)),
+        files_wire::CMD_OPEN => files_wire::encode_files_result(port.open(inode)),
+        files_wire::CMD_CLOSE => files_wire::encode_files_result(port.close(inode)),
+        files_wire::CMD_PROPERTIES_GET => {
+            files_wire::encode_files_result(port.properties_get(inode))
         }
-        files_wire::CMD_GETATTR => {
-            let inode = d.u64()?;
-            d.finish()?;
-            files_wire::encode_files_result(port.getattr(inode))
-        }
+        _ => unreachable!(),
+    }
+}
+
+fn dispatch_directory_op(port: &dyn FilesPort, cmd: u8, mut d: Decoder<'_>) -> Result<Vec<u8>> {
+    match cmd {
         files_wire::CMD_LOOKUP => {
             let req: files_wire::LookupReq = files_wire::decode_json_payload(&mut d)?;
             d.finish()?;
             files_wire::encode_files_result(port.lookup(req.directory, &req.name))
-        }
-        files_wire::CMD_PARENT => {
-            let inode = d.u64()?;
-            d.finish()?;
-            files_wire::encode_files_result(port.parent(inode))
         }
         files_wire::CMD_READDIR => {
             let req: files_wire::ReaddirReq = files_wire::decode_json_payload(&mut d)?;
@@ -100,6 +125,21 @@ fn dispatch(port: &dyn FilesPort, bytes: &[u8]) -> Result<Vec<u8>> {
             };
             files_wire::encode_files_result(res)
         }
+        files_wire::CMD_LINK => {
+            let req: files_wire::LinkReq = files_wire::decode_json_payload(&mut d)?;
+            d.finish()?;
+            files_wire::encode_files_result(port.link(req.inode, req.directory, &req.name))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn dispatch_meta_and_tree_op(port: &dyn FilesPort, cmd: u8, mut d: Decoder<'_>) -> Result<Vec<u8>> {
+    match cmd {
+        files_wire::CMD_EXPORT_INFO => {
+            d.finish()?;
+            files_wire::encode_files_result(port.export_info())
+        }
         files_wire::CMD_SETATTR => {
             let req: files_wire::SetattrReq = files_wire::decode_json_payload(&mut d)?;
             d.finish()?;
@@ -109,31 +149,6 @@ fn dispatch(port: &dyn FilesPort, bytes: &[u8]) -> Result<Vec<u8>> {
             let req: files_wire::CommitReq = files_wire::decode_json_payload(&mut d)?;
             d.finish()?;
             files_wire::encode_files_result(port.commit(req.inode, req.offset, req.count))
-        }
-        files_wire::CMD_READLINK => {
-            let inode = d.u64()?;
-            d.finish()?;
-            files_wire::encode_files_result(port.readlink(inode))
-        }
-        files_wire::CMD_LINK => {
-            let req: files_wire::LinkReq = files_wire::decode_json_payload(&mut d)?;
-            d.finish()?;
-            files_wire::encode_files_result(port.link(req.inode, req.directory, &req.name))
-        }
-        files_wire::CMD_OPEN => {
-            let inode = d.u64()?;
-            d.finish()?;
-            files_wire::encode_files_result(port.open(inode))
-        }
-        files_wire::CMD_CLOSE => {
-            let inode = d.u64()?;
-            d.finish()?;
-            files_wire::encode_files_result(port.close(inode))
-        }
-        files_wire::CMD_PROPERTIES_GET => {
-            let inode = d.u64()?;
-            d.finish()?;
-            files_wire::encode_files_result(port.properties_get(inode))
         }
         files_wire::CMD_PROPERTIES_PATCH => {
             let req: files_wire::PropertiesPatchReq = files_wire::decode_json_payload(&mut d)?;
@@ -148,30 +163,29 @@ fn dispatch(port: &dyn FilesPort, bytes: &[u8]) -> Result<Vec<u8>> {
         files_wire::CMD_TREE_COPY_MOVE => {
             let req: files_wire::TreeOpReq = files_wire::decode_json_payload(&mut d)?;
             d.finish()?;
-            match req {
-                files_wire::TreeOpReq::TreeEpoch => {
-                    files_wire::encode_files_result(port.tree_epoch())
-                }
-                files_wire::TreeOpReq::TreeEdit(edit) => {
-                    let cancel = AtomicBool::new(false);
-                    files_wire::encode_files_result(port.tree_edit(&edit, &cancel))
-                }
-                files_wire::TreeOpReq::MetadataForVersion {
-                    inode,
-                    generation,
-                    change,
-                } => {
-                    let res = port.metadata_for_version(inode, generation, change).map(
-                        |(digest, metadata)| files_wire::MetadataForVersionReply {
-                            digest,
-                            metadata,
-                        },
-                    );
-                    files_wire::encode_files_result(res)
-                }
-            }
+            dispatch_tree_op(port, req)
         }
-        _ => Err(Error::InvalidArgument("unknown files RPC command")),
+        _ => unreachable!(),
+    }
+}
+
+fn dispatch_tree_op(port: &dyn FilesPort, req: files_wire::TreeOpReq) -> Result<Vec<u8>> {
+    match req {
+        files_wire::TreeOpReq::TreeEpoch => files_wire::encode_files_result(port.tree_epoch()),
+        files_wire::TreeOpReq::TreeEdit(edit) => {
+            let cancel = AtomicBool::new(false);
+            files_wire::encode_files_result(port.tree_edit(&edit, &cancel))
+        }
+        files_wire::TreeOpReq::MetadataForVersion {
+            inode,
+            generation,
+            change,
+        } => {
+            let res = port
+                .metadata_for_version(inode, generation, change)
+                .map(|(digest, metadata)| files_wire::MetadataForVersionReply { digest, metadata });
+            files_wire::encode_files_result(res)
+        }
     }
 }
 
@@ -296,151 +310,182 @@ pub(super) async fn write(
         4 + files_wire::MAX_WRITE_HEADER_BYTES,
         move |input| {
             let _lease = lease;
-            let mut len_buf = [0u8; 4];
-            input.read_exact(&mut len_buf)?;
-            let hdr_len = u32::from_le_bytes(len_buf) as usize;
-            if hdr_len == 0 || hdr_len > files_wire::MAX_WRITE_HEADER_BYTES {
-                return Err(Error::InvalidArgument("oversized files write RPC header"));
-            }
-            let mut hdr_bytes = vec![0u8; hdr_len];
-            input.read_exact(&mut hdr_bytes)?;
-            let (cmd, mut d) = Decoder::request(&hdr_bytes)?;
-            match cmd {
-                files_wire::CMD_WRITE => {
-                    let hdr: files_wire::WriteHeader = files_wire::decode_json_payload(&mut d)?;
-                    d.finish()?;
-                    match hdr {
-                        files_wire::WriteHeader::Write {
-                            inode,
-                            offset,
-                            length,
-                        } => {
-                            if length > files_wire::MAX_SINGLE_WRITE_BYTES
-                                || length as u64 > max_stream
-                            {
-                                return Err(Error::ResourceExhausted(
-                                    "files write exceeds RPC server limit".into(),
-                                ));
-                            }
-                            let _mem = if length > 0 {
-                                memory_reserve.as_ref().map(|r| r(length)).transpose()?
-                            } else {
-                                None
-                            };
-                            let mut data = vec![0u8; length];
-                            if length > 0 {
-                                input.read_exact(&mut data)?;
-                            }
-                            ensure_eof(input)?;
-                            let res = port.write(inode, offset, &data).map(|n| n as u64);
-                            files_wire::encode_files_result(res)
-                        }
-                        files_wire::WriteHeader::WriteChecked {
-                            inode,
-                            generation,
-                            change,
-                            offset,
-                            length,
-                        } => {
-                            if length > files_wire::MAX_SINGLE_WRITE_BYTES
-                                || length as u64 > max_stream
-                            {
-                                return Err(Error::ResourceExhausted(
-                                    "files write_checked exceeds RPC server limit".into(),
-                                ));
-                            }
-                            let _mem = if length > 0 {
-                                memory_reserve.as_ref().map(|r| r(length)).transpose()?
-                            } else {
-                                None
-                            };
-                            let mut data = vec![0u8; length];
-                            if length > 0 {
-                                input.read_exact(&mut data)?;
-                            }
-                            ensure_eof(input)?;
-                            let res = port
-                                .write_checked(inode, generation, change, offset, &data)
-                                .map(|n| n as u64);
-                            files_wire::encode_files_result(res)
-                        }
-                        files_wire::WriteHeader::ReplaceFile {
-                            parent,
-                            name,
-                            condition,
-                            application_metadata,
-                            properties,
-                        } => {
-                            files_wire::validate_replace_header(
-                                &application_metadata,
-                                properties.as_deref(),
-                            )?;
-                            let mut bounded = wire::input::BoundedInput::new(input, max_stream);
-                            let res = port.replace_file(
-                                parent,
-                                &name,
-                                condition,
-                                &application_metadata,
-                                properties.as_deref(),
-                                &mut bounded,
-                            );
-                            files_wire::write_result_from_attributes(res)
-                        }
-                    }
-                }
-                files_wire::CMD_WRITE_GROUP => {
-                    let headers: Vec<files_wire::WriteGroupItemHeader> =
-                        files_wire::decode_json_payload(&mut d)?;
-                    d.finish()?;
-                    if headers.len() > MAX_WRITE_GROUP_OPS {
-                        return Err(Error::InvalidArgument(
-                            "write_group exceeds MAX_WRITE_GROUP_OPS",
-                        ));
-                    }
-                    let mut total = 0usize;
-                    for item in &headers {
-                        total = total
-                            .checked_add(item.length)
-                            .ok_or(Error::InvalidArgument("write_group byte length overflow"))?;
-                    }
-                    if total > files_wire::MAX_WRITE_GROUP_BYTES || total as u64 > max_stream {
-                        return Err(Error::ResourceExhausted(
-                            "write_group payload exceeds RPC server limit".into(),
-                        ));
-                    }
-                    let mut mem_leases = Vec::with_capacity(headers.len());
-                    let mut ops = Vec::with_capacity(headers.len());
-                    for item in headers {
-                        if item.length > 0
-                            && let Some(reserve) = &memory_reserve
-                        {
-                            mem_leases.push(reserve(item.length)?);
-                        }
-                        let mut data = vec![0u8; item.length];
-                        if item.length > 0 {
-                            input.read_exact(&mut data)?;
-                        }
-                        ops.push(WriteOp {
-                            inode: item.inode,
-                            offset: item.offset,
-                            data,
-                            precondition: item.precondition,
-                        });
-                    }
-                    ensure_eof(input)?;
-                    let reply = match port.write_group(&ops) {
-                        Ok(counts) => files_wire::WireWriteGroupResult::Ok { counts },
-                        Err(error) => files_wire::WireWriteGroupResult::Err { error },
-                    };
-                    drop(ops);
-                    drop(mem_leases);
-                    files_wire::encode_json_response(&reply)
-                }
-                _ => Err(Error::InvalidArgument("unknown files write RPC command")),
-            }
+            handle_files_write(port.as_ref(), input, max_stream, memory_reserve.as_deref())
         },
     )
     .await
+}
+
+fn handle_files_write(
+    port: &dyn FilesPort,
+    input: &mut dyn Read,
+    max_stream: u64,
+    memory_reserve: Option<&super::MemoryReserve>,
+) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    input.read_exact(&mut len_buf)?;
+    let hdr_len = u32::from_le_bytes(len_buf) as usize;
+    if hdr_len == 0 || hdr_len > files_wire::MAX_WRITE_HEADER_BYTES {
+        return Err(Error::InvalidArgument("oversized files write RPC header"));
+    }
+    let mut hdr_bytes = vec![0u8; hdr_len];
+    input.read_exact(&mut hdr_bytes)?;
+    let (cmd, mut d) = Decoder::request(&hdr_bytes)?;
+    match cmd {
+        files_wire::CMD_WRITE => {
+            let hdr: files_wire::WriteHeader = files_wire::decode_json_payload(&mut d)?;
+            d.finish()?;
+            handle_write_command(port, hdr, input, max_stream, memory_reserve)
+        }
+        files_wire::CMD_WRITE_GROUP => {
+            let headers: Vec<files_wire::WriteGroupItemHeader> =
+                files_wire::decode_json_payload(&mut d)?;
+            d.finish()?;
+            handle_write_group_command(port, headers, input, max_stream, memory_reserve)
+        }
+        _ => Err(Error::InvalidArgument("unknown files write RPC command")),
+    }
+}
+
+type ReservedWritePayload = (Vec<u8>, Option<Box<dyn Send + Sync>>);
+
+fn read_bounded_write_payload(
+    input: &mut dyn Read,
+    length: usize,
+    max_stream: u64,
+    memory_reserve: Option<&super::MemoryReserve>,
+    limit_message: &str,
+) -> Result<ReservedWritePayload> {
+    if length > files_wire::MAX_SINGLE_WRITE_BYTES || length as u64 > max_stream {
+        return Err(Error::ResourceExhausted(limit_message.into()));
+    }
+    let mem = if length > 0 {
+        memory_reserve.map(|r| r(length)).transpose()?
+    } else {
+        None
+    };
+    let mut data = vec![0u8; length];
+    if length > 0 {
+        input.read_exact(&mut data)?;
+    }
+    ensure_eof(input)?;
+    Ok((data, mem))
+}
+
+fn handle_write_command(
+    port: &dyn FilesPort,
+    hdr: files_wire::WriteHeader,
+    input: &mut dyn Read,
+    max_stream: u64,
+    memory_reserve: Option<&super::MemoryReserve>,
+) -> Result<Vec<u8>> {
+    match hdr {
+        files_wire::WriteHeader::Write {
+            inode,
+            offset,
+            length,
+        } => {
+            let (data, _mem) = read_bounded_write_payload(
+                input,
+                length,
+                max_stream,
+                memory_reserve,
+                "files write exceeds RPC server limit",
+            )?;
+            let res = port.write(inode, offset, &data).map(|n| n as u64);
+            files_wire::encode_files_result(res)
+        }
+        files_wire::WriteHeader::WriteChecked {
+            inode,
+            generation,
+            change,
+            offset,
+            length,
+        } => {
+            let (data, _mem) = read_bounded_write_payload(
+                input,
+                length,
+                max_stream,
+                memory_reserve,
+                "files write_checked exceeds RPC server limit",
+            )?;
+            let res = port
+                .write_checked(inode, generation, change, offset, &data)
+                .map(|n| n as u64);
+            files_wire::encode_files_result(res)
+        }
+        files_wire::WriteHeader::ReplaceFile {
+            parent,
+            name,
+            condition,
+            application_metadata,
+            properties,
+        } => {
+            files_wire::validate_replace_header(&application_metadata, properties.as_deref())?;
+            let mut bounded = wire::input::BoundedInput::new(input, max_stream);
+            let res = port.replace_file(
+                parent,
+                &name,
+                condition,
+                &application_metadata,
+                properties.as_deref(),
+                &mut bounded,
+            );
+            files_wire::write_result_from_attributes(res)
+        }
+    }
+}
+
+fn handle_write_group_command(
+    port: &dyn FilesPort,
+    headers: Vec<files_wire::WriteGroupItemHeader>,
+    input: &mut dyn Read,
+    max_stream: u64,
+    memory_reserve: Option<&super::MemoryReserve>,
+) -> Result<Vec<u8>> {
+    if headers.len() > MAX_WRITE_GROUP_OPS {
+        return Err(Error::InvalidArgument(
+            "write_group exceeds MAX_WRITE_GROUP_OPS",
+        ));
+    }
+    let mut total = 0usize;
+    for item in &headers {
+        total = total
+            .checked_add(item.length)
+            .ok_or(Error::InvalidArgument("write_group byte length overflow"))?;
+    }
+    if total > files_wire::MAX_WRITE_GROUP_BYTES || total as u64 > max_stream {
+        return Err(Error::ResourceExhausted(
+            "write_group payload exceeds RPC server limit".into(),
+        ));
+    }
+    let mut mem_leases = Vec::with_capacity(headers.len());
+    let mut ops = Vec::with_capacity(headers.len());
+    for item in headers {
+        if item.length > 0
+            && let Some(reserve) = memory_reserve
+        {
+            mem_leases.push(reserve(item.length)?);
+        }
+        let mut data = vec![0u8; item.length];
+        if item.length > 0 {
+            input.read_exact(&mut data)?;
+        }
+        ops.push(WriteOp {
+            inode: item.inode,
+            offset: item.offset,
+            data,
+            precondition: item.precondition,
+        });
+    }
+    ensure_eof(input)?;
+    let reply = match port.write_group(&ops) {
+        Ok(counts) => files_wire::WireWriteGroupResult::Ok { counts },
+        Err(error) => files_wire::WireWriteGroupResult::Err { error },
+    };
+    drop(ops);
+    drop(mem_leases);
+    files_wire::encode_json_response(&reply)
 }
 
 fn ensure_eof(input: &mut dyn Read) -> Result<()> {

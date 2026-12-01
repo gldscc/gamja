@@ -1,16 +1,23 @@
-use super::*;
+use super::{lru::BoundedLru, *};
 use crate::{
     AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices, start_multiplex,
 };
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        AttributeType, AttributeValue, HybridQueryReq, HybridQueryResp, KeyAttribute, KeyScalar,
-        KeySchema, MultiVectorQueryReq, MultiVectorQueryResp, ProvisionedThroughput, ReturnValues,
-        TableKey,
+        AbortTransactReq, AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
+        BatchWriteReq, BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
+        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
+        KeyAttribute, KeyScalar, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
+        PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
+        ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq,
+        ScanResp, StreamConsumerPort, TableKey, TableMetricsSnapshot, TableName, TablePort,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+        VectorQueryResp, VectorSearchPort,
     },
 };
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
