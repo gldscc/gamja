@@ -4,7 +4,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
     Response, StatusCode,
-    header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue},
+    header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue},
 };
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -16,6 +16,40 @@ pub type BoxHttpBody = BoxBody<Bytes, Infallible>;
 
 /// Canonical JSON media type with explicit UTF-8 charset.
 pub const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+
+/// Canonical plain-text media type with explicit UTF-8 charset.
+pub const TEXT_PLAIN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
+/// Map a domain [`Error`] to its internal RPC / controller HTTP status code.
+///
+/// External gateways use [`Error::http_status`] (`429` for backpressure and `503` for
+/// internal faults), whereas internal RPC and controller endpoints map
+/// `ResourceExhausted` / `OutcomeUnknown` to `503` and `Corruption` / `Io` / `Backend`
+/// to `500`.
+pub const fn rpc_error_status(error: &Error) -> u16 {
+    match error {
+        Error::Unauthorized => 401,
+        Error::InvalidArgument(_) => 400,
+        Error::NotFound => 404,
+        Error::Conflict(_) => 409,
+        Error::ResourceExhausted(_) | Error::OutcomeUnknown(_) => 503,
+        Error::Corruption(_) | Error::Io(_) | Error::Backend(_) => 500,
+    }
+}
+
+/// Convert a raw HTTP status code to [`StatusCode`], falling back to `500 Internal Server Error`.
+pub fn status_from_u16(status: u16) -> StatusCode {
+    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Canonical client-safe error message for external HTTP API gateways.
+pub const fn gateway_error_message(status: u16) -> &'static str {
+    if status == 503 {
+        "service unavailable"
+    } else {
+        "request denied"
+    }
+}
 
 /// Collect an HTTP body into a zero-copy [`Bytes`] buffer bounded by `max_bytes`.
 pub async fn read_bounded_body<B>(body: B, max_bytes: usize) -> Result<Bytes>
@@ -63,6 +97,16 @@ pub fn encode_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|err| Error::Backend(Box::new(err)))
 }
 
+/// Encode a canonical `{"error": message}` JSON payload without intermediate DOM allocations.
+pub fn encode_json_error_bytes(message: &str) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct ErrorPayload<'a> {
+        error: &'a str,
+    }
+    serde_json::to_vec(&ErrorPayload { error: message })
+        .unwrap_or_else(|_| br#"{"error":"internal server error"}"#.to_vec())
+}
+
 /// Attach standard API security headers (`nosniff`, `no-referrer`, `DENY`).
 pub fn apply_default_security_headers<B>(response: &mut Response<B>) {
     for (name, value) in [
@@ -90,6 +134,48 @@ pub fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Result<Resp
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     apply_default_security_headers(&mut response);
     Ok(response)
+}
+
+/// Build a canonical `{"error": message}` JSON HTTP response with default security headers.
+pub fn json_error_response(status: StatusCode, message: &str) -> Response<BoxHttpBody> {
+    let mut response = Response::new(BoxHttpBody::new(Full::new(Bytes::from(
+        encode_json_error_bytes(message),
+    ))));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_default_security_headers(&mut response);
+    response
+}
+
+/// Build a plain-text HTTP response with `no-store` caching and default security headers.
+pub fn text_response(status: u16, body: &str) -> Response<BoxHttpBody> {
+    let mut response = Response::new(BoxHttpBody::new(Full::new(Bytes::copy_from_slice(
+        body.as_bytes(),
+    ))));
+    *response.status_mut() = status_from_u16(status);
+    if let Ok(len_val) = HeaderValue::from_str(&body.len().to_string()) {
+        response.headers_mut().insert(CONTENT_LENGTH, len_val);
+    }
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(TEXT_PLAIN_CONTENT_TYPE),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_default_security_headers(&mut response);
+    response
+}
+
+/// Map a domain [`Error`] to a standard client-safe plain-text HTTP gateway error response.
+pub fn gateway_error_response(err: &Error) -> Response<BoxHttpBody> {
+    let status = err.http_status();
+    text_response(status, gateway_error_message(status))
 }
 
 #[cfg(test)]
@@ -176,5 +262,70 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let decoded: SamplePayload = parse_json_body(&bytes).unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn rpc_error_status_and_status_from_u16_cover_all_variants() {
+        assert_eq!(rpc_error_status(&Error::Unauthorized), 401);
+        assert_eq!(rpc_error_status(&Error::InvalidArgument("bad")), 400);
+        assert_eq!(rpc_error_status(&Error::NotFound), 404);
+        assert_eq!(rpc_error_status(&Error::Conflict("dup".into())), 409);
+        assert_eq!(
+            rpc_error_status(&Error::ResourceExhausted("busy".into())),
+            503
+        );
+        assert_eq!(
+            rpc_error_status(&Error::OutcomeUnknown("unknown".into())),
+            503
+        );
+        assert_eq!(rpc_error_status(&Error::Corruption("crc".into())), 500);
+        assert_eq!(
+            rpc_error_status(&Error::Io(std::io::Error::other("io"))),
+            500
+        );
+        assert_eq!(
+            rpc_error_status(&Error::Backend(Box::new(std::io::Error::other("be")))),
+            500
+        );
+
+        assert_eq!(status_from_u16(201), StatusCode::CREATED);
+        assert_eq!(status_from_u16(0), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status_from_u16(9999), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn json_and_gateway_error_responses_set_headers_and_bodies() {
+        let json_resp = json_error_response(StatusCode::BAD_REQUEST, "bad \"input\"");
+        assert_eq!(json_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_resp.headers().get(CONTENT_TYPE).unwrap(),
+            JSON_CONTENT_TYPE
+        );
+        assert_eq!(json_resp.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(
+            json_resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        let json_bytes = json_resp.into_body().collect().await.unwrap().to_bytes();
+        let decoded: serde_json::Value = parse_json_body(&json_bytes).unwrap();
+        assert_eq!(decoded["error"], "bad \"input\"");
+
+        let denied = gateway_error_response(&Error::NotFound);
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            denied.headers().get(CONTENT_TYPE).unwrap(),
+            TEXT_PLAIN_CONTENT_TYPE
+        );
+        assert_eq!(
+            denied.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from_static(b"request denied")
+        );
+
+        let unavailable = gateway_error_response(&Error::Io(std::io::Error::other("disk")));
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            unavailable.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from_static(b"service unavailable")
+        );
     }
 }

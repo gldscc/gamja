@@ -39,6 +39,7 @@ pub mod test_support;
 pub mod unified_view;
 pub mod uploads;
 pub mod usage;
+pub mod validation;
 pub use auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
     AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,

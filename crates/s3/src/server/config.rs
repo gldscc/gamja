@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use contracts::{ObjectService, StateStore};
+use contracts::{
+    ObjectService, StateStore,
+    validation::{MAX_IDENTIFIER_BYTES, validate_max_len, validate_non_empty_len},
+};
 use model::{DatasetId, Error, Result};
 
 use super::staging::Quota;
@@ -135,11 +138,13 @@ fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>>
     }
     let mut access_keys = BTreeSet::new();
     for credential in &config.credentials {
-        if credential.access_key.is_empty()
-            || credential.secret_key.is_empty()
-            || credential.access_key.len() > 128
-            || credential.secret_key.len() > 1024
-            || !access_keys.insert(credential.access_key.clone())
+        validate_non_empty_len(
+            &credential.access_key,
+            MAX_IDENTIFIER_BYTES,
+            "invalid S3 credential grant",
+        )?;
+        validate_non_empty_len(&credential.secret_key, 1024, "invalid S3 credential grant")?;
+        if !access_keys.insert(credential.access_key.clone())
             || credential.buckets.len() > 128
             || credential
                 .buckets
@@ -153,14 +158,22 @@ fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>>
 }
 
 fn validate_policies(config: &Config, access_keys: &BTreeSet<String>) -> Result<()> {
-    if config.policies.len() > 128
-        || config.policies.keys().any(|key| {
-            key.len() > 128 || config.credential_provider.is_none() && !access_keys.contains(key)
-        })
-    {
+    if config.policies.len() > 128 {
         return Err(Error::InvalidArgument(
             "S3 policy refers to unknown credential",
         ));
+    }
+    for key in config.policies.keys() {
+        validate_max_len(
+            key,
+            MAX_IDENTIFIER_BYTES,
+            "S3 policy refers to unknown credential",
+        )?;
+        if config.credential_provider.is_none() && !access_keys.contains(key) {
+            return Err(Error::InvalidArgument(
+                "S3 policy refers to unknown credential",
+            ));
+        }
     }
     Ok(())
 }

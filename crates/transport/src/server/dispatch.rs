@@ -428,10 +428,9 @@ fn is_controller_json_path(path: &str) -> bool {
 }
 
 fn json_error_response(status: u16, message: &str) -> Response<ResponseBody> {
-    let body = serde_json::json!({ "error": message }).to_string();
+    let body = crate::http_json::encode_json_error_bytes(message);
     let mut response = Response::new(Full::new(Bytes::from(body)).boxed_unsync());
-    *response.status_mut() =
-        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    *response.status_mut() = crate::http_json::status_from_u16(status);
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/json"),
@@ -505,8 +504,7 @@ async fn dispatch_controller_json(
     .await;
 
     let mut resp = Response::new(Full::new(Bytes::from(reply.body)).boxed_unsync());
-    *resp.status_mut() = hyper::StatusCode::from_u16(reply.status)
-        .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    *resp.status_mut() = crate::http_json::status_from_u16(reply.status);
     resp.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static(reply.content_type),
@@ -521,8 +519,7 @@ async fn dispatch_controller_json(
 
 pub(crate) fn response(status: u16, bytes: impl Into<Bytes>) -> Response<ResponseBody> {
     let mut response = Response::new(Full::new(bytes.into()).boxed_unsync());
-    *response.status_mut() =
-        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    *response.status_mut() = crate::http_json::status_from_u16(status);
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/x-gamja-rpc"),
@@ -531,13 +528,8 @@ pub(crate) fn response(status: u16, bytes: impl Into<Bytes>) -> Response<Respons
 }
 
 pub(crate) fn reply_error(error: Error) -> Response<ResponseBody> {
-    let status = match &error {
-        Error::Unauthorized => 401,
-        Error::InvalidArgument(_) => 400,
-        Error::NotFound => 404,
-        Error::Conflict(_) => 409,
-        Error::ResourceExhausted(_) | Error::OutcomeUnknown(_) => 503,
-        Error::Corruption(_) | Error::Io(_) | Error::Backend(_) => 500,
-    };
-    response(status, wire::error_response(&error))
+    response(
+        crate::http_json::rpc_error_status(&error),
+        wire::error_response(&error),
+    )
 }

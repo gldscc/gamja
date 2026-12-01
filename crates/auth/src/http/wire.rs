@@ -62,10 +62,19 @@ pub(super) fn field<'a>(
         .map(String::as_str)
         .ok_or(Error::InvalidArgument("missing required form field"))
 }
-pub(super) fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::copy_from_slice(value.as_bytes())));
-    if let Ok(code) = http::StatusCode::from_u16(status) {
-        *response.status_mut() = code;
+fn bytes_response(
+    status: u16,
+    content_type: Option<&'static str>,
+    body: Bytes,
+) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body));
+    *response.status_mut() =
+        http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    if let Some(content_type) = content_type {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static(content_type),
+        );
     }
     response.headers_mut().insert(
         http::header::CACHE_CONTROL,
@@ -77,15 +86,20 @@ pub(super) fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
     );
     response
 }
-pub(super) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
-    let encoded = serde_json::to_string(value).map_err(|e| Error::Backend(Box::new(e)))?;
-    let mut response = text(200, &encoded);
-    response.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    Ok(response)
+
+pub(super) fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
+    bytes_response(status, None, Bytes::copy_from_slice(value.as_bytes()))
 }
+
+pub(super) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
+    let encoded = serde_json::to_vec(value).map_err(|e| Error::Backend(Box::new(e)))?;
+    Ok(bytes_response(
+        200,
+        Some("application/json"),
+        Bytes::from(encoded),
+    ))
+}
+
 pub(super) fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
     struct Buffer(Vec<u8>);
     impl std::io::Write for Buffer {
@@ -103,23 +117,7 @@ pub(super) fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Ful
     let mut buffer = Buffer(Vec::new());
     serde_json::to_writer(&mut buffer, value)
         .map_err(|_| Error::ResourceExhausted("catalog response exceeds512KiB".into()))?;
-    let mut response = Response::new(Full::new(Bytes::from(buffer.0)));
-    for (name, value) in [
-        (
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/json"),
-        ),
-        (
-            http::header::CACHE_CONTROL,
-            http::HeaderValue::from_static("no-store"),
-        ),
-        (
-            http::header::X_CONTENT_TYPE_OPTIONS,
-            http::HeaderValue::from_static("nosniff"),
-        ),
-    ] {
-        response.headers_mut().insert(name, value);
-    }
+    let mut response = bytes_response(200, Some("application/json"), Bytes::from(buffer.0));
     console::security(&mut response);
     Ok(response)
 }
@@ -151,55 +149,86 @@ pub(super) fn escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 pub(super) fn sts_error(error: &Error) -> Response<Full<Bytes>> {
-    if crate::quarantine::QuarantineSet::is_quarantine_error(error) {
-        let mut response = text(
+    let (status, code, message) = if crate::quarantine::QuarantineSet::is_quarantine_error(error) {
+        (
             403,
-            &format!(
-                "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>{}</Message></Error><RequestId>unavailable</RequestId></ErrorResponse>",
-                contracts::QUARANTINED_PRINCIPAL_MESSAGE
-            ),
-        );
-        response.headers_mut().insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("text/xml; charset=utf-8"),
-        );
-        return response;
-    }
-    let (status, code) = match error {
-        Error::Unauthorized => (403, "AccessDenied"),
-        Error::InvalidArgument(_) => (400, "ValidationError"),
-        Error::ResourceExhausted(_) => (429, "Throttling"),
-        _ => (503, "InternalFailure"),
+            "AccessDenied",
+            contracts::QUARANTINED_PRINCIPAL_MESSAGE,
+        )
+    } else {
+        let (status, code) = match error {
+            Error::Unauthorized => (403, "AccessDenied"),
+            Error::InvalidArgument(_) => (error.http_status(), "ValidationError"),
+            Error::ResourceExhausted(_) => (error.http_status(), "Throttling"),
+            _ => (503, "InternalFailure"),
+        };
+        (status, code, "Request denied")
     };
-    let mut response = text(
-        status,
-        &format!(
-            "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>{code}</Code><Message>Request denied</Message></Error><RequestId>unavailable</RequestId></ErrorResponse>"
-        ),
+    let body = format!(
+        "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error><RequestId>unavailable</RequestId></ErrorResponse>"
     );
-    response.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("text/xml; charset=utf-8"),
-    );
-    response
+    bytes_response(status, Some("text/xml; charset=utf-8"), Bytes::from(body))
 }
-// Gregorian civil-date conversion, unix seconds (not token parsing or cryptography).
+
 pub(crate) fn iso8601(seconds: u64) -> String {
-    let days = (seconds / 86400) as i64 + 719468;
-    let era = days / 146097;
-    let day = days - era * 146097;
-    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
-    let mut y = year + era * 400;
-    let doy = day - (365 * year + year / 4 - year / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    y += i64::from(m <= 2);
-    let s = seconds % 86400;
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        s / 3600,
-        s / 60 % 60,
-        s % 60
-    )
+    model::time::format_rfc3339_utc(seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sts_error_maps_variants_and_quarantine_with_xml_headers() {
+        let cases = [
+            (Error::Unauthorized, 403, "AccessDenied", "Request denied"),
+            (
+                Error::InvalidArgument("bad"),
+                400,
+                "ValidationError",
+                "Request denied",
+            ),
+            (
+                Error::ResourceExhausted("busy".into()),
+                429,
+                "Throttling",
+                "Request denied",
+            ),
+            (
+                Error::Conflict(contracts::QUARANTINED_PRINCIPAL_MESSAGE.into()),
+                403,
+                "AccessDenied",
+                contracts::QUARANTINED_PRINCIPAL_MESSAGE,
+            ),
+            (Error::NotFound, 503, "InternalFailure", "Request denied"),
+        ];
+        for (err, expected_status, expected_code, expected_msg) in cases {
+            let resp = sts_error(&err);
+            assert_eq!(resp.status().as_u16(), expected_status);
+            assert_eq!(
+                resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
+                "text/xml; charset=utf-8"
+            );
+            assert_eq!(
+                resp.headers().get(http::header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                    .unwrap(),
+                "nosniff"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains(&format!("<Code>{expected_code}</Code>")));
+            assert!(text.contains(&format!("<Message>{expected_msg}</Message>")));
+        }
+    }
+
+    #[test]
+    fn iso8601_delegates_to_model_time_ssot() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(1_709_164_800), "2024-02-29T00:00:00Z");
+    }
 }

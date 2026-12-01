@@ -1,18 +1,13 @@
-use crate::{
-    ops_proxy::OpsProxyService,
-    shared::{error_mapper::ConsoleErrorMapper, proxy_transport::ProxyTransport},
-};
+use crate::{ops_proxy::OpsProxyService, shared::proxy_transport::ProxyTransport};
 use model::{Error, Result};
 use std::sync::Arc;
 
-pub(super) use crate::shared::{
-    response_helpers::{
-        BoxBody as RouterBoxBody, apply_security_headers, boxed_text, bytes_response,
-        json_response, parse_json, parse_optional_json, parse_query, parse_seq_limit_query,
-        query_param, read_json_body, to_val,
-    },
-    validate_segment_id,
+pub(super) use crate::shared::response_helpers::{
+    BoxBody as RouterBoxBody, apply_security_headers, boxed_text, bytes_response, json_response,
+    parse_json, parse_optional_json, parse_query, parse_seq_limit_query, query_param,
+    read_json_body, to_val,
 };
+pub(super) use contracts::validation::validate_segment_id;
 
 pub(super) async fn run_blocking<T, F>(f: F) -> Result<T>
 where
@@ -32,7 +27,9 @@ where
 }
 
 pub(super) fn map_error_response(err: &Error) -> http::Response<RouterBoxBody> {
-    ConsoleErrorMapper::to_response(err)
+    let mut response = transport::http_json::gateway_error_response(err);
+    apply_security_headers(&mut response);
+    response
 }
 
 #[cfg(test)]

@@ -6,8 +6,8 @@ use crate::service::{
 };
 use autopilot::SecretString;
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::Full;
+use contracts::validation::{MAX_IDENTIFIER_BYTES, trim_non_empty_max_len, validate_identifier};
+use http::{Method, Request, Response, StatusCode};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use model::{Error, Result};
@@ -18,8 +18,9 @@ use tokio::{
     task::JoinHandle,
 };
 use transport::{
-    BoxHttpBody, MetricsServerHandle, apply_default_security_headers, json_response,
-    parse_json_body, parse_optional_json_body, read_bounded_body,
+    BoxHttpBody, MetricsServerHandle,
+    http_json::{gateway_error_response, text_response},
+    json_response, parse_json_body, parse_optional_json_body, read_bounded_body,
 };
 
 const MAX_JSON_BODY: usize = 64 * 1024;
@@ -128,14 +129,14 @@ impl ApiState {
         if let Some(expected) = &self.api_token
             && !authorize_bearer(&req, expected.expose_secret())
         {
-            return boxed_text(401, "unauthorized");
+            return text_response(401, "unauthorized");
         }
         match self.dispatch(req).await {
             Ok(val) => match json_response(StatusCode::OK, &val) {
                 Ok(resp) => resp,
-                Err(err) => map_error_response(&err),
+                Err(err) => gateway_error_response(&err),
             },
-            Err(err) => map_error_response(&err),
+            Err(err) => gateway_error_response(&err),
         }
     }
 
@@ -147,8 +148,7 @@ impl ApiState {
             .headers()
             .get("x-gamja-actor")
             .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .and_then(|s| trim_non_empty_max_len(s, MAX_IDENTIFIER_BYTES))
             .map(str::to_owned);
 
         let body_bytes = if is_post {
@@ -225,64 +225,12 @@ fn authorize_bearer(req: &Request<Incoming>, expected: &str) -> bool {
 fn resolve_actor(body_actor: Option<String>, header_actor: Option<String>) -> String {
     body_actor
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .and_then(|s| trim_non_empty_max_len(s, MAX_IDENTIFIER_BYTES))
         .map(str::to_owned)
         .or(header_actor)
         .unwrap_or_else(|| "autopilot-operator".to_owned())
 }
 
 fn validate_segment_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(Error::InvalidArgument("invalid approval card identifier"));
-    }
-    Ok(())
-}
-
-fn boxed_text(status: u16, msg: &str) -> Response<BoxHttpBody> {
-    boxed_plain(status, "text/plain; charset=utf-8", msg, false)
-}
-
-fn boxed_plain(
-    status: u16,
-    content_type: &'static str,
-    body: &str,
-    head_only: bool,
-) -> Response<BoxHttpBody> {
-    let bytes = if head_only {
-        Bytes::new()
-    } else {
-        Bytes::copy_from_slice(body.as_bytes())
-    };
-    let mut resp = Response::new(BoxHttpBody::new(Full::new(bytes)));
-    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    if let Ok(len_val) = HeaderValue::from_str(&body.len().to_string()) {
-        resp.headers_mut()
-            .insert(http::header::CONTENT_LENGTH, len_val);
-    }
-    resp.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type),
-    );
-    resp.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    apply_default_security_headers(&mut resp);
-    resp
-}
-
-fn map_error_response(err: &Error) -> Response<BoxHttpBody> {
-    let status = err.http_status();
-    let msg = if status == 503 {
-        "service unavailable"
-    } else {
-        "request denied"
-    };
-    boxed_text(status, msg)
+    validate_identifier(id, MAX_IDENTIFIER_BYTES, "invalid approval card identifier")
 }

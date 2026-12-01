@@ -1,15 +1,11 @@
+use contracts::validation::validate_object_key_len;
 use model::{
     CommittedObject, DatasetId, Error, OperationCursor, OperationDecision, OperationId,
     PreparedReceipt, Result, UploadRequest,
 };
 
 pub(crate) fn validate_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > 4096 {
-        return Err(Error::InvalidArgument(
-            "key must contain 1..=4096 UTF-8 bytes",
-        ));
-    }
-    Ok(())
+    validate_object_key_len(key)
 }
 
 pub(crate) fn validate_receipt(
@@ -27,8 +23,7 @@ pub(crate) fn validate_receipt(
 
 pub(crate) fn validate_object(object: &CommittedObject) -> Result<()> {
     if object.generation == 0
-        || object.key.is_empty()
-        || object.key.len() > 4096
+        || validate_object_key_len(&object.key).is_err()
         || object.dataset_id != object.receipt.dataset_id
     {
         return Err(Error::Corruption("invalid committed object".into()));

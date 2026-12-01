@@ -2,7 +2,7 @@
 
 use super::{
     SIGV4_ALGORITHM, SigV4Credentials, UNSIGNED_PAYLOAD,
-    canonical::{canonical_uri, normalize_header_value, parse_amz_date},
+    canonical::{canonical_uri, normalize_header_value},
     crypto::{hmac_sha256, sha256_hex},
     derive_signing_key,
 };
@@ -53,23 +53,7 @@ pub struct SigV4PresignRequest<'a> {
 
 /// Format Unix epoch seconds as an AWS SigV4 timestamp (`YYYYMMDDTHHMMSSZ`).
 pub fn format_amz_date(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64 + 719_468;
-    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
-    let doe = days - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    let secs = unix_secs % 86_400;
-    format!(
-        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
+    model::time::format_amz_date(unix_secs)
 }
 
 /// Generate a standard AWS SigV4 (`AWS4-HMAC-SHA256`) query-string presigned URL.
@@ -195,13 +179,9 @@ fn validate_credentials(creds: &SigV4Credentials<'_>, session_token: Option<&str
 }
 
 fn validate_amz_date(amz_date: &str) -> Result<&str> {
-    if !amz_date.is_ascii() || amz_date.len() != 16 {
-        return Err(Error::InvalidArgument("invalid SigV4 amz_date"));
-    }
-    let short_date = &amz_date[..8];
-    parse_amz_date(amz_date, short_date)
+    model::time::parse_amz_date_utc(amz_date)
         .map_err(|_| Error::InvalidArgument("invalid SigV4 amz_date"))?;
-    Ok(short_date)
+    Ok(&amz_date[..8])
 }
 
 fn parse_endpoint(endpoint: &str) -> Result<(String, String, String)> {
