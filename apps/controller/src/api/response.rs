@@ -3,7 +3,7 @@ use contracts::controller::{LeaderRedirect, PeerRole};
 use model::Error;
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
-use transport::{ControllerHttpRequest, ControllerHttpResponse, pki::PeerPrincipal};
+use transport::{ControllerHttpRequest, ControllerHttpResponse, http_json, pki::PeerPrincipal};
 
 pub(crate) fn require_roles<'a>(
     peer: Option<&'a PeerPrincipal>,
@@ -21,13 +21,13 @@ pub(crate) fn require_roles<'a>(
 pub(crate) fn parse_json<T: DeserializeOwned>(
     body: &[u8],
 ) -> std::result::Result<T, ControllerHttpResponse> {
-    transport::parse_json_body(body).map_err(|_| error_json(400, "invalid controller request JSON"))
+    http_json::parse_json_body(body).map_err(|_| error_json(400, "invalid controller request JSON"))
 }
 
 pub(crate) fn parse_optional_json<T: DeserializeOwned + Default>(
     body: &[u8],
 ) -> std::result::Result<T, ControllerHttpResponse> {
-    transport::parse_optional_json_body(body)
+    http_json::parse_optional_json_body(body)
         .map_err(|_| error_json(400, "invalid controller request JSON"))
 }
 
@@ -82,8 +82,13 @@ where
     run_blocking(worker_label, move || handler(peer, body)).await
 }
 
+fn json_status_response<T: Serialize>(status: u16, value: &T) -> ControllerHttpResponse {
+    let bytes = http_json::encode_json_bytes(value).unwrap_or_default();
+    ControllerHttpResponse::json(status, bytes)
+}
+
 pub(crate) fn ok_json<T: Serialize>(value: &T) -> ControllerHttpResponse {
-    match transport::encode_json_bytes(value) {
+    match http_json::encode_json_bytes(value) {
         Ok(bytes) => ControllerHttpResponse::json(200, bytes),
         Err(err) => error_json(500, &format!("failed to serialize reply: {err}")),
     }
@@ -103,9 +108,7 @@ pub(crate) fn ok_json_arcs<T: Serialize>(items: &[Arc<T>]) -> ControllerHttpResp
 }
 
 pub(crate) fn error_json(status: u16, msg: &str) -> ControllerHttpResponse {
-    let bytes =
-        transport::encode_json_bytes(&serde_json::json!({ "error": msg })).unwrap_or_default();
-    ControllerHttpResponse::json(status, bytes)
+    json_status_response(status, &serde_json::json!({ "error": msg }))
 }
 
 pub(crate) fn error_response(error: Error) -> ControllerHttpResponse {
@@ -129,8 +132,7 @@ pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpRespons
                 503
             };
             let hint = redirect.leader_addr.clone();
-            let bytes = transport::encode_json_bytes(&redirect).unwrap_or_default();
-            ControllerHttpResponse::json(status, bytes).with_leader_hint(hint)
+            json_status_response(status, &redirect).with_leader_hint(hint)
         }
         ProposeError::NoQuorum(message) => {
             let redirect = LeaderRedirect {
@@ -139,9 +141,43 @@ pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpRespons
                 term: contracts::replication::AuthorityTerm::ZERO,
                 message,
             };
-            let bytes = transport::encode_json_bytes(&redirect).unwrap_or_default();
-            ControllerHttpResponse::json(503, bytes)
+            json_status_response(503, &redirect)
         }
         ProposeError::Other(e) => error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    struct Sample {
+        value: u32,
+    }
+
+    #[test]
+    fn json_helpers_delegate_to_http_json_and_map_errors() {
+        let parsed: Sample = parse_json(br#"{"value":7}"#).unwrap();
+        assert_eq!(parsed, Sample { value: 7 });
+        assert_eq!(parse_json::<Sample>(b"{bad").unwrap_err().status, 400);
+
+        let opt_empty: Sample = parse_optional_json(b"").unwrap();
+        assert_eq!(opt_empty, Sample::default());
+        let opt_val: Sample = parse_optional_json(br#"{"value":9}"#).unwrap();
+        assert_eq!(opt_val, Sample { value: 9 });
+
+        let ok = ok_json(&Sample { value: 11 });
+        assert_eq!(ok.status, 200);
+        assert_eq!(
+            http_json::parse_json_body::<Sample>(&ok.body).unwrap(),
+            Sample { value: 11 }
+        );
+
+        let err = error_response(Error::Conflict("dup".into()));
+        assert_eq!(err.status, 409);
+        let err_val: serde_json::Value = http_json::parse_json_body(&err.body).unwrap();
+        assert!(err_val["error"].as_str().unwrap().contains("dup"));
     }
 }

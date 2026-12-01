@@ -2,12 +2,14 @@
 
 mod canonical;
 mod crypto;
+mod presign;
 #[cfg(test)]
 mod tests;
 
 pub use canonical::{canonical_query, canonical_uri, normalize_header_value, parse_amz_date};
 pub use crypto::{hex_decode_32, sha256_hex};
 pub use model::hex::encode as hex_encode_lower;
+pub use presign::{MAX_PRESIGN_EXPIRES_SECS, SigV4PresignRequest, format_amz_date, presign_v4};
 
 use canonical::{build_string_to_sign, parse_authorization, unix_now_secs, verify_payload_hash};
 use crypto::hmac_sha256;
