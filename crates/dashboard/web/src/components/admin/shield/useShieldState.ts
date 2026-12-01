@@ -1,0 +1,125 @@
+import * as React from 'react';
+import { useToast } from '@/components/shared/ToastProvider';
+import {
+  ApiError,
+  getShieldStatus,
+  restoreShieldWorm,
+  unquarantineShieldPrincipal,
+  updateShieldPolicy,
+} from '@/lib/api';
+import type { ShieldPolicy, ShieldStatusReply } from '@/lib/types';
+import {
+  DEFAULT_SHIELD_POLICY,
+  normalizeShieldPolicy,
+  parseExemptList,
+  type GuardedShieldAction,
+} from './shieldTypes';
+
+export function useShieldState(csrfToken: string) {
+  const { toast } = useToast();
+  const [status, setStatus] = React.useState<ShieldStatusReply>({
+    policy: DEFAULT_SHIELD_POLICY,
+    active_worm_locks: [],
+    quarantined_principals: [],
+    suspected_alerts_total: 0,
+  });
+  const [policyDraft, setPolicyDraft] = React.useState<ShieldPolicy>(DEFAULT_SHIELD_POLICY);
+  const [exemptPrincipalsText, setExemptPrincipalsText] = React.useState('');
+  const [exemptBucketsText, setExemptBucketsText] = React.useState('');
+  const [savingPolicy, setSavingPolicy] = React.useState(false);
+
+  const syncPolicyDraft = React.useCallback((nextPolicy: ShieldPolicy) => {
+    const normalized = normalizeShieldPolicy(nextPolicy);
+    setPolicyDraft(normalized);
+    setExemptPrincipalsText(normalized.exempt_principals.join(', '));
+    setExemptBucketsText(normalized.exempt_buckets.join(', '));
+  }, []);
+
+  const refreshStatus = React.useCallback(async () => {
+    try {
+      const next = await getShieldStatus();
+      const normalizedPolicy = normalizeShieldPolicy(next.policy);
+      setStatus({ ...next, policy: normalizedPolicy });
+      syncPolicyDraft(normalizedPolicy);
+    } catch {
+      // Keep default/last state if shield status endpoint is unavailable.
+    }
+  }, [syncPolicyDraft]);
+
+  React.useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  const patchPolicyDraft = React.useCallback((patch: Partial<ShieldPolicy>) => {
+    setPolicyDraft((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const updateExemptPrincipalsText = React.useCallback((raw: string) => {
+    setExemptPrincipalsText(raw);
+    setPolicyDraft((prev) => ({ ...prev, exempt_principals: parseExemptList(raw) }));
+  }, []);
+
+  const updateExemptBucketsText = React.useCallback((raw: string) => {
+    setExemptBucketsText(raw);
+    setPolicyDraft((prev) => ({ ...prev, exempt_buckets: parseExemptList(raw) }));
+  }, []);
+
+  const savePolicy = React.useCallback(async () => {
+    setSavingPolicy(true);
+    try {
+      const nextPolicy: ShieldPolicy = {
+        ...policyDraft,
+        exempt_principals: parseExemptList(exemptPrincipalsText),
+        exempt_buckets: parseExemptList(exemptBucketsText),
+      };
+      const saved = normalizeShieldPolicy(await updateShieldPolicy(nextPolicy, csrfToken));
+      syncPolicyDraft(saved);
+      setStatus((prev) => ({ ...prev, policy: saved }));
+      toast('Saved Ransomware Shield policy', 'success');
+    } catch (err) {
+      toast(
+        err instanceof ApiError ? `Save failed (${err.status})` : 'Failed to save shield policy',
+        'error',
+      );
+    } finally {
+      setSavingPolicy(false);
+    }
+  }, [policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, toast]);
+
+  const executeGuardedAction = React.useCallback(
+    async (action: GuardedShieldAction) => {
+      if (action.kind === 'restore_worm') {
+        const { lock } = action;
+        await restoreShieldWorm(
+          {
+            lock_id: lock.lock_id,
+            target_scope: lock.scope,
+            target_generation: lock.base_generation,
+            reason: 'operator-approved WORM rollback from SecurityView',
+          },
+          csrfToken,
+        );
+        toast(`Restored WORM snapshot ${lock.lock_id}`, 'success');
+      } else {
+        const { principal } = action;
+        await unquarantineShieldPrincipal(principal.principal_id, csrfToken);
+        toast(`Released principal ${principal.principal_id}`, 'success');
+      }
+      await refreshStatus();
+    },
+    [csrfToken, toast, refreshStatus],
+  );
+
+  return {
+    status,
+    policyDraft,
+    exemptPrincipalsText,
+    exemptBucketsText,
+    savingPolicy,
+    patchPolicyDraft,
+    updateExemptPrincipalsText,
+    updateExemptBucketsText,
+    savePolicy,
+    executeGuardedAction,
+  };
+}
