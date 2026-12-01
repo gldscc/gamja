@@ -1,0 +1,315 @@
+//! Point lookups, range scans, delta diffing, segment inspection, and `PageRead` on `Snapshot`.
+
+use std::sync::Arc;
+
+use super::{
+    Scan, Snapshot, Value, collect_scan, collect_scan_prefix, get_value, pin_expired, read_payload,
+    reserve_cursor, retain_value,
+};
+use crate::{
+    Address, Error, PAGE_BYTES, Result,
+    budget::{Class, VIEW_BYTES},
+    device::{SegmentRef, SnapshotReader},
+    page::{PageRead, VerifiedPage},
+    transaction::{
+        Inner, Permit, READ_VIEW_SHARDS, Store, current_epoch_shard, current_view_shard,
+        pins::{PinHandle, SnapshotPinRef},
+    },
+    tree::{self, Tree, filter::PrefixFilter},
+};
+
+impl Snapshot {
+    /// An admitted view belongs to one owner instance, even when another opens the same Group ID.
+    pub fn belongs_to(&self, store: &Store) -> bool {
+        Arc::ptr_eq(&self.inner, &store.inner)
+    }
+
+    /// True if this snapshot's pin was revoked by the starvation guard under disk pressure.
+    pub fn is_pin_revoked(&self) -> bool {
+        self.pin.is_revoked()
+    }
+
+    pub(crate) fn check_pin(&self) -> Result<()> {
+        if self.pin.is_revoked() {
+            return Err(pin_expired());
+        }
+        Ok(())
+    }
+
+    pub(super) fn enter_read_epoch(&self) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let guard = self.inner.read_epoch[current_epoch_shard()].0.read();
+        if self.pin.is_revoked() {
+            return Err(pin_expired());
+        }
+        Ok(guard)
+    }
+
+    pub fn space_stats(&self) -> Result<crate::device::SpaceStats> {
+        let _epoch = self.enter_read_epoch()?;
+        self.reader.space_stats()
+    }
+
+    /// Active append cursor segments (data and metadata) captured by this immutable snapshot.
+    pub fn active_cursor_segments(&self) -> Vec<SegmentRef> {
+        self.reader.active_cursor_segments()
+    }
+
+    /// Enumerate allocated, non-free, closed physical segments with allocation generation `< allocated_before_gen`.
+    pub fn allocated_closed_segments(&self, allocated_before_gen: u64) -> Result<Vec<SegmentRef>> {
+        let _epoch = self.enter_read_epoch()?;
+        self.reader.allocated_closed_segments(allocated_before_gen)
+    }
+
+    /// Return the exact readable payload byte length (`[PAGE_BYTES .. seg_end)`) of a closed,
+    /// allocated, non-free physical segment in this snapshot.
+    pub fn closed_segment_payload_len(&self, seg: SegmentRef) -> Result<u64> {
+        let _epoch = self.enter_read_epoch()?;
+        self.reader.closed_segment_payload_len(seg)
+    }
+
+    pub(in crate::transaction) fn from_reader(
+        inner: Arc<Inner>,
+        reader: SnapshotReader,
+    ) -> Result<Self> {
+        let memory = inner.reserve(VIEW_BYTES, Class::General)?;
+        let pin_handle = inner.read_views.acquire_view_pin(
+            &inner,
+            inner.budget.limits().max_read_views,
+            true,
+            reader.generation(),
+        )?;
+        let overlay = inner.delta_overlay.snapshot();
+        let pin = SnapshotPinRef::new(pin_handle.clone(), inner.read_views.clone());
+        Ok(Self {
+            tree: Tree::new(reader.root()),
+            filter: Arc::new(PrefixFilter::all_present()),
+            reader,
+            overlay,
+            pin,
+            _view_memory: memory,
+            _permit: Permit::new_view(inner.clone(), pin_handle),
+            inner,
+        })
+    }
+
+    fn pin_shard_idx(&self) -> usize {
+        match &self.pin.handle {
+            PinHandle::EpochSlot { .. } => current_view_shard(),
+            PinHandle::Overflow(pin) => (pin.view_id as usize) & (READ_VIEW_SHARDS - 1),
+        }
+    }
+
+    /// Fork this exact protected root, including during an owner drain. Never admits a newer root.
+    pub fn try_clone(&self) -> Result<Self> {
+        self.check_pin()?;
+        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
+        let _epoch = self.enter_read_epoch()?;
+        let pin_handle = self.inner.read_views.admit_clone_in_shard(
+            self.pin_shard_idx(),
+            self.inner.budget.limits().max_read_views,
+            self.reader.generation(),
+            &self.pin.handle,
+        )?;
+        drop(_epoch);
+        let pin = SnapshotPinRef::new(pin_handle.clone(), self.inner.read_views.clone());
+        Ok(Self {
+            reader: self.reader.clone(),
+            tree: self.tree,
+            filter: self.filter.clone(),
+            overlay: self.overlay.clone(),
+            inner: self.inner.clone(),
+            pin,
+            _view_memory: memory,
+            _permit: Permit::new_view(self.inner.clone(), pin_handle),
+        })
+    }
+
+    pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {
+        retain_value(&self.inner, bytes)
+    }
+
+    /// Reserve scratch for this admitted root from its Store budget, including during drain.
+    pub fn reserve_memory(&self, bytes: usize) -> Result<crate::budget::MemoryLease> {
+        self.inner.reserve(bytes, Class::General)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.reader.generation()
+    }
+
+    pub fn root(&self) -> Option<Address> {
+        self.tree.root()
+    }
+
+    pub fn id(&self) -> [u8; 16] {
+        self.reader.id()
+    }
+
+    /// Stream changed and removed rows strictly below a prefix, using immutable
+    /// page addresses and value descriptors to skip shared subtrees and unchanged
+    /// payloads. Both views must be pinned in this Store. Callback slices remain
+    /// valid only during the call.
+    pub fn visit_prefix_changes(
+        &self,
+        previous: &Self,
+        prefix: &[u8],
+        visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        self.check_pin()?;
+        previous.check_pin()?;
+        if !Arc::ptr_eq(&self.inner, &previous.inner) || previous.generation() > self.generation() {
+            return Err(Error::InvalidArgument(
+                "delta needs ordered snapshots of the same Store",
+            ));
+        }
+        let _old_cursor = reserve_cursor(&self.inner)?;
+        let _new_cursor = reserve_cursor(&self.inner)?;
+        let _row = self.reserve_memory(tree::MAX_VALUE_BYTES)?;
+        previous
+            .tree
+            .visit_prefix_changes(previous, &self.tree, self, prefix, visit)
+    }
+
+    /// Zero-false-negatives membership check for an exact key in this snapshot.
+    pub fn may_contain_key(&self, key: &[u8]) -> bool {
+        if self.pin.is_revoked() {
+            return true;
+        }
+        if let Some(entry) = self.overlay.get(key) {
+            return entry.is_some();
+        }
+        self.filter.may_contain_key(key)
+    }
+
+    /// Zero-false-negatives membership check for any key starting with `prefix` in this snapshot.
+    pub fn may_contain_prefix(&self, prefix: &[u8]) -> bool {
+        if self.pin.is_revoked() {
+            return true;
+        }
+        if prefix.is_empty() {
+            return !self.filter.is_empty() || self.overlay.has_any_live();
+        }
+        if self.overlay.has_live_prefix(prefix) {
+            return true;
+        }
+        self.filter.may_contain_prefix(prefix)
+    }
+
+    pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {
+        let started = std::time::Instant::now();
+        let result = self.get_measured(key);
+        let bytes = result
+            .as_ref()
+            .ok()
+            .and_then(|v| v.as_ref())
+            .map_or(0, |v| v.len() as u64);
+        self.inner
+            .metrics
+            .observe(false, bytes, started.elapsed(), result.is_err());
+        result
+    }
+
+    fn get_measured(&self, key: &[u8]) -> Result<Option<Value>> {
+        self.check_pin()?;
+        if key.len() > tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("raw key exceeds tree limit"));
+        }
+        if let Some(entry) = self.overlay.get(key) {
+            return match entry {
+                Some(bytes) => Ok(Some(retain_value(&self.inner, bytes)?)),
+                None => Ok(None),
+            };
+        }
+        if !self.filter.may_contain_key(key) {
+            return Ok(None);
+        }
+        let _working = self.inner.reserve(
+            tree::POINT_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
+            Class::General,
+        )?;
+        get_value(&self.tree, self, &self.inner, key)
+    }
+
+    /// Read a bounded batch from this root. Values are borrowed for each callback.
+    pub fn visit_inline_sorted(
+        &self,
+        keys: &[&[u8]],
+        mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        let started = std::time::Instant::now();
+        self.check_pin()?;
+        let _working = self.inner.reserve(
+            Tree::inline_batch_working_bytes(keys.len())? + crate::budget::BACKEND_WORKING_BYTES,
+            Class::General,
+        )?;
+        let mut returned = 0;
+        let result = self.tree.visit_inline_sorted(self, keys, |i, value| {
+            returned += value.map_or(0, |bytes| bytes.len() as u64);
+            visit(i, value)
+        });
+        self.inner
+            .metrics
+            .observe(false, returned, started.elapsed(), result.is_err());
+        result
+    }
+
+    pub fn scan_prefix(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.check_pin()?;
+        let _working = reserve_cursor(&self.inner)?;
+        collect_scan_prefix(self, prefix, after, limit)
+    }
+
+    pub fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.check_pin()?;
+        let _working = reserve_cursor(&self.inner)?;
+        collect_scan(
+            &self.tree,
+            &self.overlay,
+            self,
+            &self.inner,
+            after,
+            limit,
+            false,
+        )
+    }
+
+    pub fn scan_reverse(&self, before: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.check_pin()?;
+        let _working = reserve_cursor(&self.inner)?;
+        collect_scan(
+            &self.tree,
+            &self.overlay,
+            self,
+            &self.inner,
+            before,
+            limit,
+            true,
+        )
+    }
+
+    pub fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
+        self.check_pin()?;
+        self.inner.journal_segment_bytes(address)
+    }
+
+    pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
+        let _epoch = self.enter_read_epoch()?;
+        read_payload(&self.inner, &self.reader, address, output)
+    }
+}
+
+impl PageRead for Snapshot {
+    fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+        let _epoch = self.enter_read_epoch()?;
+        self.inner
+            .cache
+            .read(&self.reader, &self.inner.budget, address)
+    }
+
+    fn read_verified_page(&self, address: Address) -> Result<VerifiedPage> {
+        let _epoch = self.enter_read_epoch()?;
+        self.inner
+            .cache
+            .read_verified(&self.reader, &self.inner.budget, address)
+    }
+}

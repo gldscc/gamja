@@ -1,60 +1,27 @@
-//! HTTP/1.1 JSON-over-mTLS `:7443` handlers for `/v1/ctrl/tables/{create,describe,list,delete,directory,split,compact}`.
+//! Table lifecycle, directory lookup, and vector compaction endpoint handlers.
 
+use super::rpc::{
+    drop_schema_on_partition_primaries, resolve_group_primary_client, resolve_table_schema,
+    sync_schema_to_partition_primaries,
+};
 use crate::{
-    admin_proxy::parse_agent_addr,
-    api::{
-        error_json, error_response, ok_json, parse_json, parse_optional_json,
-        propose_error_response, require_roles, run_blocking,
-    },
+    api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::ConsensusEngine,
     store::ControllerCommand,
-    table_split::{assign_initial_partition_group, build_table_client, execute_split_partition},
+    table_split::assign_initial_partition_group,
 };
-use contracts::{
-    controller::PeerRole,
-    replication::ReplicaId,
-    table::{
-        CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionRange, TableId,
-        TableSchema, VectorSearchPort,
-    },
+use contracts::table::{
+    CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionRange, TableSchema,
+    VectorSearchPort,
 };
-use model::{Error, Result};
-use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeSet, sync::Arc};
+use model::Error;
+use serde::Serialize;
 use transport::{
-    ControllerHttpRequest, ControllerHttpResponse, CreateTableReply, DeleteTableReply,
-    DescribeTableReply, DescribeTableRequest, ListTablesRequest, SplitPartitionRequest,
-    TableDirectoryRequest, TableSplitPort,
+    ControllerHttpResponse, CreateTableReply, DeleteTableReply, DescribeTableReply,
+    DescribeTableRequest, ListTablesRequest, TableDirectoryRequest,
     pki::{PeerPrincipal, unix_now_ms},
 };
-
-const TABLE_READ_ROLES: &[PeerRole] = &[
-    PeerRole::Controller,
-    PeerRole::Console,
-    PeerRole::CliAdmin,
-    PeerRole::Agent,
-    PeerRole::GatewayS3,
-    PeerRole::GatewayNfs,
-    PeerRole::GatewayRegistry,
-    PeerRole::GatewayWebdav,
-    PeerRole::CsiController,
-    PeerRole::CsiNode,
-];
-
-const TABLE_MUTATE_ROLES: &[PeerRole] = &[
-    PeerRole::Controller,
-    PeerRole::Console,
-    PeerRole::CliAdmin,
-    PeerRole::GatewayS3,
-];
-
-const TABLE_ADMIN_ROLES: &[PeerRole] = &[
-    PeerRole::Controller,
-    PeerRole::Console,
-    PeerRole::CliAdmin,
-    PeerRole::GatewayS3,
-];
 
 #[derive(Serialize)]
 struct ListTablesReplyRef<'a> {
@@ -63,141 +30,7 @@ struct ListTablesReplyRef<'a> {
     last_evaluated_table_name: Option<&'a str>,
 }
 
-pub(crate) async fn handle_request(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    match req.path.as_str() {
-        "/v1/ctrl/tables/create" => {
-            dispatch_write(
-                consensus,
-                req,
-                TABLE_MUTATE_ROLES,
-                "table create worker failed",
-                handle_create_table,
-            )
-            .await
-        }
-        "/v1/ctrl/tables/describe" => {
-            dispatch_read(
-                consensus,
-                req,
-                TABLE_READ_ROLES,
-                "table describe worker failed",
-                handle_describe_table,
-            )
-            .await
-        }
-        "/v1/ctrl/tables/list" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
-                return resp;
-            }
-            let body: ListTablesRequest = match parse_optional_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = Arc::clone(consensus);
-            run_blocking("table list worker failed", move || {
-                handle_list_tables(&consensus, body)
-            })
-            .await
-        }
-        "/v1/ctrl/tables/delete" => {
-            dispatch_write(
-                consensus,
-                req,
-                TABLE_MUTATE_ROLES,
-                "table delete worker failed",
-                handle_delete_table,
-            )
-            .await
-        }
-        "/v1/ctrl/tables/directory" => {
-            dispatch_read(
-                consensus,
-                req,
-                TABLE_READ_ROLES,
-                "table directory worker failed",
-                handle_table_directory,
-            )
-            .await
-        }
-        "/v1/ctrl/tables/split" => {
-            dispatch_write(
-                consensus,
-                req,
-                TABLE_ADMIN_ROLES,
-                "table split worker failed",
-                |c, peer, body: SplitPartitionRequest| match execute_split_partition(c, &peer, body)
-                {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => propose_error_response(err),
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/tables/compact" => {
-            dispatch_read(
-                consensus,
-                req,
-                TABLE_ADMIN_ROLES,
-                "table compact worker failed",
-                handle_compact_vectors,
-            )
-            .await
-        }
-        _ => error_json(404, "unknown controller table API path"),
-    }
-}
-
-async fn dispatch_read<Req, F>(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-    roles: &[PeerRole],
-    worker_label: &'static str,
-    handler: F,
-) -> ControllerHttpResponse
-where
-    Req: DeserializeOwned + Send + 'static,
-    F: FnOnce(&ConsensusEngine, Req) -> ControllerHttpResponse + Send + 'static,
-{
-    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
-        return resp;
-    }
-    let body: Req = match parse_json(&req.body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let consensus = Arc::clone(consensus);
-    run_blocking(worker_label, move || handler(&consensus, body)).await
-}
-
-async fn dispatch_write<Req, F>(
-    consensus: &Arc<ConsensusEngine>,
-    mut req: ControllerHttpRequest,
-    roles: &[PeerRole],
-    worker_label: &'static str,
-    handler: F,
-) -> ControllerHttpResponse
-where
-    Req: DeserializeOwned + Send + 'static,
-    F: FnOnce(&ConsensusEngine, PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
-{
-    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
-        return resp;
-    }
-    let Some(peer) = req.peer.take() else {
-        return error_json(401, "mTLS SPIFFE peer certificate required");
-    };
-    let body: Req = match parse_json(&req.body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let consensus = Arc::clone(consensus);
-    run_blocking(worker_label, move || handler(&consensus, peer, body)).await
-}
-
-fn handle_create_table(
+pub(super) fn handle_create_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: transport::CreateTableRequest,
@@ -280,7 +113,7 @@ fn handle_create_table(
     ok_json(&CreateTableReply { schema, directory })
 }
 
-fn handle_describe_table(
+pub(super) fn handle_describe_table(
     consensus: &ConsensusEngine,
     req: DescribeTableRequest,
 ) -> ControllerHttpResponse {
@@ -302,7 +135,7 @@ fn handle_describe_table(
     ok_json(&DescribeTableReply { schema, directory })
 }
 
-fn handle_list_tables(
+pub(super) fn handle_list_tables(
     consensus: &ConsensusEngine,
     req: ListTablesRequest,
 ) -> ControllerHttpResponse {
@@ -330,7 +163,7 @@ fn handle_list_tables(
     })
 }
 
-fn handle_delete_table(
+pub(super) fn handle_delete_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: transport::DeleteTableRequest,
@@ -379,7 +212,7 @@ fn handle_delete_table(
     })
 }
 
-fn handle_table_directory(
+pub(super) fn handle_table_directory(
     consensus: &ConsensusEngine,
     req: TableDirectoryRequest,
 ) -> ControllerHttpResponse {
@@ -400,7 +233,7 @@ fn handle_table_directory(
     }
 }
 
-fn handle_compact_vectors(
+pub(super) fn handle_compact_vectors(
     consensus: &ConsensusEngine,
     req: CompactVectorsReq,
 ) -> ControllerHttpResponse {
@@ -462,95 +295,6 @@ fn handle_compact_vectors(
         compacted_vectors: total_vectors,
         segment_bytes: total_bytes,
     })
-}
-
-fn resolve_primary_client_for_leader(
-    consensus: &ConsensusEngine,
-    leader_replica: ReplicaId,
-) -> Result<transport::TableClient> {
-    let agent = consensus
-        .store()
-        .find_agent_by_replica_id(leader_replica)?
-        .ok_or(Error::NotFound)?;
-    let addr = parse_agent_addr(&agent.rpc_addr)?;
-    build_table_client(consensus, addr)
-}
-
-fn resolve_group_primary_client(
-    consensus: &ConsensusEngine,
-    group_id: contracts::replication::ReplicaGroupId,
-) -> Result<(ReplicaId, transport::TableClient)> {
-    let group = consensus
-        .store()
-        .find_replica_group(group_id)?
-        .ok_or(Error::NotFound)?;
-    let client = resolve_primary_client_for_leader(consensus, group.leader_replica)?;
-    Ok((group.leader_replica, client))
-}
-
-fn sync_schema_to_partition_primaries(
-    consensus: &ConsensusEngine,
-    directory: &PartitionDirectorySnapshot,
-    schema: &TableSchema,
-) -> Result<()> {
-    let store = consensus.store();
-    let mut seen_leaders = BTreeSet::new();
-    for part in &directory.partitions {
-        let group = store
-            .find_replica_group(part.group_id)?
-            .ok_or(Error::NotFound)?;
-        if !seen_leaders.insert(group.leader_replica) {
-            continue;
-        }
-        let client = resolve_primary_client_for_leader(consensus, group.leader_replica)?;
-        client.sync_table_schema(schema)?;
-    }
-    Ok(())
-}
-
-fn drop_schema_on_partition_primaries(
-    consensus: &ConsensusEngine,
-    directory: &PartitionDirectorySnapshot,
-    table_id: TableId,
-) {
-    let store = consensus.store();
-    let mut seen_leaders = BTreeSet::new();
-    for part in &directory.partitions {
-        let Ok(Some(group)) = store.find_replica_group(part.group_id) else {
-            continue;
-        };
-        if !seen_leaders.insert(group.leader_replica) {
-            continue;
-        }
-        if let Ok(client) = resolve_primary_client_for_leader(consensus, group.leader_replica) {
-            let _ = client.drop_table_schema(table_id);
-        }
-    }
-}
-
-fn resolve_table_schema(
-    consensus: &ConsensusEngine,
-    table_id: Option<TableId>,
-    table_name: Option<&str>,
-) -> Result<TableSchema> {
-    let store = consensus.store();
-    if let Some(id) = table_id {
-        let by_id = store.get_table_by_id(id)?.ok_or(Error::NotFound)?;
-        if let Some(name) = table_name
-            && by_id.name != name
-        {
-            return Err(Error::InvalidArgument(
-                "table_id and table_name refer to different tables",
-            ));
-        }
-        return Ok(by_id);
-    }
-    if let Some(name) = table_name {
-        return store.get_table_by_name(name)?.ok_or(Error::NotFound);
-    }
-    Err(Error::InvalidArgument(
-        "table request requires table_id or table_name",
-    ))
 }
 
 fn initial_partition_bounds(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
