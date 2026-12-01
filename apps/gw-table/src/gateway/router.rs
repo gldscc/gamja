@@ -18,8 +18,8 @@ use crate::{
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::{body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
 use model::{Error, Result};
 use serde_json::Value;
 use std::{
@@ -382,10 +382,9 @@ pub async fn serve_http_with_drain_timeout(
                 conns.spawn(async move {
                     let _permit = permit;
                     let io = TokioIo::new(stream);
-                    let mut builder = http1::Builder::new();
+                    let mut builder = transport::hardened_http1_builder();
                     builder
                         .keep_alive(true)
-                        .timer(TokioTimer::new())
                         .header_read_timeout(header_timeout);
                     let svc = service_fn(move |req| {
                         let app = Arc::clone(&app_clone);
@@ -395,7 +394,7 @@ pub async fn serve_http_with_drain_timeout(
                     tokio::pin!(conn);
                     tokio::select! {
                         _ = conn.as_mut() => {}
-                        _ = wait_for_stop(&mut conn_stop) => {
+                        _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
                             conn.as_mut().graceful_shutdown();
                             let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
                         }
@@ -413,17 +412,6 @@ pub async fn serve_http_with_drain_timeout(
     conns.abort_all();
     while conns.join_next().await.is_some() {}
     Ok(())
-}
-
-async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
-    if *stop.borrow_and_update() {
-        return;
-    }
-    while stop.changed().await.is_ok() {
-        if *stop.borrow_and_update() {
-            return;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -483,5 +471,50 @@ mod tests {
         assert!(res.is_ok(), "serve_http_with_drain_timeout failed: {res:?}");
         assert!(started.elapsed() < drain_timeout + Duration::from_secs(2));
         drop(stalled);
+    }
+
+    #[tokio::test]
+    async fn serve_http_rejects_oversized_headers_with_431() {
+        let backend = MapCluster::<StubPort>::empty();
+        let adm = Arc::new(TableAdmissionController::new(16, 4 * 1024 * 1024, 0, 0, 5).unwrap());
+        let app = GatewayApp::new(
+            backend.clone(),
+            backend.clone(),
+            backend,
+            adm,
+            make_verifier(false, None),
+            4096,
+            Duration::from_secs(30),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let server = tokio::spawn(serve_http_with_drain_timeout(
+            listener,
+            app,
+            4,
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+            stop_rx,
+        ));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let oversized = "x".repeat(transport::DEFAULT_HTTP1_MAX_BUF_SIZE + 4096);
+        let raw = format!("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Huge: {oversized}\r\n\r\n");
+        let _ = client.write_all(raw.as_bytes()).await;
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp)).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 431"),
+            "expected 431 for oversized headers, got: {text}"
+        );
+
+        let _ = stop_tx.send(true);
+        let res = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server did not shut down cleanly")
+            .unwrap();
+        assert!(res.is_ok());
     }
 }

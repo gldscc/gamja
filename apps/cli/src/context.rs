@@ -127,7 +127,8 @@ impl ContextsFile {
         }
         f.write_all(encoded.as_bytes())?;
         f.sync_data()?;
-        fs::rename(&tmp, path)?;
+        drop(f);
+        model::fs::atomic_rename_durable(&tmp, path)?;
         Ok(())
     }
 

@@ -261,7 +261,8 @@ fn spawn_discovery_worker(
         .name("gamja-discover".into())
         .spawn(move || {
             let mut rev = initial_rev;
-            while !stop.load(Ordering::Relaxed) {
+            // Acquire pairs with `BootstrapHandle::stop_workers`'s Release store.
+            while !stop.load(Ordering::Acquire) {
                 poll_discovery_once(&stop, &controller, &pool, &mut rev, step_wait);
             }
         })?;
@@ -307,7 +308,8 @@ fn spawn_renewal_worker(cfg: RenewalWorkerConfig) -> Result<thread::JoinHandle<(
     let handle = thread::Builder::new()
         .name("gamja-pki-renew".into())
         .spawn(move || {
-            while !cfg.stop.load(Ordering::Relaxed) {
+            // Acquire pairs with `BootstrapHandle::stop_workers`'s Release store.
+            while !cfg.stop.load(Ordering::Acquire) {
                 if cert_needs_renewal(&cfg.pki, cfg.renew_before_secs) {
                     let _ = renew_and_reload(
                         &cfg.controller,

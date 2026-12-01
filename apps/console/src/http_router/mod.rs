@@ -28,7 +28,7 @@ use bytes::Bytes;
 use http::{Method, Request, Response};
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use ipnet::IpNet;
 use model::{Error, Result};
 use std::{
@@ -152,19 +152,13 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
                                 Ok::<_, Infallible>(ctx.handle(req, peer.ip()).await)
                             }
                         });
-                        let mut builder = hyper::server::conn::http1::Builder::new();
-                        builder
-                            .keep_alive(false)
-                            .max_buf_size(16 * 1024)
-                            .max_headers(32)
-                            .timer(TokioTimer::new())
-                            .header_read_timeout(Duration::from_secs(10));
+                        let builder = transport::hardened_http1_api_builder();
                         let conn = builder.serve_connection(TokioIo::new(stream), service);
                         tokio::pin!(conn);
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(600)) => {},
                             _ = conn.as_mut() => {},
-                            _ = conn_stop.changed() => {
+                            _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
                                 conn.as_mut().graceful_shutdown();
                                 let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
                             }

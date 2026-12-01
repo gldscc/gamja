@@ -250,7 +250,7 @@ mod tests {
                             .map_err(std::io::Error::other)
                     }
                 });
-                let _ = hyper::server::conn::http1::Builder::new()
+                let _ = crate::http_server::hardened_http1_builder()
                     .keep_alive(true)
                     .serve_connection(TokioIo::new(tls), svc)
                     .await;
@@ -278,7 +278,7 @@ mod tests {
             let svc = service_fn(|_| async {
                 Err::<Response<Full<Bytes>>, _>(std::io::Error::other("abort"))
             });
-            let _ = hyper::server::conn::http1::Builder::new()
+            let _ = crate::http_server::hardened_http1_builder()
                 .keep_alive(true)
                 .serve_connection(TokioIo::new(tls), svc)
                 .await;
@@ -331,7 +331,7 @@ mod tests {
                     .body(Full::new(Bytes::from(vec![b'x'; 1024])))
                     .map_err(std::io::Error::other)
             });
-            let _ = hyper::server::conn::http1::Builder::new()
+            let _ = crate::http_server::hardened_http1_builder()
                 .keep_alive(true)
                 .serve_connection(TokioIo::new(tls), svc)
                 .await;

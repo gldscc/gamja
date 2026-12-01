@@ -1,11 +1,13 @@
 use super::super::{PeerConnection, ServerState, dispatch::serve_http_connection};
 use crate::{
+    http_server::wait_for_shutdown_signal,
     pki::extract_peer_principal,
     rpc::{quic, tcp_mux},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use model::Result;
 use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 pub(super) fn reload_tls(
     slot: &ArcSwap<tokio_rustls::TlsAcceptor>,
@@ -42,10 +44,19 @@ pub(super) async fn accept_tls_connection(
     state: Arc<ServerState>,
     is_http_controller: bool,
     allow_unauthenticated_client: bool,
+    mut stopping: watch::Receiver<bool>,
 ) {
-    let timeout = state.config.request_timeout;
-    let Ok(Ok(stream)) = tokio::time::timeout(timeout, tls.accept(stream)).await else {
+    if *stopping.borrow() {
         return;
+    }
+    let timeout = state.config.request_timeout;
+    let stream = tokio::select! {
+        biased;
+        _ = wait_for_shutdown_signal(&mut stopping) => return,
+        res = tokio::time::timeout(timeout, tls.accept(stream)) => match res {
+            Ok(Ok(stream)) => stream,
+            _ => return,
+        }
     };
     let peer = match stream
         .get_ref()
@@ -67,9 +78,9 @@ pub(super) async fn accept_tls_connection(
         None => None,
     };
     if is_http_controller {
-        serve_http_connection(stream, state, peer).await;
+        serve_http_connection(stream, state, peer, stopping).await;
     } else {
-        tcp_mux::serve_connection(stream, state, peer).await;
+        tcp_mux::serve_connection(stream, state, peer, stopping).await;
     }
 }
 

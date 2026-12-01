@@ -118,3 +118,81 @@ fn multithread_server_io_workers_and_concurrent_connections() -> Result<()> {
     assert_eq!(be.peak.load(Ordering::SeqCst), 4);
     srv.shutdown()
 }
+
+#[test]
+fn controller_mtls_http1_drains_inflight_request_and_closes_idle_keepalive() -> Result<()> {
+    use crate::{
+        ControllerHandler, ControllerHttpResponse, PeerRole, rpc::http_ctrl::HttpCtrlClient,
+    };
+
+    let p = crate::tests::mtls_pair("http1-drain-ca", PeerRole::Controller, PeerRole::Controller)?;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(Notify::new());
+    let release_c = release.clone();
+
+    let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        let entered_tx = entered_tx.clone();
+        let release = release_c.clone();
+        Box::pin(async move {
+            if req.path == "/v1/ctrl/slow" {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release.notified().await;
+            }
+            ControllerHttpResponse::json(200, br#"{"drained":true}"#.to_vec())
+        })
+    });
+
+    let mut cfg = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    cfg.request_timeout = Duration::from_secs(5);
+    let srv = start_controller_tls(
+        cfg,
+        MultiplexServices::default().with_controller_api(handler),
+        &p.srv_cert,
+        &p.srv_key,
+        &p.ca_pem,
+    )?;
+    let origin = format!("https://127.0.0.1:{}", srv.address().port());
+    let cli_tls = crate::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
+    let cli = HttpCtrlClient::new(cli_tls.http_config);
+
+    // Warm up a keep-alive connection first, then launch an in-flight request that blocks on `release`.
+    let warmup = cli.post_json(
+        &origin,
+        "/v1/ctrl/ping",
+        b"{}".to_vec(),
+        4096,
+        Duration::from_secs(5),
+    )?;
+    assert_eq!(warmup.status, 200);
+
+    let cli_bg = cli.clone();
+    let origin_bg = origin.clone();
+    let inflight = thread::spawn(move || {
+        cli_bg.post_json(
+            &origin_bg,
+            "/v1/ctrl/slow",
+            b"{}".to_vec(),
+            4096,
+            Duration::from_secs(5),
+        )
+    });
+
+    // Wait until the handler is actively executing the in-flight request.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("handler did not start in-flight request");
+
+    // Initiate graceful server shutdown while the request is still in-flight.
+    let shutdown_handle = thread::spawn(move || srv.shutdown());
+    // Release the handler so the in-flight response can flush and drain cleanly.
+    release.notify_one();
+
+    let reply = inflight.join().unwrap()?;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, br#"{"drained":true}"#);
+    shutdown_handle.join().unwrap()?;
+    Ok(())
+}

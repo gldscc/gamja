@@ -25,7 +25,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const QUIC_HANDSHAKE_MAX_WAIT: Duration = Duration::from_millis(500);
 const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
@@ -154,10 +154,19 @@ pub(crate) async fn accept_connection(
     incoming: quinn::Incoming,
     state: Arc<ServerState>,
     allow_unauthenticated: bool,
+    mut stopping: watch::Receiver<bool>,
 ) {
-    let timeout = state.config.request_timeout;
-    let Ok(Ok(conn)) = tokio::time::timeout(timeout, incoming).await else {
+    if *stopping.borrow() {
         return;
+    }
+    let timeout = state.config.request_timeout;
+    let conn = tokio::select! {
+        biased;
+        _ = crate::http_server::wait_for_shutdown_signal(&mut stopping) => return,
+        res = tokio::time::timeout(timeout, incoming) => match res {
+            Ok(Ok(conn)) => conn,
+            _ => return,
+        }
     };
     let Ok(peer) = extract_quic_peer(&conn, allow_unauthenticated) else {
         conn.close(1u32.into(), b"invalid-spiffe");
@@ -169,8 +178,14 @@ pub(crate) async fn accept_connection(
         state.config.memory_reserve.clone(),
     ));
     let mut stream_tasks = tokio::task::JoinSet::new();
+    let mut graceful = false;
     loop {
         tokio::select! {
+            biased;
+            _ = crate::http_server::wait_for_shutdown_signal(&mut stopping) => {
+                graceful = true;
+                break;
+            }
             accepted = conn.accept_bi() => {
                 while stream_tasks.try_join_next().is_some() {}
                 match accepted {
@@ -188,8 +203,17 @@ pub(crate) async fn accept_connection(
             Some(_) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {}
         }
     }
+    if graceful && !stream_tasks.is_empty() {
+        let _ = tokio::time::timeout(timeout, async {
+            while stream_tasks.join_next().await.is_some() {}
+        })
+        .await;
+    }
     stream_tasks.abort_all();
     while stream_tasks.join_next().await.is_some() {}
+    if graceful {
+        conn.close(0u32.into(), b"shutdown");
+    }
 }
 
 fn extract_quic_peer(

@@ -9,19 +9,24 @@ use super::{
     },
     state as state_handler, table, work,
 };
-use crate::{metrics::RpcRoute as MetricsRpcRoute, wire};
+use crate::{
+    http_server::{hardened_http1_builder, wait_for_shutdown_signal},
+    metrics::RpcRoute as MetricsRpcRoute,
+    wire,
+};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{
-    HeaderMap, Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn,
-};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::{HeaderMap, Method, Request, Response, body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
 use model::{Error, MutexExt, io::Class};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::watch,
+};
 
 /// Maximum JSON request body accepted by `/v1/ctrl/*` controller API routes (256 KiB).
 const MAX_CONTROLLER_JSON_BODY: usize = 256 * 1024;
@@ -55,12 +60,16 @@ impl RpcRequest {
     }
 }
 
-/// Serve `:7443` `gamja-controller` HTTP/1.1 JSON-over-mTLS connections.
+/// Serve `:7443` `gamja-controller` HTTP/1.1 JSON-over-mTLS connections with graceful drain.
 pub(super) async fn serve_http_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     state: Arc<ServerState>,
     peer: Option<PeerConnection>,
+    mut stopping: watch::Receiver<bool>,
 ) {
+    if *stopping.borrow() {
+        return;
+    }
     let timeout = state.config.request_timeout;
     let keep_alive = state.keep_alive;
     let peer = peer.map(Arc::new);
@@ -86,23 +95,32 @@ pub(super) async fn serve_http_connection(
             Ok::<_, Infallible>(handle_rpc(rpc_req, state).await)
         }
     });
-    let mut builder = http1::Builder::new();
+    let mut builder = hardened_http1_builder();
     builder
         .keep_alive(keep_alive)
         .max_headers(limits::HEADER_COUNT)
         .max_buf_size(limits::HEADER_BYTES)
-        .timer(TokioTimer::new())
+        .max_header_size(limits::HEADER_BYTES)
         .header_read_timeout(timeout);
     let connection = builder.serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
+    let mut shutting_down = false;
     loop {
         let expires = *deadline.lock_or_recover();
-        if tokio::time::timeout_at(expires, &mut connection)
-            .await
-            .is_ok()
-            || *deadline.lock_or_recover() <= expires
-        {
+        if shutting_down {
+            let _ = tokio::time::timeout_at(expires, connection.as_mut()).await;
             return;
+        }
+        tokio::select! {
+            res = tokio::time::timeout_at(expires, connection.as_mut()) => {
+                if res.is_ok() || *deadline.lock_or_recover() <= expires {
+                    return;
+                }
+            }
+            _ = wait_for_shutdown_signal(&mut stopping) => {
+                connection.as_mut().graceful_shutdown();
+                shutting_down = true;
+            }
         }
     }
 }
