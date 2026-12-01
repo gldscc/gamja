@@ -13,4 +13,4 @@ mod upload;
 pub mod wire;
 pub use authentication::{Action, Authorizer};
 pub use projection::{OciProjectionOptions, extract_oci_projection_spec};
-pub use server::{Config, Gateway, MemoryReserve};
+pub use server::{Config, Gateway, MemoryReserve, PersistentState};

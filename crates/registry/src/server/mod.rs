@@ -12,7 +12,6 @@ use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use model::{CachePadded, DatasetId, Result as DomainResult};
 use std::{
-    fs::{File, OpenOptions},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -22,7 +21,7 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::Semaphore};
 mod config;
-pub use config::{Config, MemoryReserve};
+pub use config::{Config, MemoryReserve, PersistentState};
 pub(crate) struct State {
     pub objects: Arc<dyn ObjectService>,
     pub records: Arc<dyn StateStore>,
@@ -31,13 +30,14 @@ pub(crate) struct State {
     pub workers: Arc<Semaphore>,
     pub requests: Arc<Semaphore>,
     pub memory: Arc<Semaphore>,
-    pub used: AtomicU64,
+    /// Local in-flight bytes currently being received on this replica before durable commit.
+    /// Authoritative cluster-wide staged quota lives in `StateStore` (`"control"`).
+    pub inflight_bytes: AtomicU64,
     pub closed: AtomicBool,
     pub uploads: [CachePadded<Mutex<()>>; 64],
     pub repositories: [CachePadded<Mutex<()>>; 64],
     pub cdc_chunks: [CachePadded<Mutex<()>>; 64],
     pub counter: Mutex<()>,
-    pub _lock: File,
 }
 #[derive(Clone)]
 pub struct Gateway {
@@ -48,22 +48,16 @@ pub(crate) struct Memory {
     pub _external: Option<Box<dyn Send>>,
 }
 impl Gateway {
-    pub fn new(
-        objects: Arc<dyn ObjectService>,
-        records: Arc<dyn StateStore>,
+    /// Construct a stateless OCI Distribution gateway backed by [`PersistentState`].
+    /// Multiple gateway replicas may concurrently share the same [`PersistentState`] without
+    /// local disk directories or lock files.
+    pub fn with_persistent_state(
+        persistent_state: PersistentState,
         config: Config,
         auth: Arc<dyn Authorizer>,
     ) -> DomainResult<Self> {
+        let PersistentState { objects, records } = persistent_state;
         config.validate()?;
-        std::fs::create_dir_all(config.spool_dir.join("temporary"))?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(config.spool_dir.join(".registry.lock"))?;
-        lock.try_lock()
-            .map_err(|_| model::Error::Conflict("registry spool already owned".into()))?;
         if records.load("control")?.is_none() {
             let bytes = serde_json::to_vec(&Counters::default())
                 .map_err(|e| model::Error::Backend(Box::new(e)))?;
@@ -96,12 +90,6 @@ impl Gateway {
                 "registry persisted quota exceeds configured limits".into(),
             ));
         }
-        for entry in std::fs::read_dir(config.spool_dir.join("temporary"))? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
         Ok(Self {
             state: Arc::new(State {
                 workers: Arc::new(Semaphore::new(config.storage_workers)),
@@ -111,15 +99,28 @@ impl Gateway {
                 records,
                 config,
                 auth,
-                used: AtomicU64::new(counters.bytes),
+                inflight_bytes: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
                 repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
                 cdc_chunks: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
                 counter: Mutex::new(()),
-                _lock: lock,
             }),
         })
+    }
+
+    pub fn new(
+        objects: Arc<dyn ObjectService>,
+        records: Arc<dyn StateStore>,
+        config: Config,
+        auth: Arc<dyn Authorizer>,
+    ) -> DomainResult<Self> {
+        Self::with_persistent_state(PersistentState::new(objects, records), config, auth)
+    }
+
+    /// Bytes currently in flight on this gateway replica prior to durable commit.
+    pub fn inflight_upload_bytes(&self) -> u64 {
+        self.state.inflight_bytes.load(Ordering::Acquire)
     }
     pub(crate) async fn work<T: Send + 'static>(
         &self,

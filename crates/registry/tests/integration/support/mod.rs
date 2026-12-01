@@ -2,7 +2,7 @@ use bytes::Bytes;
 use contracts::{ObjectCloning, ObjectService, StateStore};
 use http_body_util::{BodyExt, Full, Limited};
 use model::*;
-use registry::{Action, Authorizer, Config, Gateway};
+use registry::{Action, Authorizer, Config, Gateway, PersistentState};
 use sha2::Digest;
 use std::{
     io::{Read, Write},
@@ -281,27 +281,27 @@ pub struct Running {
 }
 
 impl Running {
-    pub async fn start(p: &pool::Pool, spool: &Path) -> Self {
-        Self::configured(p, spool, |_| {}).await
+    pub async fn start(p: &pool::Pool) -> Self {
+        Self::configured(p, |_| {}).await
     }
-    pub async fn configured(
-        p: &pool::Pool,
-        spool: &Path,
-        adjust: impl FnOnce(&mut Config),
-    ) -> Self {
+    pub async fn configured(p: &pool::Pool, adjust: impl FnOnce(&mut Config)) -> Self {
         let o = p.tenant_protocol_objects("registry-blobs").unwrap();
         let r = p.protocol_records("registry-state").unwrap();
-        Self::with_stores(o, r, spool, adjust).await
+        Self::with_stores(o, r, adjust).await
     }
     pub async fn with_stores(
         objects: Arc<dyn ObjectService>,
         records: Arc<dyn StateStore>,
-        spool: &Path,
         adjust: impl FnOnce(&mut Config),
     ) -> Self {
-        let mut cfg = Config::new(DATASET, spool.to_owned());
+        let mut cfg = Config::stateless(DATASET);
         adjust(&mut cfg);
-        let gateway = Gateway::new(objects, records, cfg, Arc::new(TestAuth)).unwrap();
+        let gateway = Gateway::with_persistent_state(
+            PersistentState::new(objects, records),
+            cfg,
+            Arc::new(TestAuth),
+        )
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, rx) = tokio::sync::oneshot::channel();

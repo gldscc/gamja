@@ -193,21 +193,23 @@ impl Authorizer for AllowAll {
 #[tokio::test]
 async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    let unused_spool = dir.path().join("must-not-be-created");
     let objs = Arc::new(MemObjects::default());
+    let reg_state = Arc::new(MemState::default());
     let services = MultiplexServices::default()
         .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs.clone()))
         .with_state(
             StateServices::new()
-                .with_namespace("registry", Arc::new(MemState::default()))
+                .with_namespace("registry", reg_state.clone())
                 .with_namespace("identity", Arc::new(MemState::default())),
         );
     let agent = start_multiplex(ServerConfig::loopback(0, TOKEN), services)?;
-    let cfg = RegistryGatewayConfig {
+    let make_cfg = || RegistryGatewayConfig {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         public_origin: "http://127.0.0.1:5000".into(),
         allow_insecure_loopback: true,
-        work_directory: dir.path().join("spool"),
+        work_directory: Some(unused_spool.clone()),
         cdc_dedup_min_bytes: 64 * 1024,
         bootstrap: Some(BootstrapSettings {
             controller_seeds: Vec::new(),
@@ -221,7 +223,14 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         }),
         ..RegistryGatewayConfig::default()
     };
-    let gw = RegistryGatewayNode::start_with_authorizer(cfg, Some(Arc::new(AllowAll))).await?;
+    let gw =
+        RegistryGatewayNode::start_with_authorizer(make_cfg(), Some(Arc::new(AllowAll))).await?;
+    let gw_b =
+        RegistryGatewayNode::start_with_authorizer(make_cfg(), Some(Arc::new(AllowAll))).await?;
+    assert!(
+        !unused_spool.exists(),
+        "stateless gw-registry must not create local spool directories or lock files"
+    );
 
     // 1. /readyz + /v2/ discovery + monolithic empty blob upload.
     let mut probe =
@@ -233,6 +242,7 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
 
     let client = reqwest::Client::new();
     let base = format!("http://{}/v2", gw.registry_addr());
+    let base_b = format!("http://{}/v2", gw_b.registry_addr());
     assert_eq!(
         client
             .get(format!("{base}/"))
@@ -263,7 +273,7 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         200
     );
 
-    // 2. FastCDC chunked upload + cross-repo dedup + 206/416 range lazy pull.
+    // 2. FastCDC chunked upload across two stateless replicas + cross-repo dedup + 206/416 lazy pull.
     let mut seed = 0x1234_5678_9abc_def0u64;
     let layer: Vec<u8> = (0..320 * 1024)
         .map(|_| {
@@ -282,8 +292,9 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
     assert_eq!(init.status(), 202);
     let loc = init.headers()["location"].to_str().unwrap().to_owned();
     let p = loc.strip_prefix("http://127.0.0.1:5000/v2").unwrap_or(&loc);
+    // Stream the 320 KiB chunk to replica B, then finalize on replica A!
     let patch = client
-        .patch(format!("{base}{p}"))
+        .patch(format!("{base_b}{p}"))
         .header("content-type", "application/octet-stream")
         .header("content-range", format!("0-{}", layer.len() - 1))
         .body(layer.clone())
@@ -324,7 +335,7 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
     );
     assert_eq!(cdc_n(), c1);
 
-    let url = format!("{base}/models/safetensors/blobs/{d}");
+    let url = format!("{base_b}/models/safetensors/blobs/{d}");
     let part = client
         .get(&url)
         .header("range", "bytes=100000-104095")
@@ -363,6 +374,15 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         416
     );
 
+    assert!(
+        !unused_spool.exists(),
+        "stateless gw-registry must never create local spool files during uploads"
+    );
+    assert!(
+        reg_state.list("intent/", None, 128)?.keys.is_empty(),
+        "no leaked upload intents"
+    );
+    gw_b.shutdown().await?;
     gw.shutdown().await?;
     agent.shutdown()?;
     Ok(())

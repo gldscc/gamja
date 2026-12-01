@@ -62,7 +62,7 @@ async fn fastcdc_dedup_range_lazy_pull_and_zero_copy_oci_projection() {
         }
     };
     let recs = p.protocol_records("cdc-registry-state").unwrap();
-    let srv = Running::with_stores(Arc::new(spy), recs, &dir.path().join("spool"), |c| {
+    let srv = Running::with_stores(Arc::new(spy), recs, |c| {
         c.cdc_dedup_min_bytes = 64 * 1024;
     })
     .await;

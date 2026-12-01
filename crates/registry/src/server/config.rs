@@ -1,8 +1,21 @@
 use super::*;
 pub type MemoryReserve = dyn Fn(usize) -> DomainResult<Box<dyn Send>> + Send + Sync;
+
+/// Durable stateless backing for OCI registry uploads, staged chunks, and metadata.
+#[derive(Clone)]
+pub struct PersistentState {
+    pub objects: Arc<dyn ObjectService>,
+    pub records: Arc<dyn StateStore>,
+}
+
+impl PersistentState {
+    pub fn new(objects: Arc<dyn ObjectService>, records: Arc<dyn StateStore>) -> Self {
+        Self { objects, records }
+    }
+}
+
 pub struct Config {
     pub dataset: DatasetId,
-    pub spool_dir: PathBuf,
     pub public_origin: Option<String>,
     pub max_connections: usize,
     pub max_active_requests: usize,
@@ -22,10 +35,10 @@ pub struct Config {
     pub memory_reserve: Option<Arc<MemoryReserve>>,
 }
 impl Config {
-    pub fn new(dataset: DatasetId, spool_dir: PathBuf) -> Self {
+    /// Construct a stateless OCI registry configuration (zero local-disk spooling or locks).
+    pub fn stateless(dataset: DatasetId) -> Self {
         Self {
             dataset,
-            spool_dir,
             public_origin: None,
             max_connections: 16,
             max_active_requests: 4,
@@ -43,6 +56,13 @@ impl Config {
             cdc_dedup_min_bytes: 256 * 1024,
             memory_reserve: None,
         }
+    }
+
+    /// Compatibility constructor matching callers that still pass a legacy work directory.
+    /// The directory path is ignored because upload staging is fully stateless via
+    /// [`PersistentState`].
+    pub fn new(dataset: DatasetId, _work_dir: PathBuf) -> Self {
+        Self::stateless(dataset)
     }
     pub fn validate(&self) -> DomainResult<()> {
         if self.max_connections == 0

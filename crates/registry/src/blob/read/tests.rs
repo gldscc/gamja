@@ -43,11 +43,10 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
     )
     .unwrap();
 
-    let mut cfg = crate::Config::new(ds, dir.path().join("spool-read"));
+    let mut cfg = crate::Config::stateless(ds);
     cfg.storage_workers = 1;
-    let gw = Gateway::new(
-        objs,
-        p.protocol_records("owned-reads").unwrap(),
+    let gw = Gateway::with_persistent_state(
+        crate::PersistentState::new(objs, p.protocol_records("owned-reads").unwrap()),
         cfg,
         Arc::new(Allow),
     )
@@ -121,11 +120,13 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
     );
 
     // Canceled worker future keeps permit until blocking work exits; queued work cannot start after quiesce.
-    let mut dcfg = crate::Config::new(ds, dir.path().join("spool-drain"));
+    let mut dcfg = crate::Config::stateless(ds);
     dcfg.storage_workers = 1;
-    let drain = Gateway::new(
-        p.tenant_protocol_objects("drain-test").unwrap(),
-        p.protocol_records("drain-test").unwrap(),
+    let drain = Gateway::with_persistent_state(
+        crate::PersistentState::new(
+            p.tenant_protocol_objects("drain-test").unwrap(),
+            p.protocol_records("drain-test").unwrap(),
+        ),
         dcfg,
         Arc::new(Allow),
     )

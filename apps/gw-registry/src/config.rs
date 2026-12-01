@@ -15,7 +15,7 @@ use transport::{
         GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
         GatewayRuntimeLimits, load_gateway_config_from_env, read_gateway_config_file,
     },
-    loopback_addr, resolve_relative_path,
+    loopback_addr,
 };
 
 const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
@@ -34,9 +34,6 @@ pub const REGISTRY_SYSTEM_DATASET: DatasetId = DatasetId(u64::MAX);
 
 const fn default_bind() -> SocketAddr {
     loopback_addr(5000)
-}
-fn default_work_dir() -> PathBuf {
-    std::env::temp_dir().join("gamja-gw-registry-spool")
 }
 fn default_public_origin() -> String {
     "https://registry.gamja.local".to_owned()
@@ -120,8 +117,11 @@ pub struct RegistryGatewayConfig {
     pub metrics_bind: Option<SocketAddr>,
     #[serde(default = "default_public_origin")]
     pub public_origin: String,
-    #[serde(default = "default_work_dir")]
-    pub work_directory: PathBuf,
+    /// Legacy optional config field accepted for backwards compatibility with existing TOML
+    /// manifests; ignored at runtime because upload staging is fully stateless via
+    /// `registry::PersistentState`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_directory: Option<PathBuf>,
     #[serde(default)]
     pub allow_insecure_loopback: bool,
     #[serde(default)]
@@ -180,7 +180,7 @@ impl Default for RegistryGatewayConfig {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
             public_origin: default_public_origin(),
-            work_directory: default_work_dir(),
+            work_directory: None,
             allow_insecure_loopback: false,
             trusted_proxy_ips: Vec::new(),
             trusted_proxy_cidrs: Vec::new(),
@@ -248,7 +248,7 @@ impl RegistryGatewayConfig {
             |text| {
                 toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
             },
-            |base, cfg| resolve_relative_path(base, &mut cfg.work_directory),
+            |_base, _cfg| {},
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
         )
@@ -272,7 +272,9 @@ impl RegistryGatewayConfig {
             &mut self.trusted_proxy_ips,
             &mut self.trusted_proxy_cidrs,
         )?;
-        env.set_path("GAMJA_REGISTRY_WORK_DIR", &mut self.work_directory);
+        if let Some(v) = env.get("GAMJA_REGISTRY_WORK_DIR") {
+            self.work_directory = Some(PathBuf::from(v));
+        }
         if let Some(v) = env.get("GAMJA_REGISTRY_ROLES_JSON") {
             self.roles = serde_json::from_str(&v)
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_REGISTRY_ROLES_JSON"))?;
@@ -323,7 +325,7 @@ impl RegistryGatewayConfig {
     }
 
     pub fn build_registry_config(&self) -> registry::Config {
-        let mut cfg = registry::Config::new(REGISTRY_SYSTEM_DATASET, self.work_directory.clone());
+        let mut cfg = registry::Config::stateless(REGISTRY_SYSTEM_DATASET);
         cfg.public_origin = Some(self.public_origin.clone());
         cfg.max_connections = self.max_connections;
         cfg.max_active_requests = self.max_active_requests;
@@ -405,7 +407,15 @@ mod tests {
     fn io_worker_threads_is_backward_compatible_and_validated() {
         let legacy: RegistryGatewayConfig = toml::from_str("").unwrap();
         assert!(legacy.io_worker_threads.is_none());
+        assert!(legacy.work_directory.is_none());
         legacy.validate().unwrap();
+        let with_legacy_dir: RegistryGatewayConfig =
+            toml::from_str("work_directory = \"/var/spool/gamja/registry\"\n").unwrap();
+        assert_eq!(
+            with_legacy_dir.work_directory,
+            Some(PathBuf::from("/var/spool/gamja/registry"))
+        );
+        with_legacy_dir.validate().unwrap();
         assert!(
             serde_json::from_str::<RegistryGatewayConfig>("{}")
                 .unwrap()

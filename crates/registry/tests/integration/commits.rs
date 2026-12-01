@@ -80,7 +80,7 @@ impl StateStore for LostReplies {
 #[tokio::test]
 async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_retry_commits() {
     let dir = tempfile::tempdir().unwrap();
-    let (img, spool) = (dir.path().join("pool.img"), dir.path().join("spool"));
+    let img = dir.path().join("pool.img");
     let body = b"first durable layer";
     let (d1, d2) = (digest(body), digest(b"second durable layer"));
     let fault_body = vec![7u8; 65536];
@@ -110,7 +110,7 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
             }
             Ok(false)
         }));
-        let srv = Running::with_stores(Arc::new(h), recs.clone(), &spool, |_| {}).await;
+        let srv = Running::with_stores(Arc::new(h), recs.clone(), |_| {}).await;
         let first = srv.begin("shared").await;
         first_target = param(&first, "digest", &d1);
         let (addr, pt) = (srv.address, first_target.clone());
@@ -152,8 +152,7 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
             remaining: AtomicUsize::new(3),
         });
         let fobj = p.tenant_protocol_objects("fault-blobs").unwrap();
-        let fsrv =
-            Running::with_stores(fobj, frec.clone(), &dir.path().join("fault-spool"), |_| {}).await;
+        let fsrv = Running::with_stores(fobj, frec.clone(), |_| {}).await;
         let tgt = param(&fsrv.begin("faults").await, "digest", &digest(&fault_body));
         assert_eq!(fsrv.put(&tgt, &fault_body).await.status, 201);
         assert_eq!(frec.remaining.load(Ordering::Acquire), 0);
@@ -184,7 +183,7 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
     fobj.get_range(&obj, 0, obj.size, &mut got).unwrap();
     assert_eq!(got, fault_body);
 
-    let srv = Running::start(&p, &spool).await;
+    let srv = Running::start(&p).await;
     let recs = p.protocol_records("registry-state").unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !recs.list("gc/", None, 128).unwrap().keys.is_empty() {

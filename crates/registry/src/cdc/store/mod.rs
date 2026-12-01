@@ -18,7 +18,7 @@ mod tests {
         schema::{blob_meta_key, chunk_use_key, overflow_manifest_key},
         *,
     };
-    use crate::{Config, Gateway, manifest, storage, wire};
+    use crate::{Config, Gateway, PersistentState, manifest, storage, wire};
     use model::{DatasetId, ObjectCondition};
     use sha2::{Digest, Sha256};
     use std::{
@@ -51,8 +51,13 @@ mod tests {
         let ds = DatasetId(7);
         let objs = p.tenant_protocol_objects("cdc-unit").unwrap();
         let recs = p.protocol_records("cdc-unit").unwrap();
-        let cfg = Config::new(ds, dir.path().join("spool"));
-        let gw = Gateway::new(objs.clone(), recs, cfg, Arc::new(Allow)).unwrap();
+        let cfg = Config::stateless(ds);
+        let gw = Gateway::with_persistent_state(
+            PersistentState::new(objs.clone(), recs),
+            cfg,
+            Arc::new(Allow),
+        )
+        .unwrap();
 
         // 1. Concurrent 120-chunk mount_blob without deadlock.
         let chunks: Vec<_> = (0u32..128)
