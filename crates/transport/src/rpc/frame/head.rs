@@ -287,9 +287,10 @@ fn encode_request_head_iter<'a>(
     header_count: usize,
     headers: impl Iterator<Item = (&'a str, &'a [u8])>,
 ) -> Result<Bytes> {
+    let path_len = model::binary::checked_u16_len(path.len(), "RPC request path")?;
     let mut out = BytesMut::with_capacity(68 + path.len());
     out.put_u32(0);
-    out.put_u16(path.len() as u16);
+    out.put_u16(path_len);
     out.extend_from_slice(path.as_bytes());
     match declared_len {
         Some(len) => {
@@ -303,15 +304,21 @@ fn encode_request_head_iter<'a>(
         if name.is_empty() || name.len() > 256 || val.len() > limits::HEADER_BYTES {
             return Err(Error::InvalidArgument("RPC header exceeds bounds"));
         }
-        out.put_u16(name.len() as u16);
+        out.put_u16(model::binary::checked_u16_len(
+            name.len(),
+            "RPC request header name",
+        )?);
         out.extend_from_slice(name.as_bytes());
-        out.put_u16(val.len() as u16);
+        out.put_u16(model::binary::checked_u16_len(
+            val.len(),
+            "RPC request header value",
+        )?);
         out.extend_from_slice(val);
         if out.len() - 4 > limits::HEADER_BYTES {
             return Err(Error::InvalidArgument("RPC request head exceeds limit"));
         }
     }
-    let body_len = (out.len() - 4) as u32;
+    let body_len = model::binary::checked_u32_len(out.len() - 4, "RPC request head body")?;
     out[..4].copy_from_slice(&body_len.to_be_bytes());
     Ok(out.freeze())
 }
@@ -331,15 +338,21 @@ fn encode_response_head_iter<'a>(
                 "RPC response header exceeds bounds".into(),
             ));
         }
-        out.put_u16(name.len() as u16);
+        out.put_u16(model::binary::checked_u16_len(
+            name.len(),
+            "RPC response header name",
+        )?);
         out.extend_from_slice(name.as_bytes());
-        out.put_u16(val.len() as u16);
+        out.put_u16(model::binary::checked_u16_len(
+            val.len(),
+            "RPC response header value",
+        )?);
         out.extend_from_slice(val);
         if out.len() - 2 > limits::HEADER_BYTES {
             return Err(Error::Corruption("RPC response head exceeds limit".into()));
         }
     }
-    let body_len = (out.len() - 2) as u16;
+    let body_len = model::binary::checked_u16_len(out.len() - 2, "RPC response head body")?;
     out[..2].copy_from_slice(&body_len.to_be_bytes());
     Ok(out.freeze())
 }

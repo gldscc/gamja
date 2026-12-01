@@ -116,7 +116,10 @@ fn dispatch(
                     "catalog container list exceeds wire limit".into(),
                 ));
             }
-            enc.u32(list.len() as u32);
+            enc.u32(model::binary::checked_u32_len(
+                list.len(),
+                "catalog container count",
+            )?);
             for c in &list {
                 cat_wire::encode_container(&mut enc, c)?;
             }

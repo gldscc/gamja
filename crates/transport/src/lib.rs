@@ -11,6 +11,7 @@ mod control_tables;
 pub mod gateway;
 pub mod gateway_defaults;
 pub mod metrics;
+pub mod net;
 pub mod pki;
 pub mod replication;
 pub(crate) mod rpc;
@@ -59,6 +60,7 @@ pub use metrics::{
     TableRpcMetrics, TableTelemetryMetrics, probe_loopback, render_prometheus,
     start_metrics_server,
 };
+pub use net::{LowLatencyTcpStream, configure_low_latency_tcp};
 pub use pki::{
     CaAuthority, CaRootMaterial, DEFAULT_RENEW_BEFORE_SECS, GeneratedKeypair, JOIN_TOKEN_PREFIX,
     JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, PeerRole, ROOT_CA_TTL_SECS,

@@ -34,7 +34,8 @@ pub(crate) fn encode_state_key(out: &mut Vec<u8>, key: &str, allow_empty: bool) 
     if (!allow_empty && key.is_empty()) || key.len() > MAX_STATE_KEY_BYTES {
         return Err(Error::InvalidArgument("invalid state record key"));
     }
-    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    let key_len = model::binary::checked_u32_len(key.len(), "state record key")?;
+    out.extend_from_slice(&key_len.to_le_bytes());
     out.extend_from_slice(key.as_bytes());
     Ok(())
 }
@@ -136,8 +137,9 @@ pub(crate) fn encode_list_response(page: &StatePage) -> Result<Vec<u8>> {
             "state page exceeds contract limit".into(),
         ));
     }
+    let key_count = model::binary::checked_u32_len(page.keys.len(), "state page key count")?;
     let mut raw = Vec::with_capacity(128);
-    raw.extend_from_slice(&(page.keys.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&key_count.to_le_bytes());
     for key in &page.keys {
         encode_state_key(&mut raw, key, true)?;
     }
@@ -154,7 +156,10 @@ pub(crate) fn encode_list_response(page: &StatePage) -> Result<Vec<u8>> {
             "state list response exceeds RPC message limit".into(),
         ));
     }
-    enc.u32(raw.len() as u32);
+    enc.u32(model::binary::checked_u32_len(
+        raw.len(),
+        "state list response",
+    )?);
     let mut out = enc.finish()?;
     out.extend_from_slice(&raw);
     if out.len() > MAX_MESSAGE {
@@ -194,7 +199,8 @@ pub(crate) fn encode_apply_request(changes: &[StateMutation]) -> Result<Vec<u8>>
     }
     let mut out = Vec::with_capacity(REQUEST_HEADER_BYTES + 64);
     out.extend_from_slice(&encode_request_header(CMD_APPLY));
-    out.extend_from_slice(&(changes.len() as u32).to_le_bytes());
+    let change_count = model::binary::checked_u32_len(changes.len(), "state mutation count")?;
+    out.extend_from_slice(&change_count.to_le_bytes());
     let mut value_bytes = 0usize;
     for change in changes {
         encode_state_key(&mut out, &change.key, false)?;
@@ -218,8 +224,9 @@ pub(crate) fn encode_apply_request(changes: &[StateMutation]) -> Result<Vec<u8>>
                 if value_bytes > 2 * 1024 * 1024 {
                     return Err(Error::InvalidArgument("atomic state batch exceeds 2 MiB"));
                 }
+                let val_len = model::binary::checked_u32_len(val.len(), "atomic state value")?;
                 out.push(1);
-                out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+                out.extend_from_slice(&val_len.to_le_bytes());
                 out.extend_from_slice(val);
             }
         }
@@ -281,7 +288,8 @@ pub(crate) fn encode_read_inline_request(keys: &[&str]) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(REQUEST_HEADER_BYTES + 4 + keys.len() * 32);
     out.extend_from_slice(&encode_request_header(CMD_READ_INLINE));
-    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    let key_count = model::binary::checked_u32_len(keys.len(), "state read_inline key count")?;
+    out.extend_from_slice(&key_count.to_le_bytes());
     for key in keys {
         encode_state_key(&mut out, key, false)?;
     }

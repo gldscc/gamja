@@ -217,8 +217,9 @@ impl<'a> FilesReadStreamWriter<'a> {
             return Err(error.into_model_error());
         }
         let json = serde_json::to_vec(&error).map_err(|e| Error::Backend(Box::new(e)))?;
+        let json_len = model::binary::checked_u32_len(json.len(), "files stream error JSON")?;
         self.inner.write_all(&[1u8])?;
-        self.inner.write_all(&(json.len() as u32).to_le_bytes())?;
+        self.inner.write_all(&json_len.to_le_bytes())?;
         self.inner.write_all(&json)?;
         Ok(())
     }

@@ -320,7 +320,8 @@ pub(crate) fn write_fetch_log_reply(reply: &FetchLogReply, output: &mut dyn Writ
     header[8..16].copy_from_slice(&reply.leader_commit.to_le_bytes());
     header[16..24].copy_from_slice(&reply.earliest_retained_order.to_le_bytes());
     header[24] = u8::from(reply.has_more);
-    header[25..29].copy_from_slice(&(reply.batches.len() as u32).to_le_bytes());
+    let batch_count = model::binary::checked_u32_len(reply.batches.len(), "fetch log batch count")?;
+    header[25..29].copy_from_slice(&batch_count.to_le_bytes());
     output.write_all(&header)?;
     for batch in &reply.batches {
         batch::write_batch_body(batch, output)?;

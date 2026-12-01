@@ -148,8 +148,9 @@ impl ObjectClient {
         if header.len() > wire::MAX_OBJECT_WRITE_HEADER {
             return Err(Error::InvalidArgument("oversized object RPC header"));
         }
+        let header_len = model::binary::checked_u32_len(header.len(), "object RPC header")?;
         let mut prefix = Vec::with_capacity(4 + header.len());
-        prefix.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        prefix.extend_from_slice(&header_len.to_le_bytes());
         prefix.extend_from_slice(&header);
         let (response, length, digest) = match input {
             UploadInput::Stream(reader) => {

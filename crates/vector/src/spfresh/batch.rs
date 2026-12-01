@@ -4,9 +4,11 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BinaryHeap},
     sync::Arc,
 };
+
+use model::{IntHashMap, IntHashSet, int_hash_map_with_capacity};
 
 use super::{
     CentroidDirectory, PostingListId, VectorRecordId,
@@ -59,8 +61,8 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
 {
     let dim = dir.config.dim;
-    let loaded_lists: RefCell<HashMap<PostingListId, Arc<PostingList>>> =
-        RefCell::new(HashMap::new());
+    let loaded_lists: RefCell<IntHashMap<PostingListId, Arc<PostingList>>> =
+        RefCell::new(IntHashMap::default());
     search_spfresh_batch_with_rerank(
         dir,
         queries,
@@ -92,7 +94,7 @@ struct QueryState {
     stats: CascadeStats,
     prepared: PreparedQuery,
     s1_upper_heap: BinaryHeap<OrderedF32>,
-    dedup_map: HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    dedup_map: IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
 }
 
 /// Executes a fused batch of SPFresh queries (`2..=32`+) using an external `rerank_fetch`.
@@ -157,7 +159,7 @@ where
     }
 
     let mut centroid_dists = Vec::new();
-    let mut seen_list_ids = HashSet::new();
+    let mut seen_list_ids = IntHashSet::default();
     let mut list_to_queries: BTreeMap<PostingListId, Vec<usize>> = BTreeMap::new();
     let mut q_states = Vec::with_capacity(m);
 
@@ -194,12 +196,12 @@ where
             stats: CascadeStats::default(),
             prepared,
             s1_upper_heap: BinaryHeap::new(),
-            dedup_map: HashMap::new(),
+            dedup_map: IntHashMap::default(),
         });
     }
 
-    let mut loaded_lists: HashMap<PostingListId, Arc<PostingList>> =
-        HashMap::with_capacity(list_to_queries.len());
+    let mut loaded_lists: IntHashMap<PostingListId, Arc<PostingList>> =
+        int_hash_map_with_capacity(list_to_queries.len());
     let mut query_residual = Vec::with_capacity(dim);
     let mut s1_candidates = Vec::new();
     let mut block_masks_batch: Vec<Vec<u32>> = Vec::new();

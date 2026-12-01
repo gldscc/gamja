@@ -4,7 +4,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
@@ -80,7 +80,7 @@ struct QueueState {
     in_flight: bool,
     next_ticket: u64,
     waiting: VecDeque<PendingRequest>,
-    completed: HashMap<u64, BatchItemResult>,
+    completed: model::IntHashMap<u64, BatchItemResult>,
     stats: MicroBatchStats,
 }
 
@@ -119,7 +119,7 @@ impl Default for MicroBatchFusion {
                 in_flight: false,
                 next_ticket: 0,
                 waiting: VecDeque::new(),
-                completed: HashMap::new(),
+                completed: model::IntHashMap::default(),
                 stats: MicroBatchStats::default(),
             }),
             cv: Condvar::new(),
@@ -161,8 +161,8 @@ impl MicroBatchFusion {
         L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     {
         let dim = dir.config.dim;
-        let loaded_lists: RefCell<HashMap<PostingListId, Arc<PostingList>>> =
-            RefCell::new(HashMap::new());
+        let loaded_lists: RefCell<model::IntHashMap<PostingListId, Arc<PostingList>>> =
+            RefCell::new(model::IntHashMap::default());
         self.search_with_rerank(
             SpfreshSearchCtx {
                 dir,

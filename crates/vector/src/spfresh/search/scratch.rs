@@ -2,10 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::{BinaryHeap, HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::BinaryHeap, sync::Arc};
+
+use model::{IntHashMap, IntHashSet};
 
 use super::super::{
     PostingListId, VectorRecordId,
@@ -44,7 +43,7 @@ pub struct SearchHit {
 #[derive(Debug, Default)]
 pub struct SearchScratch {
     pub(crate) centroid_dists: Vec<(f32, PostingListId)>,
-    pub(crate) seen_list_ids: HashSet<PostingListId>,
+    pub(crate) seen_list_ids: IntHashSet<PostingListId>,
     pub(crate) prepared: PreparedQuery,
     pub(crate) temp_prepared: PreparedQuery,
     pub(crate) query_residual: Vec<f32>,
@@ -52,8 +51,8 @@ pub struct SearchScratch {
     pub(crate) s1_upper_heap: BinaryHeap<OrderedF32>,
     pub(crate) s1_candidates: Vec<(f32, usize)>,
     pub(crate) block_masks: Vec<u32>,
-    pub(crate) loaded_lists: HashMap<PostingListId, Arc<PostingList>>,
-    pub(crate) dedup_map: HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    pub(crate) loaded_lists: IntHashMap<PostingListId, Arc<PostingList>>,
+    pub(crate) dedup_map: IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
     pub(crate) approx_heap: BinaryHeap<ApproxCandidate>,
     pub(crate) shortlist: Vec<ShortlistEntry>,
     pub(crate) rerank_heap: BinaryHeap<RerankCandidate>,

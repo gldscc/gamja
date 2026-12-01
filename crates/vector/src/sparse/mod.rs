@@ -7,7 +7,9 @@ pub mod codec;
 pub mod tokenizer;
 pub mod wand;
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
+
+use model::{IntHashMap, int_hash_map_with_capacity};
 
 pub use bm25::{BLOCK_SIZE, Bm25Params, PostingBlock, PostingList, bm25_idf, bm25_tf};
 pub use codec::{
@@ -68,8 +70,8 @@ pub fn rrf_fuse_detailed(
         return Vec::new();
     }
     let k_f64 = k as f64;
-    let mut map: HashMap<u64, (f64, Option<u32>, Option<u32>)> =
-        HashMap::with_capacity(dense.len() + sparse.len());
+    let mut map: IntHashMap<u64, (f64, Option<u32>, Option<u32>)> =
+        int_hash_map_with_capacity(dense.len() + sparse.len());
 
     for (idx, &(id, _)) in dense.iter().enumerate() {
         let rank = (idx as u32).saturating_add(1);
@@ -136,8 +138,8 @@ pub fn weighted_linear_fuse_with_norm(
     let dense_norm = normalize_list(dense, dense_is_distance, norm);
     let sparse_norm = normalize_list(sparse, false, norm);
 
-    let mut map: HashMap<u64, (f64, Option<u32>, Option<u32>)> =
-        HashMap::with_capacity(dense_norm.len() + sparse_norm.len());
+    let mut map: IntHashMap<u64, (f64, Option<u32>, Option<u32>)> =
+        int_hash_map_with_capacity(dense_norm.len() + sparse_norm.len());
 
     for (id, rank, nscore) in dense_norm {
         let entry = map.entry(id).or_insert((0.0, None, None));
@@ -217,7 +219,7 @@ fn normalize_list(
 }
 
 fn sort_and_truncate_hits(
-    map: HashMap<u64, (f64, Option<u32>, Option<u32>)>,
+    map: IntHashMap<u64, (f64, Option<u32>, Option<u32>)>,
     top_k: usize,
 ) -> Vec<HybridFuseHit> {
     let mut hits: Vec<HybridFuseHit> = map

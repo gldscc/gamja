@@ -91,6 +91,11 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
@@ -99,3 +104,7 @@ await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+large_futures = "warn"

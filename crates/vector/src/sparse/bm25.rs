@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use model::IntHashMap;
 
 use crate::{Error, Result};
 
@@ -115,7 +115,7 @@ impl PostingBlock {
     /// Recomputes `max_doc_id`, `max_tf`, `min_doc_len`, and `block_max_score` over this block.
     pub(crate) fn refresh_metadata(
         &mut self,
-        doc_lens: &HashMap<u64, u32>,
+        doc_lens: &IntHashMap<u64, u32>,
         avg_dl: f32,
         params: Bm25Params,
     ) {
@@ -183,7 +183,7 @@ impl PostingList {
         &mut self,
         doc_id: u64,
         weight: f32,
-        doc_lens: &HashMap<u64, u32>,
+        doc_lens: &IntHashMap<u64, u32>,
         avg_dl: f32,
         params: Bm25Params,
     ) {
@@ -250,7 +250,7 @@ impl PostingList {
     pub(crate) fn remove_doc(
         &mut self,
         doc_id: u64,
-        doc_lens: &HashMap<u64, u32>,
+        doc_lens: &IntHashMap<u64, u32>,
         avg_dl: f32,
         params: Bm25Params,
     ) -> bool {

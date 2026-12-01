@@ -235,7 +235,7 @@ async fn emit_response_pair<S: FrameEmit>(
             base_flags,
             opcode,
             stream_id,
-            head.len() as u32,
+            model::binary::checked_u32_len(head.len(), "RPC frame head")?,
             credit_gate.window_units(),
         )?;
         sink.emit(FrameParts::single(hdr, head)).await?;
@@ -304,7 +304,14 @@ pub(crate) async fn next_upload_first_frame(
         let hdr = FrameHeader::new(qos, flags, opcode, stream_id, total as u32, window)?;
         Ok((FrameParts::new(hdr, head_bytes, first_body), None, eof))
     } else {
-        let hdr = FrameHeader::new(qos, 0, opcode, stream_id, head_bytes.len() as u32, window)?;
+        let hdr = FrameHeader::new(
+            qos,
+            0,
+            opcode,
+            stream_id,
+            model::binary::checked_u32_len(head_bytes.len(), "RPC upload head")?,
+            window,
+        )?;
         Ok((FrameParts::single(hdr, head_bytes), Some(first_body), false))
     }
 }
@@ -337,7 +344,14 @@ pub(crate) async fn emit_inline_request<S: FrameEmit>(
         return sink.emit(FrameParts::new(hdr, head_bytes, body)).await;
     }
 
-    let first_hdr = FrameHeader::new(qos, 0, opcode, stream_id, head_bytes.len() as u32, window())?;
+    let first_hdr = FrameHeader::new(
+        qos,
+        0,
+        opcode,
+        stream_id,
+        model::binary::checked_u32_len(head_bytes.len(), "RPC inline head")?,
+        window(),
+    )?;
     sink.emit(FrameParts::single(first_hdr, head_bytes)).await?;
 
     let mut offset = 0usize;

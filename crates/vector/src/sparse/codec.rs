@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use model::{IntHashMap, int_hash_map_with_capacity};
 
 use model::binary::{ByteCursor, seal_blake3_frame_with, verify_blake3_frame};
 
@@ -256,7 +258,7 @@ pub fn decode_wand_index(bytes: &[u8]) -> Result<BlockMaxWandIndex> {
     let doc_count = cur.read_u32_le()? as usize;
     let term_count = cur.read_u32_le()? as usize;
 
-    let mut doc_lens = HashMap::with_capacity(doc_count.min(4096));
+    let mut doc_lens = int_hash_map_with_capacity(doc_count.min(4096));
     let mut sum_dl = 0u64;
     for _ in 0..doc_count {
         let doc_id = cur.read_u64_le()?;
@@ -275,7 +277,7 @@ pub fn decode_wand_index(bytes: &[u8]) -> Result<BlockMaxWandIndex> {
     }
 
     let mut lists = BTreeMap::new();
-    let mut doc_terms: HashMap<u64, Vec<u32>> = HashMap::with_capacity(doc_lens.len());
+    let mut doc_terms: IntHashMap<u64, Vec<u32>> = int_hash_map_with_capacity(doc_lens.len());
     for _ in 0..term_count {
         let term_id = cur.read_u32_le()?;
         let doc_freq = cur.read_u64_le()?;

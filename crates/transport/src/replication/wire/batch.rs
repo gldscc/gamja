@@ -12,13 +12,19 @@ use contracts::replication::{
     MAX_REPLICATED_ENTRY_MUTATION_BYTES, ReplicaGroupId, ReplicaId, ReplicatedBatch,
     ReplicatedEntry,
 };
-use model::{ChunkId, Error, Result, binary::ByteCursor};
+use model::{
+    ChunkId, Error, Result,
+    binary::{ByteCursor, checked_u16_len, checked_u32_len},
+};
 use std::{
     io::{self, Read, Write},
     sync::Arc,
 };
 
-pub(crate) fn encode_batch_body_header(batch: &ReplicatedBatch) -> [u8; BATCH_BODY_HEADER_BYTES] {
+pub(crate) fn encode_batch_body_header(
+    batch: &ReplicatedBatch,
+) -> Result<[u8; BATCH_BODY_HEADER_BYTES]> {
+    let entry_count = checked_u16_len(batch.entries.len(), "replicated batch entry count")?;
     let mut buf = [0u8; BATCH_BODY_HEADER_BYTES];
     buf[..16].copy_from_slice(&batch.group.0);
     buf[16..24].copy_from_slice(&batch.term.0.to_le_bytes());
@@ -26,18 +32,19 @@ pub(crate) fn encode_batch_body_header(batch: &ReplicatedBatch) -> [u8; BATCH_BO
     buf[40..48].copy_from_slice(&batch.prev_order.to_le_bytes());
     buf[48..56].copy_from_slice(&batch.prev_term.0.to_le_bytes());
     buf[56..64].copy_from_slice(&batch.leader_commit.to_le_bytes());
-    buf[64..66].copy_from_slice(&(batch.entries.len() as u16).to_le_bytes());
-    buf
+    buf[64..66].copy_from_slice(&entry_count.to_le_bytes());
+    Ok(buf)
 }
 
-fn encode_entry_meta_header(entry: &ReplicatedEntry) -> [u8; ENTRY_META_HEADER_BYTES] {
+fn encode_entry_meta_header(entry: &ReplicatedEntry) -> Result<[u8; ENTRY_META_HEADER_BYTES]> {
+    let mutation_len = checked_u32_len(entry.mutation.len(), "replicated entry mutation length")?;
     let mut buf = [0u8; ENTRY_META_HEADER_BYTES];
     buf[..8].copy_from_slice(&entry.order.to_le_bytes());
     buf[8..16].copy_from_slice(&entry.epoch.to_le_bytes());
     buf[16..32].copy_from_slice(&entry.origin_incarnation);
     buf[32..40].copy_from_slice(&entry.origin_sequence.to_le_bytes());
-    buf[40..44].copy_from_slice(&(entry.mutation.len() as u32).to_le_bytes());
-    buf
+    buf[40..44].copy_from_slice(&mutation_len.to_le_bytes());
+    Ok(buf)
 }
 
 fn encode_entry_payload_header(entry: &ReplicatedEntry) -> [u8; ENTRY_PAYLOAD_HEADER_BYTES] {
@@ -63,9 +70,9 @@ pub(crate) fn batch_body_wire_len(batch: &ReplicatedBatch) -> Result<u64> {
 }
 
 pub(crate) fn write_batch_body(batch: &ReplicatedBatch, output: &mut dyn Write) -> Result<()> {
-    output.write_all(&encode_batch_body_header(batch))?;
+    output.write_all(&encode_batch_body_header(batch)?)?;
     for entry in &batch.entries {
-        output.write_all(&encode_entry_meta_header(entry))?;
+        output.write_all(&encode_entry_meta_header(entry)?)?;
         output.write_all(&entry.mutation)?;
         output.write_all(&encode_entry_payload_header(entry))?;
         output.write_all(&entry.payload)?;
@@ -101,7 +108,7 @@ impl<'a> BatchRequestReader<'a> {
             .map_err(|_| Error::InvalidArgument("replicated batch exceeds address space"))?;
         let mut prefix = [0u8; REPLICATE_PREFIX_BYTES];
         prefix[..REQUEST_HEADER_BYTES].copy_from_slice(&encode_request_header(CMD_REPLICATE_BATCH));
-        prefix[REQUEST_HEADER_BYTES..].copy_from_slice(&encode_batch_body_header(batch));
+        prefix[REQUEST_HEADER_BYTES..].copy_from_slice(&encode_batch_body_header(batch)?);
         Ok((
             Self {
                 batch,
@@ -126,14 +133,15 @@ impl<'a> BatchRequestReader<'a> {
         }
     }
 
-    fn advance_stage(&mut self) {
+    fn advance_stage(&mut self) -> io::Result<()> {
         self.offset = 0;
         self.stage = match self.stage {
             BatchReadStage::Prefix => {
                 if self.batch.entries.is_empty() {
                     BatchReadStage::Done
                 } else {
-                    self.scratch_meta = encode_entry_meta_header(&self.batch.entries[0]);
+                    self.scratch_meta = encode_entry_meta_header(&self.batch.entries[0])
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
                     BatchReadStage::EntryMeta(0)
                 }
             }
@@ -146,7 +154,8 @@ impl<'a> BatchRequestReader<'a> {
             BatchReadStage::EntryPayload(i) => {
                 let next = i + 1;
                 if next < self.batch.entries.len() {
-                    self.scratch_meta = encode_entry_meta_header(&self.batch.entries[next]);
+                    self.scratch_meta = encode_entry_meta_header(&self.batch.entries[next])
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
                     BatchReadStage::EntryMeta(next)
                 } else {
                     BatchReadStage::Done
@@ -154,6 +163,7 @@ impl<'a> BatchRequestReader<'a> {
             }
             BatchReadStage::Done => BatchReadStage::Done,
         };
+        Ok(())
     }
 }
 
@@ -169,7 +179,7 @@ impl Read for BatchRequestReader<'_> {
                 if matches!(self.stage, BatchReadStage::Done) {
                     break;
                 }
-                self.advance_stage();
+                self.advance_stage()?;
                 continue;
             }
             let n = slice.len().min(buf.len() - written);
@@ -177,7 +187,7 @@ impl Read for BatchRequestReader<'_> {
             self.offset += n;
             written += n;
             if self.current_slice().is_empty() {
-                self.advance_stage();
+                self.advance_stage()?;
             }
         }
         Ok(written)
@@ -294,4 +304,33 @@ pub(crate) fn read_batch_body(
     };
     batch.validate()?;
     Ok(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_batch_body_header_fails_closed_when_entry_count_exceeds_u16() {
+        let entry = ReplicatedEntry {
+            order: 1,
+            epoch: 1,
+            origin_incarnation: [1u8; 16],
+            origin_sequence: 1,
+            mutation: Vec::new(),
+            payload: Bytes::new(),
+            payload_hash: ChunkId::from_bytes(b""),
+        };
+        let batch = ReplicatedBatch {
+            group: ReplicaGroupId([1u8; 16]),
+            term: AuthorityTerm(1),
+            leader: ReplicaId([2u8; 16]),
+            prev_order: 0,
+            prev_term: AuthorityTerm(0),
+            leader_commit: 0,
+            entries: vec![entry; usize::from(u16::MAX) + 1],
+        };
+        let err = encode_batch_body_header(&batch).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
 }
