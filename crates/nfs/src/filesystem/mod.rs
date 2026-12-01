@@ -1,4 +1,5 @@
 //! Persistent inode contract. Names are directory entries, never file handles.
+pub mod ports;
 pub mod routing;
 
 use crate::wire::Result;
@@ -97,6 +98,13 @@ pub struct ReadPreparation {
     pub body: Option<Box<dyn contracts::shard::ReadBody>>,
 }
 
+/// Full persistent inode filesystem contract served by the NFSv4 server.
+///
+/// For narrow capability bounds (Interface Segregation), prefer the segregated sub-traits in
+/// [`ports`]: [`ports::NfsDirectoryRead`], [`ports::NfsDirectoryMut`], [`ports::NfsMetadata`],
+/// [`ports::NfsFileIo`], and [`ports::NfsBatchWrite`] (composed as [`ports::NfsFilesystem`]).
+/// Every `FileSystem` automatically implements all five sub-traits, and segregated
+/// implementations can bridge back to `FileSystem` via [`ports::ComposedFileSystem`].
 pub trait FileSystem: Send + Sync + 'static {
     fn export_id(&self) -> [u8; 16];
     fn fsid(&self, _inode: u64) -> Result<[u8; 16]> {

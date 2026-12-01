@@ -4,9 +4,13 @@
 
 pub mod backend;
 mod hooks;
+pub mod ports;
 mod telemetry;
 
-pub use backend::{ControllerOpsBackend, InMemoryOpsBackend, OpsBackend};
+pub use backend::{ControllerOpsBackend, InMemoryOpsBackend};
+pub use ports::{
+    OpsBackend, OpsEventsBackend, OpsFuture, OpsHooksBackend, OpsPolicyBackend, OpsTelemetryBackend,
+};
 
 use crate::provider::ClusterProvider;
 use ::hooks::{HookDispatcherConfig, HookEngine};

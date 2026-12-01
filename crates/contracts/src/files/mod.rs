@@ -6,6 +6,7 @@
 
 mod delegate;
 mod error;
+pub mod ports;
 mod types;
 
 pub use crate::FileProperty;
@@ -22,6 +23,10 @@ use std::{
 };
 
 /// POSIX namespace, directory traversal, attribute, and handle-lifecycle sub-port.
+///
+/// For finer-grained ISP capability bounds, see [`ports::FilesNamespaceReadPort`],
+/// [`ports::FilesNamespaceWritePort`], and [`ports::FilesHandlePort`], all of which are
+/// automatically implemented for every `FilesMetaPort`.
 pub trait FilesMetaPort: Send + Sync {
     fn export_info(&self) -> FilesResult<FilesExportInfo>;
     fn getattr(&self, inode: u64) -> FilesResult<FileAttributes>;
@@ -75,6 +80,9 @@ pub trait FilesMetaPort: Send + Sync {
 }
 
 /// Byte-stream, range, conditional replacement, commit, and batched write sub-port.
+///
+/// For finer-grained read/write ISP capability bounds, see [`ports::FilesReadIoPort`] and
+/// [`ports::FilesWriteIoPort`], both of which are automatically implemented for every `FilesIoPort`.
 pub trait FilesIoPort: Send + Sync {
     fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()>;
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize>;
@@ -95,26 +103,12 @@ pub trait FilesIoPort: Send + Sync {
         length: u64,
         output: &mut dyn Write,
     ) -> FilesResult<u64> {
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut copied = 0u64;
-        while copied < length {
-            let want = (length - copied).min(buf.len() as u64) as usize;
-            let pos = offset
-                .checked_add(copied)
-                .ok_or_else(|| FilesError::invalid("read stream offset overflow"))?;
-            let read = match version {
-                Some((generation, change)) => {
-                    self.read_version(inode, generation, change, pos, &mut buf[..want])?
-                }
-                None => self.read(inode, pos, &mut buf[..want])?,
-            };
-            if read == 0 {
-                break;
+        ports::stream_read_chunks(offset, length, output, |pos, chunk| match version {
+            Some((generation, change)) => {
+                Self::read_version(self, inode, generation, change, pos, chunk)
             }
-            output.write_all(&buf[..read])?;
-            copied += read as u64;
-        }
-        Ok(copied)
+            None => Self::read(self, inode, pos, chunk),
+        })
     }
     /// FILE_SYNC4 semantics: data and metadata are durable on success.
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize>;
@@ -143,16 +137,8 @@ pub trait FilesIoPort: Send + Sync {
         &self,
         ops: &[WriteSlice<'_>],
     ) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        let owned: Vec<WriteOp> = ops
-            .iter()
-            .map(|op| WriteOp {
-                inode: op.inode,
-                offset: op.offset,
-                data: op.data.to_vec(),
-                precondition: op.precondition.cloned(),
-            })
-            .collect();
-        self.write_group(&owned)
+        let owned = ports::write_slices_to_owned(ops);
+        Self::write_group(self, &owned)
     }
 }
 

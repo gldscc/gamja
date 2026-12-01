@@ -1,6 +1,20 @@
-//! Declarative delegation macros for [`crate::files::FilesMetaPort`],
-//! [`crate::files::FilesIoPort`], [`crate::files::FilesPropertyPort`], and
-//! [`crate::files::FilesTreePort`] (collectively [`crate::files::FilesPort`]).
+//! Declarative delegation macros for [`crate::files::FilesPort`] and its segregated sub-ports.
+//!
+//! Coarse sub-port macros (fully backward-compatible):
+//! - [`crate::delegate_files_meta_port!`] (also accepts capability groups `namespace_read`,
+//!   `namespace_write`, `handle`, or `all`)
+//! - [`crate::delegate_files_io_port!`] (also accepts capability groups `read_io`, `write_io`,
+//!   or `all`)
+//! - [`crate::delegate_files_property_port!`]
+//! - [`crate::delegate_files_tree_port!`]
+//!
+//! Fine-grained Level-2 ISP sub-port macros (sharing the exact same method emitters without
+//! duplicating signatures):
+//! - [`crate::delegate_files_namespace_read_port!`]
+//! - [`crate::delegate_files_namespace_write_port!`]
+//! - [`crate::delegate_files_handle_port!`]
+//! - [`crate::delegate_files_read_io_port!`]
+//! - [`crate::delegate_files_write_io_port!`]
 
 /// Generates [`crate::files::FilesMetaPort`] delegation methods inside an `impl FilesMetaPort` block.
 ///
@@ -12,68 +26,81 @@
 ///    `delegate_files_meta_port!(self => try self.current(); all)`
 /// 3. **Direct delegation**:
 ///    `delegate_files_meta_port!(self => **self; all)`
+///
+/// Method lists may also include capability-group shorthands: `namespace_read`,
+/// `namespace_write`, `handle`, or `all`.
 #[macro_export]
 macro_rules! delegate_files_meta_port {
     ($this:ident => guard $guard:expr => $inner:expr; $($method:ident),+ $(,)?) => {
-        $($crate::delegate_files_meta_port!(@emit $this, target, {
+        $($crate::delegate_files_meta_port!(@emit [files::FilesMetaPort], $this, target, {
             let _ = ($guard)?;
             let target = &($inner);
         }, $method);)+
     };
     ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
-        $($crate::delegate_files_meta_port!(@emit $this, target, {
-            let target = ($target)?;
+        $($crate::delegate_files_meta_port!(@emit [files::FilesMetaPort], $this, target, {
+            let target_owned = ($target)?;
+            let target = &target_owned;
         }, $method);)+
     };
     ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
-        $($crate::delegate_files_meta_port!(@emit $this, target, {
+        $($crate::delegate_files_meta_port!(@emit [files::FilesMetaPort], $this, target, {
             let target = &($inner);
         }, $method);)+
     };
 
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, all) => {
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, export_info);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, getattr);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, lookup);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, parent);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, readdir);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, readdir_names);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, create);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, remove);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, remove_checked);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, rename);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, rename_checked);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, setattr);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, readlink);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, link);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, open);
-        $crate::delegate_files_meta_port!(@emit $this, $target, { $($prep)* }, close);
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, all) => {
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, namespace_read);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, namespace_write);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, handle);
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, export_info) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, namespace_read) => {
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, export_info);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, getattr);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, lookup);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, parent);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, readdir);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, readdir_names);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, readlink);
+    };
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, namespace_write) => {
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, create);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, remove);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, remove_checked);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, rename);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, rename_checked);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, setattr);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, link);
+    };
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, handle) => {
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, open);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, close);
+    };
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, export_info) => {
         fn export_info(&$this) -> $crate::files::FilesResult<$crate::files::FilesExportInfo> {
             $($prep)*
-            $target.export_info()
+            $crate::$($seg)::+::export_info($target)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, getattr) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, getattr) => {
         fn getattr(&$this, inode: u64) -> $crate::files::FilesResult<$crate::files::FileAttributes> {
             $($prep)*
-            $target.getattr(inode)
+            $crate::$($seg)::+::getattr($target, inode)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, lookup) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, lookup) => {
         fn lookup(&$this, directory: u64, name: &str) -> $crate::files::FilesResult<u64> {
             $($prep)*
-            $target.lookup(directory, name)
+            $crate::$($seg)::+::lookup($target, directory, name)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, parent) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, parent) => {
         fn parent(&$this, inode: u64) -> $crate::files::FilesResult<u64> {
             $($prep)*
-            $target.parent(inode)
+            $crate::$($seg)::+::parent($target, inode)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, readdir) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, readdir) => {
         fn readdir(
             &$this,
             directory: u64,
@@ -81,10 +108,10 @@ macro_rules! delegate_files_meta_port {
             limit: usize,
         ) -> $crate::files::FilesResult<$crate::files::DirPage> {
             $($prep)*
-            $target.readdir(directory, after_cookie, limit)
+            $crate::$($seg)::+::readdir($target, directory, after_cookie, limit)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, readdir_names) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, readdir_names) => {
         fn readdir_names(
             &$this,
             directory: u64,
@@ -92,10 +119,10 @@ macro_rules! delegate_files_meta_port {
             limit: usize,
         ) -> $crate::files::FilesResult<$crate::files::DirPage> {
             $($prep)*
-            $target.readdir_names(directory, after_name, limit)
+            $crate::$($seg)::+::readdir_names($target, directory, after_name, limit)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, create) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, create) => {
         fn create(
             &$this,
             directory: u64,
@@ -105,16 +132,16 @@ macro_rules! delegate_files_meta_port {
             exclusive_verifier: ::core::option::Option<[u8; 8]>,
         ) -> $crate::files::FilesResult<u64> {
             $($prep)*
-            $target.create(directory, name, kind, attributes, exclusive_verifier)
+            $crate::$($seg)::+::create($target, directory, name, kind, attributes, exclusive_verifier)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, remove) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, remove) => {
         fn remove(&$this, directory: u64, name: &str) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.remove(directory, name)
+            $crate::$($seg)::+::remove($target, directory, name)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, remove_checked) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, remove_checked) => {
         fn remove_checked(
             &$this,
             directory: u64,
@@ -122,10 +149,10 @@ macro_rules! delegate_files_meta_port {
             condition: $crate::files::EntryCondition,
         ) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.remove_checked(directory, name, condition)
+            $crate::$($seg)::+::remove_checked($target, directory, name, condition)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, rename) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, rename) => {
         fn rename(
             &$this,
             source_directory: u64,
@@ -134,10 +161,10 @@ macro_rules! delegate_files_meta_port {
             target: &str,
         ) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.rename(source_directory, source, target_directory, target)
+            $crate::$($seg)::+::rename($target, source_directory, source, target_directory, target)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, rename_checked) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, rename_checked) => {
         fn rename_checked(
             &$this,
             source_directory: u64,
@@ -148,7 +175,8 @@ macro_rules! delegate_files_meta_port {
             target_condition: $crate::files::EntryCondition,
         ) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.rename_checked(
+            $crate::$($seg)::+::rename_checked(
+                $target,
                 source_directory,
                 source,
                 target_directory,
@@ -158,50 +186,207 @@ macro_rules! delegate_files_meta_port {
             )
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, setattr) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, setattr) => {
         fn setattr(
             &$this,
             inode: u64,
             attributes: &$crate::files::FileSetAttributes,
         ) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.setattr(inode, attributes)
+            $crate::$($seg)::+::setattr($target, inode, attributes)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, readlink) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, readlink) => {
         fn readlink(&$this, inode: u64) -> $crate::files::FilesResult<::std::string::String> {
             $($prep)*
-            $target.readlink(inode)
+            $crate::$($seg)::+::readlink($target, inode)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, link) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, link) => {
         fn link(&$this, inode: u64, directory: u64, name: &str) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.link(inode, directory, name)
+            $crate::$($seg)::+::link($target, inode, directory, name)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, open) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, open) => {
         fn open(&$this, inode: u64) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.open(inode)
+            $crate::$($seg)::+::open($target, inode)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, close) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, close) => {
         fn close(&$this, inode: u64) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.close(inode)
+            $crate::$($seg)::+::close($target, inode)
         }
+    };
+}
+
+/// Generates [`crate::files::ports::FilesNamespaceReadPort`] delegation methods by reusing
+/// [`crate::delegate_files_meta_port!`] emitters.
+#[macro_export]
+macro_rules! delegate_files_namespace_read_port {
+    ($this:ident => guard $guard:expr => $inner:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceReadPort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, namespace_read
+        );
+    };
+    ($this:ident => guard $guard:expr => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceReadPort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, $method
+        );)+
+    };
+    ($this:ident => try $target:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceReadPort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, namespace_read
+        );
+    };
+    ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceReadPort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, $method
+        );)+
+    };
+    ($this:ident => $inner:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceReadPort], $this, target, {
+                let target = &($inner);
+            }, namespace_read
+        );
+    };
+    ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceReadPort], $this, target, {
+                let target = &($inner);
+            }, $method
+        );)+
+    };
+}
+
+/// Generates [`crate::files::ports::FilesNamespaceWritePort`] delegation methods by reusing
+/// [`crate::delegate_files_meta_port!`] emitters.
+#[macro_export]
+macro_rules! delegate_files_namespace_write_port {
+    ($this:ident => guard $guard:expr => $inner:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceWritePort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, namespace_write
+        );
+    };
+    ($this:ident => guard $guard:expr => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceWritePort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, $method
+        );)+
+    };
+    ($this:ident => try $target:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceWritePort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, namespace_write
+        );
+    };
+    ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceWritePort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, $method
+        );)+
+    };
+    ($this:ident => $inner:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceWritePort], $this, target, {
+                let target = &($inner);
+            }, namespace_write
+        );
+    };
+    ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesNamespaceWritePort], $this, target, {
+                let target = &($inner);
+            }, $method
+        );)+
+    };
+}
+
+/// Generates [`crate::files::ports::FilesHandlePort`] delegation methods by reusing
+/// [`crate::delegate_files_meta_port!`] emitters.
+#[macro_export]
+macro_rules! delegate_files_handle_port {
+    ($this:ident => guard $guard:expr => $inner:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesHandlePort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, handle
+        );
+    };
+    ($this:ident => guard $guard:expr => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesHandlePort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, $method
+        );)+
+    };
+    ($this:ident => try $target:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesHandlePort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, handle
+        );
+    };
+    ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesHandlePort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, $method
+        );)+
+    };
+    ($this:ident => $inner:expr; all) => {
+        $crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesHandlePort], $this, target, {
+                let target = &($inner);
+            }, handle
+        );
+    };
+    ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_meta_port!(
+            @emit [files::ports::FilesHandlePort], $this, target, {
+                let target = &($inner);
+            }, $method
+        );)+
     };
 }
 
 /// Generates [`crate::files::FilesIoPort`] delegation methods inside an `impl FilesIoPort` block.
 ///
 /// For `write_group` and `write_group_slices`, `guard` and `try` forms automatically map
-/// `FilesError` into [`crate::files::WriteGroupError::Failed`].
+/// `FilesError` into [`crate::files::WriteGroupError::Failed`]. Method lists may also include
+/// capability-group shorthands: `read_io`, `write_io`, or `all`.
 #[macro_export]
 macro_rules! delegate_files_io_port {
     ($this:ident => guard $guard:expr => $inner:expr; $($method:ident),+ $(,)?) => {
-        $($crate::delegate_files_io_port!(@emit $this, target, {
+        $($crate::delegate_files_io_port!(@emit [files::FilesIoPort], $this, target, {
             let _ = ($guard)?;
             let target = &($inner);
         }, {
@@ -210,44 +395,53 @@ macro_rules! delegate_files_io_port {
         }, $method);)+
     };
     ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
-        $($crate::delegate_files_io_port!(@emit $this, target, {
-            let target = ($target)?;
+        $($crate::delegate_files_io_port!(@emit [files::FilesIoPort], $this, target, {
+            let target_owned = ($target)?;
+            let target = &target_owned;
         }, {
-            let target = ($target).map_err(|error| $crate::files::WriteGroupError::Failed { error })?;
+            let target_owned =
+                ($target).map_err(|error| $crate::files::WriteGroupError::Failed { error })?;
+            let target = &target_owned;
         }, $method);)+
     };
     ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
-        $($crate::delegate_files_io_port!(@emit $this, target, {
+        $($crate::delegate_files_io_port!(@emit [files::FilesIoPort], $this, target, {
             let target = &($inner);
         }, {
             let target = &($inner);
         }, $method);)+
     };
 
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, all) => {
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, commit);
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, read);
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, read_version);
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, read_stream);
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, write);
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, write_checked);
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, replace_file);
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, write_group);
-        $crate::delegate_files_io_port!(@emit $this, $target, { $($prep)* }, { $($wg_prep)* }, write_group_slices);
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, all) => {
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, read_io);
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, write_io);
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, commit) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, read_io) => {
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, read);
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, read_version);
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, read_stream);
+    };
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write_io) => {
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, commit);
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, write);
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, write_checked);
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, replace_file);
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, write_group);
+        $crate::delegate_files_io_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, { $($wg_prep)* }, write_group_slices);
+    };
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, commit) => {
         fn commit(&$this, inode: u64, offset: u64, count: u32) -> $crate::files::FilesResult<()> {
             $($prep)*
-            $target.commit(inode, offset, count)
+            $crate::$($seg)::+::commit($target, inode, offset, count)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, read) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, read) => {
         fn read(&$this, inode: u64, offset: u64, output: &mut [u8]) -> $crate::files::FilesResult<usize> {
             $($prep)*
-            $target.read(inode, offset, output)
+            $crate::$($seg)::+::read($target, inode, offset, output)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, read_version) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, read_version) => {
         fn read_version(
             &$this,
             inode: u64,
@@ -257,10 +451,10 @@ macro_rules! delegate_files_io_port {
             output: &mut [u8],
         ) -> $crate::files::FilesResult<usize> {
             $($prep)*
-            $target.read_version(inode, generation, change, offset, output)
+            $crate::$($seg)::+::read_version($target, inode, generation, change, offset, output)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, read_stream) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, read_stream) => {
         fn read_stream(
             &$this,
             inode: u64,
@@ -270,16 +464,16 @@ macro_rules! delegate_files_io_port {
             output: &mut dyn $crate::object_delegate::__private::Write,
         ) -> $crate::files::FilesResult<u64> {
             $($prep)*
-            $target.read_stream(inode, version, offset, length, output)
+            $crate::$($seg)::+::read_stream($target, inode, version, offset, length, output)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write) => {
         fn write(&$this, inode: u64, offset: u64, input: &[u8]) -> $crate::files::FilesResult<usize> {
             $($prep)*
-            $target.write(inode, offset, input)
+            $crate::$($seg)::+::write($target, inode, offset, input)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write_checked) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write_checked) => {
         fn write_checked(
             &$this,
             inode: u64,
@@ -289,10 +483,10 @@ macro_rules! delegate_files_io_port {
             input: &[u8],
         ) -> $crate::files::FilesResult<usize> {
             $($prep)*
-            $target.write_checked(inode, generation, change, offset, input)
+            $crate::$($seg)::+::write_checked($target, inode, generation, change, offset, input)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, replace_file) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, replace_file) => {
         fn replace_file(
             &$this,
             parent: u64,
@@ -303,26 +497,156 @@ macro_rules! delegate_files_io_port {
             input: &mut dyn $crate::object_delegate::__private::Read,
         ) -> $crate::files::FilesResult<$crate::files::FileAttributes> {
             $($prep)*
-            $target.replace_file(parent, name, condition, application_metadata, properties, input)
+            $crate::$($seg)::+::replace_file(
+                $target,
+                parent,
+                name,
+                condition,
+                application_metadata,
+                properties,
+                input,
+            )
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write_group) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write_group) => {
         fn write_group(
             &$this,
             ops: &[$crate::files::WriteOp],
         ) -> ::core::result::Result<::std::vec::Vec<usize>, $crate::files::WriteGroupError> {
             $($wg_prep)*
-            $target.write_group(ops)
+            $crate::$($seg)::+::write_group($target, ops)
         }
     };
-    (@emit $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write_group_slices) => {
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, { $($wg_prep:tt)* }, write_group_slices) => {
         fn write_group_slices(
             &$this,
             ops: &[$crate::files::WriteSlice<'_>],
         ) -> ::core::result::Result<::std::vec::Vec<usize>, $crate::files::WriteGroupError> {
             $($wg_prep)*
-            $target.write_group_slices(ops)
+            $crate::$($seg)::+::write_group_slices($target, ops)
         }
+    };
+}
+
+/// Generates [`crate::files::ports::FilesReadIoPort`] delegation methods by reusing
+/// [`crate::delegate_files_io_port!`] emitters.
+#[macro_export]
+macro_rules! delegate_files_read_io_port {
+    ($this:ident => guard $guard:expr => $inner:expr; all) => {
+        $crate::delegate_files_io_port!(
+            @emit [files::ports::FilesReadIoPort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, {}, read_io
+        );
+    };
+    ($this:ident => guard $guard:expr => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_io_port!(
+            @emit [files::ports::FilesReadIoPort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, {}, $method
+        );)+
+    };
+    ($this:ident => try $target:expr; all) => {
+        $crate::delegate_files_io_port!(
+            @emit [files::ports::FilesReadIoPort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, {}, read_io
+        );
+    };
+    ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_io_port!(
+            @emit [files::ports::FilesReadIoPort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, {}, $method
+        );)+
+    };
+    ($this:ident => $inner:expr; all) => {
+        $crate::delegate_files_io_port!(
+            @emit [files::ports::FilesReadIoPort], $this, target, {
+                let target = &($inner);
+            }, {}, read_io
+        );
+    };
+    ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_io_port!(
+            @emit [files::ports::FilesReadIoPort], $this, target, {
+                let target = &($inner);
+            }, {}, $method
+        );)+
+    };
+}
+
+/// Generates [`crate::files::ports::FilesWriteIoPort`] delegation methods by reusing
+/// [`crate::delegate_files_io_port!`] emitters.
+#[macro_export]
+macro_rules! delegate_files_write_io_port {
+    ($this:ident => guard $guard:expr => $inner:expr; all) => {
+        $crate::delegate_files_io_port!(
+            @emit [files::ports::FilesWriteIoPort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, {
+                let _ = ($guard).map_err(|error| $crate::files::WriteGroupError::Failed { error })?;
+                let target = &($inner);
+            }, write_io
+        );
+    };
+    ($this:ident => guard $guard:expr => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_io_port!(
+            @emit [files::ports::FilesWriteIoPort], $this, target, {
+                let _ = ($guard)?;
+                let target = &($inner);
+            }, {
+                let _ = ($guard).map_err(|error| $crate::files::WriteGroupError::Failed { error })?;
+                let target = &($inner);
+            }, $method
+        );)+
+    };
+    ($this:ident => try $target:expr; all) => {
+        $crate::delegate_files_io_port!(
+            @emit [files::ports::FilesWriteIoPort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, {
+                let target_owned =
+                    ($target).map_err(|error| $crate::files::WriteGroupError::Failed { error })?;
+                let target = &target_owned;
+            }, write_io
+        );
+    };
+    ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_io_port!(
+            @emit [files::ports::FilesWriteIoPort], $this, target, {
+                let target_owned = ($target)?;
+                let target = &target_owned;
+            }, {
+                let target_owned =
+                    ($target).map_err(|error| $crate::files::WriteGroupError::Failed { error })?;
+                let target = &target_owned;
+            }, $method
+        );)+
+    };
+    ($this:ident => $inner:expr; all) => {
+        $crate::delegate_files_io_port!(
+            @emit [files::ports::FilesWriteIoPort], $this, target, {
+                let target = &($inner);
+            }, {
+                let target = &($inner);
+            }, write_io
+        );
+    };
+    ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_files_io_port!(
+            @emit [files::ports::FilesWriteIoPort], $this, target, {
+                let target = &($inner);
+            }, {
+                let target = &($inner);
+            }, $method
+        );)+
     };
 }
 
@@ -337,7 +661,8 @@ macro_rules! delegate_files_property_port {
     };
     ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
         $($crate::delegate_files_property_port!(@emit $this, target, {
-            let target = ($target)?;
+            let target_owned = ($target)?;
+            let target = &target_owned;
         }, $method);)+
     };
     ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
@@ -354,7 +679,7 @@ macro_rules! delegate_files_property_port {
     (@emit $this:ident, $target:ident, { $($prep:tt)* }, properties_get) => {
         fn properties_get(&$this, inode: u64) -> $crate::files::FilesResult<::std::vec::Vec<$crate::FileProperty>> {
             $($prep)*
-            $target.properties_get(inode)
+            $crate::files::FilesPropertyPort::properties_get($target, inode)
         }
     };
     (@emit $this:ident, $target:ident, { $($prep:tt)* }, properties_patch) => {
@@ -366,7 +691,7 @@ macro_rules! delegate_files_property_port {
             changes: &[$crate::files::PropertyChange],
         ) -> $crate::files::FilesResult<$crate::files::FileAttributes> {
             $($prep)*
-            $target.properties_patch(parent, name, condition, changes)
+            $crate::files::FilesPropertyPort::properties_patch($target, parent, name, condition, changes)
         }
     };
     (@emit $this:ident, $target:ident, { $($prep:tt)* }, metadata_for_version) => {
@@ -377,7 +702,7 @@ macro_rules! delegate_files_property_port {
             change: u64,
         ) -> $crate::files::FilesResult<(::core::option::Option<[u8; 32]>, ::std::vec::Vec<u8>)> {
             $($prep)*
-            $target.metadata_for_version(inode, generation, change)
+            $crate::files::FilesPropertyPort::metadata_for_version($target, inode, generation, change)
         }
     };
 }
@@ -393,7 +718,8 @@ macro_rules! delegate_files_tree_port {
     };
     ($this:ident => try $target:expr; $($method:ident),+ $(,)?) => {
         $($crate::delegate_files_tree_port!(@emit $this, target, {
-            let target = ($target)?;
+            let target_owned = ($target)?;
+            let target = &target_owned;
         }, $method);)+
     };
     ($this:ident => $inner:expr; $($method:ident),+ $(,)?) => {
@@ -409,7 +735,7 @@ macro_rules! delegate_files_tree_port {
     (@emit $this:ident, $target:ident, { $($prep:tt)* }, tree_epoch) => {
         fn tree_epoch(&$this) -> $crate::files::FilesResult<u64> {
             $($prep)*
-            $target.tree_epoch()
+            $crate::files::FilesTreePort::tree_epoch($target)
         }
     };
     (@emit $this:ident, $target:ident, { $($prep:tt)* }, tree_edit) => {
@@ -419,7 +745,7 @@ macro_rules! delegate_files_tree_port {
             cancel: &$crate::object_delegate::__private::AtomicBool,
         ) -> $crate::files::FilesResult<$crate::files::FileAttributes> {
             $($prep)*
-            $target.tree_edit(request, cancel)
+            $crate::files::FilesTreePort::tree_edit($target, request, cancel)
         }
     };
 }
