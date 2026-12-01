@@ -5,15 +5,14 @@ import type {
   AutopilotDecideResponse,
   AutopilotPrescriptionsResponse,
   AutopilotStatus,
-  AutopilotTicketPayload,
   DecisionAiModeResponse,
   Tier2ApprovalMode,
 } from '../types';
-import { jsonPost, request, type RequestOptions } from './client';
+import { fetchJson, jsonPost, type RequestOptions } from './client';
 
 // Decision AI (Autopilot Proxy)
 export const getAutopilotStatus = (options?: RequestOptions) =>
-  request<AutopilotStatus>('/console/api/autopilot/status', options);
+  fetchJson<AutopilotStatus>('/console/api/autopilot/status', options);
 
 export const setDecisionAiMode = (
   mode: Tier2ApprovalMode,
@@ -22,7 +21,7 @@ export const setDecisionAiMode = (
 ) => jsonPost<DecisionAiModeResponse>('/console/api/autopilot/mode', { mode }, csrf, options);
 
 export const getAutopilotPrescriptions = (options?: RequestOptions) =>
-  request<AutopilotPrescriptionsResponse>('/console/api/autopilot/prescriptions', options);
+  fetchJson<AutopilotPrescriptionsResponse>('/console/api/autopilot/prescriptions', options);
 
 export const runAutopilotDecide = (
   payload: AutopilotDecideRequest,
@@ -53,12 +52,6 @@ export const askAutopilot = (
     { timeoutMs: 60_000, ...options },
   );
 };
-
-export const ingestAutopilotTicket = (
-  payload: AutopilotTicketPayload,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<unknown>('/console/api/autopilot/tickets', payload, csrf, options);
 
 export const approveAutopilotCard = (id: string, csrf: string, options?: RequestOptions) =>
   jsonPost<unknown>(

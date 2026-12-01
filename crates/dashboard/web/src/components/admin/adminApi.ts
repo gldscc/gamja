@@ -1,10 +1,11 @@
 import {
+  fetchJson,
   getAdminExternalAuth,
   getAuthStatus,
   getErasureStatus,
   getOpsPreflight,
   getSnapshot,
-  request,
+  jsonPost,
   rotateAdminScimToken,
   saveAdminExternalAuth,
   testAdminOidcDiscovery,
@@ -137,39 +138,25 @@ export async function loadNodeSnapshotSafe(): Promise<Snapshot | null> {
 }
 
 export async function loadQuotas(): Promise<TenantQuota[]> {
-  const res = await request<{ quotas: TenantQuota[] }>('/console/api/ops/quotas');
+  const res = await fetchJson<{ quotas: TenantQuota[] }>('/console/api/ops/quotas');
   return Array.isArray(res?.quotas) ? res.quotas : [];
 }
 
 export function saveQuota(quota: TenantQuota, csrfToken: string): Promise<TenantQuota> {
-  return request<TenantQuota>('/console/api/ops/quotas', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-CSRF-Token': csrfToken,
-    },
-    body: JSON.stringify(quota),
-  });
+  return jsonPost<TenantQuota>('/console/api/ops/quotas', quota, csrfToken);
 }
 
 export async function loadIlmPolicies(): Promise<IlmPolicy[]> {
-  const res = await request<{ policies: IlmPolicy[] }>('/console/api/ops/ilm');
+  const res = await fetchJson<{ policies: IlmPolicy[] }>('/console/api/ops/ilm');
   return Array.isArray(res?.policies) ? res.policies : [];
 }
 
 export function saveIlmPolicy(policy: IlmPolicy, csrfToken: string): Promise<IlmPolicy> {
-  return request<IlmPolicy>('/console/api/ops/ilm', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-CSRF-Token': csrfToken,
-    },
-    body: JSON.stringify(policy),
-  });
+  return jsonPost<IlmPolicy>('/console/api/ops/ilm', policy, csrfToken);
 }
 
 export async function loadBackupSchedules(): Promise<SnapshotSchedule[]> {
-  const res = await request<{ schedules: SnapshotSchedule[] }>('/console/api/ops/backups/schedules');
+  const res = await fetchJson<{ schedules: SnapshotSchedule[] }>('/console/api/ops/backups/schedules');
   return Array.isArray(res?.schedules) ? res.schedules : [];
 }
 
@@ -177,14 +164,7 @@ export function saveBackupSchedule(
   schedule: SnapshotSchedule,
   csrfToken: string,
 ): Promise<SnapshotSchedule> {
-  return request<SnapshotSchedule>('/console/api/ops/backups/schedules', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-CSRF-Token': csrfToken,
-    },
-    body: JSON.stringify(schedule),
-  });
+  return jsonPost<SnapshotSchedule>('/console/api/ops/backups/schedules', schedule, csrfToken);
 }
 
 export async function loadTopologyExtras(): Promise<{

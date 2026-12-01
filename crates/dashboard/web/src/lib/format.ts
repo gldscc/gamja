@@ -68,13 +68,6 @@ export function utcTimestamp(ms: number | null | undefined): string {
   return `${new Date(ms).toISOString().replace('T', ' ').slice(0, 19)} UTC`;
 }
 
-export function age(value: number): string {
-  const seconds = Math.max(0, Math.floor((Date.now() - value) / 1000));
-  if (seconds < 5) return 'Updated now';
-  if (seconds < 60) return `Updated ${seconds}s ago`;
-  return `Updated ${Math.floor(seconds / 60)}m ago`;
-}
-
 export function duration(value: number): string {
   if (value < 60) return `${Math.floor(value)}s`;
   if (value < 3600) return `${Math.floor(value / 60)}m`;

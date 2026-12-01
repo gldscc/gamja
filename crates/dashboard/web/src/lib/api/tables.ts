@@ -11,7 +11,18 @@ import type {
   TableItemsResponse,
   UserTablesResponse,
 } from '../types';
-import { ApiError, jsonPost, request, type RequestOptions } from './client';
+import { fetchJson, jsonPost, type RequestOptions, withNotFoundFallback } from './client';
+
+function withTableTimeTravel(options: RequestOptions): Record<string, unknown> {
+  return {
+    ...(options.branchName && options.branchName !== 'main'
+      ? { branch_name: options.branchName }
+      : {}),
+    ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
+      ? { as_of_ms: Math.floor(options.asOfMs) }
+      : {}),
+  };
+}
 
 // Tables, Vector & Hybrid Search
 export const hybridSearchTable = (
@@ -42,7 +53,7 @@ export const multiVecSearchTable = (
 
 // User Tables & Vector
 export const getUserTables = (options?: RequestOptions) =>
-  request<UserTablesResponse>('/console/api/user/tables', options);
+  fetchJson<UserTablesResponse>('/console/api/user/tables', options);
 
 export const createUserTable = (
   req: CreateUserTableRequest,
@@ -61,15 +72,7 @@ export const queryUserTableItems = (
 ) =>
   jsonPost<TableItemsResponse>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/query`,
-    {
-      ...params,
-      ...(options.branchName && options.branchName !== 'main'
-        ? { branch_name: options.branchName }
-        : {}),
-      ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
-        ? { as_of_ms: Math.floor(options.asOfMs) }
-        : {}),
-    },
+    { ...params, ...withTableTimeTravel(options) },
     csrf,
     options,
   );
@@ -82,15 +85,7 @@ export const putUserTableItem = (
 ) =>
   jsonPost<unknown>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/put`,
-    {
-      item,
-      ...(options.branchName && options.branchName !== 'main'
-        ? { branch_name: options.branchName }
-        : {}),
-      ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
-        ? { as_of_ms: Math.floor(options.asOfMs) }
-        : {}),
-    },
+    { item, ...withTableTimeTravel(options) },
     csrf,
     options,
   );
@@ -104,16 +99,7 @@ export const updateUserTableItem = (
 ) =>
   jsonPost<unknown>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/update`,
-    {
-      key,
-      updates,
-      ...(options.branchName && options.branchName !== 'main'
-        ? { branch_name: options.branchName }
-        : {}),
-      ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
-        ? { as_of_ms: Math.floor(options.asOfMs) }
-        : {}),
-    },
+    { key, updates, ...withTableTimeTravel(options) },
     csrf,
     options,
   );
@@ -126,147 +112,89 @@ export const deleteUserTableItem = (
 ) =>
   jsonPost<unknown>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/delete`,
-    {
-      key,
-      ...(options.branchName && options.branchName !== 'main'
-        ? { branch_name: options.branchName }
-        : {}),
-      ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
-        ? { as_of_ms: Math.floor(options.asOfMs) }
-        : {}),
-    },
+    { key, ...withTableTimeTravel(options) },
     csrf,
     options,
   );
 
-export async function userHybridSearchTable(
+export const userHybridSearchTable = (
   tableName: string,
   payload: HybridSearchRequest,
   csrf: string,
   options: RequestOptions = {},
-): Promise<HybridSearchResponse> {
-  try {
-    return await jsonPost<HybridSearchResponse>(
-      `/console/api/user/tables/${encodeURIComponent(tableName)}/hybrid-search`,
-      payload,
-      csrf,
-      options,
-    );
-  } catch (err) {
-    if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
-      return hybridSearchTable(tableName, payload, csrf, options);
-    }
-    throw err;
-  }
-}
+): Promise<HybridSearchResponse> =>
+  withNotFoundFallback(
+    () =>
+      jsonPost<HybridSearchResponse>(
+        `/console/api/user/tables/${encodeURIComponent(tableName)}/hybrid-search`,
+        payload,
+        csrf,
+        options,
+      ),
+    () => hybridSearchTable(tableName, payload, csrf, options),
+  );
 
-export async function userMultiVecSearchTable(
+export const userMultiVecSearchTable = (
   tableName: string,
   payload: MultiVecSearchRequest,
   csrf: string,
   options: RequestOptions = {},
-): Promise<MultiVecSearchResponse> {
-  try {
-    return await jsonPost<MultiVecSearchResponse>(
-      `/console/api/user/tables/${encodeURIComponent(tableName)}/multivec-search`,
-      payload,
-      csrf,
-      options,
-    );
-  } catch (err) {
-    if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
-      return multiVecSearchTable(tableName, payload, csrf, options);
-    }
-    throw err;
-  }
-}
+): Promise<MultiVecSearchResponse> =>
+  withNotFoundFallback(
+    () =>
+      jsonPost<MultiVecSearchResponse>(
+        `/console/api/user/tables/${encodeURIComponent(tableName)}/multivec-search`,
+        payload,
+        csrf,
+        options,
+      ),
+    () => multiVecSearchTable(tableName, payload, csrf, options),
+  );
 
 function autoRagQueryString(bucket?: string): string {
   if (!bucket) return '';
   return `?${new URLSearchParams({ bucket }).toString()}`;
 }
 
+function createAutoRagApi(scopePrefix: 'admin' | 'user') {
+  const base = `/console/api/${scopePrefix}/autorag`;
+  return {
+    list: async (bucket?: string, options?: RequestOptions): Promise<AutoRagStatusReply[]> => {
+      const res = await fetchJson<{ policies: AutoRagStatusReply[] }>(
+        `${base}${autoRagQueryString(bucket)}`,
+        options,
+      );
+      return Array.isArray(res?.policies) ? res.policies : [];
+    },
+    upsert: (payload: CreateAutoRagPolicyRequest, csrf: string, options?: RequestOptions) =>
+      jsonPost<AutoRagStatusReply>(`${base}/create`, payload, csrf, options),
+    remove: (policyId: string, csrf: string, options?: RequestOptions) =>
+      jsonPost<{ deleted: boolean; policy_id: string }>(
+        `${base}/${encodeURIComponent(policyId)}/delete`,
+        {},
+        csrf,
+        options,
+      ),
+    replayDlq: (policyId: string, csrf: string, entryId?: string, options?: RequestOptions) =>
+      jsonPost<AutoRagReplayResponse>(
+        `${base}/${encodeURIComponent(policyId)}/dlq/replay`,
+        entryId ? { entry_id: entryId } : {},
+        csrf,
+        options,
+      ),
+  };
+}
+
+const adminAutoRag = createAutoRagApi('admin');
+const userAutoRag = createAutoRagApi('user');
+
 // Storage-Native Auto-RAG Policies & DLQ (Admin + User Space)
-export const listAdminAutoRag = async (
-  bucket?: string,
-  options?: RequestOptions,
-): Promise<AutoRagStatusReply[]> => {
-  const res = await request<{ policies: AutoRagStatusReply[] }>(
-    `/console/api/admin/autorag${autoRagQueryString(bucket)}`,
-    options,
-  );
-  return Array.isArray(res?.policies) ? res.policies : [];
-};
+export const listAdminAutoRag = adminAutoRag.list;
+export const upsertAdminAutoRag = adminAutoRag.upsert;
+export const deleteAdminAutoRag = adminAutoRag.remove;
+export const replayAdminAutoRagDlq = adminAutoRag.replayDlq;
 
-export const upsertAdminAutoRag = (
-  payload: CreateAutoRagPolicyRequest,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<AutoRagStatusReply>('/console/api/admin/autorag/create', payload, csrf, options);
-
-export const deleteAdminAutoRag = (
-  policyId: string,
-  csrf: string,
-  options?: RequestOptions,
-) =>
-  jsonPost<{ deleted: boolean; policy_id: string }>(
-    `/console/api/admin/autorag/${encodeURIComponent(policyId)}/delete`,
-    {},
-    csrf,
-    options,
-  );
-
-export const replayAdminAutoRagDlq = (
-  policyId: string,
-  csrf: string,
-  entryId?: string,
-  options?: RequestOptions,
-) =>
-  jsonPost<AutoRagReplayResponse>(
-    `/console/api/admin/autorag/${encodeURIComponent(policyId)}/dlq/replay`,
-    entryId ? { entry_id: entryId } : {},
-    csrf,
-    options,
-  );
-
-export const listUserAutoRag = async (
-  bucket?: string,
-  options?: RequestOptions,
-): Promise<AutoRagStatusReply[]> => {
-  const res = await request<{ policies: AutoRagStatusReply[] }>(
-    `/console/api/user/autorag${autoRagQueryString(bucket)}`,
-    options,
-  );
-  return Array.isArray(res?.policies) ? res.policies : [];
-};
-
-export const upsertUserAutoRag = (
-  payload: CreateAutoRagPolicyRequest,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<AutoRagStatusReply>('/console/api/user/autorag/create', payload, csrf, options);
-
-export const deleteUserAutoRag = (
-  policyId: string,
-  csrf: string,
-  options?: RequestOptions,
-) =>
-  jsonPost<{ deleted: boolean; policy_id: string }>(
-    `/console/api/user/autorag/${encodeURIComponent(policyId)}/delete`,
-    {},
-    csrf,
-    options,
-  );
-
-export const replayUserAutoRagDlq = (
-  policyId: string,
-  csrf: string,
-  entryId?: string,
-  options?: RequestOptions,
-) =>
-  jsonPost<AutoRagReplayResponse>(
-    `/console/api/user/autorag/${encodeURIComponent(policyId)}/dlq/replay`,
-    entryId ? { entry_id: entryId } : {},
-    csrf,
-    options,
-  );
+export const listUserAutoRag = userAutoRag.list;
+export const upsertUserAutoRag = userAutoRag.upsert;
+export const deleteUserAutoRag = userAutoRag.remove;
+export const replayUserAutoRagDlq = userAutoRag.replayDlq;

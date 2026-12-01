@@ -4,15 +4,11 @@ import type {
   DavCredentialsResponse,
   ExternalAuthConfig,
   ExternalAuthUpsertReq,
-  IssuedScimToken,
   OidcDiscoveryTestResp,
   QuarantinedPrincipal,
   QuarantineRequest,
-  RbacPolicy,
-  RbacSettings,
   RestoreWormReply,
   RestoreWormRequest,
-  ScimDirectory,
   ScimRotateTokenResp,
   SealWormRequest,
   Session,
@@ -22,20 +18,18 @@ import type {
   StsCredentialsResponse,
   UnquarantineReply,
   UserEndpointsResponse,
-  ViewerRange,
   WormLockRecord,
 } from '../types';
-import { jsonPost, jsonPut, request, type RequestOptions } from './client';
+import { fetchJson, jsonPost, jsonPut, request, type RequestOptions } from './client';
 
 // Session & Authentication
-export const getSession = (options?: RequestOptions) => request<Session>('/auth/session', options);
+export const getSession = (options?: RequestOptions) =>
+  fetchJson<Session>('/auth/session', options);
 export const getAuthStatus = (options?: RequestOptions) =>
-  request<AuthStatus>('/auth/status', options);
-export const getViewerRange = (options?: RequestOptions) =>
-  request<ViewerRange>('/auth/range', options);
+  fetchJson<AuthStatus>('/auth/status', options);
 
 export const login = (password: string, options?: RequestOptions) =>
-  request<Session>('/auth/local/login', {
+  fetchJson<Session>('/auth/local/login', {
     ...options,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -52,32 +46,9 @@ export const logout = (csrf: string, options?: RequestOptions) =>
 export const createDavCredentials = (csrf: string, options?: RequestOptions) =>
   jsonPost<DavCredentialsResponse>('/auth/dav/credentials', {}, csrf, options);
 
-// RBAC & SCIM Directory
-export const getRbac = (options?: RequestOptions) => request<RbacPolicy>('/auth/rbac', options);
-export const saveRbac = (settings: RbacSettings, csrf: string, options?: RequestOptions) =>
-  jsonPost<{ ok: boolean; revision: string }>('/auth/rbac', settings, csrf, options);
-export const simulateRbac = (
-  payload: Record<string, unknown>,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<ViewerRange>('/auth/rbac/simulate', payload, csrf, options);
-
-export const getDirectory = (options?: RequestOptions) =>
-  request<ScimDirectory>('/auth/directory', options);
-export const createScimToken = (name: string, csrf: string, options?: RequestOptions) =>
-  jsonPost<IssuedScimToken>('/auth/scim/tokens', { name }, csrf, options);
-export const revokeScimToken = (id: string, csrf: string, options?: RequestOptions) =>
-  jsonPost<null>('/auth/scim/tokens/revoke', { id }, csrf, options);
-export const setScimUserActive = (
-  id: string,
-  active: boolean,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<null>('/auth/scim/users/status', { id, active }, csrf, options);
-
 // External Auth Admin API
 export const getAdminExternalAuth = (options?: RequestOptions) =>
-  request<ExternalAuthConfig>('/console/api/admin/auth/config', options);
+  fetchJson<ExternalAuthConfig>('/console/api/admin/auth/config', options);
 export const saveAdminExternalAuth = (
   payload: ExternalAuthUpsertReq,
   csrf: string,
@@ -102,7 +73,7 @@ export const getAuditLog = (
   { after_seq = 0, limit = 64 }: { after_seq?: number; limit?: number } = {},
   options: RequestOptions = {},
 ) =>
-  request<AuditLogReply>(
+  fetchJson<AuditLogReply>(
     `/console/api/admin/audit?${new URLSearchParams({
       after_seq: String(after_seq),
       limit: String(limit),
@@ -118,11 +89,11 @@ export const issueUserStsCredentials = (
 ) => jsonPost<StsCredentialsResponse>('/console/api/user/sts/credentials', req, csrf, options);
 
 export const getUserEndpoints = (options?: RequestOptions) =>
-  request<UserEndpointsResponse>('/console/api/user/endpoints', options);
+  fetchJson<UserEndpointsResponse>('/console/api/user/endpoints', options);
 
 // Ransomware Shield & WORM Locks (Admin only)
 export const getShieldStatus = (options?: RequestOptions) =>
-  request<ShieldStatusReply>('/console/api/admin/shield/status', options);
+  fetchJson<ShieldStatusReply>('/console/api/admin/shield/status', options);
 
 export const updateShieldPolicy = (
   policy: ShieldPolicy,
