@@ -10,6 +10,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, approveAutopilotCard, rejectAutopilotCard } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { AutopilotApprovalCard, DecisionPrescription, Locale } from '@/lib/types';
@@ -35,12 +36,14 @@ export function DecisionAiCardDrawer({
   csrfToken,
   onAfterDecision,
 }: DecisionAiCardDrawerProps) {
-  const [busy, setBusy] = React.useState(false);
-  const [errorMsg, setErrorMsg] = React.useState('');
+  const decisionAction = useAsyncAction();
+  const { reset: resetDecision } = decisionAction;
+  const busy = decisionAction.loading;
+  const errorMsg = decisionAction.error;
 
   React.useEffect(() => {
-    setErrorMsg('');
-  }, [open, card?.card_id, prescription?.prescription_id]);
+    resetDecision();
+  }, [open, card?.card_id, prescription?.prescription_id, resetDecision]);
 
   const dossier = card?.dossier ?? prescription?.dossier ?? null;
   const review = card?.ai_review ?? prescription?.ai_review ?? null;
@@ -51,31 +54,33 @@ export function DecisionAiCardDrawer({
 
   async function handleApprove() {
     if (!cardId || busy) return;
-    setBusy(true);
-    setErrorMsg('');
-    try {
-      await approveAutopilotCard(cardId, csrfToken);
+    const res = await decisionAction.run(() => approveAutopilotCard(cardId, csrfToken), {
+      mapError: (err) =>
+        err instanceof ApiError ? `Approve failed (${err.status})` : 'Approve failed',
+    });
+    if (res.ok) {
       onAfterDecision?.();
       onOpenChange(false);
-    } catch (err) {
-      setErrorMsg(err instanceof ApiError ? `Approve failed (${err.status})` : 'Approve failed');
-    } finally {
-      setBusy(false);
     }
   }
 
   async function handleReject() {
     if (!cardId || busy) return;
-    setBusy(true);
-    setErrorMsg('');
-    try {
-      await rejectAutopilotCard(cardId, 'Rejected by administrator via Decision AI inspector', csrfToken);
+    const res = await decisionAction.run(
+      () =>
+        rejectAutopilotCard(
+          cardId,
+          'Rejected by administrator via Decision AI inspector',
+          csrfToken,
+        ),
+      {
+        mapError: (err) =>
+          err instanceof ApiError ? `Reject failed (${err.status})` : 'Reject failed',
+      },
+    );
+    if (res.ok) {
       onAfterDecision?.();
       onOpenChange(false);
-    } catch (err) {
-      setErrorMsg(err instanceof ApiError ? `Reject failed (${err.status})` : 'Reject failed');
-    } finally {
-      setBusy(false);
     }
   }
 

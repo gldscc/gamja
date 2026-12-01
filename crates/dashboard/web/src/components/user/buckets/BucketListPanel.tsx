@@ -31,6 +31,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, containerCommand } from '@/lib/api';
 import { formatUsageBytes, number } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -70,60 +71,61 @@ export function BucketListPanel({
 
   const [createBucketOpen, setCreateBucketOpen] = React.useState(false);
   const [newBucketName, setNewBucketName] = React.useState('');
-  const [bucketBusy, setBucketBusy] = React.useState(false);
-  const [bucketError, setBucketError] = React.useState('');
+  const createBucketAction = useAsyncAction({
+    mapError: (err) => {
+      if (err instanceof ApiError && err.status === 409) return 'Bucket already exists.';
+      if (err instanceof ApiError && err.status === 403) {
+        return 'Access denied for this bucket name.';
+      }
+      return 'Check bucket name (3-63 lowercase alphanumeric or hyphen).';
+    },
+  });
+  const deleteBucketAction = useAsyncAction();
+  const bucketBusy = createBucketAction.loading || deleteBucketAction.loading;
+  const bucketError = createBucketAction.error;
   const [deleteBucketTarget, setDeleteBucketTarget] = React.useState<ContainerRecord | null>(null);
 
   async function handleCreateBucket(event: React.FormEvent) {
     event.preventDefault();
     const trimmed = newBucketName.trim();
     if (!trimmed || bucketBusy) return;
-    setBucketBusy(true);
-    setBucketError('');
-    try {
+    await createBucketAction.run(async () => {
       await containerCommand({ operation: 'create', kind: 'bucket', name: trimmed }, csrfToken);
       setCreateBucketOpen(false);
       setNewBucketName('');
       toast(`Bucket ${trimmed} created.`, 'success');
       await onRefresh();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setBucketError('Bucket already exists.');
-      } else if (err instanceof ApiError && err.status === 403) {
-        setBucketError('Access denied for this bucket name.');
-      } else {
-        setBucketError('Check bucket name (3-63 lowercase alphanumeric or hyphen).');
-      }
-    } finally {
-      setBucketBusy(false);
-    }
+    });
   }
 
   async function handleDeleteBucket() {
     if (!deleteBucketTarget || bucketBusy) return;
-    setBucketBusy(true);
-    try {
-      await containerCommand(
-        {
-          operation: 'delete',
-          kind: 'bucket',
-          name: deleteBucketTarget.name,
-          revision: deleteBucketTarget.revision,
+    const target = deleteBucketTarget;
+    await deleteBucketAction.run(
+      async () => {
+        await containerCommand(
+          {
+            operation: 'delete',
+            kind: 'bucket',
+            name: target.name,
+            revision: target.revision,
+          },
+          csrfToken,
+        );
+        toast(`Bucket ${target.name} deleted.`, 'success');
+        setDeleteBucketTarget(null);
+        await onRefresh();
+      },
+      {
+        onError: (err) => {
+          if (err instanceof ApiError && err.status === 409) {
+            toast('Bucket is not empty or has unfinished uploads.', 'error');
+          } else {
+            toast('Failed to delete bucket.', 'error');
+          }
         },
-        csrfToken,
-      );
-      toast(`Bucket ${deleteBucketTarget.name} deleted.`, 'success');
-      setDeleteBucketTarget(null);
-      await onRefresh();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        toast('Bucket is not empty or has unfinished uploads.', 'error');
-      } else {
-        toast('Failed to delete bucket.', 'error');
-      }
-    } finally {
-      setBucketBusy(false);
-    }
+      },
+    );
   }
 
   const filteredBuckets = buckets.filter((b) =>

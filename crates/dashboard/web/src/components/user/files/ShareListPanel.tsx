@@ -32,6 +32,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, containerCommand } from '@/lib/api';
 import { formatUsageBytes } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -71,17 +72,22 @@ export function ShareListPanel({
   const [newShareGid, setNewShareGid] = React.useState('1000');
   const [newShareMode, setNewShareMode] = React.useState('0775');
   const [newShareReadOnly, setNewShareReadOnly] = React.useState(false);
-  const [shareBusy, setShareBusy] = React.useState(false);
-  const [shareError, setShareError] = React.useState('');
+  const createShareAction = useAsyncAction({
+    mapError: (err) =>
+      err instanceof ApiError && err.status === 409
+        ? 'Share already exists.'
+        : 'Check share name and POSIX parameters.',
+  });
+  const deleteShareAction = useAsyncAction();
+  const shareBusy = createShareAction.loading || deleteShareAction.loading;
+  const shareError = createShareAction.error;
   const [deleteShareTarget, setDeleteShareTarget] = React.useState<ContainerRecord | null>(null);
 
   async function handleCreateShare(event: React.FormEvent) {
     event.preventDefault();
     const trimmed = newShareName.trim();
     if (!trimmed || shareBusy) return;
-    setShareBusy(true);
-    setShareError('');
-    try {
+    await createShareAction.run(async () => {
       await containerCommand(
         {
           operation: 'create',
@@ -98,38 +104,33 @@ export function ShareListPanel({
       setNewShareName('');
       toast(`File share ${trimmed} created.`, 'success');
       await onRefresh();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setShareError('Share already exists.');
-      } else {
-        setShareError('Check share name and POSIX parameters.');
-      }
-    } finally {
-      setShareBusy(false);
-    }
+    });
   }
 
   async function handleDeleteShare() {
     if (!deleteShareTarget || shareBusy) return;
-    setShareBusy(true);
-    try {
-      await containerCommand(
-        {
-          operation: 'delete',
-          kind: 'share',
-          name: deleteShareTarget.name,
-          revision: deleteShareTarget.revision,
+    const target = deleteShareTarget;
+    await deleteShareAction.run(
+      async () => {
+        await containerCommand(
+          {
+            operation: 'delete',
+            kind: 'share',
+            name: target.name,
+            revision: target.revision,
+          },
+          csrfToken,
+        );
+        toast(`Deleted share ${target.name}.`, 'success');
+        setDeleteShareTarget(null);
+        await onRefresh();
+      },
+      {
+        onError: () => {
+          toast('Share must be empty before deleting.', 'error');
         },
-        csrfToken,
-      );
-      toast(`Deleted share ${deleteShareTarget.name}.`, 'success');
-      setDeleteShareTarget(null);
-      await onRefresh();
-    } catch {
-      toast('Share must be empty before deleting.', 'error');
-    } finally {
-      setShareBusy(false);
-    }
+      },
+    );
   }
 
   const filtered = shares.filter((s) =>

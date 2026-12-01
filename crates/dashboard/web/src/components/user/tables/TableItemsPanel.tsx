@@ -39,9 +39,10 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { ApiError, deleteUserTableItem, putUserTableItem, updateUserTableItem } from '@/lib/api';
+import { formatTableKey } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { BranchRequestOptions, Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
-import { extractItemKey, formatTableKey } from './tableUtils';
+import { USER_TABLE_KEY_FORMAT, extractItemKey } from './tableUtils';
 
 export interface TableItemsPanelProps {
   activeTable: TableOverviewView;
@@ -236,7 +237,7 @@ export function TableItemsPanel({
                 return (
                   <TableRow key={`${pagedItems.window.start + idx}`}>
                     <TableCell className="font-mono-gamja text-xs font-medium">
-                      {formatTableKey(keyObj)}
+                      {formatTableKey(keyObj, USER_TABLE_KEY_FORMAT)}
                     </TableCell>
                     <TableCell className="max-w-lg truncate font-mono-gamja text-xs text-[#595959]">
                       {JSON.stringify(item)}
@@ -321,7 +322,9 @@ export function TableItemsPanel({
             <AlertDialogTitle>Delete item</AlertDialogTitle>
             <AlertDialogDescription>
               Delete item{' '}
-              {deleteItemTarget ? formatTableKey(extractItemKey(deleteItemTarget, activeTable)) : ''}
+              {deleteItemTarget
+                ? formatTableKey(extractItemKey(deleteItemTarget, activeTable), USER_TABLE_KEY_FORMAT)
+                : ''}
               ?
             </AlertDialogDescription>
           </AlertDialogHeader>

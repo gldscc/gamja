@@ -23,7 +23,9 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, userHybridSearchTable, userMultiVecSearchTable } from '@/lib/api';
+import { formatTableKey } from '@/lib/format';
 import type {
   BranchRequestOptions,
   HybridSearchResponse,
@@ -31,9 +33,9 @@ import type {
   TableOverviewView,
 } from '@/lib/types';
 import {
+  USER_TABLE_KEY_FORMAT,
   buildPayloadFilter,
   clampTopK,
-  formatTableKey,
   parseMultiVectorInput,
   parseVectorInput,
   type PayloadOpKind,
@@ -69,8 +71,17 @@ export function VectorHybridWorkbench({
   const [payloadMax, setPayloadMax] = React.useState('');
   const [topK, setTopK] = React.useState('10');
   const [explain, setExplain] = React.useState(true);
-  const [vecBusy, setVecBusy] = React.useState(false);
-  const [vecError, setVecError] = React.useState('');
+  const vecAction = useAsyncAction({
+    mapError: (err) =>
+      err instanceof ApiError
+        ? `Search failed (${err.status})`
+        : err instanceof Error
+          ? err.message
+          : 'Search failed',
+  });
+  const { reset: resetVecAction } = vecAction;
+  const vecBusy = vecAction.loading;
+  const vecError = vecAction.error;
   const [vecResult, setVecResult] = React.useState<
     HybridSearchResponse | MultiVecSearchResponse | null
   >(null);
@@ -83,24 +94,22 @@ export function VectorHybridWorkbench({
     setMvIndex(activeTable.multi_vector_indexes[0]?.name ?? '');
     setPayloadAttr(activeTable.payload_indexes[0]?.attribute ?? '');
     setVecResult(null);
-    setVecError('');
-  }, [activeTable]);
+    resetVecAction();
+  }, [activeTable, resetVecAction]);
 
   async function handleRunVector(e: React.FormEvent) {
     e.preventDefault();
-    setVecBusy(true);
-    setVecError('');
     setVecPage(1);
     const parsedTopK = clampTopK(topK);
     const filterObj = buildPayloadFilter(payloadAttr, payloadOp, payloadVal, payloadMax);
 
-    try {
+    const res = await vecAction.run(async () => {
       if (vecMode === 'colbert_maxsim') {
         const parsedMulti = parseMultiVectorInput(
           mvRaw,
           'Multi-vector query must be a non-empty JSON array.',
         );
-        const resp = await userMultiVecSearchTable(
+        return userMultiVecSearchTable(
           activeTable.name,
           {
             index_name: mvIndex,
@@ -113,39 +122,29 @@ export function VectorHybridWorkbench({
           csrfToken,
           branchRequestOptions,
         );
-        setVecResult(resp);
-      } else {
-        const vec = parseVectorInput(denseVecRaw);
-        const useDense = vecMode !== 'bm25_rrf' || vec.length > 0;
-        const useSparse = vecMode === 'bm25_rrf';
-        const resp = await userHybridSearchTable(
-          activeTable.name,
-          {
-            dense_index: useDense && denseIndex ? denseIndex : null,
-            dense_vector: useDense && vec.length > 0 ? vec : null,
-            sparse_index: useSparse && sparseIndex ? sparseIndex : null,
-            text_query: useSparse && textQuery.trim() ? textQuery.trim() : null,
-            fusion: useSparse ? { Rrf: { k: 60 } } : null,
-            payload_filter: filterObj,
-            top_k: parsedTopK,
-            explain,
-            include_item: true,
-          },
-          csrfToken,
-          branchRequestOptions,
-        );
-        setVecResult(resp);
       }
-    } catch (err) {
-      setVecError(
-        err instanceof ApiError
-          ? `Search failed (${err.status})`
-          : err instanceof Error
-            ? err.message
-            : 'Search failed',
+      const vec = parseVectorInput(denseVecRaw);
+      const useDense = vecMode !== 'bm25_rrf' || vec.length > 0;
+      const useSparse = vecMode === 'bm25_rrf';
+      return userHybridSearchTable(
+        activeTable.name,
+        {
+          dense_index: useDense && denseIndex ? denseIndex : null,
+          dense_vector: useDense && vec.length > 0 ? vec : null,
+          sparse_index: useSparse && sparseIndex ? sparseIndex : null,
+          text_query: useSparse && textQuery.trim() ? textQuery.trim() : null,
+          fusion: useSparse ? { Rrf: { k: 60 } } : null,
+          payload_filter: filterObj,
+          top_k: parsedTopK,
+          explain,
+          include_item: true,
+        },
+        csrfToken,
+        branchRequestOptions,
       );
-    } finally {
-      setVecBusy(false);
+    });
+    if (res.ok) {
+      setVecResult(res.value);
     }
   }
 
@@ -369,7 +368,7 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
                         #{pagedVecHits.window.start + idx + 1}
                       </TableCell>
                       <TableCell className="font-mono-gamja text-xs">
-                        {formatTableKey(hit.key)}
+                        {formatTableKey(hit.key, USER_TABLE_KEY_FORMAT)}
                       </TableCell>
                       <TableCell className="font-mono-gamja text-xs tabular-nums">
                         {Number.isFinite(hit.score) ? hit.score.toFixed(4) : '-'}

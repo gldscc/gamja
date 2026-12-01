@@ -10,6 +10,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, login } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { AuthStatus, Locale, Session } from '@/lib/types';
@@ -30,14 +31,26 @@ export function LoginView({
   initialError = '',
 }: LoginViewProps) {
   const [password, setPassword] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState(initialError);
+  const loginAction = useAsyncAction({
+    initialError: initialError || null,
+    mapError: (err) => {
+      if (err instanceof ApiError) {
+        if (err.status === 429) return 'Too many attempts. Retry later.';
+        if (err.status === 0 || err.status >= 500) return 'Authentication unavailable.';
+        return 'Invalid credentials or access denied.';
+      }
+      return 'Authentication unavailable.';
+    },
+  });
+  const { setError: setLoginError } = loginAction;
+  const busy = loginAction.loading;
+  const error = loginAction.error;
   const [logoSrc, setLogoSrc] = React.useState('/console/assets/brand/logo.svg');
   const passwordInputRef = React.useRef<HTMLInputElement>(null);
 
   React.useEffect(() => {
-    if (initialError) setError(initialError);
-  }, [initialError]);
+    if (initialError) setLoginError(initialError);
+  }, [initialError, setLoginError]);
 
   const oidcEnabled = authStatus?.oidc_configured === true;
   const samlEnabled = authStatus?.saml_configured === true;
@@ -50,28 +63,13 @@ export function LoginView({
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !password) return;
-    setBusy(true);
-    setError('');
-    try {
-      const session = await login(password);
+    const res = await loginAction.run(() => login(password));
+    if (res.ok) {
       setPassword('');
-      onLoginSuccess(session);
-    } catch (err) {
+      onLoginSuccess(res.value);
+    } else if (!res.aborted) {
       setPassword('');
-      if (err instanceof ApiError) {
-        if (err.status === 429) {
-          setError('Too many attempts. Retry later.');
-        } else if (err.status === 0 || err.status >= 500) {
-          setError('Authentication unavailable.');
-        } else {
-          setError('Invalid credentials or access denied.');
-        }
-      } else {
-        setError('Authentication unavailable.');
-      }
       passwordInputRef.current?.focus();
-    } finally {
-      setBusy(false);
     }
   }
 

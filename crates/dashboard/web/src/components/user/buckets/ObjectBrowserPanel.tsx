@@ -25,18 +25,13 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { byteText } from '@/lib/format';
+import { byteText, formatUnixUtc } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { BucketObject, Locale, UploadSession, UserCatalogResponse } from '@/lib/types';
 
 type ObjectRow =
   | { kind: 'prefix'; name: string; fullPrefix: string }
   | { kind: 'object'; name: string; obj: BucketObject };
-
-function formatUnixUtc(seconds: number | null | undefined): string {
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '-';
-  return new Date(seconds * 1000).toISOString().replace('T', ' ').slice(0, 19);
-}
 
 export interface ObjectBrowserPanelProps {
   selectedBucket: string;

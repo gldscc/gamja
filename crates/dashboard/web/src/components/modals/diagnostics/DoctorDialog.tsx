@@ -8,6 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { getOpsDoctor, getOpsPreflight } from '@/lib/api';
 import { isAbortError } from '@/lib/polling';
 import type { DoctorCheckItem, DoctorReport, PreflightReport } from '@/lib/types';
@@ -38,57 +39,38 @@ export function DoctorDialog({
 }) {
   const [doctor, setDoctor] = React.useState<DoctorReport | null>(null);
   const [preflight, setPreflight] = React.useState<PreflightReport | null>(null);
-  const [loading, setLoading] = React.useState(false);
-  const [error, setError] = React.useState('');
-  const diagGuardRef = React.useRef<{ seq: number; controller: AbortController | null }>({
-    seq: 0,
-    controller: null,
+  const diagAction = useAsyncAction({
+    mapError: () => 'Diagnostics unavailable.',
   });
-
-  const cancelDiagnostics = React.useCallback(() => {
-    diagGuardRef.current.seq += 1;
-    diagGuardRef.current.controller?.abort();
-    diagGuardRef.current.controller = null;
-  }, []);
+  const { run: runDiagAction, reset: resetDiagAction } = diagAction;
+  const loading = diagAction.loading;
+  const error = diagAction.error;
 
   const runDiagnostics = React.useCallback(async () => {
-    diagGuardRef.current.controller?.abort();
-    const controller = new AbortController();
-    const seq = ++diagGuardRef.current.seq;
-    diagGuardRef.current.controller = controller;
-    const isCurrent = () => seq === diagGuardRef.current.seq && !controller.signal.aborted;
-
-    setLoading(true);
-    setError('');
-    try {
+    const res = await runDiagAction(async (signal) => {
       const [docRes, preRes] = await Promise.all([
-        getOpsDoctor({ signal: controller.signal }),
-        getOpsPreflight({ signal: controller.signal }).catch((err) => {
-          if (isAbortError(err) || controller.signal.aborted) throw err;
+        getOpsDoctor({ signal }),
+        getOpsPreflight({ signal }).catch((err) => {
+          if (isAbortError(err) || signal.aborted) throw err;
           return null;
         }),
       ]);
-      if (!isCurrent()) return;
-      setDoctor(docRes);
-      setPreflight(preRes);
-    } catch (err) {
-      if (!isCurrent() || isAbortError(err)) return;
-      setError('Diagnostics unavailable.');
-    } finally {
-      if (isCurrent()) {
-        setLoading(false);
-      }
+      return { docRes, preRes };
+    });
+    if (res.ok) {
+      setDoctor(res.value.docRes);
+      setPreflight(res.value.preRes);
     }
-  }, []);
+  }, [runDiagAction]);
 
   React.useEffect(() => {
     if (open) {
       void runDiagnostics();
     } else {
-      cancelDiagnostics();
+      resetDiagAction();
     }
-    return () => cancelDiagnostics();
-  }, [open, runDiagnostics, cancelDiagnostics]);
+    return () => resetDiagAction();
+  }, [open, runDiagnostics, resetDiagAction]);
 
   const checks: DoctorCheckItem[] = doctor?.checks ?? preflight?.checks ?? [];
 
