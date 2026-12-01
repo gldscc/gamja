@@ -586,33 +586,34 @@ mod tests {
 
     #[test]
     fn agent_dto_validation_enforces_bounds() -> Result<()> {
-        assert_eq!(NodeState::Active.code(), 0);
-        assert_eq!(NodeState::Fenced.as_str(), "fenced");
-        assert_eq!(NodeState::Degraded.code(), 5);
-        assert_eq!(NodeState::Degraded.as_str(), "degraded");
-        assert_eq!(MaintenanceKind::AutoSealer.as_str(), "auto_sealer");
-        assert_eq!(MaintenanceKind::VectorCompact.to_string(), "vector_compact");
-
+        assert_eq!(
+            (
+                NodeState::Active.code(),
+                NodeState::Fenced.as_str(),
+                NodeState::Degraded.code(),
+                NodeState::Degraded.as_str()
+            ),
+            (0, "fenced", 5, "degraded")
+        );
+        assert_eq!(
+            (
+                MaintenanceKind::AutoSealer.as_str(),
+                MaintenanceKind::VectorCompact.to_string().as_str()
+            ),
+            ("auto_sealer", "vector_compact")
+        );
         OnlineGcRequest::default().validate()?;
-        assert!(
-            OnlineGcRequest {
-                mark_timeout_ms: 0,
-                dry_run: false,
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            OnlineGcRequest {
-                mark_timeout_ms: MAX_ONLINE_GC_TIMEOUT_MS + 1,
-                dry_run: false,
-            }
-            .validate()
-            .is_err()
-        );
-
-        let group = ReplicaGroupId([1u8; 16]);
-        let replica = ReplicaId([2u8; 16]);
+        for t in [0, MAX_ONLINE_GC_TIMEOUT_MS + 1] {
+            assert!(
+                OnlineGcRequest {
+                    mark_timeout_ms: t,
+                    dry_run: false
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        let (group, replica) = (ReplicaGroupId([1; 16]), ReplicaId([2; 16]));
         StepDownRequest {
             group,
             expected_term: AuthorityTerm(2),
@@ -623,12 +624,11 @@ mod tests {
             StepDownRequest {
                 group,
                 expected_term: AuthorityTerm::ZERO,
-                drain_timeout_ms: 5_000,
+                drain_timeout_ms: 5_000
             }
             .validate()
             .is_err()
         );
-
         PromoteTermRequest {
             group,
             new_term: AuthorityTerm(3),
@@ -641,7 +641,6 @@ mod tests {
             force_subquorum: false,
         }
         .validate()?;
-
         NodeStateRequest {
             state: NodeState::Cordoned,
             reason: "planned upgrade".into(),
@@ -650,7 +649,7 @@ mod tests {
         assert!(
             NodeStateRequest {
                 state: NodeState::Draining,
-                reason: "x".repeat(MAX_AGENT_REASON_BYTES + 1),
+                reason: "x".repeat(MAX_AGENT_REASON_BYTES + 1)
             }
             .validate()
             .is_err()

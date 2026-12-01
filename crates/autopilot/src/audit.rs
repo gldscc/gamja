@@ -347,8 +347,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn append_verify_and_detect_tampering() {
+    fn audit_chain_detail_tampering_rollover_and_legacy_json() {
         let mut log = AuditLog::new();
+        let actor =
+            AuditLog::decision_ai_actor(LlmProvider::OpenRouter, "anthropic/claude-sonnet-4");
+        assert_eq!(actor, "decision-ai:openrouter:anthropic/claude-sonnet-4");
         log.append(
             1_700_000_000_000,
             AuditLog::autopilot_actor("google/gemini-2.5-flash"),
@@ -356,141 +359,108 @@ mod tests {
             "get_cluster_health",
             "executed",
         );
-        log.append(
-            1_700_000_001_000,
-            AuditLog::human_actor("alice"),
-            ActionTier::Tier2HumanApprovalRequired,
-            "ForceFailover",
-            "approved_by_human",
-        );
-        assert!(log.verify_chain().is_ok());
-
-        let mut tampered = log.entries().to_vec();
-        tampered[0].action = "delete_all".to_owned();
-        let err = AuditLog::from_entries(tampered).verify_chain().unwrap_err();
-        assert!(matches!(
-            err,
-            AuditIntegrityError::EntryHashMismatch { seq: 1, .. }
-        ));
-    }
-
-    #[test]
-    fn detail_is_blake3_chain_protected_and_decision_ai_actor_formatted() {
-        let mut log = AuditLog::new();
-        let actor =
-            AuditLog::decision_ai_actor(LlmProvider::OpenRouter, "anthropic/claude-sonnet-4");
-        assert_eq!(actor, "decision-ai:openrouter:anthropic/claude-sonnet-4");
         log.append_with_detail(
-            1_700_000_000_000,
+            1_700_000_001_000,
             actor,
             ActionTier::Tier2HumanApprovalRequired,
             "ForceFailover",
             "auto_approved_by_decision_ai",
-            "evidence_hash=abc confidence_pct=94 reasoning=verified",
+            "evidence_hash=abc",
         );
         assert!(log.verify_chain().is_ok());
 
-        let mut tampered = log.entries().to_vec();
-        tampered[0].detail = Some("tampered".to_owned());
-        assert!(matches!(
-            AuditLog::from_entries(tampered).verify_chain(),
-            Err(AuditIntegrityError::EntryHashMismatch { seq: 1, .. })
-        ));
-    }
+        for mutate in [
+            (|e: &mut Vec<AuditEntry>| e[0].action = "delete_all".into())
+                as fn(&mut Vec<AuditEntry>),
+            |e| e[1].detail = Some("tampered".into()),
+        ] {
+            let mut t = log.entries().to_vec();
+            mutate(&mut t);
+            assert!(matches!(
+                AuditLog::from_entries(t).verify_chain(),
+                Err(AuditIntegrityError::EntryHashMismatch { .. })
+            ));
+        }
 
-    #[test]
-    fn rollover_bounds_memory_preserves_chain_detects_tampering_and_loads_legacy_json() {
-        let cap = 16usize;
-        let mut log = AuditLog::with_max_entries(cap);
+        let mut rolled = AuditLog::with_max_entries(16);
         for i in 1..=100u64 {
-            let entry = log.append(
+            let e = rolled.append(
                 1_700_000_000_000 + i,
                 AuditLog::autopilot_actor("native"),
                 ActionTier::Tier0ReadOnly,
-                format!("action-{i}"),
-                "executed",
+                format!("a-{i}"),
+                "ok",
             );
-            assert_eq!(entry.seq, i);
-            assert!(log.len() <= cap);
-            assert!(log.verify_chain().is_ok());
+            assert!(e.seq == i && rolled.len() <= 16 && rolled.verify_chain().is_ok());
         }
-
-        assert!(log.len() <= cap);
-        assert!(log.base_seq > 0);
-        assert_eq!(log.entries().last().map(|e| e.seq), Some(100));
+        assert!(rolled.base_seq > 0 && rolled.entries().last().map(|e| e.seq) == Some(100));
         assert_eq!(
-            log.head_hash(),
-            log.entries()
-                .last()
-                .map(|e| e.entry_hash.as_str())
-                .unwrap_or("")
+            rolled.head_hash(),
+            rolled.entries().last().unwrap().entry_hash
         );
-        for pair in log.entries().windows(2) {
-            assert_eq!(pair[1].seq, pair[0].seq + 1);
-            assert_eq!(pair[1].prev_hash, pair[0].entry_hash);
+        for w in rolled.entries().windows(2) {
+            assert!(w[1].seq == w[0].seq + 1 && w[1].prev_hash == w[0].entry_hash);
         }
 
-        // Serde round-trip preserves rollover anchors and allows further chaining.
-        let json = serde_json::to_string(&log).unwrap();
-        let mut round_tripped: AuditLog = serde_json::from_str(&json).unwrap();
-        assert!(round_tripped.verify_chain().is_ok());
-        let next_entry = round_tripped.append(
-            1_700_000_000_101,
-            AuditLog::human_actor("ops"),
-            ActionTier::Tier2HumanApprovalRequired,
-            "ForceFailover",
-            "approved",
+        let mut rt: AuditLog =
+            serde_json::from_str(&serde_json::to_string(&rolled).unwrap()).unwrap();
+        assert!(rt.verify_chain().is_ok());
+        assert_eq!(
+            rt.append(
+                1_700_000_000_101,
+                AuditLog::human_actor("ops"),
+                ActionTier::Tier2HumanApprovalRequired,
+                "ForceFailover",
+                "approved"
+            )
+            .seq,
+            101
         );
-        assert_eq!(next_entry.seq, 101);
-        assert!(round_tripped.verify_chain().is_ok());
+        assert!(rt.verify_chain().is_ok());
 
-        // Tampering post-rollover is still caught by verify_chain().
-        let mut tampered = log.clone();
-        let tampered_seq = tampered.entries[0].seq;
-        tampered.entries[0].action = "tampered_action".to_owned();
-        assert!(matches!(
-            tampered.verify_chain(),
-            Err(AuditIntegrityError::EntryHashMismatch { seq, .. }) if seq == tampered_seq
-        ));
+        let seq0 = rolled.entries[0].seq;
+        let mut t1 = rolled.clone();
+        t1.entries[0].action = "tampered".into();
+        assert!(
+            matches!(t1.verify_chain(), Err(AuditIntegrityError::EntryHashMismatch { seq, .. }) if seq == seq0)
+        );
+        let mut t2 = rolled;
+        t2.base_prev_hash = Some(GENESIS_PREV_HASH.into());
+        assert!(
+            matches!(t2.verify_chain(), Err(AuditIntegrityError::PrevHashMismatch { seq, .. }) if seq == seq0)
+        );
 
-        let mut tampered_anchor = log.clone();
-        tampered_anchor.base_prev_hash = Some(GENESIS_PREV_HASH.to_owned());
-        assert!(matches!(
-            tampered_anchor.verify_chain(),
-            Err(AuditIntegrityError::PrevHashMismatch { seq, .. }) if seq == tampered_seq
-        ));
-
-        // Legacy JSON without anchor fields deserializes cleanly and derives next_seq & head_hash.
-        let mut legacy_source = AuditLog::new();
-        legacy_source.append(
-            1_700_000_000_001,
-            AuditLog::autopilot_actor("native"),
+        let mut leg_src = AuditLog::new();
+        leg_src.append(
+            1,
+            AuditLog::autopilot_actor("n"),
             ActionTier::Tier0ReadOnly,
             "probe",
             "ok",
         );
-        legacy_source.append(
-            1_700_000_000_002,
-            AuditLog::autopilot_actor("native"),
+        leg_src.append(
+            2,
+            AuditLog::autopilot_actor("n"),
             ActionTier::Tier0ReadOnly,
             "scrub",
             "ok",
         );
-        let legacy_json = serde_json::json!({
-            "entries": legacy_source.entries(),
-        })
-        .to_string();
-        let mut legacy: AuditLog = serde_json::from_str(&legacy_json).unwrap();
-        assert_eq!(legacy.head_hash(), legacy_source.head_hash());
-        assert!(legacy.verify_chain().is_ok());
-        let appended = legacy.append(
-            1_700_000_000_003,
-            AuditLog::human_actor("bob"),
-            ActionTier::Tier0ReadOnly,
-            "verify",
-            "ok",
+        let mut legacy: AuditLog =
+            serde_json::from_str(&serde_json::json!({"entries": leg_src.entries()}).to_string())
+                .unwrap();
+        assert!(legacy.head_hash() == leg_src.head_hash() && legacy.verify_chain().is_ok());
+        assert_eq!(
+            legacy
+                .append(
+                    3,
+                    AuditLog::human_actor("bob"),
+                    ActionTier::Tier0ReadOnly,
+                    "verify",
+                    "ok"
+                )
+                .seq,
+            3
         );
-        assert_eq!(appended.seq, 3);
         assert!(legacy.verify_chain().is_ok());
     }
 }

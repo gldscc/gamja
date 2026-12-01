@@ -518,8 +518,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn cloudevent_roundtrip_and_validation() -> Result<()> {
-        let event = CloudEvent::new(
+    fn cloudevent_hook_and_outbox_validation_and_redaction() -> Result<()> {
+        let ev = CloudEvent::new(
             "evt-0001",
             "gamja-controller/ctrl-1",
             "io.gamja.node.state_changed",
@@ -528,46 +528,40 @@ mod tests {
             EventSeverity::Warning,
             json!({"from": "active", "to": "degraded"}),
         );
-        let encoded = event.to_json()?;
-        let parsed_val: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(parsed_val["specversion"], "1.0");
-        assert_eq!(parsed_val["type"], "io.gamja.node.state_changed");
-        assert_eq!(parsed_val["severity"], "warning");
-
-        let decoded = CloudEvent::from_json(&encoded)?;
-        assert_eq!(decoded, event);
-        assert_eq!(CloudEvent::from_json_bytes(&event.to_json_bytes()?)?, event);
-
-        let mut bad_ver = event.clone();
-        bad_ver.specversion = "0.3".into();
-        assert!(bad_ver.validate().is_err());
-
-        let mut empty_id = event.clone();
-        empty_id.id.clear();
-        assert!(empty_id.validate().is_err());
-
-        let mut empty_source = event.clone();
-        empty_source.source.clear();
-        assert!(empty_source.validate().is_err());
-
-        let mut empty_type = event.clone();
-        empty_type.event_type.clear();
-        assert!(empty_type.validate().is_err());
-
-        let mut oversized_data = event;
-        oversized_data.data = json!({"blob": "x".repeat(MAX_EVENT_DATA_BYTES + 1)});
-        assert!(oversized_data.validate().is_err());
-
+        let enc = ev.to_json()?;
+        let val: serde_json::Value = serde_json::from_str(&enc).unwrap();
+        assert_eq!(
+            (&val["specversion"], &val["type"], &val["severity"]),
+            (
+                &json!("1.0"),
+                &json!("io.gamja.node.state_changed"),
+                &json!("warning")
+            )
+        );
+        assert_eq!(CloudEvent::from_json(&enc)?, ev);
+        assert_eq!(CloudEvent::from_json_bytes(&ev.to_json_bytes()?)?, ev);
         assert!(CloudEvent::from_json(r#"{"id":"1","source":"s","type":"t","time_ms":1,"subject":"sub","severity":"info"}"#).is_err());
-        Ok(())
-    }
 
-    #[test]
-    fn hook_config_masks_secrets_and_validates() -> Result<()> {
-        assert_eq!(mask_secret(""), "");
-        assert_eq!(mask_secret("abc"), "****");
-        assert_eq!(mask_secret("super-secret-token-1234"), "****1234");
+        for mutate in [
+            (|e: &mut CloudEvent| e.specversion = "0.3".into()) as fn(&mut CloudEvent),
+            |e| e.id.clear(),
+            |e| e.source.clear(),
+            |e| e.event_type.clear(),
+            |e| e.data = json!({"blob": "x".repeat(MAX_EVENT_DATA_BYTES + 1)}),
+        ] {
+            let mut bad = ev.clone();
+            mutate(&mut bad);
+            assert!(bad.validate().is_err());
+        }
 
+        assert_eq!(
+            (
+                mask_secret(""),
+                mask_secret("abc"),
+                mask_secret("super-secret-token-1234")
+            ),
+            ("".into(), "****".into(), "****1234".into())
+        );
         let req = HookUpsertRequest {
             id: "slack-alerts".into(),
             name: "Cluster Alerts".into(),
@@ -584,40 +578,25 @@ mod tests {
         };
         req.validate()?;
         let dbg = format!("{req:?}");
-        assert!(!dbg.contains("whsec_very_secret_9876"));
-        assert!(dbg.contains("[REDACTED]"));
-
+        assert!(!dbg.contains("whsec_very_secret_9876") && dbg.contains("[REDACTED]"));
         let cfg = req.to_masked_config();
         cfg.validate()?;
         assert_eq!(cfg.secret_masked.as_deref(), Some("****9876"));
         assert!(!cfg.to_string().contains("whsec_very_secret_9876"));
-        Ok(())
-    }
 
-    #[test]
-    fn outbox_and_replay_validation() -> Result<()> {
-        let evt = CloudEvent::new(
-            "evt-1",
-            "ctrl-1",
-            "io.gamja.test",
-            1000,
-            "node-1",
-            EventSeverity::Info,
-            json!({}),
-        );
-        let rec = OutboxEventRecord {
+        OutboxEventRecord {
             seq: 1,
-            event: evt,
+            event: ev,
             created_at_ms: 1000,
-        };
-        rec.validate()?;
-        let replay = OutboxReplayRequest {
+        }
+        .validate()?;
+        OutboxReplayRequest {
             from_seq: 1,
             to_seq: Some(10),
             hook_id: Some("hook-1".into()),
             limit: 100,
-        };
-        replay.validate()?;
+        }
+        .validate()?;
         assert!(
             OutboxReplayRequest {
                 from_seq: 10,

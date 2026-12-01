@@ -515,25 +515,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn embed_endpoint_ssrf_and_secret_redaction() -> Result<()> {
-        let valid_https = EmbedEndpointConfig {
+    fn embed_endpoint_ssrf_redaction_and_policy_validation() -> Result<()> {
+        let valid = EmbedEndpointConfig {
             endpoint_url: "https://api.example.com/v1/embeddings".into(),
             model: "text-embedding-3-small".into(),
             api_key: Some("sk-super-secret-123456".into()),
             dimensions: 1536,
             allow_local_loopback: false,
         };
-        valid_https.validate()?;
-        let dbg = format!("{valid_https:?}");
-        assert!(!dbg.contains("sk-super-secret-123456"));
-        assert!(dbg.contains("[REDACTED]"));
+        valid.validate()?;
+        let dbg = format!("{valid:?}");
+        assert!(!dbg.contains("sk-super-secret-123456") && dbg.contains("[REDACTED]"));
+        assert_eq!(valid.masked().api_key.as_deref(), Some("****3456"));
 
-        // Masked copy preserves only suffix.
-        let masked = valid_https.masked();
-        assert_eq!(masked.api_key.as_deref(), Some("****3456"));
-
-        // Reject metadata IP, private RFC1918, embedded credentials, IPv6 ULA/link-local, 0.0.0.0.
-        for bad_url in [
+        for bad in [
             "http://169.254.169.254/latest/meta-data/",
             "https://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1:8080/embed",
@@ -551,43 +546,32 @@ mod tests {
             "https://2130706433/embed",
         ] {
             let cfg = EmbedEndpointConfig {
-                endpoint_url: bad_url.into(),
+                endpoint_url: bad.into(),
                 model: "m".into(),
                 api_key: None,
                 dimensions: 4,
                 allow_local_loopback: true,
             };
-            assert!(cfg.validate().is_err(), "expected rejection for {bad_url}");
+            assert!(cfg.validate().is_err(), "{bad}");
         }
-
-        // Loopback rejected unless opted in.
-        for local_url in [
+        for local in [
             "http://127.0.0.1:11434/api/embeddings",
             "http://[::1]:11434/api/embeddings",
             "http://localhost:8080/embed",
         ] {
-            let denied = EmbedEndpointConfig {
-                endpoint_url: local_url.into(),
-                model: "nomic-embed-text".into(),
+            let mut cfg = EmbedEndpointConfig {
+                endpoint_url: local.into(),
+                model: "m".into(),
                 api_key: None,
                 dimensions: 768,
                 allow_local_loopback: false,
             };
-            assert!(
-                denied.validate().is_err(),
-                "expected denial for {local_url}"
-            );
-
-            let mut allowed = denied.clone();
-            allowed.allow_local_loopback = true;
-            allowed.validate()?;
+            assert!(cfg.validate().is_err());
+            cfg.allow_local_loopback = true;
+            cfg.validate()?;
         }
-        Ok(())
-    }
 
-    #[test]
-    fn policy_validation_and_cloudevent_parse() -> Result<()> {
-        let req = CreateAutoRagPolicyReq {
+        let policy = CreateAutoRagPolicyReq {
             policy_id: "docs-bm25".into(),
             source_bucket: "knowledge-base".into(),
             prefix_filter: "docs/".into(),
@@ -600,27 +584,24 @@ mod tests {
             dense_embed: None,
             max_object_bytes: 4 * 1024 * 1024,
             enabled: true,
-        };
-        let policy = req.clone().into_policy(1_700_000_000_000)?;
+        }
+        .into_policy(1_700_000_000_000)?;
         assert_eq!(policy.effective_sparse_index_name(), "rag_bm25_idx");
-        assert!(policy.matches_object("knowledge-base", "docs/readme.md"));
-        assert!(!policy.matches_object("knowledge-base", "images/a.png"));
+        assert!(
+            policy.matches_object("knowledge-base", "docs/readme.md")
+                && !policy.matches_object("knowledge-base", "images/a.png")
+        );
 
-        let mut bad_tokens = policy.clone();
-        bad_tokens.chunk_tokens = 8;
-        assert!(bad_tokens.validate().is_err());
-
-        let mut bad_overlap = policy.clone();
-        bad_overlap.chunk_overlap = bad_overlap.chunk_tokens;
-        assert!(bad_overlap.validate().is_err());
-
-        let mut bad_size = policy.clone();
-        bad_size.max_object_bytes = MAX_AUTO_RAG_OBJECT_BYTES + 1;
-        assert!(bad_size.validate().is_err());
-
-        let mut neither_mode = policy;
-        neither_mode.sparse_bm25 = false;
-        assert!(neither_mode.validate().is_err());
+        for mutate in [
+            (|p: &mut AutoRagPolicy| p.chunk_tokens = 8) as fn(&mut AutoRagPolicy),
+            |p| p.chunk_overlap = p.chunk_tokens,
+            |p| p.max_object_bytes = MAX_AUTO_RAG_OBJECT_BYTES + 1,
+            |p| p.sparse_bm25 = false,
+        ] {
+            let mut bad = policy.clone();
+            mutate(&mut bad);
+            assert!(bad.validate().is_err());
+        }
 
         let ce = CloudEvent::new(
             "evt-100",
@@ -629,17 +610,13 @@ mod tests {
             1_700_000_001_000,
             "knowledge-base/docs/guide.md",
             EventSeverity::Info,
-            json!({
-                "bucket": "knowledge-base",
-                "key": "docs/guide.md",
-                "etag": "etag-1",
-                "content_type": "text/markdown"
-            }),
+            json!({"bucket": "knowledge-base", "key": "docs/guide.md", "etag": "etag-1", "content_type": "text/markdown"}),
         );
-        let obj_evt = AutoRagObjectEvent::from_cloud_event(&ce, Some(b"# Hello".to_vec()))?;
-        assert_eq!(obj_evt.kind, AutoRagEventKind::Put);
-        assert_eq!(obj_evt.bucket, "knowledge-base");
-        assert_eq!(obj_evt.object_key, "docs/guide.md");
+        let obj = AutoRagObjectEvent::from_cloud_event(&ce, Some(b"# Hello".to_vec()))?;
+        assert_eq!(
+            (obj.kind, obj.bucket.as_str(), obj.object_key.as_str()),
+            (AutoRagEventKind::Put, "knowledge-base", "docs/guide.md")
+        );
         Ok(())
     }
 }

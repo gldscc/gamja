@@ -613,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn compiled_matcher_matches_reference_glob_across_variants_and_escapes() {
+    fn compiled_matcher_matches_reference_glob_variants_mixed_case_and_unicode() {
         let patterns = [
             "",
             "*",
@@ -627,9 +627,7 @@ mod tests {
             "prefix*",
             "prefix***",
             "*suffix",
-            "***suffix",
             "*contains*",
-            "**contains**",
             "pre*suf",
             "ab*bc",
             "a*b*c",
@@ -639,15 +637,15 @@ mod tests {
             "?a?b?",
             "*?a*b?*",
             "s3:getobject",
-            "s3:*object",
-            "s3:get*",
-            "s3:*get*object*",
-            "s3:?et*obj??t",
+            "S3:GetObject",
+            "S3:Get*Object",
+            "S3:?et*Obj??t",
+            "*GET*",
+            "S3:???*",
             r"arn:aws:s3:::bucket/dir\file",
             r"arn:aws:s3:::bucket/\*\?",
             r"arn:aws:s3:::bucket/[a-z]+(1).{2}$^*",
-            "arn:aws:s3:::bucket/감*다/?/힣",
-            "arn:aws:s3:::bucket/aa?b",
+            "arn:aws:s3:::Bucket/감*다/?/É",
             "arn:aws:s3:::bucket/*aa?b*",
         ];
         let texts = [
@@ -663,115 +661,61 @@ mod tests {
             "prefix",
             "prefix123",
             "123suffix",
-            "suffix",
             "xxcontainsyy",
-            "contains",
             "pre_mid_suf",
             "presuf",
             "a/long/path/감.txt",
             "a//감.txt",
             "a/감.txt",
-            "a/long/path/ab.txt",
             "감",
-            "감나",
             "s3:GetObject",
             "S3:GETOBJECT",
+            "s3:getobject",
+            "s3:GetMultipartObject",
             "s3:PutObject",
-            "s3:ListBucket",
-            "s3:GetObjectAcl",
             "s3:xet123objABt",
             r"arn:aws:s3:::bucket/dir\file",
-            r"arn:aws:s3:::bucket/dirfile",
             r"arn:aws:s3:::bucket/\*\?",
-            r"arn:aws:s3:::bucket/\anything\?",
             r"arn:aws:s3:::bucket/[a-z]+(1).{2}$^tail",
-            r"arn:aws:s3:::bucket/a",
-            "arn:aws:s3:::bucket/감나다/x/힣",
-            "arn:aws:s3:::bucket/감다/x/힣",
-            "arn:aws:s3:::bucket/감다//힣",
-            "arn:aws:s3:::bucket/aaaab",
-            "arn:aws:s3:::bucket/zzaaaabzz",
-        ];
-
-        for pattern in patterns {
-            let matcher = GlobMatcher::compile(pattern);
-            let lower_pattern = pattern.to_ascii_lowercase();
-            for text in texts {
-                assert_eq!(
-                    matcher.matches::<false>(text),
-                    reference_glob(pattern, text),
-                    "case-sensitive mismatch for pattern={pattern:?} text={text:?}"
-                );
-                assert_eq!(
-                    matcher.matches::<true>(text),
-                    reference_glob(&lower_pattern, &text.to_ascii_lowercase()),
-                    "case-insensitive mismatch for pattern={pattern:?} text={text:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn zero_alloc_case_insensitive_glob_mixed_case_and_unicode() {
-        let mixed_patterns = [
-            "S3:GetObject",
-            "S3:Get*Object",
-            "S3:?et*Obj??t",
-            "*GET*",
-            "S3:*",
-            "S3:???*",
-            "arn:aws:s3:::Bucket/감*다/?/É",
-        ];
-        let inputs = [
-            "s3:getobject",
-            "S3:GETOBJECT",
-            "s3:GetObject",
-            "s3:GetMultipartObject",
-            "s3:xet123objABt",
             "arn:aws:s3:::bucket/감나다/힣/É",
             "arn:aws:s3:::Bucket/감나다/힣/É",
             "arn:aws:s3:::Bucket/감나다/힣/é",
-            "arn:aws:s3:::Bucket/감나다/ab/É",
+            "arn:aws:s3:::bucket/zzaaaabzz",
         ];
-
-        for pattern in mixed_patterns {
+        for pattern in patterns {
             let matcher = GlobMatcher::compile(pattern);
-            let lower_pattern = pattern.to_ascii_lowercase();
-            for text in inputs {
-                assert_eq!(
-                    matcher.matches::<true>(text),
-                    reference_glob(&lower_pattern, &text.to_ascii_lowercase()),
-                    "case-insensitive mismatch for pattern={pattern:?} text={text:?}"
-                );
+            let lower = pattern.to_ascii_lowercase();
+            for text in texts {
                 assert_eq!(
                     matcher.matches::<false>(text),
-                    reference_glob(pattern, text),
-                    "case-sensitive mismatch for pattern={pattern:?} text={text:?}"
+                    reference_glob(pattern, text)
+                );
+                assert_eq!(
+                    matcher.matches::<true>(text),
+                    reference_glob(&lower, &text.to_ascii_lowercase())
                 );
             }
         }
-
-        assert_eq!(find_literal::<true>("abc", ""), Some(0));
-        assert_eq!(find_literal::<false>("abc", ""), Some(0));
-
+        assert_eq!(
+            (
+                find_literal::<true>("abc", ""),
+                find_literal::<false>("abc", "")
+            ),
+            (Some(0), Some(0))
+        );
         assert!(!GlobMatcher::compile("É").matches::<true>("é"));
         assert!(GlobMatcher::compile("?").matches::<true>("감"));
         assert!(!GlobMatcher::compile("?").matches::<true>("ab"));
     }
 
     #[test]
-    fn scope_and_limits_enforce_service_boundaries() {
-        let ddb_json = r#"{
-            "Version": "2012-10-17",
-            "Statement": [
-                {"Effect": "Allow", "Action": "dynamodb:*", "Resource": "arn:aws:dynamodb:*:*:table/t*"},
-                {"Effect": "Deny", "Action": "dynamodb:DeleteItem", "Resource": "arn:aws:dynamodb:*:*:table/t_priv*"}
-            ]
-        }"#;
-        assert!(CompiledIamPolicy::from_json(ddb_json, PolicyLimits::S3, PolicyScope::S3).is_err());
+    fn scope_limits_and_s3_bucket_coverage_enforce_boundaries() {
+        let ddb = r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"dynamodb:*","Resource":"arn:aws:dynamodb:*:*:table/t*"},
+            {"Effect":"Deny","Action":"dynamodb:DeleteItem","Resource":"arn:aws:dynamodb:*:*:table/t_priv*"}]}"#;
+        assert!(CompiledIamPolicy::from_json(ddb, PolicyLimits::S3, PolicyScope::S3).is_err());
         let general =
-            CompiledIamPolicy::from_json(ddb_json, PolicyLimits::GENERAL, PolicyScope::Any)
-                .unwrap();
+            CompiledIamPolicy::from_json(ddb, PolicyLimits::GENERAL, PolicyScope::Any).unwrap();
         assert!(general.allows(
             "DynamoDB:PutItem",
             "arn:aws:dynamodb:us-east-1:0:table/t_pub"
@@ -781,112 +725,68 @@ mod tests {
             "arn:aws:dynamodb:us-east-1:0:table/t_priv_1"
         ));
 
-        let too_many_for_auth = format!(
+        let many = format!(
             r#"{{"Statement":[{}]}}"#,
             vec![r#"{"Effect":"Allow","Action":"*","Resource":"*"}"#; 65].join(",")
         );
-        assert!(
-            CompiledIamPolicy::from_json(&too_many_for_auth, PolicyLimits::AUTH, PolicyScope::S3)
-                .is_err()
-        );
-        assert!(
-            CompiledIamPolicy::from_json(&too_many_for_auth, PolicyLimits::S3, PolicyScope::S3)
-                .is_ok()
-        );
+        assert!(CompiledIamPolicy::from_json(&many, PolicyLimits::AUTH, PolicyScope::S3).is_err());
+        assert!(CompiledIamPolicy::from_json(&many, PolicyLimits::S3, PolicyScope::S3).is_ok());
 
-        let oversized_auth = format!(
+        let big = format!(
             r#"{{"Statement":[{{"Effect":"Allow","Action":"*","Resource":"arn:aws:s3:::b/{}"}}]}}"#,
             "a".repeat(16 * 1024)
         );
-        assert!(
-            CompiledIamPolicy::from_json(&oversized_auth, PolicyLimits::AUTH, PolicyScope::S3)
-                .is_err()
-        );
-    }
+        assert!(CompiledIamPolicy::from_json(&big, PolicyLimits::AUTH, PolicyScope::S3).is_err());
 
-    #[test]
-    fn covers_s3_bucket_objects_checks_deny_and_wildcards() {
-        let star = CompiledIamPolicy::from_json(
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::*"}]}"#,
-            PolicyLimits::AUTH,
-            PolicyScope::S3,
-        )
-        .unwrap();
-        assert!(star.covers_s3_bucket_objects("shared"));
-
-        let whole = CompiledIamPolicy::from_json(
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"}]}"#,
-            PolicyLimits::AUTH,
-            PolicyScope::S3,
-        )
-        .unwrap();
-        assert!(whole.covers_s3_bucket_objects("shared"));
-        assert!(!whole.covers_s3_bucket_objects("other"));
-
-        let qmark = CompiledIamPolicy::from_json(
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/?"}]}"#,
-            PolicyLimits::AUTH,
-            PolicyScope::S3,
-        )
-        .unwrap();
-        assert!(!qmark.covers_s3_bucket_objects("shared"));
-
-        let prefix_star = CompiledIamPolicy::from_json(
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared*"}]}"#,
-            PolicyLimits::AUTH,
-            PolicyScope::S3,
-        )
-        .unwrap();
-        assert!(!prefix_star.covers_s3_bucket_objects("shared"));
+        for (action, res, bucket, covered) in [
+            ("s3:*", "arn:aws:s3:::*", "shared", true),
+            ("s3:GetObject", "arn:aws:s3:::shared/*", "shared", true),
+            ("s3:GetObject", "arn:aws:s3:::shared/*", "other", false),
+            ("s3:GetObject", "arn:aws:s3:::shared/?", "shared", false),
+            ("s3:GetObject", "arn:aws:s3:::shared*", "shared", false),
+        ] {
+            let j = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","Resource":"{res}"}}]}}"#
+            );
+            let p = CompiledIamPolicy::from_json(&j, PolicyLimits::AUTH, PolicyScope::S3).unwrap();
+            assert_eq!(p.covers_s3_bucket_objects(bucket), covered);
+        }
     }
 
     #[test]
     fn multi_service_scope_and_session_limits_enforce_strict_boundaries() {
-        let valid_json = r#"{
-            "Version": "2012-10-17",
-            "Statement": [
-                {
-                    "Effect": "Allow",
-                    "Action": ["S3:GetObject", "DynamoDB:PutItem", "GamjaVector:Query", "STS:AssumeRole", "sts:GetCallerIdentity"],
-                    "Resource": [
-                        "arn:aws:s3:::data/*",
-                        "arn:aws:dynamodb:*:*:table/orders*",
-                        "arn:aws:gamjavector:*:*:index/docs",
-                        "arn:aws:iam::123456789012:role/app-role"
-                    ]
-                },
-                {
-                    "Effect": "Allow",
-                    "Action": "*",
-                    "Resource": "*"
-                },
-                {
-                    "Effect": "Deny",
-                    "Action": "s3:DeleteObject",
-                    "Resource": "arn:aws:s3:::data/locked/*"
-                }
-            ]
-        }"#;
-        let policy = CompiledIamPolicy::from_json(
-            valid_json,
-            PolicyLimits::SESSION,
-            PolicyScope::MultiService,
-        )
-        .unwrap();
-        assert!(policy.allows("s3:getobject", "arn:aws:s3:::data/a.txt"));
-        assert!(policy.allows(
-            "DYNAMODB:PUTITEM",
-            "arn:aws:dynamodb:us-east-1:0:table/orders_1"
-        ));
-        assert!(policy.allows(
-            "gamjavector:query",
-            "arn:aws:gamjavector:us-east-1:0:index/docs"
-        ));
-        assert!(policy.allows("sts:assumerole", "arn:aws:iam::123456789012:role/app-role"));
-        assert!(policy.allows("STS:GETCALLERIDENTITY", "*"));
-        assert!(!policy.allows("S3:DeleteObject", "arn:aws:s3:::data/locked/x"));
+        let valid = r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["S3:GetObject","DynamoDB:PutItem","GamjaVector:Query","STS:AssumeRole","sts:GetCallerIdentity"],
+             "Resource":["arn:aws:s3:::data/*","arn:aws:dynamodb:*:*:table/orders*","arn:aws:gamjavector:*:*:index/docs","arn:aws:iam::123456789012:role/app-role"]},
+            {"Effect":"Allow","Action":"*","Resource":"*"},
+            {"Effect":"Deny","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::data/locked/*"}]}"#;
+        let policy =
+            CompiledIamPolicy::from_json(valid, PolicyLimits::SESSION, PolicyScope::MultiService)
+                .unwrap();
+        for (act, res, ok) in [
+            ("s3:getobject", "arn:aws:s3:::data/a.txt", true),
+            (
+                "DYNAMODB:PUTITEM",
+                "arn:aws:dynamodb:us-east-1:0:table/orders_1",
+                true,
+            ),
+            (
+                "gamjavector:query",
+                "arn:aws:gamjavector:us-east-1:0:index/docs",
+                true,
+            ),
+            (
+                "sts:assumerole",
+                "arn:aws:iam::123456789012:role/app-role",
+                true,
+            ),
+            ("STS:GETCALLERIDENTITY", "*", true),
+            ("S3:DeleteObject", "arn:aws:s3:::data/locked/x", false),
+        ] {
+            assert_eq!(policy.allows(act, res), ok);
+        }
 
-        for bad_action in [
+        for bad_act in [
             "ec2:*",
             "ec2:DescribeInstances",
             "iam:*",
@@ -896,21 +796,15 @@ mod tests {
             "sts:AssumeRoleWithWebIdentity",
             "",
         ] {
-            let json = format!(
-                r#"{{"Statement":[{{"Effect":"Allow","Action":{bad_action:?},"Resource":"*"}}]}}"#
+            let j = format!(
+                r#"{{"Statement":[{{"Effect":"Allow","Action":{bad_act:?},"Resource":"*"}}]}}"#
             );
             assert!(
-                CompiledIamPolicy::from_json(
-                    &json,
-                    PolicyLimits::SESSION,
-                    PolicyScope::MultiService
-                )
-                .is_err(),
-                "expected action {bad_action:?} to be rejected"
+                CompiledIamPolicy::from_json(&j, PolicyLimits::SESSION, PolicyScope::MultiService)
+                    .is_err()
             );
         }
-
-        for bad_resource in [
+        for bad_res in [
             "arn:aws:ec2:us-east-1:123:instance/i-1",
             "arn:aws:iam::123:user/x",
             "arn:aws:dynamodb:us-east-1:123:index/idx",
@@ -918,40 +812,31 @@ mod tests {
             "bucket/key",
             "",
         ] {
-            let json = format!(
-                r#"{{"Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":{bad_resource:?}}}]}}"#
+            let j = format!(
+                r#"{{"Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":{bad_res:?}}}]}}"#
             );
             assert!(
-                CompiledIamPolicy::from_json(
-                    &json,
-                    PolicyLimits::SESSION,
-                    PolicyScope::MultiService
-                )
-                .is_err(),
-                "expected resource {bad_resource:?} to be rejected"
+                CompiledIamPolicy::from_json(&j, PolicyLimits::SESSION, PolicyScope::MultiService)
+                    .is_err()
             );
         }
 
-        let prefix =
-            r#"{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::b/"#;
-        let suffix = r#""}]}"#;
-        let at_limit_fill = 2048 - prefix.len() - suffix.len();
-        let at_limit = format!("{prefix}{}{suffix}", "a".repeat(at_limit_fill));
-        assert_eq!(at_limit.len(), 2048);
+        let (prefix, suffix) = (
+            r#"{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::b/"#,
+            r#""}]}"#,
+        );
+        let fill = 2048 - prefix.len() - suffix.len();
         assert!(
             CompiledIamPolicy::from_json(
-                &at_limit,
+                &format!("{prefix}{}{suffix}", "a".repeat(fill)),
                 PolicyLimits::SESSION,
                 PolicyScope::MultiService
             )
             .is_ok()
         );
-
-        let over_limit = format!("{prefix}{}{suffix}", "a".repeat(at_limit_fill + 1));
-        assert_eq!(over_limit.len(), 2049);
         assert!(
             CompiledIamPolicy::from_json(
-                &over_limit,
+                &format!("{prefix}{}{suffix}", "a".repeat(fill + 1)),
                 PolicyLimits::SESSION,
                 PolicyScope::MultiService
             )

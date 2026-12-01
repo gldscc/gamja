@@ -356,29 +356,29 @@ impl MaintenanceConflictGuard {
 mod tests {
     use super::*;
 
-    fn sample_alert(id: &str, ts: u64) -> AlertEvent {
+    fn alert(id: &str, subject: &str, event_type: &str, ts: u64) -> AlertEvent {
         AlertEvent {
-            event_id: id.to_owned(),
-            cluster: "prod-kr".to_owned(),
-            zone: "az-a".to_owned(),
-            subject: "node-01".to_owned(),
-            event_type: "io.gamja.disk.io_slow".to_owned(),
+            event_id: id.into(),
+            cluster: "prod-kr".into(),
+            zone: "az-a".into(),
+            subject: subject.into(),
+            event_type: event_type.into(),
             severity: EventSeverity::Warning,
             timestamp_ms: ts,
-            summary: "nvme0 p99 > 200ms".to_owned(),
+            summary: "nvme0 p99 > 200ms".into(),
             details: serde_json::Value::Null,
         }
     }
 
     #[test]
-    fn coalescer_groups_within_60s_and_splits_after() {
-        let mut coalescer = IncidentCoalescer::new(60);
+    fn coalescer_window_maintenance_guard_and_storm_bounds() {
+        let mut c = IncidentCoalescer::new(60);
         assert!(matches!(
-            coalescer.ingest(&sample_alert("e1", 10_000)),
+            c.ingest(&alert("e1", "node-01", "io.gamja.disk.io_slow", 10_000)),
             CoalesceDecision::NewRoot(_)
         ));
         assert!(matches!(
-            coalescer.ingest(&sample_alert("e2", 40_000)),
+            c.ingest(&alert("e2", "node-01", "io.gamja.disk.io_slow", 40_000)),
             CoalesceDecision::SuppressedDuplicate {
                 alert_count: 2,
                 suppressed_duplicates: 1,
@@ -386,23 +386,20 @@ mod tests {
             }
         ));
         assert!(matches!(
-            coalescer.ingest(&sample_alert("e3", 71_000)),
+            c.ingest(&alert("e3", "node-01", "io.gamja.disk.io_slow", 71_000)),
             CoalesceDecision::NewRoot(_)
         ));
-    }
 
-    #[test]
-    fn maintenance_guard_matches_cluster_and_node_markers() {
         let mut guard = MaintenanceConflictGuard::new();
         guard.register_marker(MaintenanceMarker {
-            marker_id: "m1".to_owned(),
+            marker_id: "m1".into(),
             kind: MaintenanceKind::RollingUpgrade,
-            cluster: "prod-kr".to_owned(),
-            zone: Some("az-a".to_owned()),
+            cluster: "prod-kr".into(),
+            zone: Some("az-a".into()),
             subject: None,
             started_at_ms: 1_000,
             expires_at_ms: Some(10_000),
-            reason: "rolling v2.1".to_owned(),
+            reason: "v2.1".into(),
         });
         assert!(
             guard
@@ -419,67 +416,69 @@ mod tests {
                 .active_conflict("prod-kr", Some("az-a"), Some("node-01"), 11_000)
                 .is_none()
         );
-    }
 
-    #[test]
-    fn coalescer_storm_caps_active_incidents_and_metadata_while_preserving_counts() {
-        let mut high_card = IncidentCoalescer::new(60);
-        let mut first_id = String::new();
-        let mut last_id = String::new();
+        let (mut hc, mut first, mut last) =
+            (IncidentCoalescer::new(60), String::new(), String::new());
         for i in 0..10_000u64 {
-            let mut alert = sample_alert(&format!("hc-{i}"), 10_000 + (i % 500));
-            alert.subject = format!("ephemeral-pod-{i}");
-            let decision = high_card.ingest(&alert);
-            let CoalesceDecision::NewRoot(inc) = decision else {
-                panic!("expected NewRoot for distinct subject #{i}");
+            let CoalesceDecision::NewRoot(inc) = hc.ingest(&alert(
+                &format!("hc-{i}"),
+                &format!("pod-{i}"),
+                "io.gamja.disk.io_slow",
+                10_000 + (i % 500),
+            )) else {
+                panic!()
             };
             if i == 0 {
-                first_id = inc.incident_id;
+                first = inc.incident_id;
             } else if i == 9_999 {
-                last_id = inc.incident_id;
+                last = inc.incident_id;
             }
-            assert!(high_card.active_incidents().len() <= MAX_ACTIVE_INCIDENTS);
+            assert!(hc.active_incidents().len() <= MAX_ACTIVE_INCIDENTS);
         }
-        assert_eq!(high_card.active_incidents().len(), MAX_ACTIVE_INCIDENTS);
-        assert!(high_card.get(&first_id).is_none());
-        assert!(high_card.get(&last_id).is_some());
-
-        // Advancing beyond window prunes expired incidents before inserting new ones.
-        let mut post_expiry = sample_alert("after-expiry", 100_000);
-        post_expiry.subject = "fresh-node".to_owned();
+        assert!(
+            hc.active_incidents().len() == MAX_ACTIVE_INCIDENTS
+                && hc.get(&first).is_none()
+                && hc.get(&last).is_some()
+        );
         assert!(matches!(
-            high_card.ingest(&post_expiry),
+            hc.ingest(&alert("after", "fresh", "io.gamja.disk.io_slow", 100_000)),
             CoalesceDecision::NewRoot(_)
         ));
-        assert_eq!(high_card.active_incidents().len(), 1);
+        assert_eq!(hc.active_incidents().len(), 1);
 
-        // 10,000 repeated alerts on one subject cap correlated_event_ids & event_types while
-        // preserving exact alert_count and suppressed_duplicates.
-        let mut repeated = IncidentCoalescer::new(60);
-        let mut root_id = String::new();
+        let (mut rep, mut root) = (IncidentCoalescer::new(60), String::new());
         for i in 0..10_000usize {
-            let mut alert = sample_alert(&format!("storm-evt-{i}"), 20_000 + (i as u64 % 1_000));
-            alert.event_type = format!("io.gamja.alert.type_{}", i % 64);
-            match repeated.ingest(&alert) {
+            let a = alert(
+                &format!("s-{i}"),
+                "node-01",
+                &format!("io.gamja.t_{}", i % 64),
+                20_000 + (i as u64 % 1_000),
+            );
+            match rep.ingest(&a) {
                 CoalesceDecision::NewRoot(inc) => {
                     assert_eq!(i, 0);
-                    root_id = inc.incident_id;
+                    root = inc.incident_id;
                 }
                 CoalesceDecision::SuppressedDuplicate {
                     incident_id,
                     alert_count,
                     suppressed_duplicates,
                 } => {
-                    assert_eq!(incident_id, root_id);
-                    assert_eq!(alert_count, i + 1);
-                    assert_eq!(suppressed_duplicates, i);
+                    assert!(
+                        incident_id == root && alert_count == i + 1 && suppressed_duplicates == i
+                    );
                 }
             }
         }
-        let inc = repeated.get(&root_id).expect("root incident retained");
-        assert_eq!(inc.alert_count, 10_000);
-        assert_eq!(inc.suppressed_duplicates, 9_999);
-        assert_eq!(inc.correlated_event_ids.len(), MAX_CORRELATED_EVENT_IDS);
-        assert_eq!(inc.event_types.len(), MAX_EVENT_TYPES);
+        let inc = rep.get(&root).unwrap();
+        assert_eq!(
+            (
+                inc.alert_count,
+                inc.suppressed_duplicates,
+                inc.correlated_event_ids.len(),
+                inc.event_types.len()
+            ),
+            (10_000, 9_999, MAX_CORRELATED_EVENT_IDS, MAX_EVENT_TYPES)
+        );
     }
 }

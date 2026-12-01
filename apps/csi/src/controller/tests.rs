@@ -1,22 +1,33 @@
 use super::{
-    Controller, DetachAuthority, Ledger, PublishGrant, Target, control::Control, rpc::MIN_VOLUME,
+    Controller, DetachAuthority, HeldLane, LaneRelocation, Ledger, LiveRelocation, PublishGrant,
+    ResumedLane, RouteChange, Target,
+    control::Control,
+    ledger::{Attachment, Phase, Volume},
+    rpc::MIN_VOLUME,
 };
 use crate::{
     blocking::Serial,
     config::{self, Route, STRIPE_BYTES},
     csi,
 };
-use contracts::block::{
-    Attachment as Grant, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId, VolumeLayout,
+use contracts::{
+    block::{
+        Access, Attachment as Grant, BlockAdmin, BlockOwner, RelocationAction, RelocationRequest,
+        RelocationState, SECTOR_BYTES, VolumeId, VolumeLayout,
+    },
+    routing::{OwnerEpoch, OwnerMap, ShardId},
 };
-use contracts::routing::OwnerMap;
-use contracts::routing::{OwnerEpoch, ShardId};
 use csi::controller_server::Controller as _;
 use model::Error;
 use node::{BlockFrontend, BlockRoute};
 use pool::block::NativeBlockShard;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 use tonic::Request;
 use volume::{Limits, Store, device::Group};
 
@@ -24,8 +35,20 @@ struct Interrupt {
     owner: Arc<NativeBlockShard>,
     fail: AtomicBool,
     fail_revoke: AtomicBool,
-    revoke_attempts: std::sync::atomic::AtomicUsize,
+    revoke_attempts: AtomicUsize,
     fail_activation_ack: AtomicBool,
+}
+
+impl Interrupt {
+    fn new(owner: Arc<NativeBlockShard>, fail: bool, fail_act: bool) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            fail: AtomicBool::new(fail),
+            fail_revoke: AtomicBool::new(false),
+            revoke_attempts: AtomicUsize::new(0),
+            fail_activation_ack: AtomicBool::new(fail_act),
+        })
+    }
 }
 
 impl BlockAdmin for Interrupt {
@@ -35,40 +58,35 @@ impl BlockAdmin for Interrupt {
     fn pool_id(&self) -> [u8; 16] {
         self.owner.pool_id()
     }
-    fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> model::Result<()> {
-        self.owner.create(volume, epoch, bytes)
+    fn create(&self, v: VolumeId, e: OwnerEpoch, b: u64) -> model::Result<()> {
+        self.owner.create(v, e, b)
     }
-    fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, grant: Grant) -> model::Result<()> {
+    fn grant(&self, v: VolumeId, e: OwnerEpoch, g: Grant) -> model::Result<()> {
         if self.fail.swap(false, Ordering::AcqRel) {
-            return Err(Error::ResourceExhausted(
-                "test owner interrupted before grant".into(),
-            ));
+            return Err(Error::ResourceExhausted("interrupted before grant".into()));
         }
-        self.owner.grant(volume, epoch, grant)
+        self.owner.grant(v, e, g)
     }
-    fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, grant: Grant) -> model::Result<()> {
+    fn revoke(&self, v: VolumeId, e: OwnerEpoch, g: Grant) -> model::Result<()> {
         self.revoke_attempts.fetch_add(1, Ordering::AcqRel);
         if self.fail_revoke.swap(false, Ordering::AcqRel) {
-            return Err(Error::ResourceExhausted(
-                "test owner interrupted before revocation".into(),
-            ));
+            return Err(Error::ResourceExhausted("interrupted before revoke".into()));
         }
-        self.owner.revoke(volume, epoch, grant)
+        self.owner.revoke(v, e, g)
     }
-    fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> model::Result<()> {
-        self.owner.delete(volume, epoch)
+    fn delete(&self, v: VolumeId, e: OwnerEpoch) -> model::Result<()> {
+        self.owner.delete(v, e)
     }
     fn activate_relocation(
         &self,
-        volume: VolumeId,
-        epoch: OwnerEpoch,
-        proof: contracts::block::Relocation,
-        attachment: Grant,
+        v: VolumeId,
+        e: OwnerEpoch,
+        p: contracts::block::Relocation,
+        a: Grant,
     ) -> model::Result<()> {
-        self.owner
-            .activate_relocation(volume, epoch, proof, attachment)?;
+        self.owner.activate_relocation(v, e, p, a)?;
         if self.fail_activation_ack.swap(false, Ordering::AcqRel) {
-            return Err(Error::OutcomeUnknown("activation reply was lost".into()));
+            return Err(Error::OutcomeUnknown("activation reply lost".into()));
         }
         Ok(())
     }
@@ -79,50 +97,45 @@ impl DetachAuthority for AtomicBool {
         if self.load(Ordering::Acquire) {
             Ok(())
         } else {
-            Err(Error::Conflict("test worker remains powered on".into()))
+            Err(Error::Conflict("powered on".into()))
         }
     }
 }
 
-#[tokio::test]
-async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
--> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let create_owner = |shard| -> model::Result<Arc<NativeBlockShard>> {
-        Ok(Arc::new(NativeBlockShard::new(
-            Arc::new(Store::new(
-                Group::create_image(dir.path().join(format!("pool-{shard}")), 16 << 20)?,
-                Limits::default(),
-            )?),
-            ShardId(shard),
-        )))
-    };
-    let a = create_owner(1)?;
-    let b = create_owner(2)?;
-    let later = Arc::new(Interrupt {
-        owner: b.clone(),
-        fail: AtomicBool::new(true),
-        fail_revoke: AtomicBool::new(false),
-        revoke_attempts: std::sync::atomic::AtomicUsize::new(0),
-        fail_activation_ack: AtomicBool::new(false),
-    });
-    let targets = || {
-        [
-            (1, a.clone() as Arc<dyn BlockAdmin>),
-            (2, later.clone() as Arc<dyn BlockAdmin>),
-        ]
+fn open_owner(
+    dir: &tempfile::TempDir,
+    name: &str,
+    shard: u32,
+    size: u64,
+) -> model::Result<Arc<NativeBlockShard>> {
+    let grp = Group::create_image(dir.path().join(name), size)?;
+    Ok(Arc::new(NativeBlockShard::new(
+        Arc::new(Store::new(grp, Limits::default())?),
+        ShardId(shard),
+    )))
+}
+
+fn mk_route(owner: &NativeBlockShard, epoch: u64, port: u16) -> Route {
+    Route {
+        shard: owner.shard().0,
+        pool: config::hex(owner.pool_id()),
+        address: format!("127.0.0.1:{port}").parse().unwrap(),
+        epoch,
+    }
+}
+
+fn mk_targets(
+    cap: u64,
+    items: impl IntoIterator<Item = (Route, Arc<dyn BlockAdmin>)>,
+) -> BTreeMap<String, Target> {
+    items
         .into_iter()
-        .map(|(id, admin)| {
+        .map(|(route, admin)| {
             (
-                config::hex(admin.pool_id()),
+                route.pool.clone(),
                 Target {
-                    route: Route {
-                        shard: id,
-                        pool: config::hex(admin.pool_id()),
-                        address: format!("127.0.0.1:94{id:02}").parse().unwrap(),
-                        epoch: 1,
-                    },
-                    capacity: MIN_VOLUME / 2,
+                    route,
+                    capacity: cap,
                     node: None,
                     weight: 1,
                     admin,
@@ -130,43 +143,89 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
             )
         })
         .collect()
+}
+
+fn mk_vol(
+    id: &str,
+    name: &str,
+    bytes: u64,
+    routes: [Route; 2],
+    generation: u64,
+    att: Attachment,
+) -> Volume {
+    Volume {
+        id: id.into(),
+        name: name.into(),
+        bytes,
+        routes,
+        phase: Phase::Ready,
+        generation,
+        attachment: att,
+    }
+}
+
+#[tokio::test]
+async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let a = open_owner(&dir, "pool-1", 1, 16 << 20)?;
+    let b = open_owner(&dir, "pool-2", 2, 16 << 20)?;
+    let later = Interrupt::new(b.clone(), true, false);
+    let targets = || {
+        mk_targets(
+            MIN_VOLUME / 2,
+            [
+                (mk_route(&a, 1, 9401), a.clone() as Arc<dyn BlockAdmin>),
+                (mk_route(&b, 1, 9402), later.clone() as Arc<dyn BlockAdmin>),
+            ],
+        )
     };
-    let cluster = [4; 16];
-    let state = dir.path().join("controller.img");
-    let power_off = Arc::new(AtomicBool::new(false));
+    let (cluster, state, power_off) = (
+        [4; 16],
+        dir.path().join("controller.img"),
+        Arc::new(AtomicBool::new(false)),
+    );
     let now = transport::unix_now_secs();
     let (_, ca) = transport::CaAuthority::generate("csi-test-cluster", now)?;
     let ca_pin = ca.sha256_pin();
-    let server_keys = transport::generate_keypair_and_pop(|_| Vec::new())?;
-    let server_ip = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
-    let server_dns = ["localhost".to_owned()];
-    let server_cert = ca.sign_leaf(&transport::LeafCertSpec {
-        serial: 1,
-        role: contracts::controller::PeerRole::Controller,
-        node_id: "ctrl-test",
-        dns_names: &server_dns,
-        ip_addrs: &server_ip,
-        pubkey_sec1: &server_keys.pubkey_sec1,
-        ttl_secs: 3600,
-        now_unix_secs: now,
-    })?;
-    let client_keys = transport::generate_keypair_and_pop(|_| Vec::new())?;
-    let client_cert = ca.sign_leaf(&transport::LeafCertSpec {
-        serial: 2,
-        role: contracts::controller::PeerRole::CsiController,
-        node_id: "csi-test",
-        dns_names: &[],
-        ip_addrs: &[],
-        pubkey_sec1: &client_keys.pubkey_sec1,
-        ttl_secs: 3600,
-        now_unix_secs: now,
-    })?;
-    let serve_control = |port| {
+    let sk = transport::generate_keypair_and_pop(|_| Vec::new())?;
+    let ck = transport::generate_keypair_and_pop(|_| Vec::new())?;
+    let s_ip = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+    let s_dns = ["localhost".to_owned()];
+    let sign = |serial, role, node_id, dns: &[String], ips: &[std::net::IpAddr], pk: &[u8]| {
+        ca.sign_leaf(&transport::LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: dns,
+            ip_addrs: ips,
+            pubkey_sec1: pk,
+            ttl_secs: 3600,
+            now_unix_secs: now,
+        })
+    };
+    let scert = sign(
+        1,
+        contracts::controller::PeerRole::Controller,
+        "ctrl-test",
+        &s_dns,
+        &s_ip,
+        &sk.pubkey_sec1,
+    )?;
+    let ccert = sign(
+        2,
+        contracts::controller::PeerRole::CsiController,
+        "csi-test",
+        &[],
+        &[],
+        &ck.pubkey_sec1,
+    )?;
+    let serve = |port| {
         let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let handler: Arc<transport::ControllerHandler> = Arc::new(move |req| {
+        let h: Arc<transport::ControllerHandler> = Arc::new(move |req| {
             Box::pin(async move {
                 if req.path == "/v1/ctrl/cluster/snapshot" {
-                    let snapshot = contracts::controller::ClusterSnapshot {
+                    let snap = contracts::controller::ClusterSnapshot {
                         cluster_id: "csi-test-cluster".into(),
                         revision: 1,
                         term: contracts::replication::AuthorityTerm(1),
@@ -175,9 +234,9 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
                         leader_id: contracts::replication::ReplicaId([1; 16]),
                         leader_addr: format!("https://{addr}"),
                         quorum_size: 1,
-                        controllers: Vec::new(),
-                        agents: Vec::new(),
-                        replica_groups: Vec::new(),
+                        controllers: vec![],
+                        agents: vec![],
+                        replica_groups: vec![],
                         ca_sha256_pin: ca_pin,
                         active_join_tokens: 0,
                         issued_certs_count: 2,
@@ -185,10 +244,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
                         audit_head_hash: [0; 32],
                         captured_at_ms: 0,
                     };
-                    transport::ControllerHttpResponse::json(
-                        200,
-                        serde_json::to_vec(&snapshot).unwrap(),
-                    )
+                    transport::ControllerHttpResponse::json(200, serde_json::to_vec(&snap).unwrap())
                 } else {
                     transport::ControllerHttpResponse::json(404, b"{}".to_vec())
                 }
@@ -196,34 +252,36 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
         });
         transport::start_controller_tls(
             transport::ServerConfig::mtls(addr),
-            transport::MultiplexServices::default().with_controller_api(handler),
-            server_cert.cert_pem.as_bytes(),
-            server_keys.key_pem.as_bytes(),
+            transport::MultiplexServices::default().with_controller_api(h),
+            scert.cert_pem.as_bytes(),
+            sk.key_pem.as_bytes(),
             ca.cert_pem().as_bytes(),
         )
     };
-    let authority = serve_control(0)?;
-    let authority_port = authority.address().port();
-    let seeds = vec![format!("https://127.0.0.1:{authority_port}")];
+    let authority = serve(0)?;
+    let port = authority.address().port();
+    let seeds = vec![format!("https://127.0.0.1:{port}")];
     let open = || {
+        let cli = transport::ControllerClient::connect_mtls(
+            seeds.clone(),
+            ca.cert_pem().as_bytes(),
+            ccert.cert_pem.as_bytes(),
+            ck.key_pem.as_bytes(),
+        )?;
+        let ctrl = Control::new(
+            Ledger::open(&state, &cluster)?,
+            cluster,
+            targets(),
+            Some(power_off.clone()),
+            Some(cli),
+            false,
+        )?;
         Ok::<_, model::Error>(Controller {
-            operations: Serial::new(Control::new(
-                Ledger::open(&state, &cluster)?,
-                cluster,
-                targets(),
-                Some(power_off.clone()),
-                Some(transport::ControllerClient::connect_mtls(
-                    seeds.clone(),
-                    ca.cert_pem().as_bytes(),
-                    client_cert.cert_pem.as_bytes(),
-                    client_keys.key_pem.as_bytes(),
-                )?),
-                false,
-            )?),
+            operations: Serial::new(ctrl),
         })
     };
-    let control = open()?;
-    let capability = csi::VolumeCapability {
+
+    let cap = csi::VolumeCapability {
         access_type: Some(csi::volume_capability::AccessType::Block(
             csi::volume_capability::BlockVolume {},
         )),
@@ -231,79 +289,79 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
             mode: csi::volume_capability::access_mode::Mode::SingleNodeWriter as i32,
         }),
     };
-    let create = |name: &str| {
+    let mk_create = |n: &str| {
         Request::new(csi::CreateVolumeRequest {
-            name: name.into(),
-            volume_capabilities: vec![capability.clone()],
+            name: n.into(),
+            volume_capabilities: vec![cap.clone()],
             ..Default::default()
         })
     };
+    let control = open()?;
     let id = control
-        .create_volume(create("first"))
+        .create_volume(mk_create("first"))
         .await?
         .into_inner()
         .volume
         .unwrap()
         .volume_id;
+    let id2 = control
+        .create_volume(mk_create("first"))
+        .await?
+        .into_inner()
+        .volume
+        .unwrap()
+        .volume_id;
+    assert_eq!(id2, id);
     assert_eq!(
         control
-            .create_volume(create("first"))
-            .await?
-            .into_inner()
-            .volume
-            .unwrap()
-            .volume_id,
-        id
-    );
-    assert_eq!(
-        control
-            .create_volume(create("second"))
+            .create_volume(mk_create("second"))
             .await
             .unwrap_err()
             .code(),
         tonic::Code::ResourceExhausted
     );
+
     let old = format!("old@{}", config::hex([5; 16]));
     let next = format!("next@{}", config::hex([6; 16]));
-    let publish = |node: &str| {
+    let mk_pub = |n: &str| {
         Request::new(csi::ControllerPublishVolumeRequest {
             volume_id: id.clone(),
-            node_id: node.into(),
-            volume_capability: Some(capability.clone()),
+            node_id: n.into(),
+            volume_capability: Some(cap.clone()),
             ..Default::default()
         })
     };
-    let unpublish = |node: &str| {
+    let mk_unpub = |n: &str| {
         Request::new(csi::ControllerUnpublishVolumeRequest {
             volume_id: id.clone(),
-            node_id: node.into(),
+            node_id: n.into(),
             ..Default::default()
         })
     };
-    let delete = || {
+    let mk_del = || {
         Request::new(csi::DeleteVolumeRequest {
             volume_id: id.clone(),
             ..Default::default()
         })
     };
+
     assert!(
         control
-            .controller_publish_volume(publish(&old))
+            .controller_publish_volume(mk_pub(&old))
             .await
             .is_err()
     );
     drop(control);
-
     let control = open()?;
     assert!(
         control
-            .controller_publish_volume(publish(&next))
+            .controller_publish_volume(mk_pub(&next))
             .await
             .is_err()
     );
     assert!(
         control
-            .controller_unpublish_volume(unpublish(&old))
+            .controller_unpublish_volume(mk_unpub(&old))
             .await
             .is_err()
     );
@@ -312,46 +370,50 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
     later.fail_revoke.store(true, Ordering::Release);
     assert!(
         control
-            .controller_unpublish_volume(unpublish(&old))
+            .controller_unpublish_volume(mk_unpub(&old))
             .await
             .is_err()
     );
     assert!(
         control
-            .controller_publish_volume(publish(&next))
+            .controller_publish_volume(mk_pub(&next))
             .await
             .is_err()
     );
-    control.controller_unpublish_volume(unpublish(&old)).await?;
+    control.controller_unpublish_volume(mk_unpub(&old)).await?;
+
     let volume = VolumeId(config::identity(&id)?);
     let stale = Grant {
         generation: 1,
         writer: [5; 16],
     };
-    assert!(a.grant(volume, OwnerEpoch(1), stale).is_err());
-    assert!(b.grant(volume, OwnerEpoch(1), stale).is_err());
+    assert!(
+        a.grant(volume, OwnerEpoch(1), stale).is_err()
+            && b.grant(volume, OwnerEpoch(1), stale).is_err()
+    );
     authority.shutdown()?;
     assert_eq!(
         control
-            .controller_publish_volume(publish(&next))
+            .controller_publish_volume(mk_pub(&next))
             .await
             .unwrap_err()
             .code(),
-        tonic::Code::Unavailable,
+        tonic::Code::Unavailable
     );
-    let authority = serve_control(authority_port)?;
-    let expected = control
-        .controller_publish_volume(publish(&next))
+
+    let authority = serve(port)?;
+    let exp = control
+        .controller_publish_volume(mk_pub(&next))
         .await?
         .into_inner();
     assert_eq!(
         control
-            .controller_publish_volume(publish(&next))
+            .controller_publish_volume(mk_pub(&next))
             .await?
             .into_inner(),
-        expected
+        exp
     );
-    let grant: PublishGrant = serde_json::from_str(&expected.publish_context["gamja.grant"])?;
+    let grant: PublishGrant = serde_json::from_str(&exp.publish_context["gamja.grant"])?;
     assert_eq!(grant.generation, 2);
     let owners = OwnerMap::new(
         1,
@@ -376,13 +438,9 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
         volume,
         grant.bytes,
         STRIPE_BYTES,
-        grant
-            .routes
-            .iter()
-            .map(|route| ShardId(route.shard))
-            .collect(),
+        grant.routes.iter().map(|r| ShardId(r.shard)).collect(),
     )?;
-    let frontend = BlockFrontend::new(
+    let fe = BlockFrontend::new(
         layout,
         Arc::new(owners),
         Grant {
@@ -390,25 +448,29 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
             writer: [6; 16],
         },
     )?;
-    let payload = vec![7; SECTOR_BYTES * 2];
-    frontend.write_and_flush(STRIPE_BYTES - SECTOR_BYTES as u64, &payload)?;
-    let mut output = vec![0; payload.len()];
-    frontend.read(STRIPE_BYTES - SECTOR_BYTES as u64, &mut output)?;
-    assert_eq!(output, payload);
+    let (off, p1, mut out) = (
+        STRIPE_BYTES - SECTOR_BYTES as u64,
+        vec![7; SECTOR_BYTES * 2],
+        vec![0; SECTOR_BYTES * 2],
+    );
+    fe.write_and_flush(off, &p1)?;
+    fe.read(off, &mut out)?;
+    assert_eq!(out, p1);
+
     authority.shutdown()?;
-    let revocations = later.revoke_attempts.load(Ordering::Acquire);
+    let rev_before = later.revoke_attempts.load(Ordering::Acquire);
     assert_eq!(
         control
-            .controller_unpublish_volume(unpublish(&next))
+            .controller_unpublish_volume(mk_unpub(&next))
             .await
             .unwrap_err()
             .code(),
-        tonic::Code::Unavailable,
+        tonic::Code::Unavailable
     );
-    assert_eq!(later.revoke_attempts.load(Ordering::Acquire), revocations);
+    assert_eq!(later.revoke_attempts.load(Ordering::Acquire), rev_before);
     assert_eq!(
         control
-            .create_volume(create("second"))
+            .create_volume(mk_create("second"))
             .await
             .unwrap_err()
             .code(),
@@ -416,50 +478,185 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
     );
     assert!(
         control
-            .controller_publish_volume(publish(&old))
+            .controller_publish_volume(mk_pub(&old))
             .await
             .is_err()
     );
-    let payload = vec![8; SECTOR_BYTES * 2];
-    frontend.write_and_flush(STRIPE_BYTES - SECTOR_BYTES as u64, &payload)?;
-    frontend.read(STRIPE_BYTES - SECTOR_BYTES as u64, &mut output)?;
-    assert_eq!(output, payload);
-    let authority = serve_control(authority_port)?;
-    assert!(control.delete_volume(delete()).await.is_err());
-    control
-        .controller_unpublish_volume(unpublish(&next))
-        .await?;
-    assert!(frontend.flush().is_err());
-    control.delete_volume(delete()).await?;
-    control.delete_volume(delete()).await?;
-    assert!(control.create_volume(create("first")).await.is_err());
-    assert_ne!(
-        control
-            .create_volume(create("second"))
-            .await?
-            .into_inner()
-            .volume
-            .unwrap()
-            .volume_id,
-        id
-    );
+    let p2 = vec![8; SECTOR_BYTES * 2];
+    fe.write_and_flush(off, &p2)?;
+    fe.read(off, &mut out)?;
+    assert_eq!(out, p2);
+
+    let authority = serve(port)?;
+    assert!(control.delete_volume(mk_del()).await.is_err());
+    control.controller_unpublish_volume(mk_unpub(&next)).await?;
+    assert!(fe.flush().is_err());
+    control.delete_volume(mk_del()).await?;
+    control.delete_volume(mk_del()).await?;
+    assert!(control.create_volume(mk_create("first")).await.is_err());
+    let id3 = control
+        .create_volume(mk_create("second"))
+        .await?
+        .into_inner()
+        .volume
+        .unwrap()
+        .volume_id;
+    assert_ne!(id3, id);
     authority.shutdown()?;
     Ok(())
 }
 
 #[test]
 fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::Result<()> {
-    relocate_stripe(false)?;
-    relocate_stripe(true)
+    for live in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let first = open_owner(&dir, "first", 1, 16 << 20)?;
+        let second = open_owner(&dir, "second", 2, 16 << 20)?;
+        let succ = open_owner(&dir, "successor", 1, 16 << 20)?;
+        let (old_ep, next_ep, vol, cap) = (
+            OwnerEpoch(1),
+            OwnerEpoch(2),
+            VolumeId([4; 16]),
+            STRIPE_BYTES,
+        );
+        let old_g = Grant {
+            generation: 1,
+            writer: [5; 16],
+        };
+        let acc = |s, e, g| Access {
+            volume: vol,
+            shard: ShardId(s),
+            owner_epoch: e,
+            attachment: g,
+        };
+        for sh in [&first, &second] {
+            sh.create(vol, old_ep, cap)?;
+            sh.grant(vol, old_ep, old_g)?;
+        }
+        let exp = [7; SECTOR_BYTES];
+        first.write_and_flush(acc(1, old_ep, old_g), 0, &exp)?;
+        second.write_and_flush(acc(2, old_ep, old_g), 0, &exp)?;
+        let node = format!("source@{}", config::hex(old_g.writer));
+        if !live {
+            first.revoke(vol, old_ep, old_g)?;
+            second.revoke(vol, old_ep, old_g)?;
+        }
+
+        let (src, sib, dst) = (
+            mk_route(&first, 1, 9401),
+            mk_route(&second, 1, 9402),
+            mk_route(&succ, 2, 9403),
+        );
+        let vid = config::hex(vol.0);
+        let change = || RouteChange {
+            volume: vid.clone(),
+            source: src.clone(),
+            destination: dst.clone(),
+        };
+        let intent = || LiveRelocation {
+            change: change(),
+            node: node.clone(),
+            generation: old_g.generation,
+        };
+        let (state, cluster) = (dir.path().join("reloc.img"), [9; 16]);
+        let att = if live {
+            Attachment::Active(node.clone())
+        } else {
+            Attachment::Detached
+        };
+        Ledger::open(&state, &cluster)?.save(&mk_vol(
+            &vid,
+            "attached-data",
+            cap * 2,
+            [src.clone(), sib.clone()],
+            1,
+            att,
+        ))?;
+        let targets = || {
+            mk_targets(
+                cap,
+                [
+                    (src.clone(), first.clone() as Arc<dyn BlockAdmin>),
+                    (sib.clone(), second.clone() as Arc<dyn BlockAdmin>),
+                    (dst.clone(), succ.clone() as Arc<dyn BlockAdmin>),
+                ],
+            )
+        };
+        let open_ctrl = |t| {
+            Control::new(
+                Ledger::open(&state, &cluster)?,
+                cluster,
+                t,
+                None,
+                None,
+                true,
+            )
+        };
+        let ctrl = open_ctrl(targets())?;
+        let ctrl = if live {
+            ctrl.fence_live(intent())?;
+            assert!(
+                ctrl.publish(&vid, node.clone()).is_err() && ctrl.unpublish(&vid, &node).is_err()
+            );
+            assert!(ctrl.finish_live(intent()).is_err());
+            drop(ctrl);
+            let reopened = open_ctrl(targets())?;
+            reopened.fence_live(intent())?;
+            assert!(
+                first.flush(acc(1, old_ep, old_g)).is_err()
+                    && second.flush(acc(2, old_ep, old_g)).is_err()
+            );
+            reopened
+        } else {
+            assert!(ctrl.rebind(change()).is_err());
+            ctrl
+        };
+        assert_eq!(first.move_volume_to(&succ, vol, old_ep)?, next_ep);
+        let writer = if live {
+            let g = ctrl.finish_live(intent())?;
+            assert_eq!(g, ctrl.finish_live(intent())?);
+            old_g.writer
+        } else {
+            ctrl.rebind(change())?;
+            ctrl.rebind(change())?;
+            [6; 16]
+        };
+        drop(ctrl);
+
+        let mut live_t = targets();
+        live_t.remove(&src.pool);
+        let ctrl = open_ctrl(live_t)?;
+        let pub_node = if live {
+            node
+        } else {
+            format!("next@{}", config::hex(writer))
+        };
+        let g = ctrl.publish(&vid, pub_node).unwrap();
+        assert_eq!((g.routes, g.generation), (vec![dst, sib], 2));
+        assert!(
+            first.write(acc(1, old_ep, old_g), 0, &exp).is_err()
+                && succ.write(acc(1, next_ep, old_g), 0, &exp).is_err()
+        );
+        let mut data = [0; SECTOR_BYTES];
+        succ.read(
+            acc(
+                1,
+                next_ep,
+                Grant {
+                    generation: 2,
+                    writer,
+                },
+            ),
+            0,
+            &mut data,
+        )?;
+        assert_eq!(data, exp);
+    }
+    Ok(())
 }
 
 #[test]
 fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> model::Result<()> {
-    use super::ledger::{Attachment, Phase, Volume};
-    use super::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
-    use contracts::block::{Access, RelocationAction, RelocationRequest, RelocationState};
-    use std::sync::Mutex;
-
     struct Source {
         owner: Arc<NativeBlockShard>,
         target: Arc<NativeBlockShard>,
@@ -487,7 +684,7 @@ fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> mode
         }
         fn relocate(
             &self,
-            request: RelocationRequest,
+            req: RelocationRequest,
             action: RelocationAction,
         ) -> model::Result<RelocationState> {
             let mut copy = self.copy.lock().unwrap();
@@ -495,7 +692,7 @@ fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> mode
                 RelocationAction::Prepare => {
                     *copy = Some(
                         self.owner
-                            .prepare_owned_cow_relocation(self.target.clone(), request.source)?,
+                            .prepare_owned_cow_relocation(self.target.clone(), req.source)?,
                     );
                     Ok(RelocationState::Prepared)
                 }
@@ -506,407 +703,161 @@ fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> mode
                 RelocationAction::Status if copy.is_some() => Ok(RelocationState::Prepared),
                 RelocationAction::Status => Ok(self
                     .owner
-                    .completed_cow_relocation(&*self.target, request.source)?
+                    .completed_cow_relocation(&*self.target, req.source)?
                     .map_or(RelocationState::Idle, RelocationState::Published)),
                 RelocationAction::Finish => {
-                    let epoch = copy.take().unwrap().finish()?;
+                    let ep = copy.take().unwrap().finish()?;
                     if self.lose_finish.swap(false, Ordering::AcqRel) {
-                        return Err(Error::OutcomeUnknown(
-                            "source cutover reply was lost".into(),
-                        ));
+                        return Err(Error::OutcomeUnknown("cutover reply lost".into()));
                     }
-                    Ok(RelocationState::Published(epoch))
+                    Ok(RelocationState::Published(ep))
                 }
                 RelocationAction::Abort => unreachable!(),
             }
         }
     }
 
-    let directory = tempfile::tempdir()?;
-    let open = |name: &str, shard| -> model::Result<Arc<NativeBlockShard>> {
-        Ok(Arc::new(NativeBlockShard::new(
-            Arc::new(Store::new(
-                Group::create_image(directory.path().join(name), 64 << 20)?,
-                Limits::default(),
-            )?),
-            ShardId(shard),
-        )))
-    };
-    let first = open("first", 1)?;
-    let second = open("second", 2)?;
-    let next = open("next", 1)?;
-    let volume = VolumeId([4; 16]);
-    let grant = Grant {
-        generation: 3,
-        writer: [12; 16],
-    };
-    let capacity = STRIPE_BYTES;
-    let old_epoch = OwnerEpoch(1);
-    let access = Access {
-        volume,
+    let dir = tempfile::tempdir()?;
+    let first = open_owner(&dir, "first", 1, 64 << 20)?;
+    let second = open_owner(&dir, "second", 2, 64 << 20)?;
+    let next = open_owner(&dir, "next", 1, 64 << 20)?;
+    let (vol, grant, cap, old_ep) = (
+        VolumeId([4; 16]),
+        Grant {
+            generation: 3,
+            writer: [12; 16],
+        },
+        STRIPE_BYTES,
+        OwnerEpoch(1),
+    );
+    let acc = Access {
+        volume: vol,
         shard: ShardId(1),
-        owner_epoch: old_epoch,
+        owner_epoch: old_ep,
         attachment: grant,
     };
-    let stationary = Access {
-        shard: ShardId(2),
-        ..access
-    };
-    let new_access = Access {
-        owner_epoch: OwnerEpoch(2),
-        ..access
-    };
-    first.create(volume, old_epoch, capacity)?;
-    first.grant(volume, old_epoch, grant)?;
-    second.create(volume, old_epoch, capacity)?;
-    second.grant(volume, old_epoch, grant)?;
-    let route = |owner: &NativeBlockShard, epoch, port| Route {
-        shard: owner.shard().0,
-        pool: config::hex(owner.pool_id()),
-        address: format!("127.0.0.1:{port}").parse().unwrap(),
-        epoch,
-    };
-    let source = route(&first, 1, 9401);
-    let sibling = route(&second, 1, 9402);
-    let destination = route(&next, 2, 9403);
-    let node = format!("worker@{}", config::hex(grant.writer));
+    let (stat, new_acc) = (
+        Access {
+            shard: ShardId(2),
+            ..acc
+        },
+        Access {
+            owner_epoch: OwnerEpoch(2),
+            ..acc
+        },
+    );
+    for sh in [&first, &second] {
+        sh.create(vol, old_ep, cap)?;
+        sh.grant(vol, old_ep, grant)?;
+    }
+    let (src, sib, dst) = (
+        mk_route(&first, 1, 9401),
+        mk_route(&second, 1, 9402),
+        mk_route(&next, 2, 9403),
+    );
+    let (vid, node) = (
+        config::hex(vol.0),
+        format!("worker@{}", config::hex(grant.writer)),
+    );
     let request = LaneRelocation {
         id: config::hex([38; 16]),
         intent: LiveRelocation {
             change: RouteChange {
-                volume: config::hex(volume.0),
-                source: source.clone(),
-                destination: destination.clone(),
+                volume: vid.clone(),
+                source: src.clone(),
+                destination: dst.clone(),
             },
             node: node.clone(),
             generation: grant.generation,
         },
     };
-    let source_port: Arc<dyn BlockAdmin> = Arc::new(Source {
+    let src_port: Arc<dyn BlockAdmin> = Arc::new(Source {
         owner: first.clone(),
         target: next.clone(),
         copy: Mutex::new(None),
         lose_finish: AtomicBool::new(true),
     });
-    let target_port: Arc<dyn BlockAdmin> = Arc::new(Interrupt {
-        owner: next.clone(),
-        fail: AtomicBool::new(false),
-        fail_revoke: AtomicBool::new(false),
-        revoke_attempts: Default::default(),
-        fail_activation_ack: AtomicBool::new(true),
-    });
-    let targets = || {
-        [
-            (source.clone(), source_port.clone()),
-            (sibling.clone(), second.clone() as Arc<dyn BlockAdmin>),
-            (destination.clone(), target_port.clone()),
-        ]
-        .into_iter()
-        .map(|(route, admin)| {
-            (
-                route.pool.clone(),
-                Target {
-                    route,
-                    admin,
-                    capacity,
-                    node: None,
-                    weight: 1,
-                },
-            )
-        })
-        .collect()
-    };
-    let state = directory.path().join("lane.img");
-    let cluster = [9; 16];
-    let ledger = Ledger::open(&state, &cluster)?;
-    ledger.save(&Volume {
-        id: config::hex(volume.0),
-        name: "managed-lane".into(),
-        bytes: 2 * capacity,
-        routes: [source.clone(), sibling.clone()],
-        phase: Phase::Ready,
-        generation: grant.generation,
-        attachment: Attachment::Active(node.clone()),
-    })?;
-    drop(ledger);
+    let dst_port: Arc<dyn BlockAdmin> = Interrupt::new(next.clone(), false, true);
+    let (state, cluster) = (dir.path().join("lane.img"), [9; 16]);
+    Ledger::open(&state, &cluster)?.save(&mk_vol(
+        &vid,
+        "managed-lane",
+        2 * cap,
+        [src.clone(), sib.clone()],
+        grant.generation,
+        Attachment::Active(node.clone()),
+    ))?;
     let reopen = || {
         Control::new(
             Ledger::open(&state, &cluster)?,
             cluster,
-            targets(),
+            mk_targets(
+                cap,
+                [
+                    (src.clone(), src_port.clone()),
+                    (sib.clone(), second.clone() as Arc<dyn BlockAdmin>),
+                    (dst.clone(), dst_port.clone()),
+                ],
+            ),
             None,
             None,
             true,
         )
     };
-    let control = reopen()?;
-    assert!(
-        control
-            .cut_over_lane(HeldLane {
-                request: request.clone(),
-                lane: 0
-            })
-            .is_err()
-    );
-    first.write_and_flush(access, 0, &[11; SECTOR_BYTES])?;
-    control.prepare_lane(request.clone(), false)?;
-    assert!(control.unpublish(&config::hex(volume.0), &node).is_err());
-    first.write_and_flush(access, 0, &[13; SECTOR_BYTES])?;
-    control.prepare_lane(request.clone(), true)?;
-    assert!(
-        control
-            .cut_over_lane(HeldLane {
-                request: request.clone(),
-                lane: 1
-            })
-            .is_err()
-    );
+
+    let ctrl = reopen()?;
     let held = HeldLane {
         request: request.clone(),
         lane: 0,
     };
-    assert!(matches!(
-        control.cut_over_lane(held.clone()),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    assert!(first.flush(access).is_err());
-    second.flush(stationary)?;
-    assert!(next.flush(new_access).is_err());
-    drop(control);
-
-    let control = reopen()?;
-    assert!(matches!(
-        control.cut_over_lane(held.clone()),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    second.flush(stationary)?;
-    next.flush(new_access)?;
-    drop(control);
-
-    let control = reopen()?;
-    let published = control.cut_over_lane(held.clone())?;
-    assert_eq!(published.routes, [destination, sibling]);
-    assert_eq!(published.generation, grant.generation);
-    assert_eq!(control.cut_over_lane(held)?, published);
+    assert!(ctrl.cut_over_lane(held.clone()).is_err());
+    first.write_and_flush(acc, 0, &[11; SECTOR_BYTES])?;
+    ctrl.prepare_lane(request.clone(), false)?;
+    assert!(ctrl.unpublish(&vid, &node).is_err());
+    first.write_and_flush(acc, 0, &[13; SECTOR_BYTES])?;
+    ctrl.prepare_lane(request.clone(), true)?;
     assert!(
-        control
-            .publish(&config::hex(volume.0), node.clone())
-            .is_err()
+        ctrl.cut_over_lane(HeldLane {
+            request: request.clone(),
+            lane: 1
+        })
+        .is_err()
     );
-    let mut output = [0; SECTOR_BYTES];
-    next.read(new_access, 0, &mut output)?;
-    assert_eq!(output, [13; SECTOR_BYTES]);
-    second.write_and_flush(stationary, 0, &[17; SECTOR_BYTES])?;
+    assert!(matches!(
+        ctrl.cut_over_lane(held.clone()),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(first.flush(acc).is_err() && next.flush(new_acc).is_err());
+    second.flush(stat)?;
+    drop(ctrl);
+
+    let ctrl = reopen()?;
+    assert!(matches!(
+        ctrl.cut_over_lane(held.clone()),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    second.flush(stat)?;
+    next.flush(new_acc)?;
+    drop(ctrl);
+
+    let ctrl = reopen()?;
+    let published = ctrl.cut_over_lane(held.clone())?;
+    assert_eq!(
+        (&published.routes, published.generation),
+        (&vec![dst, sib], grant.generation)
+    );
+    assert_eq!(ctrl.cut_over_lane(held)?, published);
+    assert!(ctrl.publish(&vid, node.clone()).is_err());
+    let mut out = [0; SECTOR_BYTES];
+    next.read(new_acc, 0, &mut out)?;
+    assert_eq!(out, [13; SECTOR_BYTES]);
+    second.write_and_flush(stat, 0, &[17; SECTOR_BYTES])?;
     let resumed = ResumedLane {
         request,
         grant: published.clone(),
     };
-    control.complete_lane(resumed.clone())?;
-    control.complete_lane(resumed)?;
-    assert_eq!(
-        control.publish(&config::hex(volume.0), node).unwrap(),
-        published
-    );
-    Ok(())
-}
-
-fn relocate_stripe(live: bool) -> model::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let open = |name: &str, shard| -> model::Result<Arc<NativeBlockShard>> {
-        Ok(Arc::new(NativeBlockShard::new(
-            Arc::new(Store::new(
-                Group::create_image(directory.path().join(name), 16 << 20)?,
-                Limits::default(),
-            )?),
-            ShardId(shard),
-        )))
-    };
-    let first = open("first", 1)?;
-    let second = open("second", 2)?;
-    let successor = open("successor", 1)?;
-    let old_epoch = OwnerEpoch(1);
-    let next_epoch = OwnerEpoch(2);
-    let volume = VolumeId([4; 16]);
-    let old_grant = Grant {
-        generation: 1,
-        writer: [5; 16],
-    };
-    let capacity = STRIPE_BYTES;
-    let access = |epoch, grant| contracts::block::Access {
-        volume,
-        shard: ShardId(1),
-        owner_epoch: epoch,
-        attachment: grant,
-    };
-    first.create(volume, old_epoch, capacity)?;
-    first.grant(volume, old_epoch, old_grant)?;
-    second.create(volume, old_epoch, capacity)?;
-    second.grant(volume, old_epoch, old_grant)?;
-    let expected = [7; SECTOR_BYTES];
-    first.write_and_flush(access(old_epoch, old_grant), 0, &expected)?;
-    second.write_and_flush(
-        contracts::block::Access {
-            shard: ShardId(2),
-            ..access(old_epoch, old_grant)
-        },
-        0,
-        &expected,
-    )?;
-    let node = format!("source@{}", config::hex(old_grant.writer));
-    if !live {
-        first.revoke(volume, old_epoch, old_grant)?;
-        second.revoke(volume, old_epoch, old_grant)?;
-    }
-
-    let route = |shard, owner: &NativeBlockShard, epoch, port| config::Route {
-        shard,
-        pool: config::hex(owner.pool_id()),
-        address: format!("127.0.0.1:{port}").parse().unwrap(),
-        epoch,
-    };
-    let source = route(1, &first, 1, 9401);
-    let sibling = route(2, &second, 1, 9402);
-    let destination = route(1, &successor, 2, 9403);
-    let change = || super::RouteChange {
-        volume: config::hex(volume.0),
-        source: source.clone(),
-        destination: destination.clone(),
-    };
-    let intent = || super::LiveRelocation {
-        change: change(),
-        node: node.clone(),
-        generation: old_grant.generation,
-    };
-    let state = directory.path().join("relocation.img");
-    let cluster = [9; 16];
-    let ledger = Ledger::open(&state, &cluster)?;
-    ledger.save(&super::ledger::Volume {
-        name: "attached-data".into(),
-        id: config::hex(volume.0),
-        bytes: capacity * 2,
-        routes: [source.clone(), sibling.clone()],
-        phase: super::ledger::Phase::Ready,
-        generation: 1,
-        attachment: if live {
-            super::ledger::Attachment::Active(node.clone())
-        } else {
-            super::ledger::Attachment::Detached
-        },
-    })?;
-    let targets = || {
-        [
-            (source.clone(), first.clone()),
-            (sibling.clone(), second.clone()),
-            (destination.clone(), successor.clone()),
-        ]
-        .into_iter()
-        .map(|(route, admin)| {
-            (
-                route.pool.clone(),
-                Target {
-                    route,
-                    admin,
-                    capacity,
-                    weight: 1,
-                    node: None,
-                },
-            )
-        })
-        .collect()
-    };
-    let control = Control::new(ledger, cluster, targets(), None, None, true)?;
-    let control = if live {
-        control.fence_live(intent())?;
-        assert!(
-            control
-                .publish(&config::hex(volume.0), node.clone())
-                .is_err()
-        );
-        assert!(control.unpublish(&config::hex(volume.0), &node).is_err());
-        assert!(
-            control.finish_live(intent()).is_err(),
-            "a blank Pool has no relocation proof"
-        );
-        drop(control);
-        let reopened = Control::new(
-            Ledger::open(&state, &cluster)?,
-            cluster,
-            targets(),
-            None,
-            None,
-            true,
-        )?;
-        reopened.fence_live(intent())?;
-        assert!(first.flush(access(old_epoch, old_grant)).is_err());
-        assert!(
-            second
-                .flush(contracts::block::Access {
-                    shard: ShardId(2),
-                    ..access(old_epoch, old_grant)
-                })
-                .is_err()
-        );
-        reopened
-    } else {
-        assert!(
-            control.rebind(change()).is_err(),
-            "a blank Pool has no relocation proof"
-        );
-        control
-    };
-    assert_eq!(
-        first.move_volume_to(&successor, volume, old_epoch)?,
-        next_epoch
-    );
-    let writer = if live {
-        let grant = control.finish_live(intent())?;
-        assert_eq!(grant, control.finish_live(intent())?);
-        old_grant.writer
-    } else {
-        control.rebind(change())?;
-        control.rebind(change())?;
-        [6; 16]
-    };
-    drop(control);
-
-    let ledger = Ledger::open(&state, &cluster)?;
-    let mut live_targets = targets();
-    live_targets.remove(&source.pool);
-    let control = Control::new(ledger, cluster, live_targets, None, None, true)?;
-    let grant = control
-        .publish(
-            &config::hex(volume.0),
-            if live {
-                node
-            } else {
-                format!("next@{}", config::hex(writer))
-            },
-        )
-        .unwrap();
-    assert_eq!(grant.routes, [destination, sibling]);
-    assert_eq!(grant.generation, 2);
-    assert!(
-        first
-            .write(access(old_epoch, old_grant), 0, &expected)
-            .is_err()
-    );
-    assert!(
-        successor
-            .write(access(next_epoch, old_grant), 0, &expected)
-            .is_err()
-    );
-    let mut data = [0; SECTOR_BYTES];
-    successor.read(
-        access(
-            next_epoch,
-            Grant {
-                generation: 2,
-                writer,
-            },
-        ),
-        0,
-        &mut data,
-    )?;
-    assert_eq!(data, expected);
+    ctrl.complete_lane(resumed.clone())?;
+    ctrl.complete_lane(resumed)?;
+    assert_eq!(ctrl.publish(&vid, node).unwrap(), published);
     Ok(())
 }

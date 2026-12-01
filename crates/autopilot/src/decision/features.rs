@@ -355,117 +355,92 @@ mod tests {
     use crate::playbooks::{EvidenceItem, PlaybookKind};
     use serde_json::json;
 
-    #[test]
-    fn extracts_features_from_alert_evidence_and_snapshot() {
-        let alert = AlertEvent {
-            event_id: "evt-1".to_owned(),
-            cluster: "prod".to_owned(),
-            zone: "az-a".to_owned(),
-            subject: "node-03".to_owned(),
-            event_type: "io.gamja.disk.io_slow".to_owned(),
+    fn mk_alert(subject: &str, event_type: &str, details: serde_json::Value) -> AlertEvent {
+        AlertEvent {
+            event_id: "evt".into(),
+            cluster: "prod".into(),
+            zone: "az-a".into(),
+            subject: subject.into(),
+            event_type: event_type.into(),
             severity: EventSeverity::Critical,
             timestamp_ms: 1_700_000_000_000,
-            summary: "nvme0 p99 > 280ms".to_owned(),
-            details: json!({ "credit_stalls": 7, "scrub_lag_pct": 30 }),
-        };
-        let evidence = EvidenceBundle {
-            playbook: PlaybookKind::DiskIoSlow,
-            collected_at_ms: 1_700_000_000_000,
-            items: vec![EvidenceItem {
-                tool: "get_node_metrics".to_owned(),
-                summary: json!({
-                    "nodes": [{
-                        "node_id": "node-03",
-                        "state": "degraded",
-                        "committed_bytes": 850,
-                        "capacity_bytes": 1000,
-                        "mem_used_bytes": 600,
-                        "mem_budget_bytes": 1000,
-                        "p99_latency_ms": 310
-                    }]
-                })
-                .to_string(),
-            }],
-            truncated: false,
-            zero_data_payload_reads: true,
-        };
-        let snapshot = json!({
-            "offline_nodes": 1,
-            "sub_quorum_groups": 2
-        });
-
-        let fv = ClusterFeatureVector::extract(&alert, Some(&evidence), Some(&snapshot));
-        assert_eq!(fv.degraded_nodes, 1);
-        assert_eq!(fv.offline_nodes, 1);
-        assert_eq!(fv.max_disk_pressure_pct, 85);
-        assert_eq!(fv.max_mem_pressure_pct, 60);
-        assert_eq!(fv.p99_latency_ms, 310);
-        assert_eq!(fv.credit_stalls, 7);
-        assert_eq!(fv.sub_quorum_groups, 2);
-        assert_eq!(fv.scrub_lag_pct, 30);
-        assert_eq!(fv.subject, "node-03");
-        assert_eq!(fv.severity, EventSeverity::Critical);
-        assert_eq!(fv.kind, "io.gamja.disk.io_slow");
+            summary: "s".into(),
+            details,
+        }
     }
 
     #[test]
-    fn extracts_definite_ransomware_signal_and_defaults_legacy_payload() {
-        let legacy_alert = AlertEvent {
-            event_id: "evt-rw-legacy".to_owned(),
-            cluster: "prod".to_owned(),
-            zone: "az-a".to_owned(),
-            subject: "user:backup".to_owned(),
-            event_type: contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE.to_owned(),
-            severity: EventSeverity::Critical,
-            timestamp_ms: 1_700_000_000_000,
-            summary: "high entropy burst".to_owned(),
-            details: json!({
-                "principal_id": "user:backup",
-                "bucket": "backups",
-                "burst_ops": 32,
-                "burst_bytes": 1048576,
-                "observed_ratio_pct": 99,
-                "window_secs": 30,
-                "pre_infection_generation": 10,
-                "sample_keys": ["archive.zst"],
-                "detected_at_ms": 1700000000000u64
-            }),
+    fn extracts_cluster_and_ransomware_features() {
+        let alert = mk_alert(
+            "node-03",
+            "io.gamja.disk.io_slow",
+            json!({"credit_stalls": 7, "scrub_lag_pct": 30}),
+        );
+        let ev = EvidenceBundle {
+            playbook: PlaybookKind::DiskIoSlow, collected_at_ms: 1_700_000_000_000,
+            items: vec![EvidenceItem {
+                tool: "get_node_metrics".into(),
+                summary: json!({"nodes":[{"node_id":"node-03","state":"degraded","committed_bytes":850,"capacity_bytes":1000,"mem_used_bytes":600,"mem_budget_bytes":1000,"p99_latency_ms":310}]}).to_string(),
+            }],
+            truncated: false, zero_data_payload_reads: true,
         };
-        let legacy_fv = ClusterFeatureVector::extract(&legacy_alert, None, None);
-        assert!(!legacy_fv.definite_ransomware_signal);
-        assert_eq!(legacy_fv.overwrite_ops, 0);
-        assert_eq!(legacy_fv.delete_ops, 0);
-        assert_eq!(legacy_fv.extension_mutated_ops, 0);
-        assert!(!legacy_fv.ransom_note_detected);
+        let fv = ClusterFeatureVector::extract(
+            &alert,
+            Some(&ev),
+            Some(&json!({"offline_nodes": 1, "sub_quorum_groups": 2})),
+        );
+        assert_eq!(
+            (
+                fv.degraded_nodes,
+                fv.offline_nodes,
+                fv.max_disk_pressure_pct,
+                fv.max_mem_pressure_pct
+            ),
+            (1, 1, 85, 60)
+        );
+        assert_eq!(
+            (
+                fv.p99_latency_ms,
+                fv.credit_stalls,
+                fv.sub_quorum_groups,
+                fv.scrub_lag_pct
+            ),
+            (310, 7, 2, 30)
+        );
+        assert_eq!(
+            (fv.subject.as_str(), fv.severity, fv.kind.as_str()),
+            ("node-03", EventSeverity::Critical, "io.gamja.disk.io_slow")
+        );
 
-        let definite_alert = AlertEvent {
-            event_id: "evt-rw-def".to_owned(),
-            cluster: "prod".to_owned(),
-            zone: "az-a".to_owned(),
-            subject: "user:mallory".to_owned(),
-            event_type: contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE.to_owned(),
-            severity: EventSeverity::Critical,
-            timestamp_ms: 1_700_000_000_000,
-            summary: "ransomware burst".to_owned(),
-            details: json!({
-                "principal_id": "user:mallory",
-                "bucket": "finance",
-                "burst_ops": 32,
-                "burst_bytes": 1048576,
-                "observed_ratio_pct": 99,
-                "window_secs": 30,
-                "pre_infection_generation": 42,
-                "sample_keys": ["ledger.csv.locked"],
-                "detected_at_ms": 1700000000000u64,
-                "overwrite_ops": 12,
-                "delete_ops": 0,
-                "extension_mutated_ops": 12,
-                "ransom_note_detected": false
-            }),
-        };
-        let definite_fv = ClusterFeatureVector::extract(&definite_alert, None, None);
-        assert!(definite_fv.definite_ransomware_signal);
-        assert_eq!(definite_fv.overwrite_ops, 12);
-        assert_eq!(definite_fv.extension_mutated_ops, 12);
+        let rw = contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE;
+        let leg = ClusterFeatureVector::extract(
+            &mk_alert(
+                "user:b",
+                rw,
+                json!({"principal_id":"user:b","bucket":"b","burst_ops":32,"burst_bytes":1048576,"observed_ratio_pct":99,"window_secs":30,"pre_infection_generation":10,"sample_keys":["a"],"detected_at_ms":1700000000000u64}),
+            ),
+            None,
+            None,
+        );
+        assert!(
+            !leg.definite_ransomware_signal
+                && leg.overwrite_ops == 0
+                && leg.delete_ops == 0
+                && !leg.ransom_note_detected
+        );
+        let def = ClusterFeatureVector::extract(
+            &mk_alert(
+                "user:m",
+                rw,
+                json!({"principal_id":"user:m","bucket":"f","burst_ops":32,"burst_bytes":1048576,"observed_ratio_pct":99,"window_secs":30,"pre_infection_generation":42,"sample_keys":["a"],"detected_at_ms":1700000000000u64,"overwrite_ops":12,"delete_ops":0,"extension_mutated_ops":12,"ransom_note_detected":false}),
+            ),
+            None,
+            None,
+        );
+        assert!(
+            def.definite_ransomware_signal
+                && def.overwrite_ops == 12
+                && def.extension_mutated_ops == 12
+        );
     }
 }

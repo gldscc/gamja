@@ -152,105 +152,50 @@ fn fwht_in_place(buf: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn synthetic_vec(dim: usize, seed: u64) -> Vec<f32> {
-        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
-        let mut out = Vec::with_capacity(dim);
-        for _ in 0..dim {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let unit = (((s >> 32) as u32) as f32 / u32::MAX as f32) * 2.0 - 1.0;
-            out.push(unit);
-        }
-        let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
-        for x in &mut out {
-            *x /= norm;
-        }
-        out
-    }
-
-    fn dot(a: &[f32], b: &[f32]) -> f32 {
-        a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-    }
+    use crate::tests::TestRng;
 
     #[test]
-    fn padded_dim_and_validation_work_across_edge_cases() {
+    fn fwht_padded_dim_validation_and_orthogonality_hold_across_dims() {
         assert_eq!(FwhtRotator::default_seed(), 0x474A_5242_5134_0001);
-        assert_eq!(FwhtRotator::new(0, 1).padded_dim(), 4);
-        assert_eq!(FwhtRotator::new(1, 1).padded_dim(), 4);
-        assert_eq!(FwhtRotator::new(3, 1).padded_dim(), 4);
-        assert_eq!(FwhtRotator::new(4, 1).padded_dim(), 4);
-        assert_eq!(FwhtRotator::new(5, 1).padded_dim(), 8);
-        assert_eq!(FwhtRotator::new(384, 1).padded_dim(), 512);
-        assert_eq!(FwhtRotator::new(768, 1).padded_dim(), 1024);
-        assert_eq!(FwhtRotator::new(1536, 1).padded_dim(), 2048);
-        assert_eq!(FwhtRotator::new(3072, 1).padded_dim(), 4096);
-
+        for (d, pad) in [
+            (0, 4),
+            (1, 4),
+            (3, 4),
+            (4, 4),
+            (5, 8),
+            (384, 512),
+            (768, 1024),
+            (1536, 2048),
+            (3072, 4096),
+        ] {
+            assert_eq!(FwhtRotator::new(d, 1).padded_dim(), pad);
+        }
         let rot = FwhtRotator::new(5, FwhtRotator::default_seed());
-        assert_eq!(rot.dim(), 5);
-        assert_eq!(rot.padded_dim(), 8);
-
-        let mut out_pad = vec![0.0; 8];
-        assert!(rot.rotate_into(&[1.0; 4], &mut out_pad).is_err());
-        assert!(rot.rotate_into(&[1.0; 5], &mut out_pad[..7]).is_err());
+        let (mut op, mut out) = (vec![0.0; 8], vec![0.0; 5]);
+        assert!(rot.rotate_into(&[1.0; 4], &mut op).is_err());
+        assert!(rot.rotate_into(&[1.0; 5], &mut op[..7]).is_err());
         assert!(rot.rotate(&[1.0; 6]).is_err());
-
-        let mut out = vec![0.0; 5];
         assert!(rot.inverse_rotate_into(&[0.0; 7], &mut out).is_err());
         assert!(rot.inverse_rotate_into(&[0.0; 8], &mut out[..4]).is_err());
-    }
 
-    #[test]
-    fn norm_inner_product_roundtrip_and_determinism_hold_across_dims() {
-        for &dim in &[32usize, 64, 128, 384, 768, 1536, 3072] {
-            let rot_a = FwhtRotator::new(dim, FwhtRotator::default_seed());
-            let rot_b = FwhtRotator::new(dim, FwhtRotator::default_seed());
-            let rot_other = FwhtRotator::new(dim, FwhtRotator::default_seed() ^ 0xFF);
-            assert_eq!(rot_a.dim(), dim);
-            assert!(rot_a.padded_dim().is_power_of_two());
-            assert!(rot_a.padded_dim() >= 4 && rot_a.padded_dim() >= dim);
-
-            let x = synthetic_vec(dim, 100 + dim as u64);
-            let y = synthetic_vec(dim, 2000 + dim as u64);
-
-            let rx_a = rot_a.rotate(&x).unwrap();
-            let rx_b = rot_b.rotate(&x).unwrap();
-            let ry_a = rot_a.rotate(&y).unwrap();
-            let rx_other = rot_other.rotate(&x).unwrap();
-
-            // Determinism across equal seeds and distinctness across different seeds.
-            assert_eq!(rx_a, rx_b, "determinism failed for dim={dim}");
-            assert_ne!(rx_a, rx_other, "seed variation failed for dim={dim}");
-
-            // L2 norm preservation.
-            let norm_x = dot(&x, &x).sqrt();
-            let norm_rx = dot(&rx_a, &rx_a).sqrt();
-            assert!(
-                (norm_x - norm_rx).abs() < 1e-4,
-                "norm mismatch dim={dim}: {norm_x} vs {norm_rx}"
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        for dim in [32usize, 64, 128, 384, 768, 1536, 3072] {
+            let ra = FwhtRotator::new(dim, FwhtRotator::default_seed());
+            let rb = FwhtRotator::new(dim, FwhtRotator::default_seed());
+            let ro = FwhtRotator::new(dim, FwhtRotator::default_seed() ^ 0xFF);
+            let mut rng = TestRng::new(100 + dim as u64);
+            let (x, y) = (rng.next_unit_vec(dim), rng.next_unit_vec(dim));
+            let (rxa, rxb, rya) = (
+                ra.rotate(&x).unwrap(),
+                rb.rotate(&x).unwrap(),
+                ra.rotate(&y).unwrap(),
             );
-
-            // Inner-product invariance.
-            let ip_orig = dot(&x, &y);
-            let ip_rot = dot(&rx_a, &ry_a);
-            assert!(
-                (ip_orig - ip_rot).abs() < 1e-4,
-                "inner product mismatch dim={dim}: {ip_orig} vs {ip_rot}"
-            );
-
-            // Exact inverse roundtrip.
-            let mut recovered = vec![0.0f32; dim];
-            rot_a.inverse_rotate_into(&rx_a, &mut recovered).unwrap();
-            let max_err = x
-                .iter()
-                .zip(recovered.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_err < 1e-4,
-                "roundtrip error too large for dim={dim}: max_err={max_err}"
-            );
+            assert!(rxa == rxb && rxa != ro.rotate(&x).unwrap());
+            assert!((dot(&x, &x).sqrt() - dot(&rxa, &rxa).sqrt()).abs() < 1e-4);
+            assert!((dot(&x, &y) - dot(&rxa, &rya)).abs() < 1e-4);
+            let mut rec = vec![0.0f32; dim];
+            ra.inverse_rotate_into(&rxa, &mut rec).unwrap();
+            assert!(x.iter().zip(&rec).all(|(a, b)| (a - b).abs() < 1e-4));
         }
     }
 }

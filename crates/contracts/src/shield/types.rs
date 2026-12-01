@@ -423,28 +423,125 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shield_policy_defaults_and_validation() -> Result<()> {
-        let policy = ShieldPolicy::default();
-        policy.validate()?;
-        assert!(policy.enabled);
-        assert!((policy.compression_ratio_floor - 0.96).abs() < f64::EPSILON);
+    fn shield_policy_validation_exemptions_and_legacy_compat() -> Result<()> {
+        let mut p = ShieldPolicy::default();
+        p.validate()?;
+        assert!(p.enabled && (p.compression_ratio_floor - 0.96).abs() < f64::EPSILON);
+        assert!(
+            p.exempt_principals.is_empty()
+                && p.exempt_buckets.is_empty()
+                && !p.is_exempt("svc:backup", "backups")
+        );
 
-        let mut bad = policy.clone();
-        bad.compression_ratio_floor = 1.05;
-        assert!(bad.validate().is_err());
+        for bad in [
+            ShieldPolicy {
+                compression_ratio_floor: 1.05,
+                ..Default::default()
+            },
+            ShieldPolicy {
+                compression_ratio_floor: f64::NAN,
+                ..Default::default()
+            },
+            ShieldPolicy {
+                min_burst_ops: 0,
+                ..Default::default()
+            },
+            ShieldPolicy {
+                exempt_principals: (0..=MAX_SHIELD_EXEMPT_ENTRIES)
+                    .map(|i| format!("p-{i}"))
+                    .collect(),
+                ..Default::default()
+            },
+            ShieldPolicy {
+                exempt_buckets: (0..=MAX_SHIELD_EXEMPT_ENTRIES)
+                    .map(|i| format!("b-{i}"))
+                    .collect(),
+                ..Default::default()
+            },
+            ShieldPolicy {
+                exempt_principals: vec!["   ".into()],
+                ..Default::default()
+            },
+            ShieldPolicy {
+                exempt_principals: vec!["user:\nalice".into()],
+                ..Default::default()
+            },
+            ShieldPolicy {
+                exempt_principals: vec!["a".repeat(MAX_SHIELD_ID_BYTES + 1)],
+                ..Default::default()
+            },
+            ShieldPolicy {
+                exempt_buckets: vec!["".into()],
+                ..Default::default()
+            },
+            ShieldPolicy {
+                exempt_buckets: vec!["bucket\x00".into()],
+                ..Default::default()
+            },
+            ShieldPolicy {
+                exempt_buckets: vec!["b".repeat(257)],
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+        ShieldPolicy {
+            exempt_principals: (0..MAX_SHIELD_EXEMPT_ENTRIES)
+                .map(|i| format!("p-{i}"))
+                .collect(),
+            exempt_buckets: (0..MAX_SHIELD_EXEMPT_ENTRIES)
+                .map(|i| format!("b-{i}"))
+                .collect(),
+            ..Default::default()
+        }
+        .validate()?;
 
-        let mut nan = policy.clone();
-        nan.compression_ratio_floor = f64::NAN;
-        assert!(nan.validate().is_err());
+        p.exempt_principals = vec!["svc:backup".into(), "user:alice".into()];
+        p.exempt_buckets = vec!["backups".into(), "etl-staging".into()];
+        p.validate()?;
+        for (pr, bk, ok) in [
+            ("svc:backup", "other", true),
+            ("other", "backups", true),
+            ("user:alice", "etl-staging", true),
+            ("svc:backup-2", "other", false),
+            ("svc", "backup", false),
+            ("", "", false),
+        ] {
+            assert_eq!(p.is_exempt(pr, bk), ok);
+        }
 
-        let mut zero_ops = policy;
-        zero_ops.min_burst_ops = 0;
-        assert!(zero_ops.validate().is_err());
+        let leg_p: ShieldPolicy = serde_json::from_value(serde_json::json!({
+            "enabled": true, "compression_ratio_floor": 0.96, "min_burst_ops": 32,
+            "min_burst_bytes": 1048576, "window_secs": 30, "auto_worm_freeze": true,
+            "auto_quarantine_principal": true, "worm_retain_secs": 86400
+        }))
+        .map_err(|_| Error::InvalidArgument("policy json decode"))?;
+        leg_p.validate()?;
+        assert!(leg_p.exempt_principals.is_empty() && leg_p.exempt_buckets.is_empty());
+
+        let leg_a: RansomwareAlertPayload = serde_json::from_value(serde_json::json!({
+            "principal_id": "user:alice", "bucket": "docs", "burst_ops": 32,
+            "burst_bytes": 2097152, "observed_ratio_pct": 98, "window_secs": 30,
+            "pre_infection_generation": 10, "sample_keys": ["report.json"],
+            "detected_at_ms": 1700000000000u64
+        }))
+        .map_err(|_| Error::InvalidArgument("alert json decode"))?;
+        leg_a.validate()?;
+        assert_eq!(
+            (
+                leg_a.overwrite_ops,
+                leg_a.delete_ops,
+                leg_a.extension_mutated_ops,
+                leg_a.ransom_note_detected
+            ),
+            (0, 0, 0, false)
+        );
+        assert!(!leg_a.has_definite_ransomware_signal());
         Ok(())
     }
 
     #[test]
-    fn worm_lock_expiration_and_payload_roundtrip() -> Result<()> {
+    fn worm_lock_cloud_event_and_definite_ransomware_boundaries() -> Result<()> {
         let lock = WormLockRecord {
             lock_id: "worm-001".into(),
             scope: "bucket:finance".into(),
@@ -458,11 +555,13 @@ mod tests {
             sealed_by: "native-decision-engine".into(),
         };
         lock.validate()?;
-        assert!(!lock.can_expire_at(1_999_999));
-        assert!(lock.can_expire_at(2_000_000));
-        assert!(lock.can_expire_at(2_500_000));
+        assert!(
+            !lock.can_expire_at(1_999_999)
+                && lock.can_expire_at(2_000_000)
+                && lock.can_expire_at(2_500_000)
+        );
 
-        let payload = RansomwareAlertPayload {
+        let base = RansomwareAlertPayload {
             principal_id: "user:mallory".into(),
             bucket: "finance".into(),
             burst_ops: 64,
@@ -473,17 +572,41 @@ mod tests {
             sample_keys: vec!["ledger.csv.locked".into()],
             detected_at_ms: 1_000_000,
             overwrite_ops: 0,
-            delete_ops: 64,
-            extension_mutated_ops: 64,
+            delete_ops: 0,
+            extension_mutated_ops: 0,
             ransom_note_detected: false,
         };
-        assert!(payload.has_definite_ransomware_signal());
+        base.validate()?;
+        for (ow, del, ext, note, definite) in [
+            (0, 0, 0, false, false),
+            (64, 0, 0, false, false),
+            (0, 64, 0, false, false),
+            (32, 32, 0, false, false),
+            (0, 0, 16, false, false),
+            (0, 16, 16, false, true),
+            (16, 0, 16, false, true),
+            (0, 0, 0, true, true),
+        ] {
+            let p = RansomwareAlertPayload {
+                overwrite_ops: ow,
+                delete_ops: del,
+                extension_mutated_ops: ext,
+                ransom_note_detected: note,
+                ..base.clone()
+            };
+            assert_eq!(p.has_definite_ransomware_signal(), definite);
+        }
+
+        let payload = RansomwareAlertPayload {
+            delete_ops: 64,
+            extension_mutated_ops: 64,
+            ..base
+        };
         let evt = payload.to_cloud_event("evt-rw-1", "gamja-pool")?;
         assert_eq!(evt.event_type, RANSOMWARE_SUSPECTED_EVENT_TYPE);
-        let decoded = RansomwareAlertPayload::from_cloud_event(&evt)?;
-        assert_eq!(decoded, payload);
+        assert_eq!(RansomwareAlertPayload::from_cloud_event(&evt)?, payload);
 
-        let reply = ShieldStatusReply {
+        ShieldStatusReply {
             policy: ShieldPolicy::default(),
             active_worm_locks: vec![lock],
             quarantined_principals: vec![QuarantinedPrincipal {
@@ -495,208 +618,8 @@ mod tests {
                 quarantined_by: "native-decision-engine".into(),
             }],
             suspected_alerts_total: 1,
-        };
-        reply.validate()?;
-        Ok(())
-    }
-
-    #[test]
-    fn shield_policy_exemptions_validation_and_exact_match() -> Result<()> {
-        let mut policy = ShieldPolicy::default();
-        assert!(policy.exempt_principals.is_empty());
-        assert!(policy.exempt_buckets.is_empty());
-        assert!(!policy.is_exempt("svc:backup", "backups"));
-
-        policy.exempt_principals = vec!["svc:backup".into(), "user:alice".into()];
-        policy.exempt_buckets = vec!["backups".into(), "etl-staging".into()];
-        policy.validate()?;
-
-        assert!(policy.is_exempt("svc:backup", "other"));
-        assert!(policy.is_exempt("other", "backups"));
-        assert!(policy.is_exempt("user:alice", "etl-staging"));
-        // Must require exact match (no prefix, substring, or empty match).
-        assert!(!policy.is_exempt("svc:backup-2", "other"));
-        assert!(!policy.is_exempt("svc", "backup"));
-        assert!(!policy.is_exempt("", ""));
-
-        let too_many_principals = ShieldPolicy {
-            exempt_principals: (0..=MAX_SHIELD_EXEMPT_ENTRIES)
-                .map(|i| format!("p-{i}"))
-                .collect(),
-            ..Default::default()
-        };
-        assert!(too_many_principals.validate().is_err());
-
-        let too_many_buckets = ShieldPolicy {
-            exempt_buckets: (0..=MAX_SHIELD_EXEMPT_ENTRIES)
-                .map(|i| format!("b-{i}"))
-                .collect(),
-            ..Default::default()
-        };
-        assert!(too_many_buckets.validate().is_err());
-
-        let max_ok = ShieldPolicy {
-            exempt_principals: (0..MAX_SHIELD_EXEMPT_ENTRIES)
-                .map(|i| format!("p-{i}"))
-                .collect(),
-            exempt_buckets: (0..MAX_SHIELD_EXEMPT_ENTRIES)
-                .map(|i| format!("b-{i}"))
-                .collect(),
-            ..Default::default()
-        };
-        max_ok.validate()?;
-
-        let empty_principal = ShieldPolicy {
-            exempt_principals: vec!["   ".into()],
-            ..Default::default()
-        };
-        assert!(empty_principal.validate().is_err());
-
-        let ctrl_principal = ShieldPolicy {
-            exempt_principals: vec!["user:\nalice".into()],
-            ..Default::default()
-        };
-        assert!(ctrl_principal.validate().is_err());
-
-        let long_principal = ShieldPolicy {
-            exempt_principals: vec!["a".repeat(MAX_SHIELD_ID_BYTES + 1)],
-            ..Default::default()
-        };
-        assert!(long_principal.validate().is_err());
-
-        let empty_bucket = ShieldPolicy {
-            exempt_buckets: vec!["".into()],
-            ..Default::default()
-        };
-        assert!(empty_bucket.validate().is_err());
-
-        let ctrl_bucket = ShieldPolicy {
-            exempt_buckets: vec!["bucket\x00".into()],
-            ..Default::default()
-        };
-        assert!(ctrl_bucket.validate().is_err());
-
-        let long_bucket = ShieldPolicy {
-            exempt_buckets: vec!["b".repeat(257)],
-            ..Default::default()
-        };
-        assert!(long_bucket.validate().is_err());
-
-        Ok(())
-    }
-
-    #[test]
-    fn backwards_compatible_deserialization_defaults_new_fields() -> Result<()> {
-        let legacy_policy_json = serde_json::json!({
-            "enabled": true,
-            "compression_ratio_floor": 0.96,
-            "min_burst_ops": 32,
-            "min_burst_bytes": 1048576,
-            "window_secs": 30,
-            "auto_worm_freeze": true,
-            "auto_quarantine_principal": true,
-            "worm_retain_secs": 86400
-        });
-        let policy: ShieldPolicy = serde_json::from_value(legacy_policy_json)
-            .map_err(|_| Error::InvalidArgument("policy json decode"))?;
-        policy.validate()?;
-        assert!(policy.exempt_principals.is_empty());
-        assert!(policy.exempt_buckets.is_empty());
-
-        let legacy_alert_json = serde_json::json!({
-            "principal_id": "user:alice",
-            "bucket": "docs",
-            "burst_ops": 32,
-            "burst_bytes": 2097152,
-            "observed_ratio_pct": 98,
-            "window_secs": 30,
-            "pre_infection_generation": 10,
-            "sample_keys": ["report.json"],
-            "detected_at_ms": 1700000000000u64
-        });
-        let payload: RansomwareAlertPayload = serde_json::from_value(legacy_alert_json)
-            .map_err(|_| Error::InvalidArgument("alert json decode"))?;
-        payload.validate()?;
-        assert_eq!(payload.overwrite_ops, 0);
-        assert_eq!(payload.delete_ops, 0);
-        assert_eq!(payload.extension_mutated_ops, 0);
-        assert!(!payload.ransom_note_detected);
-        assert!(!payload.has_definite_ransomware_signal());
-        Ok(())
-    }
-
-    #[test]
-    fn has_definite_ransomware_signal_boundaries() -> Result<()> {
-        let base = RansomwareAlertPayload {
-            principal_id: "user:alice".into(),
-            bucket: "workspace".into(),
-            burst_ops: 64,
-            burst_bytes: 4 * 1024 * 1024,
-            observed_ratio_pct: 99,
-            window_secs: 30,
-            pre_infection_generation: 12,
-            sample_keys: vec!["doc.json".into()],
-            detected_at_ms: 1_700_000_000_000,
-            overwrite_ops: 0,
-            delete_ops: 0,
-            extension_mutated_ops: 0,
-            ransom_note_detected: false,
-        };
-        base.validate()?;
-        assert!(!base.has_definite_ransomware_signal());
-
-        // Normal document / JSON overwrite burst must NOT trigger definite ransomware signal.
-        let normal_overwrite = RansomwareAlertPayload {
-            overwrite_ops: 64,
-            ..base.clone()
-        };
-        assert!(!normal_overwrite.has_definite_ransomware_signal());
-
-        // Normal batch deletion without extension mutation or ransom note must NOT trigger.
-        let normal_delete = RansomwareAlertPayload {
-            delete_ops: 64,
-            ..base.clone()
-        };
-        assert!(!normal_delete.has_definite_ransomware_signal());
-
-        // Overwrite + delete without extension mutation or ransom note must NOT trigger.
-        let overwrite_and_delete = RansomwareAlertPayload {
-            overwrite_ops: 32,
-            delete_ops: 32,
-            ..base.clone()
-        };
-        assert!(!overwrite_and_delete.has_definite_ransomware_signal());
-
-        // Extension-suffixed writes alone without destructive overwrite/delete must NOT trigger.
-        let new_ext_only = RansomwareAlertPayload {
-            extension_mutated_ops: 16,
-            ..base.clone()
-        };
-        assert!(!new_ext_only.has_definite_ransomware_signal());
-
-        // Delete + extension mutation (original deletion + encrypted extension rename) -> definite.
-        let delete_and_ext = RansomwareAlertPayload {
-            delete_ops: 16,
-            extension_mutated_ops: 16,
-            ..base.clone()
-        };
-        assert!(delete_and_ext.has_definite_ransomware_signal());
-
-        // Overwrite + extension mutation -> definite.
-        let overwrite_and_ext = RansomwareAlertPayload {
-            overwrite_ops: 16,
-            extension_mutated_ops: 16,
-            ..base.clone()
-        };
-        assert!(overwrite_and_ext.has_definite_ransomware_signal());
-
-        // Ransom note creation alone -> definite.
-        let ransom_note_only = RansomwareAlertPayload {
-            ransom_note_detected: true,
-            ..base
-        };
-        assert!(ransom_note_only.has_definite_ransomware_signal());
-
+        }
+        .validate()?;
         Ok(())
     }
 }

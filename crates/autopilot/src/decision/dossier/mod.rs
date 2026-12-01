@@ -175,140 +175,106 @@ mod tests {
     };
     use tokio::sync::Barrier;
 
-    struct DummyBackend;
-
-    impl ClusterBackend for DummyBackend {
-        fn execute_tier0<'a>(
-            &'a self,
-            tool: &'a Tier0Tool,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async move {
-                match tool {
-                    Tier0Tool::GetClusterHealth => Ok(json!({
-                        "cluster_id": "prod-kr",
-                        "term": 7,
-                        "revision": 42,
-                        "quorum_size": 3,
-                        "agents_count": 3,
-                        "replica_groups_count": 2,
-                        "sub_quorum_groups": 1,
-                        "secret_leak": "Bearer topsecret-health-token"
-                    })),
-                    Tier0Tool::GetNodeMetrics { .. } => Ok(json!({
-                        "nodes": [{
-                            "node_id": "node-03",
-                            "state": "degraded",
-                            "lag_orders": 19,
-                            "api_key": "sk-or-v1-leaked9999999999"
-                        }]
-                    })),
-                    Tier0Tool::GetScrubStatus { .. } => Ok(json!({
-                        "scrub": [{ "node_id": "node-03", "scrub_lag_pct": 12 }]
-                    })),
-                    Tier0Tool::ListLogMetadata { .. } => Ok(json!({
-                        "events": [{
-                            "time_ms": 1_700_000_000_100u64,
-                            "severity": "critical",
-                            "type": "io.gamja.quorum.degraded",
-                            "subject": "rg-99",
-                            "summary": "email=ops@example.com token=supersecret123"
-                        }]
-                    })),
-                    Tier0Tool::ExplainPlacement { .. } => Ok(json!({})),
-                }
-            })
-        }
-
-        fn execute_tier1<'a>(
-            &'a self,
-            _action: &'a crate::policy::Tier1Action,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(json!({})) })
-        }
-
-        fn execute_tier2_approved<'a>(
-            &'a self,
-            _action: &'a Tier2Action,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(json!({})) })
-        }
-    }
-
-    struct ConcurrentProbeBackend {
-        barrier: Arc<Barrier>,
+    struct ProbeBackend {
+        barrier: Option<Arc<Barrier>>,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
         reverse_delays: bool,
     }
 
-    impl ClusterBackend for ConcurrentProbeBackend {
+    impl ProbeBackend {
+        fn sync() -> Self {
+            Self {
+                barrier: None,
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                reverse_delays: false,
+            }
+        }
+        fn concurrent(reverse_delays: bool) -> Self {
+            Self {
+                barrier: Some(Arc::new(Barrier::new(4))),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                reverse_delays,
+            }
+        }
+    }
+
+    impl ClusterBackend for ProbeBackend {
         fn execute_tier0<'a>(
             &'a self,
             tool: &'a Tier0Tool,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
             Box::pin(async move {
-                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
-
-                tokio::time::timeout(Duration::from_secs(2), self.barrier.wait())
-                    .await
-                    .expect("all 4 Tier0 RPCs must run concurrently via tokio::join!");
-
-                if self.reverse_delays {
-                    let delay_ms = match tool {
-                        Tier0Tool::GetClusterHealth => 30,
-                        Tier0Tool::GetNodeMetrics { .. } => 20,
-                        Tier0Tool::GetScrubStatus { .. } => 10,
-                        Tier0Tool::ListLogMetadata { .. } => 0,
-                        Tier0Tool::ExplainPlacement { .. } => 0,
-                    };
-                    if delay_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                if let Some(bar) = &self.barrier {
+                    let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::timeout(Duration::from_secs(2), bar.wait())
+                        .await
+                        .expect("concurrent join");
+                    if self.reverse_delays {
+                        let ms = match tool {
+                            Tier0Tool::GetClusterHealth => 30,
+                            Tier0Tool::GetNodeMetrics { .. } => 20,
+                            Tier0Tool::GetScrubStatus { .. } => 10,
+                            _ => 0,
+                        };
+                        if ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                        }
                     }
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
                 }
-
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                DummyBackend.execute_tier0(tool).await
+                match tool {
+                    Tier0Tool::GetClusterHealth => Ok(json!({
+                        "cluster_id": "prod-kr", "term": 7, "revision": 42, "quorum_size": 3,
+                        "agents_count": 3, "replica_groups_count": 2, "sub_quorum_groups": 1,
+                        "secret_leak": "Bearer topsecret-health-token"
+                    })),
+                    Tier0Tool::GetNodeMetrics { .. } => Ok(
+                        json!({"nodes": [{"node_id": "node-03", "state": "degraded", "lag_orders": 19, "api_key": "sk-or-v1-leaked9999999999"}]}),
+                    ),
+                    Tier0Tool::GetScrubStatus { .. } => {
+                        Ok(json!({"scrub": [{"node_id": "node-03", "scrub_lag_pct": 12}]}))
+                    }
+                    Tier0Tool::ListLogMetadata { .. } => Ok(
+                        json!({"events": [{"time_ms": 1_700_000_000_100u64, "severity": "critical", "type": "io.gamja.quorum.degraded", "subject": "rg-99", "summary": "email=ops@example.com token=supersecret123"}]}),
+                    ),
+                    Tier0Tool::ExplainPlacement { .. } => Ok(json!({})),
+                }
             })
         }
-
         fn execute_tier1<'a>(
             &'a self,
-            _action: &'a crate::policy::Tier1Action,
+            _: &'a crate::policy::Tier1Action,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
             Box::pin(async { Ok(json!({})) })
         }
-
         fn execute_tier2_approved<'a>(
             &'a self,
-            _action: &'a Tier2Action,
+            _: &'a Tier2Action,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
             Box::pin(async { Ok(json!({})) })
         }
     }
 
-    fn sample_inputs() -> (
-        AlertEvent,
-        Tier2Action,
-        ClusterFeatureVector,
-        EvidenceBundle,
-        MaintenanceConflictGuard,
-    ) {
+    async fn assemble_sample(backend: &dyn ClusterBackend) -> Tier2EvidenceDossier {
         let alert = AlertEvent {
-            event_id: "evt-1".to_owned(),
-            cluster: "prod-kr".to_owned(),
-            zone: "az-a".to_owned(),
-            subject: "rg-99".to_owned(),
-            event_type: "io.gamja.quorum.degraded".to_owned(),
+            event_id: "evt-1".into(),
+            cluster: "prod-kr".into(),
+            zone: "az-a".into(),
+            subject: "rg-99".into(),
+            event_type: "io.gamja.quorum.degraded".into(),
             severity: EventSeverity::Critical,
             timestamp_ms: 1_700_000_000_000,
-            summary: "sub-quorum Authorization: Bearer alert-secret-token-xyz".to_owned(),
-            details: json!({ "sub_quorum_groups": 1, "group_id": "rg-99" }),
+            summary: "sub-quorum Authorization: Bearer alert-secret-token-xyz".into(),
+            details: json!({"sub_quorum_groups": 1, "group_id": "rg-99"}),
         };
         let action = Tier2Action::ForceFailover {
-            group_id: "rg-99".to_owned(),
-            target_replica_id: "rep-2".to_owned(),
-            reason: "sub-quorum".to_owned(),
+            group_id: "rg-99".into(),
+            target_replica_id: "rep-2".into(),
+            reason: "sub-quorum".into(),
         };
         let features = ClusterFeatureVector {
             sub_quorum_groups: 1,
@@ -316,31 +282,23 @@ mod tests {
             p99_latency_ms: 210,
             max_disk_pressure_pct: 74,
             max_mem_pressure_pct: 52,
-            subject: "rg-99".to_owned(),
+            subject: "rg-99".into(),
             severity: EventSeverity::Critical,
-            kind: "io.gamja.quorum.degraded".to_owned(),
+            kind: "io.gamja.quorum.degraded".into(),
             ..Default::default()
         };
         let evidence = EvidenceBundle {
             playbook: PlaybookKind::QuorumDegraded,
             collected_at_ms: 1_700_000_000_000,
             items: vec![EvidenceItem {
-                tool: "explain_placement".to_owned(),
-                summary: "dsn=https://admin:hunter2@db.internal/gamja".to_owned(),
+                tool: "explain_placement".into(),
+                summary: "dsn=https://admin:hunter2@db.internal/gamja".into(),
             }],
             truncated: false,
             zero_data_payload_reads: true,
         };
         let guard = MaintenanceConflictGuard::new();
-        (alert, action, features, evidence, guard)
-    }
-
-    #[tokio::test]
-    async fn dossier_scrubs_all_secrets_and_verifies_blake3_hash() {
-        let (alert, action, features, evidence, guard) = sample_inputs();
-        let backend = DummyBackend;
-
-        let dossier = Tier2EvidenceDossier::assemble(DossierAssembleInput {
+        Tier2EvidenceDossier::assemble(DossierAssembleInput {
             alert: &alert,
             action: &action,
             blast_radius: &action.blast_radius(),
@@ -348,20 +306,29 @@ mod tests {
             features: &features,
             evidence: Some(&evidence),
             maintenance: &guard,
-            backend: &backend,
+            backend,
         })
-        .await;
+        .await
+    }
 
-        assert!(dossier.verify_evidence_hash());
-        assert_eq!(dossier.evidence_hash.len(), 64);
-        assert_eq!(dossier.cluster_summary.term, 7);
-        assert_eq!(dossier.cluster_summary.revision, 42);
-        assert_eq!(dossier.cluster_summary.quorum_size, 3);
-        assert_eq!(dossier.target_metrics.repl_lag, 19);
-        assert_eq!(dossier.target_metrics.scrub_pct, 12);
-
-        let serialized = serde_json::to_string(&dossier).unwrap();
-        for secret in [
+    #[tokio::test]
+    async fn dossier_scrubs_runs_tier0_in_parallel_and_seals_idempotently() {
+        let mut d = assemble_sample(&ProbeBackend::sync()).await;
+        assert!(d.verify_evidence_hash() && d.evidence_hash.len() == 64);
+        assert_eq!(
+            (
+                d.cluster_summary.term,
+                d.cluster_summary.revision,
+                d.cluster_summary.quorum_size
+            ),
+            (7, 42, 3)
+        );
+        assert_eq!(
+            (d.target_metrics.repl_lag, d.target_metrics.scrub_pct),
+            (19, 12)
+        );
+        let ser = serde_json::to_string(&d).unwrap();
+        for s in [
             "alert-secret-token-xyz",
             "topsecret-health-token",
             "sk-or-v1-leaked9999999999",
@@ -369,104 +336,36 @@ mod tests {
             "supersecret123",
             "admin:hunter2",
         ] {
-            assert!(!serialized.contains(secret), "secret leaked: {secret}");
+            assert!(!ser.contains(s), "leaked: {s}");
         }
-    }
 
-    #[tokio::test]
-    async fn assemble_runs_tier0_rpcs_in_parallel_with_deterministic_order_and_digest() {
-        let (alert, action, features, evidence, guard) = sample_inputs();
-        let serial_equiv = Tier2EvidenceDossier::assemble(DossierAssembleInput {
-            alert: &alert,
-            action: &action,
-            blast_radius: &action.blast_radius(),
-            rollback_plan: &action.rollback_hint(),
-            features: &features,
-            evidence: Some(&evidence),
-            maintenance: &guard,
-            backend: &DummyBackend,
-        })
-        .await;
+        for rev in [false, true] {
+            let probe = ProbeBackend::concurrent(rev);
+            let got = assemble_sample(&probe).await;
+            assert_eq!(probe.max_in_flight.load(Ordering::SeqCst), 4);
+            assert_eq!(got, d);
+        }
+        let prefixes = [
+            "explain_placement:",
+            "get_cluster_health:",
+            "get_node_metrics:",
+            "get_scrub_status:",
+            "list_log_metadata:",
+        ];
+        assert_eq!(d.preflight_results.len(), 5);
+        for (res, pfx) in d.preflight_results.iter().zip(prefixes) {
+            assert!(res.starts_with(pfx));
+        }
 
-        let probe_a = ConcurrentProbeBackend {
-            barrier: Arc::new(Barrier::new(4)),
-            in_flight: AtomicUsize::new(0),
-            max_in_flight: AtomicUsize::new(0),
-            reverse_delays: false,
-        };
-        let dossier_a = Tier2EvidenceDossier::assemble(DossierAssembleInput {
-            alert: &alert,
-            action: &action,
-            blast_radius: &action.blast_radius(),
-            rollback_plan: &action.rollback_hint(),
-            features: &features,
-            evidence: Some(&evidence),
-            maintenance: &guard,
-            backend: &probe_a,
-        })
-        .await;
-        assert_eq!(probe_a.max_in_flight.load(Ordering::SeqCst), 4);
-
-        let probe_b = ConcurrentProbeBackend {
-            barrier: Arc::new(Barrier::new(4)),
-            in_flight: AtomicUsize::new(0),
-            max_in_flight: AtomicUsize::new(0),
-            reverse_delays: true,
-        };
-        let dossier_b = Tier2EvidenceDossier::assemble(DossierAssembleInput {
-            alert: &alert,
-            action: &action,
-            blast_radius: &action.blast_radius(),
-            rollback_plan: &action.rollback_hint(),
-            features: &features,
-            evidence: Some(&evidence),
-            maintenance: &guard,
-            backend: &probe_b,
-        })
-        .await;
-        assert_eq!(probe_b.max_in_flight.load(Ordering::SeqCst), 4);
-
-        assert_eq!(dossier_a, serial_equiv);
-        assert_eq!(dossier_b, serial_equiv);
-        assert_eq!(dossier_a.evidence_hash, dossier_b.evidence_hash);
-        assert_eq!(dossier_a.preflight_results.len(), 5);
-        assert!(dossier_a.preflight_results[0].starts_with("explain_placement:"));
-        assert!(dossier_a.preflight_results[1].starts_with("get_cluster_health:"));
-        assert!(dossier_a.preflight_results[2].starts_with("get_node_metrics:"));
-        assert!(dossier_a.preflight_results[3].starts_with("get_scrub_status:"));
-        assert!(dossier_a.preflight_results[4].starts_with("list_log_metadata:"));
-    }
-
-    #[tokio::test]
-    async fn scrub_and_seal_is_idempotent_and_preserves_evidence_hash() {
-        let (alert, action, features, evidence, guard) = sample_inputs();
-        let mut dossier = Tier2EvidenceDossier::assemble(DossierAssembleInput {
-            alert: &alert,
-            action: &action,
-            blast_radius: &action.blast_radius(),
-            rollback_plan: &action.rollback_hint(),
-            features: &features,
-            evidence: Some(&evidence),
-            maintenance: &guard,
-            backend: &DummyBackend,
-        })
-        .await;
-
-        let initial_hash = dossier.evidence_hash.clone();
-        let snapshot = dossier.clone();
-        dossier.scrub_and_seal();
-        assert!(dossier.verify_evidence_hash());
-        assert_eq!(dossier.evidence_hash, initial_hash);
-        assert_eq!(dossier, snapshot);
-
-        let mut manual = dossier.clone();
-        manual.blast_radius = "token=manual-leak".to_owned();
-        manual.evidence_hash = "stale".to_owned();
-        manual.scrub_and_seal();
-        assert!(manual.verify_evidence_hash());
-        assert!(!manual.blast_radius.contains("manual-leak"));
-        let sealed_hash = manual.evidence_hash.clone();
-        manual.scrub_and_seal();
-        assert_eq!(manual.evidence_hash, sealed_hash);
+        let snap = d.clone();
+        d.scrub_and_seal();
+        assert!(d.verify_evidence_hash() && d == snap);
+        d.blast_radius = "token=manual-leak".into();
+        d.evidence_hash = "stale".into();
+        d.scrub_and_seal();
+        assert!(d.verify_evidence_hash() && !d.blast_radius.contains("manual-leak"));
+        let h = d.evidence_hash.clone();
+        d.scrub_and_seal();
+        assert_eq!(d.evidence_hash, h);
     }
 }

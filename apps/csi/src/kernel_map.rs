@@ -88,47 +88,47 @@ mod tests {
 
     #[test]
     fn kernel_decoder_matches_published_placement_and_relocated_lane() {
-        let directory = tempfile::tempdir().unwrap();
-        let check = directory.path().join("map-check");
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let driver = workspace.join("drivers/block");
+        let dir = tempfile::tempdir().unwrap();
+        let (check, path, orig) = (
+            dir.path().join("map-check"),
+            dir.path().join("map"),
+            dir.path().join("original"),
+        );
+        let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let drv = ws.join("drivers/block");
         assert!(
             Command::new("cc")
                 .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-o"])
                 .arg(&check)
-                .arg(driver.join("map.c"))
+                .arg(drv.join("map.c"))
                 .arg("-I")
-                .arg(&driver)
-                .arg(workspace.join("dev/benchmarks/block-csi/kernel-map/map_check.c"))
+                .arg(&drv)
+                .arg(ws.join("dev/benchmarks/block-csi/kernel-map/map_check.c"))
                 .status()
                 .unwrap()
                 .success()
         );
 
-        let path = directory.path().join("map");
-        let original = directory.path().join("original");
-        let volume = VolumeId([0x21; 16]);
-        let writer = [0x39; 16];
-        let max_transfer = 3 * SECTOR_BYTES as u32;
-        let stripe = config::STRIPE_BYTES;
+        let (vol, writer, max_t, stripe) = (
+            VolumeId([0x21; 16]),
+            [0x39; 16],
+            3 * SECTOR_BYTES as u32,
+            config::STRIPE_BYTES,
+        );
         for routes in [2, 4, 8, 64] {
             let mut grant = PublishGrant {
                 bytes: stripe * (routes + 2) + SECTOR_BYTES as u64,
                 generation: 5,
                 routes: (0..routes)
-                    .map(|lane| Route {
-                        shard: (100 - lane) as u32,
-                        epoch: lane + 1,
-                        pool: format!("{:032x}", lane + 1),
-                        address: ([127, 0, 0, 1], 4000 + lane as u16).into(),
+                    .map(|l| Route {
+                        shard: (100 - l) as u32,
+                        epoch: l + 1,
+                        pool: format!("{:032x}", l + 1),
+                        address: ([127, 0, 0, 1], 4000 + l as u16).into(),
                     })
                     .collect(),
             };
-            fs::write(
-                &original,
-                encode(&grant, volume, writer, max_transfer).unwrap(),
-            )
-            .unwrap();
+            fs::write(&orig, encode(&grant, vol, writer, max_t).unwrap()).unwrap();
             for moved in [false, true] {
                 if moved {
                     grant.routes[1].epoch += 1;
@@ -136,115 +136,98 @@ mod tests {
                     grant.routes[1].address =
                         SocketAddrV6::new("fe80::12".parse().unwrap(), 9123, 3, 7).into();
                 }
-                let (layout, epoch) = grant.placement(volume).unwrap();
-                fs::write(&path, encode(&grant, volume, writer, max_transfer).unwrap()).unwrap();
-                let mut process = Command::new(&check)
+                let (layout, epoch) = grant.placement(vol).unwrap();
+                fs::write(&path, encode(&grant, vol, writer, max_t).unwrap()).unwrap();
+                let mut proc = Command::new(&check)
                     .arg(&path)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .spawn()
                     .unwrap();
-                let mut input = process.stdin.take().unwrap();
+                let mut inp = proc.stdin.take().unwrap();
                 let io = [
                     (0, layout.size() as usize),
                     (stripe - SECTOR_BYTES as u64, 2 * SECTOR_BYTES),
                     (layout.size() - SECTOR_BYTES as u64, SECTOR_BYTES),
                 ];
-                for (offset, len) in io {
-                    writeln!(input, "{offset} {len}").unwrap();
+                for (o, l) in io {
+                    writeln!(inp, "{o} {l}").unwrap();
                 }
-                writeln!(input, "{} {}", layout.size(), SECTOR_BYTES).unwrap();
-                writeln!(input, "1 {SECTOR_BYTES}").unwrap();
-                drop(input);
-                let output = process.wait_with_output().unwrap();
-                assert!(output.status.success());
-                let parsed = String::from_utf8(output.stdout).unwrap();
+                writeln!(inp, "{} {SECTOR_BYTES}\n1 {SECTOR_BYTES}", layout.size()).unwrap();
+                drop(inp);
+                let out = proc.wait_with_output().unwrap();
+                assert!(out.status.success());
+                let parsed = String::from_utf8(out.stdout).unwrap();
                 let mut lines = parsed.lines();
                 assert_eq!(lines.next().unwrap(), format!("{epoch} 5 {routes}"));
-                for route in &grant.routes {
-                    let address = match route.address {
-                        SocketAddr::V4(endpoint) => {
-                            let [a, b, c, d] = endpoint.ip().octets();
+                for r in &grant.routes {
+                    let addr = match r.address {
+                        SocketAddr::V4(ep) => {
+                            let [a, b, c, d] = ep.ip().octets();
                             format!("4 0 0 {a} {b} {c} {d}{}", " 0".repeat(12))
                         }
-                        SocketAddr::V6(endpoint) => {
-                            let octets = endpoint
-                                .ip()
-                                .octets()
-                                .map(|byte| byte.to_string())
-                                .join(" ");
-                            format!("6 {} {} {octets}", endpoint.scope_id(), endpoint.flowinfo())
-                        }
+                        SocketAddr::V6(ep) => format!(
+                            "6 {} {} {}",
+                            ep.scope_id(),
+                            ep.flowinfo(),
+                            ep.ip().octets().map(|b| b.to_string()).join(" ")
+                        ),
                     };
                     assert_eq!(
                         lines.next().unwrap(),
-                        format!(
-                            "{} {} {} {address}",
-                            route.shard,
-                            route.epoch,
-                            route.address.port()
-                        )
+                        format!("{} {} {} {addr}", r.shard, r.epoch, r.address.port())
                     );
                 }
-                for (offset, len) in io {
-                    for span in layout
-                        .segments_with_limit(offset, len, max_transfer as usize)
-                        .unwrap()
-                    {
+                for (o, l) in io {
+                    for sp in layout.segments_with_limit(o, l, max_t as usize).unwrap() {
                         assert_eq!(
                             lines.next().unwrap(),
-                            format!("{} {} {}", span.shard.0, span.offset, span.len)
+                            format!("{} {} {}", sp.shard.0, sp.offset, sp.len)
                         );
                     }
                 }
-                assert_eq!(lines.next(), Some("invalid"));
-                assert_eq!(lines.next(), Some("invalid"));
-                assert_eq!(lines.next(), None);
+                assert_eq!(
+                    (lines.next(), lines.next(), lines.next()),
+                    (Some("invalid"), Some("invalid"), None)
+                );
             }
-
             assert!(
                 Command::new(&check)
-                    .args([&original, &path])
+                    .args([&orig, &path])
                     .status()
                     .unwrap()
                     .success()
             );
             assert_eq!(
                 Command::new(&check)
-                    .args([&path, &original])
+                    .args([&path, &orig])
                     .status()
                     .unwrap()
                     .code(),
                 Some(4)
             );
-            fs::write(
-                &path,
-                encode(&grant, volume, [0x40; 16], max_transfer).unwrap(),
-            )
-            .unwrap();
+            fs::write(&path, encode(&grant, vol, [0x40; 16], max_t).unwrap()).unwrap();
             assert_eq!(
                 Command::new(&check)
-                    .args([&original, &path])
+                    .args([&orig, &path])
                     .status()
                     .unwrap()
                     .code(),
                 Some(4)
             );
-
             grant.routes[0].address = ([127, 0, 0, 1], 5001).into();
-            fs::write(&path, encode(&grant, volume, writer, max_transfer).unwrap()).unwrap();
+            let mut dmg = encode(&grant, vol, writer, max_t).unwrap();
+            fs::write(&path, &dmg).unwrap();
             assert_eq!(
                 Command::new(&check)
-                    .args([&original, &path])
+                    .args([&orig, &path])
                     .status()
                     .unwrap()
                     .code(),
                 Some(4)
             );
-
-            let mut damaged = encode(&grant, volume, writer, max_transfer).unwrap();
-            damaged[HEADER_BYTES + 6] = 0;
-            fs::write(&path, damaged).unwrap();
+            dmg[HEADER_BYTES + 6] = 0;
+            fs::write(&path, dmg).unwrap();
             assert_eq!(
                 Command::new(&check).arg(&path).status().unwrap().code(),
                 Some(2)

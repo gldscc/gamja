@@ -476,43 +476,40 @@ mod tests {
     };
 
     struct NoopBackend;
-
     impl ClusterBackend for NoopBackend {
         fn execute_tier0<'a>(
             &'a self,
-            _tool: &'a Tier0Tool,
+            _: &'a Tier0Tool,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+            Box::pin(async { Ok(serde_json::json!({})) })
         }
-
         fn execute_tier1<'a>(
             &'a self,
-            _action: &'a Tier1Action,
+            _: &'a Tier1Action,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+            Box::pin(async { Ok(serde_json::json!({})) })
         }
-
         fn execute_tier2_approved<'a>(
             &'a self,
-            _action: &'a Tier2Action,
+            _: &'a Tier2Action,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+            Box::pin(async { Ok(serde_json::json!({})) })
         }
     }
 
-    fn make_card(id: &str, status: ApprovalCardStatus, ts: u64) -> HumanApprovalCard {
+    fn card(id: &str, status: ApprovalCardStatus, ts: u64) -> HumanApprovalCard {
         HumanApprovalCard {
-            card_id: id.to_owned(),
+            card_id: id.into(),
             incident_id: Some(format!("inc-{id}")),
             action: Tier2Action::ForceFailover {
-                group_id: "g1".to_owned(),
-                target_replica_id: "r2".to_owned(),
-                reason: "test".to_owned(),
+                group_id: "g1".into(),
+                target_replica_id: "r2".into(),
+                reason: "t".into(),
             },
-            action_name: "ForceFailover".to_owned(),
-            blast_radius: "single group".to_owned(),
-            rollback_hint: "failback".to_owned(),
-            evidence_summary: "test".to_owned(),
+            action_name: "ForceFailover".into(),
+            blast_radius: "g".into(),
+            rollback_hint: "fb".into(),
+            evidence_summary: "t".into(),
             status,
             created_at_ms: ts,
             decided_at_ms: (status != ApprovalCardStatus::Pending).then_some(ts + 1),
@@ -525,62 +522,54 @@ mod tests {
 
     #[test]
     fn prune_cards_evicts_oldest_decided_while_preserving_pending() {
-        let mut engine =
+        let mut eng =
             AutopilotEngine::new(AutopilotConfig::default(), Arc::new(NoopBackend)).unwrap();
-
-        engine.cards = vec![
-            make_card("c-0-pending", ApprovalCardStatus::Pending, 1),
-            make_card("c-1-approved", ApprovalCardStatus::Approved, 2),
-            make_card("c-2-rejected", ApprovalCardStatus::Rejected, 3),
-            make_card("c-3-pending", ApprovalCardStatus::Pending, 4),
-            make_card("c-4-approved", ApprovalCardStatus::Approved, 5),
+        use ApprovalCardStatus as S;
+        eng.cards = vec![
+            card("c-0-pending", S::Pending, 1),
+            card("c-1-approved", S::Approved, 2),
+            card("c-2-rejected", S::Rejected, 3),
+            card("c-3-pending", S::Pending, 4),
+            card("c-4-approved", S::Approved, 5),
         ];
-
-        engine.prune_cards_with_limit(3);
-        let remaining_ids: Vec<&str> = engine
+        eng.prune_cards_with_limit(3);
+        let ids: Vec<_> = eng
             .approval_cards()
             .iter()
             .map(|c| c.card_id.as_str())
             .collect();
-        assert_eq!(
-            remaining_ids,
-            vec!["c-0-pending", "c-3-pending", "c-4-approved"]
-        );
-        assert_eq!(engine.pending_cards().len(), 2);
+        assert_eq!(ids, ["c-0-pending", "c-3-pending", "c-4-approved"]);
 
-        // Exceeding MAX_RETAINED_CARDS via card decision prunes oldest decided cards automatically.
-        engine.cards.clear();
-        for i in 0..MAX_RETAINED_CARDS {
-            let status = if i == 10 || i == 500 {
-                ApprovalCardStatus::Pending
-            } else if i % 2 == 0 {
-                ApprovalCardStatus::Approved
-            } else {
-                ApprovalCardStatus::Rejected
-            };
-            engine
-                .cards
-                .push(make_card(&format!("card-{i:04}"), status, i as u64));
-        }
-        engine
-            .cards
-            .push(make_card("card-extra", ApprovalCardStatus::Pending, 9_999));
-        engine
-            .reject_card("card-extra", "alice", "superseded", 10_000)
+        eng.cards = (0..MAX_RETAINED_CARDS)
+            .map(|i| {
+                card(
+                    &format!("card-{i:04}"),
+                    if i == 10 || i == 500 {
+                        S::Pending
+                    } else if i % 2 == 0 {
+                        S::Approved
+                    } else {
+                        S::Rejected
+                    },
+                    i as u64,
+                )
+            })
+            .collect();
+        eng.cards.push(card("card-extra", S::Pending, 9_999));
+        eng.reject_card("card-extra", "alice", "superseded", 10_000)
             .unwrap();
-
-        assert_eq!(engine.approval_cards().len(), MAX_RETAINED_CARDS);
+        assert_eq!(eng.approval_cards().len(), MAX_RETAINED_CARDS);
         assert!(
-            engine
-                .approval_cards()
+            eng.approval_cards()
                 .iter()
                 .all(|c| c.card_id != "card-0000")
         );
-        let pending_ids: Vec<&str> = engine
-            .pending_cards()
-            .iter()
-            .map(|c| c.card_id.as_str())
-            .collect();
-        assert_eq!(pending_ids, vec!["card-0010", "card-0500"]);
+        assert_eq!(
+            eng.pending_cards()
+                .iter()
+                .map(|c| c.card_id.as_str())
+                .collect::<Vec<_>>(),
+            ["card-0010", "card-0500"]
+        );
     }
 }

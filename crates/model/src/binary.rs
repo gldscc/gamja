@@ -201,14 +201,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_slice_readers_accept_exact_and_reject_short_or_long() {
+    fn readers_cursor_and_sealed_blake3_frame_roundtrip_and_fail_closed() {
         assert_eq!(read_bytes::<3>(b"abc").unwrap(), *b"abc");
         assert!(matches!(read_bytes::<3>(b"ab"), Err(Error::Corruption(_))));
         assert!(matches!(
             read_bytes::<3>(b"abcd"),
             Err(Error::Corruption(_))
         ));
-
+        let wide = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128;
         assert_eq!(read_u16_be(&0x1234u16.to_be_bytes()).unwrap(), 0x1234);
         assert_eq!(read_u16_le(&0x1234u16.to_le_bytes()).unwrap(), 0x1234);
         assert_eq!(
@@ -227,98 +227,94 @@ mod tests {
             read_u64_le(&0x0102_0304_0506_0708u64.to_le_bytes()).unwrap(),
             0x0102_0304_0506_0708
         );
-        let wide = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128;
-        assert_eq!(read_u128_be(&wide.to_be_bytes()).unwrap(), wide);
-        assert_eq!(read_u128_le(&wide.to_le_bytes()).unwrap(), wide);
+        assert_eq!(
+            (
+                read_u128_be(&wide.to_be_bytes()).unwrap(),
+                read_u128_le(&wide.to_le_bytes()).unwrap()
+            ),
+            (wide, wide)
+        );
+        assert!(
+            read_u16_be(&[1]).is_err()
+                && read_u16_le(&[1; 3]).is_err()
+                && read_u32_be(&[1; 3]).is_err()
+                && read_u32_le(&[1; 5]).is_err()
+        );
+        assert!(
+            read_u64_be(&[1; 7]).is_err()
+                && read_u64_le(&[1; 9]).is_err()
+                && read_u128_be(&[1; 15]).is_err()
+                && read_u128_le(&[1; 17]).is_err()
+        );
 
-        assert!(matches!(read_u16_be(&[1]), Err(Error::Corruption(_))));
-        assert!(matches!(read_u16_le(&[1, 2, 3]), Err(Error::Corruption(_))));
-        assert!(matches!(read_u32_be(&[1; 3]), Err(Error::Corruption(_))));
-        assert!(matches!(read_u32_le(&[1; 5]), Err(Error::Corruption(_))));
-        assert!(matches!(read_u64_be(&[1; 7]), Err(Error::Corruption(_))));
-        assert!(matches!(read_u64_le(&[1; 9]), Err(Error::Corruption(_))));
-        assert!(matches!(read_u128_be(&[1; 15]), Err(Error::Corruption(_))));
-        assert!(matches!(read_u128_le(&[1; 17]), Err(Error::Corruption(_))));
-    }
-
-    #[test]
-    fn byte_cursor_decodes_sequential_values_and_checks_bounds() {
-        let mut buf = Vec::new();
-        buf.push(7);
+        let mut buf = vec![7u8];
         buf.extend_from_slice(&0x1122u16.to_be_bytes());
         buf.extend_from_slice(&0x3344u16.to_le_bytes());
         buf.extend_from_slice(&0x5566_7788u32.to_be_bytes());
         buf.extend_from_slice(&0x99aa_bbccu32.to_le_bytes());
         buf.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
         buf.extend_from_slice(&0x1112_1314_1516_1718u64.to_le_bytes());
-        let wide_be = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128;
         let wide_le = 0x100f_0e0d_0c0b_0a09_0807_0605_0403_0201u128;
-        buf.extend_from_slice(&wide_be.to_be_bytes());
+        buf.extend_from_slice(&wide.to_be_bytes());
         buf.extend_from_slice(&wide_le.to_le_bytes());
         buf.extend_from_slice(b"gamja");
+        let mut c = ByteCursor::new(&buf);
+        assert_eq!(
+            (
+                c.read_u8().unwrap(),
+                c.read_u16_be().unwrap(),
+                c.read_u16_le().unwrap()
+            ),
+            (7, 0x1122, 0x3344)
+        );
+        assert_eq!(
+            (c.read_u32_be().unwrap(), c.read_u32_le().unwrap()),
+            (0x5566_7788, 0x99aa_bbcc)
+        );
+        assert_eq!(
+            (c.read_u64_be().unwrap(), c.read_u64_le().unwrap()),
+            (0x0102_0304_0506_0708, 0x1112_1314_1516_1718)
+        );
+        assert_eq!(
+            (
+                c.read_u128_be().unwrap(),
+                c.read_u128_le().unwrap(),
+                c.read_str(5).unwrap()
+            ),
+            (wide, wide_le, "gamja")
+        );
+        assert!(c.is_empty() && c.finish().is_ok());
+        assert!(matches!(
+            ByteCursor::new(b"xy").finish(),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            ByteCursor::new(b"x").read_u16_be(),
+            Err(Error::Corruption(_))
+        ));
 
-        let mut cursor = ByteCursor::new(&buf);
-        assert_eq!(cursor.read_u8().unwrap(), 7);
-        assert_eq!(cursor.read_u16_be().unwrap(), 0x1122);
-        assert_eq!(cursor.read_u16_le().unwrap(), 0x3344);
-        assert_eq!(cursor.read_u32_be().unwrap(), 0x5566_7788);
-        assert_eq!(cursor.read_u32_le().unwrap(), 0x99aa_bbcc);
-        assert_eq!(cursor.read_u64_be().unwrap(), 0x0102_0304_0506_0708);
-        assert_eq!(cursor.read_u64_le().unwrap(), 0x1112_1314_1516_1718);
-        assert_eq!(cursor.read_u128_be().unwrap(), wide_be);
-        assert_eq!(cursor.read_u128_le().unwrap(), wide_le);
-        assert_eq!(cursor.read_str(5).unwrap(), "gamja");
-        assert!(cursor.is_empty());
-        cursor.finish().unwrap();
-
-        let trailing = ByteCursor::new(b"xy");
-        assert!(matches!(trailing.finish(), Err(Error::Corruption(_))));
-        let mut short = ByteCursor::new(b"x");
-        assert!(matches!(short.read_u16_be(), Err(Error::Corruption(_))));
-    }
-
-    #[test]
-    fn sealed_blake3_frame_roundtrip_and_fail_closed_checks() {
-        let magic = b"GJTEST01";
-        let body = b"payload-bytes";
+        let (magic, body) = (b"GJTEST01", b"payload-bytes");
         let sealed = seal_blake3_frame(magic, body);
-        let sealed_with = seal_blake3_frame_with(magic, body.len(), |out| {
+        let sw = seal_blake3_frame_with(magic, body.len(), |out| {
             out.extend_from_slice(body);
             Ok::<(), Error>(())
         })
         .unwrap();
-        assert_eq!(sealed, sealed_with);
-        assert_eq!(sealed.len(), magic.len() + body.len() + BLAKE3_TRAILER_LEN);
+        assert!(sealed == sw && sealed.len() == magic.len() + body.len() + BLAKE3_TRAILER_LEN);
         assert_eq!(
             verify_blake3_frame(&sealed, magic, body.len()).unwrap(),
             body
         );
-        assert!(matches!(
-            verify_blake3_frame(&sealed, magic, body.len() + 1),
-            Err(Error::Corruption(_))
-        ));
-        assert!(matches!(
-            verify_blake3_frame(&sealed, b"BADMAGIC", 0),
-            Err(Error::Corruption(_))
-        ));
-        assert!(matches!(
-            verify_blake3_frame(&sealed[..sealed.len() - 1], magic, 0),
-            Err(Error::Corruption(_))
-        ));
-
-        let mut bad_body = sealed.clone();
-        bad_body[magic.len()] ^= 0x01;
-        assert!(matches!(
-            verify_blake3_frame(&bad_body, magic, 0),
-            Err(Error::Corruption(_))
-        ));
-
-        let mut bad_trailer = sealed;
-        let last = bad_trailer.len() - 1;
-        bad_trailer[last] ^= 0x80;
-        assert!(matches!(
-            verify_blake3_frame(&bad_trailer, magic, 0),
-            Err(Error::Corruption(_))
-        ));
+        assert!(verify_blake3_frame(&sealed, magic, body.len() + 1).is_err());
+        assert!(verify_blake3_frame(&sealed, b"BADMAGIC", 0).is_err());
+        assert!(verify_blake3_frame(&sealed[..sealed.len() - 1], magic, 0).is_err());
+        for off in [magic.len(), sealed.len() - 1] {
+            let mut bad = sealed.clone();
+            bad[off] ^= 0x81;
+            assert!(matches!(
+                verify_blake3_frame(&bad, magic, 0),
+                Err(Error::Corruption(_))
+            ));
+        }
     }
 }

@@ -4,43 +4,35 @@ use kv::{Database, TableDefinition};
 use model::*;
 use std::{path::Path, sync::Arc};
 
-fn create_raw_database(path: &Path) -> Result<Database> {
-    let raw = Arc::new(volume::Store::new(
-        volume::device::Group::create_image(path, 64 << 20)?,
-        volume::Limits::default(),
-    )?);
-    Database::raw(raw, b"metadata")
+fn raw_db(path: &Path, create: bool) -> Result<Database> {
+    let grp = if create {
+        volume::device::Group::create_image(path, 64 << 20)?
+    } else {
+        volume::device::Group::open(&[path.to_path_buf()])?
+    };
+    Database::raw(
+        Arc::new(volume::Store::new(grp, volume::Limits::default())?),
+        b"metadata",
+    )
 }
-
-fn open_raw_database(path: &Path) -> Result<Database> {
-    let raw = Arc::new(volume::Store::new(
-        volume::device::Group::open(&[path.to_path_buf()])?,
-        volume::Limits::default(),
-    )?);
-    Database::raw(raw, b"metadata")
+fn create_store(p: &Path) -> Result<MetadataStore> {
+    MetadataStore::initialize(raw_db(p, true)?)
 }
-
-fn create_store(path: &Path) -> Result<MetadataStore> {
-    MetadataStore::initialize(create_raw_database(path)?)
+fn open_store(p: &Path) -> Result<MetadataStore> {
+    MetadataStore::open_database(raw_db(p, false)?)
 }
-
-fn open_store(path: &Path) -> Result<MetadataStore> {
-    MetadataStore::open_database(open_raw_database(path)?)
-}
-
-fn request(dataset: u64, operation: u128, key: &str, expected_generation: u64) -> UploadRequest {
+fn req(ds: u64, op: u128, key: &str, expected_generation: u64) -> UploadRequest {
     UploadRequest {
-        dataset_id: DatasetId(dataset),
-        operation_id: OperationId(operation),
-        key: key.to_owned(),
+        dataset_id: DatasetId(ds),
+        operation_id: OperationId(op),
+        key: key.into(),
         expected_generation,
     }
 }
-
-fn receipt(request: &UploadRequest, content: &[u8]) -> PreparedReceipt {
+fn rcpt(r: &UploadRequest, content: &[u8]) -> PreparedReceipt {
     PreparedReceipt {
-        dataset_id: request.dataset_id,
-        operation_id: request.operation_id,
+        dataset_id: r.dataset_id,
+        operation_id: r.operation_id,
         content_hash: ChunkId::from_bytes(content),
         logical_bytes: content.len() as u64,
     }
@@ -50,107 +42,95 @@ fn receipt(request: &UploadRequest, content: &[u8]) -> PreparedReceipt {
 fn publishes_atomically_and_preserves_retry_identity_after_reopen() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("metadata.img");
-    let upload = request(7, 11, "hello", 0);
-    let prepared = receipt(&upload, b"one");
-    let expected;
-    {
-        let store = create_store(&path)?;
-        store.begin_upload(&upload)?;
+    let up = req(7, 11, "hello", 0);
+    let prep = rcpt(&up, b"one");
+    let expected = {
+        let s = create_store(&path)?;
+        s.begin_upload(&up)?;
         assert!(matches!(
-            store.head(DatasetId(7), "hello"),
+            s.head(DatasetId(7), "hello"),
             Err(Error::NotFound)
         ));
         assert_eq!(
-            store.decision(DatasetId(7), OperationId(11))?,
-            OperationDecision::Pending(upload.clone())
+            s.decision(DatasetId(7), OperationId(11))?,
+            OperationDecision::Pending(up.clone())
         );
-        expected = store.commit_upload(&upload, &prepared)?;
-        assert_eq!(expected.generation, 1);
-    }
-    let store = open_store(&path)?;
-    store.begin_upload(&upload)?;
-    assert_eq!(store.commit_upload(&upload, &prepared)?, expected);
-    assert_eq!(store.head(DatasetId(7), "hello")?, expected);
+        let exp = s.commit_upload(&up, &prep)?;
+        assert_eq!(exp.generation, 1);
+        exp
+    };
+    let s = open_store(&path)?;
+    s.begin_upload(&up)?;
+    assert_eq!(s.commit_upload(&up, &prep)?, expected);
+    assert_eq!(s.head(DatasetId(7), "hello")?, expected);
     assert_eq!(
-        store.abort_upload(DatasetId(7), OperationId(11))?,
+        s.abort_upload(DatasetId(7), OperationId(11))?,
         OperationDecision::Committed(expected)
     );
-    let mut other_request = upload.clone();
-    other_request.expected_generation = 1;
+    let mut bad = up.clone();
+    bad.expected_generation = 1;
+    assert!(matches!(s.begin_upload(&bad), Err(Error::Conflict(_))));
     assert!(matches!(
-        store.begin_upload(&other_request),
+        s.commit_upload(&bad, &prep),
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        store.commit_upload(&other_request, &prepared),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        store.commit_upload(&upload, &receipt(&upload, b"different")),
+        s.commit_upload(&up, &rcpt(&up, b"different")),
         Err(Error::Conflict(_))
     ));
 
-    // Generation check keeps competing preparation pending, and abort is durable per dataset.
-    let first = request(1, 1, "same", 0);
-    let competing = request(1, 2, "same", 0);
-    store.begin_upload(&first)?;
-    store.begin_upload(&competing)?;
-    let initial = store.commit_upload(&first, &receipt(&first, b"old"))?;
+    let (first, comp) = (req(1, 1, "same", 0), req(1, 2, "same", 0));
+    s.begin_upload(&first)?;
+    s.begin_upload(&comp)?;
+    let init = s.commit_upload(&first, &rcpt(&first, b"old"))?;
     assert!(matches!(
-        store.commit_upload(&competing, &receipt(&competing, b"new")),
+        s.commit_upload(&comp, &rcpt(&comp, b"new")),
         Err(Error::Conflict(_))
     ));
     assert_eq!(
-        store.decision(DatasetId(1), OperationId(2))?,
-        OperationDecision::Pending(competing)
+        s.decision(DatasetId(1), OperationId(2))?,
+        OperationDecision::Pending(comp.clone())
     );
-    assert_eq!(store.head(DatasetId(1), "same")?, initial);
+    assert_eq!(s.head(DatasetId(1), "same")?, init);
     assert_eq!(
-        store.abort_upload(DatasetId(1), OperationId(2))?,
-        OperationDecision::Aborted(request(1, 2, "same", 0))
+        s.abort_upload(DatasetId(1), OperationId(2))?,
+        OperationDecision::Aborted(comp.clone())
     );
-    drop(store);
-    let store = open_store(&path)?;
-    assert!(matches!(
-        store.begin_upload(&request(1, 2, "same", 0)),
-        Err(Error::Conflict(_))
-    ));
-    let other_ds = request(2, 2, "same", 0);
-    store.begin_upload(&other_ds)?;
-    store.commit_upload(&other_ds, &receipt(&other_ds, b"y"))?;
-    assert_eq!(store.head(DatasetId(2), "same")?.receipt.logical_bytes, 1);
+    drop(s);
+
+    let s = open_store(&path)?;
+    assert!(matches!(s.begin_upload(&comp), Err(Error::Conflict(_))));
+    let ds2 = req(2, 2, "same", 0);
+    s.begin_upload(&ds2)?;
+    s.commit_upload(&ds2, &rcpt(&ds2, b"y"))?;
+    assert_eq!(s.head(DatasetId(2), "same")?.receipt.logical_bytes, 1);
     Ok(())
 }
 
 #[test]
 fn decoders_schema_and_corrupt_records_fail_closed() -> Result<()> {
-    // Wire codec rejects truncation, trailing bytes, unknown states, oversize, and wrong key.
-    let record = OperationRecord::pending(request(1, 1, "key", 0)).encode();
-    for size in 0..record.len() {
+    let rec = OperationRecord::pending(req(1, 1, "key", 0)).encode();
+    for sz in 0..rec.len() {
         assert!(matches!(
-            OperationRecord::decode(&record[..size]),
+            OperationRecord::decode(&rec[..sz]),
             Err(Error::Corruption(_))
         ));
     }
-    let mut trailing = record.clone();
-    trailing.push(0);
-    assert!(OperationRecord::decode(&trailing).is_err());
-    let mut unknown = record.clone();
-    unknown[1] = 255;
-    assert!(OperationRecord::decode(&unknown).is_err());
+    let mut trail = rec.clone();
+    trail.push(0);
+    let mut unk = rec.clone();
+    unk[1] = 255;
+    assert!(OperationRecord::decode(&trail).is_err() && OperationRecord::decode(&unk).is_err());
     assert!(OperationRecord::decode(&vec![0; MAX_RECORD_BYTES + 1]).is_err());
-    assert!(decode_operation(&record, DatasetId(2), OperationId(1)).is_err());
+    assert!(decode_operation(&rec, DatasetId(2), OperationId(1)).is_err());
 
-    // Refuses missing/existing store, wrong schema version, missing/wrong tables, and corrupt publication rows.
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("db.img");
-    assert!(open_store(&path).is_err());
-    assert!(!path.exists());
-    let store = create_store(&path)?;
-    assert!(create_store(&path).is_err());
-    assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+    assert!(open_store(&path).is_err() && !path.exists());
+    let s = create_store(&path)?;
+    assert!(create_store(&path).is_err() && s.schema_version()? == SCHEMA_VERSION);
 
-    let publication = PublicationRequest {
+    let pub_req = PublicationRequest {
         dataset_id: DatasetId(7),
         key: "key".into(),
         request_id: ChunkId([5; 32]),
@@ -160,73 +140,63 @@ fn decoders_schema_and_corrupt_records_fail_closed() -> Result<()> {
     };
     let mut key = [0; 40];
     key[..8].copy_from_slice(&7u64.to_be_bytes());
-    key[8..].copy_from_slice(&publication.request_id.0);
-    let table = TableDefinition::<&[u8], &[u8]>::new("object_publications");
-    for value in [vec![0; 48], vec![2; 49], vec![0; 65_536]] {
-        let tx = store.database.begin_write().map_err(backend)?;
-        tx.open_table(table)
+    key[8..].copy_from_slice(&pub_req.request_id.0);
+    let tbl = TableDefinition::<&[u8], &[u8]>::new("object_publications");
+    for val in [vec![0; 48], vec![2; 49], vec![0; 65_536]] {
+        let tx = s.database.begin_write().map_err(backend)?;
+        tx.open_table(tbl)
             .map_err(backend)?
-            .insert(key.as_slice(), value.as_slice())
+            .insert(key.as_slice(), val.as_slice())
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
         assert!(matches!(
-            store.lookup_publication(&publication),
+            s.lookup_publication(&pub_req),
             Err(Error::Corruption(_))
         ));
     }
-    drop(store);
+    drop(s);
 
-    for mutate in 0..3 {
-        {
-            let database = open_raw_database(&path)?;
-            let tx = database.begin_write().map_err(backend)?;
-            match mutate {
-                0 => {
-                    tx.open_table(SYSTEM)
-                        .map_err(backend)?
-                        .remove("object_publication_version")
-                        .map_err(backend)?;
-                }
-                1 => {
-                    tx.open_table(SYSTEM)
-                        .map_err(backend)?
-                        .insert("object_publication_version", 99)
-                        .map_err(backend)?;
-                }
-                _ => {
-                    tx.open_table(SYSTEM)
-                        .map_err(backend)?
-                        .insert("schema_version", 1)
-                        .map_err(backend)?;
-                }
+    for m in 0..3 {
+        let db = raw_db(&path, false)?;
+        let tx = db.begin_write().map_err(backend)?;
+        let mut sys = tx.open_table(SYSTEM).map_err(backend)?;
+        match m {
+            0 => {
+                sys.remove("object_publication_version").map_err(backend)?;
             }
-            tx.commit().map_err(unknown_commit)?;
+            1 => {
+                sys.insert("object_publication_version", 99)
+                    .map_err(backend)?;
+            }
+            _ => {
+                sys.insert("schema_version", 1).map_err(backend)?;
+            }
         }
+        drop(sys);
+        tx.commit().map_err(unknown_commit)?;
+        drop(db);
         assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
     }
 
-    let missing_tables = dir.path().join("missing.img");
-    {
-        let db = create_raw_database(&missing_tables)?;
-        let tx = db.begin_write().map_err(backend)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("schema_version", SCHEMA_VERSION)
-            .map_err(backend)?;
-        tx.commit().map_err(unknown_commit)?;
-    }
-    assert!(matches!(
-        open_store(&missing_tables),
-        Err(Error::Corruption(_))
-    ));
+    let missing = dir.path().join("missing.img");
+    let db = raw_db(&missing, true)?;
+    let tx = db.begin_write().map_err(backend)?;
+    tx.open_table(SYSTEM)
+        .map_err(backend)?
+        .insert("schema_version", SCHEMA_VERSION)
+        .map_err(backend)?;
+    tx.commit().map_err(unknown_commit)?;
+    drop(db);
+    assert!(matches!(open_store(&missing), Err(Error::Corruption(_))));
     Ok(())
 }
 
 #[test]
-fn publication_mapping_replays_original_after_overwrite_unlink_and_reopen() -> Result<()> {
+fn publication_replay_and_terminal_outbox_bounds() -> Result<()> {
+    use crate::outbox::OUTBOX;
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata.img");
-    let publication = PublicationRequest {
+    let path = dir.path().join("pub.img");
+    let pub_req = PublicationRequest {
         dataset_id: DatasetId(7),
         key: "key".into(),
         request_id: ChunkId::from_bytes(b"request"),
@@ -234,161 +204,135 @@ fn publication_mapping_replays_original_after_overwrite_unlink_and_reopen() -> R
         condition: ObjectCondition::Missing,
         application_metadata: b"original attrs".to_vec(),
     };
-    let original;
-    {
-        let store = create_store(&path)?;
-        assert!(store.lookup_publication(&publication)?.is_none());
-        let upload = store.reserve_publication(&publication)?;
-        assert_eq!(store.reserve_publication(&publication)?, upload);
+    let orig = {
+        let s = create_store(&path)?;
+        assert!(s.lookup_publication(&pub_req)?.is_none());
+        let u = s.reserve_publication(&pub_req)?;
+        assert_eq!(s.reserve_publication(&pub_req)?, u);
         assert!(matches!(
-            store.decision(DatasetId(7), upload.operation_id)?,
+            s.decision(DatasetId(7), u.operation_id)?,
             OperationDecision::Pending(_)
         ));
-        let receipt = receipt(&upload, b"original");
-        store.commit_publication(&publication, &upload, &receipt)?;
-        original = store.lookup_publication(&publication)?.unwrap();
-        assert_eq!(original.application_metadata, b"original attrs");
-        store.delete_object(DatasetId(7), "key", ObjectCondition::Any)?;
-        let replacement = request(7, 100, "key", 0);
-        store.begin_upload(&replacement)?;
-        store.commit_upload(&replacement, &self::receipt(&replacement, b"replacement"))?;
+        s.commit_publication(&pub_req, &u, &rcpt(&u, b"original"))?;
+        let o = s.lookup_publication(&pub_req)?.unwrap();
+        assert_eq!(o.application_metadata, b"original attrs");
+        s.delete_object(DatasetId(7), "key", ObjectCondition::Any)?;
+        let repl = req(7, 100, "key", 0);
+        s.begin_upload(&repl)?;
+        s.commit_upload(&repl, &rcpt(&repl, b"replacement"))?;
         assert_ne!(
-            store.head(DatasetId(7), "key")?.receipt.content_hash,
-            original.content_hash.unwrap()
+            s.head(DatasetId(7), "key")?.receipt.content_hash,
+            o.content_hash.unwrap()
         );
-    }
-    let store = open_store(&path)?;
-    assert_eq!(
-        store.lookup_publication(&publication)?,
-        Some(original.clone())
-    );
-    for mutate in 0..4 {
-        let mut changed = publication.clone();
-        match mutate {
-            0 => changed.key = "elsewhere".into(),
-            1 => changed.signature = ChunkId::from_bytes(b"changed"),
-            2 => changed.application_metadata.push(1),
-            _ => changed.condition = ObjectCondition::Any,
+        o
+    };
+    let s = open_store(&path)?;
+    assert_eq!(s.lookup_publication(&pub_req)?, Some(orig));
+    for m in 0..4 {
+        let mut ch = pub_req.clone();
+        match m {
+            0 => ch.key = "elsewhere".into(),
+            1 => ch.signature = ChunkId::from_bytes(b"changed"),
+            2 => ch.application_metadata.push(1),
+            _ => ch.condition = ObjectCondition::Any,
         }
+        assert!(matches!(s.lookup_publication(&ch), Err(Error::Conflict(_))));
         assert!(matches!(
-            store.lookup_publication(&changed),
-            Err(Error::Conflict(_))
-        ));
-        assert!(matches!(
-            store.reserve_publication(&changed),
+            s.reserve_publication(&ch),
             Err(Error::Conflict(_))
         ));
     }
-    Ok(())
-}
+    drop(s);
 
-#[test]
-fn terminal_outbox_is_atomic_bounded_acknowledged_and_retries_reenqueue() -> Result<()> {
-    use crate::outbox::OUTBOX;
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata.img");
-    let store = create_store(&path)?;
-    let target = request(7, 10_000, "target", 0);
-    let prepared = receipt(&target, b"target");
-    store.begin_upload(&target)?;
-    // Fill a complete valid bounded queue in small native transactions within the write op limit.
+    // Terminal outbox bounds, ack, retry re-enqueue, corruption fail-closed.
+    let opath = dir.path().join("outbox.img");
+    let s = create_store(&opath)?;
+    let target = req(7, 10_000, "target", 0);
+    let prep = rcpt(&target, b"target");
+    s.begin_upload(&target)?;
     let ids: Vec<usize> = (1..=MAX_DECISION_OUTBOX).collect();
     for chunk in ids.chunks(64) {
-        let tx = store.database.begin_write().map_err(backend)?;
-        let mut operations = tx.open_table(OPERATIONS).map_err(backend)?;
-        let mut queue = tx.open_table(OUTBOX).map_err(backend)?;
+        let tx = s.database.begin_write().map_err(backend)?;
+        let (mut ops, mut q) = (
+            tx.open_table(OPERATIONS).map_err(backend)?,
+            tx.open_table(OUTBOX).map_err(backend)?,
+        );
         for &id in chunk {
-            let mut record =
-                OperationRecord::pending(request(7, id as u128, &format!("old/{id}"), 0));
-            record.outcome = Outcome::Aborted;
-            let key = operation_key(DatasetId(7), OperationId(id as u128));
-            operations
-                .insert(key.as_slice(), record.encode().as_slice())
+            let mut r = OperationRecord::pending(req(7, id as u128, &format!("old/{id}"), 0));
+            r.outcome = Outcome::Aborted;
+            let k = operation_key(DatasetId(7), OperationId(id as u128));
+            ops.insert(k.as_slice(), r.encode().as_slice())
                 .map_err(backend)?;
-            queue.insert(key.as_slice(), &[1][..]).map_err(backend)?;
+            q.insert(k.as_slice(), &[1][..]).map_err(backend)?;
         }
-        drop(queue);
-        drop(operations);
+        drop((q, ops));
         tx.commit().map_err(backend)?;
     }
+    let fresh = req(7, 20_000, "fresh", 0);
     assert!(matches!(
-        store.begin_upload(&target),
-        Err(Error::ResourceExhausted(_))
-    ));
-    let fresh = request(7, 20_000, "fresh", 0);
-    assert!(matches!(
-        store.begin_upload(&fresh),
+        s.begin_upload(&target),
         Err(Error::ResourceExhausted(_))
     ));
     assert!(matches!(
-        store.decision(fresh.dataset_id, fresh.operation_id),
+        s.begin_upload(&fresh),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        s.decision(fresh.dataset_id, fresh.operation_id),
         Err(Error::NotFound)
     ));
-    let publication = PublicationRequest {
-        dataset_id: DatasetId(7),
-        key: "publication".into(),
-        request_id: ChunkId([9; 32]),
-        signature: ChunkId([8; 32]),
-        condition: ObjectCondition::Missing,
-        application_metadata: vec![],
-    };
     assert!(matches!(
-        store.reserve_publication(&publication),
+        s.reserve_publication(&pub_req),
         Err(Error::ResourceExhausted(_))
     ));
     assert!(matches!(
-        store.commit_upload(&target, &prepared),
+        s.commit_upload(&target, &prep),
         Err(Error::ResourceExhausted(_))
     ));
     assert!(matches!(
-        store.abort_upload(target.dataset_id, target.operation_id),
+        s.abort_upload(target.dataset_id, target.operation_id),
         Err(Error::ResourceExhausted(_))
     ));
     assert_eq!(
-        store.decision(target.dataset_id, target.operation_id)?,
+        s.decision(target.dataset_id, target.operation_id)?,
         OperationDecision::Pending(target.clone())
     );
     assert!(matches!(
-        store.head(target.dataset_id, &target.key),
+        s.head(target.dataset_id, &target.key),
         Err(Error::NotFound)
     ));
-    let oldest = store.decision(DatasetId(7), OperationId(1))?;
-    store.acknowledge(&oldest)?;
-    store.acknowledge(&oldest)?;
-    let committed = store.commit_upload(&target, &prepared)?;
-    assert_eq!(store.commit_upload(&target, &prepared)?, committed);
-    let decision = OperationDecision::Committed(committed.clone());
+
+    let oldest = s.decision(DatasetId(7), OperationId(1))?;
+    s.acknowledge(&oldest)?;
+    s.acknowledge(&oldest)?;
+    let committed = s.commit_upload(&target, &prep)?;
+    assert_eq!(s.commit_upload(&target, &prep)?, committed);
+    let dec = OperationDecision::Committed(committed.clone());
     let mut wrong = committed.clone();
     wrong.generation += 1;
     assert!(matches!(
-        store.acknowledge(&OperationDecision::Committed(wrong)),
+        s.acknowledge(&OperationDecision::Committed(wrong)),
         Err(Error::Conflict(_))
     ));
-    store.acknowledge(&decision)?;
-    assert_eq!(store.commit_upload(&target, &prepared)?, committed);
-    assert_eq!(
-        store.abort_upload(target.dataset_id, target.operation_id)?,
-        decision
-    );
-    assert!(store.scan_outbox(None, 0).is_err());
-    assert!(store.scan_outbox(None, 129).is_err());
-    let first = store.scan_outbox(None, 128)?;
+    s.acknowledge(&dec)?;
+    assert_eq!(s.commit_upload(&target, &prep)?, committed);
+    assert_eq!(s.abort_upload(target.dataset_id, target.operation_id)?, dec);
+    assert!(s.scan_outbox(None, 0).is_err() && s.scan_outbox(None, 129).is_err());
+    let first = s.scan_outbox(None, 128)?;
     assert_eq!(first.len(), 128);
     let after = match first.last().unwrap() {
-        OperationDecision::Aborted(request) => (request.dataset_id, request.operation_id),
+        OperationDecision::Aborted(r) => (r.dataset_id, r.operation_id),
         _ => panic!(),
     };
-    let next = store.scan_outbox(Some(after), 1)?;
-    assert_ne!(next.first(), first.last());
-    drop(store);
-    let store = open_store(&path)?;
-    assert_eq!(
-        store.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128)?,
-        vec![decision]
-    );
+    assert_ne!(s.scan_outbox(Some(after), 1)?.first(), first.last());
+    drop(s);
 
-    // Corrupt outbox entry and missing required feature fail closed.
-    let tx = store.database.begin_write().map_err(backend)?;
+    let s = open_store(&opath)?;
+    assert_eq!(
+        s.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128)?,
+        vec![dec]
+    );
+    let tx = s.database.begin_write().map_err(backend)?;
     tx.open_table(OUTBOX)
         .map_err(backend)?
         .insert(
@@ -398,184 +342,137 @@ fn terminal_outbox_is_atomic_bounded_acknowledged_and_retries_reenqueue() -> Res
         .map_err(backend)?;
     tx.commit().map_err(backend)?;
     assert!(matches!(
-        store.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128),
+        s.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128),
         Err(Error::Corruption(_))
     ));
-    drop(store);
-    {
-        let database = open_raw_database(&path)?;
-        let tx = database.begin_write().map_err(backend)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .remove("decision_outbox_version")
-            .map_err(backend)?;
-        tx.commit().map_err(backend)?;
-    }
-    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
+    drop(s);
+    let db = raw_db(&opath, false)?;
+    let tx = db.begin_write().map_err(backend)?;
+    tx.open_table(SYSTEM)
+        .map_err(backend)?
+        .remove("decision_outbox_version")
+        .map_err(backend)?;
+    tx.commit().map_err(backend)?;
+    drop(db);
+    assert!(matches!(open_store(&opath), Err(Error::Corruption(_))));
     Ok(())
 }
 
 #[test]
-fn describe_uses_the_current_namespace_record_for_identity_and_attributes_without_history_lookup()
--> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let store = Arc::new(create_store(&directory.path().join("describe.img"))?);
-    let upload = request(7, 42, "source", 0);
-    store.begin_upload(&upload)?;
-    store.commit_object(
-        &upload,
-        &receipt(&upload, b"body"),
-        ObjectCondition::Missing,
-        b"selected attrs",
-    )?;
-    store.rename_object(DatasetId(7), "source", "renamed")?;
-    let expected = store.head(DatasetId(7), "renamed")?;
-    let tx = store.database.begin_write()?;
-    tx.open_table(OPERATIONS)?
-        .remove(operation_key(DatasetId(7), OperationId(42)).as_slice())?;
-    tx.commit()?;
-    assert!(matches!(
-        store.object_metadata(DatasetId(7), OperationId(42)),
-        Err(Error::NotFound)
-    ));
-    assert_eq!(
-        store.describe_object(DatasetId(7), "renamed")?,
-        (expected, b"selected attrs".to_vec())
-    );
-    let tx = store.database.begin_write()?;
-    let key = object_key(DatasetId(7), "renamed")?;
-    let mut table = tx.open_table(OBJECTS)?;
-    let mut record = OperationRecord::decode(table.get(key.as_slice())?.unwrap().value())?;
-    record.request.key = "wrong namespace identity".into();
-    table.insert(key.as_slice(), record.encode().as_slice())?;
-    drop(table);
-    tx.commit()?;
-    assert!(matches!(
-        store.describe_object(DatasetId(7), "renamed"),
-        Err(Error::Corruption(_))
-    ));
-    Ok(())
-}
-
-#[test]
-fn list_objects_at_isolates_snapshot_and_matches_pagination_and_metadata_semantics() -> Result<()> {
+fn describe_and_list_objects_at_snapshot_isolation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let raw = Arc::new(volume::Store::new(
         volume::device::Group::create_image(dir.path().join("pool.img"), 64 << 20)?,
         volume::Limits::default(),
     )?);
-    let store = MetadataStore::initialize(Database::raw(raw.clone(), b"metadata")?)?;
-
-    let put = |dataset: u64, op: u128, key: &str, expected_gen: u64, body: &[u8], meta: &[u8]| {
-        let upload = request(dataset, op, key, expected_gen);
-        store.begin_upload(&upload)?;
-        store.commit_object(&upload, &receipt(&upload, body), ObjectCondition::Any, meta)
+    let s = MetadataStore::initialize(Database::raw(raw.clone(), b"metadata")?)?;
+    let put = |ds, op, k: &str, g, body: &[u8], meta: &[u8]| {
+        let u = req(ds, op, k, g);
+        s.begin_upload(&u)?;
+        s.commit_object(&u, &rcpt(&u, body), ObjectCondition::Any, meta)
     };
 
+    // describe_object uses current namespace record without history lookup & rejects identity mismatch.
+    put(7, 42, "source", 0, b"body", b"selected attrs")?;
+    s.rename_object(DatasetId(7), "source", "renamed")?;
+    let exp = s.head(DatasetId(7), "renamed")?;
+    let tx = s.database.begin_write()?;
+    tx.open_table(OPERATIONS)?
+        .remove(operation_key(DatasetId(7), OperationId(42)).as_slice())?;
+    tx.commit()?;
+    assert!(matches!(
+        s.object_metadata(DatasetId(7), OperationId(42)),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        s.describe_object(DatasetId(7), "renamed")?,
+        (exp, b"selected attrs".to_vec())
+    );
+    let tx = s.database.begin_write()?;
+    let key = object_key(DatasetId(7), "renamed")?;
+    let mut tbl = tx.open_table(OBJECTS)?;
+    let mut rec = OperationRecord::decode(tbl.get(key.as_slice())?.unwrap().value())?;
+    rec.request.key = "wrong namespace identity".into();
+    tbl.insert(key.as_slice(), rec.encode().as_slice())?;
+    drop(tbl);
+    tx.commit()?;
+    assert!(matches!(
+        s.describe_object(DatasetId(7), "renamed"),
+        Err(Error::Corruption(_))
+    ));
+
+    // list_objects_at snapshot isolation, pagination, bounds, and foreign store rejection.
     put(7, 1, "a/1", 0, b"one", b"meta-a1")?;
     put(7, 2, "a/2", 0, b"two", b"meta-a2")?;
     put(7, 3, "a/3", 0, b"three", b"meta-a3")?;
     put(7, 4, "b/1", 0, b"b-one", b"meta-b1")?;
     put(8, 5, "a/1", 0, b"other-ds", b"meta-other")?;
-
-    // Capture a snapshot before later inserts, overwrites, deletes, and renames.
     let before = raw.snapshot()?;
 
     put(7, 6, "a/1", 1, b"one-v2", b"meta-a1-v2")?;
     put(7, 7, "a/2.5", 0, b"mid", b"meta-mid")?;
-    store.delete_object(DatasetId(7), "a/2", ObjectCondition::Any)?;
-    store.rename_object(DatasetId(7), "a/3", "a/3-renamed")?;
+    s.delete_object(DatasetId(7), "a/2", ObjectCondition::Any)?;
+    s.rename_object(DatasetId(7), "a/3", "a/3-renamed")?;
     let after = raw.snapshot()?;
 
-    // Snapshot isolation: `before` sees the original keys, generations, sizes, and metadata.
-    let page1 = store.list_objects_at(&before, DatasetId(7), "a/", None, 2)?;
-    assert_eq!(
-        page1
-            .objects
+    fn rows(p: &ObjectPage) -> Vec<(&str, u64, &[u8])> {
+        p.objects
             .iter()
-            .map(|o| (
-                o.key.as_str(),
-                o.generation,
-                o.application_metadata.as_slice()
-            ))
-            .collect::<Vec<_>>(),
-        vec![
-            ("a/1", 1, b"meta-a1".as_slice()),
-            ("a/2", 1, b"meta-a2".as_slice()),
-        ]
-    );
-    assert_eq!(page1.next_cursor.as_deref(), Some("a/2"));
-
-    let page2 =
-        store.list_objects_at(&before, DatasetId(7), "a/", page1.next_cursor.as_deref(), 2)?;
+            .map(|o| {
+                (
+                    o.key.as_str(),
+                    o.generation,
+                    o.application_metadata.as_slice(),
+                )
+            })
+            .collect()
+    }
+    let p1 = s.list_objects_at(&before, DatasetId(7), "a/", None, 2)?;
     assert_eq!(
-        page2
-            .objects
-            .iter()
-            .map(|o| (
-                o.key.as_str(),
-                o.generation,
-                o.application_metadata.as_slice()
-            ))
-            .collect::<Vec<_>>(),
-        vec![("a/3", 1, b"meta-a3".as_slice())]
+        (rows(&p1), p1.next_cursor.as_deref()),
+        (
+            vec![
+                ("a/1", 1, b"meta-a1".as_slice()),
+                ("a/2", 1, b"meta-a2".as_slice())
+            ],
+            Some("a/2")
+        )
     );
-    assert_eq!(page2.next_cursor, None);
-
-    // Cursor before prefix starts at prefix; dataset boundary excludes dataset 8.
-    let b_page = store.list_objects_at(&before, DatasetId(7), "b/", Some("a/9"), 10)?;
+    let p2 = s.list_objects_at(&before, DatasetId(7), "a/", p1.next_cursor.as_deref(), 2)?;
     assert_eq!(
-        b_page
-            .objects
-            .iter()
-            .map(|o| (o.key.as_str(), o.application_metadata.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![("b/1", b"meta-b1".as_slice())]
+        (rows(&p2), p2.next_cursor.as_deref()),
+        (vec![("a/3", 1, b"meta-a3".as_slice())], None)
     );
-    assert_eq!(b_page.next_cursor, None);
-
-    // Newer snapshot sees the updated generation/metadata, inserted key, deletion, and rename.
-    let updated = store.list_objects_at(&after, DatasetId(7), "a/", None, 10)?;
+    let bp = s.list_objects_at(&before, DatasetId(7), "b/", Some("a/9"), 10)?;
     assert_eq!(
-        updated
-            .objects
-            .iter()
-            .map(|o| (
-                o.key.as_str(),
-                o.generation,
-                o.application_metadata.as_slice()
-            ))
-            .collect::<Vec<_>>(),
-        vec![
-            ("a/1", 2, b"meta-a1-v2".as_slice()),
-            ("a/2.5", 1, b"meta-mid".as_slice()),
-            ("a/3-renamed", 1, b"meta-a3".as_slice()),
-        ]
+        (rows(&bp), bp.next_cursor.as_deref()),
+        (vec![("b/1", 1, b"meta-b1".as_slice())], None)
     );
-    assert_eq!(updated.next_cursor, None);
+    let upd = s.list_objects_at(&after, DatasetId(7), "a/", None, 10)?;
+    assert_eq!(
+        (rows(&upd), upd.next_cursor.as_deref()),
+        (
+            vec![
+                ("a/1", 2, b"meta-a1-v2".as_slice()),
+                ("a/2.5", 1, b"meta-mid".as_slice()),
+                ("a/3-renamed", 1, b"meta-a3".as_slice())
+            ],
+            None
+        )
+    );
 
-    // Invalid bounds match `list_objects`.
-    assert!(matches!(
-        store.list_objects_at(&before, DatasetId(7), "", None, 0),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        store.list_objects_at(&before, DatasetId(7), "", None, MAX_OBJECT_BATCH + 1),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        store.list_objects_at(&before, DatasetId(7), "", Some(""), 1),
-        Err(Error::InvalidArgument(_))
-    ));
-
-    // Rejects snapshot belonging to another Store.
-    let other_raw = Arc::new(volume::Store::new(
+    for (cur, lim) in [(None, 0), (None, MAX_OBJECT_BATCH + 1), (Some(""), 1)] {
+        assert!(matches!(
+            s.list_objects_at(&before, DatasetId(7), "", cur, lim),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    let other = Arc::new(volume::Store::new(
         volume::device::Group::create_image(dir.path().join("other.img"), 64 << 20)?,
         volume::Limits::default(),
     )?);
-    let foreign = other_raw.snapshot()?;
     assert!(matches!(
-        store.list_objects_at(&foreign, DatasetId(7), "", None, 1),
+        s.list_objects_at(&other.snapshot()?, DatasetId(7), "", None, 1),
         Err(Error::InvalidArgument(_))
     ));
     Ok(())

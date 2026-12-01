@@ -172,71 +172,53 @@ mod tests {
 
     #[test]
     fn partial_stripes_use_compact_owner_offsets_and_exact_reservations() {
-        let unit = SECTOR_BYTES as u64;
-        let volume = VolumeLayout::new(
+        let u = SECTOR_BYTES as u64;
+        let span = |s, o, l, b| BlockSpan {
+            shard: ShardId(s),
+            offset: o,
+            len: l,
+            buffer_offset: b,
+        };
+        let vol = VolumeLayout::new(
             VolumeId([2; 16]),
-            9 * unit,
-            2 * unit,
+            9 * u,
+            2 * u,
             vec![ShardId(2), ShardId(7)],
         )
         .unwrap();
-        let spans: Vec<_> = volume.segments(unit, SECTOR_BYTES * 8).unwrap().collect();
+        let spans: Vec<_> = vol.segments(u, SECTOR_BYTES * 8).unwrap().collect();
         assert_eq!(
             spans,
             [
-                BlockSpan {
-                    shard: ShardId(2),
-                    offset: unit,
-                    len: SECTOR_BYTES,
-                    buffer_offset: 0
-                },
-                BlockSpan {
-                    shard: ShardId(7),
-                    offset: 0,
-                    len: SECTOR_BYTES * 2,
-                    buffer_offset: SECTOR_BYTES
-                },
-                BlockSpan {
-                    shard: ShardId(2),
-                    offset: 2 * unit,
-                    len: SECTOR_BYTES * 2,
-                    buffer_offset: SECTOR_BYTES * 3
-                },
-                BlockSpan {
-                    shard: ShardId(7),
-                    offset: 2 * unit,
-                    len: SECTOR_BYTES * 2,
-                    buffer_offset: SECTOR_BYTES * 5
-                },
-                BlockSpan {
-                    shard: ShardId(2),
-                    offset: 4 * unit,
-                    len: SECTOR_BYTES,
-                    buffer_offset: SECTOR_BYTES * 7
-                },
+                span(2, u, SECTOR_BYTES, 0),
+                span(7, 0, SECTOR_BYTES * 2, SECTOR_BYTES),
+                span(2, 2 * u, SECTOR_BYTES * 2, SECTOR_BYTES * 3),
+                span(7, 2 * u, SECTOR_BYTES * 2, SECTOR_BYTES * 5),
+                span(2, 4 * u, SECTOR_BYTES, SECTOR_BYTES * 7),
             ]
         );
-        assert_eq!(volume.shard_bytes(ShardId(2)), Some(5 * unit));
-        assert_eq!(volume.shard_bytes(ShardId(7)), Some(4 * unit));
-        assert!(volume.segments(unit, 0).is_err());
-        assert!(volume.segments(unit * 9, SECTOR_BYTES).is_err());
-        assert!(volume.segments(1, SECTOR_BYTES).is_err());
-        assert!(volume.segments(!(unit - 1), SECTOR_BYTES).is_err());
-        assert!(
-            VolumeLayout::new(
-                VolumeId([2; 16]),
-                unit * 4,
-                unit,
-                vec![ShardId(2), ShardId(2)]
-            )
-            .is_err()
+        assert_eq!(
+            (vol.shard_bytes(ShardId(2)), vol.shard_bytes(ShardId(7))),
+            (Some(5 * u), Some(4 * u))
         );
-        let smaller: Vec<_> = volume
+        for (o, l) in [
+            (u, 0),
+            (u * 9, SECTOR_BYTES),
+            (1, SECTOR_BYTES),
+            (!(u - 1), SECTOR_BYTES),
+        ] {
+            assert!(vol.segments(o, l).is_err());
+        }
+        assert!(
+            VolumeLayout::new(VolumeId([2; 16]), u * 4, u, vec![ShardId(2), ShardId(2)]).is_err()
+        );
+        let smaller: Vec<_> = vol
             .segments_with_limit(0, SECTOR_BYTES * 3, SECTOR_BYTES)
             .unwrap()
             .collect();
-        assert_eq!(smaller.len(), 3);
-        assert_eq!(smaller[1].shard, ShardId(2));
-        assert_eq!(smaller[2].shard, ShardId(7));
+        assert_eq!(
+            (smaller.len(), smaller[1].shard, smaller[2].shard),
+            (3, ShardId(2), ShardId(7))
+        );
     }
 }

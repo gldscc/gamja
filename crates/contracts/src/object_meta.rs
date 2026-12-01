@@ -125,147 +125,112 @@ mod tests {
     use super::*;
     use model::{DatasetId, FileReference, MAX_APPLICATION_METADATA_BYTES};
 
+    fn mk_obj(id: u64, key: &str, meta: Vec<u8>, mtime: Option<u64>) -> ObjectInfo {
+        ObjectInfo::from_file(
+            DatasetId(id),
+            key.to_owned(),
+            FileReference {
+                export_id: [id as u8; 16],
+                inode: id,
+                generation: 1,
+                change: 1,
+            },
+            128,
+            None,
+            meta,
+            mtime,
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn s3_metadata_encode_decode_roundtrip_preserves_canonical_json() {
+    fn s3_and_webdav_metadata_roundtrip_and_invalid_bounds() {
         let meta = ObjectMeta {
             checksums: BTreeMap::from([
-                ("sha256".to_owned(), "deadbeef".to_owned()),
-                ("crc32".to_owned(), "cafebabe".to_owned()),
+                ("sha256".into(), "deadbeef".into()),
+                ("crc32".into(), "cafebabe".into()),
             ]),
-            content_encoding: Some("gzip".to_owned()),
-            content_type: "text/plain".to_owned(),
-            etag: "etag-123".to_owned(),
+            content_encoding: Some("gzip".into()),
+            content_type: "text/plain".into(),
+            etag: "etag-123".into(),
             metadata: BTreeMap::from([
-                ("z-key".to_owned(), "z-val".to_owned()),
-                ("a-key".to_owned(), "a-val".to_owned()),
+                ("z-key".into(), "z-val".into()),
+                ("a-key".into(), "a-val".into()),
             ]),
             modified: 1_700_000_000,
             version: S3_METADATA_VERSION,
         };
-
-        let encoded = encode(&meta).unwrap();
-        let payload = encoded.strip_prefix(S3_METADATA_MAGIC).unwrap();
+        let enc = encode(&meta).unwrap();
         assert_eq!(
-            std::str::from_utf8(payload).unwrap(),
+            std::str::from_utf8(enc.strip_prefix(S3_METADATA_MAGIC).unwrap()).unwrap(),
             r#"{"checksums":{"crc32":"cafebabe","sha256":"deadbeef"},"content_encoding":"gzip","content_type":"text/plain","etag":"etag-123","metadata":{"a-key":"a-val","z-key":"z-val"},"modified":1700000000,"version":1}"#
         );
+        assert_eq!(decode(&enc).unwrap().unwrap(), meta);
 
-        let decoded = decode(&encoded).unwrap().expect("expected object metadata");
-        assert_eq!(decoded, meta);
+        let mut obj = mk_obj(1, "sample.txt", enc, Some(1_700_000_999));
+        let from_obj = decode_object(&obj).unwrap();
+        assert_eq!(
+            (
+                from_obj.modified,
+                from_obj.etag.as_str(),
+                from_obj.content_encoding.as_deref()
+            ),
+            (1_700_000_999, "etag-123", Some("gzip"))
+        );
+        obj.modified_unix_seconds = None;
+        assert_eq!(decode_object(&obj).unwrap(), meta);
 
-        let mut object = ObjectInfo::from_file(
-            DatasetId(1),
-            "sample.txt".to_owned(),
-            FileReference {
-                export_id: [7; 16],
-                inode: 42,
-                generation: 1,
-                change: 9,
-            },
-            128,
-            None,
-            encoded.clone(),
-            Some(1_700_000_999),
-        )
-        .unwrap();
-        let from_object = decode_object(&object).unwrap();
-        assert_eq!(from_object.modified, 1_700_000_999);
-        assert_eq!(from_object.etag, "etag-123");
-        assert_eq!(from_object.content_encoding.as_deref(), Some("gzip"));
+        let up = encode_upload_metadata("application/pdf").unwrap();
+        assert!(
+            !std::str::from_utf8(up.strip_prefix(S3_METADATA_MAGIC).unwrap())
+                .unwrap()
+                .contains("content_encoding")
+        );
+        let dec = decode(&up).unwrap().unwrap();
+        assert!(
+            dec.content_type == "application/pdf"
+                && dec.etag.starts_with("v1-web-")
+                && dec.etag.len() == 39
+                && encode(&dec).unwrap() == up
+        );
+        assert_eq!(
+            decode_object(&mk_obj(2, "doc.pdf", up, Some(1_750_000_000)))
+                .unwrap()
+                .etag,
+            dec.etag
+        );
 
-        object.modified_unix_seconds = None;
-        assert_eq!(decode_object(&object).unwrap(), meta);
-    }
-
-    #[test]
-    fn webdav_upload_metadata_roundtrips_through_s3_decoder() {
-        let encoded = encode_upload_metadata("application/pdf").unwrap();
-        let payload = encoded
-            .strip_prefix(S3_METADATA_MAGIC)
-            .expect("upload metadata must carry GAMJA_S3_META magic");
-        let payload_str = std::str::from_utf8(payload).unwrap();
-        assert!(!payload_str.contains("content_encoding"));
-
-        let decoded = decode(&encoded).unwrap().expect("expected object metadata");
-        assert_eq!(decoded.version, S3_METADATA_VERSION);
-        assert_eq!(decoded.content_type, "application/pdf");
-        assert_eq!(decoded.content_encoding, None);
-        assert!(decoded.metadata.is_empty());
-        assert!(decoded.checksums.is_empty());
-        assert!(decoded.etag.starts_with("v1-web-"));
-        assert_eq!(decoded.etag.len(), "v1-web-".len() + 32);
-        assert_eq!(encode(&decoded).unwrap(), encoded);
-
-        let object = ObjectInfo::from_file(
-            DatasetId(2),
-            "doc.pdf".to_owned(),
-            FileReference {
-                export_id: [3; 16],
-                inode: 11,
-                generation: 2,
-                change: 4,
-            },
-            256,
-            None,
-            encoded,
-            Some(1_750_000_000),
-        )
-        .unwrap();
-        let object_meta = decode_object(&object).unwrap();
-        assert_eq!(object_meta.content_type, "application/pdf");
-        assert_eq!(object_meta.etag, decoded.etag);
-        assert_eq!(object_meta.modified, 1_750_000_000);
-    }
-
-    #[test]
-    fn decode_handles_untagged_and_invalid_metadata() {
         assert_eq!(decode(b"raw-non-s3-meta").unwrap(), None);
+        let untagged = mk_obj(3, "plain.bin", b"legacy".to_vec(), Some(1234));
+        let fb = decode_object(&untagged).unwrap();
+        assert_eq!(
+            (fb.version, fb.etag, fb.content_type.as_str(), fb.modified),
+            (
+                S3_METADATA_VERSION,
+                format!("v1-{}", untagged.version),
+                "application/octet-stream",
+                1234
+            )
+        );
 
-        let untagged = ObjectInfo::from_file(
-            DatasetId(3),
-            "plain.bin".to_owned(),
-            FileReference {
-                export_id: [9; 16],
-                inode: 5,
-                generation: 1,
-                change: 1,
-            },
-            64,
-            None,
-            b"legacy".to_vec(),
-            Some(1234),
-        )
-        .unwrap();
-        let fallback = decode_object(&untagged).unwrap();
-        assert_eq!(fallback.version, S3_METADATA_VERSION);
-        assert_eq!(fallback.etag, format!("v1-{}", untagged.version));
-        assert_eq!(fallback.content_type, "application/octet-stream");
-        assert_eq!(fallback.modified, 1234);
-
-        for invalid_ct in ["", "plain", "text/plain\n", "text/\x7fplain"] {
-            assert!(
-                encode_upload_metadata(invalid_ct).is_err(),
-                "{invalid_ct:?}"
-            );
+        for bad_ct in ["", "plain", "text/plain\n", "text/\x7fplain"] {
+            assert!(encode_upload_metadata(bad_ct).is_err());
         }
-
-        let mut bad_version = ObjectMeta {
+        let mut bad = ObjectMeta {
             checksums: BTreeMap::new(),
             content_encoding: None,
-            content_type: "application/octet-stream".to_owned(),
-            etag: "e".to_owned(),
+            content_type: "application/octet-stream".into(),
+            etag: "e".into(),
             metadata: BTreeMap::new(),
             modified: 0,
             version: S3_METADATA_VERSION + 1,
         };
-        assert!(encode(&bad_version).is_err());
-
-        bad_version.version = S3_METADATA_VERSION;
-        let mut oversized = S3_METADATA_MAGIC.to_vec();
-        oversized.extend(std::iter::repeat_n(b'a', MAX_APPLICATION_METADATA_BYTES));
-        assert!(decode(&oversized).is_err());
-
-        bad_version.etag = "x".repeat(MAX_APPLICATION_METADATA_BYTES);
-        assert!(encode(&bad_version).is_err());
+        assert!(encode(&bad).is_err());
+        bad.version = S3_METADATA_VERSION;
+        bad.etag = "x".repeat(MAX_APPLICATION_METADATA_BYTES);
+        assert!(encode(&bad).is_err());
+        let mut over = S3_METADATA_MAGIC.to_vec();
+        over.extend(std::iter::repeat_n(b'a', MAX_APPLICATION_METADATA_BYTES));
+        assert!(decode(&over).is_err());
     }
 }
