@@ -21,7 +21,7 @@ use support::MemoryFs;
 
 const IO_BYTES: usize = 4096;
 pub(in crate::server) struct Fixture {
-    _directory: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     pub(in crate::server) server: Server,
     pub(in crate::server) fs: Arc<MemoryFs>,
     pub(in crate::server) inode: u64,
@@ -32,23 +32,22 @@ impl Fixture {
         Self::with_io_bytes(supported, IO_BYTES)
     }
     pub(in crate::server) fn with_io_bytes(supported: bool, bytes: usize) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let fs = Arc::new(MemoryFs::new());
         fs.pair_supported.store(supported, Ordering::Relaxed);
         let inode = fs
             .create(1, "file", Kind::File, &SetAttributes::default(), None)
             .unwrap();
-        let mut config = Config::new(directory.path().join("state"));
-        config.max_io_bytes = bytes as u32;
-        config.max_record_bytes = bytes + 4096;
-        let server = Server::bind("127.0.0.1:0", fs.clone(), config).unwrap();
+        let mut cfg = Config::new(dir.path().join("state"));
+        (cfg.max_io_bytes, cfg.max_record_bytes) = (bytes as u32, bytes + 4096);
+        let server = Server::bind("127.0.0.1:0", fs.clone(), cfg).unwrap();
         let handle = operations::handle(
             (inode, 1),
             &server.shared.state.lock().unwrap(),
             fs.export_id(),
         );
         Self {
-            _directory: directory,
+            _dir: dir,
             server,
             fs,
             inode,
@@ -61,26 +60,23 @@ impl Fixture {
         offset: u64,
         uid: u32,
         stateid: [u8; 16],
-        attributes: Option<u64>,
+        attrs: Option<u64>,
     ) -> Vec<u8> {
+        let data = vec![xid as u8; self.server.shared.config.max_io_bytes as usize];
         let mut ops = vec![
             ArgOp::Putfh(self.handle.clone()),
             ArgOp::Write {
                 stateid,
                 offset,
                 stable: 0,
-                data: vec![xid as u8; self.server.shared.config.max_io_bytes as usize],
+                data,
             },
         ];
-        if let Some(bits) = attributes {
+        if let Some(b) = attrs {
             ops.push(ArgOp::Getattr(AttrRequest {
-                words: vec![bits as u32, (bits >> 32) as u32],
+                words: vec![b as u32, (b >> 32) as u32],
             }));
         }
-        self.compound(xid, uid, ops)
-    }
-
-    fn compound(&self, xid: u32, uid: u32, ops: Vec<ArgOp>) -> Vec<u8> {
         let mut body = Vec::new();
         CompoundArgs {
             tag: format!("pair-{xid}"),
@@ -92,12 +88,12 @@ impl Fixture {
         let mut auth = Encoder::default();
         auth.u32(1);
         auth.string("test");
-        auth.u32(uid);
-        auth.u32(uid);
-        auth.u32(0);
+        for w in [uid, uid, 0] {
+            auth.u32(w);
+        }
         let mut call = Encoder::default();
-        for value in [xid, 0, 2, 100003, 4, 1, 1] {
-            call.u32(value);
+        for w in [xid, 0, 2, 100003, 4, 1, 1] {
+            call.u32(w);
         }
         call.opaque(&auth.bytes);
         call.u32(0);
@@ -110,49 +106,45 @@ impl Fixture {
         calls: &[Vec<u8>],
     ) -> (TcpStream, thread::JoinHandle<std::io::Result<()>>) {
         let mut frames = Vec::new();
-        for call in calls {
-            frames.extend_from_slice(&(0x8000_0000 | call.len() as u32).to_be_bytes());
-            frames.extend_from_slice(call);
+        for c in calls {
+            frames.extend_from_slice(&(0x8000_0000 | c.len() as u32).to_be_bytes());
+            frames.extend_from_slice(c);
         }
-        self.wire(&frames)
-    }
-    pub(in crate::server) fn wire(
-        &self,
-        frames: &[u8],
-    ) -> (TcpStream, thread::JoinHandle<std::io::Result<()>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        // The fixture queues the full burst before the server consumes any bytes.
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        rustix::net::sockopt::set_socket_recv_buffer_size(&listener, frames.len() * 2).unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        rustix::net::sockopt::set_socket_recv_buffer_size(&ln, frames.len() * 2).unwrap();
+        let mut client = TcpStream::connect(ln.local_addr().unwrap()).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let (stream, peer) = listener.accept().unwrap();
-        client.write_all(frames).unwrap();
-        // All frames are present before the production connection worker starts.
-        let mut peek = vec![0; frames.len()];
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let (stream, peer) = ln.accept().unwrap();
+        client.write_all(&frames).unwrap();
+        let (mut peek, dl) = (
+            vec![0; frames.len()],
+            Instant::now() + Duration::from_secs(1),
+        );
         while stream.peek(&mut peek).unwrap() < frames.len() {
-            assert!(Instant::now() < deadline);
+            assert!(Instant::now() < dl);
             thread::yield_now();
         }
-        let shared = self.server.shared.clone();
-        let worker = thread::spawn(move || server::connection(stream, peer, &shared));
-        (client, worker)
+        let sh = self.server.shared.clone();
+        (
+            client,
+            thread::spawn(move || server::connection(stream, peer, &sh)),
+        )
     }
 }
 
-fn response(client: &mut TcpStream) -> CompoundRes {
-    let bytes = rpc::read_record(client, 1024 * 1024).unwrap().unwrap();
-    let mut input = &bytes[24..];
-    let reply = CompoundRes::unpack(&mut input).unwrap().0;
-    assert!(input.is_empty());
-    reply
+fn resp(c: &mut TcpStream) -> CompoundRes {
+    let bytes = rpc::read_record(c, 1024 * 1024).unwrap().unwrap();
+    let mut s = &bytes[24..];
+    let r = CompoundRes::unpack(&mut s).unwrap().0;
+    assert!(s.is_empty());
+    r
 }
-fn finish(client: TcpStream, worker: thread::JoinHandle<std::io::Result<()>>) {
-    client.shutdown(Shutdown::Both).unwrap();
-    worker.join().unwrap().unwrap();
+fn finish(c: TcpStream, w: thread::JoinHandle<std::io::Result<()>>) {
+    c.shutdown(Shutdown::Both).unwrap();
+    w.join().unwrap().unwrap();
 }
 fn writes(fs: &MemoryFs) -> (usize, usize) {
     (
@@ -163,181 +155,170 @@ fn writes(fs: &MemoryFs) -> (usize, usize) {
 
 #[test]
 fn complete_pair_is_atomic_file_sync_and_each_reply_is_replayed_exactly_once() {
-    let fixture = Fixture::new(true);
+    let f = Fixture::new(true);
     let calls = [
-        fixture.request(10, 0, 1000, [0; 16], Some(1 << 4)),
-        fixture.request(11, IO_BYTES as u64, 1000, [0; 16], Some(1 << 4)),
+        f.request(10, 0, 1000, [0; 16], Some(1 << 4)),
+        f.request(11, IO_BYTES as u64, 1000, [0; 16], Some(1 << 4)),
     ];
-    let (mut client, worker) = fixture.frames(&calls);
+    let (mut c, w) = f.frames(&calls);
     for _ in 0..2 {
-        let reply = response(&mut client);
-        assert_eq!(reply.status, OK);
+        let r = resp(&mut c);
+        assert!(r.status == OK && r.results[2].op_code == 9);
         assert!(matches!(
-            reply.results[1].data,
+            r.results[1].data,
             ResOpData::WriteRes {
                 count: 4096,
                 committed: 2,
                 ..
             }
         ));
-        assert_eq!(reply.results[2].op_code, 9);
     }
-    assert_eq!(writes(&fixture.fs), (1, 0));
-    assert_eq!(fixture.server.shared.pairs.snapshot().committed_pairs, 1);
-    finish(client, worker);
-    let (mut client, worker) = fixture.frames(&calls);
-    assert_eq!(response(&mut client).status, OK);
-    assert_eq!(response(&mut client).status, OK);
-    assert_eq!(writes(&fixture.fs), (1, 0));
-    finish(client, worker);
-    let nodes = fixture.fs.nodes.lock().unwrap();
-    assert_eq!(&nodes[&fixture.inode].bytes[..IO_BYTES], vec![10; IO_BYTES]);
-    assert_eq!(&nodes[&fixture.inode].bytes[IO_BYTES..], vec![11; IO_BYTES]);
+    assert_eq!(
+        (
+            writes(&f.fs),
+            f.server.shared.pairs.snapshot().committed_pairs
+        ),
+        ((1, 0), 1)
+    );
+    finish(c, w);
+    let (mut c, w) = f.frames(&calls);
+    assert_eq!(
+        (resp(&mut c).status, resp(&mut c).status, writes(&f.fs)),
+        (OK, OK, (1, 0))
+    );
+    finish(c, w);
+    let bytes = &f.fs.nodes.lock().unwrap()[&f.inode].bytes;
+    assert!(bytes[..IO_BYTES] == vec![10; IO_BYTES] && bytes[IO_BYTES..] == vec![11; IO_BYTES]);
 }
 
 #[test]
 fn lost_pair_result_never_retries_and_fallback_preserves_individual_semantics() {
-    let fixture = Fixture::new(true);
-    fixture.fs.pair_lost_result.store(true, Ordering::Relaxed);
+    let f = Fixture::new(true);
+    f.fs.pair_lost_result.store(true, Ordering::Relaxed);
     let calls = [
-        fixture.request(10, 0, 1000, [0; 16], None),
-        fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None),
+        f.request(10, 0, 1000, [0; 16], None),
+        f.request(11, IO_BYTES as u64, 1000, [0; 16], None),
     ];
     for _ in 0..2 {
-        let (mut client, worker) = fixture.frames(&calls);
-        assert_eq!(response(&mut client).status, IO);
-        assert_eq!(response(&mut client).status, IO);
-        finish(client, worker);
+        let (mut c, w) = f.frames(&calls);
+        assert_eq!((resp(&mut c).status, resp(&mut c).status), (IO, IO));
+        finish(c, w);
     }
-    assert_eq!(writes(&fixture.fs), (1, 0));
+    let failed = f.server.shared.pairs.snapshot().failed_pairs;
     assert_eq!(
-        fixture.fs.getattr(fixture.inode).unwrap().size,
-        2 * IO_BYTES as u64
+        (writes(&f.fs), f.fs.getattr(f.inode).unwrap().size, failed),
+        ((1, 0), 2 * IO_BYTES as u64, 1)
     );
-    assert_eq!(fixture.server.shared.pairs.snapshot().failed_pairs, 1);
 
     for mode in 0..4 {
-        let fixture = Fixture::new(mode != 0);
-        let first = fixture.request(10, 0, 1000, [0; 16], None);
-        let mut second = fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None);
-        if mode == 1 {
-            second = first.clone();
-        } else if mode == 2 {
-            second.push(7);
-        } else if mode == 3 {
-            second = vec![9; 8];
+        let f = Fixture::new(mode != 0);
+        let first = f.request(10, 0, 1000, [0; 16], None);
+        let mut second = f.request(11, IO_BYTES as u64, 1000, [0; 16], None);
+        match mode {
+            1 => second = first.clone(),
+            2 => second.push(7),
+            3 => second = vec![9; 8],
+            _ => {}
         }
-        let (mut client, worker) = fixture.frames(&[first, second]);
-        assert_eq!(response(&mut client).status, OK);
+        let (mut c, w) = f.frames(&[first, second]);
+        assert_eq!(resp(&mut c).status, OK);
         if mode == 3 {
-            let raw = rpc::read_record(&mut client, 1024).unwrap().unwrap();
+            let raw = rpc::read_record(&mut c, 1024).unwrap().unwrap();
             assert_eq!(u32::from_be_bytes(raw[20..24].try_into().unwrap()), 4);
         } else {
-            let reply = response(&mut client);
-            assert_eq!(reply.status, if mode == 2 { BADXDR } else { OK });
+            assert_eq!(resp(&mut c).status, if mode == 2 { BADXDR } else { OK });
         }
         assert_eq!(
-            writes(&fixture.fs),
+            writes(&f.fs),
             (0, if mode == 1 || mode == 3 { 1 } else { 2 })
         );
-        finish(client, worker);
+        finish(c, w);
     }
 }
 
 #[test]
 fn permissions_state_share_locks_read_only_paused_and_fh_gen_cannot_be_batched_away() {
     for mode in 0..8 {
-        let mut fixture = Fixture::new(true);
-        let mut uid = 1000;
-        let mut stateid = [0; 16];
-        let mut attrs = None;
-        let mut expected_writes = (0, 0);
-        let expected = match mode {
+        let mut f = Fixture::new(true);
+        let (mut uid, mut sid, mut attrs, mut exp_w) = (1000, [0; 16], None, (0, 0));
+        let owner = OwnerKey {
+            kind: 0,
+            client: 0,
+            uid: 1000,
+            name: b"other".to_vec(),
+        };
+        let exp = match mode {
             0 => {
                 uid = 2000;
                 ACCESS
             }
             1 => {
-                stateid[15] = 1;
+                sid[15] = 1;
                 STALE_STATEID
             }
-            2 | 3 => {
-                let owner = OwnerKey {
-                    kind: 0,
-                    client: 0,
-                    uid: 1000,
-                    name: b"other".to_vec(),
+            2 => {
+                f.fs.open(f.inode).unwrap();
+                let open = Open {
+                    inode: f.inode,
+                    generation: 1,
+                    owner,
+                    access: 3,
+                    deny: 2,
+                    sequence: 0,
+                    confirmed: true,
                 };
-                let mut state = fixture.server.shared.state.lock().unwrap();
-                if mode == 2 {
-                    fixture.fs.open(fixture.inode).unwrap();
-                    state.opens.insert(
-                        1,
-                        Open {
-                            inode: fixture.inode,
-                            generation: 1,
-                            owner,
-                            access: 3,
-                            deny: 2,
-                            sequence: 0,
-                            confirmed: true,
-                        },
-                    );
-                } else {
-                    state.locks.insert(
-                        1,
-                        Lock {
-                            inode: fixture.inode,
-                            owner,
-                            open_token: 0,
-                            sequence: 0,
-                            ranges: vec![LockRange {
-                                offset: 0,
-                                end: u64::MAX,
-                                kind: 2,
-                            }],
-                        },
-                    );
-                }
-                if mode == 2 { SHARE_DENIED } else { LOCKED }
+                f.server.shared.state.lock().unwrap().opens.insert(1, open);
+                SHARE_DENIED
+            }
+            3 => {
+                let ranges = vec![LockRange {
+                    offset: 0,
+                    end: u64::MAX,
+                    kind: 2,
+                }];
+                let lock = Lock {
+                    inode: f.inode,
+                    owner,
+                    open_token: 0,
+                    sequence: 0,
+                    ranges,
+                };
+                f.server.shared.state.lock().unwrap().locks.insert(1, lock);
+                LOCKED
             }
             4 => {
-                Arc::get_mut(&mut fixture.server.shared)
-                    .unwrap()
-                    .config
-                    .read_only = true;
+                Arc::get_mut(&mut f.server.shared).unwrap().config.read_only = true;
                 ROFS
             }
             5 => {
-                fixture
-                    .fs
-                    .nodes
+                f.fs.nodes
                     .lock()
                     .unwrap()
-                    .get_mut(&fixture.inode)
+                    .get_mut(&f.inode)
                     .unwrap()
                     .attrs
                     .generation = 2;
                 STALE
             }
             6 => {
-                fixture.server.shared.admission.lock().unwrap().paused = true;
+                f.server.shared.admission.lock().unwrap().paused = true;
                 DELAY
             }
             _ => {
                 attrs = Some(1 << 48);
-                expected_writes = (1, 0);
+                exp_w = (1, 0);
                 INVAL
             }
         };
         let calls = [
-            fixture.request(10, 0, uid, stateid, attrs),
-            fixture.request(11, IO_BYTES as u64, uid, stateid, attrs),
+            f.request(10, 0, uid, sid, attrs),
+            f.request(11, IO_BYTES as u64, uid, sid, attrs),
         ];
-        let (mut client, worker) = fixture.frames(&calls);
-        assert_eq!(response(&mut client).status, expected);
-        assert_eq!(response(&mut client).status, expected);
-        assert_eq!(writes(&fixture.fs), expected_writes);
-        finish(client, worker);
+        let (mut c, w) = f.frames(&calls);
+        assert_eq!(
+            (resp(&mut c).status, resp(&mut c).status, writes(&f.fs)),
+            (exp, exp, exp_w)
+        );
+        finish(c, w);
     }
 }

@@ -827,102 +827,77 @@ mod tests {
     use model::RwLockExt;
     use std::sync::{RwLock, atomic::AtomicUsize};
 
+    macro_rules! stubs {
+        ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
+            $(fn $n(&self, $(_: $a),*) -> $r { $e })*
+        };
+    }
+
     struct CountingCatalog {
         shares: RwLock<Vec<Container>>,
-        enter_conflicts: RwLock<Vec<u64>>,
-        container_calls: AtomicUsize,
+        conflicts: RwLock<Vec<u64>>,
+        calls: AtomicUsize,
     }
-
     impl CountingCatalog {
-        fn new(shares: Vec<Container>) -> Self {
+        fn new(s: Vec<Container>) -> Self {
             Self {
-                shares: RwLock::new(shares),
-                enter_conflicts: RwLock::new(Vec::new()),
-                container_calls: AtomicUsize::new(0),
+                shares: RwLock::new(s),
+                conflicts: RwLock::new(vec![]),
+                calls: 0.into(),
             }
         }
-
         fn calls(&self) -> usize {
-            self.container_calls.load(Ordering::Acquire)
+            self.calls.load(Ordering::Acquire)
         }
     }
-
     impl CatalogDirectory for CountingCatalog {
         fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-            self.container_calls.fetch_add(1, Ordering::AcqRel);
-            Ok(match kind {
-                ContainerKind::Share => self.shares.read_or_recover().clone(),
-                ContainerKind::Bucket => Vec::new(),
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(if kind == ContainerKind::Share {
+                self.shares.read_or_recover().clone()
+            } else {
+                vec![]
             })
         }
-
-        fn create(&self, _: Create) -> Result<Container> {
-            Err(Error::Unauthorized)
-        }
-
-        fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
-            Err(Error::Unauthorized)
-        }
-
-        fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-            if self.enter_conflicts.read_or_recover().contains(&dataset.0) {
-                return Err(Error::Conflict("dataset closing".into()));
+        fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
+            if self.conflicts.read_or_recover().contains(&ds.0) {
+                return Err(Error::Conflict("closing".into()));
             }
             if !self
                 .shares
                 .read_or_recover()
                 .iter()
-                .any(|c| c.dataset == dataset.0)
+                .any(|c| c.dataset == ds.0)
             {
                 return Err(Error::NotFound);
             }
             Ok(Box::new(()))
+        }
+        stubs! {
+            fn create(Create) -> Result<Container> = Err(Error::Unauthorized);
+            fn delete(ContainerKind, &str, u64) -> Result<()> = Err(Error::Unauthorized);
         }
     }
 
     struct CountingFiles {
         dataset: u64,
         root: u64,
-        export_calls: AtomicUsize,
-        mkdir_calls: AtomicUsize,
+        exports: AtomicUsize,
+        mkdirs: AtomicUsize,
     }
-
     impl CountingFiles {
-        fn new(dataset: u64, root: u64) -> Self {
-            Self {
+        fn new(dataset: u64, root: u64) -> Arc<Self> {
+            Arc::new(Self {
                 dataset,
                 root,
-                export_calls: AtomicUsize::new(0),
-                mkdir_calls: AtomicUsize::new(0),
-            }
-        }
-
-        fn export_calls(&self) -> usize {
-            self.export_calls.load(Ordering::Acquire)
+                exports: 0.into(),
+                mkdirs: 0.into(),
+            })
         }
     }
-
-    fn dir_attrs(inode: u64) -> FileAttributes {
-        FileAttributes {
-            inode,
-            generation: 1,
-            kind: FileKind::Directory,
-            size: 0,
-            mode: 0o755,
-            uid: 0,
-            gid: 0,
-            nlink: 2,
-            change: 1,
-            atime: FileTime::default(),
-            mtime: FileTime::default(),
-            ctime: FileTime::default(),
-            exclusive_verifier: None,
-        }
-    }
-
     impl FilesMetaPort for CountingFiles {
         fn export_info(&self) -> FilesResult<FilesExportInfo> {
-            self.export_calls.fetch_add(1, Ordering::AcqRel);
+            self.exports.fetch_add(1, Ordering::AcqRel);
             Ok(FilesExportInfo {
                 export_id: [1; 16],
                 root: self.root,
@@ -930,37 +905,26 @@ mod tests {
                 write_batch_limit: None,
             })
         }
-
         fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-            if inode == self.root {
-                Ok(dir_attrs(self.root))
-            } else {
-                Err(FilesError::NotFound)
-            }
+            let t = FileTime::default();
+            (inode == self.root)
+                .then_some(FileAttributes {
+                    inode,
+                    generation: 1,
+                    kind: FileKind::Directory,
+                    size: 0,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 2,
+                    change: 1,
+                    atime: t,
+                    mtime: t,
+                    ctime: t,
+                    exclusive_verifier: None,
+                })
+                .ok_or(FilesError::NotFound)
         }
-
-        fn lookup(&self, _: u64, _: &str) -> FilesResult<u64> {
-            Err(FilesError::NotFound)
-        }
-
-        fn parent(&self, _: u64) -> FilesResult<u64> {
-            Err(FilesError::NotFound)
-        }
-
-        fn readdir(&self, _: u64, _: u64, _: usize) -> FilesResult<DirPage> {
-            Ok(DirPage {
-                entries: Vec::new(),
-                eof: true,
-            })
-        }
-
-        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
-            Ok(DirPage {
-                entries: Vec::new(),
-                eof: true,
-            })
-        }
-
         fn create(
             &self,
             _: u64,
@@ -969,129 +933,51 @@ mod tests {
             _: &FileSetAttributes,
             _: Option<[u8; 8]>,
         ) -> FilesResult<u64> {
-            self.mkdir_calls.fetch_add(1, Ordering::AcqRel);
+            self.mkdirs.fetch_add(1, Ordering::AcqRel);
             Ok(self.root + 1)
         }
-
-        fn remove(&self, _: u64, _: &str) -> FilesResult<()> {
-            Err(FilesError::NotFound)
-        }
-
-        fn remove_checked(&self, _: u64, _: &str, _: EntryCondition) -> FilesResult<()> {
-            Err(FilesError::NotFound)
-        }
-
-        fn rename(&self, _: u64, _: &str, _: u64, _: &str) -> FilesResult<()> {
-            Err(FilesError::NotFound)
-        }
-
-        fn rename_checked(
-            &self,
-            _: u64,
-            _: &str,
-            _: u64,
-            _: &str,
-            _: EntryCondition,
-            _: EntryCondition,
-        ) -> FilesResult<()> {
-            Err(FilesError::NotFound)
-        }
-
-        fn setattr(&self, _: u64, _: &FileSetAttributes) -> FilesResult<()> {
-            Ok(())
-        }
-
-        fn readlink(&self, _: u64) -> FilesResult<String> {
-            Err(FilesError::NotFound)
-        }
-
-        fn link(&self, _: u64, _: u64, _: &str) -> FilesResult<()> {
-            Err(FilesError::NotFound)
-        }
-
-        fn open(&self, _: u64) -> FilesResult<()> {
-            Ok(())
-        }
-
-        fn close(&self, _: u64) -> FilesResult<()> {
-            Ok(())
+        stubs! {
+            fn lookup(u64, &str) -> FilesResult<u64> = Err(FilesError::NotFound);
+            fn parent(u64) -> FilesResult<u64> = Err(FilesError::NotFound);
+            fn readdir(u64, u64, usize) -> FilesResult<DirPage> = Ok(DirPage { entries: vec![], eof: true });
+            fn readdir_names(u64, Option<&str>, usize) -> FilesResult<DirPage> = Ok(DirPage { entries: vec![], eof: true });
+            fn remove(u64, &str) -> FilesResult<()> = Err(FilesError::NotFound);
+            fn remove_checked(u64, &str, EntryCondition) -> FilesResult<()> = Err(FilesError::NotFound);
+            fn rename(u64, &str, u64, &str) -> FilesResult<()> = Err(FilesError::NotFound);
+            fn rename_checked(u64, &str, u64, &str, EntryCondition, EntryCondition) -> FilesResult<()> = Err(FilesError::NotFound);
+            fn setattr(u64, &FileSetAttributes) -> FilesResult<()> = Ok(());
+            fn readlink(u64) -> FilesResult<String> = Err(FilesError::NotFound);
+            fn link(u64, u64, &str) -> FilesResult<()> = Err(FilesError::NotFound);
+            fn open(u64) -> FilesResult<()> = Ok(());
+            fn close(u64) -> FilesResult<()> = Ok(());
         }
     }
-
     impl FilesIoPort for CountingFiles {
-        fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
-            Ok(())
-        }
-
-        fn read(&self, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
-            Ok(0)
-        }
-
-        fn read_version(&self, _: u64, _: u64, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
-            Ok(0)
-        }
-
-        fn write(&self, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
-            Ok(0)
-        }
-
-        fn write_checked(&self, _: u64, _: u64, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
-            Ok(0)
-        }
-
-        fn replace_file(
-            &self,
-            _: u64,
-            _: &str,
-            _: EntryCondition,
-            _: &[u8],
-            _: Option<&[FileProperty]>,
-            _: &mut dyn Read,
-        ) -> FilesResult<FileAttributes> {
-            Err(FilesError::NotFound)
-        }
-
-        fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-            Ok(Vec::new())
+        stubs! {
+            fn commit(u64, u64, u32) -> FilesResult<()> = Ok(());
+            fn read(u64, u64, &mut [u8]) -> FilesResult<usize> = Ok(0);
+            fn read_version(u64, u64, u64, u64, &mut [u8]) -> FilesResult<usize> = Ok(0);
+            fn write(u64, u64, &[u8]) -> FilesResult<usize> = Ok(0);
+            fn write_checked(u64, u64, u64, u64, &[u8]) -> FilesResult<usize> = Ok(0);
+            fn replace_file(u64, &str, EntryCondition, &[u8], Option<&[FileProperty]>, &mut dyn Read) -> FilesResult<FileAttributes> = Err(FilesError::NotFound);
+            fn write_group(&[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> = Ok(vec![]);
         }
     }
-
     impl FilesPropertyPort for CountingFiles {
-        fn properties_get(&self, _: u64) -> FilesResult<Vec<FileProperty>> {
-            Ok(Vec::new())
-        }
-
-        fn properties_patch(
-            &self,
-            _: u64,
-            _: &str,
-            _: EntryCondition,
-            _: &[PropertyChange],
-        ) -> FilesResult<FileAttributes> {
-            Err(FilesError::NotFound)
-        }
-
-        fn metadata_for_version(
-            &self,
-            _: u64,
-            _: u64,
-            _: u64,
-        ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-            Err(FilesError::NotFound)
+        stubs! {
+            fn properties_get(u64) -> FilesResult<Vec<FileProperty>> = Ok(vec![]);
+            fn properties_patch(u64, &str, EntryCondition, &[PropertyChange]) -> FilesResult<FileAttributes> = Err(FilesError::NotFound);
+            fn metadata_for_version(u64, u64, u64) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> = Err(FilesError::NotFound);
         }
     }
-
     impl FilesTreePort for CountingFiles {
-        fn tree_epoch(&self) -> FilesResult<u64> {
-            Ok(1)
-        }
-
-        fn tree_edit(&self, _: &TreeEditRequest, _: &AtomicBool) -> FilesResult<FileAttributes> {
-            Err(FilesError::NotFound)
+        stubs! {
+            fn tree_epoch() -> FilesResult<u64> = Ok(1);
+            fn tree_edit(&TreeEditRequest, &AtomicBool) -> FilesResult<FileAttributes> = Err(FilesError::NotFound);
         }
     }
 
-    fn share_container(name: &str, dataset: u64, slot: u32) -> Container {
+    fn share(name: &str, dataset: u64, slot: u32) -> Container {
         Container {
             kind: ContainerKind::Share,
             name: name.into(),
@@ -1104,121 +990,85 @@ mod tests {
     }
 
     #[test]
-    fn share_and_export_info_caches_eliminate_redundant_rpcs_and_respect_ttl() {
-        let catalog = Arc::new(CountingCatalog::new(vec![share_container("docs", 30, 1)]));
-        let files30 = Arc::new(CountingFiles::new(30, 100));
-        let f30 = Arc::clone(&files30);
-        let factory: Arc<FilesPortFactory> =
-            Arc::new(move |_| Arc::clone(&f30) as Arc<dyn FilesPort>);
-        let storage = RemoteFilesStorage::new(
-            Arc::clone(&catalog) as Arc<dyn CatalogDirectory>,
-            factory,
-            "localhost".into(),
-            2049,
-            false,
-        );
-
-        assert_eq!(storage.shares().len(), 1);
-        let _binding = storage.bind("docs").unwrap();
-        let node = storage.stat("docs", "").unwrap();
-        assert_eq!(node.kind, "directory");
-        let listing = storage.list("docs", "", None, 64).unwrap();
-        assert!(listing.entries.is_empty());
-        assert_eq!(catalog.calls(), 1);
-        assert_eq!(files30.export_calls(), 1);
-
-        // Explicit invalidation refreshes shares on next access while export_info remains cached.
-        storage.invalidate_cache();
-        assert_eq!(storage.stat("docs", "").unwrap().kind, "directory");
-        assert_eq!(catalog.calls(), 2);
-        assert_eq!(files30.export_calls(), 1);
-
-        // TTL expiration refreshes shares without invalidating immutable export_info.
-        storage.shares_cache.set_ttl(Duration::ZERO);
-        assert_eq!(storage.shares().len(), 1);
-        assert_eq!(catalog.calls(), 3);
-        storage.shares_cache.set_ttl(SHARE_CACHE_TTL);
-        assert_eq!(storage.stat("docs", "").unwrap().kind, "directory");
-        assert_eq!(catalog.calls(), 3);
-        assert_eq!(files30.export_calls(), 1);
-    }
-
-    #[test]
-    fn share_cache_invalidates_and_retries_on_not_found_and_conflict() {
-        let catalog = Arc::new(CountingCatalog::new(vec![
-            share_container("root", 10, 0),
-            share_container("docs", 30, 1),
+    fn share_and_export_info_caches_ttl_invalidation_and_retry() {
+        let cat = Arc::new(CountingCatalog::new(vec![
+            share("root", 10, 0),
+            share("docs", 30, 1),
         ]));
-        let files10 = Arc::new(CountingFiles::new(10, 1));
-        let files30 = Arc::new(CountingFiles::new(30, 100));
-        let files31 = Arc::new(CountingFiles::new(31, 200));
-        let files32 = Arc::new(CountingFiles::new(32, 300));
         let (f10, f30, f31, f32) = (
-            Arc::clone(&files10),
-            Arc::clone(&files30),
-            Arc::clone(&files31),
-            Arc::clone(&files32),
+            CountingFiles::new(10, 1),
+            CountingFiles::new(30, 100),
+            CountingFiles::new(31, 200),
+            CountingFiles::new(32, 300),
         );
-        let factory: Arc<FilesPortFactory> = Arc::new(move |ds| match ds.0 {
-            10 => Arc::clone(&f10) as Arc<dyn FilesPort>,
-            30 => Arc::clone(&f30) as Arc<dyn FilesPort>,
-            31 => Arc::clone(&f31) as Arc<dyn FilesPort>,
-            _ => Arc::clone(&f32) as Arc<dyn FilesPort>,
-        });
-        let storage = RemoteFilesStorage::new(
-            Arc::clone(&catalog) as Arc<dyn CatalogDirectory>,
-            factory,
+        let (c10, c30, c31, c32) = (f10.clone(), f30.clone(), f31.clone(), f32.clone());
+        let st = RemoteFilesStorage::new(
+            cat.clone(),
+            Arc::new(move |ds| match ds.0 {
+                10 => c10.clone(),
+                30 => c30.clone(),
+                31 => c31.clone(),
+                _ => c32.clone(),
+            }),
             "localhost".into(),
             2049,
             false,
         );
+        assert_eq!(st.shares().len(), 2);
+        let _b = st.bind("docs").unwrap();
+        assert!(
+            st.stat("docs", "").unwrap().kind == "directory"
+                && st.list("docs", "", None, 64).unwrap().entries.is_empty()
+        );
+        assert_eq!((cat.calls(), f30.exports.load(Ordering::Acquire)), (1, 1));
 
-        // Warm cache with root + docs.
-        assert_eq!(storage.shares().len(), 2);
-        assert_eq!(catalog.calls(), 1);
+        st.invalidate_cache();
+        assert_eq!(
+            (
+                st.stat("docs", "").unwrap().kind.as_str(),
+                cat.calls(),
+                f30.exports.load(Ordering::Acquire)
+            ),
+            ("directory", 2, 1)
+        );
+        st.shares_cache.set_ttl(Duration::ZERO);
+        assert_eq!(st.shares().len(), 2);
+        st.shares_cache.set_ttl(SHARE_CACHE_TTL);
+        assert_eq!(
+            (
+                st.stat("docs", "").unwrap().kind.as_str(),
+                cat.calls(),
+                f30.exports.load(Ordering::Acquire)
+            ),
+            ("directory", 3, 1)
+        );
 
-        // Newly added share misses warm cache -> forced refresh finds it immediately.
-        catalog
-            .shares
-            .write_or_recover()
-            .push(share_container("media", 31, 2));
-        assert_eq!(storage.stat("media", "").unwrap().kind, "directory");
-        assert_eq!(catalog.calls(), 2);
-        assert_eq!(files31.export_calls(), 1);
+        cat.shares.write_or_recover().push(share("media", 31, 2));
+        assert_eq!(
+            (
+                st.stat("media", "").unwrap().kind.as_str(),
+                cat.calls(),
+                f31.exports.load(Ordering::Acquire)
+            ),
+            ("directory", 4, 1)
+        );
+        cat.shares.write_or_recover()[1] = share("docs", 32, 1);
+        assert_eq!(
+            (
+                st.stat("docs", "").unwrap().kind.as_str(),
+                cat.calls(),
+                f32.exports.load(Ordering::Acquire)
+            ),
+            ("directory", 5, 1)
+        );
 
-        // Share dataset reassigned while cached -> enter(30) returns NotFound -> invalidates + retries once with dataset 32.
-        {
-            let mut shares = catalog.shares.write_or_recover();
-            shares[1] = share_container("docs", 32, 1);
-        }
-        assert_eq!(storage.stat("docs", "").unwrap().kind, "directory");
-        assert_eq!(catalog.calls(), 3);
-        assert_eq!(files32.export_calls(), 1);
+        assert!(matches!(st.mkdir("root", "docs"), Err(Error::Conflict(_))) && cat.calls() == 6);
+        cat.shares.write_or_recover().retain(|c| c.name != "media");
+        st.mkdir("root", "media").unwrap();
+        assert_eq!((f10.mkdirs.load(Ordering::Acquire), cat.calls()), (1, 7));
 
-        // Mountpoint conflict in root share re-checks fresh catalog before rejecting.
-        assert!(matches!(
-            storage.mkdir("root", "docs"),
-            Err(Error::Conflict(_))
-        ));
-        assert_eq!(catalog.calls(), 4);
-
-        // Once the non-root share is removed, writing that top-level name in root succeeds after refresh.
-        catalog
-            .shares
-            .write_or_recover()
-            .retain(|c| c.name != "media");
-        storage.mkdir("root", "media").unwrap();
-        assert_eq!(files10.mkdir_calls.load(Ordering::Acquire), 1);
-        assert_eq!(catalog.calls(), 5);
-
-        // Conflict on enter(32) while cached -> invalidates + retries once and surfaces NotFound if share removed.
-        catalog.enter_conflicts.write_or_recover().push(32);
-        catalog
-            .shares
-            .write_or_recover()
-            .retain(|c| c.name != "docs");
-        let err = storage.stat("docs", "").unwrap_err();
-        assert!(matches!(err, Error::NotFound));
-        assert_eq!(catalog.calls(), 6);
+        cat.conflicts.write_or_recover().push(32);
+        cat.shares.write_or_recover().retain(|c| c.name != "docs");
+        assert!(matches!(st.stat("docs", ""), Err(Error::NotFound)) && cat.calls() == 8);
     }
 }

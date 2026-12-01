@@ -4,10 +4,10 @@ use contracts::{StateCondition, StateMutation, StatePage, StateStore};
 use model::{Error, Result};
 use nfs::{
     Config, HandoffToken, Server,
-    filesystem::{FileSystem, Kind, SetAttributes},
+    filesystem::{FileSystem, Kind},
     wire,
 };
-use nfs_v4::{ArgOp, CompoundArgs, CreateType4, Fattr4, LockOwner4, LockType4, Locker4, ResOpData};
+use nfs_v4::{ArgOp, CompoundArgs, CreateType4, Fattr4, LockType4, ResOpData};
 use onc_xdr::Pack;
 use std::{
     collections::BTreeMap,
@@ -24,512 +24,334 @@ struct MemoryStore {
     fail_after_apply: AtomicBool,
 }
 impl StateStore for MemoryStore {
-    fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
-        Ok(self
+    fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
+        Ok(self.values.lock().unwrap().get(k).cloned().map(Into::into))
+    }
+    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
+        if b.len() > MAX_STATE_BYTES {
+            return Err(Error::ResourceExhausted("large".into()));
+        }
+        self.values.lock().unwrap().insert(k.into(), b.into());
+        Ok(())
+    }
+    fn remove(&self, k: &str) -> Result<()> {
+        self.values.lock().unwrap().remove(k);
+        Ok(())
+    }
+    fn list(&self, p: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
+        if lim == 0 || lim > 128 {
+            return Err(Error::InvalidArgument("limit"));
+        }
+        let mut keys: Vec<_> = self
             .values
             .lock()
             .unwrap()
-            .get(key)
-            .cloned()
-            .map(Into::into))
-    }
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > MAX_STATE_BYTES {
-            return Err(Error::ResourceExhausted("state too large".into()));
-        }
-        self.values
-            .lock()
-            .unwrap()
-            .insert(key.to_owned(), bytes.to_vec());
-        Ok(())
-    }
-    fn remove(&self, key: &str) -> Result<()> {
-        self.values.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        if limit == 0 || limit > 128 {
-            return Err(Error::InvalidArgument("bad list limit"));
-        }
-        let values = self.values.lock().unwrap();
-        let mut keys: Vec<_> = values
             .keys()
-            .filter(|key| key.starts_with(prefix) && after.is_none_or(|after| key.as_str() > after))
-            .take(limit + 1)
+            .filter(|k| k.starts_with(p) && after.is_none_or(|a| k.as_str() > a))
+            .take(lim + 1)
             .cloned()
             .collect();
-        let next_cursor = if keys.len() > limit {
+        let next_cursor = (keys.len() > lim).then(|| {
             keys.pop();
-            keys.last().cloned()
-        } else {
-            None
-        };
+            keys.last().unwrap().clone()
+        });
         Ok(StatePage { keys, next_cursor })
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
         if changes.is_empty()
             || changes.len() > MAX_STATE_MUTATIONS
-            || changes.iter().any(|change| {
-                change
-                    .value
+            || changes.iter().any(|c| {
+                c.value
                     .as_ref()
                     .is_some_and(|v| v.len() > MAX_ATOMIC_STATE_BYTES)
             })
         {
-            return Err(Error::InvalidArgument("bad atomic batch"));
+            return Err(Error::InvalidArgument("bad batch"));
         }
-        let mut values = self.values.lock().unwrap();
-        for change in changes {
-            let matches = match change.condition {
+        let mut vals = self.values.lock().unwrap();
+        for c in changes {
+            let ok = match c.condition {
                 StateCondition::Any => true,
-                StateCondition::Missing => !values.contains_key(&change.key),
-                StateCondition::Revision(expected) => values
-                    .get(&change.key)
-                    .is_some_and(|value| model::ChunkId::from_bytes(value) == expected),
+                StateCondition::Missing => !vals.contains_key(&c.key),
+                StateCondition::Revision(r) => vals
+                    .get(&c.key)
+                    .is_some_and(|v| model::ChunkId::from_bytes(v) == r),
             };
-            if !matches {
-                return Err(Error::Conflict("state revision changed".into()));
+            if !ok {
+                return Err(Error::Conflict("changed".into()));
             }
         }
-        for change in changes {
-            if let Some(value) = &change.value {
-                values.insert(change.key.clone(), value.clone());
-            } else {
-                values.remove(&change.key);
-            }
+        for c in changes {
+            match &c.value {
+                Some(v) => vals.insert(c.key.clone(), v.clone()),
+                None => vals.remove(&c.key),
+            };
         }
         if self.fail_after_apply.swap(false, Ordering::SeqCst) {
-            return Err(Error::OutcomeUnknown(
-                "injected lost durable apply reply".into(),
-            ));
+            return Err(Error::OutcomeUnknown("lost reply".into()));
         }
         Ok(())
     }
 }
 
-fn configuration(store: Arc<MemoryStore>) -> Config {
-    Config::with_state_store(store)
-}
-fn filesystem() -> Arc<MemoryFs> {
+fn fs_with_file() -> Arc<MemoryFs> {
     let fs = Arc::new(MemoryFs::new());
-    fs.create(1, "file", Kind::File, &SetAttributes::default(), None)
+    fs.create(1, "file", Kind::File, &Default::default(), None)
         .unwrap();
     fs
+}
+fn bind_handoff(fs: Arc<MemoryFs>, cfg: Config, tok: HandoffToken) -> nfs::RunningServer {
+    Server::bind_handoff("127.0.0.1:0", fs, cfg, tok)
+        .unwrap()
+        .start()
+        .unwrap()
 }
 
 #[test]
 fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_reply() {
-    let root = tempfile::tempdir().unwrap();
+    let root_dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
-    let fs = filesystem();
+    let fs = fs_with_file();
     fs.create(1, "victim", Kind::File, &Default::default(), None)
         .unwrap();
-    let forbidden = root.path().join("must-not-be-created");
-    let mut config = configuration(store);
-    config.state_directory = forbidden.clone();
-    let old = Server::bind("127.0.0.1:0", fs.clone(), config.clone())
-        .unwrap()
-        .start()
-        .unwrap();
+    let forbidden = root_dir.path().join("must-not-be-created");
+    let mut cfg = Config::with_state_store(store);
+    cfg.state_directory = forbidden.clone();
+    let old = start_srv(fs.clone(), cfg.clone());
     let mut a = Client::connect(old.local_addr());
-    let root_handle = a.root();
-    let aid = a.identity(b"persistent-a");
-    let (file, open) = open_existing(&mut a, &root_handle, aid, "file", b"open-owner");
-    let write = a.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Write {
-            stateid: state_bytes(open),
-            offset: 0,
-            stable: 2,
-            data: b"persistent".to_vec(),
-        },
-    ]);
+    let (rh, aid) = (a.root(), a.identity(b"persistent-a"));
+    let (file, open) = open_existing(&mut a, &rh, aid, "file", b"open-owner");
     let ResOpData::WriteRes {
-        writeverf: verifier,
-        ..
-    } = write.results[1].data
+        writeverf: verf, ..
+    } = a.fh(&file, op_write(open, 0, 2, b"persistent")).results[1].data
     else {
         panic!()
     };
-    let locked = a.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Lock {
-            locktype: LockType4::WriteLt,
-            reclaim: false,
-            offset: 0,
-            length: 10,
-            locker: Locker4::NewLockOwner {
-                open_seqid: 2,
-                open_stateid: open,
-                lock_seqid: 0,
-                lock_owner: LockOwner4 {
-                    clientid: aid,
-                    owner: b"lock-owner".to_vec(),
-                },
-            },
-        },
-    ]);
-    assert_eq!(locked.status, 0);
-    let ResOpData::Stateid(lock) = locked.results[1].data else {
+    let ResOpData::Stateid(lock) = a
+        .fh(&file, op_lock_new(aid, b"lock-owner", 2, open, 0, 10))
+        .results[1]
+        .data
+    else {
         panic!()
     };
     let bid = a.identity(b"persistent-b");
-    let mut remove = Vec::new();
+
+    let mut rm = Vec::new();
     CompoundArgs {
         tag: "replay-after-handoff".into(),
         minorversion: 0,
         ops: vec![
-            ArgOp::Putfh(root_handle.clone()),
+            ArgOp::Putfh(rh.clone()),
             ArgOp::Remove {
                 target: "victim".into(),
             },
         ],
     }
-    .pack(&mut remove)
+    .pack(&mut rm)
     .unwrap();
-    let removed = a.raw(&remove, Some(700));
-    let token = old.freeze(Duration::from_secs(2)).unwrap();
-    assert!(old.is_paused());
-    assert_eq!(old.freeze(Duration::from_secs(2)).unwrap(), token);
-    assert_eq!(HandoffToken::decode(&token.encode()).unwrap(), token);
-    let snapshot = old.export_handoff(&token).unwrap();
-    assert!(snapshot.len() < MAX_STATE_BYTES);
-    assert!(!forbidden.exists());
-    assert_eq!(
-        a.call(vec![
-            ArgOp::Putfh(file.clone()),
-            ArgOp::Read {
-                stateid: state_bytes(open),
-                offset: 0,
-                count: 10
-            }
-        ])
-        .status,
-        wire::DELAY
-    );
+    let removed = a.raw(&rm, Some(700));
+    let tok = old.freeze(Duration::from_secs(2)).unwrap();
+    assert!(old.is_paused() && old.freeze(Duration::from_secs(2)).unwrap() == tok);
+    assert_eq!(HandoffToken::decode(&tok.encode()).unwrap(), tok);
+    assert!(old.export_handoff(&tok).unwrap().len() < MAX_STATE_BYTES && !forbidden.exists());
+    assert_eq!(a.fh(&file, op_read(open, 0, 10)).status, wire::DELAY);
     drop(a);
     old.shutdown().unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 0);
-    let new = Server::bind_handoff("127.0.0.1:0", fs.clone(), config.clone(), token.clone())
-        .unwrap()
-        .start()
-        .unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 1);
+    assert_eq!(fs.opens(2), 0);
+
+    let new = bind_handoff(fs.clone(), cfg.clone(), tok.clone());
+    assert_eq!(fs.opens(2), 1);
     let mut a = Client::connect(new.local_addr());
-    assert_eq!(a.root(), root_handle);
-    let read = a.call(vec![
+    assert_eq!(a.root(), rh);
+    let rd = a.call(vec![
         ArgOp::Putfh(file.clone()),
-        ArgOp::Read {
-            stateid: state_bytes(open),
-            offset: 0,
-            count: 10,
-        },
+        op_read(open, 0, 10),
         ArgOp::Commit {
             offset: 0,
             count: 0,
         },
     ]);
-    assert_eq!(read.status, 0);
-    assert!(matches!(&read.results[1].data, ResOpData::Read { data, .. } if data == b"persistent"));
-    assert!(matches!(read.results[2].data, ResOpData::CommitVerf(found) if found == verifier));
+    assert!(
+        rd.status == 0
+            && matches!(&rd.results[1].data, ResOpData::Read { data, .. } if data == b"persistent")
+    );
+    assert!(matches!(rd.results[2].data, ResOpData::CommitVerf(f) if f == verf));
     let mut b = Client::connect(new.local_addr());
-    let denied = b.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Lockt {
-            locktype: LockType4::ReadLt,
-            offset: 0,
-            length: 1,
-            owner: LockOwner4 {
-                clientid: bid,
-                owner: b"other-owner".to_vec(),
-            },
-        },
-    ]);
-    assert_eq!(denied.status, wire::DENIED);
     assert_eq!(
-        b.call(vec![
-            ArgOp::Putfh(root_handle),
-            ArgOp::Create {
-                objtype: CreateType4::Dir,
-                objname: "victim".into(),
-                createattrs: Fattr4::default()
-            }
-        ])
+        b.fh(
+            &file,
+            op_lockt(bid, b"other-owner", LockType4::ReadLt, 0, 1)
+        )
         .status,
-        0
+        wire::DENIED
     );
-    assert_eq!(a.raw(&remove, Some(700)), removed);
-    assert!(fs.lookup(1, "victim").is_ok());
-    assert!(Server::bind_handoff("127.0.0.1:0", fs.clone(), config, token).is_err());
-    assert_eq!(
-        a.call(vec![
-            ArgOp::Putfh(file.clone()),
-            ArgOp::Locku {
-                locktype: LockType4::WriteLt,
-                seqid: 1,
-                lock_stateid: lock,
-                offset: 0,
-                length: u64::MAX
-            }
-        ])
-        .status,
-        0
-    );
-    assert_eq!(
-        a.call(vec![
-            ArgOp::Putfh(file),
-            ArgOp::Close {
-                seqid: 3,
-                stateid: state_bytes(open)
-            }
-        ])
-        .status,
-        0
-    );
-    drop(a);
-    drop(b);
+    let mk_v = ArgOp::Create {
+        objtype: CreateType4::Dir,
+        objname: "victim".into(),
+        createattrs: Fattr4::default(),
+    };
+    assert_eq!(b.fh(&rh, mk_v).status, 0);
+    assert!(a.raw(&rm, Some(700)) == removed && fs.lookup(1, "victim").is_ok());
+    assert!(Server::bind_handoff("127.0.0.1:0", fs.clone(), cfg, tok).is_err());
+    assert_eq!(a.fh(&file, op_locku(1, lock, 0, u64::MAX)).status, 0);
+    assert_eq!(a.fh(&file, op_close(3, open)).status, 0);
+    drop((a, b));
     new.shutdown().unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 0);
-    assert!(!forbidden.exists());
+    assert!(fs.opens(2) == 0 && !forbidden.exists());
 }
 
 #[test]
 fn successor_cas_consumption_prevents_old_owner_from_resuming() {
-    let store = Arc::new(MemoryStore::default());
-    let fs = filesystem();
-    let config = configuration(store);
-    let old = Server::bind("127.0.0.1:0", fs.clone(), config.clone())
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(old.local_addr());
-    let root = client.root();
-    let id = client.identity(b"same-process-control-test");
-    let (_, state) = open_existing(&mut client, &root, id, "file", b"owner");
-    let token = old.freeze(Duration::from_secs(2)).unwrap();
-    let new = Server::bind_handoff("127.0.0.1:0", fs.clone(), config, token)
-        .unwrap()
-        .start()
-        .unwrap();
-    assert!(old.resume().is_err());
-    assert!(old.is_paused());
-    assert_eq!(client.call(vec![ArgOp::Putrootfh]).status, wire::DELAY);
-    drop(client);
+    let fs = fs_with_file();
+    let cfg = Config::with_state_store(Arc::new(MemoryStore::default()));
+    let old = start_srv(fs.clone(), cfg.clone());
+    let mut c = Client::connect(old.local_addr());
+    let (root, id) = (c.root(), c.identity(b"same-process-control-test"));
+    let (_, st) = open_existing(&mut c, &root, id, "file", b"owner");
+    let tok = old.freeze(Duration::from_secs(2)).unwrap();
+    let new = bind_handoff(fs.clone(), cfg, tok);
+    assert!(old.resume().is_err() && old.is_paused());
+    assert_eq!(c.call(vec![ArgOp::Putrootfh]).status, wire::DELAY);
+    drop(c);
     old.shutdown().unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 1);
-    let mut client = Client::connect(new.local_addr());
-    let lookup = client.call(vec![
-        ArgOp::Putrootfh,
-        ArgOp::Lookup("file".into()),
-        ArgOp::Read {
-            stateid: state_bytes(state),
-            offset: 0,
-            count: 1,
-        },
-    ]);
-    assert_eq!(lookup.status, 0);
-    drop(client);
+    assert_eq!(fs.opens(2), 1);
+    let mut c = Client::connect(new.local_addr());
+    assert_eq!(
+        c.call(vec![
+            ArgOp::Putrootfh,
+            ArgOp::Lookup("file".into()),
+            op_read(st, 0, 1)
+        ])
+        .status,
+        0
+    );
+    drop(c);
     new.shutdown().unwrap();
 }
 
 #[test]
 fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
-    // Crash restart is not a planned handoff: old stateids fail STALE_STATEID, verifier changes, stale token rejected.
-    let store = Arc::new(MemoryStore::default());
-    let fs = filesystem();
-    let config = configuration(store);
-    let old = Server::bind("127.0.0.1:0", fs.clone(), config.clone())
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(old.local_addr());
-    let root = client.root();
-    let id = client.identity(b"crash-client");
-    let (file, state) = open_existing(&mut client, &root, id, "file", b"owner");
-    let old_verifier = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Commit {
-            offset: 0,
-            count: 0,
-        },
-    ]);
-    let ResOpData::CommitVerf(old_verifier) = old_verifier.results[1].data else {
+    let fs = fs_with_file();
+    let cfg = Config::with_state_store(Arc::new(MemoryStore::default()));
+    let old = start_srv(fs.clone(), cfg.clone());
+    let mut c = Client::connect(old.local_addr());
+    let (root, id) = (c.root(), c.identity(b"crash-client"));
+    let (file, st) = open_existing(&mut c, &root, id, "file", b"owner");
+    let commit = ArgOp::Commit {
+        offset: 0,
+        count: 0,
+    };
+    let ResOpData::CommitVerf(old_v) = c.fh(&file, commit.clone()).results[1].data else {
         panic!()
     };
-    let stale_token = old.freeze(Duration::from_secs(2)).unwrap();
-    drop(client);
+    let stale_tok = old.freeze(Duration::from_secs(2)).unwrap();
+    drop(c);
     old.shutdown().unwrap();
-    let new = Server::bind("127.0.0.1:0", fs.clone(), config.clone())
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(new.local_addr());
-    assert_eq!(client.root(), root);
-    let stale = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Read {
-            stateid: state_bytes(state),
-            offset: 0,
-            count: 1,
-        },
-    ]);
-    assert_eq!(stale.status, wire::STALE_STATEID);
-    let verifier = client.call(vec![
-        ArgOp::Putfh(file),
-        ArgOp::Commit {
-            offset: 0,
-            count: 0,
-        },
-    ]);
-    let ResOpData::CommitVerf(verifier) = verifier.results[1].data else {
-        panic!()
-    };
-    assert_ne!(verifier, old_verifier);
-    assert!(Server::bind_handoff("127.0.0.1:0", fs, config, stale_token).is_err());
-    drop(client);
+
+    let new = start_srv(fs.clone(), cfg.clone());
+    let mut c = Client::connect(new.local_addr());
+    assert_eq!(c.root(), root);
+    assert_eq!(c.fh(&file, op_read(st, 0, 1)).status, wire::STALE_STATEID);
+    assert!(matches!(c.fh(&file, commit).results[1].data, ResOpData::CommitVerf(v) if v != old_v));
+    assert!(Server::bind_handoff("127.0.0.1:0", fs, cfg, stale_tok).is_err());
+    drop(c);
     new.shutdown().unwrap();
 
-    // Planned restore does not extend an already expired client lease.
-    let store = Arc::new(MemoryStore::default());
-    let fs = filesystem();
-    let mut config = configuration(store);
-    config.lease = Duration::from_millis(80);
-    let old = Server::bind("127.0.0.1:0", fs.clone(), config.clone())
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(old.local_addr());
-    let root = client.root();
-    let id = client.identity(b"expires-during-transfer");
-    let (file, state) = open_existing(&mut client, &root, id, "file", b"owner");
-    let token = old.freeze(Duration::from_secs(2)).unwrap();
-    drop(client);
+    // Planned restore does not extend an already expired lease.
+    let fs = fs_with_file();
+    let mut cfg = Config::with_state_store(Arc::new(MemoryStore::default()));
+    cfg.lease = Duration::from_millis(80);
+    let old = start_srv(fs.clone(), cfg.clone());
+    let mut c = Client::connect(old.local_addr());
+    let (root, id) = (c.root(), c.identity(b"expires-during-transfer"));
+    let (file, st) = open_existing(&mut c, &root, id, "file", b"owner");
+    let tok = old.freeze(Duration::from_secs(2)).unwrap();
+    drop(c);
     old.shutdown().unwrap();
     std::thread::sleep(Duration::from_millis(120));
-    let new = Server::bind_handoff("127.0.0.1:0", fs.clone(), config, token)
-        .unwrap()
-        .start()
-        .unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 0);
-    let mut client = Client::connect(new.local_addr());
+    let new = bind_handoff(fs.clone(), cfg, tok);
+    assert_eq!(fs.opens(2), 0);
+    let mut c = Client::connect(new.local_addr());
     assert_eq!(
-        client.call(vec![ArgOp::Renew { clientid: id }]).status,
+        c.call(vec![ArgOp::Renew { clientid: id }]).status,
         wire::EXPIRED
     );
-    assert_ne!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file),
-                ArgOp::Read {
-                    stateid: state_bytes(state),
-                    offset: 0,
-                    count: 1
-                }
-            ])
-            .status,
-        0
-    );
-    drop(client);
+    assert_ne!(c.fh(&file, op_read(st, 0, 1)).status, 0);
+    drop(c);
     new.shutdown().unwrap();
 }
 
 #[test]
 fn freeze_drain_rollback_and_corrupt_snapshot_fail_closed() {
-    // 1. Freeze apply reply loss resolves idempotently; in-flight compound drain timeout & notify work cleanly.
     let store = Arc::new(MemoryStore::default());
-    let fs = filesystem();
-    let server = Arc::new(
-        Server::bind("127.0.0.1:0", fs.clone(), configuration(store.clone()))
-            .unwrap()
-            .start()
-            .unwrap(),
-    );
-    let mut client = Client::connect(server.local_addr());
-    let root = client.root();
-    let id = client.identity(b"client");
-    let (file, state) = open_existing(&mut client, &root, id, "file", b"owner-one");
-    open_existing(&mut client, &root, id, "file", b"owner-two");
+    let fs = fs_with_file();
+    let srv = Arc::new(start_srv(
+        fs.clone(),
+        Config::with_state_store(store.clone()),
+    ));
+    let mut c = Client::connect(srv.local_addr());
+    let (root, id) = (c.root(), c.identity(b"client"));
+    let (file, st) = open_existing(&mut c, &root, id, "file", b"owner-one");
+    open_existing(&mut c, &root, id, "file", b"owner-two");
 
     store.fail_after_apply.store(true, Ordering::SeqCst);
-    assert!(server.freeze(Duration::from_secs(2)).is_err());
-    assert!(server.is_paused());
-    assert_eq!(client.call(vec![ArgOp::Putrootfh]).status, wire::DELAY);
-    let token = server.freeze(Duration::from_secs(2)).unwrap();
-    assert_eq!(server.freeze(Duration::from_secs(2)).unwrap(), token);
-    server.resume().unwrap();
-    assert!(!server.is_paused());
+    assert!(srv.freeze(Duration::from_secs(2)).is_err() && srv.is_paused());
+    assert_eq!(c.call(vec![ArgOp::Putrootfh]).status, wire::DELAY);
+    let tok = srv.freeze(Duration::from_secs(2)).unwrap();
+    assert_eq!(srv.freeze(Duration::from_secs(2)).unwrap(), tok);
+    srv.resume().unwrap();
+    assert!(!srv.is_paused());
 
-    // In-flight compound: short freeze times out keeping admission paused, then waiter wakes on completion.
+    // In-flight compound blocks freeze until released.
     let gate = Arc::new(WriteGate::default());
     *fs.write_gate.lock().unwrap() = Some(gate.clone());
-    let address = server.local_addr();
-    let write_file = file.clone();
-    let writer = std::thread::spawn(move || {
-        let mut client = Client::connect(address);
-        client.call(vec![
-            ArgOp::Putfh(write_file),
-            ArgOp::Write {
-                stateid: state_bytes(state),
-                offset: 0,
-                stable: 2,
-                data: b"drained".to_vec(),
-            },
-        ])
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !gate.entered.load(Ordering::Acquire) {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
+    let (addr, wf) = (srv.local_addr(), file.clone());
+    let writer =
+        std::thread::spawn(move || Client::connect(addr).fh(&wf, op_write(st, 0, 2, b"drained")));
+    assert!(gate.wait_entered());
     assert_eq!(
-        server.freeze(Duration::from_millis(10)).unwrap_err().kind(),
+        srv.freeze(Duration::from_millis(10)).unwrap_err().kind(),
         std::io::ErrorKind::TimedOut
     );
-    assert!(server.is_paused());
-    let freezing = server.clone();
-    let (done, result) = std::sync::mpsc::channel();
-    let freezer =
-        std::thread::spawn(move || done.send(freezing.freeze(Duration::from_secs(3))).unwrap());
-    *gate.released.lock().unwrap() = true;
-    gate.changed.notify_all();
-    let token = result
-        .recv_timeout(Duration::from_secs(1))
-        .expect("last compound must wake freeze")
-        .unwrap();
+    assert!(srv.is_paused());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = srv.clone();
+    let freezer = std::thread::spawn(move || tx.send(s2.freeze(Duration::from_secs(3))).unwrap());
+    gate.release();
+    let tok = rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
     assert_eq!(writer.join().unwrap().status, 0);
     freezer.join().unwrap();
-    let snapshot = server.export_handoff(&token).unwrap();
+    let snap = srv.export_handoff(&tok).unwrap();
 
-    // 2. Corrupt persisted snapshot fails closed on repeated freeze/export, while resume recovers serving.
+    // Corrupt persisted snapshot fails closed; resume recovers serving.
     {
-        let mut values = store.values.lock().unwrap();
-        let key = values
+        let mut vals = store.values.lock().unwrap();
+        let k = vals
             .keys()
-            .find(|key| key.contains("/handoff/"))
+            .find(|k| k.contains("/handoff/"))
             .unwrap()
             .clone();
-        *values.get_mut(&key).unwrap().last_mut().unwrap() ^= 1;
+        *vals.get_mut(&k).unwrap().last_mut().unwrap() ^= 1;
     }
-    assert!(server.freeze(Duration::from_secs(2)).is_err());
-    assert!(server.is_paused());
-    assert!(server.export_handoff(&token).is_err());
-    drop(client);
-    let server = Arc::try_unwrap(server)
-        .ok()
-        .expect("freezer retained server");
-    server.resume().unwrap();
-    server.shutdown().unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 0);
+    assert!(
+        srv.freeze(Duration::from_secs(2)).is_err()
+            && srv.is_paused()
+            && srv.export_handoff(&tok).is_err()
+    );
+    drop(c);
+    let srv = Arc::try_unwrap(srv).ok().unwrap();
+    srv.resume().unwrap();
+    srv.shutdown().unwrap();
+    assert_eq!(fs.opens(2), 0);
 
-    // 3. Import rejects corrupt digest, malformed count, truncated snapshot, and incompatible config.
+    // Import rejects corrupt digest, malformed count, truncated snapshot, and incompatible config.
     let target = Arc::new(MemoryStore::default());
-    let config = configuration(target.clone());
-    let mut corrupted = snapshot.to_vec();
-    *corrupted.last_mut().unwrap() ^= 1;
-    assert!(Server::import_handoff(&config, &token, &corrupted).is_err());
-    assert!(target.values.lock().unwrap().is_empty());
+    let cfg = Config::with_state_store(target.clone());
+    let mut bad = snap.to_vec();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(Server::import_handoff(&cfg, &tok, &bad).is_err());
 
-    let mut d = wire::Decoder::new(&snapshot[..snapshot.len() - 32]);
+    let mut d = wire::Decoder::new(&snap[..snap.len() - 32]);
     d.fixed(80).unwrap();
     d.opaque(128 + 2048 * 32 + 256).unwrap();
     d.fixed(36).unwrap();
@@ -537,58 +359,41 @@ fn freeze_drain_rollback_and_corrupt_snapshot_fail_closed() {
         let n = d.u32().unwrap() as usize;
         d.fixed(n * 32).unwrap();
     }
-    let count_offset = d.position();
-    let mut malformed = snapshot.to_vec();
-    malformed[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-    let at = malformed.len() - 32;
-    let sum = blake3::hash(&malformed[..at]);
-    malformed[at..].copy_from_slice(sum.as_bytes());
-    let mut bad_token = token.clone();
-    bad_token.digest = *blake3::hash(&malformed).as_bytes();
-    assert!(Server::import_handoff(&config, &bad_token, &malformed).is_err());
+    let mut mal = snap.to_vec();
+    mal[d.position()..d.position() + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    let at = mal.len() - 32;
+    let sum = blake3::hash(&mal[..at]);
+    mal[at..].copy_from_slice(sum.as_bytes());
+    let mut bt = tok.clone();
+    bt.digest = *blake3::hash(&mal).as_bytes();
+    assert!(Server::import_handoff(&cfg, &bt, &mal).is_err());
 
-    let mut partial = snapshot[..100].to_vec();
-    let sum = blake3::hash(&partial);
-    partial.extend_from_slice(sum.as_bytes());
-    let mut partial_token = token.clone();
-    partial_token.digest = *blake3::hash(&partial).as_bytes();
-    assert!(Server::import_handoff(&config, &partial_token, &partial).is_err());
-    assert!(target.values.lock().unwrap().is_empty());
+    let mut part = snap[..100].to_vec();
+    part.extend_from_slice(blake3::hash(&part).as_bytes());
+    let mut pt = tok.clone();
+    pt.digest = *blake3::hash(&part).as_bytes();
+    assert!(
+        Server::import_handoff(&cfg, &pt, &part).is_err()
+            && target.values.lock().unwrap().is_empty()
+    );
 
-    Server::import_handoff(&config, &token, &snapshot).unwrap();
-    Server::import_handoff(&config, &token, &snapshot).unwrap();
-    let mut incompatible = config.clone();
-    incompatible.read_only = true;
-    assert!(Server::bind_handoff("127.0.0.1:0", fs.clone(), incompatible, token.clone()).is_err());
+    Server::import_handoff(&cfg, &tok, &snap).unwrap();
+    Server::import_handoff(&cfg, &tok, &snap).unwrap();
+    let mut inc = cfg.clone();
+    inc.read_only = true;
+    assert!(Server::bind_handoff("127.0.0.1:0", fs.clone(), inc, tok.clone()).is_err());
 
-    // 4. Failed open reference restore rolls back opens to 0 and allows token retry.
+    // Failed open restore rolls back opens to 0 and allows retry.
     fs.fail_open_at
         .store(fs.open_calls.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
-    assert!(
-        Server::bind_handoff("127.0.0.1:0", fs.clone(), config.clone(), token.clone()).is_err()
-    );
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 0);
+    assert!(Server::bind_handoff("127.0.0.1:0", fs.clone(), cfg.clone(), tok.clone()).is_err());
+    assert_eq!(fs.opens(2), 0);
     fs.fail_open_at.store(0, Ordering::SeqCst);
-    let new = Server::bind_handoff("127.0.0.1:0", fs.clone(), config, token)
-        .unwrap()
-        .start()
-        .unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 2);
-    let mut client = Client::connect(new.local_addr());
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file),
-                ArgOp::Read {
-                    stateid: state_bytes(state),
-                    offset: 0,
-                    count: 7
-                }
-            ])
-            .status,
-        0
-    );
-    drop(client);
+    let new = bind_handoff(fs.clone(), cfg, tok);
+    assert_eq!(fs.opens(2), 2);
+    let mut c = Client::connect(new.local_addr());
+    assert_eq!(c.fh(&file, op_read(st, 0, 7)).status, 0);
+    drop(c);
     new.shutdown().unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 0);
+    assert_eq!(fs.opens(2), 0);
 }

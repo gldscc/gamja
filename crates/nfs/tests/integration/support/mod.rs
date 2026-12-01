@@ -1,11 +1,13 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
 use nfs::{
+    Config, RunningServer, Server,
     filesystem::*,
     rpc,
     wire::{self, Encoder, NfsError, Result},
 };
 use nfs_v4::{
-    ArgOp, CompoundArgs, CompoundRes, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData, Stateid4,
+    ArgOp, CompoundArgs, CompoundRes, LockOwner4, LockType4, Locker4, OpenClaim4, OpenFlag4,
+    OpenOwner4, ResOpData, Stateid4,
 };
 use onc_xdr::{Pack, Unpack};
 use std::{
@@ -16,7 +18,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -24,6 +26,27 @@ pub struct WriteGate {
     pub entered: AtomicBool,
     pub released: Mutex<bool>,
     pub changed: Condvar,
+}
+impl WriteGate {
+    pub fn wait(&self) {
+        self.entered.store(true, Ordering::Release);
+        let mut r = self.released.lock().unwrap();
+        while !*r {
+            r = self.changed.wait(r).unwrap();
+        }
+    }
+    pub fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+    #[allow(clippy::disallowed_methods)]
+    pub fn wait_entered(&self) -> bool {
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !self.entered.load(Ordering::Acquire) && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.entered.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone)]
@@ -35,6 +58,9 @@ pub struct Node {
     pub target: String,
     pub opens: usize,
 }
+pub type GetattrHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+#[derive(Default)]
 pub struct MemoryFs {
     export_id: [u8; 16],
     pub nodes: Arc<Mutex<BTreeMap<u64, Node>>>,
@@ -45,6 +71,7 @@ pub struct MemoryFs {
     pub prepared_publications: Arc<AtomicUsize>,
     pub write_gate: Mutex<Option<Arc<WriteGate>>>,
     pub read_gate: Mutex<Option<Arc<WriteGate>>>,
+    pub getattr_hook: Mutex<Option<GetattrHook>>,
     pub read_calls: AtomicUsize,
     pub read_pressure_at: AtomicUsize,
     pub pinned_reads: AtomicBool,
@@ -68,29 +95,17 @@ pub struct MemoryFs {
     pub post_getattr_failures: AtomicUsize,
 }
 
-struct Pinned {
-    bytes: Vec<u8>,
-    gate: Option<Arc<WriteGate>>,
-}
-
+struct Pinned(Vec<u8>, Option<Arc<WriteGate>>);
 impl contracts::shard::ReadBody for Pinned {
-    fn copy(
-        self: Box<Self>,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> model::Result<()> {
-        if let Some(gate) = self.gate {
-            gate.entered.store(true, Ordering::Release);
-            let mut released = gate.released.lock().unwrap();
-            while !*released {
-                released = gate.changed.wait(released).unwrap();
-            }
+    fn copy(self: Box<Self>, off: u64, len: u64, out: &mut dyn Write) -> model::Result<()> {
+        if let Some(g) = self.1 {
+            g.wait();
         }
-        output.write_all(&self.bytes[offset as usize..(offset + length) as usize])?;
+        out.write_all(&self.0[off as usize..(off + len) as usize])?;
         Ok(())
     }
 }
+
 pub struct BufferBudget {
     pub used: AtomicUsize,
     pub peak: AtomicUsize,
@@ -99,19 +114,16 @@ pub struct BufferBudget {
 impl Default for BufferBudget {
     fn default() -> Self {
         Self {
-            used: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-            limit: AtomicUsize::new(usize::MAX),
+            used: 0.into(),
+            peak: 0.into(),
+            limit: usize::MAX.into(),
         }
     }
 }
-struct BufferLease {
-    budget: Arc<BufferBudget>,
-    bytes: usize,
-}
+struct BufferLease(Arc<BufferBudget>, usize);
 impl Drop for BufferLease {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.0.used.fetch_sub(self.1, Ordering::AcqRel);
     }
 }
 struct ReadyWrites {
@@ -122,9 +134,31 @@ struct ReadyWrites {
     publications: Arc<AtomicUsize>,
     _lease: Box<dyn Send>,
 }
+fn wait_gate(gate: &Mutex<Option<Arc<WriteGate>>>) {
+    let g = gate.lock().unwrap().clone();
+    if let Some(g) = g {
+        g.wait();
+    }
+}
+fn dec_fail(cnt: &AtomicUsize) -> Result<()> {
+    if cnt
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return Err(NfsError(wire::IO));
+    }
+    Ok(())
+}
+fn apply_write(node: &mut Node, off: u64, data: &[u8]) {
+    let end = off as usize + data.len();
+    node.bytes.resize(node.bytes.len().max(end), 0);
+    node.bytes[off as usize..end].copy_from_slice(data);
+    node.attrs.size = node.bytes.len() as u64;
+    node.attrs.change += 1;
+}
 impl nfs::PreparedWriteBatch for ReadyWrites {
     fn publish(self: Box<Self>, check: &dyn Fn(&Attributes) -> Result<()>) -> Result<Vec<usize>> {
-        self.publish_group(check).map_err(|failure| match failure {
+        self.publish_group(check).map_err(|f| match f {
             WriteGroupError::Rejected { error, .. } | WriteGroupError::Failed(error) => error,
         })
     }
@@ -132,29 +166,28 @@ impl nfs::PreparedWriteBatch for ReadyWrites {
         self: Box<Self>,
         check: &dyn Fn(&Attributes) -> Result<()>,
     ) -> WriteGroupResult {
-        let mut nodes = self.nodes.lock().unwrap();
+        let mut ns = self.nodes.lock().unwrap();
         for &(inode, _, _) in &self.writes {
-            let rejected = |error| WriteGroupError::Rejected { inode, error };
-            let node = nodes
+            let rej = |error| WriteGroupError::Rejected { inode, error };
+            let mut a = ns
                 .get(&inode)
-                .ok_or_else(|| rejected(NfsError(wire::STALE)))?;
-            let mut attrs = node.attrs.clone();
+                .ok_or_else(|| rej(NfsError(wire::STALE)))?
+                .attrs
+                .clone();
             if inode == self.denied as u64 {
-                attrs.mode = 0;
+                a.mode = 0;
             }
-            check(&attrs).map_err(rejected)?;
+            check(&a).map_err(rej)?;
         }
         self.publications.fetch_add(1, Ordering::Relaxed);
-        let mut counts = Vec::new();
-        for (inode, offset, bytes) in &self.writes {
-            let node = nodes.get_mut(inode).unwrap();
-            let end = *offset as usize + bytes.len();
-            node.bytes.resize(node.bytes.len().max(end), 0);
-            node.bytes[*offset as usize..end].copy_from_slice(bytes);
-            node.attrs.size = node.bytes.len() as u64;
-            node.attrs.change += 1;
-            counts.push(bytes.len());
-        }
+        let counts = self
+            .writes
+            .iter()
+            .map(|(i, o, b)| {
+                apply_write(ns.get_mut(i).unwrap(), *o, b);
+                b.len()
+            })
+            .collect();
         if self.lost {
             Err(WriteGroupError::Failed(NfsError(wire::IO)))
         } else {
@@ -162,9 +195,10 @@ impl nfs::PreparedWriteBatch for ReadyWrites {
         }
     }
 }
+
 impl MemoryFs {
     pub fn new() -> Self {
-        let time = Time::default();
+        let t = Time::default();
         let root = Node {
             attrs: Attributes {
                 inode: 1,
@@ -176,13 +210,13 @@ impl MemoryFs {
                 gid: 1000,
                 nlink: 2,
                 change: 1,
-                atime: time,
-                mtime: time,
-                ctime: time,
+                atime: t,
+                mtime: t,
+                ctime: t,
                 exclusive_verifier: None,
             },
             parent: 1,
-            bytes: Vec::new(),
+            bytes: vec![],
             children: BTreeMap::new(),
             target: String::new(),
             opens: 0,
@@ -190,40 +224,31 @@ impl MemoryFs {
         Self {
             export_id: [7; 16],
             nodes: Arc::new(Mutex::new(BTreeMap::from([(1, root)]))),
-            prepare_enabled: AtomicBool::new(false),
-            prepare_failure: AtomicBool::new(false),
-            late_group_denial: AtomicUsize::new(0),
-            prepare_calls: AtomicUsize::new(0),
-            prepared_publications: Arc::new(AtomicUsize::new(0)),
-            write_gate: Mutex::new(None),
-            read_gate: Mutex::new(None),
-            read_calls: AtomicUsize::new(0),
-            read_pressure_at: AtomicUsize::new(0),
-            pinned_reads: AtomicBool::new(false),
-            open_calls: AtomicUsize::new(0),
-            fail_open_at: AtomicUsize::new(0),
-            pair_supported: AtomicBool::new(false),
-            pair_calls: AtomicUsize::new(0),
-            pair_lost_result: AtomicBool::new(false),
-            write_calls: AtomicUsize::new(0),
-            batch_limit: AtomicUsize::new(0),
-            batch_calls: AtomicUsize::new(0),
-            batch_lost_result: AtomicBool::new(false),
-            batch_invalid_counts: AtomicBool::new(false),
-            batch_decline: AtomicBool::new(false),
-            buffers: Arc::new(BufferBudget::default()),
-            getattr_calls: AtomicUsize::new(0),
-            fsid_calls: AtomicUsize::new(0),
-            export_calls: AtomicUsize::new(0),
-            getattr_failures: AtomicUsize::new(0),
-            fsid_failures: AtomicUsize::new(0),
-            post_getattr_failures: AtomicUsize::new(0),
+            ..Default::default()
         }
     }
-
-    pub fn with_export_id(mut self, export_id: [u8; 16]) -> Self {
-        self.export_id = export_id;
+    pub fn with_export_id(mut self, id: [u8; 16]) -> Self {
+        self.export_id = id;
         self
+    }
+    pub fn opens(&self, inode: u64) -> usize {
+        self.nodes.lock().unwrap()[&inode].opens
+    }
+    fn ready<'a>(
+        &self,
+        writes: Vec<(u64, u64, Vec<u8>)>,
+        denied: usize,
+        lost: bool,
+        lease: Box<dyn Send>,
+    ) -> Box<dyn nfs::PreparedWriteBatch + 'a> {
+        Box::new(ReadyWrites {
+            nodes: self.nodes.clone(),
+            writes,
+            denied,
+            lost,
+            publications: self.prepared_publications.clone(),
+            _lease: lease,
+        })
     }
 }
 impl FileSystem for MemoryFs {
@@ -233,13 +258,7 @@ impl FileSystem for MemoryFs {
     }
     fn fsid(&self, _: u64) -> Result<[u8; 16]> {
         self.fsid_calls.fetch_add(1, Ordering::Relaxed);
-        if self
-            .fsid_failures
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Err(NfsError(wire::IO));
-        }
+        dec_fail(&self.fsid_failures)?;
         Ok(self.export_id)
     }
     fn root(&self) -> u64 {
@@ -247,50 +266,51 @@ impl FileSystem for MemoryFs {
     }
     fn getattr(&self, inode: u64) -> Result<Attributes> {
         self.getattr_calls.fetch_add(1, Ordering::Relaxed);
-        if self
-            .getattr_failures
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Err(NfsError(wire::IO));
+        let hook = self.getattr_hook.lock().unwrap().clone();
+        if let Some(h) = hook {
+            h(inode);
         }
-        self.nodes
+        dec_fail(&self.getattr_failures)?;
+        Ok(self
+            .nodes
             .lock()
             .unwrap()
             .get(&inode)
-            .map(|n| n.attrs.clone())
-            .ok_or(NfsError(wire::NOENT))
+            .ok_or(NfsError(wire::NOENT))?
+            .attrs
+            .clone())
     }
-    fn lookup(&self, directory: u64, name: &str) -> Result<u64> {
+    fn lookup(&self, dir: u64, name: &str) -> Result<u64> {
         self.nodes
             .lock()
             .unwrap()
-            .get(&directory)
+            .get(&dir)
             .and_then(|n| n.children.get(name))
             .copied()
             .ok_or(NfsError(wire::NOENT))
     }
     fn parent(&self, inode: u64) -> Result<u64> {
-        self.nodes
+        Ok(self
+            .nodes
             .lock()
             .unwrap()
             .get(&inode)
-            .map(|n| n.parent)
-            .ok_or(NfsError(wire::NOENT))
+            .ok_or(NfsError(wire::NOENT))?
+            .parent)
     }
-    fn readdir(&self, directory: u64, after: u64, limit: usize) -> Result<DirectoryPage> {
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&directory).ok_or(NfsError(wire::NOENT))?;
+    fn readdir(&self, dir: u64, after: u64, limit: usize) -> Result<DirectoryPage> {
+        let ns = self.nodes.lock().unwrap();
+        let node = ns.get(&dir).ok_or(NfsError(wire::NOENT))?;
         let entries: Vec<_> = node
             .children
             .iter()
             .enumerate()
             .filter(|(i, _)| (*i as u64 + 1) > after)
             .take(limit)
-            .map(|(i, (name, inode))| DirectoryEntry {
+            .map(|(i, (name, &inode))| DirectoryEntry {
                 cookie: i as u64 + 1,
                 name: name.clone(),
-                inode: *inode,
+                inode,
             })
             .collect();
         let eof = entries.last().map_or(after, |e| e.cookie) >= node.children.len() as u64;
@@ -298,132 +318,103 @@ impl FileSystem for MemoryFs {
     }
     fn create(
         &self,
-        directory: u64,
+        dir: u64,
         name: &str,
         kind: Kind,
         set: &SetAttributes,
-        verifier: Option<[u8; 8]>,
+        ver: Option<[u8; 8]>,
     ) -> Result<u64> {
-        let mut nodes = self.nodes.lock().unwrap();
-        if nodes[&directory].children.contains_key(name) {
+        let mut ns = self.nodes.lock().unwrap();
+        if ns[&dir].children.contains_key(name) {
             return Err(NfsError(wire::EXIST));
         }
-        let inode = nodes.keys().next_back().copied().unwrap_or(1) + 1;
-        let mut attrs = nodes[&1].attrs.clone();
-        attrs.inode = inode;
-        attrs.kind = kind;
-        attrs.mode = set.mode.unwrap_or(0o600);
-        attrs.uid = set.uid.unwrap_or(1000);
-        attrs.gid = set.gid.unwrap_or(1000);
-        attrs.nlink = 1;
-        attrs.exclusive_verifier = verifier;
+        let inode = ns.keys().next_back().copied().unwrap_or(1) + 1;
         let bytes = vec![0; set.size.unwrap_or(0) as usize];
-        attrs.size = bytes.len() as u64;
-        nodes.insert(
+        let mut a = ns[&1].attrs.clone();
+        (a.inode, a.kind, a.nlink, a.size, a.exclusive_verifier) =
+            (inode, kind, 1, bytes.len() as u64, ver);
+        a.mode = set.mode.unwrap_or(0o600);
+        a.uid = set.uid.unwrap_or(1000);
+        a.gid = set.gid.unwrap_or(1000);
+        let target = set.symlink_target.clone().unwrap_or_default();
+        ns.insert(
             inode,
             Node {
-                attrs,
-                parent: directory,
+                attrs: a,
+                parent: dir,
                 bytes,
                 children: BTreeMap::new(),
-                target: set.symlink_target.clone().unwrap_or_default(),
+                target,
                 opens: 0,
             },
         );
-        let parent = nodes.get_mut(&directory).unwrap();
-        parent.children.insert(name.to_owned(), inode);
-        parent.attrs.change += 1;
+        let p = ns.get_mut(&dir).unwrap();
+        p.children.insert(name.into(), inode);
+        p.attrs.change += 1;
         Ok(inode)
     }
-    fn remove(&self, directory: u64, name: &str) -> Result<()> {
-        let mut nodes = self.nodes.lock().unwrap();
-        let inode = nodes
-            .get_mut(&directory)
+    fn remove(&self, dir: u64, name: &str) -> Result<()> {
+        let mut ns = self.nodes.lock().unwrap();
+        let inode = ns
+            .get_mut(&dir)
             .ok_or(NfsError(wire::NOENT))?
             .children
             .remove(name)
             .ok_or(NfsError(wire::NOENT))?;
-        let node = nodes.get_mut(&inode).unwrap();
-        if !node.children.is_empty() {
+        let n = ns.get_mut(&inode).unwrap();
+        if !n.children.is_empty() {
             return Err(NfsError(wire::NOTEMPTY));
         }
-        node.attrs.nlink -= 1;
-        if node.opens == 0 {
-            nodes.remove(&inode);
+        n.attrs.nlink -= 1;
+        if n.opens == 0 {
+            ns.remove(&inode);
         }
-        nodes.get_mut(&directory).unwrap().attrs.change += 1;
+        ns.get_mut(&dir).unwrap().attrs.change += 1;
         Ok(())
     }
-    fn rename(&self, from: u64, source: &str, to: u64, target: &str) -> Result<()> {
-        let mut nodes = self.nodes.lock().unwrap();
-        let inode = nodes
+    fn rename(&self, from: u64, src: &str, to: u64, dst: &str) -> Result<()> {
+        let mut ns = self.nodes.lock().unwrap();
+        let inode = ns
             .get_mut(&from)
             .ok_or(NfsError(wire::NOENT))?
             .children
-            .remove(source)
+            .remove(src)
             .ok_or(NfsError(wire::NOENT))?;
-        nodes
-            .get_mut(&to)
-            .unwrap()
-            .children
-            .insert(target.to_owned(), inode);
-        nodes.get_mut(&inode).unwrap().parent = to;
-        nodes.get_mut(&from).unwrap().attrs.change += 1;
-        nodes.get_mut(&to).unwrap().attrs.change += 1;
+        ns.get_mut(&to).unwrap().children.insert(dst.into(), inode);
+        ns.get_mut(&inode).unwrap().parent = to;
+        ns.get_mut(&from).unwrap().attrs.change += 1;
+        ns.get_mut(&to).unwrap().attrs.change += 1;
         Ok(())
     }
-    fn read(&self, inode: u64, offset: u64, out: &mut [u8]) -> Result<usize> {
+    fn read(&self, inode: u64, off: u64, out: &mut [u8]) -> Result<usize> {
         let call = 1 + self.read_calls.fetch_add(1, Ordering::AcqRel);
-        let gate = self.read_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.entered.store(true, Ordering::Release);
-            let mut released = gate.released.lock().unwrap();
-            while !*released {
-                released = gate.changed.wait(released).unwrap();
-            }
-        }
+        wait_gate(&self.read_gate);
         if call == self.read_pressure_at.load(Ordering::Acquire) {
             return Err(NfsError(wire::DELAY));
         }
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&inode).ok_or(NfsError(wire::NOENT))?;
-        let start = (offset as usize).min(node.bytes.len());
-        let len = out.len().min(node.bytes.len() - start);
-        out[..len].copy_from_slice(&node.bytes[start..start + len]);
+        let ns = self.nodes.lock().unwrap();
+        let n = ns.get(&inode).ok_or(NfsError(wire::NOENT))?;
+        let s = (off as usize).min(n.bytes.len());
+        let len = out.len().min(n.bytes.len() - s);
+        out[..len].copy_from_slice(&n.bytes[s..s + len]);
         Ok(len)
     }
     fn prepare_read(&self, inode: u64) -> Option<Result<ReadPreparation>> {
-        if !self.pinned_reads.load(Ordering::Acquire) {
-            return None;
-        }
-        Some((|| {
-            let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&inode).ok_or(NfsError(wire::NOENT))?;
+        self.pinned_reads.load(Ordering::Acquire).then(|| {
+            let ns = self.nodes.lock().unwrap();
+            let n = ns.get(&inode).ok_or(NfsError(wire::NOENT))?;
+            let g = self.read_gate.lock().unwrap().clone();
             Ok(ReadPreparation {
-                attributes: node.attrs.clone(),
-                body: Some(Box::new(Pinned {
-                    bytes: node.bytes.clone(),
-                    gate: self.read_gate.lock().unwrap().clone(),
-                })),
+                attributes: n.attrs.clone(),
+                body: Some(Box::new(Pinned(n.bytes.clone(), g))),
             })
-        })())
+        })
     }
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> Result<usize> {
+    fn write(&self, inode: u64, off: u64, input: &[u8]) -> Result<usize> {
         self.write_calls.fetch_add(1, Ordering::Relaxed);
-        if let Some(gate) = self.write_gate.lock().unwrap().clone() {
-            gate.entered.store(true, Ordering::Release);
-            let mut released = gate.released.lock().unwrap();
-            while !*released {
-                released = gate.changed.wait(released).unwrap();
-            }
-        }
-        let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
-        let end = offset as usize + input.len();
-        node.bytes.resize(node.bytes.len().max(end), 0);
-        node.bytes[offset as usize..end].copy_from_slice(input);
-        node.attrs.size = node.bytes.len() as u64;
-        node.attrs.change += 1;
+        wait_gate(&self.write_gate);
+        let mut ns = self.nodes.lock().unwrap();
+        apply_write(ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?, off, input);
         Ok(input.len())
     }
     fn write_pair(
@@ -438,24 +429,13 @@ impl FileSystem for MemoryFs {
             return None;
         }
         self.pair_calls.fetch_add(1, Ordering::Relaxed);
-        if let Some(gate) = self.write_gate.lock().unwrap().clone() {
-            gate.entered.store(true, Ordering::Release);
-            let mut released = gate.released.lock().unwrap();
-            while !*released {
-                released = gate.changed.wait(released).unwrap();
-            }
-        }
-        let mut nodes = self.nodes.lock().unwrap();
-        let Some(node) = nodes.get_mut(&inode) else {
+        wait_gate(&self.write_gate);
+        let mut ns = self.nodes.lock().unwrap();
+        let Some(n) = ns.get_mut(&inode) else {
             return Some(Err(NfsError(wire::NOENT)));
         };
-        for (offset, input) in [(a, first), (b, second)] {
-            let end = offset as usize + input.len();
-            node.bytes.resize(node.bytes.len().max(end), 0);
-            node.bytes[offset as usize..end].copy_from_slice(input);
-            node.attrs.size = node.bytes.len() as u64;
-            node.attrs.change += 1;
-        }
+        apply_write(n, a, first);
+        apply_write(n, b, second);
         Some(if self.pair_lost_result.load(Ordering::Relaxed) {
             Err(NfsError(wire::IO))
         } else {
@@ -463,8 +443,8 @@ impl FileSystem for MemoryFs {
         })
     }
     fn write_batch_limit(&self, _: u64) -> Option<Result<usize>> {
-        let limit = self.batch_limit.load(Ordering::Relaxed);
-        (limit != 0).then_some(Ok(limit))
+        let l = self.batch_limit.load(Ordering::Relaxed);
+        (l != 0).then_some(Ok(l))
     }
     fn reserve_write_buffer(&self, _: u64, bytes: usize) -> Option<Result<Box<dyn Send>>> {
         if self.batch_limit.load(Ordering::Relaxed) <= 2 {
@@ -484,15 +464,11 @@ impl FileSystem for MemoryFs {
             ) {
                 Ok(_) => {
                     self.buffers.peak.fetch_max(next, Ordering::Relaxed);
-                    break;
+                    return Some(Ok(Box::new(BufferLease(self.buffers.clone(), bytes))));
                 }
                 Err(now) => used = now,
             }
         }
-        Some(Ok(Box::new(BufferLease {
-            budget: self.buffers.clone(),
-            bytes,
-        })))
     }
     fn prepare_write_batch<'a>(
         &self,
@@ -506,23 +482,13 @@ impl FileSystem for MemoryFs {
         if self.prepare_failure.load(Ordering::Relaxed) {
             return Some(Err(NfsError(wire::IO)));
         }
-        let lease = match self
-            .reserve_write_buffer(inode, writes.iter().map(|(_, b)| b.len() + 1024).sum())?
-        {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        Some(Ok(Box::new(ReadyWrites {
-            nodes: self.nodes.clone(),
-            writes: writes
-                .iter()
-                .map(|(o, b)| (inode, *o, b.to_vec()))
-                .collect(),
-            denied: 0,
-            lost: false,
-            publications: self.prepared_publications.clone(),
-            _lease: lease,
-        })))
+        let lease =
+            self.reserve_write_buffer(inode, writes.iter().map(|(_, b)| b.len() + 1024).sum())?;
+        let ws = writes
+            .iter()
+            .map(|(o, b)| (inode, *o, b.to_vec()))
+            .collect();
+        Some(lease.map(|l| self.ready(ws, 0, false, l)))
     }
     fn can_group_writes(&self, _: u64, _: u64) -> bool {
         self.prepare_enabled.load(Ordering::Relaxed)
@@ -533,23 +499,16 @@ impl FileSystem for MemoryFs {
     ) -> Option<Result<Box<dyn nfs::PreparedWriteBatch + 'a>>> {
         let lease = self.reserve_write_buffer(
             writes.first()?.0,
-            writes.iter().map(|(_, _, data)| data.len() + 1024).sum(),
+            writes.iter().map(|(_, _, d)| d.len() + 1024).sum(),
         )?;
-        Some(lease.map(|lease| {
-            Box::new(ReadyWrites {
-                nodes: self.nodes.clone(),
-                writes: writes
-                    .iter()
-                    .map(|(i, o, b)| (*i, *o, b.to_vec()))
-                    .collect(),
-                denied: self.late_group_denial.load(Ordering::Relaxed),
-                lost: self.batch_lost_result.load(Ordering::Relaxed),
-                publications: self.prepared_publications.clone(),
-                _lease: lease,
-            }) as Box<dyn nfs::PreparedWriteBatch + 'a>
-        }))
+        let ws = writes
+            .iter()
+            .map(|(i, o, b)| (*i, *o, b.to_vec()))
+            .collect();
+        let denied = self.late_group_denial.load(Ordering::Relaxed);
+        let lost = self.batch_lost_result.load(Ordering::Relaxed);
+        Some(lease.map(|l| self.ready(ws, denied, lost, l)))
     }
-
     fn write_batch(&self, inode: u64, writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {
         if self.batch_limit.load(Ordering::Relaxed) <= 2
             || self.batch_decline.load(Ordering::Relaxed)
@@ -557,21 +516,11 @@ impl FileSystem for MemoryFs {
             return None;
         }
         self.batch_calls.fetch_add(1, Ordering::Relaxed);
-        if let Some(gate) = self.write_gate.lock().unwrap().clone() {
-            gate.entered.store(true, Ordering::Release);
-            let mut released = gate.released.lock().unwrap();
-            while !*released {
-                released = gate.changed.wait(released).unwrap();
-            }
-        }
-        let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&inode)?;
-        for (offset, bytes) in writes {
-            let end = *offset as usize + bytes.len();
-            node.bytes.resize(node.bytes.len().max(end), 0);
-            node.bytes[*offset as usize..end].copy_from_slice(bytes);
-            node.attrs.size = node.bytes.len() as u64;
-            node.attrs.change += 1;
+        wait_gate(&self.write_gate);
+        let mut ns = self.nodes.lock().unwrap();
+        let node = ns.get_mut(&inode)?;
+        for (off, bytes) in writes {
+            apply_write(node, *off, bytes);
         }
         self.getattr_failures.store(
             self.post_getattr_failures.load(Ordering::Relaxed),
@@ -582,59 +531,51 @@ impl FileSystem for MemoryFs {
         } else if self.batch_invalid_counts.load(Ordering::Relaxed) {
             Ok(vec![1])
         } else {
-            Ok(writes.iter().map(|(_, bytes)| bytes.len()).collect())
+            Ok(writes.iter().map(|(_, b)| b.len()).collect())
         })
     }
     fn setattr(&self, inode: u64, set: &SetAttributes) -> Result<()> {
-        let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
-        if let Some(size) = set.size {
-            node.bytes.resize(size as usize, 0);
-            node.attrs.size = size;
+        let mut ns = self.nodes.lock().unwrap();
+        let n = ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
+        if let Some(sz) = set.size {
+            n.bytes.resize(sz as usize, 0);
+            n.attrs.size = sz;
         }
-        if let Some(mode) = set.mode {
-            node.attrs.mode = mode;
-        }
-        if let Some(uid) = set.uid {
-            node.attrs.uid = uid;
-        }
-        if let Some(gid) = set.gid {
-            node.attrs.gid = gid;
-        }
-        node.attrs.change += 1;
+        n.attrs.mode = set.mode.unwrap_or(n.attrs.mode);
+        n.attrs.uid = set.uid.unwrap_or(n.attrs.uid);
+        n.attrs.gid = set.gid.unwrap_or(n.attrs.gid);
+        n.attrs.change += 1;
         Ok(())
     }
     fn commit(&self, _: u64, _: u64, _: u32) -> Result<()> {
         Ok(())
     }
     fn readlink(&self, inode: u64) -> Result<String> {
-        self.nodes
+        Ok(self
+            .nodes
             .lock()
             .unwrap()
             .get(&inode)
-            .map(|n| n.target.clone())
-            .ok_or(NfsError(wire::NOENT))
+            .ok_or(NfsError(wire::NOENT))?
+            .target
+            .clone())
     }
-    fn link(&self, inode: u64, directory: u64, name: &str) -> Result<()> {
-        let mut nodes = self.nodes.lock().unwrap();
-        if nodes[&directory].children.contains_key(name) {
+    fn link(&self, inode: u64, dir: u64, name: &str) -> Result<()> {
+        let mut ns = self.nodes.lock().unwrap();
+        if ns[&dir].children.contains_key(name) {
             return Err(NfsError(wire::EXIST));
         }
-        nodes
-            .get_mut(&directory)
+        ns.get_mut(&dir)
             .unwrap()
             .children
-            .insert(name.to_owned(), inode);
-        nodes
-            .get_mut(&inode)
-            .ok_or(NfsError(wire::NOENT))?
-            .attrs
-            .nlink += 1;
+            .insert(name.into(), inode);
+        ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?.attrs.nlink += 1;
         Ok(())
     }
     fn open(&self, inode: u64) -> Result<()> {
-        let number = self.open_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if number == self.fail_open_at.load(Ordering::SeqCst) {
+        if self.open_calls.fetch_add(1, Ordering::SeqCst) + 1
+            == self.fail_open_at.load(Ordering::SeqCst)
+        {
             return Err(NfsError(wire::RESOURCE));
         }
         self.nodes
@@ -646,11 +587,11 @@ impl FileSystem for MemoryFs {
         Ok(())
     }
     fn close(&self, inode: u64) -> Result<()> {
-        let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
-        node.opens -= 1;
-        if node.opens == 0 && node.attrs.nlink == 0 {
-            nodes.remove(&inode);
+        let mut ns = self.nodes.lock().unwrap();
+        let n = ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
+        n.opens -= 1;
+        if n.opens == 0 && n.attrs.nlink == 0 {
+            ns.remove(&inode);
         }
         Ok(())
     }
@@ -662,8 +603,8 @@ pub struct Client {
     pub uid: u32,
 }
 impl Client {
-    pub fn connect(address: std::net::SocketAddr) -> Self {
-        let socket = TcpStream::connect(address).unwrap();
+    pub fn connect(addr: std::net::SocketAddr) -> Self {
+        let socket = TcpStream::connect(addr).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -673,22 +614,24 @@ impl Client {
             uid: 1000,
         }
     }
+    pub fn fh(&mut self, fh: &[u8], op: ArgOp) -> CompoundRes {
+        self.call(vec![ArgOp::Putfh(fh.to_vec()), op])
+    }
     pub fn call(&mut self, ops: Vec<ArgOp>) -> CompoundRes {
-        let args = CompoundArgs {
+        let mut body = Vec::new();
+        CompoundArgs {
             tag: "independent-client".into(),
             minorversion: 0,
             ops,
-        };
-        let mut body = Vec::new();
-        args.pack(&mut body).unwrap();
+        }
+        .pack(&mut body)
+        .unwrap();
         let bytes = self.raw(&body, None);
         let mut input = &bytes[24..];
-        let (response, _) = CompoundRes::unpack(&mut input).unwrap();
-        // NFSWolf's result decoder stops at any nonzero status. RFC 7531 has
-        // payloads for LOCK/LOCKT DENIED and SETATTR errors, so verify those here.
-        if response.status == wire::DENIED {
+        let (res, _) = CompoundRes::unpack(&mut input).unwrap();
+        if res.status == wire::DENIED {
             assert!(matches!(
-                response.results.last().map(|op| op.op_code),
+                res.results.last().map(|o| o.op_code),
                 Some(12 | 13)
             ));
             u64::unpack(&mut input).unwrap();
@@ -696,16 +639,15 @@ impl Client {
             assert!((1..=4).contains(&u32::unpack(&mut input).unwrap().0));
             u64::unpack(&mut input).unwrap();
             onc_xdr::Opaque::unpack(&mut input).unwrap();
-        } else if response.status != 0 && response.results.last().is_some_and(|op| op.op_code == 34)
-        {
-            let (count, _) = u32::unpack(&mut input).unwrap();
-            assert!(count <= 2);
-            for _ in 0..count {
+        } else if res.status != 0 && res.results.last().is_some_and(|o| o.op_code == 34) {
+            let (cnt, _) = u32::unpack(&mut input).unwrap();
+            assert!(cnt <= 2);
+            for _ in 0..cnt {
                 u32::unpack(&mut input).unwrap();
             }
         }
-        assert!(input.is_empty(), "reply had trailing XDR bytes");
-        response
+        assert!(input.is_empty(), "trailing XDR bytes");
+        res
     }
     pub fn raw(&mut self, body: &[u8], fixed_xid: Option<u32>) -> Vec<u8> {
         let xid = fixed_xid.unwrap_or(self.xid);
@@ -713,32 +655,34 @@ impl Client {
         let mut auth = Encoder::default();
         auth.u32(1);
         auth.string("test");
-        auth.u32(self.uid);
-        auth.u32(self.uid);
-        auth.u32(0);
+        for w in [self.uid, self.uid, 0] {
+            auth.u32(w);
+        }
         let mut call = Encoder::default();
-        for value in [xid, 0, 2, 100003, 4, 1, 1] {
-            call.u32(value);
+        for w in [xid, 0, 2, 100003, 4, 1, 1] {
+            call.u32(w);
         }
         call.opaque(&auth.bytes);
         call.u32(0);
         call.opaque(&[]);
         call.fixed(body);
         let split = call.bytes.len() / 2;
-        self.socket
-            .write_all(&(split as u32).to_be_bytes())
-            .unwrap();
-        self.socket.write_all(&call.bytes[..split]).unwrap();
-        self.socket
-            .write_all(&((call.bytes.len() - split) as u32 | 0x80000000).to_be_bytes())
-            .unwrap();
-        self.socket.write_all(&call.bytes[split..]).unwrap();
+        for (hdr, part) in [
+            (split as u32, &call.bytes[..split]),
+            (
+                (call.bytes.len() - split) as u32 | 0x80000000,
+                &call.bytes[split..],
+            ),
+        ] {
+            self.socket.write_all(&hdr.to_be_bytes()).unwrap();
+            self.socket.write_all(part).unwrap();
+        }
         rpc::read_record(&mut self.socket, 1024 * 1024)
             .unwrap()
             .unwrap()
     }
     pub fn identity(&mut self, name: &[u8]) -> u64 {
-        let response = self.call(vec![ArgOp::Setclientid {
+        let r = self.call(vec![ArgOp::Setclientid {
             client_verifier: [4; 8],
             client_id: name.to_vec(),
             cb_program: 0,
@@ -746,83 +690,162 @@ impl Client {
             cb_addr: "127.0.0.1.0.0".into(),
             callback_ident: 0,
         }]);
-        assert_eq!(response.status, 0);
+        assert_eq!(r.status, 0);
         let ResOpData::Setclientid {
             clientid,
-            confirm_verifier,
-        } = response.results[0].data
+            confirm_verifier: verifier,
+        } = r.results[0].data
         else {
-            panic!("missing client identity")
+            panic!()
         };
         assert_eq!(
-            self.call(vec![ArgOp::SetclientidConfirm {
-                clientid,
-                verifier: confirm_verifier
-            }])
-            .status,
+            self.call(vec![ArgOp::SetclientidConfirm { clientid, verifier }])
+                .status,
             0
         );
         clientid
     }
     pub fn root(&mut self) -> Vec<u8> {
-        let response = self.call(vec![ArgOp::Putrootfh, ArgOp::Getfh]);
-        assert_eq!(response.status, 0);
-        let ResOpData::Fh(handle) = &response.results[1].data else {
+        let r = self.call(vec![ArgOp::Putrootfh, ArgOp::Getfh]);
+        assert_eq!(r.status, 0);
+        let ResOpData::Fh(fh) = &r.results[1].data else {
             panic!()
         };
-        handle.clone()
+        fh.clone()
     }
 }
-pub fn state_bytes(id: Stateid4) -> [u8; 16] {
-    let mut bytes = Vec::new();
-    id.pack(&mut bytes).unwrap();
-    bytes.try_into().unwrap()
+
+pub fn start_srv<F: FileSystem + 'static>(fs: Arc<F>, cfg: Config) -> RunningServer {
+    Server::bind("127.0.0.1:0", fs, cfg)
+        .unwrap()
+        .start()
+        .unwrap()
 }
-pub fn opened(response: &CompoundRes) -> Stateid4 {
-    assert_eq!(response.status, 0, "{response:?}");
-    let ResOpData::Open { stateid, .. } = response.results[1].data else {
+pub fn state_bytes(id: Stateid4) -> [u8; 16] {
+    let mut b = Vec::new();
+    id.pack(&mut b).unwrap();
+    b.try_into().unwrap()
+}
+pub fn opened(r: &CompoundRes) -> Stateid4 {
+    assert_eq!(r.status, 0, "{r:?}");
+    let ResOpData::Open { stateid, .. } = r.results[1].data else {
         panic!()
     };
     stateid
 }
-
-pub fn open_existing(
-    client: &mut Client,
-    root: &[u8],
-    client_id: u64,
-    name: &str,
+pub fn op_read(sid: Stateid4, offset: u64, count: u32) -> ArgOp {
+    ArgOp::Read {
+        stateid: state_bytes(sid),
+        offset,
+        count,
+    }
+}
+pub fn op_write(sid: Stateid4, offset: u64, stable: u32, data: &[u8]) -> ArgOp {
+    ArgOp::Write {
+        stateid: state_bytes(sid),
+        offset,
+        stable,
+        data: data.to_vec(),
+    }
+}
+pub fn op_close(seqid: u32, sid: Stateid4) -> ArgOp {
+    ArgOp::Close {
+        seqid,
+        stateid: state_bytes(sid),
+    }
+}
+pub fn op_lock_new(
+    cid: u64,
     owner: &[u8],
+    open_seqid: u32,
+    open_stateid: Stateid4,
+    offset: u64,
+    length: u64,
+) -> ArgOp {
+    ArgOp::Lock {
+        locktype: LockType4::WriteLt,
+        reclaim: false,
+        offset,
+        length,
+        locker: Locker4::NewLockOwner {
+            open_seqid,
+            open_stateid,
+            lock_seqid: 0,
+            lock_owner: LockOwner4 {
+                clientid: cid,
+                owner: owner.to_vec(),
+            },
+        },
+    }
+}
+pub fn op_locku(seqid: u32, lock_stateid: Stateid4, offset: u64, length: u64) -> ArgOp {
+    ArgOp::Locku {
+        locktype: LockType4::WriteLt,
+        seqid,
+        lock_stateid,
+        offset,
+        length,
+    }
+}
+pub fn op_lockt(cid: u64, owner: &[u8], locktype: LockType4, offset: u64, length: u64) -> ArgOp {
+    ArgOp::Lockt {
+        locktype,
+        offset,
+        length,
+        owner: LockOwner4 {
+            clientid: cid,
+            owner: owner.to_vec(),
+        },
+    }
+}
+pub fn open_confirm(
+    c: &mut Client,
+    dir: &[u8],
+    cid: u64,
+    owner: &[u8],
+    share_deny: u32,
+    openhow: OpenFlag4,
+    name: &str,
 ) -> (Vec<u8>, Stateid4) {
-    let response = client.call(vec![
-        ArgOp::Putfh(root.to_vec()),
+    let r = c.call(vec![
+        ArgOp::Putfh(dir.to_vec()),
         ArgOp::Open {
             seqid: 0,
             share_access: 3,
-            share_deny: 0,
+            share_deny,
             owner: OpenOwner4 {
-                clientid: client_id,
+                clientid: cid,
                 owner: owner.to_vec(),
             },
-            openhow: OpenFlag4::NoCreate,
+            openhow,
             claim: OpenClaim4::Null(name.into()),
         },
         ArgOp::Getfh,
     ]);
-    let state = opened(&response);
-    let ResOpData::Fh(file) = &response.results[2].data else {
+    let s = opened(&r);
+    let ResOpData::Fh(fh) = &r.results[2].data else {
         panic!()
     };
-    let file = file.clone();
-    let response = client.call(vec![
-        ArgOp::Putfh(file.clone()),
+    let fh = fh.clone();
+    let conf = c.fh(
+        &fh,
         ArgOp::OpenConfirm {
-            stateid: state_bytes(state),
+            stateid: state_bytes(s),
             seqid: 1,
         },
-    ]);
-    assert_eq!(response.status, 0);
-    let ResOpData::Stateid(state) = response.results[1].data else {
+    );
+    assert_eq!(conf.status, 0, "{conf:?}");
+    let ResOpData::Stateid(sid) = conf.results[1].data else {
         panic!()
     };
-    (file, state)
+    (fh, sid)
+}
+pub fn open_existing(
+    c: &mut Client,
+    root: &[u8],
+    cid: u64,
+    name: &str,
+    owner: &[u8],
+) -> (Vec<u8>, Stateid4) {
+    open_confirm(c, root, cid, owner, 0, OpenFlag4::NoCreate, name)
 }

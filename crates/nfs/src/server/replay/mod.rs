@@ -60,26 +60,26 @@ mod tests {
         auth.u32(1000);
         auth.u32(1);
         auth.u32(1000);
-        let mut call = Encoder::default();
-        for value in [7, 0, 2, 100003, 4, 1, 1] {
-            call.u32(value);
+        let mut c = Encoder::default();
+        for w in [7, 0, 2, 100003, 4, 1, 1] {
+            c.u32(w);
         }
-        call.opaque(&auth.bytes);
-        call.u32(0);
-        call.opaque(&[]);
-        call.opaque(b"tag");
-        call.u32(minor);
-        call.u32(ops);
-        call.u32(22);
-        call.opaque(&[5; 32]);
-        call.u32(last);
-        call.fixed(&[0; 16]);
-        call.u64(0);
-        call.u32(65536);
+        c.opaque(&auth.bytes);
+        c.u32(0);
+        c.opaque(&[]);
+        c.opaque(b"tag");
+        c.u32(minor);
+        c.u32(ops);
+        c.u32(22);
+        c.opaque(&[5; 32]);
+        c.u32(last);
+        c.fixed(&[0; 16]);
+        c.u64(0);
+        c.u32(65536);
         if trailing {
-            call.u32(0);
+            c.u32(0);
         }
-        call.bytes
+        c.bytes
     }
 
     #[test]
@@ -87,46 +87,37 @@ mod tests {
         for uid in [0, 501] {
             let bytes = call(uid, 0, 2, 25, false);
             let read = Read::decode(&bytes).unwrap();
-            for root_squash in [false, true] {
-                let ordinary = rpc::decode(&bytes, root_squash).unwrap();
-                let principal = read.call.principal(root_squash);
-                assert_eq!(read.call.xid, ordinary.xid);
-                assert_eq!(read.call.body, ordinary.body);
-                if uid == 0 && root_squash {
-                    assert_eq!((principal.uid, principal.gid), (65534, 65534));
-                    assert!(principal.groups.is_empty());
-                } else {
-                    assert_eq!((principal.uid, principal.gid), (uid, 1000));
-                    assert_eq!(principal.groups, [1000]);
-                }
+            for squash in [false, true] {
+                let ord = rpc::decode(&bytes, squash).unwrap();
+                let p = read.call.principal(squash);
+                assert_eq!((read.call.xid, read.call.body), (ord.xid, ord.body));
                 assert_eq!(
-                    (principal.uid, principal.gid, principal.groups),
-                    (
-                        ordinary.principal.uid,
-                        ordinary.principal.gid,
-                        ordinary.principal.groups
-                    )
+                    (p.uid, p.gid, &p.groups),
+                    (ord.principal.uid, ord.principal.gid, &ord.principal.groups)
                 );
+                if uid == 0 && squash {
+                    assert!((p.uid, p.gid) == (65534, 65534) && p.groups.is_empty());
+                } else {
+                    assert!((p.uid, p.gid) == (uid, 1000) && p.groups == [1000]);
+                }
             }
         }
         let valid = call(501, 0, 2, 25, false);
         assert!(Read::decode(&valid).is_ok());
-        for length in 0..valid.len() {
-            assert!(Read::decode(&valid[..length]).is_err());
+        for len in 0..valid.len() {
+            assert!(Read::decode(&valid[..len]).is_err());
         }
-        for invalid in [
+        for bad in [
             call(501, 1, 2, 25, false),
             call(501, 0, 3, 25, false),
             call(501, 0, 2, 38, false),
             call(501, 0, 2, 25, true),
         ] {
-            assert!(Read::decode(&invalid).is_err());
+            assert!(Read::decode(&bad).is_err());
         }
-        let mut auth_none = valid.clone();
+        let (mut auth_none, mut huge) = (valid.clone(), valid);
         auth_none[24..28].copy_from_slice(&0u32.to_be_bytes());
-        assert!(Read::decode(&auth_none).is_err());
-        let mut huge = valid;
         huge[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(Read::decode(&huge).is_err());
+        assert!(Read::decode(&auth_none).is_err() && Read::decode(&huge).is_err());
     }
 }

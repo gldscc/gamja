@@ -441,31 +441,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::blob::TestBlob;
-    use metadata::MetadataStore;
     use std::thread;
-
-    fn setup_fs(path: &std::path::Path) -> FileSystem<MetadataStore, TestBlob> {
-        let store = Arc::new(
-            volume::Store::new(
-                volume::device::Group::create_image(path.join("pool.img"), 64 << 20).unwrap(),
-                volume::Limits::default(),
-            )
-            .unwrap(),
-        );
-        let metadata = Arc::new(
-            MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap())
-                .unwrap(),
-        );
-        let blob = Arc::new(TestBlob::new(store.clone()));
-        FileSystem::initialize(
-            kv::Database::raw(store, b"filesystem").unwrap(),
-            DatasetId(7),
-            metadata,
-            blob,
-        )
-        .unwrap()
-    }
 
     #[test]
     fn concurrent_multi_inode_open_close_across_all_16_shards() {
@@ -474,56 +450,50 @@ mod tests {
             ::model::CACHE_LINE_ALIGN
         );
         let dir = tempfile::tempdir().unwrap();
-        let fs = Arc::new(setup_fs(dir.path()));
-        let mut inodes = Vec::with_capacity(32);
-        for idx in 0..32 {
-            let inode = fs
-                .create_node(
+        let fs = Arc::new(crate::tests::setup(dir.path()));
+        let inodes: Vec<u64> = (0..32)
+            .map(|i| {
+                fs.create_node(
                     1,
-                    &format!("f-{idx:02}"),
+                    &format!("f-{i:02}"),
                     Kind::File,
-                    &SetAttributes::default(),
+                    &Default::default(),
                     None,
                 )
-                .unwrap();
-            inodes.push(inode);
-        }
-
-        let shards_hit: std::collections::BTreeSet<usize> = inodes
-            .iter()
-            .map(|&inode| (inode as usize) & (OPENED_SHARDS - 1))
+                .unwrap()
+            })
             .collect();
-        assert_eq!(shards_hit.len(), OPENED_SHARDS);
+        let shards: std::collections::BTreeSet<usize> = inodes
+            .iter()
+            .map(|&i| (i as usize) & (OPENED_SHARDS - 1))
+            .collect();
+        assert_eq!(shards.len(), OPENED_SHARDS);
         assert!(!fs.has_active_references().unwrap());
 
         let barrier = std::sync::Barrier::new(8);
-        thread::scope(|scope| {
-            for worker in 0..8 {
-                let fs = Arc::clone(&fs);
-                let inodes = &inodes;
-                let barrier = &barrier;
-                scope.spawn(move || {
+        thread::scope(|s| {
+            for w in 0..8 {
+                let (fs, inodes, barrier) = (Arc::clone(&fs), &inodes, &barrier);
+                s.spawn(move || {
                     barrier.wait();
-                    for round in 0..4 {
-                        for &inode in inodes {
-                            fs.open_inode(inode).unwrap();
-                            if (worker + round) % 4 == 0 {
+                    for r in 0..4 {
+                        for &i in inodes {
+                            fs.open_inode(i).unwrap();
+                            if (w + r) % 4 == 0 {
                                 assert!(fs.has_active_references().unwrap());
                             }
-                            fs.open_inode(inode).unwrap();
-                            fs.close_inode(inode).unwrap();
-                            fs.close_inode(inode).unwrap();
+                            fs.open_inode(i).unwrap();
+                            fs.close_inode(i).unwrap();
+                            fs.close_inode(i).unwrap();
                         }
                     }
                 });
             }
         });
-
-        assert!(!fs.has_active_references().unwrap());
-        assert_eq!(fs.opened_count.load(Ordering::Acquire), 0);
-        for shard in &fs.opened {
-            assert!(shard.lock().unwrap().is_empty());
-        }
+        assert!(
+            !fs.has_active_references().unwrap() && fs.opened_count.load(Ordering::Acquire) == 0
+        );
+        assert!(fs.opened.iter().all(|s| s.lock().unwrap().is_empty()));
         assert!(matches!(fs.close_inode(inodes[0]), Err(Error::Stale)));
     }
 }

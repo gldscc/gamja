@@ -1,12 +1,13 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
+use crate::support::*;
 use nfs::{
-    Config, Server,
+    Config,
     filesystem::*,
     wire::{self, Encoder},
 };
 use nfs_v4::{
-    ArgOp, AttrRequest, CompoundArgs, CompoundRes, CreateMode4, OpenClaim4, OpenFlag4, OpenOwner4,
-    ResOpData, Stateid4,
+    ArgOp, AttrRequest, CompoundArgs, CompoundRes, CreateMode4, CreateType4, Fattr4, LockType4,
+    OpenClaim4, OpenDelegationType4, OpenFlag4, OpenOwner4, ResOpData, Stateid4,
 };
 use onc_xdr::{Pack, Unpack};
 use std::{
@@ -16,104 +17,70 @@ use std::{
     time::Duration,
 };
 
-use crate::support::*;
+fn open_op(cid: u64, owner: &[u8], seqid: u32, openhow: OpenFlag4, claim: OpenClaim4) -> ArgOp {
+    ArgOp::Open {
+        seqid,
+        share_access: 3,
+        share_deny: 0,
+        owner: OpenOwner4 {
+            clientid: cid,
+            owner: owner.to_vec(),
+        },
+        openhow,
+        claim,
+    }
+}
 
 #[test]
 fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
-    let directory = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
-    let server = Server::bind(
-        "127.0.0.1:0",
-        fs.clone(),
-        Config::new(directory.path().join("state")),
-    )
-    .unwrap()
-    .start()
-    .unwrap();
-    let mut client = Client::connect(server.local_addr());
-    let root = client.root();
-    let id = client.identity(b"client-a");
-    let mut empty_attrs = Encoder::default();
-    empty_attrs.bitmap(0);
-    empty_attrs.opaque(&[]);
-    let open = client.call(vec![
-        ArgOp::Putfh(root.clone()),
-        ArgOp::Open {
-            seqid: 0,
-            share_access: 3,
-            share_deny: 0,
-            owner: OpenOwner4 {
-                clientid: id,
-                owner: b"owner".to_vec(),
-            },
-            openhow: OpenFlag4::Create {
-                mode: CreateMode4::Guarded,
-                attrs: empty_attrs.bytes,
-            },
-            claim: OpenClaim4::Null("file".into()),
-        },
-        ArgOp::Getfh,
-    ]);
-    let open_id = opened(&open);
-    let ResOpData::Fh(file) = &open.results[2].data else {
-        panic!()
+    let srv = start_srv(fs.clone(), Config::new(dir.path().join("state")));
+    let mut c = Client::connect(srv.local_addr());
+    let (root, id) = (c.root(), c.identity(b"client-a"));
+    let mut empty = Encoder::default();
+    empty.bitmap(0);
+    empty.opaque(&[]);
+    let how = OpenFlag4::Create {
+        mode: CreateMode4::Guarded,
+        attrs: empty.bytes,
     };
-    let file = file.clone();
-    let confirmed = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::OpenConfirm {
-            stateid: state_bytes(open_id),
-            seqid: 1,
-        },
-    ]);
-    assert_eq!(confirmed.status, 0, "{confirmed:?}");
-    let ResOpData::Stateid(stateid) = confirmed.results[1].data else {
-        panic!()
+    let (file, sid) = open_confirm(&mut c, &root, id, b"owner", 0, how, "file");
+    let wr = c.fh(&file, op_write(sid, 0, 0, b"hello filesystem"));
+    assert!(
+        wr.status == 0
+            && matches!(
+                wr.results[1].data,
+                ResOpData::WriteRes {
+                    count: 16,
+                    committed: 2,
+                    ..
+                }
+            )
+    );
+    let ren = ArgOp::Rename {
+        oldname: "file".into(),
+        newname: "renamed".into(),
     };
-    let written = client.call(vec![
+    assert_eq!(
+        c.call(vec![ArgOp::Putfh(root.clone()), ArgOp::Savefh, ren])
+            .status,
+        0
+    );
+
+    let rd = c.call(vec![
         ArgOp::Putfh(file.clone()),
-        ArgOp::Write {
-            stateid: state_bytes(stateid),
-            offset: 0,
-            stable: 0,
-            data: b"hello filesystem".to_vec(),
-        },
-    ]);
-    assert_eq!(written.status, 0);
-    assert!(matches!(
-        written.results[1].data,
-        ResOpData::WriteRes {
-            count: 16,
-            committed: 2,
-            ..
-        }
-    ));
-    let renamed = client.call(vec![
-        ArgOp::Putfh(root.clone()),
-        ArgOp::Savefh,
-        ArgOp::Rename {
-            oldname: "file".into(),
-            newname: "renamed".into(),
-        },
-    ]);
-    assert_eq!(renamed.status, 0);
-    let read = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Read {
-            stateid: state_bytes(stateid),
-            offset: 6,
-            count: 10,
-        },
+        op_read(sid, 6, 10),
         ArgOp::Getattr(AttrRequest {
-            words: vec![(1 << 1) | (1 << 3) | (1 << 4) | (1 << 20), 1 << (33 - 32)],
+            words: vec![(1 << 1) | (1 << 3) | (1 << 4) | (1 << 20), 2],
         }),
     ]);
-    assert_eq!(read.status, 0);
     assert!(
-        matches!(&read.results[1].data, ResOpData::Read { data, eof: true } if data == b"filesystem")
+        rd.status == 0
+            && matches!(&rd.results[1].data, ResOpData::Read { data, eof: true } if data == b"filesystem")
     );
-    let list = client.call(vec![
-        ArgOp::Putfh(root),
+    let list = c.fh(
+        &root,
         ArgOp::Readdir {
             cookie: 0,
             cookieverf: 0,
@@ -121,413 +88,175 @@ fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
             maxcount: 8192,
             attr_request: AttrRequest::empty(),
         },
-    ]);
-    assert_eq!(list.status, 0);
-    assert!(
-        matches!(&list.results[1].data, ResOpData::Readdir { entries, eof: true, .. } if entries.len() == 1 && entries[0].name == "renamed")
     );
-    let closed = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Close {
-            seqid: 2,
-            stateid: state_bytes(stateid),
-        },
-    ]);
-    assert_eq!(closed.status, 0);
-    let replay = client.call(vec![
-        ArgOp::Putfh(file),
-        ArgOp::Close {
-            seqid: 2,
-            stateid: state_bytes(stateid),
-        },
-    ]);
-    assert_eq!(replay.status, 0);
-    drop(client);
-    server.shutdown().unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 0);
-}
-
-#[test]
-fn rejects_minor_version_huge_fragments_and_denied_peers() {
-    let dir = tempfile::tempdir().unwrap();
-    let fs = Arc::new(MemoryFs::new());
-    let server = Server::bind("127.0.0.1:0", fs, Config::new(dir.path().join("state")))
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(server.local_addr());
-    let mut body = Vec::new();
-    CompoundArgs {
-        tag: String::new(),
-        minorversion: 1,
-        ops: vec![ArgOp::Putrootfh],
+    assert!(
+        list.status == 0
+            && matches!(&list.results[1].data, ResOpData::Readdir { entries, eof: true, .. } if entries.len() == 1 && entries[0].name == "renamed")
+    );
+    for _ in 0..2 {
+        assert_eq!(c.fh(&file, op_close(2, sid)).status, 0);
     }
-    .pack(&mut body)
-    .unwrap();
-    let reply = client.raw(&body, None);
-    let (response, _) = CompoundRes::unpack(&mut &reply[24..]).unwrap();
-    assert_eq!(response.status, wire::MINOR_VERS_MISMATCH);
-    let mut socket = TcpStream::connect(server.local_addr()).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    socket.write_all(&0xffffffffu32.to_be_bytes()).unwrap();
-    let mut byte = [0; 1];
-    assert!(matches!(socket.read(&mut byte), Ok(0) | Err(_)));
-    drop(client);
-    drop(socket);
-    server.shutdown().unwrap();
+    drop(c);
+    srv.shutdown().unwrap();
+    assert_eq!(fs.opens(2), 0);
 }
 
 #[test]
 fn locks_conflict_split_unlock_and_restart_reclaim_eligibility() {
-    use nfs_v4::{LockOwner4, LockType4, Locker4};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
     let fs = Arc::new(MemoryFs::new());
-    fs.create(1, "file", Kind::File, &SetAttributes::default(), None)
+    fs.create(1, "file", Kind::File, &Default::default(), None)
         .unwrap();
-    let server = Server::bind("127.0.0.1:0", fs.clone(), Config::new(&path))
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut a = Client::connect(server.local_addr());
-    let root = a.root();
-    let aid = a.identity(b"recovering-client");
+    let srv = start_srv(fs.clone(), Config::new(&path));
+    let mut a = Client::connect(srv.local_addr());
+    let (root, aid) = (a.root(), a.identity(b"recovering-client"));
     let (file, open) = open_existing(&mut a, &root, aid, "file", b"a-owner");
-    let written = a.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Write {
-            stateid: state_bytes(open),
-            offset: 0,
-            stable: 2,
-            data: b"survives".to_vec(),
-        },
-    ]);
-    assert_eq!(written.status, 0);
+    let wr = a.fh(&file, op_write(open, 0, 2, b"survives"));
+    assert_eq!(wr.status, 0);
     let ResOpData::WriteRes {
-        writeverf: old_verifier,
+        writeverf: old_verf,
         ..
-    } = written.results[1].data
+    } = wr.results[1].data
     else {
         panic!()
     };
 
-    // Locks conflict, replay, split on partial unlock, and block CLOSE while held.
-    let lockop = ArgOp::Lock {
-        locktype: LockType4::WriteLt,
-        reclaim: false,
-        offset: 0,
-        length: 100,
-        locker: Locker4::NewLockOwner {
-            open_seqid: 2,
-            open_stateid: open,
-            lock_seqid: 0,
-            lock_owner: LockOwner4 {
-                clientid: aid,
-                owner: b"lock-owner".to_vec(),
-            },
-        },
-    };
-    let locked = a.call(vec![ArgOp::Putfh(file.clone()), lockop.clone()]);
+    let lop = op_lock_new(aid, b"lock-owner", 2, open, 0, 100);
+    let locked = a.fh(&file, lop.clone());
     assert_eq!(locked.status, 0, "{locked:?}");
     let ResOpData::Stateid(lock) = locked.results[1].data else {
         panic!()
     };
-    let replay = a.call(vec![ArgOp::Putfh(file.clone()), lockop]);
-    assert_eq!(replay.status, 0);
-    assert!(matches!(replay.results[1].data, ResOpData::Stateid(id) if id == lock));
+    let rep = a.fh(&file, lop);
+    assert!(rep.status == 0 && matches!(rep.results[1].data, ResOpData::Stateid(id) if id == lock));
 
-    let mut b = Client::connect(server.local_addr());
+    let mut b = Client::connect(srv.local_addr());
     let bid = b.identity(b"b");
     assert_eq!(
-        b.call(vec![
-            ArgOp::Putfh(file.clone()),
-            ArgOp::Lockt {
-                locktype: LockType4::ReadLt,
-                offset: 20,
-                length: 10,
-                owner: LockOwner4 {
-                    clientid: bid,
-                    owner: b"b-lock".to_vec(),
-                },
-            },
-        ])
-        .status,
+        b.fh(&file, op_lockt(bid, b"b-lock", LockType4::ReadLt, 20, 10))
+            .status,
         wire::DENIED
     );
-    let unlocked = a.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Locku {
-            locktype: LockType4::WriteLt,
-            seqid: 1,
-            lock_stateid: lock,
-            offset: 25,
-            length: 50,
-        },
-    ]);
-    assert_eq!(unlocked.status, 0);
-    let ResOpData::Stateid(lock) = unlocked.results[1].data else {
+    let unl = a.fh(&file, op_locku(1, lock, 25, 50));
+    assert_eq!(unl.status, 0);
+    let ResOpData::Stateid(lock) = unl.results[1].data else {
         panic!()
     };
     assert_eq!(
-        b.call(vec![
-            ArgOp::Putfh(file.clone()),
-            ArgOp::Lockt {
-                locktype: LockType4::WriteLt,
-                offset: 30,
-                length: 10,
-                owner: LockOwner4 {
-                    clientid: bid,
-                    owner: b"b-lock".to_vec(),
-                },
-            },
-        ])
-        .status,
+        b.fh(&file, op_lockt(bid, b"b-lock", LockType4::WriteLt, 30, 10))
+            .status,
         0
     );
     assert_eq!(
-        b.call(vec![
-            ArgOp::Putfh(file.clone()),
-            ArgOp::Lockt {
-                locktype: LockType4::WriteLt,
-                offset: 80,
-                length: 10,
-                owner: LockOwner4 {
-                    clientid: bid,
-                    owner: b"b-lock".to_vec(),
-                },
-            },
-        ])
-        .status,
+        b.fh(&file, op_lockt(bid, b"b-lock", LockType4::WriteLt, 80, 10))
+            .status,
         wire::DENIED
     );
-    assert_eq!(
-        a.call(vec![
-            ArgOp::Putfh(file.clone()),
-            ArgOp::Close {
-                seqid: 3,
-                stateid: state_bytes(open)
-            }
-        ])
-        .status,
-        wire::LOCKS_HELD
-    );
-    assert_eq!(
-        a.call(vec![
-            ArgOp::Putfh(file.clone()),
-            ArgOp::Locku {
-                locktype: LockType4::WriteLt,
-                seqid: 2,
-                lock_stateid: lock,
-                offset: 0,
-                length: u64::MAX
-            }
-        ])
-        .status,
-        0
-    );
-    drop(a);
-    drop(b);
-    server.shutdown().unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 0);
+    assert_eq!(a.fh(&file, op_close(3, open)).status, wire::LOCKS_HELD);
+    assert_eq!(a.fh(&file, op_locku(2, lock, 0, u64::MAX)).status, 0);
+    drop((a, b));
+    srv.shutdown().unwrap();
+    assert_eq!(fs.opens(2), 0);
 
-    // Restart preserves filehandles, changes verifier, enforces GRACE, and allows only eligible reclaim.
-    let server = Server::bind("127.0.0.1:0", fs.clone(), Config::new(&path))
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(server.local_addr());
-    assert_eq!(client.root(), root);
-    let id = client.identity(b"recovering-client");
+    // Restart preserves filehandles, rotates verifier, enforces GRACE and reclaim eligibility.
+    let srv = start_srv(fs.clone(), Config::new(&path));
+    let mut c = Client::connect(srv.local_addr());
+    assert_eq!(c.root(), root);
+    let id = c.identity(b"recovering-client");
+    assert_eq!(c.fh(&file, op_read(open, 0, 8)).status, wire::STALE_STATEID);
+    let prev = OpenClaim4::Previous(OpenDelegationType4::None);
     assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file.clone()),
-                ArgOp::Read {
-                    stateid: state_bytes(open),
-                    offset: 0,
-                    count: 8,
-                },
-            ])
-            .status,
-        wire::STALE_STATEID
-    );
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(root),
-                ArgOp::Open {
-                    seqid: 0,
-                    share_access: 3,
-                    share_deny: 0,
-                    owner: OpenOwner4 {
-                        clientid: id,
-                        owner: b"recovered".to_vec(),
-                    },
-                    openhow: OpenFlag4::NoCreate,
-                    claim: OpenClaim4::Null("file".into()),
-                },
-            ])
-            .status,
+        c.fh(
+            &root,
+            open_op(
+                id,
+                b"recovered",
+                0,
+                OpenFlag4::NoCreate,
+                OpenClaim4::Null("file".into())
+            )
+        )
+        .status,
         wire::GRACE
     );
-    let reclaimed = client.call(vec![
+    let sid = opened(&c.fh(
+        &file,
+        open_op(id, b"recovered", 1, OpenFlag4::NoCreate, prev.clone()),
+    ));
+    let rd = c.call(vec![
         ArgOp::Putfh(file.clone()),
-        ArgOp::Open {
-            seqid: 1,
-            share_access: 3,
-            share_deny: 0,
-            owner: OpenOwner4 {
-                clientid: id,
-                owner: b"recovered".to_vec(),
-            },
-            openhow: OpenFlag4::NoCreate,
-            claim: OpenClaim4::Previous(nfs_v4::OpenDelegationType4::None),
-        },
-    ]);
-    let state = opened(&reclaimed);
-    let read = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Read {
-            stateid: state_bytes(state),
-            offset: 0,
-            count: 8,
-        },
+        op_read(sid, 0, 8),
         ArgOp::Commit {
             offset: 0,
             count: 0,
         },
     ]);
-    assert_eq!(read.status, 0);
-    assert!(matches!(&read.results[1].data, ResOpData::Read { data, .. } if data == b"survives"));
-    let ResOpData::CommitVerf(new_verifier) = read.results[2].data else {
-        panic!()
-    };
-    assert_ne!(old_verifier, new_verifier);
-    let stranger = client.identity(b"stranger");
+    assert!(
+        rd.status == 0
+            && matches!(&rd.results[1].data, ResOpData::Read { data, .. } if data == b"survives")
+    );
+    assert!(matches!(rd.results[2].data, ResOpData::CommitVerf(v) if v != old_verf));
+    let stranger = c.identity(b"stranger");
     assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file.clone()),
-                ArgOp::Open {
-                    seqid: 0,
-                    share_access: 3,
-                    share_deny: 0,
-                    owner: OpenOwner4 {
-                        clientid: stranger,
-                        owner: b"stranger-owner".to_vec(),
-                    },
-                    openhow: OpenFlag4::NoCreate,
-                    claim: OpenClaim4::Previous(nfs_v4::OpenDelegationType4::None),
-                },
-            ])
-            .status,
+        c.fh(
+            &file,
+            open_op(stranger, b"stranger-owner", 0, OpenFlag4::NoCreate, prev)
+        )
+        .status,
         wire::RECLAIM_BAD
     );
-    assert_eq!(fs.nodes.lock().unwrap()[&2].opens, 1);
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file),
-                ArgOp::Close {
-                    seqid: 2,
-                    stateid: state_bytes(state)
-                }
-            ])
-            .status,
-        0
-    );
-    drop(client);
-    server.shutdown().unwrap();
+    assert_eq!(fs.opens(2), 1);
+    assert_eq!(c.fh(&file, op_close(2, sid)).status, 0);
+    drop(c);
+    srv.shutdown().unwrap();
 }
 
 #[test]
 fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
-    use nfs_v4::{CreateType4, Fattr4};
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
     let inode = fs
-        .create(1, "file", Kind::File, &SetAttributes::default(), None)
+        .create(1, "file", Kind::File, &Default::default(), None)
         .unwrap();
     fs.write(inode, 0, b"abcdefghij").unwrap();
-    fs.create(1, "remove-me", Kind::File, &SetAttributes::default(), None)
+    fs.create(1, "remove-me", Kind::File, &Default::default(), None)
         .unwrap();
-    let server = Server::bind(
-        "127.0.0.1:0",
-        fs.clone(),
-        Config::new(dir.path().join("state")),
-    )
-    .unwrap()
-    .start()
-    .unwrap();
-    let mut client = Client::connect(server.local_addr());
-    let root = client.root();
-    let id = client.identity(b"attributes");
-    let open = client.call(vec![
-        ArgOp::Putfh(root.clone()),
-        ArgOp::Open {
-            seqid: 0,
-            share_access: 3,
-            share_deny: 2,
-            owner: OpenOwner4 {
-                clientid: id,
-                owner: b"exclusive".to_vec(),
-            },
-            openhow: OpenFlag4::NoCreate,
-            claim: OpenClaim4::Null("file".into()),
-        },
-        ArgOp::Getfh,
-    ]);
-    let open_id = opened(&open);
-    let ResOpData::Fh(file) = &open.results[2].data else {
-        panic!()
-    };
-    let file = file.clone();
-    let confirmed = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::OpenConfirm {
-            stateid: state_bytes(open_id),
-            seqid: 1,
-        },
-    ]);
-    let ResOpData::Stateid(state) = confirmed.results[1].data else {
-        panic!()
-    };
+    let srv = start_srv(fs.clone(), Config::new(dir.path().join("state")));
+    let mut c = Client::connect(srv.local_addr());
+    let (root, id) = (c.root(), c.identity(b"attributes"));
+    let (file, sid) = open_confirm(
+        &mut c,
+        &root,
+        id,
+        b"exclusive",
+        2,
+        OpenFlag4::NoCreate,
+        "file",
+    );
 
     // Denied share open with truncate attrs must not truncate existing file data.
-    let other = client.identity(b"b");
-    let mut truncate = Encoder::default();
-    truncate.bitmap(1 << 4);
-    let mut zero = Encoder::default();
+    let other = c.identity(b"b");
+    let (mut trunc, mut zero) = (Encoder::default(), Encoder::default());
+    trunc.bitmap(1 << 4);
     zero.u64(0);
-    truncate.opaque(&zero.bytes);
+    trunc.opaque(&zero.bytes);
+    let how = OpenFlag4::Create {
+        mode: CreateMode4::Unchecked,
+        attrs: trunc.bytes,
+    };
     assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(root.clone()),
-                ArgOp::Open {
-                    seqid: 0,
-                    share_access: 3,
-                    share_deny: 0,
-                    owner: OpenOwner4 {
-                        clientid: other,
-                        owner: b"writer".to_vec(),
-                    },
-                    openhow: OpenFlag4::Create {
-                        mode: CreateMode4::Unchecked,
-                        attrs: truncate.bytes,
-                    },
-                    claim: OpenClaim4::Null("file".into()),
-                },
-            ])
-            .status,
+        c.fh(
+            &root,
+            open_op(other, b"writer", 0, how, OpenClaim4::Null("file".into()))
+        )
+        .status,
         wire::SHARE_DENIED
     );
     assert_eq!(fs.nodes.lock().unwrap()[&inode].bytes, b"abcdefghij");
 
     // Duplicate REMOVE RPC replays exact cached response.
-    let mut body = Vec::new();
+    let mut rm_body = Vec::new();
     CompoundArgs {
         tag: String::new(),
         minorversion: 0,
@@ -538,28 +267,28 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
             },
         ],
     }
-    .pack(&mut body)
+    .pack(&mut rm_body)
     .unwrap();
-    let first = client.raw(&body, Some(700));
-    assert_eq!(client.raw(&body, Some(700)), first);
+    let first = c.raw(&rm_body, Some(700));
+    assert_eq!(c.raw(&rm_body, Some(700)), first);
     assert_eq!(CompoundRes::unpack(&mut &first[24..]).unwrap().0.status, 0);
 
-    // Directory, symlink, hardlink, setattr, sparse write, and unlink-while-open.
-    let created = client.call(vec![
+    // Dir, symlink, hardlink, setattr, sparse write, unlink-while-open, and attr/name errors.
+    let mk_dir = |name: &str| ArgOp::Create {
+        objtype: CreateType4::Dir,
+        objname: name.into(),
+        createattrs: Fattr4::default(),
+    };
+    let cr = c.call(vec![
         ArgOp::Putfh(root.clone()),
-        ArgOp::Create {
-            objtype: CreateType4::Dir,
-            objname: "directory".into(),
-            createattrs: Fattr4::default(),
-        },
+        mk_dir("directory"),
         ArgOp::Getfh,
     ]);
-    assert_eq!(created.status, 0);
-    let ResOpData::Fh(directory) = &created.results[2].data else {
+    let ResOpData::Fh(d) = &cr.results[2].data else {
         panic!()
     };
-    let symlink = client.call(vec![
-        ArgOp::Putfh(directory.clone()),
+    let sym = c.call(vec![
+        ArgOp::Putfh(d.clone()),
         ArgOp::Create {
             objtype: CreateType4::Lnk("../file".into()),
             objname: "link".into(),
@@ -567,225 +296,172 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
         },
         ArgOp::Readlink,
     ]);
-    assert_eq!(symlink.status, 0);
-    assert!(matches!(&symlink.results[2].data, ResOpData::Readlink(target) if target == "../file"));
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file.clone()),
-                ArgOp::Savefh,
-                ArgOp::Putfh(root.clone()),
-                ArgOp::Link {
-                    newname: "alias".into(),
-                },
-            ])
-            .status,
-        0
-    );
-    let mut values = Encoder::default();
-    values.u64(5);
-    values.u32(0o640);
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file.clone()),
-                ArgOp::Setattr {
-                    stateid: state,
-                    obj_attributes: Fattr4 {
-                        bitmap: AttrRequest {
-                            words: vec![1 << 4, 1 << (33 - 32)],
-                        },
-                        attrvals: values.bytes,
-                    },
-                },
-            ])
-            .status,
-        0
-    );
-    assert_eq!(fs.getattr(inode).unwrap().size, 5);
-    assert_eq!(fs.getattr(inode).unwrap().mode, 0o640);
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file.clone()),
-                ArgOp::Write {
-                    stateid: state_bytes(state),
-                    offset: 8,
-                    stable: 2,
-                    data: b"Z".to_vec()
-                }
-            ])
-            .status,
-        0
-    );
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(root.clone()),
-                ArgOp::Remove {
-                    target: "alias".into()
-                },
-                ArgOp::Remove {
-                    target: "file".into()
-                }
-            ])
-            .status,
-        0
-    );
-    let read = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Read {
-            stateid: state_bytes(state),
-            offset: 0,
-            count: 20,
-        },
-    ]);
-    assert_eq!(read.status, 0);
     assert!(
-        matches!(&read.results[1].data, ResOpData::Read { data, .. } if data == b"abcde\0\0\0Z")
+        sym.status == 0 && matches!(&sym.results[2].data, ResOpData::Readlink(t) if t == "../file")
     );
     assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file.clone()),
-                ArgOp::Close {
-                    seqid: 2,
-                    stateid: state_bytes(state)
-                }
-            ])
-            .status,
+        c.call(vec![
+            ArgOp::Putfh(file.clone()),
+            ArgOp::Savefh,
+            ArgOp::Putfh(root.clone()),
+            ArgOp::Link {
+                newname: "alias".into()
+            }
+        ])
+        .status,
         0
     );
+
+    let mut vals = Encoder::default();
+    vals.u64(5);
+    vals.u32(0o640);
+    let set = |stateid, words, attrvals| ArgOp::Setattr {
+        stateid,
+        obj_attributes: Fattr4 {
+            bitmap: AttrRequest { words },
+            attrvals,
+        },
+    };
+    assert_eq!(c.fh(&file, set(sid, vec![1 << 4, 2], vals.bytes)).status, 0);
+    let a = fs.getattr(inode).unwrap();
+    assert_eq!((a.size, a.mode), (5, 0o640));
+    assert_eq!(c.fh(&file, op_write(sid, 8, 2, b"Z")).status, 0);
     assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file),
-                ArgOp::Getattr(AttrRequest::empty())
-            ])
-            .status,
+        c.call(vec![
+            ArgOp::Putfh(root.clone()),
+            ArgOp::Remove {
+                target: "alias".into()
+            },
+            ArgOp::Remove {
+                target: "file".into()
+            },
+        ])
+        .status,
+        0
+    );
+    let rd = c.fh(&file, op_read(sid, 0, 20));
+    assert!(
+        rd.status == 0
+            && matches!(&rd.results[1].data, ResOpData::Read { data, .. } if data == b"abcde\0\0\0Z")
+    );
+    assert_eq!(c.fh(&file, op_close(2, sid)).status, 0);
+    assert_eq!(
+        c.fh(&file, ArgOp::Getattr(AttrRequest::empty())).status,
         wire::STALE
     );
     assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(root.clone()),
-                ArgOp::Setattr {
-                    stateid: Stateid4::ANONYMOUS,
-                    obj_attributes: Fattr4 {
-                        bitmap: AttrRequest {
-                            words: vec![1 << 12],
-                        },
-                        attrvals: vec![],
-                    },
-                },
-            ])
+        c.fh(&root, set(Stateid4::ANONYMOUS, vec![1 << 12], vec![]))
             .status,
         wire::ATTRNOTSUPP
     );
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(root),
-                ArgOp::Create {
-                    objtype: CreateType4::Dir,
-                    objname: "../escape".into(),
-                    createattrs: Fattr4::default(),
-                },
-            ])
-            .status,
-        wire::BADNAME
-    );
-    drop(client);
-    server.shutdown().unwrap();
+    assert_eq!(c.fh(&root, mk_dir("../escape")).status, wire::BADNAME);
+    drop(c);
+    srv.shutdown().unwrap();
 }
 
 #[test]
-fn auth_export_readonly_and_client_limits_are_enforced() {
+fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
     let inode = fs
-        .create(1, "private", Kind::File, &SetAttributes::default(), None)
+        .create(1, "private", Kind::File, &Default::default(), None)
         .unwrap();
     fs.write(inode, 0, b"secret").unwrap();
-    let mut config = Config::new(dir.path().join("state"));
-    config.max_clients = 1;
-    let server = Server::bind("127.0.0.1:0", fs.clone(), config)
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(server.local_addr());
-    let root = client.root();
-    client.identity(b"one-client");
-    let full = client.call(vec![ArgOp::Setclientid {
+    let mut cfg = Config::new(dir.path().join("state"));
+    cfg.max_clients = 1;
+    let srv = start_srv(fs.clone(), cfg);
+    let mut c = Client::connect(srv.local_addr());
+
+    // Minor version mismatch + huge fragment rejection.
+    let mut mv = Vec::new();
+    CompoundArgs {
+        tag: String::new(),
+        minorversion: 1,
+        ops: vec![ArgOp::Putrootfh],
+    }
+    .pack(&mut mv)
+    .unwrap();
+    let rep = c.raw(&mv, None);
+    assert_eq!(
+        CompoundRes::unpack(&mut &rep[24..]).unwrap().0.status,
+        wire::MINOR_VERS_MISMATCH
+    );
+    let mut sock = TcpStream::connect(srv.local_addr()).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    sock.write_all(&0xffffffffu32.to_be_bytes()).unwrap();
+    assert!(matches!(sock.read(&mut [0; 1]), Ok(0) | Err(_)));
+    drop(sock);
+
+    // Client limit, root squash ACCESS, and forged BADHANDLE.
+    let root = c.root();
+    c.identity(b"one-client");
+    let extra = ArgOp::Setclientid {
         client_verifier: [1; 8],
         client_id: b"second-client".to_vec(),
         cb_program: 0,
         cb_netid: String::new(),
         cb_addr: String::new(),
         callback_ident: 0,
-    }]);
-    assert_eq!(full.status, wire::RESOURCE);
-    let found = client.call(vec![
+    };
+    assert_eq!(c.call(vec![extra]).status, wire::RESOURCE);
+    let found = c.call(vec![
         ArgOp::Putfh(root),
         ArgOp::Lookup("private".into()),
         ArgOp::Getfh,
     ]);
-    let ResOpData::Fh(private) = &found.results[2].data else {
+    let ResOpData::Fh(mut priv_fh) = found.results[2].data.clone() else {
         panic!()
     };
-    let private = private.clone();
-    client.uid = 0;
-    let denied = client.call(vec![
-        ArgOp::Putfh(private.clone()),
-        ArgOp::Read {
-            stateid: [0; 16],
-            offset: 0,
-            count: 6,
-        },
-    ]);
-    assert_eq!(denied.status, wire::ACCESS);
-    let mut forged = private;
-    *forged.last_mut().unwrap() ^= 1;
+    c.uid = 0;
     assert_eq!(
-        client.call(vec![ArgOp::Putfh(forged)]).status,
-        wire::BADHANDLE
+        c.fh(
+            &priv_fh,
+            ArgOp::Read {
+                stateid: [0; 16],
+                offset: 0,
+                count: 6
+            }
+        )
+        .status,
+        wire::ACCESS
     );
-    drop(client);
-    server.shutdown().unwrap();
-    let mut config = Config::new(dir.path().join("readonly"));
-    config.read_only = true;
-    let server = Server::bind("127.0.0.1:0", fs.clone(), config)
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(server.local_addr());
-    let root = client.root();
-    let denied = client.call(vec![
-        ArgOp::Putfh(root),
-        ArgOp::Lookup("private".into()),
-        ArgOp::Write {
-            stateid: [0; 16],
-            offset: 0,
-            stable: 2,
-            data: b"alter".to_vec(),
-        },
-    ]);
-    assert_eq!(denied.status, wire::ROFS);
+    *priv_fh.last_mut().unwrap() ^= 1;
+    assert_eq!(c.call(vec![ArgOp::Putfh(priv_fh)]).status, wire::BADHANDLE);
+    drop(c);
+    srv.shutdown().unwrap();
+
+    // Read-only export rejects WRITE with ROFS.
+    let mut ro = Config::new(dir.path().join("readonly"));
+    ro.read_only = true;
+    let srv = start_srv(fs.clone(), ro);
+    let mut c = Client::connect(srv.local_addr());
+    let root = c.root();
+    let wr = ArgOp::Write {
+        stateid: [0; 16],
+        offset: 0,
+        stable: 2,
+        data: b"alter".to_vec(),
+    };
+    assert_eq!(
+        c.call(vec![
+            ArgOp::Putfh(root),
+            ArgOp::Lookup("private".into()),
+            wr
+        ])
+        .status,
+        wire::ROFS
+    );
     assert_eq!(fs.nodes.lock().unwrap()[&inode].bytes, b"secret");
-    drop(client);
-    server.shutdown().unwrap();
-    let mut config = Config::new(dir.path().join("restricted"));
-    config.allowed_peers = vec!["192.0.2.123".parse().unwrap()];
-    let server = Server::bind("127.0.0.1:0", fs, config)
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut socket = TcpStream::connect(server.local_addr()).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut byte = [0; 1];
-    assert!(matches!(socket.read(&mut byte), Ok(0) | Err(_)));
-    drop(socket);
-    server.shutdown().unwrap();
+    drop(c);
+    srv.shutdown().unwrap();
+
+    // Denied peer CIDR closes socket immediately.
+    let mut rest = Config::new(dir.path().join("restricted"));
+    rest.allowed_peers = vec!["192.0.2.123".parse().unwrap()];
+    let srv = start_srv(fs, rest);
+    let mut sock = TcpStream::connect(srv.local_addr()).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert!(matches!(sock.read(&mut [0; 1]), Ok(0) | Err(_)));
+    drop(sock);
+    srv.shutdown().unwrap();
 }

@@ -27,34 +27,35 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 mod tests {
     use super::*;
     use model::{DatasetId, OperationId};
+    use std::{sync::mpsc, thread, time::Duration};
 
     #[derive(Default)]
     struct Encoder {
-        gate: Option<(std::sync::mpsc::Sender<()>, Arc<std::sync::Barrier>)>,
+        gate: Option<(mpsc::Sender<()>, Arc<std::sync::Barrier>)>,
     }
     struct Plan(DatasetId, Vec<model::ChunkId>);
     const PUBLISHER: kv::TableDefinition<u64, u64> = kv::TableDefinition::new("pair-publisher");
     impl AtomicBlockWriter for Encoder {
         fn prepare_encode(
             &self,
-            dataset: DatasetId,
-            blocks: &[&[u8]],
+            d: DatasetId,
+            b: &[&[u8]],
         ) -> Result<Option<Box<dyn AtomicBlockPlan>>> {
-            self.encode(dataset, blocks).map(Some)
+            self.encode(d, b).map(Some)
         }
         fn max_batch_blocks(&self) -> usize {
             4
         }
-        fn encode(&self, dataset: DatasetId, blocks: &[&[u8]]) -> Result<Box<dyn AtomicBlockPlan>> {
-            if let Some((send, gate)) = &self.gate {
-                send.send(()).unwrap();
+        fn encode(&self, d: DatasetId, blocks: &[&[u8]]) -> Result<Box<dyn AtomicBlockPlan>> {
+            if let Some((tx, gate)) = &self.gate {
+                tx.send(()).unwrap();
                 gate.wait();
             }
             Ok(Box::new(Plan(
-                dataset,
+                d,
                 blocks
                     .iter()
-                    .map(|bytes| model::ChunkId::from_bytes(bytes))
+                    .map(|b| model::ChunkId::from_bytes(b))
                     .collect(),
             )))
         }
@@ -77,10 +78,10 @@ mod tests {
                 .1
                 .iter()
                 .enumerate()
-                .map(|(index, hash)| PreparedReceipt {
+                .map(|(i, &content_hash)| PreparedReceipt {
                     dataset_id: self.0,
-                    operation_id: OperationId(index as u128 + 1),
-                    content_hash: *hash,
+                    operation_id: OperationId(i as u128 + 1),
+                    content_hash,
                     logical_bytes: BLOCK_BYTES as u64,
                 })
                 .collect())
@@ -88,76 +89,75 @@ mod tests {
     }
 
     type Files = FileSystem<metadata::MetadataStore, crate::tests::blob::TestBlob>;
-    fn fixture(root: &std::path::Path, encoder: Encoder) -> (Files, Arc<volume::Store>) {
-        let store = Arc::new(
-            volume::Store::new(
-                volume::device::Group::create_image(root.join("pair.img"), 64 << 20).unwrap(),
-                volume::Limits::default(),
+    fn fixture(root: &std::path::Path) -> (Files, Arc<volume::Store>) {
+        let grp = volume::device::Group::create_image(root.join("pair.img"), 64 << 20).unwrap();
+        let store = Arc::new(volume::Store::new(grp, volume::Limits::default()).unwrap());
+        let meta = Arc::new(
+            metadata::MetadataStore::initialize(
+                kv::Database::raw(store.clone(), b"metadata").unwrap(),
             )
             .unwrap(),
         );
+        let blob = Arc::new(crate::tests::blob::TestBlob::new(root));
         let files = FileSystem::initialize(
             kv::Database::raw(store.clone(), b"pair-overflow").unwrap(),
             DatasetId(3),
-            Arc::new(
-                metadata::MetadataStore::initialize(
-                    kv::Database::raw(store.clone(), b"metadata").unwrap(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(crate::tests::blob::TestBlob::new(store.clone())),
+            meta,
+            blob,
         )
         .unwrap()
-        .with_atomic_writer(Arc::new(encoder))
+        .with_atomic_writer(Arc::new(Encoder::default()))
         .unwrap();
         (files, store)
     }
+
     #[test]
     fn atomic_batch_and_prepared_publish_enforce_overflow_concurrency_auth_and_stale_rechecks() {
         let dir = tempfile::tempdir().unwrap();
-        let (files, store) = fixture(dir.path(), Encoder::default());
+        let (files, store) = fixture(dir.path());
         let data = vec![5; BLOCK_BYTES];
+        let mk = |f: &Files, n, k| f.create_node(1, n, k, &Default::default(), None).unwrap();
 
-        // 1. Change counter overflow aborts both 2-block and 4-block publisher mutations cleanly.
-        let overflow_inode = files
-            .create_node(1, "pair", Kind::File, &SetAttributes::default(), None)
-            .unwrap();
+        // 1. Change counter overflow aborts 2-block and 4-block publisher mutations cleanly.
+        let ov = mk(&files, "pair", Kind::File);
         for count in [2, 4] {
             let change = u64::MAX - count as u64 + 1;
-            let mut node = files.raw_node(overflow_inode).unwrap();
+            let mut node = files.raw_node(ov).unwrap();
             node.attrs.change = change;
             let tx = files.database.begin_write().unwrap();
             tx.open_table(NODES)
                 .unwrap()
-                .insert(overflow_inode, encode_node(&node).as_slice())
+                .insert(ov, encode_node(&node).as_slice())
                 .unwrap();
             tx.commit().unwrap();
             let before = store.generation().unwrap();
-            let buffers: Vec<_> = (0..count).map(|i| vec![i as u8; BLOCK_BYTES]).collect();
-            let writes: Vec<_> = buffers
+            let bufs: Vec<_> = (0..count).map(|i| vec![i as u8; BLOCK_BYTES]).collect();
+            let ws: Vec<_> = bufs
                 .iter()
                 .enumerate()
                 .map(|(i, b)| ((i * BLOCK_BYTES) as u64, b.as_slice()))
                 .collect();
-            assert!(matches!(
-                files.write_batch(overflow_inode, &writes),
-                Err(Error::Resource)
-            ));
-            assert_eq!(store.generation().unwrap(), before);
-            assert_eq!(files.getattr(overflow_inode).unwrap().change, change);
-            assert_eq!(files.getattr(overflow_inode).unwrap().size, 0);
-            let read = files.database.begin_read().unwrap();
-            assert_eq!(read.open_table(BLOCKS).unwrap().len().unwrap(), 0);
-            assert!(read.open_table(PUBLISHER).is_err());
-            assert_eq!(store.activity().transactions, 0);
+            assert!(matches!(files.write_batch(ov, &ws), Err(Error::Resource)));
+            let r = files.database.begin_read().unwrap();
+            let a = files.getattr(ov).unwrap();
+            let blks = r.open_table(BLOCKS).unwrap().len().unwrap();
+            assert_eq!(
+                (
+                    store.generation().unwrap(),
+                    a.change,
+                    a.size,
+                    blks,
+                    store.activity().transactions
+                ),
+                (before, change, 0, 0, 0)
+            );
+            assert!(r.open_table(PUBLISHER).is_err());
         }
 
         // 2. Prepared batches recheck export identity, generation, and private stages before publish.
         let writes = [(0, data.as_slice()), (BLOCK_BYTES as u64, data.as_slice())];
-        let export_inode = files
-            .create_node(1, "export-binding", Kind::File, &Default::default(), None)
-            .unwrap();
-        let prepared = files.prepare_batch(export_inode, &writes).unwrap().unwrap();
+        let exp_i = mk(&files, "export-binding", Kind::File);
+        let prepared = files.prepare_batch(exp_i, &writes).unwrap().unwrap();
         let other = Files::initialize(
             kv::Database::raw(store.clone(), b"other-export").unwrap(),
             files.dataset,
@@ -166,160 +166,138 @@ mod tests {
         )
         .unwrap();
         assert_ne!(other.export_id().unwrap(), files.export_id().unwrap());
-        let root = store.generation().unwrap();
+        let g = store.generation().unwrap();
         assert!(matches!(
             other.publish_prepared(prepared),
             Err(Error::Invalid)
         ));
-        assert_eq!(store.generation().unwrap(), root);
+        assert_eq!(store.generation().unwrap(), g);
+
         for private_stage in [false, true] {
-            let inode = files
-                .create_node(
-                    1,
-                    if private_stage {
-                        "private"
-                    } else {
-                        "generation"
-                    },
-                    Kind::File,
-                    &Default::default(),
-                    None,
-                )
-                .unwrap();
-            let prepared = files.prepare_batch(inode, &writes).unwrap().unwrap();
+            let i = mk(
+                &files,
+                if private_stage {
+                    "private"
+                } else {
+                    "generation"
+                },
+                Kind::File,
+            );
+            let p = files.prepare_batch(i, &writes).unwrap().unwrap();
             let tx = files.database.begin_write().unwrap();
             if private_stage {
                 tx.open_table(STAGES)
                     .unwrap()
-                    .insert(inode, &[1u8][..])
+                    .insert(i, &[1u8][..])
                     .unwrap();
             } else {
-                let mut node = node_in(&tx, inode).unwrap();
-                node.attrs.generation += 1;
+                let mut n = node_in(&tx, i).unwrap();
+                n.attrs.generation += 1;
                 tx.open_table(NODES)
                     .unwrap()
-                    .insert(inode, encode_node(&node).as_slice())
+                    .insert(i, encode_node(&n).as_slice())
                     .unwrap();
             }
             tx.commit().unwrap();
-            let root = store.generation().unwrap();
-            assert!(matches!(
-                files.publish_prepared(prepared),
-                Err(Error::Stale)
-            ));
-            assert_eq!(store.generation().unwrap(), root);
-            let read = files.database.begin_read().unwrap();
-            assert!(read.open_table(PUBLISHER).is_err());
-            assert_eq!(read.open_table(BLOCKS).unwrap().len().unwrap(), 0);
+            let g = store.generation().unwrap();
+            assert!(matches!(files.publish_prepared(p), Err(Error::Stale)));
+            let r = files.database.begin_read().unwrap();
+            assert!(
+                store.generation().unwrap() == g
+                    && r.open_table(PUBLISHER).is_err()
+                    && r.open_table(BLOCKS).unwrap().len().unwrap() == 0
+            );
         }
 
         // 3. Preparation allows concurrent chmod and checks authorization before publisher mutates.
-        let prep_inode = files
-            .create_node(1, "prepare", Kind::File, &SetAttributes::default(), None)
-            .unwrap();
+        let prep_i = mk(&files, "prepare", Kind::File);
         files
             .setattr(
-                prep_inode,
+                prep_i,
                 &SetAttributes {
                     size: Some((6 * BLOCK_BYTES) as u64),
                     ..Default::default()
                 },
             )
             .unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
+        let (send, recv) = mpsc::channel();
         let gate = Arc::new(std::sync::Barrier::new(2));
-        let gated_files = Arc::new(
+        let gated = Arc::new(
             files
                 .with_atomic_writer(Arc::new(Encoder {
                     gate: Some((send, gate.clone())),
                 }))
                 .unwrap(),
         );
-        let preparing = {
-            let files = gated_files.clone();
-            std::thread::spawn(move || {
-                let block = vec![3; BLOCK_BYTES];
-                files.prepare_batch(prep_inode, &[(0, &block), (BLOCK_BYTES as u64, &block)])
-            })
-        };
-        receive
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap();
-        let (changed, done) = std::sync::mpsc::channel();
-        let changing = {
-            let files = gated_files.clone();
-            std::thread::spawn(move || {
-                changed
-                    .send(files.setattr(
-                        prep_inode,
-                        &SetAttributes {
-                            mode: Some(0),
-                            size: Some(0),
-                            ..Default::default()
-                        },
-                    ))
-                    .unwrap()
-            })
-        };
-        let result = done.recv_timeout(std::time::Duration::from_secs(2));
+        let f1 = gated.clone();
+        let preparing = thread::spawn(move || {
+            let b = vec![3; BLOCK_BYTES];
+            f1.prepare_batch(prep_i, &[(0, &b), (BLOCK_BYTES as u64, &b)])
+        });
+        recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (ch_tx, ch_rx) = mpsc::channel();
+        let f2 = gated.clone();
+        let changing = thread::spawn(move || {
+            ch_tx
+                .send(f2.setattr(
+                    prep_i,
+                    &SetAttributes {
+                        mode: Some(0),
+                        size: Some(0),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap()
+        });
+        let ch_res = ch_rx.recv_timeout(Duration::from_secs(2));
         gate.wait();
         changing.join().unwrap();
-        result.unwrap().unwrap();
+        ch_res.unwrap().unwrap();
         let prepared = preparing.join().unwrap().unwrap().unwrap();
-        let before = store.generation().unwrap();
+        let g = store.generation().unwrap();
         assert!(matches!(
-            gated_files.publish_prepared_checked(prepared, |attrs| if attrs.mode & 0o200 == 0 {
+            gated.publish_prepared_checked(prepared, |a| if a.mode & 0o200 == 0 {
                 Err(Error::Permission)
             } else {
                 Ok(())
             }),
             Err(Error::Permission)
         ));
-        assert_eq!(store.generation().unwrap(), before);
-        assert_eq!(gated_files.getattr(prep_inode).unwrap().size, 0);
-        let read = gated_files.database.begin_read().unwrap();
-        assert_eq!(read.open_table(BLOCKS).unwrap().len().unwrap(), 0);
+        let r = gated.database.begin_read().unwrap();
+        assert!(store.generation().unwrap() == g && gated.getattr(prep_i).unwrap().size == 0);
         assert!(
-            read.open_table(PUBLISHER).is_err(),
-            "authorize before publisher mutates anything"
+            r.open_table(BLOCKS).unwrap().len().unwrap() == 0 && r.open_table(PUBLISHER).is_err()
         );
 
         // 4. write_batch reloads node after concurrent namespace rename during encoding.
-        let parent = gated_files
-            .create_node(
-                1,
-                "directory",
-                Kind::Directory,
-                &SetAttributes::default(),
-                None,
+        let (parent, moved) = (
+            mk(&gated, "directory", Kind::Directory),
+            mk(&gated, "before", Kind::File),
+        );
+        let f3 = gated.clone();
+        let worker = thread::spawn(move || {
+            let b = vec![9; BLOCK_BYTES];
+            f3.write_batch(
+                moved,
+                &[
+                    (0, &b),
+                    (BLOCK_BYTES as u64, &b),
+                    ((2 * BLOCK_BYTES) as u64, &b),
+                    ((3 * BLOCK_BYTES) as u64, &b),
+                ],
             )
-            .unwrap();
-        let moved_inode = gated_files
-            .create_node(1, "before", Kind::File, &SetAttributes::default(), None)
-            .unwrap();
-        let worker = {
-            let files = gated_files.clone();
-            std::thread::spawn(move || {
-                let block = vec![9; BLOCK_BYTES];
-                files.write_batch(
-                    moved_inode,
-                    &[
-                        (0, &block),
-                        (BLOCK_BYTES as u64, &block),
-                        ((2 * BLOCK_BYTES) as u64, &block),
-                        ((3 * BLOCK_BYTES) as u64, &block),
-                    ],
-                )
-            })
-        };
-        receive
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap();
-        let renamed = gated_files.rename(1, "before", parent, "after");
+        });
+        recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        let renamed = gated.rename(1, "before", parent, "after");
         gate.wait();
         renamed.unwrap();
         assert_eq!(worker.join().unwrap().unwrap(), Some(vec![BLOCK_BYTES; 4]));
-        assert_eq!(gated_files.raw_node(moved_inode).unwrap().parent, parent);
-        assert_eq!(gated_files.lookup(parent, "after").unwrap(), moved_inode);
+        assert_eq!(
+            (
+                gated.raw_node(moved).unwrap().parent,
+                gated.lookup(parent, "after").unwrap()
+            ),
+            (parent, moved)
+        );
     }
 }
