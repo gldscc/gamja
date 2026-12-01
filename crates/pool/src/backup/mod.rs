@@ -4,6 +4,7 @@
 mod schedule;
 mod verify;
 pub mod worm;
+mod worm_codec;
 pub mod worm_roots;
 
 #[cfg(test)]

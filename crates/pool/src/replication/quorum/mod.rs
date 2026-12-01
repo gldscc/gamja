@@ -5,7 +5,9 @@
 //! lagging peers on `LogGap` from [`super::CatchupLog`], and provides quorum `read_fence`.
 
 mod coordinator;
+mod dispatch;
 mod state;
+mod step_down;
 mod worker;
 
 pub use coordinator::QuorumCoordinator;

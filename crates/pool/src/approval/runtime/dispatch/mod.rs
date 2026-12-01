@@ -172,12 +172,12 @@ impl Runtime {
                 if uncertain {
                     self.reject_fenced();
                 } else {
-                    self.maybe_notify_checkpoint();
+                    self.notify_checkpoint_if_needed();
                 }
                 return Ok(settled);
             }
             Ok(Ok(None)) => {
-                self.maybe_notify_checkpoint();
+                self.notify_checkpoint_if_needed();
                 return Ok(0);
             }
             Ok(Err(error)) => error,

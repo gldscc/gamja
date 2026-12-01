@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+use super::checkpoint::CheckpointInFlight;
 use super::*;
 use crate::block::approval as block_approval;
 use crate::replication::{
@@ -8,6 +9,7 @@ use crate::replication::{
 use crate::test_support::{
     DispatchWorkers, create_file_inode, create_image, grp_id, rep_id, setup_block_vol,
 };
+use bytes::Bytes;
 use contracts::{
     admission::Credits,
     block::{Access, Attachment, BlockOwner, SECTOR_BYTES},
@@ -17,6 +19,7 @@ use contracts::{
 use filesystem::BLOCK_BYTES;
 use model::io::Class;
 use std::{thread, time::Instant};
+use tokio::sync::oneshot;
 
 fn open_rt(
     dir: &std::path::Path,

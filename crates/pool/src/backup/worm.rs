@@ -2,26 +2,29 @@
 //! Fail-closed immutable WORM COW Snapshots and checksum-verified restoration.
 
 use super::{
-    BlockExtent, RestoredObject, validate_snapshot_id,
+    RestoredObject,
+    worm_codec::{
+        WORM_BLOCK_BYTES, WormObjectEntry, WormSnapshotHeader, append_manifest_and_pin_writes,
+        build_and_validate_lock_record, encode_worm_objects, sort_and_validate_objects,
+        verify_and_assemble_object,
+    },
     worm_roots::{
-        encode_receipt, list_worm_locks_from_snapshot, worm_blk_key, worm_blk_prefix,
-        worm_lock_key, worm_obj_key, worm_obj_prefix, worm_pin_key, worm_rcpt_key,
-        worm_rcpt_prefix, worm_snap_key,
+        encode_receipt, list_worm_locks_from_snapshot, worm_blk_prefix, worm_lock_key,
+        worm_obj_key, worm_obj_prefix, worm_pin_key, worm_rcpt_key, worm_rcpt_prefix,
+        worm_snap_key,
     },
 };
 use crate::roots::RootReason;
 use contracts::{ObjectService, security_shield::WormLockRecord};
 use model::{DatasetId, Error, MutexExt, ObjectCondition, PreparedReceipt, Result};
-use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::Cursor,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use volume::{Snapshot, Store};
 
-const WORM_BLOCK_BYTES: usize = 32 * 1024;
 const WRITE_WAIT: Duration = Duration::from_secs(2);
 const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 
@@ -50,26 +53,6 @@ pub struct RestoredWormSnapshot {
     pub verified_objects: usize,
     pub verified_bytes: u64,
     pub manifest_blake3_hex: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct WormSnapshotHeader {
-    version: u32,
-    lock_id: String,
-    snapshot_id: String,
-    object_count: u64,
-    total_bytes: u64,
-    manifest_blake3_hex: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct WormObjectEntry {
-    dataset_id: u64,
-    key: String,
-    generation: u64,
-    total_bytes: u64,
-    content_blake3_hex: String,
-    extents: Vec<BlockExtent>,
 }
 
 /// Persistent fail-closed WORM lock manager backed by `volume::Store`.
@@ -105,28 +88,7 @@ impl WormLockStore {
 
     /// Seal an immutable WORM snapshot lock over `req.base_generation` and optional payloads/receipts.
     pub fn seal_worm_snapshot(&self, req: &SealWormSnapshotReq) -> Result<WormLockRecord> {
-        if req.retain_secs == 0 {
-            return Err(Error::InvalidArgument("worm retain_secs must be >= 1"));
-        }
-        validate_snapshot_id(&req.snapshot_id)?;
-        let retain_until_ms = req
-            .sealed_at_ms
-            .checked_add(req.retain_secs.saturating_mul(1000))
-            .ok_or(Error::InvalidArgument("worm retain_until_ms overflow"))?;
-        let record = WormLockRecord {
-            lock_id: req.lock_id.clone(),
-            scope: req.scope.clone(),
-            snapshot_id: req.snapshot_id.clone(),
-            branch_id: req.branch_id.clone(),
-            base_generation: req.base_generation,
-            retain_until_ms,
-            sealed_at_ms: req.sealed_at_ms,
-            reason: req.reason.clone(),
-            principal_id: req.principal_id.clone(),
-            sealed_by: req.sealed_by.clone(),
-        };
-        record.validate()?;
-
+        let record = build_and_validate_lock_record(req)?;
         let lock_key = worm_lock_key(&record.lock_id);
         if self.store.get(&lock_key)?.is_some() {
             return Err(Error::Conflict(format!(
@@ -135,66 +97,42 @@ impl WormLockStore {
             )));
         }
 
-        let mut sorted_objects: Vec<&super::BackupObjectInput> = req.objects.iter().collect();
-        sorted_objects.sort_by(|a, b| {
-            a.dataset_id
-                .cmp(&b.dataset_id)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        for pair in sorted_objects.windows(2) {
-            if pair[0].dataset_id == pair[1].dataset_id && pair[0].key == pair[1].key {
-                return Err(Error::InvalidArgument(
-                    "duplicate (dataset_id, key) in WORM snapshot input",
-                ));
-            }
-        }
-
+        let sorted_objects = sort_and_validate_objects(&req.objects)?;
         let mut kv_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut seen_blocks: BTreeSet<String> = BTreeSet::new();
-        let mut obj_entries = Vec::with_capacity(sorted_objects.len());
-        let mut total_bytes = 0u64;
-        let mut manifest_hasher = blake3::Hasher::new();
+        let (object_count, total_bytes, manifest_blake3_hex) =
+            encode_worm_objects(&record.lock_id, &sorted_objects, &mut kv_writes)?;
 
-        for (idx, obj) in sorted_objects.iter().enumerate() {
-            let content_hash = blake3::hash(&obj.payload).to_hex().to_string();
-            let mut extents = Vec::new();
-            let mut offset = 0u64;
-            for block in obj.payload.chunks(WORM_BLOCK_BYTES) {
-                let hash = blake3::hash(block);
-                let hex = hash.to_hex().to_string();
-                let len = block.len() as u32;
-                extents.push(BlockExtent {
-                    offset,
-                    len,
-                    blake3_hex: hex.clone(),
-                });
-                offset += u64::from(len);
-                if seen_blocks.insert(hex.clone()) {
-                    kv_writes.push((worm_blk_key(&record.lock_id, &hex), block.to_vec()));
-                }
-            }
-            let entry = WormObjectEntry {
-                dataset_id: obj.dataset_id,
-                key: obj.key.clone(),
-                generation: obj.generation,
-                total_bytes: obj.payload.len() as u64,
-                content_blake3_hex: content_hash,
-                extents,
-            };
-            let encoded_entry =
-                serde_json::to_vec(&entry).map_err(|e| Error::Backend(Box::new(e)))?;
-            manifest_hasher.update(&(idx as u64).to_be_bytes());
-            manifest_hasher.update(&encoded_entry);
-            kv_writes.push((worm_obj_key(&record.lock_id, idx as u64), encoded_entry));
-            total_bytes = total_bytes.saturating_add(entry.total_bytes);
-            obj_entries.push(entry);
+        let receipts = self.collect_worm_receipts(req, record.base_generation)?;
+        for rcpt in &receipts {
+            kv_writes.push((
+                worm_rcpt_key(&record.lock_id, rcpt),
+                encode_receipt(rcpt).to_vec(),
+            ));
         }
 
+        append_manifest_and_pin_writes(
+            &record,
+            object_count,
+            total_bytes,
+            manifest_blake3_hex,
+            &mut kv_writes,
+        )?;
+
+        self.write_kv_batches(&kv_writes)?;
+        self.commit_worm_lock_record(&lock_key, &record)?;
+        Ok(record)
+    }
+
+    fn collect_worm_receipts(
+        &self,
+        req: &SealWormSnapshotReq,
+        base_generation: u64,
+    ) -> Result<Vec<PreparedReceipt>> {
         let mut receipts = req.pinned_receipts.clone();
         let baseline = self
             .pinned_snapshots
             .lock_or_recover()
-            .remove(&record.base_generation);
+            .remove(&base_generation);
         if receipts.is_empty()
             && let Some(snap) = baseline
         {
@@ -205,47 +143,20 @@ impl WormLockStore {
                 Ok(())
             })?;
         }
-        for rcpt in &receipts {
-            kv_writes.push((
-                worm_rcpt_key(&record.lock_id, rcpt),
-                encode_receipt(rcpt).to_vec(),
-            ));
-        }
+        Ok(receipts)
+    }
 
-        let header = WormSnapshotHeader {
-            version: 1,
-            lock_id: record.lock_id.clone(),
-            snapshot_id: record.snapshot_id.clone(),
-            object_count: obj_entries.len() as u64,
-            total_bytes,
-            manifest_blake3_hex: manifest_hasher.finalize().to_hex().to_string(),
-        };
-        let encoded_header =
-            serde_json::to_vec(&header).map_err(|e| Error::Backend(Box::new(e)))?;
-        kv_writes.push((worm_snap_key(&record.lock_id), encoded_header));
-
-        let mut pin_payload = [0u8; 16];
-        pin_payload[..8].copy_from_slice(&record.sealed_at_ms.to_be_bytes());
-        pin_payload[8..].copy_from_slice(&record.retain_until_ms.to_be_bytes());
-        kv_writes.push((
-            worm_pin_key(record.base_generation, &record.lock_id),
-            pin_payload.to_vec(),
-        ));
-
-        self.write_kv_batches(&kv_writes)?;
-
-        let encoded_lock = serde_json::to_vec(&record).map_err(|e| Error::Backend(Box::new(e)))?;
+    fn commit_worm_lock_record(&self, lock_key: &[u8], record: &WormLockRecord) -> Result<()> {
+        let encoded_lock = serde_json::to_vec(record).map_err(|e| Error::Backend(Box::new(e)))?;
         self.store.transaction_wait(WRITE_WAIT, |tx| {
-            if tx.get(&lock_key)?.is_some() {
+            if tx.get(lock_key)?.is_some() {
                 return Err(Error::Conflict(format!(
                     "WORM lock '{}' already exists and is immutable",
                     record.lock_id
                 )));
             }
-            tx.put(&lock_key, &encoded_lock)
-        })?;
-
-        Ok(record)
+            tx.put(lock_key, &encoded_lock)
+        })
     }
 
     /// Fetch a persisted [`WormLockRecord`] by `lock_id`.
@@ -457,58 +368,4 @@ impl WormLockStore {
         }
         Ok(())
     }
-}
-
-fn verify_and_assemble_object(
-    snap: &Snapshot,
-    lock_id: &str,
-    entry: &WormObjectEntry,
-) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(entry.total_bytes as usize);
-    let mut expected_offset = 0u64;
-    for ext in &entry.extents {
-        if ext.offset != expected_offset {
-            return Err(Error::Corruption(format!(
-                "non-contiguous WORM extent offset in '{}'",
-                entry.key
-            )));
-        }
-        let blk_raw = snap
-            .get(&worm_blk_key(lock_id, &ext.blake3_hex))?
-            .ok_or_else(|| {
-                Error::Corruption(format!(
-                    "missing WORM chunk {} for '{}'",
-                    ext.blake3_hex, entry.key
-                ))
-            })?;
-        if blk_raw.len() != ext.len as usize {
-            return Err(Error::Corruption(format!(
-                "WORM chunk length mismatch for '{}'",
-                entry.key
-            )));
-        }
-        let actual_blk_hex = blake3::hash(&blk_raw).to_hex().to_string();
-        if actual_blk_hex != ext.blake3_hex {
-            return Err(Error::Corruption(format!(
-                "WORM chunk BLAKE3 mismatch for '{}'",
-                entry.key
-            )));
-        }
-        buf.extend_from_slice(&blk_raw);
-        expected_offset += u64::from(ext.len);
-    }
-    if buf.len() as u64 != entry.total_bytes {
-        return Err(Error::Corruption(format!(
-            "WORM restored object '{}' byte length mismatch",
-            entry.key
-        )));
-    }
-    let actual_obj_hex = blake3::hash(&buf).to_hex().to_string();
-    if actual_obj_hex != entry.content_blake3_hex {
-        return Err(Error::Corruption(format!(
-            "WORM restored object '{}' content BLAKE3 mismatch",
-            entry.key
-        )));
-    }
-    Ok(buf)
 }

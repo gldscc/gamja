@@ -37,7 +37,62 @@ pub(crate) enum TableKvOp<'a> {
     },
 }
 
-pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<TableKvOp<'a>>> {
+struct Tkv1Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Tkv1Cursor<'a> {
+    fn new(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
+    }
+
+    fn read_u8(&mut self, err: &'static str) -> Result<u8> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| Error::Corruption(err.into()))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u32_be(&mut self, err: &'static str) -> Result<u32> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(Error::Corruption(err.into()));
+        }
+        let val = model::binary::read_u32_be(&self.bytes[self.pos..self.pos + 4])?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn read_slice(&mut self, len: usize, err: &'static str) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| Error::Corruption(err.into()))?;
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_key(&mut self) -> Result<&'a [u8]> {
+        let klen = self.read_u32_be("truncated TKV1 key length")? as usize;
+        if klen > MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("TKV1 key exceeds max key bytes"));
+        }
+        self.read_slice(klen, "truncated TKV1 key bytes")
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.pos != self.bytes.len() {
+            return Err(Error::Corruption("trailing bytes in TKV1 batch".into()));
+        }
+        Ok(())
+    }
+}
+
+fn validate_tkv1_header(store: &Store, bytes: &[u8]) -> Result<(usize, usize)> {
     if bytes.len() > store.limits().max_transfer_bytes {
         return Err(Error::InvalidArgument(
             "TKV1 batch exceeds store transfer limit",
@@ -53,124 +108,108 @@ pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<Tabl
             "TKV1 batch operation count exceeds store write limit",
         ));
     }
-
     let max_extent_bytes = store
         .limits()
         .max_transfer_bytes
         .min((SEGMENT_BYTES - PAGE_BYTES as u64) as usize);
+    Ok((count, max_extent_bytes))
+}
 
-    let mut pos = 8usize;
+fn decode_put_op<'a>(
+    cursor: &mut Tkv1Cursor<'a>,
+    key: &'a [u8],
+    cost: &mut WriteCost,
+) -> Result<TableKvOp<'a>> {
+    if !key.starts_with(TABLE_KEY_PREFIX) {
+        return Err(Error::InvalidArgument(
+            "TKV1 OP_PUT key must start with \\x82tbl/ namespace prefix",
+        ));
+    }
+    let vlen = cursor.read_u32_be("truncated TKV1 value length")? as usize;
+    if vlen > MAX_VALUE_BYTES {
+        return Err(Error::InvalidArgument("TKV1 value exceeds max value bytes"));
+    }
+    let val = cursor.read_slice(vlen, "truncated TKV1 value bytes")?;
+    cost.operations = cost.operations.saturating_add(1);
+    cost.bytes = cost.bytes.saturating_add(vlen);
+    Ok(TableKvOp::Put(key, val))
+}
+
+fn decode_delete_op<'a>(key: &'a [u8], cost: &mut WriteCost) -> Result<TableKvOp<'a>> {
+    if !key.starts_with(TABLE_KEY_PREFIX) && !key.starts_with(EXTENT_REF_PREFIX) {
+        return Err(Error::InvalidArgument(
+            "TKV1 OP_DELETE key must start with \\x82tbl/ or \\x82ext/ prefix",
+        ));
+    }
+    cost.operations = cost.operations.saturating_add(1);
+    Ok(TableKvOp::Delete(key))
+}
+
+fn decode_extent_put_op<'a>(
+    cursor: &mut Tkv1Cursor<'a>,
+    key: &'a [u8],
+    max_extent_bytes: usize,
+    cost: &mut WriteCost,
+) -> Result<TableKvOp<'a>> {
+    if !key.starts_with(EXTENT_REF_PREFIX) {
+        return Err(Error::InvalidArgument(
+            "TKV1 OP_EXTENT_PUT key must start with \\x82ext/ namespace prefix",
+        ));
+    }
+    if cursor.pos + 8 > cursor.bytes.len() {
+        return Err(Error::Corruption(
+            "truncated TKV1 extent flags or length".into(),
+        ));
+    }
+    let flags = cursor.read_u32_be("truncated TKV1 extent flags or length")?;
+    let plen = cursor.read_u32_be("truncated TKV1 extent flags or length")? as usize;
+    if plen == 0 {
+        return Err(Error::InvalidArgument(
+            "TKV1 extent payload must be non-empty",
+        ));
+    }
+    if plen > max_extent_bytes {
+        return Err(Error::InvalidArgument(
+            "TKV1 extent payload exceeds store transfer or segment limit",
+        ));
+    }
+    let payload = cursor.read_slice(plen, "truncated TKV1 extent payload")?;
+    cost.operations = cost.operations.saturating_add(2);
+    cost.bytes = cost
+        .bytes
+        .saturating_add(plen)
+        .saturating_add(EXTENT_REF_ENCODED_BYTES);
+    Ok(TableKvOp::ExtentPut {
+        key,
+        flags,
+        payload,
+    })
+}
+
+pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<TableKvOp<'a>>> {
+    let (count, max_extent_bytes) = validate_tkv1_header(store, bytes)?;
+    let mut cursor = Tkv1Cursor::new(bytes, 8);
     let mut ops = Vec::with_capacity(count.min(256));
-    let mut tx_op_count = 0usize;
-    let mut total_bytes = 0usize;
-    for _ in 0..count {
-        let tag = *bytes
-            .get(pos)
-            .ok_or_else(|| Error::Corruption("truncated TKV1 operation tag".into()))?;
-        pos += 1;
-        if pos + 4 > bytes.len() {
-            return Err(Error::Corruption("truncated TKV1 key length".into()));
-        }
-        let klen = model::binary::read_u32_be(&bytes[pos..pos + 4])? as usize;
-        pos += 4;
-        if klen > MAX_KEY_BYTES {
-            return Err(Error::InvalidArgument("TKV1 key exceeds max key bytes"));
-        }
-        let key_end = pos
-            .checked_add(klen)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| Error::Corruption("truncated TKV1 key bytes".into()))?;
-        let key = &bytes[pos..key_end];
-        pos = key_end;
-        total_bytes = total_bytes.saturating_add(klen);
-
-        match tag {
-            OP_PUT => {
-                if !key.starts_with(TABLE_KEY_PREFIX) {
-                    return Err(Error::InvalidArgument(
-                        "TKV1 OP_PUT key must start with \\x82tbl/ namespace prefix",
-                    ));
-                }
-                if pos + 4 > bytes.len() {
-                    return Err(Error::Corruption("truncated TKV1 value length".into()));
-                }
-                let vlen = model::binary::read_u32_be(&bytes[pos..pos + 4])? as usize;
-                pos += 4;
-                if vlen > MAX_VALUE_BYTES {
-                    return Err(Error::InvalidArgument("TKV1 value exceeds max value bytes"));
-                }
-                let val_end = pos
-                    .checked_add(vlen)
-                    .filter(|&end| end <= bytes.len())
-                    .ok_or_else(|| Error::Corruption("truncated TKV1 value bytes".into()))?;
-                let val = &bytes[pos..val_end];
-                pos = val_end;
-                tx_op_count = tx_op_count.saturating_add(1);
-                total_bytes = total_bytes.saturating_add(vlen);
-                ops.push(TableKvOp::Put(key, val));
-            }
-            OP_DELETE => {
-                if !key.starts_with(TABLE_KEY_PREFIX) && !key.starts_with(EXTENT_REF_PREFIX) {
-                    return Err(Error::InvalidArgument(
-                        "TKV1 OP_DELETE key must start with \\x82tbl/ or \\x82ext/ prefix",
-                    ));
-                }
-                tx_op_count = tx_op_count.saturating_add(1);
-                ops.push(TableKvOp::Delete(key));
-            }
-            OP_EXTENT_PUT => {
-                if !key.starts_with(EXTENT_REF_PREFIX) {
-                    return Err(Error::InvalidArgument(
-                        "TKV1 OP_EXTENT_PUT key must start with \\x82ext/ namespace prefix",
-                    ));
-                }
-                if pos + 8 > bytes.len() {
-                    return Err(Error::Corruption(
-                        "truncated TKV1 extent flags or length".into(),
-                    ));
-                }
-                let flags = model::binary::read_u32_be(&bytes[pos..pos + 4])?;
-                let plen = model::binary::read_u32_be(&bytes[pos + 4..pos + 8])? as usize;
-                pos += 8;
-                if plen == 0 {
-                    return Err(Error::InvalidArgument(
-                        "TKV1 extent payload must be non-empty",
-                    ));
-                }
-                if plen > max_extent_bytes {
-                    return Err(Error::InvalidArgument(
-                        "TKV1 extent payload exceeds store transfer or segment limit",
-                    ));
-                }
-                let payload_end = pos
-                    .checked_add(plen)
-                    .filter(|&end| end <= bytes.len())
-                    .ok_or_else(|| Error::Corruption("truncated TKV1 extent payload".into()))?;
-                let payload = &bytes[pos..payload_end];
-                pos = payload_end;
-                tx_op_count = tx_op_count.saturating_add(2);
-                total_bytes = total_bytes
-                    .saturating_add(plen)
-                    .saturating_add(EXTENT_REF_ENCODED_BYTES);
-                ops.push(TableKvOp::ExtentPut {
-                    key,
-                    flags,
-                    payload,
-                });
-            }
-            _ => {
-                return Err(Error::Corruption("unknown TKV1 operation tag".into()));
-            }
-        }
-    }
-
-    if pos != bytes.len() {
-        return Err(Error::Corruption("trailing bytes in TKV1 batch".into()));
-    }
-    let cost = WriteCost {
-        operations: tx_op_count,
-        bytes: total_bytes,
+    let mut cost = WriteCost {
+        operations: 0,
+        bytes: 0,
     };
+
+    for _ in 0..count {
+        let tag = cursor.read_u8("truncated TKV1 operation tag")?;
+        let key = cursor.read_key()?;
+        cost.bytes = cost.bytes.saturating_add(key.len());
+
+        let op = match tag {
+            OP_PUT => decode_put_op(&mut cursor, key, &mut cost)?,
+            OP_DELETE => decode_delete_op(key, &mut cost)?,
+            OP_EXTENT_PUT => decode_extent_put_op(&mut cursor, key, max_extent_bytes, &mut cost)?,
+            _ => return Err(Error::Corruption("unknown TKV1 operation tag".into())),
+        };
+        ops.push(op);
+    }
+
+    cursor.finish()?;
     if !cost.fits(store.limits().write_limit()) {
         return Err(Error::InvalidArgument(
             "TKV1 batch write cost exceeds store write limit",

@@ -1,0 +1,94 @@
+//! `P2` 60-second `_gamja_ops` rollup aggregator/downsampler (`b"\x82ops/{1m,5m,1h}/..."`)
+//! backed by data `volume::Store` with non-blocking fallback to [`TelemetryRingBuffer`].
+#![forbid(unsafe_code)]
+
+mod storage;
+mod types;
+
+pub use types::{
+    DownsampleReport, FlushReport, OPS_KEY_PREFIX, ROLLUP_1H_BUCKET_MS, ROLLUP_1H_PREFIX,
+    ROLLUP_1H_TTL_SECS, ROLLUP_1M_BUCKET_MS, ROLLUP_1M_PREFIX, ROLLUP_1M_TTL_SECS,
+    ROLLUP_5M_BUCKET_MS, ROLLUP_5M_PREFIX, ROLLUP_5M_TTL_SECS, RollupBucket, RollupResolution,
+    TelemetrySample, decode_rollup_key, encode_rollup_key,
+};
+
+use crate::telemetry_ring::TelemetryRingBuffer;
+use model::{Error, Result, io};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, atomic::AtomicU64},
+};
+use types::MAX_PENDING_BUCKETS;
+use volume::Store;
+
+/// `P2` 60-second `_gamja_ops` rollup aggregator & downsampler backed by data `volume::Store`
+/// (`b"\x82ops/{1m,5m,1h}/..."`) with non-blocking fallback to `TelemetryRingBuffer`.
+pub struct TelemetryRollupStore {
+    pub(super) store: Arc<Store>,
+    pub(super) ring: Arc<TelemetryRingBuffer>,
+    pub(super) pending: Mutex<BTreeMap<(u64, String), RollupBucket>>,
+    pub(super) replayed_ring_seq: AtomicU64,
+}
+
+impl TelemetryRollupStore {
+    pub fn new(store: Arc<Store>, ring: Arc<TelemetryRingBuffer>) -> Self {
+        Self {
+            store,
+            ring,
+            pending: Mutex::new(BTreeMap::new()),
+            replayed_ring_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn ring(&self) -> &Arc<TelemetryRingBuffer> {
+        &self.ring
+    }
+
+    /// Record one sample into the pending 60s window; non-blocking and bounded in memory.
+    pub fn record_sample(&self, sample: TelemetrySample) -> Result<()> {
+        sample.validate()?;
+        let bucket = RollupBucket::from_sample(RollupResolution::OneMinute, &sample);
+        let key = (bucket.bucket_start_ms, bucket.metric.clone());
+        let should_flush = {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| Error::OutcomeUnknown("rollup pending lock poisoned".into()))?;
+            pending
+                .entry(key)
+                .and_modify(|existing| existing.merge(&bucket))
+                .or_insert(bucket);
+            pending.len() >= MAX_PENDING_BUCKETS
+        };
+        if should_flush {
+            let _ = self.flush_pending()?;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking flush of pending 1m rollups into `Store` (`b"\x82ops/1m/..."`).
+    /// If the store is fenced, draining, or congested (`ResourceExhausted`), falls back to `telemetry.ring`.
+    pub fn flush_pending(&self) -> Result<FlushReport> {
+        io::with_class(io::Class::Background, || self.flush_pending_inner())
+    }
+
+    /// Deterministically aggregate `1m -> 5m -> 1h` rollups and prune expired buckets
+    /// according to `1m` (24h), `5m` (7d), and `1h` (30d) TTLs.
+    pub fn downsample_and_prune(&self, now_ms: u64) -> Result<DownsampleReport> {
+        io::with_class(io::Class::Background, || {
+            self.downsample_and_prune_inner(now_ms)
+        })
+    }
+
+    /// Query persisted rollup buckets for `resolution` in `[start_ms, end_ms]`.
+    pub fn query(
+        &self,
+        resolution: RollupResolution,
+        metric: Option<&str>,
+        start_ms: u64,
+        end_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<RollupBucket>> {
+        self.query_range(resolution, metric, start_ms, end_ms, limit)
+    }
+}
