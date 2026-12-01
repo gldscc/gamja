@@ -8,8 +8,10 @@
 //! O(N + K log K) `select_nth_unstable_by` paging and bounded `CookieCursorCache` paging.
 
 mod dir;
-mod files_port;
+mod ext_ports;
 mod helpers;
+mod io_port;
+mod meta_port;
 
 #[cfg(test)]
 mod tests;
