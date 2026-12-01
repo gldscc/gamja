@@ -284,7 +284,9 @@ impl Runtime {
     }
 }
 
-fn is_retryable_checkpoint_contention(message: &str) -> bool {
+/// Returns `true` when an [`Error::ResourceExhausted`] message represents transient
+/// checkpoint or raw-writer admission contention that should be retried with backoff.
+pub fn is_retryable_checkpoint_contention(message: &str) -> bool {
     matches!(
         message,
         "approval checkpoint is busy"
@@ -294,4 +296,25 @@ fn is_retryable_checkpoint_contention(message: &str) -> bool {
             | "raw writer waiter limit reached"
             | "writer admission ticket exhausted"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_retryable_checkpoint_contention;
+
+    #[test]
+    fn retryable_checkpoint_contention_matches_known_messages() {
+        for msg in [
+            "approval checkpoint is busy",
+            "approval checkpoint cut changed",
+            "raw writer is busy",
+            "raw writer wait timed out",
+            "raw writer waiter limit reached",
+            "writer admission ticket exhausted",
+        ] {
+            assert!(is_retryable_checkpoint_contention(msg));
+        }
+        assert!(!is_retryable_checkpoint_contention("disk full"));
+        assert!(!is_retryable_checkpoint_contention(""));
+    }
 }

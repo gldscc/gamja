@@ -24,8 +24,9 @@ use contracts::{
 use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc};
 
-/// Live hot-swapping, partition-routed [`TablePort`] + [`VectorSearchPort`] +
-/// [`StreamConsumerPort`] + [`PartitionDirectoryPort`] + [`TableSplitPort`] backed by
+/// Live hot-swapping, partition-routed [`contracts::table::TablePort`] +
+/// [`contracts::table::VectorSearchPort`] + [`contracts::table::StreamConsumerPort`] +
+/// [`PartitionDirectoryPort`] + [`crate::TableSplitPort`] backed by
 /// an explicit O(1) bounded on-demand LRU cache.
 #[derive(Clone)]
 pub struct PooledTableClient {

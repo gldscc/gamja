@@ -1,5 +1,5 @@
 //! `P2` background idle bit-rot scrubber across local physical payload extents and Tier 2
-//! erasure-coded [`StripeManifest`] shards.
+//! erasure-coded [`contracts::replication::StripeManifest`] shards.
 #![forbid(unsafe_code)]
 
 mod extents;
@@ -111,8 +111,8 @@ impl BitRotScrubber {
         io::with_class(io::Class::Background, || self.scrub_extents_inner())
     }
 
-    /// Run one bounded `P2` scrub pass over Tier 2 [`StripeManifest`] shards, repairing any
-    /// silently bit-rotted shard via [`ErasureReader::read_shard_repaired`] + [`ShardStore::put_shard`].
+    /// Run one bounded `P2` scrub pass over Tier 2 [`contracts::replication::StripeManifest`] shards, repairing any
+    /// silently bit-rotted shard via [`crate::replication::ErasureReader::read_shard_repaired`] + [`ShardStore::put_shard`].
     pub fn scrub_tier2_stripes(
         &self,
         manifests: &dyn ManifestStore,

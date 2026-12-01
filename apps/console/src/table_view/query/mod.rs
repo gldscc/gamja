@@ -10,12 +10,12 @@ pub use builder::{
 use builder::{build_hybrid_query_req, build_multivec_query_req};
 use contracts::table::{
     ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
-    MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
-    QueryPlanInfo, ScoredTableItem, TableName, TableSchema, VectorSearchPort,
+    MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectorySnapshot, QueryPlanInfo,
+    ScoredTableItem, VectorSearchPort,
 };
 use model::Result;
 use std::{cmp::Ordering, collections::HashMap};
-use transport::{AgentPool, ControllerClient, DescribeTableRequest, TableClient};
+use transport::{AgentPool, ControllerClient, TableClient};
 
 pub fn execute_hybrid_search(
     pool: &AgentPool,
@@ -23,7 +23,7 @@ pub fn execute_hybrid_search(
     table_name: &str,
     input: ConsoleHybridSearchRequest,
 ) -> Result<ConsoleHybridSearchResponse> {
-    let (schema, dir) = resolve_table_target(pool, controller, table_name)?;
+    let (schema, dir) = crate::user_tables_ops::resolve_table(pool, controller, table_name)?;
     let req = build_hybrid_query_req(schema.id, input)?;
     req.validate()?;
     let resp = dispatch_hybrid(pool, dir.as_ref(), &req)?;
@@ -41,7 +41,7 @@ pub fn execute_multivec_search(
     table_name: &str,
     input: ConsoleMultiVecSearchRequest,
 ) -> Result<ConsoleMultiVecSearchResponse> {
-    let (schema, dir) = resolve_table_target(pool, controller, table_name)?;
+    let (schema, dir) = crate::user_tables_ops::resolve_table(pool, controller, table_name)?;
     let req = build_multivec_query_req(schema.id, input)?;
     req.validate()?;
     let resp = dispatch_multivec(pool, dir.as_ref(), &req)?;
@@ -51,22 +51,6 @@ pub fn execute_multivec_search(
         items: resp.items,
         plan: resp.plan,
     })
-}
-
-fn resolve_table_target(
-    pool: &AgentPool,
-    controller: Option<&ControllerClient>,
-    table_name: &str,
-) -> Result<(TableSchema, Option<PartitionDirectorySnapshot>)> {
-    let parsed = TableName::parse(table_name)?;
-    if let Some(ctrl) = controller {
-        let reply = ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))?;
-        return Ok((reply.schema, Some(reply.directory)));
-    }
-    let client = pool.table_client()?;
-    let schema = client.get_table_schema_by_name(&parsed)?;
-    let dir = client.get_directory(schema.id).ok();
-    Ok((schema, dir))
 }
 
 fn scatter_query<Resp>(

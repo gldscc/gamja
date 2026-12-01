@@ -26,7 +26,7 @@ impl TableEngine {
         req.validate()?;
         for action in &req.items {
             self.bridge.before_write(&WriteContext {
-                table_id: action_table_id(action),
+                table_id: action.table_id(),
                 kind: WriteOpKind::TransactWrite,
             })?;
         }
@@ -39,7 +39,7 @@ impl TableEngine {
             .map(tx_token_key)
             .transpose()?;
         let now_ms = (self.now_ms)();
-        let primary_tid = action_table_id(&req.items[0]);
+        let primary_tid = req.items[0].table_id();
         let primary_ctx = WriteContext {
             table_id: primary_tid,
             kind: WriteOpKind::TransactWrite,
@@ -63,7 +63,7 @@ impl TableEngine {
 
             let mut seen_row_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
             for action in &req.items {
-                let table_id = action_table_id(action);
+                let table_id = action.table_id();
                 let schema = load_schema_tx(tx, table_id)?;
                 let key = extract_action_key(action, &schema)?;
                 let r_key = keys::row_key(table_id, &key)?;
@@ -86,7 +86,7 @@ impl TableEngine {
 
         let commit_gen = self.store.generation()?;
         for action in &req.items {
-            let tid = action_table_id(action);
+            let tid = action.table_id();
             self.record_write(tid);
             self.bridge.after_commit(
                 &WriteContext {
@@ -104,7 +104,7 @@ impl TableEngine {
         req: &PrepareTransactReq,
     ) -> Result<PrepareTransactResp> {
         req.validate()?;
-        let table_id = action_table_id(&req.action);
+        let table_id = req.action.table_id();
         let ctx = WriteContext {
             table_id,
             kind: WriteOpKind::PrepareTransact,
@@ -273,15 +273,6 @@ impl TableEngine {
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
         }
         Ok(())
-    }
-}
-
-fn action_table_id(action: &TransactWriteAction) -> TableId {
-    match action {
-        TransactWriteAction::ConditionCheck { table_id, .. }
-        | TransactWriteAction::Put { table_id, .. }
-        | TransactWriteAction::Update { table_id, .. }
-        | TransactWriteAction::Delete { table_id, .. } => *table_id,
     }
 }
 

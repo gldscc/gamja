@@ -93,7 +93,7 @@ pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,
 };
 pub use tls::peer_writer_identity;
-pub use wire::table::is_partition_moved_error;
+pub use wire::table::{is_partition_moved_error, is_partition_retryable_error};
 
 #[cfg(test)]
 mod tests;

@@ -21,6 +21,7 @@ pub mod ops_api;
 pub mod ops_ctrl;
 pub mod ops_telemetry;
 pub mod projection_ctrl;
+mod service_ctx;
 pub mod shield_ctrl;
 pub mod store;
 pub mod table_api;

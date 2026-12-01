@@ -38,6 +38,12 @@ pub trait AtomicBlockPlan: Send {
     }
     fn publish(&self, transaction: &kv::WriteTransaction<'_>) -> Result<Vec<PreparedReceipt>>;
 }
+/// Embedded storage-owner hook that encodes and streams filesystem data blocks before
+/// acquiring the shared volume write transaction.
+///
+/// Separating CPU/blob preparation ([`AtomicBlockWriter::encode`],
+/// [`AtomicBlockWriter::prepare_stream`]) from transactional metadata commit keeps the
+/// authoritative volume writer lock-free of heavy encoding work.
 pub trait AtomicBlockWriter: Send + Sync {
     /// Return an owned, GC-pinned plan or None before effects for unsupported backends.
     fn prepare_encode(

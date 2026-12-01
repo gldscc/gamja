@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Admin & tenant-scoped Auto-RAG policy catalog, stats, and DLQ service for `gamja-console`.
 //!
-//! Delegates persistence through [`AutoRagBackend`] (`StateStoreAutoRagBackend` for cluster
+//! Delegates persistence through `AutoRagBackend` (`StateStoreAutoRagBackend` for cluster
 //! durable storage vs `InMemoryAutoRagBackend` for standalone/test runs).
 //! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
 

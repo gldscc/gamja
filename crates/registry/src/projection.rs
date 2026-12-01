@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Zero-copy OCI `repository:reference` -> `MountProjectionSpec` chunk manifest extractor.
 //!
-//! Extracts existing [`PreparedReceipt`]s from published single-object or FastCDC-deduplicated
+//! Extracts existing [`model::PreparedReceipt`]s from published single-object or FastCDC-deduplicated
 //! OCI layers without copying a single payload byte (`copied_bytes == 0`).
 
 use crate::{cdc, manifest, server::Gateway, wire};

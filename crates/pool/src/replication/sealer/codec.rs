@@ -1,5 +1,6 @@
 use contracts::replication::{ErasureScheme, STRIPE_CHUNK_BYTES, SegmentId, ShardDigest};
 use erasure::{LocalReconstructionCode, ReedSolomon};
+pub(super) use model::fs::ensure_private_dir as ensure_dir;
 use model::{ChunkId, Error, Result};
 use std::{
     fs::{self, File},
@@ -170,17 +171,5 @@ impl TempDirGuard {
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
     }
 }

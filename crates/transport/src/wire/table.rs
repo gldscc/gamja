@@ -77,6 +77,23 @@ pub fn is_partition_moved_error(error: &Error) -> bool {
         || lower.contains("wrong partition")
 }
 
+/// Returns `true` when `error` indicates a moved partition or partition-epoch/split-range
+/// mismatch that should trigger a directory refresh and retry.
+pub fn is_partition_retryable_error(error: &Error) -> bool {
+    if is_partition_moved_error(error) {
+        return true;
+    }
+    let Error::Conflict(msg) = error else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("partitionepochmismatch")
+        || lower.contains("partition_epoch_mismatch")
+        || lower.contains("partition epoch")
+        || lower.contains("epoch mismatch")
+        || lower.contains("split range")
+}
+
 pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(SPLIT_WIRE_MAGIC);
@@ -377,4 +394,26 @@ fn take_u64(cur: &mut &[u8]) -> Result<u64> {
     let (head, rest) = cur.split_at(8);
     *cur = rest;
     model::binary::read_u64_be(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_partition_retryable_error_matches_moved_and_epoch_conflicts() {
+        assert!(is_partition_retryable_error(&Error::Conflict(
+            "Partition Moved to shard 2".into()
+        )));
+        assert!(is_partition_retryable_error(&Error::Conflict(
+            "PartitionEpochMismatch: expected 4".into()
+        )));
+        assert!(is_partition_retryable_error(&Error::Conflict(
+            "key outside split range".into()
+        )));
+        assert!(!is_partition_retryable_error(&Error::Conflict(
+            "conditional check failed".into()
+        )));
+        assert!(!is_partition_retryable_error(&Error::NotFound));
+    }
 }

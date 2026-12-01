@@ -41,6 +41,11 @@ pub struct Manifest {
     pub manifest_preview: String,
     pub manifest_truncated: bool,
 }
+/// OCI container-registry metadata catalog port for repositories, image tags, and manifests.
+///
+/// Exposes cursor-paginated repository and image listings, bounded manifest inspection,
+/// repository creation, and revision-checked deletion while keeping layer blobs in the
+/// underlying content store rather than RAM. Thread-safe across concurrent callers.
 pub trait Registry: Send + Sync {
     fn repositories(&self, prefix: &str, after: Option<&str>, limit: usize)
     -> Result<Page<String>>;

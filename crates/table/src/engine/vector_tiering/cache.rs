@@ -221,19 +221,12 @@ const COLD_CACHE_SHARDS: usize = 16;
 const MIN_BYTES_PER_COLD_SHARD: usize = 4096;
 
 #[inline]
-const fn mix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-#[inline]
 fn cold_shard_index(key: &ColdCacheKey, mask: usize) -> usize {
     if mask == 0 {
         return 0;
     }
-    let prefix = mix64(key.0.0) ^ mix64(u64::from(key.1)) ^ mix64(key.3);
+    let prefix =
+        model::splitmix64(key.0.0) ^ model::splitmix64(u64::from(key.1)) ^ model::splitmix64(key.3);
     let lid = key.2 ^ (key.2 >> 8) ^ (key.2 >> 16);
     ((prefix as usize) ^ (lid as usize)) & mask
 }

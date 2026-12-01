@@ -294,7 +294,7 @@ impl BranchStore {
         diff_merge::diff_branches(&self.store, req)
     }
 
-    /// Atomically merge `source_branch` into `target_branch` under the requested [`MergeStrategy`].
+    /// Atomically merge `source_branch` into `target_branch` under the requested [`contracts::branch::MergeStrategy`].
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
         diff_merge::merge_branch(&self.store, req, self.now_ms())

@@ -7,7 +7,8 @@ mod slots;
 mod tests;
 
 pub use signatures::{
-    PRECOMPRESSED_EXTENSIONS, is_precompressed_format, is_ransom_note_key, is_ransomware_extension,
+    PRECOMPRESSED_EXTENSIONS, SHIELD_COMPRESS_SAMPLE_BYTES, estimate_compressed_bytes,
+    is_precompressed_format, is_ransom_note_key, is_ransomware_extension,
 };
 
 use super::types::{RansomwareAlertPayload, ShieldPolicy};

@@ -24,6 +24,7 @@ pub use cache::{ClockCache, ShardedClockCache};
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use hash::{
     FxIntHasher, IntHashMap, IntHashSet, int_hash_map_with_capacity, int_hash_set_with_capacity,
+    splitmix64,
 };
 pub use lock_order::{
     LockDomain, OrderedMutex, OrderedMutexGuard, OrderedRwLock, OrderedRwLockReadGuard,

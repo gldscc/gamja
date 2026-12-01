@@ -12,6 +12,11 @@ pub struct ReadReply {
     pub object: ObjectInfo,
     pub body: Box<dyn ReadBody>,
 }
+/// Single-use handle owning an immutable, version-pinned object body selected by a shard read.
+///
+/// Consumed once via either [`ReadBody::copy`] (generic `Write` streaming) or, when
+/// [`ReadBody::supports_frames`] returns `true`, zero-copy [`ReadBody::frames`] delivery
+/// into a [`FrameSink`].
 pub trait ReadBody: Send {
     fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()>;
     fn supports_frames(&self) -> bool {
@@ -70,6 +75,11 @@ pub enum Reply {
     Page(ObjectPage),
     Done,
 }
+/// Coarse shard-owner boundary for single-hop object reads and mutations.
+///
+/// Allows protocol adapters to open version-checked [`ReadReply`] handles and dispatch
+/// [`Command`] mutations directly against the owning shard without redundant namespace
+/// lookups. Thread-safe across concurrent protocol workers.
 pub trait ShardService: Send + Sync {
     fn read(&self, request: ReadRequest<'_>) -> Result<ReadReply>;
     fn execute(&self, command: Command<'_>) -> Result<Reply>;

@@ -4,6 +4,7 @@
 //! ports, and compact `GJTB01` binary wire codecs. Zero `volume`, `pool`, or HTTP runtime
 //! dependencies cross this boundary.
 
+pub mod branch_rpc;
 pub mod codec;
 mod codec_hybrid;
 mod codec_req_dec;
@@ -23,6 +24,10 @@ pub mod telemetry;
 #[cfg(test)]
 mod tests;
 
+pub use branch_rpc::{
+    BRANCH_STAGING_PREFIX, BRANCH_TABLE_STATE_NS, BranchRpcError, BranchTableRpcReq,
+    BranchTableRpcResp,
+};
 pub use codec::{
     MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, TableRpcRequest, TableRpcResponse,
     decode_attribute_value, decode_partition_directory, decode_partition_range, decode_rpc_request,

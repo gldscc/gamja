@@ -2,10 +2,10 @@
 //! and wait-free `ArcSwap` client cache.
 
 use super::TableClient;
-use crate::wire::table::is_partition_moved_error;
+pub(super) use crate::wire::table::is_partition_retryable_error;
 use arc_swap::ArcSwap;
 use contracts::table::{PartitionDirectorySnapshot, TableId};
-use model::{CachePadded, Error, MutexExt, Result, RwLockExt, cache::ClockCache};
+use model::{CachePadded, MutexExt, Result, RwLockExt, cache::ClockCache};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -142,21 +142,6 @@ impl ClientCache {
         self.map.store(Arc::new(next));
         Ok(client)
     }
-}
-
-pub(super) fn is_partition_retryable_error(error: &Error) -> bool {
-    if is_partition_moved_error(error) {
-        return true;
-    }
-    let Error::Conflict(msg) = error else {
-        return false;
-    };
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("partitionepochmismatch")
-        || lower.contains("partition_epoch_mismatch")
-        || lower.contains("partition epoch")
-        || lower.contains("epoch mismatch")
-        || lower.contains("split range")
 }
 
 #[cfg(test)]

@@ -71,7 +71,7 @@ impl ProjectedFilesAdapter {
         }
     }
 
-    /// Enable or disable bounded [`CookieCursorCache`] + `ProjectionPort::readdir_page` cursor paging for `readdir`.
+    /// Enable or disable bounded `CookieCursorCache` + `ProjectionPort::readdir_page` cursor paging for `readdir`.
     pub fn with_cursor_paging(mut self, enabled: bool) -> Self {
         self.cursor_cache = enabled.then(|| Arc::new(Mutex::new(CookieCursorCache::default())));
         self

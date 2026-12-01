@@ -38,6 +38,11 @@ impl ApprovedView {
     }
 }
 
+/// Read-only byte source backing an approved filesystem write extent during journal
+/// replay or checkpoint materialization.
+///
+/// Copies `[offset, offset + length)` from an immutable approved payload against the
+/// supplied [`kv::Snapshot`] into `output` without re-running upload admission.
 pub trait ApprovedPayload: Send + Sync {
     fn copy_range(
         &self,

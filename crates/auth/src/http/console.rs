@@ -11,6 +11,11 @@ pub struct ConsoleAsset {
     pub bytes: &'static [u8],
 }
 
+/// Embedded operations-console backend mounted behind the authentication authority.
+///
+/// Serves public static [`ConsoleAsset`] files and authenticated administrator JSON APIs
+/// (snapshots, cluster telemetry, audit log, and 2-step confirmed ops). Unimplemented
+/// optional endpoints default to [`Error::NotFound`].
 pub trait ConsoleUi: Send + Sync {
     fn preview_placement(
         &self,

@@ -56,7 +56,7 @@ pub(super) fn resolve_actions(
     let mut out = Vec::with_capacity(req.items.len());
 
     for (index, action) in req.items.iter().enumerate() {
-        let table_id = action_table_id(action);
+        let table_id = action.table_id();
         let schema = executor.resolve_schema_by_id(table_id)?;
         let key = extract_action_key(action, &schema)?;
         let composite = key
@@ -80,15 +80,6 @@ pub(super) fn resolve_actions(
         });
     }
     Ok(out)
-}
-
-fn action_table_id(action: &TransactWriteAction) -> TableId {
-    match action {
-        TransactWriteAction::ConditionCheck { table_id, .. }
-        | TransactWriteAction::Put { table_id, .. }
-        | TransactWriteAction::Update { table_id, .. }
-        | TransactWriteAction::Delete { table_id, .. } => *table_id,
-    }
 }
 
 fn extract_action_key(

@@ -13,6 +13,11 @@ pub struct Grants {
     pub pull_aliases: Vec<String>,
     pub push_aliases: Vec<String>,
 }
+/// Console-facing OCI registry port extending [`contracts::registry::Registry`] with
+/// endpoint discovery and effective per-identity [`Grants`].
+///
+/// Implementations intersect OIDC RBAC roles with native repository grants to report
+/// exact pull/push/delete/catalog capabilities for a verified [`Identity`].
 pub trait Registry: contracts::registry::Registry {
     fn endpoint(&self) -> &str;
     fn policy_revision(&self) -> &str;

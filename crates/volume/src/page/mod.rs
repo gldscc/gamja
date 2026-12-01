@@ -133,12 +133,20 @@ impl MemoizedPage {
     }
 }
 
+/// Read-only access to fixed-size (`PAGE_BYTES`) copy-on-write storage pages by [`Address`].
+///
+/// Implementations verify page integrity before returning a [`VerifiedPage`] and surface
+/// checksum or framing mismatches as [`crate::Error::Corruption`].
 pub trait PageRead {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]>;
     fn read_verified_page(&self, address: Address) -> Result<VerifiedPage> {
         VerifiedPage::new(self.read_page(address)?)
     }
 }
+/// Append-only copy-on-write page allocator extending [`PageRead`].
+///
+/// New pages are written to fresh [`Address`] slots without mutating any page reachable
+/// from a committed root, preserving crash-safe snapshot isolation.
 pub trait PageWrite: PageRead {
     /// Append a new immutable page; never overwrite a page reachable by a committed root.
     fn append_page(&mut self, page: &[u8; PAGE_BYTES]) -> Result<Address>;

@@ -5,6 +5,11 @@ use std::any::Any;
 
 /// Sink-issued single-use credit. Producers may only return it or drop it.
 pub type FrameCredit = Box<dyn Any + Send>;
+/// Credit-bounded receiver for immutable [`Bytes`] frames emitted by streaming reads.
+///
+/// Producers must call [`FrameSink::reserve_credit`] before reading or decoding each chunk
+/// so queued and in-flight buffers share one explicit memory bound; failing to push
+/// returns or drops the single-use [`FrameCredit`] without leaking capacity.
 pub trait FrameSink {
     fn frame_bytes(&self) -> usize;
     /// Acquire before reading/decoding a new chunk; queued/in-flight frames share this bound.
@@ -43,6 +48,11 @@ impl std::io::Write for CopyWriter<'_> {
         Ok(())
     }
 }
+/// Object-level zero-copy frame reader streaming verified byte ranges into a [`FrameSink`].
+///
+/// Enforces identical chunk, integrity, and length invariants to `get_range`; once any
+/// frame has been emitted to the sink, errors must propagate directly without silent
+/// fallback or retry.
 pub trait VerifiedFrameSource: Send + Sync {
     /// Verify the same chunk/object/length/terminal invariants as get_range. Errors never
     /// authorize fallback or a second read after any output. Bytes owners retain their leases.
@@ -54,6 +64,8 @@ pub trait VerifiedFrameSource: Send + Sync {
         sink: &mut dyn FrameSink,
     ) -> Result<()>;
 }
+/// Blob-level zero-copy frame reader streaming verified [`PreparedReceipt`] byte ranges
+/// into a [`FrameSink`] with checked range bounds and end-to-end integrity verification.
 pub trait VerifiedBlobSource: Send + Sync {
     fn read_range_frames(
         &self,

@@ -1,6 +1,6 @@
 use super::capture;
 use model::{Error, MutexExt, Result, io};
-use pool::approval::{Owner, Runtime};
+use pool::approval::{Owner, Runtime, is_retryable_checkpoint_contention};
 use std::{
     sync::{
         Arc, Condvar, Mutex,
@@ -311,7 +311,8 @@ fn checkpoint_loop(
                     continue;
                 }
                 Err(Error::ResourceExhausted(message))
-                    if is_retryable_checkpoint(&message) && runtime.require_healthy().is_ok() =>
+                    if is_retryable_checkpoint_contention(&message)
+                        && runtime.require_healthy().is_ok() =>
                 {
                     if stopping {
                         stopping_retries += 1;
@@ -348,18 +349,6 @@ fn checkpoint_loop(
         runtime.wait_checkpoint(CHECKPOINT_WAIT);
     }
     guard.disarm();
-}
-
-fn is_retryable_checkpoint(message: &str) -> bool {
-    matches!(
-        message,
-        "approval checkpoint is busy"
-            | "approval checkpoint cut changed"
-            | "raw writer is busy"
-            | "raw writer wait timed out"
-            | "raw writer waiter limit reached"
-            | "writer admission ticket exhausted"
-    )
 }
 
 #[cfg(test)]
