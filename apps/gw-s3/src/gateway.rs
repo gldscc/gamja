@@ -49,6 +49,195 @@ pub struct S3GatewayNode {
     bootstrap: Option<BootstrapHandle>,
 }
 
+struct S3ObjectPipeline {
+    objects: Arc<dyn ObjectService>,
+    s3_parts: Arc<dyn ObjectService>,
+    s3_state: Arc<dyn contracts::StateStore>,
+    catalog: Arc<dyn contracts::containers::Directory>,
+    outbox: Arc<S3OutboxEmitter>,
+    shield: Arc<GatewayShieldDetector>,
+    quarantine: Arc<auth::QuarantineSet>,
+    writers: Arc<RecentWriterTracker>,
+}
+
+fn build_object_pipeline(
+    pool: &transport::AgentPool,
+    config: &S3GatewayConfig,
+) -> Result<S3ObjectPipeline> {
+    let raw_objects: Arc<dyn ObjectService> = Arc::new(pool.pooled_objects(None, Some("user"))?);
+    let s3_parts: Arc<dyn ObjectService> =
+        Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
+    let s3_state: Arc<dyn contracts::StateStore> = Arc::new(pool.pooled_state("s3-state")?);
+    let outbox_state: Arc<dyn contracts::StateStore> =
+        Arc::new(pool.pooled_state(AUTO_RAG_STATE_NS)?);
+    let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
+
+    let initial_buckets: BTreeMap<String, DatasetId> = config
+        .buckets
+        .iter()
+        .map(|(k, &v)| (k.clone(), DatasetId(v)))
+        .collect();
+    let outbox_sink: Arc<dyn OutboxSink> = Arc::new(StateStoreOutboxSink::new(outbox_state));
+    let outbox = S3OutboxEmitter::start(
+        DEFAULT_OUTBOX_CAPACITY,
+        &initial_buckets,
+        Some(catalog.clone()),
+        outbox_sink,
+    );
+    let shield = Arc::new(GatewayShieldDetector::with_defaults());
+    let quarantine = Arc::new(auth::QuarantineSet::new());
+    let writers = Arc::new(RecentWriterTracker::default());
+    let outbox_objects: Arc<dyn ObjectService> = Arc::new(
+        OutboxObjectService::new(raw_objects, Arc::clone(&outbox))
+            .with_shield(Arc::clone(&shield), Arc::clone(&writers)),
+    );
+    let objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
+        node::Owner::new(outbox_objects),
+    )));
+    let objects: Arc<dyn ObjectService> =
+        Arc::new(crate::branch::BranchingObjectService::new(objects));
+
+    Ok(S3ObjectPipeline {
+        objects,
+        s3_parts,
+        s3_state,
+        catalog,
+        outbox,
+        shield,
+        quarantine,
+        writers,
+    })
+}
+
+async fn build_identity_authority(
+    pool: &transport::AgentPool,
+    config: &S3GatewayConfig,
+) -> Result<Option<Arc<auth::Authority>>> {
+    if !config.use_identity_authority || !config.static_credentials.is_empty() {
+        return Ok(None);
+    }
+    let identity_state = Arc::new(pool.pooled_state("identity")?);
+    let auth_cfg = config.auth.to_auth_config()?;
+    Ok(Some(auth::Authority::new(identity_state, auth_cfg).await?))
+}
+
+async fn build_s3_config(
+    config: &S3GatewayConfig,
+    pipeline: &S3ObjectPipeline,
+    authority: Option<Arc<auth::Authority>>,
+) -> Result<s3::Config> {
+    let mut s3_cfg = s3::Config::new(config.work_directory.clone());
+    s3_cfg.buckets = config
+        .buckets
+        .iter()
+        .map(|(k, &v)| (k.clone(), DatasetId(v)))
+        .collect();
+    if !config.static_credentials.is_empty() {
+        let cat = Arc::clone(&pipeline.catalog);
+        let listed = tokio::task::spawn_blocking(move || {
+            contracts::containers::Directory::containers(
+                cat.as_ref(),
+                contracts::containers::Kind::Bucket,
+            )
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("catalog list worker failed".into()))??;
+        for entry in listed {
+            s3_cfg
+                .buckets
+                .entry(entry.name)
+                .or_insert(DatasetId(entry.dataset));
+        }
+        pipeline.outbox.seed_buckets(&s3_cfg.buckets);
+    }
+    s3_cfg.bucket_directory = Some(Arc::clone(&pipeline.catalog));
+    s3_cfg.persistent_state = Some(s3::PersistentState {
+        records: Arc::clone(&pipeline.s3_state),
+        parts: Arc::clone(&pipeline.s3_parts),
+    });
+    s3_cfg.credentials = config
+        .static_credentials
+        .iter()
+        .map(|c| s3::Credential {
+            access_key: c.access_key.clone(),
+            secret_key: c.secret_key.clone(),
+            buckets: c.buckets.clone(),
+            read: c.read,
+            write: c.write,
+        })
+        .collect();
+    s3_cfg.credential_provider = Some(Arc::new(GatewayCredentialProvider {
+        authority,
+        static_credentials: s3_cfg.credentials.clone(),
+        quarantine: Arc::clone(&pipeline.quarantine),
+        writers: Arc::clone(&pipeline.writers),
+        shield: Arc::clone(&pipeline.shield),
+    }));
+    s3_cfg.max_connections = config.max_connections;
+    s3_cfg.max_active_requests = config.max_active_requests;
+    s3_cfg.storage_workers = config.storage_workers;
+    s3_cfg.read_workers = config.read_workers;
+    s3_cfg.stream_buffer_bytes = config.stream_buffer_bytes;
+    s3_cfg.stream_buffer_count = config.stream_buffer_count;
+    s3_cfg.max_object_bytes = config.max_object_bytes;
+    s3_cfg.max_spool_bytes = config.max_spool_bytes;
+    s3_cfg.max_multipart_uploads = config.max_multipart_uploads;
+    s3_cfg.request_timeout = Duration::from_secs(config.request_timeout_seconds);
+    s3_cfg.multipart_ttl = Duration::from_secs(config.multipart_ttl_seconds);
+    Ok(s3_cfg)
+}
+
+fn spawn_quarantine_sync_task(
+    pool: transport::AgentPool,
+    quarantine: Arc<auth::QuarantineSet>,
+    authority: Option<Arc<auth::Authority>>,
+    mut stopping: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let p = pool.clone();
+            let q = Arc::clone(&quarantine);
+            let a = authority.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = sync_gateway_quarantine(&p, &q, a.as_deref());
+            })
+            .await;
+            tokio::select! {
+                _ = stopping.changed() => {
+                    if *stopping.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    })
+}
+
+fn spawn_s3_listener_task(
+    gateway: s3::Gateway,
+    listener: TcpListener,
+    mut stopping: watch::Receiver<bool>,
+    exited_tx: oneshot::Sender<()>,
+) -> JoinHandle<Result<()>> {
+    let middleware: Arc<dyn s3::HttpMiddleware> = Arc::new(crate::branch::BranchMiddleware);
+    tokio::spawn(async move {
+        let res = gateway
+            .serve_with_middleware(
+                listener,
+                async move {
+                    if !*stopping.borrow() {
+                        let _ = stopping.changed().await;
+                    }
+                },
+                Some(middleware),
+            )
+            .await;
+        let _ = exited_tx.send(());
+        res
+    })
+}
+
 impl S3GatewayNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire remote `ObjectClient`/`StateClient`/
     /// `CatalogClient` + `auth::Authority`, and start `:9000` S3 HTTP + optional `:9090` probes.
@@ -61,153 +250,23 @@ impl S3GatewayNode {
         let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
-        let raw_objects: Arc<dyn ObjectService> =
-            Arc::new(pool.pooled_objects(None, Some("user"))?);
-        let s3_parts: Arc<dyn ObjectService> =
-            Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
-        let s3_state = Arc::new(pool.pooled_state("s3-state")?);
-        let outbox_state: Arc<dyn contracts::StateStore> =
-            Arc::new(pool.pooled_state(AUTO_RAG_STATE_NS)?);
-        let catalog = Arc::new(pool.pooled_catalog());
+        let pipeline = build_object_pipeline(&pool, &config)?;
+        let authority = build_identity_authority(&pool, &config).await?;
+        let s3_cfg = build_s3_config(&config, &pipeline, authority.clone()).await?;
 
-        let initial_buckets: BTreeMap<String, DatasetId> = config
-            .buckets
-            .iter()
-            .map(|(k, &v)| (k.clone(), DatasetId(v)))
-            .collect();
-        let outbox_sink: Arc<dyn OutboxSink> = Arc::new(StateStoreOutboxSink::new(outbox_state));
-        let outbox = S3OutboxEmitter::start(
-            DEFAULT_OUTBOX_CAPACITY,
-            &initial_buckets,
-            Some(catalog.clone()),
-            outbox_sink,
-        );
-        let shield = Arc::new(GatewayShieldDetector::with_defaults());
-        let quarantine = Arc::new(auth::QuarantineSet::new());
-        let writers = Arc::new(RecentWriterTracker::default());
-        let outbox_objects: Arc<dyn ObjectService> = Arc::new(
-            OutboxObjectService::new(raw_objects, Arc::clone(&outbox))
-                .with_shield(Arc::clone(&shield), Arc::clone(&writers)),
-        );
-        let objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
-            node::Owner::new(outbox_objects),
-        )));
-        let objects: Arc<dyn ObjectService> =
-            Arc::new(crate::branch::BranchingObjectService::new(objects));
-
-        let authority = if config.use_identity_authority && config.static_credentials.is_empty() {
-            let identity_state = Arc::new(pool.pooled_state("identity")?);
-            let auth_cfg = config.auth.to_auth_config()?;
-            Some(auth::Authority::new(identity_state, auth_cfg).await?)
-        } else {
-            None
-        };
-
-        let mut s3_cfg = s3::Config::new(config.work_directory.clone());
-        s3_cfg.buckets = config
-            .buckets
-            .iter()
-            .map(|(k, &v)| (k.clone(), DatasetId(v)))
-            .collect();
-        if !config.static_credentials.is_empty() {
-            let cat = catalog.clone();
-            let listed = tokio::task::spawn_blocking(move || {
-                contracts::containers::Directory::containers(
-                    cat.as_ref(),
-                    contracts::containers::Kind::Bucket,
-                )
-            })
-            .await
-            .map_err(|_| Error::ResourceExhausted("catalog list worker failed".into()))??;
-            for entry in listed {
-                s3_cfg
-                    .buckets
-                    .entry(entry.name)
-                    .or_insert(DatasetId(entry.dataset));
-            }
-            outbox.seed_buckets(&s3_cfg.buckets);
-        }
-        s3_cfg.bucket_directory = Some(catalog.clone());
-        s3_cfg.persistent_state = Some(s3::PersistentState {
-            records: s3_state,
-            parts: s3_parts,
-        });
-        s3_cfg.credentials = config
-            .static_credentials
-            .iter()
-            .map(|c| s3::Credential {
-                access_key: c.access_key.clone(),
-                secret_key: c.secret_key.clone(),
-                buckets: c.buckets.clone(),
-                read: c.read,
-                write: c.write,
-            })
-            .collect();
-        s3_cfg.credential_provider = Some(Arc::new(GatewayCredentialProvider {
-            authority: authority.clone(),
-            static_credentials: s3_cfg.credentials.clone(),
-            quarantine: Arc::clone(&quarantine),
-            writers: Arc::clone(&writers),
-            shield: Arc::clone(&shield),
-        }));
-        s3_cfg.max_connections = config.max_connections;
-        s3_cfg.max_active_requests = config.max_active_requests;
-        s3_cfg.storage_workers = config.storage_workers;
-        s3_cfg.read_workers = config.read_workers;
-        s3_cfg.stream_buffer_bytes = config.stream_buffer_bytes;
-        s3_cfg.stream_buffer_count = config.stream_buffer_count;
-        s3_cfg.max_object_bytes = config.max_object_bytes;
-        s3_cfg.max_spool_bytes = config.max_spool_bytes;
-        s3_cfg.max_multipart_uploads = config.max_multipart_uploads;
-        s3_cfg.request_timeout = Duration::from_secs(config.request_timeout_seconds);
-        s3_cfg.multipart_ttl = Duration::from_secs(config.multipart_ttl_seconds);
-
-        let gateway = s3::Gateway::new(objects, s3_cfg)?;
+        let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
         let listener = TcpListener::bind(config.bind).await?;
         let s3_addr = listener.local_addr()?;
 
-        let (stop, mut stopping) = watch::channel(false);
+        let (stop, stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
-        let gw_clone = gateway.clone();
-        let middleware: Arc<dyn s3::HttpMiddleware> = Arc::new(crate::branch::BranchMiddleware);
-        let mut sync_stopping = stop.subscribe();
-        let sync_pool = pool.clone();
-        let sync_quarantine = Arc::clone(&quarantine);
-        let sync_auth = authority.clone();
-        let sync_task = tokio::spawn(async move {
-            loop {
-                let p = sync_pool.clone();
-                let q = Arc::clone(&sync_quarantine);
-                let a = sync_auth.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = sync_gateway_quarantine(&p, &q, a.as_deref());
-                })
-                .await;
-                tokio::select! {
-                    _ = sync_stopping.changed() => {
-                        if *sync_stopping.borrow() {
-                            break;
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                }
-            }
-        });
-        let task = tokio::spawn(async move {
-            let res = gw_clone
-                .serve_with_middleware(
-                    listener,
-                    async move {
-                        if !*stopping.borrow() {
-                            let _ = stopping.changed().await;
-                        }
-                    },
-                    Some(middleware),
-                )
-                .await;
-            let _ = exited_tx.send(());
-            res
-        });
+        let sync_task = spawn_quarantine_sync_task(
+            pool.clone(),
+            Arc::clone(&pipeline.quarantine),
+            authority.clone(),
+            stop.subscribe(),
+        );
+        let task = spawn_s3_listener_task(gateway.clone(), listener, stopping, exited_tx);
 
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
@@ -224,9 +283,9 @@ impl S3GatewayNode {
             sync_task: Some(sync_task),
             gateway: Some(gateway),
             authority,
-            quarantine,
-            shield,
-            outbox,
+            quarantine: pipeline.quarantine,
+            shield: pipeline.shield,
+            outbox: pipeline.outbox,
             metrics,
             bootstrap: Some(bootstrap_handle),
         })

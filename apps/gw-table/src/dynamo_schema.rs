@@ -35,14 +35,7 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         .ok_or_else(|| DynamoError::validation("CreateTable requires TableName"))?;
     TableName::validate_str(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
 
-    let id = match obj.get("TableId") {
-        Some(v) => TableId(
-            v.as_u64()
-                .ok_or_else(|| DynamoError::validation("TableId must be a positive integer"))?,
-        ),
-        None => deterministic_table_id(table_name),
-    };
-
+    let id = decode_table_id(obj, table_name)?;
     let attr_defs = decode_attr_definitions(obj.get("AttributeDefinitions"))?;
     let key_schema = decode_key_schema(
         obj.get("KeySchema")
@@ -50,61 +43,8 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         &attr_defs,
     )?;
 
-    let mut lsis = Vec::new();
-    if let Some(raw_lsis) = obj.get("LocalSecondaryIndexes") {
-        let arr = raw_lsis
-            .as_array()
-            .ok_or_else(|| DynamoError::validation("LocalSecondaryIndexes must be an array"))?;
-        for entry in arr {
-            let e = entry
-                .as_object()
-                .ok_or_else(|| DynamoError::validation("LSI entry must be an object"))?;
-            let name = e
-                .get("IndexName")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DynamoError::validation("LSI requires IndexName"))?;
-            let lsi_ks = decode_key_schema(
-                e.get("KeySchema")
-                    .ok_or_else(|| DynamoError::validation("LSI requires KeySchema"))?,
-                &attr_defs,
-            )?;
-            let sort_key = lsi_ks
-                .sort_key
-                .ok_or_else(|| DynamoError::validation("LSI KeySchema requires RANGE sort key"))?;
-            lsis.push(LocalSecondaryIndex {
-                name: name.to_owned(),
-                sort_key,
-                projection: decode_projection(e.get("Projection"))?,
-            });
-        }
-    }
-
-    let mut gsis = Vec::new();
-    if let Some(raw_gsis) = obj.get("GlobalSecondaryIndexes") {
-        let arr = raw_gsis
-            .as_array()
-            .ok_or_else(|| DynamoError::validation("GlobalSecondaryIndexes must be an array"))?;
-        for entry in arr {
-            let e = entry
-                .as_object()
-                .ok_or_else(|| DynamoError::validation("GSI entry must be an object"))?;
-            let name = e
-                .get("IndexName")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DynamoError::validation("GSI requires IndexName"))?;
-            let ks = decode_key_schema(
-                e.get("KeySchema")
-                    .ok_or_else(|| DynamoError::validation("GSI requires KeySchema"))?,
-                &attr_defs,
-            )?;
-            gsis.push(GlobalSecondaryIndex {
-                name: name.to_owned(),
-                key_schema: ks,
-                projection: decode_projection(e.get("Projection"))?,
-            });
-        }
-    }
-
+    let lsis = decode_lsis(obj.get("LocalSecondaryIndexes"), &attr_defs)?;
+    let gsis = decode_gsis(obj.get("GlobalSecondaryIndexes"), &attr_defs)?;
     let vector_indexes = decode_index_array(
         obj.get("VectorIndexes"),
         "VectorIndexes",
@@ -125,44 +65,8 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         "MultiVectorIndexes",
         decode_multi_vector_index,
     )?;
-
-    let ttl = match obj.get("TimeToLiveSpecification") {
-        Some(raw) => {
-            let t = raw.as_object().ok_or_else(|| {
-                DynamoError::validation("TimeToLiveSpecification must be an object")
-            })?;
-            let attr_name = t
-                .get("AttributeName")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DynamoError::validation("TTL requires AttributeName"))?;
-            let enabled = t.get("Enabled").and_then(Value::as_bool).unwrap_or(true);
-            Some(TtlSpec {
-                attr_name: attr_name.to_owned(),
-                enabled,
-            })
-        }
-        None => None,
-    };
-
-    let throughput = match obj.get("ProvisionedThroughput") {
-        Some(raw) => {
-            let p = raw.as_object().ok_or_else(|| {
-                DynamoError::validation("ProvisionedThroughput must be an object")
-            })?;
-            ProvisionedThroughput {
-                read_capacity_units: p
-                    .get("ReadCapacityUnits")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                write_capacity_units: p
-                    .get("WriteCapacityUnits")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            }
-        }
-        None => ProvisionedThroughput::default(),
-    };
-
+    let ttl = decode_ttl(obj.get("TimeToLiveSpecification"))?;
+    let throughput = decode_throughput(obj.get("ProvisionedThroughput"))?;
     let initial_partitions = obj
         .get("InitialPartitions")
         .and_then(Value::as_u64)
@@ -186,6 +90,121 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         .validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
     Ok((schema, initial_partitions))
+}
+
+fn decode_table_id(obj: &Map<String, Value>, table_name: &str) -> Result<TableId, DynamoError> {
+    match obj.get("TableId") {
+        Some(v) => Ok(TableId(v.as_u64().ok_or_else(|| {
+            DynamoError::validation("TableId must be a positive integer")
+        })?)),
+        None => Ok(deterministic_table_id(table_name)),
+    }
+}
+
+fn decode_lsis(
+    raw: Option<&Value>,
+    attr_defs: &BTreeMap<String, AttributeType>,
+) -> Result<Vec<LocalSecondaryIndex>, DynamoError> {
+    let Some(raw_lsis) = raw else {
+        return Ok(Vec::new());
+    };
+    let arr = raw_lsis
+        .as_array()
+        .ok_or_else(|| DynamoError::validation("LocalSecondaryIndexes must be an array"))?;
+    let mut lsis = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let e = entry
+            .as_object()
+            .ok_or_else(|| DynamoError::validation("LSI entry must be an object"))?;
+        let name = e
+            .get("IndexName")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DynamoError::validation("LSI requires IndexName"))?;
+        let lsi_ks = decode_key_schema(
+            e.get("KeySchema")
+                .ok_or_else(|| DynamoError::validation("LSI requires KeySchema"))?,
+            attr_defs,
+        )?;
+        let sort_key = lsi_ks
+            .sort_key
+            .ok_or_else(|| DynamoError::validation("LSI KeySchema requires RANGE sort key"))?;
+        lsis.push(LocalSecondaryIndex {
+            name: name.to_owned(),
+            sort_key,
+            projection: decode_projection(e.get("Projection"))?,
+        });
+    }
+    Ok(lsis)
+}
+
+fn decode_gsis(
+    raw: Option<&Value>,
+    attr_defs: &BTreeMap<String, AttributeType>,
+) -> Result<Vec<GlobalSecondaryIndex>, DynamoError> {
+    let Some(raw_gsis) = raw else {
+        return Ok(Vec::new());
+    };
+    let arr = raw_gsis
+        .as_array()
+        .ok_or_else(|| DynamoError::validation("GlobalSecondaryIndexes must be an array"))?;
+    let mut gsis = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let e = entry
+            .as_object()
+            .ok_or_else(|| DynamoError::validation("GSI entry must be an object"))?;
+        let name = e
+            .get("IndexName")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DynamoError::validation("GSI requires IndexName"))?;
+        let ks = decode_key_schema(
+            e.get("KeySchema")
+                .ok_or_else(|| DynamoError::validation("GSI requires KeySchema"))?,
+            attr_defs,
+        )?;
+        gsis.push(GlobalSecondaryIndex {
+            name: name.to_owned(),
+            key_schema: ks,
+            projection: decode_projection(e.get("Projection"))?,
+        });
+    }
+    Ok(gsis)
+}
+
+fn decode_ttl(raw: Option<&Value>) -> Result<Option<TtlSpec>, DynamoError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let t = raw
+        .as_object()
+        .ok_or_else(|| DynamoError::validation("TimeToLiveSpecification must be an object"))?;
+    let attr_name = t
+        .get("AttributeName")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DynamoError::validation("TTL requires AttributeName"))?;
+    let enabled = t.get("Enabled").and_then(Value::as_bool).unwrap_or(true);
+    Ok(Some(TtlSpec {
+        attr_name: attr_name.to_owned(),
+        enabled,
+    }))
+}
+
+fn decode_throughput(raw: Option<&Value>) -> Result<ProvisionedThroughput, DynamoError> {
+    let Some(raw) = raw else {
+        return Ok(ProvisionedThroughput::default());
+    };
+    let p = raw
+        .as_object()
+        .ok_or_else(|| DynamoError::validation("ProvisionedThroughput must be an object"))?;
+    Ok(ProvisionedThroughput {
+        read_capacity_units: p
+            .get("ReadCapacityUnits")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        write_capacity_units: p
+            .get("WriteCapacityUnits")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    })
 }
 
 fn decode_attr_definitions(

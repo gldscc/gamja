@@ -172,6 +172,15 @@ impl AutopilotAppConfig {
 
     /// Validate all configuration invariants before starting listeners or background tasks.
     pub fn validate(&self) -> Result<()> {
+        self.validate_timers_and_network()?;
+        self.validate_pki_and_tokens()?;
+        self.ai
+            .validate()
+            .map_err(|_| Error::InvalidArgument("invalid GAMJA_AI_* autopilot configuration"))?;
+        Ok(())
+    }
+
+    fn validate_timers_and_network(&self) -> Result<()> {
         if self.event_poll_interval_ms == 0 || self.event_poll_interval_ms > 3_600_000 {
             return Err(Error::InvalidArgument(
                 "autopilot event_poll_interval_ms must be in 1..=3600000",
@@ -183,11 +192,6 @@ impl AutopilotAppConfig {
             ));
         }
         validate_node_id(&self.node_id)?;
-        if self.api_token.as_ref().is_some_and(SecretString::is_empty) {
-            return Err(Error::InvalidArgument(
-                "autopilot api_token must not be empty when set",
-            ));
-        }
         validate_distinct_metrics_port(
             self.listen_addr,
             self.metrics_addr,
@@ -195,6 +199,15 @@ impl AutopilotAppConfig {
         )?;
         for endpoint in &self.controller_endpoints {
             validate_https_endpoint(endpoint)?;
+        }
+        Ok(())
+    }
+
+    fn validate_pki_and_tokens(&self) -> Result<()> {
+        if self.api_token.as_ref().is_some_and(SecretString::is_empty) {
+            return Err(Error::InvalidArgument(
+                "autopilot api_token must not be empty when set",
+            ));
         }
         if let Some(dir) = &self.tls_dir
             && dir.as_os_str().is_empty()
@@ -211,9 +224,6 @@ impl AutopilotAppConfig {
             }
             JoinToken::parse(token.expose_secret())?;
         }
-        self.ai
-            .validate()
-            .map_err(|_| Error::InvalidArgument("invalid GAMJA_AI_* autopilot configuration"))?;
         Ok(())
     }
 
@@ -254,6 +264,17 @@ fn apply_ai_env<F: Fn(&str) -> Option<String>>(
     cfg: &mut AutopilotConfig,
     env: &EnvReader<F>,
 ) -> Result<()> {
+    apply_ai_provider_and_models(cfg, env)?;
+    apply_ai_auth_and_limits(cfg, env)?;
+    cfg.apply_decision_ai_env(env.getter())
+        .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration"))?;
+    Ok(())
+}
+
+fn apply_ai_provider_and_models<F: Fn(&str) -> Option<String>>(
+    cfg: &mut AutopilotConfig,
+    env: &EnvReader<F>,
+) -> Result<()> {
     let mut provider_changed = false;
     if let Some(raw_provider) = env.get("GAMJA_AI_PROVIDER") {
         let parsed = match raw_provider.to_ascii_lowercase().as_str() {
@@ -287,7 +308,13 @@ fn apply_ai_env<F: Fn(&str) -> Option<String>>(
     } else if cfg.deep_model.trim().is_empty() {
         cfg.deep_model = DEFAULT_DEEP_MODEL.to_owned();
     }
+    Ok(())
+}
 
+fn apply_ai_auth_and_limits<F: Fn(&str) -> Option<String>>(
+    cfg: &mut AutopilotConfig,
+    env: &EnvReader<F>,
+) -> Result<()> {
     if let Some(key) = env.get("GAMJA_AI_API_KEY") {
         cfg.api_key = Some(SecretString::new(key));
     }
@@ -317,8 +344,6 @@ fn apply_ai_env<F: Fn(&str) -> Option<String>>(
         &mut cfg.request_timeout_secs,
         "invalid GAMJA_AI_REQUEST_TIMEOUT_SECS",
     )?;
-    cfg.apply_decision_ai_env(env.getter())
-        .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration"))?;
     Ok(())
 }
 

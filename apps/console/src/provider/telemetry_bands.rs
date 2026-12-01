@@ -27,134 +27,222 @@ pub(crate) struct TelemetryInputs<'a> {
 }
 
 pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> OverviewTelemetryBands {
-    let mut latency_histogram = default_latency_histogram();
-    let mut total_reads = 0u64;
-    let mut total_writes = 0u64;
-    let mut total_read_bytes = 0u64;
-    let mut total_write_bytes = 0u64;
-    let mut p0_total = 0u64;
-    let mut p1_total = 0u64;
-    let mut credit_stalls = 0u64;
+    let io = aggregate_live_io(inp.live_io);
+    let (p50_ms, p99_ms) = compute_latency_percentiles_ms(&io.latency_histogram);
+    let agents = aggregate_agent_band(inp.agents, inp.live_io, p99_ms);
 
-    for tel in inp.live_io {
-        total_reads = total_reads.saturating_add(tel.io.reads);
-        total_writes = total_writes.saturating_add(tel.io.writes);
-        total_read_bytes = total_read_bytes.saturating_add(tel.io.read_bytes);
-        total_write_bytes = total_write_bytes.saturating_add(tel.io.write_bytes);
-        for (dst, &src) in latency_histogram
+    let read_write_series = build_read_write_series(&inp, &io);
+    let capacity_waterfall =
+        build_capacity_waterfall(inp.analysis, inp.usage, agents.disk_committed);
+    let delta_overlay_pressure_pct = clamp_pct(agents.mem_used, agents.mem_budget);
+    let scrub_pct = clamp_pct(agents.scrub_healthy, agents.scrub_total);
+    let quic_pct = if agents.healthy_agents > 0 {
+        100.0
+    } else {
+        0.0
+    };
+    let workload_mix = build_workload_mix(&inp, &io);
+
+    OverviewTelemetryBands {
+        read_write_series,
+        latency_histogram: io.latency_histogram,
+        p50_ms,
+        p99_ms,
+        qos_pipe: QosPipeStats {
+            p0: io
+                .p0_total
+                .max(io.total_reads.saturating_add(io.total_writes)),
+            p1: io.p1_total,
+            p2: agents.scrub_total,
+            credit_stalls: io.credit_stalls,
+            quic_pct,
+        },
+        micro_stores: agents.micro_stores,
+        capacity_waterfall,
+        elastic_memory: ElasticMemorySummary {
+            used: agents.mem_used,
+            budget: agents.mem_budget,
+        },
+        delta_overlay_pressure_pct,
+        scrub_pct,
+        workload_mix,
+    }
+}
+
+struct LiveIoAggregate {
+    latency_histogram: Vec<u64>,
+    total_reads: u64,
+    total_writes: u64,
+    total_read_bytes: u64,
+    total_write_bytes: u64,
+    p0_total: u64,
+    p1_total: u64,
+    credit_stalls: u64,
+}
+
+fn aggregate_live_io(live_io: &[AgentTelemetry]) -> LiveIoAggregate {
+    let mut agg = LiveIoAggregate {
+        latency_histogram: default_latency_histogram(),
+        total_reads: 0,
+        total_writes: 0,
+        total_read_bytes: 0,
+        total_write_bytes: 0,
+        p0_total: 0,
+        p1_total: 0,
+        credit_stalls: 0,
+    };
+    for tel in live_io {
+        agg.total_reads = agg.total_reads.saturating_add(tel.io.reads);
+        agg.total_writes = agg.total_writes.saturating_add(tel.io.writes);
+        agg.total_read_bytes = agg.total_read_bytes.saturating_add(tel.io.read_bytes);
+        agg.total_write_bytes = agg.total_write_bytes.saturating_add(tel.io.write_bytes);
+        for (dst, &src) in agg
+            .latency_histogram
             .iter_mut()
             .zip(tel.io.latency.iter().take(LATENCY_HISTOGRAM_BUCKETS))
         {
             *dst = dst.saturating_add(src);
         }
-        p0_total = p0_total.saturating_add(tel.status.activity.transactions as u64);
-        p1_total = p1_total.saturating_add(tel.status.activity.read_views as u64);
-        credit_stalls = credit_stalls.saturating_add(
+        agg.p0_total = agg
+            .p0_total
+            .saturating_add(tel.status.activity.transactions as u64);
+        agg.p1_total = agg
+            .p1_total
+            .saturating_add(tel.status.activity.read_views as u64);
+        agg.credit_stalls = agg.credit_stalls.saturating_add(
             (tel.status.activity.write_waiters + tel.status.activity.journal_waiters) as u64,
         );
     }
+    agg
+}
 
-    let (p50_ms, p99_ms) = compute_latency_percentiles_ms(&latency_histogram);
-    let mut mem_used = 0u64;
-    let mut mem_budget = 0u64;
-    let mut disk_committed = 0u64;
-    let mut scrub_healthy = 0u64;
-    let mut scrub_total = 0u64;
-    let mut healthy_agents = 0usize;
-    let mut micro_stores = Vec::new();
+struct AgentBandAggregate {
+    mem_used: u64,
+    mem_budget: u64,
+    disk_committed: u64,
+    scrub_healthy: u64,
+    scrub_total: u64,
+    healthy_agents: usize,
+    micro_stores: Vec<MicroStoreCell>,
+}
 
-    for agent in inp.agents {
+fn aggregate_agent_band(
+    agents: &[AgentCardView],
+    live_io: &[AgentTelemetry],
+    fallback_p99_ms: f64,
+) -> AgentBandAggregate {
+    let mut agg = AgentBandAggregate {
+        mem_used: 0,
+        mem_budget: 0,
+        disk_committed: 0,
+        scrub_healthy: 0,
+        scrub_total: 0,
+        healthy_agents: 0,
+        micro_stores: Vec::new(),
+    };
+    for agent in agents {
         if matches!(agent.node_state, NodeState::Active | NodeState::Cordoned) {
-            healthy_agents += 1;
+            agg.healthy_agents += 1;
         }
-        mem_used = mem_used.saturating_add(agent.memory.used_bytes);
-        mem_budget = mem_budget.saturating_add(agent.memory.budget_bytes);
-        disk_committed = disk_committed.saturating_add(agent.disk.committed_bytes);
+        agg.mem_used = agg.mem_used.saturating_add(agent.memory.used_bytes);
+        agg.mem_budget = agg.mem_budget.saturating_add(agent.memory.budget_bytes);
+        agg.disk_committed = agg
+            .disk_committed
+            .saturating_add(agent.disk.committed_bytes);
 
         if let Some(rec) = agent
             .replication
             .as_ref()
             .and_then(|r| r.last_reconcile.as_ref())
         {
-            scrub_healthy = scrub_healthy.saturating_add(rec.stripes_healthy);
-            scrub_total = scrub_total
+            agg.scrub_healthy = agg.scrub_healthy.saturating_add(rec.stripes_healthy);
+            agg.scrub_total = agg
+                .scrub_total
                 .saturating_add(rec.stripes_healthy)
                 .saturating_add(rec.stripes_degraded);
         }
+        append_agent_micro_stores(&mut agg.micro_stores, agent, live_io, fallback_p99_ms);
+    }
+    agg
+}
 
-        let agent_live_p99 = inp
-            .live_io
-            .iter()
-            .find(|t| t.status.node_id == agent.node_id)
-            .map(|t| compute_latency_percentiles_ms(&t.io.latency).1)
-            .unwrap_or(p99_ms);
-        let agent_maint: Vec<String> = inp
-            .live_io
-            .iter()
-            .find(|t| t.status.node_id == agent.node_id)
-            .map(|t| {
-                t.status
-                    .in_flight_maintenance
-                    .iter()
-                    .map(|k| k.as_str().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pressure_pct = if agent.memory.budget_bytes > 0 {
-            (agent.memory.used_bytes as f64 / agent.memory.budget_bytes as f64 * 100.0)
-                .clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
+fn append_agent_micro_stores(
+    micro_stores: &mut Vec<MicroStoreCell>,
+    agent: &AgentCardView,
+    live_io: &[AgentTelemetry],
+    fallback_p99_ms: f64,
+) {
+    let live = live_io.iter().find(|t| t.status.node_id == agent.node_id);
+    let agent_live_p99 = live
+        .map(|t| compute_latency_percentiles_ms(&t.io.latency).1)
+        .unwrap_or(fallback_p99_ms);
+    let agent_maint: Vec<String> = live
+        .map(|t| {
+            t.status
+                .in_flight_maintenance
+                .iter()
+                .map(|k| k.as_str().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let pressure_pct = clamp_pct(agent.memory.used_bytes, agent.memory.budget_bytes);
 
-        if agent.devices.is_empty() {
-            if micro_stores.len() < MAX_MICRO_STORE_CELLS {
-                micro_stores.push(MicroStoreCell {
-                    id: agent.node_id.clone(),
-                    latency_ms: agent_live_p99,
-                    pressure_pct,
-                    in_flight_maintenance: agent_maint,
-                    memory_lease_bytes: agent.memory.used_bytes,
-                });
-            }
-        } else {
-            let per_dev_mem = agent.memory.used_bytes / agent.devices.len().max(1) as u64;
-            for dev in &agent.devices {
-                if micro_stores.len() >= MAX_MICRO_STORE_CELLS {
-                    break;
-                }
-                micro_stores.push(MicroStoreCell {
-                    id: format!("{}:disk-{}", agent.node_id, dev.id),
-                    latency_ms: agent_live_p99,
-                    pressure_pct,
-                    in_flight_maintenance: agent_maint.clone(),
-                    memory_lease_bytes: per_dev_mem,
-                });
-            }
+    if agent.devices.is_empty() {
+        if micro_stores.len() < MAX_MICRO_STORE_CELLS {
+            micro_stores.push(MicroStoreCell {
+                id: agent.node_id.clone(),
+                latency_ms: agent_live_p99,
+                pressure_pct,
+                in_flight_maintenance: agent_maint,
+                memory_lease_bytes: agent.memory.used_bytes,
+            });
         }
+        return;
     }
 
+    let per_dev_mem = agent.memory.used_bytes / agent.devices.len().max(1) as u64;
+    for dev in &agent.devices {
+        if micro_stores.len() >= MAX_MICRO_STORE_CELLS {
+            break;
+        }
+        micro_stores.push(MicroStoreCell {
+            id: format!("{}:disk-{}", agent.node_id, dev.id),
+            latency_ms: agent_live_p99,
+            pressure_pct,
+            in_flight_maintenance: agent_maint.clone(),
+            memory_lease_bytes: per_dev_mem,
+        });
+    }
+}
+
+fn build_read_write_series(inp: &TelemetryInputs<'_>, io: &LiveIoAggregate) -> ReadWriteSeries {
     let fallback_pt = (!inp.agents.is_empty()).then_some(ReadWritePoint {
         ts_ms: inp.now_ms,
-        read_bps: total_read_bytes as f64,
-        write_bps: total_write_bytes as f64,
-        read_iops: total_reads as f64,
-        write_iops: total_writes as f64,
+        read_bps: io.total_read_bytes as f64,
+        write_bps: io.total_write_bytes as f64,
+        read_iops: io.total_reads as f64,
+        write_iops: io.total_writes as f64,
     });
-    let read_write_series = ReadWriteSeries {
+    ReadWriteSeries {
         m15: map_history_points(inp.history_15m, fallback_pt),
         h1: map_history_points(inp.history_1h, fallback_pt),
         h6: map_history_points(inp.history_6h, fallback_pt),
-    };
+    }
+}
 
-    let capacity_waterfall = if let Some(an) = inp.analysis {
+fn build_capacity_waterfall(
+    analysis: Option<&CapacityAnalysis>,
+    usage: Option<&StorageUsageSummary>,
+    disk_committed: u64,
+) -> CapacityWaterfall {
+    if let Some(an) = analysis {
         CapacityWaterfall {
             logical: an.referenced_logical_bytes.max(an.unique_logical_bytes),
             fastcdc: an.unique_logical_bytes,
             zstd: an.stored_payload_bytes,
             physical: an.allocated_extent_bytes,
         }
-    } else if let Some(u) = inp.usage {
+    } else if let Some(u) = usage {
         let logical = u.total_logical_bytes.unwrap_or(disk_committed);
         let stored = u.total_stored_bytes.unwrap_or(disk_committed);
         CapacityWaterfall {
@@ -170,21 +258,11 @@ pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> Overvi
             zstd: disk_committed,
             physical: disk_committed,
         }
-    };
+    }
+}
 
-    let delta_overlay_pressure_pct = if mem_budget > 0 {
-        (mem_used as f64 / mem_budget as f64 * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let scrub_pct = if scrub_total > 0 {
-        (scrub_healthy as f64 / scrub_total as f64 * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let quic_pct = if healthy_agents > 0 { 100.0 } else { 0.0 };
-
-    let table_ops = inp
+fn build_workload_mix(inp: &TelemetryInputs<'_>, io: &LiveIoAggregate) -> WorkloadMix {
+    let table = inp
         .table_telemetry
         .map(|t| {
             t.read_ops_total
@@ -193,12 +271,12 @@ pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> Overvi
                 .saturating_add(t.vector_queries_total.unwrap_or(0))
         })
         .unwrap_or(0);
-    let s3_ops = inp
+    let s3 = inp
         .usage
         .and_then(|u| u.bucket_logical_bytes)
         .unwrap_or(0)
-        .max(total_reads.saturating_add(total_writes));
-    let oci_nfs_ops = inp
+        .max(io.total_reads.saturating_add(io.total_writes));
+    let oci_nfs = inp
         .usage
         .map(|u| {
             u.share_logical_bytes
@@ -206,34 +284,20 @@ pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> Overvi
                 .saturating_add(u.registry_logical_bytes.unwrap_or(0))
         })
         .unwrap_or(0);
-    let csi_ops = inp.agents.iter().map(|a| a.disk.gc_runs_total).sum::<u64>();
+    let csi = inp.agents.iter().map(|a| a.disk.gc_runs_total).sum::<u64>();
+    WorkloadMix {
+        s3,
+        table,
+        csi,
+        oci_nfs,
+    }
+}
 
-    OverviewTelemetryBands {
-        read_write_series,
-        latency_histogram,
-        p50_ms,
-        p99_ms,
-        qos_pipe: QosPipeStats {
-            p0: p0_total.max(total_reads.saturating_add(total_writes)),
-            p1: p1_total,
-            p2: scrub_total,
-            credit_stalls,
-            quic_pct,
-        },
-        micro_stores,
-        capacity_waterfall,
-        elastic_memory: ElasticMemorySummary {
-            used: mem_used,
-            budget: mem_budget,
-        },
-        delta_overlay_pressure_pct,
-        scrub_pct,
-        workload_mix: WorkloadMix {
-            s3: s3_ops,
-            table: table_ops,
-            csi: csi_ops,
-            oci_nfs: oci_nfs_ops,
-        },
+fn clamp_pct(numerator: u64, denominator: u64) -> f64 {
+    if denominator > 0 {
+        (numerator as f64 / denominator as f64 * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
     }
 }
 

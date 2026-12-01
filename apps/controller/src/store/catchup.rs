@@ -6,12 +6,16 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+const FRAME_HEADER_BYTES: usize = 36;
+
+type BatchMap = BTreeMap<u64, (ReplicatedBatch, Bytes)>;
 
 #[cfg(test)]
 pub(super) type SyncHook = Arc<dyn Fn() + Send + Sync>;
@@ -21,7 +25,7 @@ pub(super) type SyncHook = Arc<dyn Fn() + Send + Sync>;
 pub(super) struct CatchupLog {
     pub(super) path: PathBuf,
     pub(super) append_file: Option<File>,
-    pub(super) batches: BTreeMap<u64, (ReplicatedBatch, Bytes)>,
+    pub(super) batches: BatchMap,
     pub(super) approx_bytes: usize,
     pub(super) wal_syncs: Arc<AtomicU64>,
     #[cfg(test)]
@@ -37,7 +41,7 @@ pub(super) fn batch_entry_term(batch: &ReplicatedBatch) -> AuthorityTerm {
 
 fn encode_frame(batch: &ReplicatedBatch) -> Result<Bytes> {
     let payload = serde_json::to_vec(batch).map_err(backend)?;
-    let frame_len = 36usize.saturating_add(payload.len());
+    let frame_len = FRAME_HEADER_BYTES.saturating_add(payload.len());
     if frame_len > MAX_CATCHUP_LOG_BYTES {
         return Err(Error::ResourceExhausted(
             "single replicated batch exceeds 4 MiB catch-up log bound".into(),
@@ -51,6 +55,96 @@ fn encode_frame(batch: &ReplicatedBatch) -> Result<Bytes> {
     Ok(Bytes::from(frame))
 }
 
+enum DecodedFrame {
+    Batch {
+        order: u64,
+        batch: ReplicatedBatch,
+        frame: Bytes,
+        next_pos: usize,
+    },
+    TruncatedTail,
+}
+
+fn decode_next_frame(raw: &[u8], frame_start: usize) -> Result<DecodedFrame> {
+    if raw.len() - frame_start < FRAME_HEADER_BYTES {
+        // Truncated tail frame after crash -> truncate cleanly.
+        return Ok(DecodedFrame::TruncatedTail);
+    }
+    let Some(len_bytes) = raw
+        .get(frame_start..frame_start + 4)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+    else {
+        return Ok(DecodedFrame::TruncatedTail);
+    };
+    let Some(checksum) = raw
+        .get(frame_start + 4..frame_start + FRAME_HEADER_BYTES)
+        .and_then(|s| <[u8; 32]>::try_from(s).ok())
+    else {
+        return Ok(DecodedFrame::TruncatedTail);
+    };
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    let payload_start = frame_start + FRAME_HEADER_BYTES;
+    if len == 0 || len > MAX_CATCHUP_LOG_BYTES || raw.len() - payload_start < len {
+        // Torn tail frame -> truncate cleanly.
+        return Ok(DecodedFrame::TruncatedTail);
+    }
+    let frame_end = payload_start + len;
+    let payload = &raw[payload_start..frame_end];
+    if blake3::hash(payload).as_bytes() != &checksum {
+        if frame_end == raw.len() {
+            // Torn tail frame checksum mismatch -> truncate cleanly.
+            return Ok(DecodedFrame::TruncatedTail);
+        }
+        return Err(Error::Corruption(
+            "catchup.log mid-file BLAKE3 corruption detected".into(),
+        ));
+    }
+    let batch: ReplicatedBatch = serde_json::from_slice(payload)
+        .map_err(|_| Error::Corruption("corrupt ReplicatedBatch in catchup.log".into()))?;
+    batch.validate()?;
+    let order = batch.last_order();
+    let frame = Bytes::copy_from_slice(&raw[frame_start..frame_end]);
+    Ok(DecodedFrame::Batch {
+        order,
+        batch,
+        frame,
+        next_pos: frame_end,
+    })
+}
+
+fn replay_log_file(path: &Path) -> Result<(BatchMap, usize)> {
+    let mut batches = BTreeMap::new();
+    let mut approx_bytes = 0usize;
+    let mut file = File::open(path)?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+
+    let mut pos = 0usize;
+    let mut valid_end = 0usize;
+    while pos < raw.len() {
+        match decode_next_frame(&raw, pos)? {
+            DecodedFrame::TruncatedTail => break,
+            DecodedFrame::Batch {
+                order,
+                batch,
+                frame,
+                next_pos,
+            } => {
+                approx_bytes += next_pos - pos;
+                batches.insert(order, (batch, frame));
+                pos = next_pos;
+                valid_end = pos;
+            }
+        }
+    }
+    if valid_end < raw.len() {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(valid_end as u64)?;
+        file.sync_all()?;
+    }
+    Ok((batches, approx_bytes))
+}
+
 impl CatchupLog {
     #[cfg(test)]
     pub(super) fn open(path: PathBuf) -> Result<Self> {
@@ -58,66 +152,11 @@ impl CatchupLog {
     }
 
     pub(super) fn open_with_counter(path: PathBuf, wal_syncs: Arc<AtomicU64>) -> Result<Self> {
-        let mut batches = BTreeMap::new();
-        let mut approx_bytes = 0usize;
-        if path.is_file() {
-            let mut file = File::open(&path)?;
-            let mut raw = Vec::new();
-            file.read_to_end(&mut raw)?;
-            let mut pos = 0usize;
-            let mut valid_end = 0usize;
-            while pos < raw.len() {
-                if raw.len() - pos < 36 {
-                    // Truncated tail frame after crash -> truncate cleanly.
-                    break;
-                }
-                let frame_start = pos;
-                let Some(len_bytes) = raw
-                    .get(pos..pos + 4)
-                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                else {
-                    break;
-                };
-                let Some(checksum) = raw
-                    .get(pos + 4..pos + 36)
-                    .and_then(|s| <[u8; 32]>::try_from(s).ok())
-                else {
-                    break;
-                };
-                let len = u32::from_be_bytes(len_bytes) as usize;
-                pos += 36;
-                if len == 0 || len > MAX_CATCHUP_LOG_BYTES || raw.len() - pos < len {
-                    // Torn tail frame -> truncate cleanly.
-                    break;
-                }
-                let payload = &raw[pos..pos + len];
-                if blake3::hash(payload).as_bytes() != &checksum {
-                    if pos + len == raw.len() {
-                        // Torn tail frame checksum mismatch -> truncate cleanly.
-                        break;
-                    }
-                    return Err(Error::Corruption(
-                        "catchup.log mid-file BLAKE3 corruption detected".into(),
-                    ));
-                }
-                let batch: ReplicatedBatch = serde_json::from_slice(payload).map_err(|_| {
-                    Error::Corruption("corrupt ReplicatedBatch in catchup.log".into())
-                })?;
-                batch.validate()?;
-                let order = batch.last_order();
-                let frame_end = pos + len;
-                let frame = Bytes::copy_from_slice(&raw[frame_start..frame_end]);
-                batches.insert(order, (batch, frame));
-                approx_bytes += frame_end - frame_start;
-                pos = frame_end;
-                valid_end = pos;
-            }
-            if valid_end < raw.len() {
-                let file = OpenOptions::new().write(true).open(&path)?;
-                file.set_len(valid_end as u64)?;
-                file.sync_all()?;
-            }
-        }
+        let (batches, approx_bytes) = if path.is_file() {
+            replay_log_file(&path)?
+        } else {
+            (BTreeMap::new(), 0)
+        };
         Ok(Self {
             path,
             append_file: None,

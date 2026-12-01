@@ -45,37 +45,14 @@ pub fn run(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         [cmd, rest @ ..] if cmd == "block" => run_block(rest),
-        [cmd, path, capacity] if cmd == "create-image" => {
-            let pool =
-                pool::Pool::create_image(Path::new(path), number(capacity)?, Limits::default())?;
-            println!("{:?}", pool.stats()?);
-            Ok(())
-        }
+        [cmd, path, capacity] if cmd == "create-image" => run_create_image(path, capacity, None),
         [cmd, path, capacity, flag, approval_dir]
             if cmd == "create-image" && flag == "--approval-directory" =>
         {
-            let pool = pool::Pool::create_image_with_approval(
-                Path::new(path),
-                number(capacity)?,
-                Some(Path::new(approval_dir)),
-                Limits::default(),
-            )?;
-            println!("{:?}", pool.stats()?);
-            Ok(())
+            run_create_image(path, capacity, Some(Path::new(approval_dir)))
         }
         [cmd, path, rest @ ..] if cmd == "format-device" && !rest.is_empty() => {
-            let (approval_dir, require_blank) = parse_format_device(rest)?;
-            let pool = if require_blank {
-                pool::Pool::format_device_if_blank(
-                    Path::new(path),
-                    approval_dir,
-                    Limits::default(),
-                )?
-            } else {
-                pool::Pool::format_device(Path::new(path), approval_dir, Limits::default())?
-            };
-            println!("{:?}", pool.stats()?);
-            Ok(())
+            run_format_device(path, rest)
         }
         [cmd, config] if cmd == "inspect-devices" => {
             println!("{}", inspect_devices(Path::new(config))?);
@@ -85,90 +62,146 @@ pub fn run(args: &[OsString]) -> Result<()> {
             println!("{}", inspect_stripes(Path::new(config))?);
             Ok(())
         }
-        [cmd, config] if cmd == "info" => {
-            let cfg = OfflineConfig::read(Path::new(config))?;
-            let pool = cfg.open_offline()?;
-            println!("{:?}", pool.stats()?);
-            let backing = serde_json::to_string(&pool.raw_store().stable_backing_ids()?)
-                .map_err(|e| Error::Backend(Box::new(e)))?;
-            println!("kernel_backing_devices={backing}");
-            Ok(())
-        }
+        [cmd, config] if cmd == "info" => run_info(Path::new(config)),
         [cmd, config, rest @ ..] if (cmd == "gc-offline" || cmd == "gc") && rest.len() <= 2 => {
-            let mut options = pool::gc::Options::default();
-            if let Some(pages) = rest.first() {
-                options.max_mark_pages = number(pages)?;
-            }
-            if let Some(percent) = rest.get(1) {
-                options.relocate_below_percent = number(percent)?;
-            }
-            let cfg = OfflineConfig::read(Path::new(config))?;
-            println!(
-                "{:?}",
-                pool::Pool::collect_offline(
-                    &cfg.devices,
-                    cfg.approval_directory.as_deref(),
-                    cfg.limits()?,
-                    options,
-                    Duration::from_secs(60),
-                )?
-            );
-            Ok(())
+            run_gc_offline(Path::new(config), rest)
         }
-        [cmd, config] if cmd == "gc-physical" => {
-            let pool = OfflineConfig::read(Path::new(config))?.open_physical()?;
-            println!("{:?}", pool::gc::sweep_indexed(&pool)?);
-            Ok(())
-        }
+        [cmd, config] if cmd == "gc-physical" => run_gc_physical(Path::new(config), false),
         [cmd, config, option] if cmd == "gc-physical" && option == "--repack-index" => {
-            let pool = OfflineConfig::read(Path::new(config))?.open_physical()?;
-            println!("{:?}", pool::gc::repack_indexed(&pool)?);
-            Ok(())
+            run_gc_physical(Path::new(config), true)
         }
         [cmd, config, path, capacity] if cmd == "join-image" => {
-            let pool = OfflineConfig::read(Path::new(config))?.open_physical()?;
-            println!(
-                "device={}",
-                pool.join_image(Path::new(path), number(capacity)?)?
-            );
-            Ok(())
+            run_join_image(Path::new(config), Path::new(path), capacity)
         }
         [cmd, config, path, confirm]
             if cmd == "join-device" && confirm == "--destroy-existing-data" =>
         {
-            let pool = OfflineConfig::read(Path::new(config))?.open_physical()?;
-            println!("device={}", pool.join_device(Path::new(path))?);
-            Ok(())
+            run_join_device(Path::new(config), Path::new(path))
         }
         [cmd, config, device, capacity] if cmd == "grow-image" => {
-            let pool = OfflineConfig::read(Path::new(config))?.open_physical()?;
-            println!(
-                "capacity={}",
-                pool.grow_image(number(device)?, number(capacity)?)?
-            );
-            Ok(())
+            run_grow_image(Path::new(config), device, capacity)
         }
-        [cmd, config, device] if cmd == "grow-device" => {
-            let pool = OfflineConfig::read(Path::new(config))?.open_physical()?;
-            println!("capacity={}", pool.grow_device(number(device)?)?);
-            Ok(())
-        }
+        [cmd, config, device] if cmd == "grow-device" => run_grow_device(Path::new(config), device),
         [cmd, _config, device, candidate, rest @ ..]
             if cmd == "replace-device" && rest.len() <= 1 =>
         {
-            let device: u32 = number(device)?;
-            let candidate: usize = number(candidate)?;
-            let capacity_bytes: Option<u64> = rest.first().map(number).transpose()?;
-            dispatch_live_device_op(DeviceOpRequest::Replace {
-                device,
-                candidate,
-                capacity_bytes,
-            })
+            run_replace_device(device, candidate, rest)
         }
-        [cmd, _config, device] if cmd == "remove-device" => {
-            let device: u32 = number(device)?;
-            dispatch_live_device_op(DeviceOpRequest::Remove { device })
-        }
+        [cmd, _config, device] if cmd == "remove-device" => run_remove_device(device),
         _ => Err(Error::InvalidArgument(USAGE)),
     }
+}
+
+fn run_create_image(
+    path: &OsString,
+    capacity: &OsString,
+    approval_dir: Option<&Path>,
+) -> Result<()> {
+    let pool = match approval_dir {
+        Some(dir) => pool::Pool::create_image_with_approval(
+            Path::new(path),
+            number(capacity)?,
+            Some(dir),
+            Limits::default(),
+        )?,
+        None => pool::Pool::create_image(Path::new(path), number(capacity)?, Limits::default())?,
+    };
+    println!("{:?}", pool.stats()?);
+    Ok(())
+}
+
+fn run_format_device(path: &OsString, rest: &[OsString]) -> Result<()> {
+    let (approval_dir, require_blank) = parse_format_device(rest)?;
+    let pool = if require_blank {
+        pool::Pool::format_device_if_blank(Path::new(path), approval_dir, Limits::default())?
+    } else {
+        pool::Pool::format_device(Path::new(path), approval_dir, Limits::default())?
+    };
+    println!("{:?}", pool.stats()?);
+    Ok(())
+}
+
+fn run_info(config: &Path) -> Result<()> {
+    let cfg = OfflineConfig::read(config)?;
+    let pool = cfg.open_offline()?;
+    println!("{:?}", pool.stats()?);
+    let backing = serde_json::to_string(&pool.raw_store().stable_backing_ids()?)
+        .map_err(|e| Error::Backend(Box::new(e)))?;
+    println!("kernel_backing_devices={backing}");
+    Ok(())
+}
+
+fn run_gc_offline(config: &Path, rest: &[OsString]) -> Result<()> {
+    let mut options = pool::gc::Options::default();
+    if let Some(pages) = rest.first() {
+        options.max_mark_pages = number(pages)?;
+    }
+    if let Some(percent) = rest.get(1) {
+        options.relocate_below_percent = number(percent)?;
+    }
+    let cfg = OfflineConfig::read(config)?;
+    println!(
+        "{:?}",
+        pool::Pool::collect_offline(
+            &cfg.devices,
+            cfg.approval_directory.as_deref(),
+            cfg.limits()?,
+            options,
+            Duration::from_secs(60),
+        )?
+    );
+    Ok(())
+}
+
+fn run_gc_physical(config: &Path, repack_index: bool) -> Result<()> {
+    let pool = OfflineConfig::read(config)?.open_physical()?;
+    if repack_index {
+        println!("{:?}", pool::gc::repack_indexed(&pool)?);
+    } else {
+        println!("{:?}", pool::gc::sweep_indexed(&pool)?);
+    }
+    Ok(())
+}
+
+fn run_join_image(config: &Path, path: &Path, capacity: &OsString) -> Result<()> {
+    let pool = OfflineConfig::read(config)?.open_physical()?;
+    println!("device={}", pool.join_image(path, number(capacity)?)?);
+    Ok(())
+}
+
+fn run_join_device(config: &Path, path: &Path) -> Result<()> {
+    let pool = OfflineConfig::read(config)?.open_physical()?;
+    println!("device={}", pool.join_device(path)?);
+    Ok(())
+}
+
+fn run_grow_image(config: &Path, device: &OsString, capacity: &OsString) -> Result<()> {
+    let pool = OfflineConfig::read(config)?.open_physical()?;
+    println!(
+        "capacity={}",
+        pool.grow_image(number(device)?, number(capacity)?)?
+    );
+    Ok(())
+}
+
+fn run_grow_device(config: &Path, device: &OsString) -> Result<()> {
+    let pool = OfflineConfig::read(config)?.open_physical()?;
+    println!("capacity={}", pool.grow_device(number(device)?)?);
+    Ok(())
+}
+
+fn run_replace_device(device: &OsString, candidate: &OsString, rest: &[OsString]) -> Result<()> {
+    let device: u32 = number(device)?;
+    let candidate: usize = number(candidate)?;
+    let capacity_bytes: Option<u64> = rest.first().map(number).transpose()?;
+    dispatch_live_device_op(DeviceOpRequest::Replace {
+        device,
+        candidate,
+        capacity_bytes,
+    })
+}
+
+fn run_remove_device(device: &OsString) -> Result<()> {
+    let device: u32 = number(device)?;
+    dispatch_live_device_op(DeviceOpRequest::Remove { device })
 }

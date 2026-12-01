@@ -1,10 +1,5 @@
 //! Configuration for stateless `gamja-gw-table` (TOML + environment overrides).
 
-#[path = "config_bootstrap.rs"]
-mod config_bootstrap;
-
-pub use config_bootstrap::BootstrapSettings;
-use config_bootstrap::build_bootstrap_config;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +13,9 @@ use transport::{
     read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
     validate_distinct_metrics_port,
 };
+
+/// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
+pub type BootstrapSettings = transport::BootstrapSettings;
 
 const fn default_bind() -> SocketAddr {
     loopback_addr(8000)
@@ -235,7 +233,7 @@ impl TableGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        build_bootstrap_config(self.bootstrap.as_ref())
+        BootstrapSettings::resolve(self.bootstrap.as_ref(), "gamja-gw-table")
     }
 
     pub fn validate(&self) -> Result<()> {
