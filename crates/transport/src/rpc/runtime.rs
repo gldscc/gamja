@@ -90,13 +90,15 @@ impl RpcResponse {
     }
 }
 
+const CURRENT_THREAD_RECV_TIMEOUT: Duration = Duration::from_millis(100);
+
 pub(crate) enum RpcResponseBody {
     Buffered {
         bytes: Bytes,
         pos: usize,
     },
     Stream {
-        rx: tokio::sync::mpsc::Receiver<Result<Bytes>>,
+        rx: Option<tokio::sync::mpsc::Receiver<Result<Bytes>>>,
         current: Bytes,
         pos: usize,
         ended: bool,
@@ -106,7 +108,7 @@ pub(crate) enum RpcResponseBody {
 impl RpcResponseBody {
     pub(crate) fn stream(rx: tokio::sync::mpsc::Receiver<Result<Bytes>>) -> Self {
         Self::Stream {
-            rx,
+            rx: Some(rx),
             current: Bytes::new(),
             pos: 0,
             ended: false,
@@ -115,31 +117,49 @@ impl RpcResponseBody {
 }
 
 fn recv_stream_chunk(
-    rx: &mut tokio::sync::mpsc::Receiver<Result<Bytes>>,
+    rx_slot: &mut Option<tokio::sync::mpsc::Receiver<Result<Bytes>>>,
 ) -> io::Result<Option<Result<Bytes>>> {
+    let Some(rx) = rx_slot.as_mut() else {
+        return Ok(None);
+    };
     match tokio::runtime::Handle::try_current() {
         Err(_) => Ok(rx.blocking_recv()),
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             Ok(tokio::task::block_in_place(|| rx.blocking_recv()))
         }
         Ok(_) => {
-            // `blocking_recv` and `block_in_place` panic inside a `CurrentThread` runtime.
-            // Poll briefly when the producer runs on `RPC_RUNTIME`, otherwise return a clean I/O error.
-            for _ in 0..100 {
-                match rx.try_recv() {
-                    Ok(item) => return Ok(Some(item)),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(None),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                        // Brief OS-thread poll when CurrentThread runtime cannot block_in_place.
-                        #[allow(clippy::disallowed_methods)]
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
+            // Fast path: drain an already-buffered chunk or EOF without runtime handoff.
+            match rx.try_recv() {
+                Ok(item) => return Ok(Some(item)),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(None),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
             }
-            Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "cannot block on streaming RPC response from a current-thread Tokio runtime",
-            ))
+            // `blocking_recv` and `block_in_place` panic inside a `CurrentThread` runtime.
+            // Offload a bounded async `recv()` onto the dedicated multi-thread `RPC_RUNTIME`
+            // so producers on `RPC_RUNTIME` wake this reader immediately with zero sleep polling,
+            // while same-runtime producers still return `WouldBlock` without dropping `rx`.
+            let rt = rpc_runtime().map_err(|err| io::Error::other(err.to_string()))?;
+            let Some(mut rx) = rx_slot.take() else {
+                return Ok(None);
+            };
+            // Sync-to-async bridge onto dedicated RPC_RUNTIME when invoked from CurrentThread runtime.
+            #[allow(clippy::disallowed_methods)]
+            let (tx, wait_rx) = std::sync::mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let outcome = tokio::time::timeout(CURRENT_THREAD_RECV_TIMEOUT, rx.recv()).await;
+                let _ = tx.send((rx, outcome));
+            });
+            let (rx, outcome) = wait_rx
+                .recv()
+                .map_err(|_| io::Error::other("GJRPC01 runtime stream receive task dropped"))?;
+            *rx_slot = Some(rx);
+            match outcome {
+                Ok(item) => Ok(item),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "cannot block on streaming RPC response from a current-thread Tokio runtime",
+                )),
+            }
         }
     }
 }
@@ -212,5 +232,33 @@ pub(super) fn pump_reader_chunks(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn current_thread_stream_read_wakes_without_polling_and_preserves_rx_on_wouldblock() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
+        let mut body = RpcResponseBody::stream(rx);
+
+        // No producer yet -> returns WouldBlock cleanly while keeping `rx` intact.
+        let mut buf = [0u8; 16];
+        let err = body.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Producer running on RPC_RUNTIME delivers chunks asynchronously without sleep polling.
+        let rt = rpc_runtime().unwrap();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = tx.send(Ok(Bytes::from_static(b"hello "))).await;
+            let _ = tx.send(Ok(Bytes::from_static(b"stream"))).await;
+        });
+
+        let mut collected = Vec::new();
+        body.read_to_end(&mut collected).unwrap();
+        assert_eq!(collected, b"hello stream");
     }
 }

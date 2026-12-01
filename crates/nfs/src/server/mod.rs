@@ -34,6 +34,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+
+#[derive(Default)]
+struct StopWaiter {
+    stopped: Mutex<bool>,
+    notify: Condvar,
+}
+
+impl StopWaiter {
+    fn signal(&self) {
+        let mut stopped = self.stopped.lock_or_recover();
+        *stopped = true;
+        self.notify.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        let stopped = self.stopped.lock_or_recover();
+        if *stopped {
+            return;
+        }
+        let _ = self.notify.wait_timeout(stopped, timeout);
+    }
+}
+
 #[derive(Default)]
 struct Admission {
     paused: AtomicBool,
@@ -139,6 +163,7 @@ struct Shared {
     fenced: AtomicBool,
     state: Mutex<State>,
     stop: AtomicBool,
+    stop_waiter: StopWaiter,
     active: AtomicUsize,
     next_connection: AtomicU64,
     connections: Mutex<BTreeMap<u64, TcpStream>>,
@@ -287,6 +312,7 @@ impl Server {
                 fenced: AtomicBool::new(false),
                 state: Mutex::new(state),
                 stop: AtomicBool::new(false),
+                stop_waiter: StopWaiter::default(),
                 active: AtomicUsize::new(0),
                 next_connection: AtomicU64::new(1),
                 connections: Mutex::new(BTreeMap::new()),
@@ -380,9 +406,7 @@ impl Server {
                     workers.retain(|worker| !worker.is_finished());
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    // Dedicated nonblocking OS-thread NFS accept loop backoff.
-                    #[allow(clippy::disallowed_methods)]
-                    thread::sleep(Duration::from_millis(10))
+                    self.shared.stop_waiter.wait_timeout(ACCEPT_BACKOFF);
                 }
                 Err(error) => return Err(error),
             }
@@ -465,6 +489,7 @@ impl RunningServer {
     }
     fn stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.stop_waiter.signal();
         if let Ok(connections) = self.shared.connections.lock() {
             for stream in connections.values() {
                 let _ = stream.shutdown(Shutdown::Both);
@@ -559,5 +584,24 @@ mod tests {
         assert!(admitted.is_some());
         drop(admitted);
         running.shutdown().unwrap();
+    }
+
+    #[test]
+    fn stop_waiter_wakes_immediately_on_shutdown_signal() {
+        let waiter = Arc::new(super::StopWaiter::default());
+        let entered = Arc::new(Barrier::new(2));
+        let start = std::time::Instant::now();
+        let handle = {
+            let waiter = waiter.clone();
+            let entered = entered.clone();
+            thread::spawn(move || {
+                entered.wait();
+                waiter.wait_timeout(Duration::from_secs(2));
+            })
+        };
+        entered.wait();
+        waiter.signal();
+        handle.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(250));
     }
 }

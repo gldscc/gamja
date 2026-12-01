@@ -23,7 +23,9 @@ struct Follower {
     access: Access,
     offset: u64,
     body: Bytes,
-    done: mpsc::Sender<Result<()>>,
+    // Oneshot sync reply channel from the leader block writer to its coalesced follower.
+    #[allow(clippy::disallowed_types)]
+    done: mpsc::SyncSender<Result<()>>,
 }
 
 struct Offer<'a> {
@@ -79,7 +81,9 @@ impl Lane {
             let separate_sectors = first.access == access && first.offset != offset;
             let separate_volumes = self.cross_volume && first.access.volume != access.volume;
             if first.follower.is_none() && (separate_sectors || separate_volumes) {
-                let (done, receive) = mpsc::channel();
+                // Oneshot sync reply channel for a single coalesced block sector write.
+                #[allow(clippy::disallowed_methods)]
+                let (done, receive) = mpsc::sync_channel(1);
                 first.follower = Some(Follower {
                     access,
                     offset,
@@ -121,7 +125,7 @@ impl Lane {
             })
         });
         if let (Some(reply), Some(second)) = (reply, second) {
-            let _ = reply.send(second);
+            let _ = reply.try_send(second);
         }
         first
     }
