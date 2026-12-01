@@ -301,4 +301,77 @@ describe('hooks/useAsyncAction', () => {
     expect(result.current.status).toBe('idle');
     expect(result.current.error).toBeNull();
   });
+
+  it('uses latest mapError after rerender while preserving stable callback identities', async () => {
+    let prefix = 'v1';
+    const { result, rerender } = renderHook(
+      ({ label }) =>
+        useAsyncAction({
+          mapError: (err) => `${label}: ${err instanceof Error ? err.message : String(err)}`,
+        }),
+      { initialProps: { label: prefix } },
+    );
+
+    const initialRun = result.current.run;
+    const initialReset = result.current.reset;
+    const initialSetError = result.current.setError;
+
+    prefix = 'v2';
+    rerender({ label: prefix });
+
+    expect(result.current.run).toBe(initialRun);
+    expect(result.current.reset).toBe(initialReset);
+    expect(result.current.setError).toBe(initialSetError);
+
+    await act(async () => {
+      const outcome = await result.current.run(() => Promise.reject(new Error('timeout')));
+      expect(outcome).toEqual({ ok: false, error: 'v2: timeout', aborted: false });
+    });
+    expect(result.current.error).toBe('v2: timeout');
+  });
+
+  it('falls back to default message for whitespace-only Error.message and synchronous throws', async () => {
+    const { result } = renderHook(() => useAsyncAction());
+
+    await act(async () => {
+      const outcome = await result.current.run(() => Promise.reject(new Error('   ')));
+      expect(outcome).toEqual({ ok: false, error: 'Action failed.', aborted: false });
+    });
+    expect(result.current.error).toBe('Action failed.');
+
+    await act(async () => {
+      const outcome = await result.current.run(() => {
+        throw new Error('sync boom');
+      });
+      expect(outcome).toEqual({ ok: false, error: 'sync boom', aborted: false });
+    });
+    expect(result.current.error).toBe('sync boom');
+  });
+
+  it('treats plain objects with name AbortError as aborted and clears error on empty setError', async () => {
+    const onError = vi.fn();
+    const { result } = renderHook(() => useAsyncAction());
+
+    await act(async () => {
+      const outcome = await result.current.run(
+        () => Promise.reject({ name: 'AbortError', message: 'cancelled' }),
+        { onError },
+      );
+      expect(outcome).toEqual({ ok: false, error: null, aborted: true });
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toBeNull();
+    expect(onError).not.toHaveBeenCalled();
+
+    act(() => {
+      result.current.setError('Transient warning');
+    });
+    expect(result.current.status).toBe('error');
+
+    act(() => {
+      result.current.setError('');
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toBeNull();
+  });
 });

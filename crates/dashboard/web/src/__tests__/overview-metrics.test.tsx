@@ -1,0 +1,253 @@
+import { act, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as adminApi from '@/components/admin/adminApi';
+import { computePageWindow, paginateSlice } from '@/components/shared/PaginationBar';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import type { ClusterSnapshot, Snapshot } from '@/lib/types';
+import { OverviewView } from '@/views/admin/OverviewView';
+import { computeOverviewMetrics } from '@/views/admin/overview/overviewMetrics';
+import { FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, SAMPLE_AGENT } from './fixtures';
+
+vi.mock('@/components/admin/adminApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/admin/adminApi')>();
+  return {
+    ...actual,
+    loadNodeSnapshotSafe: vi.fn().mockResolvedValue(null),
+  };
+});
+
+const EMPTY_CLUSTER_SNAPSHOT: ClusterSnapshot = {
+  ...FULL_CLUSTER_SNAPSHOT,
+  agents: [],
+  tables: [],
+  table_telemetry: undefined,
+};
+
+function makeNodeSnapshot(): Snapshot {
+  return {
+    volume: {
+      capacity_bytes: 200 * 1024 ** 3,
+      committed_bytes: 50 * 1024 ** 3,
+    },
+    memory: {
+      budget_bytes: 2 * 1024 ** 3,
+      accounted_bytes: 512 * 1024 ** 2,
+    },
+    performance: {
+      read_iops: 3000,
+      write_iops: 1500,
+      read_bytes_per_second: 120_000_000,
+      write_bytes_per_second: 60_000_000,
+      p50_ms: 0.65,
+      p99_ms: 3.2,
+      compression_ratio: 1.5,
+      dedup_ratio: 2.0,
+    },
+    analysis: {
+      referenced_logical_bytes: 150 * 1024 ** 3,
+      unique_logical_bytes: 100 * 1024 ** 3,
+      stored_payload_bytes: 60 * 1024 ** 3,
+    },
+    storage_usage_summary: {
+      total_logical_bytes: 150 * 1024 ** 3,
+      bucket_logical_bytes: 20 * 1024 ** 3,
+      share_logical_bytes: 5 * 1024 ** 3,
+      registry_logical_bytes: 3 * 1024 ** 3,
+    },
+    history: [
+      { at_ms: 1_700_000_000_000, read_iops: 2000, write_iops: 1000, p99_ms: 2.5 },
+      { at_ms: 1_700_000_060_000, read_iops: 3000, write_iops: 1500, p99_ms: 3.2 },
+    ],
+    history_hour: [
+      { at_ms: 1_699_996_400_000, read_iops: 1500, write_iops: 800, p99_ms: 2.0 },
+    ],
+    history_six_hours: [],
+    devices: [],
+  } as unknown as Snapshot;
+}
+
+describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(adminApi.loadNodeSnapshotSafe).mockResolvedValue(null);
+  });
+
+  it('computes safe zero defaults when cluster has no agents, no telemetry, and no node snapshot', () => {
+    const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, null);
+
+    expect(metrics.totalCap).toBe(0);
+    expect(metrics.usedCap).toBe(0);
+    expect(metrics.capPct).toBe(0);
+    expect(metrics.totalIops).toBe(0);
+    expect(metrics.totalBps).toBe(0);
+    expect(metrics.p99Ms).toBe(0);
+    expect(metrics.p50Ms).toBe(0);
+    expect(metrics.s3HitRate).toBe(0);
+    expect(metrics.vecQueries).toBe(0);
+    expect(metrics.vecRecall).toBeNull();
+    expect(metrics.scrubPct).toBe(100);
+    expect(metrics.qos.quic_pct).toBe(0);
+    expect(metrics.histogram).toHaveLength(64);
+    expect(metrics.histogram.every((v) => v === 0)).toBe(true);
+  });
+
+  it('derives capacity, waterfall, latency, history sparklines, and workload mix from nodeSnap when telemetry is null', () => {
+    const nodeSnap = makeNodeSnapshot();
+    const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, nodeSnap);
+
+    expect(metrics.totalCap).toBe(200 * 1024 ** 3);
+    expect(metrics.usedCap).toBe(50 * 1024 ** 3);
+    expect(metrics.capPct).toBe(25);
+    expect(metrics.compRatio).toBe(1.5);
+    expect(metrics.dedupRatio).toBe(2.0);
+    expect(metrics.totalIops).toBe(4500);
+    expect(metrics.totalBps).toBe(180_000_000);
+    expect(metrics.p99Ms).toBe(3.2);
+    expect(metrics.p50Ms).toBe(0.65);
+    expect(metrics.memBudget).toBe(2 * 1024 ** 3);
+    expect(metrics.memUsed).toBe(512 * 1024 ** 2);
+    expect(metrics.waterfall).toEqual({
+      logical: 150 * 1024 ** 3,
+      fastcdc: 100 * 1024 ** 3,
+      zstd: 60 * 1024 ** 3,
+      physical: 50 * 1024 ** 3,
+    });
+    expect(metrics.workloadMix).toEqual({
+      s3: 20 * 1024 ** 3,
+      table: 0,
+      csi: 30 * 1024 ** 3,
+      oci_nfs: 8 * 1024 ** 3,
+    });
+    expect(metrics.rwSeries['15m']).toHaveLength(2);
+    expect(metrics.iopsSpark).toEqual([3000, 4500]);
+    expect(metrics.latSpark).toEqual([2.5, 3.2]);
+    // Fallback 64-bucket histogram populated because totalOps > 0
+    expect(metrics.histogram).toHaveLength(64);
+    expect(metrics.histogram.some((v) => v > 0)).toBe(true);
+  });
+
+  it('computes agent-level p99/p50, S3-FIFO hit rate, and degraded scrub percentage when telemetry is absent', () => {
+    const degradedAgent = {
+      ...SAMPLE_AGENT,
+      node_id: 'node-2',
+      node_state: 'degraded' as const,
+      p50_ms: 1.58,
+      p99_ms: 9.5,
+      memory: {
+        ...SAMPLE_AGENT.memory,
+        s3_fifo_hits_total: 200,
+        s3_fifo_misses_total: 800,
+      },
+    };
+    const snap: ClusterSnapshot = {
+      ...FULL_CLUSTER_SNAPSHOT,
+      agents: [SAMPLE_AGENT, degradedAgent],
+    };
+
+    const metrics = computeOverviewMetrics(snap, null, null);
+    expect(metrics.p99Ms).toBe(9.5);
+    expect(metrics.p50Ms).toBeCloseTo((0.42 + 1.58) / 2, 5);
+    // (9800 + 200) / (9800 + 200 + 200 + 800) = 10000 / 11000
+    expect(metrics.s3HitRate).toBeCloseTo((10000 / 11000) * 100, 3);
+    expect(metrics.scrubPct).toBe(50);
+  });
+
+  it('renders OverviewView cleanly with null telemetry and handles late nodeSnap resolution after unmount', async () => {
+    let resolveNodeSnap!: (v: Snapshot | null) => void;
+    vi.mocked(adminApi.loadNodeSnapshotSafe).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveNodeSnap = res;
+        }),
+    );
+
+    const { unmount } = render(
+      <TooltipProvider>
+        <OverviewView
+          snapshot={EMPTY_CLUSTER_SNAPSHOT}
+          telemetry={null}
+          csrfToken="csrf"
+          onOpenDetail={vi.fn()}
+          onTriggerAdminOp={vi.fn()}
+          onRefresh={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByText('Physical / Logical Capacity')).toBeInTheDocument();
+    expect(screen.getByText('Cluster IOPS')).toBeInTheDocument();
+    expect(screen.getByText('0 / 64 Micro-Stores active')).toBeInTheDocument();
+
+    unmount();
+    await act(async () => {
+      resolveNodeSnap(makeNodeSnapshot());
+      await Promise.resolve();
+    });
+  });
+
+  it('updates OverviewView KPIs when loadNodeSnapshotSafe resolves with node snapshot data', async () => {
+    vi.mocked(adminApi.loadNodeSnapshotSafe).mockResolvedValueOnce(makeNodeSnapshot());
+
+    render(
+      <TooltipProvider>
+        <OverviewView
+          snapshot={EMPTY_CLUSTER_SNAPSHOT}
+          telemetry={null}
+          csrfToken="csrf"
+          onOpenDetail={vi.fn()}
+          onTriggerAdminOp={vi.fn()}
+          onRefresh={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('3.0k Read · 1.5k Write')).toBeInTheDocument();
+    });
+    expect(screen.getByText('180 MB/s')).toBeInTheDocument();
+    expect(screen.getAllByText('50.0 GiB').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('25% / 200 GiB · 2.0x dedup · 1.5x zstd')).toBeInTheDocument();
+  });
+
+  it('uses explicit telemetry latency_histogram and read_write_series over fallbacks', () => {
+    const metrics = computeOverviewMetrics(FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, makeNodeSnapshot());
+    expect(metrics.histogram).toBe(FULL_TELEMETRY.latency_histogram);
+    expect(metrics.rwSeries).toBe(FULL_TELEMETRY.read_write_series);
+    expect(metrics.totalIops).toBe(18500);
+  });
+});
+
+describe('PaginationBar computePageWindow & paginateSlice boundary cases', () => {
+  it('clamps out-of-range page, zero total, and invalid pageSize safely', () => {
+    expect(computePageWindow(0, 1, 10)).toEqual({
+      page: 1,
+      pages: 1,
+      start: 0,
+      end: 0,
+      total: 0,
+      pageSize: 10,
+    });
+    expect(computePageWindow(25, -3, 10).page).toBe(1);
+    expect(computePageWindow(25, 99, 10)).toEqual({
+      page: 3,
+      pages: 3,
+      start: 20,
+      end: 25,
+      total: 25,
+      pageSize: 10,
+    });
+    expect(computePageWindow(10, Number.NaN, 0)).toEqual({
+      page: 1,
+      pages: 10,
+      start: 0,
+      end: 1,
+      total: 10,
+      pageSize: 1,
+    });
+    expect(computePageWindow(10, 1, Number.NaN).pageSize).toBe(10);
+
+    const exact = paginateSlice(['a', 'b', 'c', 'd'], 2, 2);
+    expect(exact.rows).toEqual(['c', 'd']);
+    expect(exact.window.pages).toBe(2);
+  });
+});

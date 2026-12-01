@@ -1,0 +1,473 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  ApiError,
+  askAutopilot,
+  buildBranchHeaders,
+  copyUserObject,
+  createUserRepository,
+  fetchJson,
+  getAuditLog,
+  getCatalog,
+  getOutboxEvents,
+  jsonPost,
+  jsonPut,
+  listAdminAutoRag,
+  listAdminBranches,
+  listAdminProjections,
+  listUserAutoRag,
+  listUserBranches,
+  putUserTableItem,
+  queryUserTableItems,
+  renameUserFile,
+  request,
+  sendUploadPart,
+  subscribeOutboxStream,
+  uploadCommand,
+  uploadFile,
+  userHybridSearchTable,
+  userMultiVecSearchTable,
+  withNotFoundFallback,
+} from '@/lib/api';
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: vi.fn().mockResolvedValue(body),
+    text: vi.fn().mockResolvedValue(typeof body === 'string' ? body : JSON.stringify(body)),
+  } as unknown as Response;
+}
+
+describe('lib/api/client.ts & endpoint wrappers', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('constructs ApiError with default and custom messages', () => {
+    const defErr = new ApiError(502);
+    expect(defErr).toBeInstanceOf(Error);
+    expect(defErr.name).toBe('ApiError');
+    expect(defErr.status).toBe(502);
+    expect(defErr.message).toBe('Request failed (502)');
+
+    const customErr = new ApiError(403, 'Forbidden bucket');
+    expect(customErr.status).toBe(403);
+    expect(customErr.message).toBe('Forbidden bucket');
+  });
+
+  it('buildBranchHeaders omits main/blank branches and invalid asOfMs, and floors positive asOfMs', () => {
+    expect(buildBranchHeaders()).toEqual({});
+    expect(buildBranchHeaders('main', 0)).toEqual({});
+    expect(buildBranchHeaders('  main  ', -50)).toEqual({});
+    expect(buildBranchHeaders('   ', Number.NaN)).toEqual({});
+    expect(buildBranchHeaders('feature-branch', 1700000000123.9)).toEqual({
+      'x-gamja-branch': 'feature-branch',
+      'x-gamja-as-of-ms': '1700000000123',
+    });
+  });
+
+  it('maps non-2xx HTTP statuses to ApiError and handles 204 No Content & text responses', async () => {
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({}, 401));
+    await expect(fetchJson('/auth/session')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 401,
+    });
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({}, 500));
+    await expect(fetchJson('/console/api/snapshot')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 500,
+    });
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse(null, 204));
+    expect(await request('/auth/logout', { method: 'POST' })).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse('plain-ok', 200));
+    expect(await request<string>('/health', { responseType: 'text' })).toBe('plain-ok');
+  });
+
+  it('propagates malformed JSON parsing errors from response.json()', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockRejectedValue(new SyntaxError('Unexpected token < in JSON')),
+      text: vi.fn(),
+    } as unknown as Response);
+
+    await expect(fetchJson('/console/api/broken')).rejects.toThrow('Unexpected token < in JSON');
+  });
+
+  it('aborts fetch when external AbortSignal is pre-aborted or aborted mid-flight', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort(new DOMException('already aborted', 'AbortError'));
+
+    fetchMock.mockImplementationOnce((_input, init) => {
+      expect(init?.signal?.aborted).toBe(true);
+      return Promise.reject(new DOMException('aborted', 'AbortError'));
+    });
+
+    await expect(fetchJson('/console/api/slow', { signal: preAborted.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+
+    const liveController = new AbortController();
+    let capturedSignal: AbortSignal | undefined;
+    fetchMock.mockImplementationOnce((_input, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('mid-flight abort', 'AbortError'));
+        });
+      });
+    });
+
+    const pending = fetchJson('/console/api/in-flight', { signal: liveController.signal });
+    expect(capturedSignal?.aborted).toBe(false);
+    liveController.abort();
+    expect(capturedSignal?.aborted).toBe(true);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('aborts slow requests when timeoutMs expires', async () => {
+    vi.useFakeTimers();
+    fetchMock.mockImplementationOnce((_input, init) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('timed out', 'AbortError'));
+        });
+      });
+    });
+
+    const pending = fetchJson('/console/api/hang', { timeoutMs: 250 });
+    const assertion = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(250);
+    await assertion;
+  });
+
+  it('jsonPost and jsonPut attach Content-Type, X-CSRF-Token, branch headers, and JSON body', async () => {
+    fetchMock.mockResolvedValue(makeJsonResponse({ ok: true }));
+
+    await jsonPost(
+      '/console/api/items',
+      { id: 1 },
+      'csrf-1',
+      { branchName: 'dev', asOfMs: 12345.7, headers: { 'X-Custom': 'yes' } },
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/console/api/items',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: '{"id":1}',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': 'csrf-1',
+          'X-Custom': 'yes',
+          'x-gamja-branch': 'dev',
+          'x-gamja-as-of-ms': '12345',
+        },
+      }),
+    );
+
+    await jsonPut('/console/api/config', { enabled: true }, 'csrf-2');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/config',
+      expect.objectContaining({
+        method: 'PUT',
+        body: '{"enabled":true}',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': 'csrf-2',
+        },
+      }),
+    );
+  });
+
+  it('withNotFoundFallback falls back only on 404/405 and rethrows other errors', async () => {
+    const fallback = vi.fn().mockResolvedValue('legacy-ok');
+
+    expect(
+      await withNotFoundFallback(() => Promise.reject(new ApiError(404)), fallback),
+    ).toBe('legacy-ok');
+    expect(
+      await withNotFoundFallback(() => Promise.reject(new ApiError(405)), fallback),
+    ).toBe('legacy-ok');
+    expect(fallback).toHaveBeenCalledTimes(2);
+
+    await expect(
+      withNotFoundFallback(() => Promise.reject(new ApiError(403)), fallback),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      withNotFoundFallback(() => Promise.reject(new Error('network reset')), fallback),
+    ).rejects.toThrow('network reset');
+    expect(fallback).toHaveBeenCalledTimes(2);
+  });
+
+  it('tables API attaches time-travel fields, falls back on 404/405, and guards malformed Auto-RAG arrays', async () => {
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ items: [], count: 0, next_cursor: null }));
+    await queryUserTableItems(
+      'docs/rag',
+      { mode: 'scan', limit: 25, cursor: 'c1' },
+      'csrf-t',
+      { branchName: 'exp-1', asOfMs: 9999.8 },
+    );
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/user/tables/docs%2Frag/items/query',
+      expect.objectContaining({
+        body: JSON.stringify({
+          mode: 'scan',
+          limit: 25,
+          cursor: 'c1',
+          branch_name: 'exp-1',
+          as_of_ms: 9999,
+        }),
+      }),
+    );
+
+    // Main branch and non-positive asOfMs are omitted from payload
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ ok: true }));
+    await putUserTableItem('docs', { pk: '1' }, 'csrf-t', { branchName: 'main', asOfMs: 0 });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/user/tables/docs/items/put',
+      expect.objectContaining({
+        body: JSON.stringify({ item: { pk: '1' } }),
+      }),
+    );
+
+    // userHybridSearchTable falls back to /console/api/tables/{name}/hybrid-search on 404
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({}, 404))
+      .mockResolvedValueOnce(makeJsonResponse({ table: 'docs', table_id: 1, items: [], plan: null }));
+    const hybridRes = await userHybridSearchTable('docs', { top_k: 5, explain: true }, 'csrf-t');
+    expect(hybridRes.table).toBe('docs');
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/tables/docs/hybrid-search');
+
+    // userMultiVecSearchTable falls back on 405
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({}, 405))
+      .mockResolvedValueOnce(makeJsonResponse({ table: 'docs', table_id: 1, items: [], plan: null }));
+    await userMultiVecSearchTable(
+      'docs',
+      { index_name: 'mv', query_vectors: [[0.1]], top_k: 5, explain: false },
+      'csrf-t',
+    );
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/tables/docs/multivec-search');
+
+    // Auto-RAG list normalizes missing/malformed policies payload to []
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ policies: null }));
+    expect(await listAdminAutoRag('ml-data')).toEqual([]);
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/admin/autorag?bucket=ml-data');
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({}));
+    expect(await listUserAutoRag()).toEqual([]);
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/autorag');
+  });
+
+  it('storage APIs handle pagination params, 404 command fallbacks, and empty list guards', async () => {
+    // getCatalog GET vs POST pagination
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ buckets: ['b1'], prefixes: [], objects: [] }));
+    await getCatalog();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/user/catalog',
+      expect.not.objectContaining({ method: 'POST' }),
+    );
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ buckets: ['b1'], prefixes: [], objects: [] }));
+    await getCatalog(
+      { bucket: 'b1', prefix: 'logs/', after: 'logs/a.txt', limit: 50, folders: false },
+      { csrf: 'csrf-c' },
+    );
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/user/catalog',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          bucket: 'b1',
+          prefix: 'logs/',
+          after: 'logs/a.txt',
+          limit: 50,
+          folders: false,
+        }),
+      }),
+    );
+
+    // copyUserObject, renameUserFile, createUserRepository fall back on 404
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({}, 404))
+      .mockResolvedValueOnce(makeJsonResponse({ ok: true }));
+    await copyUserObject(
+      { source_bucket: 'b1', source_key: 'k1', dest_bucket: 'b2', dest_key: 'k2' },
+      'csrf-s',
+    );
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/objects/command');
+
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({}, 404))
+      .mockResolvedValueOnce(makeJsonResponse({ ok: true }));
+    await renameUserFile({ share: 's1', path: 'a.txt', target: 'b.txt' }, 'csrf-s');
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/files/command');
+
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({}, 404))
+      .mockResolvedValueOnce(makeJsonResponse({ ok: true }));
+    await createUserRepository('org/app', 'csrf-s');
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/registry/command');
+
+    // Branches & projections normalize missing arrays and encode query params
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ branches: 'invalid' }));
+    expect(await listAdminBranches({ kind: 'bucket', target: 'ml-data' })).toEqual([]);
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
+      '/console/api/admin/branches?kind=bucket&target=ml-data',
+    );
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({}));
+    expect(await listUserBranches()).toEqual([]);
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ projections: null }));
+    expect(await listAdminProjections('s3_bucket')).toEqual([]);
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
+      '/console/api/admin/projections?source_kind=s3_bucket',
+    );
+  });
+
+  it('encodes pagination query strings for outbox events and audit logs', async () => {
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ events: [] }));
+    await getOutboxEvents({ since_seq: 12, limit: 100 });
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
+      '/console/api/events/outbox?since_seq=12&limit=100',
+    );
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ entries: [], head_seq: 0, head_hash: '' }));
+    await getAuditLog({ after_seq: 5, limit: 20 });
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
+      '/console/api/admin/audit?after_seq=5&limit=20',
+    );
+  });
+
+  it('askAutopilot serializes object context, trims string context, and omits blank context', async () => {
+    fetchMock.mockResolvedValue(makeJsonResponse({ answer: 'ok', grounded: true }));
+
+    await askAutopilot('why slow?', 'csrf-a', { kind: 'node', id: 'node-1', summary: 'high p99' });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/autopilot/ask',
+      expect.objectContaining({
+        body: JSON.stringify({
+          question: 'why slow?',
+          context: JSON.stringify({ kind: 'node', id: 'node-1', summary: 'high p99' }),
+        }),
+      }),
+    );
+
+    await askAutopilot('check quorum', 'csrf-a', '   ');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/autopilot/ask',
+      expect.objectContaining({
+        body: JSON.stringify({ question: 'check quorum' }),
+      }),
+    );
+  });
+
+  it('subscribeOutboxStream parses valid frames, ignores malformed JSON, and handles missing EventSource', () => {
+    vi.stubGlobal('EventSource', undefined);
+    expect(subscribeOutboxStream(0, vi.fn())).toBeNull();
+
+    const listeners: Record<string, (ev: Event) => void> = {};
+    let createdUrl = '';
+    class MockEventSource {
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        createdUrl = url;
+      }
+      addEventListener(name: string, fn: (ev: Event) => void) {
+        listeners[name] = fn;
+      }
+    }
+    vi.stubGlobal('EventSource', MockEventSource);
+
+    const onEvent = vi.fn();
+    const onError = vi.fn();
+    const src = subscribeOutboxStream(42, onEvent, onError);
+    expect(src).not.toBeNull();
+    expect(createdUrl).toBe('/console/api/events/stream?since_seq=42');
+
+    // Valid cloudevent frame
+    listeners.cloudevent({ data: JSON.stringify({ seq: 43, event: { type: 'node.up' } }) } as MessageEvent);
+    expect(onEvent).toHaveBeenCalledWith({ seq: 43, event: { type: 'node.up' } });
+
+    // Malformed JSON frame is silently ignored
+    listeners.cloudevent({ data: '{not-json' } as MessageEvent);
+    expect(onEvent).toHaveBeenCalledTimes(1);
+
+    // Error callback invoked
+    (src as unknown as MockEventSource).onerror?.();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it('upload helpers reject immediately on pre-aborted signal and map bucket/share kind in uploadCommand', async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+
+    const file = new File(['abc'], 'a.txt', { type: 'text/plain' });
+    await expect(
+      uploadFile('ml-data', 'a.txt', file, 'csrf-u', { kind: 'objects', signal: aborted.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    await expect(
+      sendUploadPart(
+        { csrf: 'csrf-u', kind: 'objects', share: 'ml-data', path: 'a.txt' },
+        'up-1',
+        1,
+        new Blob(['abc']),
+        'sha256base64',
+        { signal: aborted.signal },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ session: { id: 'up-1' }, parts: [], next_part: null }));
+    await uploadCommand(
+      { csrf: 'csrf-u', kind: 'objects', share: 'ml-data', path: 'a.txt' },
+      'init',
+      { size: 3 },
+    );
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/user/uploads/command',
+      expect.objectContaining({
+        body: JSON.stringify({
+          operation: 'init',
+          kind: 'bucket',
+          share: 'ml-data',
+          path: 'a.txt',
+          size: 3,
+        }),
+      }),
+    );
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ session: { id: 'up-2' }, parts: [], next_part: null }));
+    await uploadCommand(
+      { csrf: 'csrf-u', kind: 'files', share: 'team-files', path: 'doc.txt' },
+      'complete',
+      { id: 'up-2' },
+    );
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/user/uploads/command',
+      expect.objectContaining({
+        body: JSON.stringify({
+          operation: 'complete',
+          kind: 'share',
+          share: 'team-files',
+          path: 'doc.txt',
+          id: 'up-2',
+        }),
+      }),
+    );
+  });
+});
