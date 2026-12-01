@@ -1,13 +1,12 @@
 //! Three fixed rings. Rates are sample means; latency and memory are sampled maxima.
 use crate::model::Sample;
-use std::collections::VecDeque;
+use model::BoundedRing;
 pub(crate) struct History {
     rings: [Ring; 3],
 }
 struct Ring {
     width: u64,
-    limit: usize,
-    buckets: VecDeque<Bucket>,
+    buckets: BoundedRing<Bucket>,
 }
 struct Bucket {
     sample: Sample,
@@ -18,12 +17,11 @@ struct Bucket {
 }
 impl History {
     pub(crate) fn new(limit: usize) -> Self {
-        let limit = limit.min(60);
+        let limit = limit.clamp(1, 60);
         Self {
             rings: [900_000u64, 3_600_000, 21_600_000].map(|window| Ring {
                 width: window.div_ceil(limit as u64),
-                limit,
-                buckets: VecDeque::new(),
+                buckets: BoundedRing::new(limit),
             }),
         }
     }
@@ -51,12 +49,12 @@ impl Ring {
         if self.buckets.back().is_some_and(|b| b.sample.at_ms > start) {
             self.buckets.clear();
         }
-        while self.buckets.front().is_some_and(|b| {
-            b.sample
-                .at_ms
-                .saturating_add(self.width * self.limit as u64)
-                <= start
-        }) {
+        let window = self.width * self.buckets.capacity() as u64;
+        while self
+            .buckets
+            .front()
+            .is_some_and(|b| b.sample.at_ms.saturating_add(window) <= start)
+        {
             self.buckets.pop_front();
         }
         if self.buckets.back().is_none_or(|b| b.sample.at_ms != start) {
@@ -83,9 +81,6 @@ impl Ring {
         b.sample.p99_ms = maximum(b.sample.p99_ms, sample.p99_ms);
         b.sample.rss_bytes = b.sample.rss_bytes.max(sample.rss_bytes);
         b.sample.accounted_bytes = b.sample.accounted_bytes.max(sample.accounted_bytes);
-        while self.buckets.len() > self.limit {
-            self.buckets.pop_front();
-        }
     }
 }
 fn maximum(a: Option<f64>, b: Option<f64>) -> Option<f64> {

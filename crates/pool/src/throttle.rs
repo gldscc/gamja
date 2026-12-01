@@ -6,7 +6,11 @@
 //! deterministic [`Clock`]s for unit/integration tests and monotonic [`Instant`] clocks with
 //! interruptible bounded sleep slices for production background worker threads.
 
-use model::{Error, Result, time::Clock};
+use model::{
+    Error, Result,
+    time::Clock,
+    token_bucket::{AtomicTokenBucket, MonotonicClock, RateLimitDecision},
+};
 use std::{
     fmt,
     sync::{
@@ -17,38 +21,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SUB_TOKENS_PER_BYTE: u128 = 1_000_000_000;
-const MIN_SLEEP_MICROS: u64 = 500;
 const MAX_SLEEP_MILLIS: u64 = 20;
 
-enum TimeSource {
-    Clock {
-        clock: Arc<dyn Clock>,
-        last_refill_ms: u64,
-    },
-    Monotonic {
-        last_refill: Instant,
-    },
-}
-
-/// Deterministic byte-rate token-bucket throttler with optional debt tracking and
-/// interruptible blocking acquisition.
+/// Deterministic byte-rate token-bucket throttler backed by [`AtomicTokenBucket`],
+/// supporting optional overshoot debt tracking and interruptible blocking acquisition.
 pub struct BandwidthBucket {
-    rate_bytes_per_sec: u64,
-    burst_bytes: u64,
-    max_sub_tokens: u128,
-    sub_tokens: u128,
-    debt_sub_tokens: u128,
-    time: TimeSource,
+    bucket: AtomicTokenBucket,
 }
 
 impl fmt::Debug for BandwidthBucket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BandwidthBucket")
-            .field("rate_bytes_per_sec", &self.rate_bytes_per_sec)
-            .field("burst_bytes", &self.burst_bytes)
+            .field("rate_bytes_per_sec", &self.rate_bytes_per_sec())
+            .field("burst_bytes", &self.burst_bytes())
             .field("available_bytes", &self.available_bytes())
-            .field("debt_bytes", &(self.debt_sub_tokens / SUB_TOKENS_PER_BYTE))
+            .field("debt_bytes", &self.bucket.debt_tokens())
             .finish()
     }
 }
@@ -56,102 +43,36 @@ impl fmt::Debug for BandwidthBucket {
 impl BandwidthBucket {
     /// Construct a monotonic-clock [`BandwidthBucket`] starting full at `burst_bytes`.
     pub fn new(rate_bytes_per_sec: u64, burst_bytes: u64) -> Self {
-        Self::build(
+        Self::with_clock(
             rate_bytes_per_sec,
             burst_bytes,
-            TimeSource::Monotonic {
-                last_refill: Instant::now(),
-            },
+            Arc::new(MonotonicClock::new()),
         )
     }
 
     /// Construct a [`BandwidthBucket`] driven by an injected deterministic [`Clock`].
     pub fn with_clock(rate_bytes_per_sec: u64, burst_bytes: u64, clock: Arc<dyn Clock>) -> Self {
-        let last_refill_ms = clock.now_ms();
-        Self::build(
-            rate_bytes_per_sec,
-            burst_bytes,
-            TimeSource::Clock {
-                clock,
-                last_refill_ms,
-            },
-        )
-    }
-
-    fn build(rate_bytes_per_sec: u64, burst_bytes: u64, time: TimeSource) -> Self {
-        let rate = rate_bytes_per_sec.max(1);
-        let burst = burst_bytes.max(1);
-        let max_sub_tokens = u128::from(burst).saturating_mul(SUB_TOKENS_PER_BYTE);
         Self {
-            rate_bytes_per_sec: rate,
-            burst_bytes: burst,
-            max_sub_tokens,
-            sub_tokens: max_sub_tokens,
-            debt_sub_tokens: 0,
-            time,
+            bucket: AtomicTokenBucket::with_clock_clamped(rate_bytes_per_sec, burst_bytes, clock),
         }
     }
 
     pub const fn rate_bytes_per_sec(&self) -> u64 {
-        self.rate_bytes_per_sec
+        self.bucket.rate_per_sec()
     }
 
     pub const fn burst_bytes(&self) -> u64 {
-        self.burst_bytes
+        self.bucket.burst()
     }
 
     /// Whole bytes currently available in the bucket without refilling.
     pub fn available_bytes(&self) -> u64 {
-        (self.sub_tokens / SUB_TOKENS_PER_BYTE) as u64
+        self.bucket.available_tokens()
     }
 
     /// Refill tokens using the elapsed time from the configured clock source.
     pub fn refill(&mut self) {
-        let elapsed_ns = match &mut self.time {
-            TimeSource::Clock {
-                clock,
-                last_refill_ms,
-            } => {
-                let now_ms = clock.now_ms();
-                if now_ms <= *last_refill_ms {
-                    return;
-                }
-                let delta_ms = now_ms - *last_refill_ms;
-                *last_refill_ms = now_ms;
-                u128::from(delta_ms).saturating_mul(1_000_000)
-            }
-            TimeSource::Monotonic { last_refill } => {
-                let now = Instant::now();
-                let elapsed = now.saturating_duration_since(*last_refill);
-                if elapsed.is_zero() {
-                    return;
-                }
-                *last_refill = now;
-                elapsed.as_nanos()
-            }
-        };
-        self.refill_elapsed_ns(elapsed_ns);
-    }
-
-    fn refill_elapsed_ns(&mut self, elapsed_ns: u128) {
-        if elapsed_ns == 0 {
-            return;
-        }
-        let added = elapsed_ns.saturating_mul(u128::from(self.rate_bytes_per_sec));
-        if self.debt_sub_tokens > 0 {
-            if added <= self.debt_sub_tokens {
-                self.debt_sub_tokens -= added;
-                return;
-            }
-            let net = added - self.debt_sub_tokens;
-            self.debt_sub_tokens = 0;
-            self.sub_tokens = self.sub_tokens.saturating_add(net).min(self.max_sub_tokens);
-        } else {
-            self.sub_tokens = self
-                .sub_tokens
-                .saturating_add(added)
-                .min(self.max_sub_tokens);
-        }
+        self.bucket.refill();
     }
 
     /// Return whether `needed_bytes` can be spent right now without blocking.
@@ -159,75 +80,32 @@ impl BandwidthBucket {
     /// Single items larger than `burst_bytes` are admitted once the bucket has refilled
     /// to a full burst, with the excess tracked as future refill debt in [`Self::spend`].
     pub fn can_spend(&self, needed_bytes: u64) -> bool {
-        if needed_bytes == 0 {
-            return true;
-        }
-        let available = self.available_bytes();
-        available >= needed_bytes
-            || (needed_bytes > self.burst_bytes && available >= self.burst_bytes)
+        self.bucket.can_spend(needed_bytes)
     }
 
     /// Deduct `spent_bytes` from the bucket, recording any overshoot as future refill debt.
     pub fn spend(&mut self, spent_bytes: u64) {
-        if spent_bytes == 0 {
-            return;
-        }
-        let cost = u128::from(spent_bytes).saturating_mul(SUB_TOKENS_PER_BYTE);
-        if cost <= self.sub_tokens {
-            self.sub_tokens -= cost;
-        } else {
-            let deficit = cost - self.sub_tokens;
-            self.sub_tokens = 0;
-            self.debt_sub_tokens = self.debt_sub_tokens.saturating_add(deficit);
-        }
+        self.bucket.spend(spent_bytes);
     }
 
     /// Refill and atomically reserve `needed_bytes` if permitted without sleeping.
     pub fn try_acquire(&mut self, needed_bytes: u64) -> bool {
-        self.refill();
-        if !self.can_spend(needed_bytes) {
-            return false;
-        }
-        self.spend(needed_bytes);
-        true
+        self.bucket.try_acquire_with_debt_now(needed_bytes)
     }
 
     /// Refill and consume `step_bytes` (must be `<= burst_bytes`), or return the bounded
     /// sleep slice needed before retrying.
     pub fn try_consume_step(&mut self, step_bytes: u64) -> Option<Duration> {
-        self.refill();
         if step_bytes == 0 {
+            self.bucket.refill();
             return None;
         }
-        let step = step_bytes.min(self.burst_bytes);
-        if self.available_bytes() >= step {
-            self.spend(step);
-            None
-        } else {
-            Some(self.sleep_slice_for(step))
-        }
-    }
-
-    fn sleep_slice_for(&self, step_bytes: u64) -> Duration {
-        let target_sub = u128::from(step_bytes).saturating_mul(SUB_TOKENS_PER_BYTE);
-        let deficit_sub = self
-            .debt_sub_tokens
-            .saturating_add(target_sub.saturating_sub(self.sub_tokens));
-        let needed_ns = deficit_sub.div_ceil(u128::from(self.rate_bytes_per_sec));
-        match &self.time {
-            TimeSource::Clock { .. } => {
-                let ms = u64::try_from(needed_ns.div_ceil(1_000_000))
-                    .unwrap_or(u64::MAX)
-                    .clamp(1, MAX_SLEEP_MILLIS);
-                Duration::from_millis(ms)
-            }
-            TimeSource::Monotonic { .. } => {
-                let ns = u64::try_from(needed_ns).unwrap_or(u64::MAX);
-                Duration::from_nanos(ns).clamp(
-                    Duration::from_micros(MIN_SLEEP_MICROS),
-                    Duration::from_millis(MAX_SLEEP_MILLIS),
-                )
-            }
+        let step = step_bytes.min(self.burst_bytes());
+        match self.bucket.try_consume_now(step) {
+            RateLimitDecision::Allow => None,
+            RateLimitDecision::Throttled { retry_after_ms } => Some(Duration::from_millis(
+                retry_after_ms.clamp(1, MAX_SLEEP_MILLIS),
+            )),
         }
     }
 
@@ -242,7 +120,7 @@ impl BandwidthBucket {
         let mut remaining = bytes;
         let mut slept = Duration::ZERO;
         while remaining > 0 {
-            let step = remaining.min(self.burst_bytes);
+            let step = remaining.min(self.burst_bytes());
             loop {
                 if stop.load(Ordering::Acquire) {
                     return Err(Error::ResourceExhausted(

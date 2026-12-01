@@ -11,13 +11,8 @@ use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
     PartitionId, PartitionRange, TableId, TableName, TablePort, TableSchema, VectorSearchPort,
 };
-use model::{CachePadded, ClockCache, Error};
-use std::{
-    borrow::Borrow,
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
-};
+use model::{Error, ShardedClockCache};
+use std::sync::Arc;
 use transport::{
     AgentPool, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
     DeleteTableRequest, DescribeTableReply, DescribeTableRequest, DirectoryFetcher,
@@ -26,106 +21,6 @@ use transport::{
 
 /// Default bounded cache capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
-const CLOCK_CACHE_SHARDS: usize = 16;
-
-/// 16-shard cache-line-padded bounded CLOCK cache for concurrent read-mostly lookups.
-pub(crate) struct ShardedClockCache<K, V> {
-    shard_mask: usize,
-    shards: [CachePadded<RwLock<ClockCache<K, V>>>; CLOCK_CACHE_SHARDS],
-}
-
-impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
-    pub(crate) fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        let use_multi = cap >= CLOCK_CACHE_SHARDS;
-        let shard_mask = if use_multi { CLOCK_CACHE_SHARDS - 1 } else { 0 };
-        let shards = if use_multi {
-            let base = cap / CLOCK_CACHE_SHARDS;
-            let rem = cap % CLOCK_CACHE_SHARDS;
-            std::array::from_fn(|idx| {
-                CachePadded::new(RwLock::new(ClockCache::new(base + usize::from(idx < rem))))
-            })
-        } else {
-            std::array::from_fn(|idx| {
-                let shard_cap = if idx == 0 { cap } else { 1 };
-                CachePadded::new(RwLock::new(ClockCache::new(shard_cap)))
-            })
-        };
-        Self { shard_mask, shards }
-    }
-
-    #[inline]
-    fn shard_index<Q: Hash + ?Sized>(&self, key: &Q) -> usize {
-        if self.shard_mask == 0 {
-            return 0;
-        }
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        let h = hasher.finish();
-        ((h ^ (h >> 32)) as usize) & self.shard_mask
-    }
-
-    #[inline]
-    fn read_shard<Q: Hash + ?Sized>(&self, key: &Q) -> RwLockReadGuard<'_, ClockCache<K, V>> {
-        self.shards[self.shard_index(key)]
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    #[inline]
-    fn write_shard<Q: Hash + ?Sized>(&self, key: &Q) -> RwLockWriteGuard<'_, ClockCache<K, V>> {
-        self.shards[self.shard_index(key)]
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        (0..=self.shard_mask)
-            .map(|idx| {
-                self.shards[idx]
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len()
-            })
-            .sum()
-    }
-
-    pub(crate) fn get<Q>(&self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
-        V: Clone,
-    {
-        self.read_shard(key).get(key).cloned()
-    }
-
-    pub(crate) fn insert(&self, key: K, value: V) -> Option<V>
-    where
-        K: Clone,
-    {
-        self.write_shard(&key).insert(key, value)
-    }
-
-    pub(crate) fn remove<Q>(&self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
-    {
-        self.write_shard(key).remove(key)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn total_capacity(&self) -> usize {
-        (0..=self.shard_mask)
-            .map(|idx| {
-                self.shards[idx]
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .capacity()
-            })
-            .sum()
-    }
-}
 
 pub(crate) fn is_partition_retryable_error(error: &Error) -> bool {
     if is_partition_moved_error(error) {
@@ -445,19 +340,16 @@ impl VectorGatewayBackend for LiveTableBackend {
 mod sharded_clock_tests {
     use super::*;
     use crate::test_support::make_schema;
+    use model::cache::DEFAULT_SHARDED_CACHE_SHARDS;
     use std::sync::Barrier;
 
     #[test]
     fn sharded_clock_cache_distributes_across_16_padded_shards_and_bounds_capacity() {
-        assert_eq!(
-            std::mem::align_of::<CachePadded<RwLock<ClockCache<TableId, Arc<TableSchema>>>>>(),
-            model::CACHE_LINE_ALIGN
-        );
         let by_name: ShardedClockCache<Arc<str>, Arc<TableSchema>> = ShardedClockCache::new(64);
         let by_id: ShardedClockCache<TableId, Arc<TableSchema>> = ShardedClockCache::new(64);
         assert_eq!(
-            (by_name.shard_mask, by_id.shard_mask),
-            (CLOCK_CACHE_SHARDS - 1, CLOCK_CACHE_SHARDS - 1)
+            (by_name.shard_count(), by_id.shard_count()),
+            (DEFAULT_SHARDED_CACHE_SHARDS, DEFAULT_SHARDED_CACHE_SHARDS)
         );
         assert_eq!((by_name.total_capacity(), by_id.total_capacity()), (64, 64));
 
@@ -484,21 +376,9 @@ mod sharded_clock_tests {
         });
 
         assert_eq!((by_name.len(), by_id.len()), (64, 64));
-        for idx in 0..CLOCK_CACHE_SHARDS {
-            assert_eq!(
-                by_name.shards[idx]
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len(),
-                4
-            );
-            assert_eq!(
-                by_id.shards[idx]
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len(),
-                4
-            );
+        for idx in 0..DEFAULT_SHARDED_CACHE_SHARDS {
+            assert_eq!(by_name.shard_len(idx), Some(4));
+            assert_eq!(by_id.shard_len(idx), Some(4));
         }
         for id in 0..1024u64 {
             if let Some(rem) = by_name.remove(format!("tbl-{id}").as_str()) {

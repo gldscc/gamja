@@ -20,10 +20,9 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId},
     routing::ShardId,
 };
-use model::{CachePadded, MutexExt, Result, RwLockExt};
+use model::{MutexExt, Result, ShardedClockCache};
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use transport::{
@@ -32,9 +31,6 @@ use transport::{
 };
 
 const MAX_CACHED_STATE_NAMESPACES: usize = 256;
-const STATE_CACHE_SHARDS: usize = 16;
-const MAX_CACHED_STATE_NAMESPACES_PER_SHARD: usize =
-    MAX_CACHED_STATE_NAMESPACES / STATE_CACHE_SHARDS;
 
 pub(super) struct DataServices {
     pub(super) catalog: Arc<Catalog>,
@@ -318,7 +314,9 @@ fn build_state_services(
     let shield_state: Arc<dyn StateStore> = Arc::new(ShieldStateHandler::new(shield.clone()));
 
     let state_owner = storage.owner.clone();
-    let state_cache = Arc::new(ShardedStateCache::new());
+    let state_cache = Arc::new(ShardedClockCache::<String, Arc<dyn StateStore>>::new(
+        MAX_CACHED_STATE_NAMESPACES,
+    ));
     StateServices::new().with_resolver(Arc::new(move |ns: &str| {
         if ns == crate::table_runtime::BRANCH_TABLE_STATE_NS {
             return Ok(branch_table_state.clone());
@@ -333,54 +331,12 @@ fn build_state_services(
     }))
 }
 
-type StateCacheShard = CachePadded<RwLock<BTreeMap<String, Arc<dyn StateStore>>>>;
-
-struct ShardedStateCache {
-    shards: [StateCacheShard; STATE_CACHE_SHARDS],
-}
-
-impl ShardedStateCache {
-    fn new() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
-        }
-    }
-
-    fn shard(&self, ns: &str) -> &RwLock<BTreeMap<String, Arc<dyn StateStore>>> {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for &b in ns.as_bytes() {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        let idx = ((hash ^ (hash >> 32)) as usize) & (STATE_CACHE_SHARDS - 1);
-        &self.shards[idx]
-    }
-
-    #[cfg(test)]
-    fn total_len(&self) -> usize {
-        self.shards.iter().map(|s| s.read_or_recover().len()).sum()
-    }
-}
-
 fn resolve_cached_namespace(
-    state_cache: &ShardedStateCache,
+    state_cache: &ShardedClockCache<String, Arc<dyn StateStore>>,
     ns: &str,
     open: impl FnOnce(&str) -> Result<Arc<dyn StateStore>>,
 ) -> Result<Arc<dyn StateStore>> {
-    let shard = state_cache.shard(ns);
-    if let Some(existing) = shard.read_or_recover().get(ns) {
-        return Ok(existing.clone());
-    }
-    let mut cache = shard.write_or_recover();
-    if let Some(existing) = cache.get(ns) {
-        return Ok(existing.clone());
-    }
-    let opened = open(ns)?;
-    if cache.len() >= MAX_CACHED_STATE_NAMESPACES_PER_SHARD {
-        cache.clear();
-    }
-    cache.insert(ns.to_owned(), opened.clone());
-    Ok(opened)
+    state_cache.get_or_try_insert_with(ns, || open(ns))
 }
 
 #[cfg(test)]
@@ -417,7 +373,9 @@ mod tests {
     #[test]
     fn state_cache_rwlock_concurrent_reads_writes_and_eviction() -> Result<()> {
         let (cache, opens) = (
-            Arc::new(ShardedStateCache::new()),
+            Arc::new(ShardedClockCache::<String, Arc<dyn StateStore>>::new(
+                MAX_CACHED_STATE_NAMESPACES,
+            )),
             Arc::new(AtomicUsize::new(0)),
         );
         std::thread::scope(|s| {
@@ -441,7 +399,7 @@ mod tests {
                 Ok(Arc::new(Dummy(n.into())))
             })?;
         }
-        assert!(cache.total_len() <= MAX_CACHED_STATE_NAMESPACES);
+        assert!(cache.len() <= MAX_CACHED_STATE_NAMESPACES);
         Ok(())
     }
 }

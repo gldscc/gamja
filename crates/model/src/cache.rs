@@ -4,11 +4,20 @@
 //! reference bit, allowing `RwLock<ClockCache<K, V>>` read hits to scale
 //! concurrently across all cores without write-lock upgrades.
 
+use crate::{
+    CachePadded, RwLockExt,
+    time::{Clock, SystemClock},
+};
 use std::{
     borrow::Borrow,
-    collections::HashMap,
-    hash::Hash,
-    sync::atomic::{AtomicBool, Ordering},
+    collections::{HashMap, hash_map::DefaultHasher},
+    fmt,
+    hash::{Hash, Hasher},
+    sync::{
+        Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 #[derive(Debug)]
@@ -155,6 +164,297 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
     }
 }
 
+/// Default shard count for [`ShardedClockCache`].
+pub const DEFAULT_SHARDED_CACHE_SHARDS: usize = 16;
+
+#[derive(Debug, Clone)]
+struct CacheEntry<V> {
+    value: V,
+    expires_at_ms: Option<u64>,
+}
+
+type CacheShard<K, V> = CachePadded<RwLock<ClockCache<K, CacheEntry<V>>>>;
+
+/// Cache-line-padded sharded bounded CLOCK cache for concurrent read-mostly workloads,
+/// with optional TTL expiration backed by [`Clock`].
+///
+/// Read hits acquire only a shard-level shared `RwLock` read lock and set the underlying
+/// [`ClockCache`] atomic reference bit without write-lock upgrades.
+pub struct ShardedClockCache<K, V> {
+    shard_mask: usize,
+    shards: Box<[CacheShard<K, V>]>,
+    ttl_ms: Option<u64>,
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl<K: Eq + Hash, V> fmt::Debug for ShardedClockCache<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardedClockCache")
+            .field("shards", &self.shards.len())
+            .field("capacity", &self.capacity())
+            .field("len", &self.len())
+            .field("ttl_ms", &self.ttl_ms)
+            .finish()
+    }
+}
+
+impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
+    /// Creates a bounded sharded CLOCK cache with [`DEFAULT_SHARDED_CACHE_SHARDS`] shards
+    /// (falling back to 1 shard when `capacity < DEFAULT_SHARDED_CACHE_SHARDS`).
+    pub fn new(capacity: usize) -> Self {
+        Self::with_shards(capacity, DEFAULT_SHARDED_CACHE_SHARDS)
+    }
+
+    /// Creates a bounded sharded CLOCK cache with `shard_count` rounded up to a power of two
+    /// (falling back to 1 shard when `capacity < shard_count`).
+    pub fn with_shards(capacity: usize, shard_count: usize) -> Self {
+        Self::build(capacity, shard_count, None, None)
+    }
+
+    /// Creates a bounded sharded CLOCK cache where entries expire after `ttl` using [`SystemClock`].
+    pub fn with_ttl(capacity: usize, ttl: Duration) -> Self {
+        Self::with_ttl_and_clock(capacity, ttl, Arc::new(SystemClock))
+    }
+
+    /// Creates a bounded sharded CLOCK cache with deterministic TTL expiration driven by `clock`.
+    pub fn with_ttl_and_clock(capacity: usize, ttl: Duration, clock: Arc<dyn Clock>) -> Self {
+        Self::with_shards_and_ttl(capacity, DEFAULT_SHARDED_CACHE_SHARDS, ttl, clock)
+    }
+
+    /// Creates a bounded sharded CLOCK cache with explicit shard count, `ttl`, and `clock`.
+    pub fn with_shards_and_ttl(
+        capacity: usize,
+        shard_count: usize,
+        ttl: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        Self::build(capacity, shard_count, Some(ttl_ms), Some(clock))
+    }
+
+    fn build(
+        capacity: usize,
+        shard_count: usize,
+        ttl_ms: Option<u64>,
+        clock: Option<Arc<dyn Clock>>,
+    ) -> Self {
+        let cap = capacity.max(1);
+        let desired = shard_count.max(1).next_power_of_two();
+        let actual_shards = if cap >= desired { desired } else { 1 };
+        let shard_mask = actual_shards - 1;
+        let base = cap / actual_shards;
+        let rem = cap % actual_shards;
+        let shards = (0..actual_shards)
+            .map(|idx| {
+                CachePadded::new(RwLock::new(ClockCache::new(base + usize::from(idx < rem))))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shard_mask,
+            shards,
+            ttl_ms,
+            clock,
+        }
+    }
+
+    #[inline]
+    fn shard_index<Q: Hash + ?Sized>(&self, key: &Q) -> usize {
+        if self.shard_mask == 0 {
+            return 0;
+        }
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let h = hasher.finish();
+        ((h ^ (h >> 32)) as usize) & self.shard_mask
+    }
+
+    #[inline]
+    fn read_shard<Q: Hash + ?Sized>(
+        &self,
+        key: &Q,
+    ) -> RwLockReadGuard<'_, ClockCache<K, CacheEntry<V>>> {
+        self.shards[self.shard_index(key)].read_or_recover()
+    }
+
+    #[inline]
+    fn write_shard<Q: Hash + ?Sized>(
+        &self,
+        key: &Q,
+    ) -> RwLockWriteGuard<'_, ClockCache<K, CacheEntry<V>>> {
+        self.shards[self.shard_index(key)].write_or_recover()
+    }
+
+    #[inline]
+    fn next_expiry_ms(&self) -> Option<u64> {
+        let ttl_ms = self.ttl_ms?;
+        let now_ms = self
+            .clock
+            .as_ref()
+            .map_or_else(crate::time::unix_now_ms, |c| c.now_ms());
+        Some(now_ms.saturating_add(ttl_ms))
+    }
+
+    #[inline]
+    fn is_expired(&self, expires_at_ms: Option<u64>) -> bool {
+        let Some(exp) = expires_at_ms else {
+            return false;
+        };
+        let now_ms = self
+            .clock
+            .as_ref()
+            .map_or_else(crate::time::unix_now_ms, |c| c.now_ms());
+        now_ms >= exp
+    }
+
+    /// Returns the number of active shards.
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Returns the total bounded capacity summed across all shards.
+    pub fn capacity(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read_or_recover().capacity())
+            .sum()
+    }
+
+    /// Alias for [`Self::capacity`].
+    #[inline]
+    pub fn total_capacity(&self) -> usize {
+        self.capacity()
+    }
+
+    /// Returns the current number of cached entries summed across all shards.
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read_or_recover().len())
+            .sum()
+    }
+
+    /// Returns `true` when all shards are empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the current entry count of shard `index`, or `None` if out of bounds.
+    pub fn shard_len(&self, index: usize) -> Option<usize> {
+        self.shards.get(index).map(|s| s.read_or_recover().len())
+    }
+
+    /// Looks up `key` under a shared shard read lock, lazily evicting expired TTL entries.
+    pub fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        V: Clone,
+    {
+        let expired = {
+            let shard = self.read_shard(key);
+            let entry = shard.get(key)?;
+            if !self.is_expired(entry.expires_at_ms) {
+                return Some(entry.value.clone());
+            }
+            true
+        };
+        if expired {
+            let mut shard = self.write_shard(key);
+            if let Some(entry) = shard.get(key) {
+                if !self.is_expired(entry.expires_at_ms) {
+                    return Some(entry.value.clone());
+                }
+                shard.remove(key);
+            }
+        }
+        None
+    }
+
+    /// Inserts or updates `(key, value)`, returning the previous non-expired value if present.
+    pub fn insert(&self, key: K, value: V) -> Option<V>
+    where
+        K: Clone,
+    {
+        let entry = CacheEntry {
+            value,
+            expires_at_ms: self.next_expiry_ms(),
+        };
+        self.write_shard(&key)
+            .insert(key, entry)
+            .filter(|prev| !self.is_expired(prev.expires_at_ms))
+            .map(|prev| prev.value)
+    }
+
+    /// Fast-path shared lookup with double-checked single-flight write initialization per shard.
+    pub fn get_or_try_insert_with<Q, E, F>(&self, key: &Q, init: F) -> std::result::Result<V, E>
+    where
+        K: Borrow<Q> + Clone,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+        V: Clone,
+        F: FnOnce() -> std::result::Result<V, E>,
+    {
+        {
+            let shard = self.read_shard(key);
+            if let Some(entry) = shard.get(key)
+                && !self.is_expired(entry.expires_at_ms)
+            {
+                return Ok(entry.value.clone());
+            }
+        }
+        let mut shard = self.write_shard(key);
+        if let Some(entry) = shard.get(key)
+            && !self.is_expired(entry.expires_at_ms)
+        {
+            return Ok(entry.value.clone());
+        }
+        let value = init()?;
+        shard.insert(
+            key.to_owned(),
+            CacheEntry {
+                value: value.clone(),
+                expires_at_ms: self.next_expiry_ms(),
+            },
+        );
+        Ok(value)
+    }
+
+    /// Infallible variant of [`Self::get_or_try_insert_with`].
+    pub fn get_or_insert_with<Q, F>(&self, key: &Q, init: F) -> V
+    where
+        K: Borrow<Q> + Clone,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+        V: Clone,
+        F: FnOnce() -> V,
+    {
+        match self.get_or_try_insert_with(key, || Ok::<V, std::convert::Infallible>(init())) {
+            Ok(v) => v,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Removes `key` from its shard, returning its non-expired value if present.
+    pub fn remove<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.write_shard(key)
+            .remove(key)
+            .filter(|prev| !self.is_expired(prev.expires_at_ms))
+            .map(|prev| prev.value)
+    }
+
+    /// Clears all entries from every shard.
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            shard.write_or_recover().clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +539,110 @@ mod tests {
             (w.get("hot1"), w.get("hot2"), w.get("cold1"), w.get("cold2")),
             (Some(&10), Some(&30), None, None)
         );
+    }
+
+    struct AtomicClock(std::sync::atomic::AtomicU64);
+
+    impl AtomicClock {
+        fn new(ms: u64) -> Arc<Self> {
+            Arc::new(Self(std::sync::atomic::AtomicU64::new(ms)))
+        }
+
+        fn advance(&self, delta_ms: u64) {
+            self.0.fetch_add(delta_ms, Ordering::AcqRel);
+        }
+    }
+
+    impl Clock for AtomicClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn sharded_clock_cache_alignment_capacity_concurrent_ops_and_ttl() {
+        assert_eq!(
+            std::mem::align_of::<CacheShard<u64, u64>>(),
+            crate::CACHE_LINE_ALIGN
+        );
+
+        let small: ShardedClockCache<String, u32> = ShardedClockCache::new(4);
+        assert_eq!(
+            (small.shard_count(), small.capacity(), small.is_empty()),
+            (1, 4, true)
+        );
+
+        let cache: ShardedClockCache<Arc<str>, u64> = ShardedClockCache::new(64);
+        assert_eq!(
+            (cache.shard_count(), cache.total_capacity()),
+            (DEFAULT_SHARDED_CACHE_SHARDS, 64)
+        );
+
+        let barrier = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                let (c, bar) = (&cache, &barrier);
+                scope.spawn(move || {
+                    bar.wait();
+                    for j in 0..128u64 {
+                        let id = t * 128 + j;
+                        let key = format!("k-{id}");
+                        c.insert(Arc::from(key.as_str()), id);
+                        if let Some(got) = c.get(key.as_str()) {
+                            assert_eq!(got, id);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(cache.len(), 64);
+        for idx in 0..DEFAULT_SHARDED_CACHE_SHARDS {
+            assert_eq!(cache.shard_len(idx), Some(4));
+        }
+        cache.clear();
+        assert!(cache.is_empty());
+
+        // Single-flight get_or_try_insert_with across threads.
+        let init_cache: ShardedClockCache<String, usize> = ShardedClockCache::new(64);
+        let inits = std::sync::atomic::AtomicUsize::new(0);
+        let init_bar = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (c, bar, cnt) = (&init_cache, &init_bar, &inits);
+                scope.spawn(move || {
+                    bar.wait();
+                    for i in 0..16usize {
+                        let key = format!("ns-{i}");
+                        let val = c
+                            .get_or_try_insert_with::<str, (), _>(&key, || {
+                                cnt.fetch_add(1, Ordering::Relaxed);
+                                Ok(i)
+                            })
+                            .unwrap();
+                        assert_eq!(val, i);
+                    }
+                });
+            }
+        });
+        assert_eq!(inits.load(Ordering::Relaxed), 16);
+
+        // Deterministic TTL expiration + refresh via Clock port.
+        let clock = AtomicClock::new(10_000);
+        let ttl_cache: ShardedClockCache<String, u32> =
+            ShardedClockCache::with_ttl_and_clock(32, Duration::from_millis(500), clock.clone());
+        assert_eq!(ttl_cache.insert("k".into(), 1), None);
+        assert_eq!(ttl_cache.get("k"), Some(1));
+        clock.advance(499);
+        assert_eq!(ttl_cache.get("k"), Some(1));
+        clock.advance(1);
+        assert_eq!(ttl_cache.get("k"), None);
+        assert_eq!(ttl_cache.len(), 0);
+
+        let refreshed = ttl_cache.get_or_insert_with::<str, _>("k", || 2);
+        assert_eq!(refreshed, 2);
+        clock.advance(500);
+        assert_eq!(ttl_cache.insert("k".into(), 3), None);
+        assert_eq!(ttl_cache.get("k"), Some(3));
+        assert_eq!(ttl_cache.remove("k"), Some(3));
     }
 }
