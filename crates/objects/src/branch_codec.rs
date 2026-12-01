@@ -5,11 +5,7 @@ use model::{
     ChunkId, DatasetId, Error, FileReference, MAX_APPLICATION_METADATA_BYTES, ObjectInfo,
     PreparedReceipt, Result,
 };
-use std::{
-    io::Write,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{io::Write, sync::Arc};
 
 use super::branch::is_main_latest_selector;
 use contracts::branch::{BranchId, BranchSelector, MAIN_BRANCH};
@@ -368,13 +364,6 @@ pub(crate) fn entry_to_object_info(
             Ok(Some(info))
         }
     }
-}
-
-pub(crate) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 pub(crate) struct InlineReadBody {

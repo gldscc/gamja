@@ -1,7 +1,7 @@
 use super::{BranchedObjectService, resolve_non_main_selector, validate_branch_key};
 use crate::branch_codec::{
     BranchObjectEntry, MAX_INLINE_BRANCH_OBJECT_BYTES, encode_deleted_entry, encode_inline_entry,
-    encode_receipt_entry_meta, entry_to_object_info, now_secs,
+    encode_receipt_entry_meta, entry_to_object_info,
 };
 use contracts::branch::{BranchId, BranchSelector};
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result};
@@ -59,7 +59,7 @@ impl BranchedObjectService {
             buf.extend_from_slice(&chunk[..n]);
         }
 
-        let modified = Some(now_secs());
+        let modified = Some(model::time::unix_now_secs());
         if !exceed_inline {
             let hash = model::ChunkId::from_bytes(&buf);
             let size = buf.len() as u64;

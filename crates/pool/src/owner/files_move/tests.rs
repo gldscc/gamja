@@ -1,5 +1,6 @@
 use super::*;
 use filesystem::model::{Kind, SetAttributes};
+use volume::Limits;
 
 #[test]
 fn cold_files_move_preserves_inode_slots_and_receipts_across_interruption() -> Result<()> {

@@ -1,9 +1,15 @@
 //! Cold movement of a single COW Files namespace between exclusively opened Pools.
-use super::*;
+use super::{
+    DatasetId, Error, NativeBlob, Pool, Result,
+    format::{self, FORMAT_KEY},
+};
 use crate::filesystem::{REGISTRATION, catalogue_key, namespace};
 use contracts::BlobPort;
 use model::PreparedReceipt;
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    time::Duration,
+};
 use volume::{Snapshot, Transaction};
 
 const IN: &[u8] = b"\x80pool/files-move/in/";
