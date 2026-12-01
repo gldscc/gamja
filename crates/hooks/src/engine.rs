@@ -208,13 +208,6 @@ impl HookEngine {
             .unwrap_or_default()
     }
 
-    pub fn list_deliveries(&self) -> Vec<HookDeliveryRecord> {
-        self.state
-            .lock()
-            .map(|s| s.deliveries.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
     pub fn dedup_cache_len(&self) -> usize {
         self.state
             .lock()

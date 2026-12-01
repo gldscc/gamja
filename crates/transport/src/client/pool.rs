@@ -358,11 +358,6 @@ impl AgentPool {
         TableClient::with_tls_config(cfg.client_config(addr), cfg.tls)
     }
 
-    pub fn table_client_for(&self, node_id: &str) -> Result<TableClient> {
-        let (addr, cfg) = self.node_target(node_id)?;
-        TableClient::with_tls_config(cfg.client_config(addr), cfg.tls)
-    }
-
     pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
         let ep = self.group_endpoint(group_id)?;
         self.table_client_at(ep.address)

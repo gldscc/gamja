@@ -5,10 +5,7 @@ mod request;
 mod router;
 pub(crate) mod spool;
 
-use std::{
-    collections::BTreeMap, future::Future, net::SocketAddr, path::PathBuf, sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use contracts::{ObjectService, StateStore};
 use model::{
@@ -541,15 +538,6 @@ impl Gateway {
             }
         }
         Ok(())
-    }
-
-    pub async fn listen(
-        &self,
-        address: SocketAddr,
-        shutdown: impl Future<Output = ()> + Send,
-    ) -> Result<()> {
-        self.serve(TcpListener::bind(address).await?, shutdown)
-            .await
     }
 }
 

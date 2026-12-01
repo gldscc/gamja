@@ -12,17 +12,6 @@ const READY: &[u8] = b"\x80pool/files-move/ready/";
 const WAIT: Duration = Duration::from_secs(2);
 
 impl Pool {
-    pub fn files_export_identity(&self, dataset: DatasetId) -> Result<[u8; 16]> {
-        if !self.contains_filesystem(dataset)? {
-            return Err(Error::NotFound);
-        }
-        filesystem::read_export_identity(
-            &kv::Database::raw(self.store.clone(), &namespace(dataset))?,
-            dataset,
-        )
-        .map_err(files_error)
-    }
-
     pub(super) fn check_files_move(&self, dataset: DatasetId) -> Result<()> {
         Self::check_files_move_with(dataset, |key| self.store.get(key))
     }
@@ -44,10 +33,6 @@ impl Pool {
     /// and all protocol sessions stopped. The caller owns durable route publication.
     pub fn move_cow_files_to(&self, target: &Self, dataset: DatasetId) -> Result<()> {
         self.move_files(target, dataset, || Ok(()))
-    }
-
-    pub fn validate_cow_files_move(&self, target: &Self, dataset: DatasetId) -> Result<()> {
-        self.validate_files_move_inner(target, dataset)
     }
 
     pub(super) fn validate_settled_files_move(

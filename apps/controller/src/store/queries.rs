@@ -267,18 +267,6 @@ impl ControllerStore {
             .cloned())
     }
 
-    pub fn list_partition_directories(&self) -> Result<Vec<PartitionDirectorySnapshot>> {
-        Ok(self
-            .snapshot
-            .load()
-            .catalog
-            .partition_directory
-            .partitions
-            .values()
-            .cloned()
-            .collect())
-    }
-
     pub fn allocate_table_id(&self) -> TableId {
         let snap = self.snapshot.load();
         let max_existing = snap

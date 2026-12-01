@@ -103,15 +103,6 @@ impl WormLockStore {
         Ok(gen_num)
     }
 
-    /// Pin an already-captured `Snapshot` at its generation.
-    pub fn pin_baseline_snapshot(&self, snapshot: Arc<Snapshot>) -> u64 {
-        let gen_num = snapshot.generation();
-        self.pinned_snapshots
-            .lock_or_recover()
-            .insert(gen_num, snapshot);
-        gen_num
-    }
-
     /// Seal an immutable WORM snapshot lock over `req.base_generation` and optional payloads/receipts.
     pub fn seal_worm_snapshot(&self, req: &SealWormSnapshotReq) -> Result<WormLockRecord> {
         if req.retain_secs == 0 {

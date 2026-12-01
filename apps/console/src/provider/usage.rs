@@ -45,20 +45,6 @@ impl ConsoleUsageProvider {
             max_registry_images: DEFAULT_MAX_REGISTRY_IMAGES_PER_REPO,
         }
     }
-
-    pub fn with_bounds(
-        mut self,
-        max_bucket_items: usize,
-        max_share_items: usize,
-        max_share_dirs: usize,
-        max_registry_images: usize,
-    ) -> Self {
-        self.max_bucket_items = max_bucket_items.max(1);
-        self.max_share_items = max_share_items.max(1);
-        self.max_share_dirs = max_share_dirs.max(1);
-        self.max_registry_images = max_registry_images.max(1);
-        self
-    }
 }
 
 impl StorageUsageProvider for ConsoleUsageProvider {

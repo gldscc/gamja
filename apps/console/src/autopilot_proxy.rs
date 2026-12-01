@@ -57,10 +57,6 @@ impl AutopilotProxy {
         Ok(Self { target })
     }
 
-    pub fn is_configured(&self) -> bool {
-        self.target.is_some()
-    }
-
     /// Dispatch a validated `/console/api/autopilot/*` request to standalone `gamja-autopilot`,
     /// or return clean standalone-disabled responses when `autopilot_url` is `None`.
     pub async fn forward_route(

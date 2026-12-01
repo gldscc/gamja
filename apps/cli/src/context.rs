@@ -109,10 +109,6 @@ impl ContextsFile {
         toml::from_str(&raw).map_err(|_| Error::InvalidArgument("invalid contexts.toml"))
     }
 
-    pub fn save_default(&self) -> Result<()> {
-        self.save(&contexts_file_path())
-    }
-
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;

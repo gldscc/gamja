@@ -192,14 +192,6 @@ impl ControllerClient {
         self.post_json("/v1/ctrl/ops/shield/worm/restore", req, None)
     }
 
-    pub fn shield_delete_worm(&self, lock_id: &str) -> Result<WormLockRecord> {
-        let req = DeleteWormRequest {
-            lock_id: lock_id.to_owned(),
-        };
-        req.validate()?;
-        self.post_json("/v1/ctrl/ops/shield/worm/delete", &req, None)
-    }
-
     pub fn shield_quarantine(&self, req: &QuarantineRequest) -> Result<QuarantinedPrincipal> {
         req.validate()?;
         self.post_json("/v1/ctrl/ops/shield/quarantine", req, None)

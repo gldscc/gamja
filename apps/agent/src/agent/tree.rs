@@ -189,20 +189,6 @@ impl TreeSyncState {
         self.inner.store(Arc::new(next));
     }
 
-    pub fn clear_parent_failure(&self, parent_node_id: &str) {
-        if !self.inner.load().failed_parents.contains(parent_node_id) {
-            return;
-        }
-        let _write = self.write_lock.lock_or_recover();
-        let current = self.inner.load();
-        if !current.failed_parents.contains(parent_node_id) {
-            return;
-        }
-        let mut next = (**current).clone();
-        next.failed_parents.remove(parent_node_id);
-        self.inner.store(Arc::new(next));
-    }
-
     /// Record a direct child node's heartbeat for upward [`AggregatedLivenessReport`] relay.
     pub fn record_child_heartbeat(
         &self,

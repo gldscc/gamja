@@ -45,17 +45,6 @@ impl ProjectionMountContext {
         }
     }
 
-    pub fn with_projection_principal(
-        mut self,
-        projection_id: ProjectionId,
-        principal: impl Into<String>,
-        roles: Vec<String>,
-    ) -> Self {
-        self.per_projection_principals
-            .insert(projection_id, (principal.into(), roles));
-        self
-    }
-
     fn identity_for(&self, id: &ProjectionId) -> (&str, &[String]) {
         match self.per_projection_principals.get(id) {
             Some((principal, roles)) => (principal.as_str(), roles.as_slice()),
