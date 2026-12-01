@@ -6,8 +6,9 @@ mod collect;
 mod scan;
 
 use super::{Authority, Bytes, Error, Full, Response, Result, catalog_json};
-use collect::{UsageCollectContext, collect_usage_report};
+use collect::{UsageCollectContext, collect_usage_report, unavailable_usage_report};
 use contracts::usage::UsageScope;
+use model::time::unix_now_ms;
 use std::collections::BTreeMap;
 
 pub(super) const PAGE_LIMIT: usize = 64;
@@ -19,6 +20,10 @@ impl Authority {
         }
         let _permit = self.enter()?;
         let (access, identity, range) = self.session_access_with_context(cookie, None).await?;
+
+        let Some(usage_provider) = self.config.user_usage.clone() else {
+            return catalog_json(&unavailable_usage_report(unix_now_ms()));
+        };
 
         let bucket_read_only: BTreeMap<String, bool> = range
             .spaces
@@ -78,7 +83,6 @@ impl Authority {
             .try_acquire_owned()
             .map_err(|_| Error::ResourceExhausted("usage workers busy".into()))?;
 
-        let usage_provider = self.config.user_usage.clone();
         let user_catalog = self.config.user_catalog.clone();
         let user_files = self.config.user_files.clone();
         let user_registry = self.config.user_registry.clone();
@@ -86,7 +90,7 @@ impl Authority {
         let report = tokio::task::spawn_blocking(move || -> Result<_> {
             let _permit = permit;
             collect_usage_report(UsageCollectContext {
-                usage_provider: usage_provider.as_deref(),
+                usage_provider: Some(usage_provider.as_ref()),
                 user_catalog: user_catalog.as_deref(),
                 user_files: user_files.as_deref(),
                 user_registry: user_registry.as_deref(),

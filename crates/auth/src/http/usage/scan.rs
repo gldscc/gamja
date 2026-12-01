@@ -1,17 +1,12 @@
-//! Bounded permission-filtered scanning for buckets, file shares, and container registries.
+//! Bounded permission-filtered scanning for partial-prefix bucket and file share usage.
 
 use super::PAGE_LIMIT;
-use crate::user::{
-    Access, Catalog as UserCatalog, registry::Registry as UserRegistry,
-    storage::Storage as UserStorage,
-};
-use std::collections::{BTreeSet, VecDeque};
+use crate::user::{Access, Catalog as UserCatalog, storage::Storage as UserStorage};
+use std::collections::VecDeque;
 
 const MAX_BUCKET_SCAN_ITEMS: usize = 2048;
 const MAX_SHARE_SCAN_ITEMS: usize = 2048;
 const MAX_SHARE_SCAN_DIRS: usize = 256;
-const MAX_REGISTRY_IMAGES_PER_REPO: usize = 64;
-pub(super) const MAX_REGISTRY_REPOS_SCANNED: usize = 1024;
 
 pub(super) fn scan_bucket_filtered(
     catalog: &dyn UserCatalog,
@@ -126,71 +121,4 @@ pub(super) fn scan_share_filtered(
         }
     }
     (Some(logical_bytes), Some(item_count), truncated, latest_ms)
-}
-
-pub(super) fn scan_registry_repo(
-    registry: &dyn UserRegistry,
-    repo: &str,
-) -> (Option<u64>, Option<u64>, bool) {
-    let mut after: Option<String> = None;
-    let mut images_scanned = 0usize;
-    let mut logical_bytes = 0u64;
-    let mut any_measured = false;
-    let mut truncated = false;
-    let mut seen_layers = BTreeSet::new();
-
-    loop {
-        let Ok(page) = registry.images(repo, true, after.as_deref(), 20) else {
-            return (None, None, true);
-        };
-        if page.items.is_empty() && images_scanned == 0 {
-            return (Some(0), Some(0), false);
-        }
-        for (idx, img) in page.items.iter().enumerate() {
-            images_scanned += 1;
-            if let Ok(manifest) = registry.manifest(repo, &img.digest) {
-                any_measured = true;
-                logical_bytes = logical_bytes.saturating_add(manifest.image.manifest_bytes);
-                if manifest.layers.is_empty() {
-                    if let Some(bytes) = manifest.image_bytes {
-                        logical_bytes = logical_bytes.saturating_add(bytes);
-                    }
-                } else {
-                    for layer in &manifest.layers {
-                        if seen_layers.insert(layer.digest.clone()) {
-                            logical_bytes = logical_bytes.saturating_add(layer.size);
-                        }
-                    }
-                }
-                truncated |= manifest.descriptors_truncated;
-            } else {
-                truncated = true;
-            }
-            if images_scanned >= MAX_REGISTRY_IMAGES_PER_REPO {
-                truncated |= idx + 1 < page.items.len() || page.next_cursor.is_some();
-                return (
-                    if any_measured {
-                        Some(logical_bytes)
-                    } else {
-                        None
-                    },
-                    Some(images_scanned as u64),
-                    truncated,
-                );
-            }
-        }
-        match page.next_cursor {
-            Some(cursor) if !page.items.is_empty() => after = Some(cursor),
-            _ => break,
-        }
-    }
-    (
-        if any_measured || images_scanned == 0 {
-            Some(logical_bytes)
-        } else {
-            None
-        },
-        Some(images_scanned as u64),
-        truncated,
-    )
 }

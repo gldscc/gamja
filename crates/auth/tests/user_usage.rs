@@ -373,7 +373,7 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     assert!(adm["spaces"].as_array().unwrap().len() == 7 && adm["summary"]["truncated"] == true);
     srv.shutdown().await.unwrap();
 
-    // 2. Fallback deduplicates shared registry layers + filters before 128-cap.
+    // 2. Without a rollup usage provider, returns explicit degraded/empty state without O(N) fallback scans.
     let (addr, origin) = free_addr();
     let (acs, aud) = (
         format!("{origin}/auth/saml/acs"),
@@ -419,9 +419,13 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
         .await;
     let dave = h.get_json("/console/api/user/usage", Some(&dck)).await;
     assert!(
-        dave["spaces"].as_array().unwrap().len() == 1
-            && dave["spaces"][0]["logical_bytes"] == 777
-            && dave["summary"]["truncated"] == false
+        dave["spaces"].as_array().unwrap().is_empty()
+            && dave["summary"]["truncated"] == true
+            && dave["summary"]["total_logical_bytes"].is_null()
+            && dave["summary"]["total_items"].is_null()
+            && dave["summary"]["bucket_logical_bytes"].is_null()
+            && dave["summary"]["share_logical_bytes"].is_null()
+            && dave["summary"]["registry_logical_bytes"].is_null()
     );
     let admin = auth
         .local_login("127.0.0.1".parse().unwrap(), "admin", secret(pw))
@@ -430,16 +434,11 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     let adm_u = h
         .get_json("/console/api/user/usage", Some(&admin.cookie))
         .await;
-    let reg = adm_u["spaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "team-a/web")
-        .unwrap();
     assert!(
-        reg["logical_bytes"] == 8200
-            && reg["item_count"] == 2
+        adm_u["spaces"].as_array().unwrap().is_empty()
             && adm_u["summary"]["truncated"] == true
+            && adm_u["summary"]["total_logical_bytes"].is_null()
+            && adm_u["summary"]["total_items"].is_null()
     );
     srv.shutdown().await.unwrap();
 
