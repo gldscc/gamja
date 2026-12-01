@@ -75,3 +75,16 @@ Standard Kubernetes workload Pod/Deployment configuration (see [`examples/k8s-ir
 - Set `automountServiceAccountToken: false` on the Pod/ServiceAccount and mount a dedicated `projected.sources[].serviceAccountToken` volume with `audience: gamja-sts`, `expirationSeconds: 3600`, and `path: token`.
 - Set `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/gamja.io/serviceaccount/token` on the workload container.
 - Bind `k8s_namespace`, `k8s_service_account`, and `k8s_pod` claims in RBAC or match `system:serviceaccount:<ns>:<sa>` in `/auth/mapping` (`AssumeRoleWithWebIdentity` -> `GJAS...` temporary credentials, optional `Policy` narrowing and single-hop `AssumeRole`).
+
+## 5. Optional Prometheus Operator & Grafana Auto-Provisioning
+
+All components expose `:9090/metrics` internally. Opt in to `ServiceMonitor`, `PrometheusRule`, and Grafana sidecar dashboard `ConfigMap`s (all `enabled: false` by default so clusters without Prometheus Operator CRDs stay compatible):
+
+```sh
+helm upgrade --install gamja ./deploy/helm -n storage \
+  --set observability.serviceMonitor.enabled=true \
+  --set observability.prometheusRule.enabled=true \
+  --set observability.grafanaDashboards.enabled=true
+```
+
+See [`deploy/observability/README.md`](../observability/README.md) for the full dashboard inventory, alert catalog, and verified `:9090/metrics` reference.

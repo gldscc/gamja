@@ -6,6 +6,7 @@ metadata:
   name: {{ $fullname }}-gw-s3
   labels:
     {{- include "gamja.componentLabels" (list . "gw-s3") | nindent 4 }}
+    gamja.io/metrics: "true"
 spec:
   type: ClusterIP
   selector:

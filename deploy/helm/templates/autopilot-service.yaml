@@ -6,6 +6,7 @@ metadata:
   name: {{ $fullname }}-autopilot
   labels:
     {{- include "gamja.componentLabels" (list . "autopilot") | nindent 4 }}
+    gamja.io/metrics: "true"
 spec:
   type: ClusterIP
   selector:

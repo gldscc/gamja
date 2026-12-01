@@ -1,0 +1,39 @@
+{{- if .Values.observability.grafanaDashboards.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+{{- $gd := .Values.observability.grafanaDashboards }}
+{{- $dashboards := list
+  (dict "suffix" "overview" "file" "grafana-cluster-overview.json")
+  (dict "suffix" "storage" "file" "grafana-storage-engine-deep-dive.json")
+  (dict "suffix" "table-vec" "file" "grafana-table-vector-and-gateways.json")
+}}
+{{- range $index, $dash := $dashboards }}
+{{- if gt $index 0 }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-dash-{{ $dash.suffix }}
+  {{- if $gd.namespace }}
+  namespace: {{ $gd.namespace }}
+  {{- end }}
+  labels:
+    {{- include "gamja.labels" $ | nindent 4 }}
+    {{ $gd.label }}: {{ $gd.labelValue | quote }}
+    {{- with $gd.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- if or (and $gd.folderAnnotation $gd.folder) $gd.annotations }}
+  annotations:
+    {{- if and $gd.folderAnnotation $gd.folder }}
+    {{ $gd.folderAnnotation }}: {{ $gd.folder | quote }}
+    {{- end }}
+    {{- with $gd.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+data:
+  {{ $dash.file }}: |
+    {{- $.Files.Get (printf "dashboards/%s" $dash.file) | nindent 4 }}
+{{- end }}
+{{- end }}

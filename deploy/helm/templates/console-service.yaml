@@ -6,6 +6,7 @@ metadata:
   name: {{ $fullname }}-console
   labels:
     {{- include "gamja.componentLabels" (list . "console") | nindent 4 }}
+    gamja.io/metrics: "true"
 spec:
   type: ClusterIP
   selector:

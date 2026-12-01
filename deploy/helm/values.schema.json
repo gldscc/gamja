@@ -498,6 +498,50 @@
         "enabled": { "type": "boolean" },
         "operationId": { "type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,20}[a-z0-9])?$" }
       }
+    },
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string", "maxLength": 63, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" },
+            "interval": { "type": "string", "pattern": "^[0-9]+(ms|s|m|h)$" },
+            "scrapeTimeout": { "type": "string", "pattern": "^[0-9]+(ms|s|m|h)$" },
+            "additionalLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+            "relabelings": { "type": "array", "maxItems": 64, "items": { "type": "object" } },
+            "metricRelabelings": { "type": "array", "maxItems": 64, "items": { "type": "object" } }
+          }
+        },
+        "prometheusRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string", "maxLength": 63, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" },
+            "additionalLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        "grafanaDashboards": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string", "maxLength": 63, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" },
+            "label": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "labelValue": { "type": "string", "minLength": 1, "maxLength": 63 },
+            "folderAnnotation": { "type": "string", "maxLength": 253 },
+            "folder": { "type": "string", "maxLength": 128 },
+            "additionalLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        }
+      }
     }
   },
   "definitions": {
