@@ -437,3 +437,406 @@ fn format_amz_date_roundtrips_and_presign_v4_rejects_invalid_inputs() {
         assert!(presign_v4(bad).is_err());
     }
 }
+
+fn dp_glob_oracle(pattern: &str, text: &str, ignore_ascii_case: bool) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            dp[i][j] = match p[i - 1] {
+                '*' => dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i - 1][j - 1],
+                c => {
+                    let eq = if ignore_ascii_case {
+                        c.eq_ignore_ascii_case(&t[j - 1])
+                    } else {
+                        c == t[j - 1]
+                    };
+                    eq && dp[i - 1][j - 1]
+                }
+            };
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+fn gen_http_header_val(rng: &mut contracts::test_support::PropRng) -> String {
+    const TOKENS: &[&str] = &[
+        "",
+        " ",
+        "  ",
+        "\t",
+        "alpha",
+        "beta-1",
+        "val=42",
+        "text/plain",
+        "charset=utf-8",
+        "x,y;z",
+    ];
+    let count = rng.gen_range(6);
+    let mut out = String::new();
+    for _ in 0..count {
+        out.push_str(TOKENS[rng.gen_range(TOKENS.len())]);
+    }
+    out
+}
+
+fn gen_query_part(rng: &mut contracts::test_support::PropRng) -> String {
+    const PIECES: &[&str] = &[
+        "a",
+        "b",
+        "prefix",
+        "partNumber",
+        "val 1",
+        "hello%20world",
+        "c%2fd",
+        "c%2Fd",
+        "a+b",
+        "100%25",
+        "%ZZ",
+        "tilde~1_2-3.4",
+        "한글",
+        "",
+    ];
+    let k = PIECES[rng.gen_range(PIECES.len() - 1)];
+    let v = PIECES[rng.gen_range(PIECES.len())];
+    if v.is_empty() && rng.next_bool() {
+        k.to_owned()
+    } else {
+        format!("{k}={v}")
+    }
+}
+
+#[test]
+fn prop_sigv4_canonicalization_idempotence_order_invariance_and_roundtrip_verify() {
+    use contracts::test_support::run_prop;
+
+    const METHODS: &[&str] = &["GET", "PUT", "POST", "DELETE", "HEAD"];
+    const SERVICES: &[&str] = &["s3", "dynamodb", "gamjavector"];
+
+    run_prop(
+        "prop_sigv4_canonicalization_idempotence_order_invariance_and_roundtrip_verify",
+        140,
+        0x5164_0001,
+        |rng, _| {
+            // 1. URI canonicalization is idempotent and always rooted at '/'.
+            let raw_path = rng.path_edge_string(6);
+            let canon_p1 = canonical_uri(&raw_path);
+            let canon_p2 = canonical_uri(&canon_p1);
+            assert!(canon_p1.starts_with('/'));
+            assert_eq!(canon_p1, canon_p2);
+
+            // 2. Query canonicalization is idempotent and invariant to parameter permutation.
+            let q_count = rng.gen_range(7);
+            let mut q_parts: Vec<String> = (0..q_count).map(|_| gen_query_part(rng)).collect();
+            let q1 = q_parts.join("&");
+            rng.shuffle(&mut q_parts);
+            let q2 = q_parts.join("&");
+            let cq1 = canonical_query(&q1);
+            let cq2 = canonical_query(&q2);
+            assert_eq!(cq1, cq2);
+            assert_eq!(canonical_query(&cq1), cq1);
+
+            // 3. Header value normalization is idempotent and collapses runs of whitespace.
+            let raw_hdr = gen_http_header_val(rng);
+            let norm1 = normalize_header_value(&raw_hdr);
+            let norm2 = normalize_header_value(&norm1);
+            assert_eq!(norm1, norm2);
+            assert!(!norm1.starts_with(' ') && !norm1.ends_with(' ') && !norm1.contains("  "));
+
+            // 4. Timestamp formatting & parsing round-trip across [1970, 2099].
+            let ts = rng.gen_range_u64(0, 4_102_444_799);
+            let amz_date = format_amz_date(ts);
+            assert_eq!(parse_amz_date(&amz_date, &amz_date[..8]).unwrap(), ts);
+
+            // 5. End-to-end SigV4 sign + verify determinism across permuted query & header order.
+            let method = METHODS[rng.gen_range(METHODS.len())];
+            let service = SERVICES[rng.gen_range(SERVICES.len())];
+            let body = rng.bytes(128);
+            let body_hash = sha256_hex(&body);
+            let extra_val = gen_http_header_val(rng);
+
+            let hdr_list_a = [
+                ("Host", "127.0.0.1:8000"),
+                ("x-amz-date", amz_date.as_str()),
+                ("X-Amz-Content-Sha256", body_hash.as_str()),
+                ("X-Custom-Meta", extra_val.as_str()),
+            ];
+            let hdr_list_b = [
+                ("x-custom-meta", extra_val.as_str()),
+                ("x-amz-content-sha256", body_hash.as_str()),
+                ("host", "127.0.0.1:8000"),
+                ("X-Amz-Date", amz_date.as_str()),
+            ];
+            let creds = SigV4Credentials {
+                access_key: AK,
+                secret_key: SK,
+                region: "us-east-1",
+                service,
+            };
+            let auth_a = sign_v4(
+                creds,
+                method,
+                &raw_path,
+                &q1,
+                &hdr_list_a,
+                &amz_date,
+                &body_hash,
+            );
+            let auth_b = sign_v4(
+                creds,
+                method,
+                &raw_path,
+                &q2,
+                &hdr_list_b,
+                &amz_date,
+                &body_hash,
+            );
+            assert_eq!(auth_a, auth_b);
+
+            let mut map = HeaderMap::new();
+            map.insert("host", "127.0.0.1:8000".parse().unwrap());
+            map.insert("x-amz-date", amz_date.parse().unwrap());
+            map.insert("x-amz-content-sha256", body_hash.parse().unwrap());
+            map.insert(
+                "x-custom-meta",
+                http::HeaderValue::from_str(&extra_val).unwrap(),
+            );
+            map.insert("authorization", auth_a.parse().unwrap());
+
+            let verifier = SigV4Verifier::new("us-east-1", SERVICES, 300);
+            let verified = verifier
+                .verify_at(SK, req(method, &raw_path, &q2, &map, &body), ts)
+                .unwrap();
+            assert_eq!(verified.access_key, AK);
+            assert_eq!(verified.service, service);
+            assert_eq!(verified.epoch_secs, ts);
+
+            // Mutating the last hex char of Signature must always fail with SignatureMismatch.
+            let mut tampered = auth_a;
+            let last = tampered.pop().unwrap();
+            tampered.push(if last == '0' { '1' } else { '0' });
+            map.insert("authorization", tampered.parse().unwrap());
+            assert_eq!(
+                verifier
+                    .verify_at(SK, req(method, &raw_path, &q2, &map, &body), ts)
+                    .unwrap_err()
+                    .kind,
+                SigV4ErrorKind::SignatureMismatch
+            );
+
+            // 6. Presigned URL generation is deterministic under query permutation.
+            let mut extra_q: Vec<(String, String)> = (0..rng.gen_range(4))
+                .map(|i| (format!("k{i}"), rng.utf8_edge_string(3)))
+                .collect();
+            let q_ref_a: Vec<(&str, &str)> = extra_q
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let url_a = presign_v4(SigV4PresignRequest {
+                credentials: creds,
+                session_token: rng.next_bool().then_some("sts+tok/=="),
+                method,
+                endpoint: "https://s3.example.test:443",
+                path: &raw_path,
+                extra_query: &q_ref_a,
+                extra_headers: &[("X-Meta-One", extra_val.as_str()), ("X-Meta-Empty", "")],
+                amz_date: &amz_date,
+                expires_secs: 1 + rng.gen_range_u64(0, MAX_PRESIGN_EXPIRES_SECS - 1),
+            })
+            .unwrap();
+            rng.shuffle(&mut extra_q);
+            let q_ref_b: Vec<(&str, &str)> = extra_q
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let expires = url::Url::parse(&url_a)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "X-Amz-Expires")
+                .unwrap()
+                .1
+                .parse::<u64>()
+                .unwrap();
+            let has_tok = url_a.contains("X-Amz-Security-Token=");
+            let url_b = presign_v4(SigV4PresignRequest {
+                credentials: creds,
+                session_token: has_tok.then_some("sts+tok/=="),
+                method,
+                endpoint: "https://s3.example.test",
+                path: &raw_path,
+                extra_query: &q_ref_b,
+                extra_headers: &[("x-meta-empty", "   "), ("x-meta-one", extra_val.as_str())],
+                amz_date: &amz_date,
+                expires_secs: expires,
+            })
+            .unwrap();
+            assert_eq!(url_a, url_b);
+        },
+    );
+}
+
+#[test]
+fn fuzz_sigv4_and_iam_adversarial_headers_dates_presign_and_policies_never_panic() {
+    use contracts::{
+        iam_policy::{CompiledIamPolicy, GlobMatcher, PolicyLimits, PolicyScope},
+        test_support::{assert_no_panic, run_prop},
+    };
+
+    let verifier = SigV4Verifier::new("us-east-1", &["s3", "dynamodb"], 300);
+
+    // Duplicate control headers and non-ASCII header values must cleanly fail closed.
+    let mut dup_headers = HeaderMap::new();
+    dup_headers.append("authorization", "AWS4-HMAC-SHA256 a".parse().unwrap());
+    dup_headers.append("authorization", "AWS4-HMAC-SHA256 b".parse().unwrap());
+    dup_headers.insert("host", "127.0.0.1".parse().unwrap());
+    dup_headers.insert("x-amz-date", AMZ_DATE.parse().unwrap());
+    assert_eq!(
+        verifier
+            .verify_at(SK, req("GET", "/", "", &dup_headers, &[]), NOW)
+            .unwrap_err()
+            .kind,
+        SigV4ErrorKind::InvalidHeader
+    );
+
+    let mut non_ascii = signed_headers("s3", "GET", "/", "", &[]);
+    non_ascii.insert(
+        "x-amz-date",
+        http::HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap(),
+    );
+    assert_eq!(
+        verifier
+            .verify_at(SK, req("GET", "/", "", &non_ascii, &[]), NOW)
+            .unwrap_err()
+            .kind,
+        SigV4ErrorKind::InvalidHeader
+    );
+
+    // Duplicate signed header names in SignedHeaders must be rejected.
+    let mut dup_signed = signed_headers("s3", "GET", "/", "", &[]);
+    dup_signed.insert(
+        "authorization",
+        format!(
+            "AWS4-HMAC-SHA256 Credential={AK}/20231114/us-east-1/s3/aws4_request, SignedHeaders=host;host, Signature={}",
+            "ab".repeat(32)
+        )
+        .parse()
+        .unwrap(),
+    );
+    assert_eq!(
+        verifier
+            .verify_at(SK, req("GET", "/", "", &dup_signed, &[]), NOW)
+            .unwrap_err()
+            .kind,
+        SigV4ErrorKind::MalformedAuthorization
+    );
+
+    const GLOB_CHARS: &[char] = &['*', '?', 'a', 'A', 'b', ':', '/', '-', '0'];
+
+    run_prop(
+        "fuzz_sigv4_and_iam_adversarial_headers_dates_presign_and_policies_never_panic",
+        180,
+        0x5164_F002,
+        |rng, _| {
+            let fuzz_str = rng.utf8_edge_string(12);
+            let fuzz_path = rng.path_edge_string(6);
+            let fuzz_query = rng.utf8_edge_string(10);
+
+            assert_no_panic("sigv4 canonical & parse fuzz", || {
+                let _ = canonical_uri(&fuzz_path);
+                let _ = canonical_query(&fuzz_query);
+                let _ = normalize_header_value(&fuzz_str);
+                let _ = parse_amz_date(&fuzz_str, &rng.utf8_edge_string(4));
+                let _ = canonical::parse_authorization(&fuzz_str);
+
+                let auth_candidate = format!(
+                    "AWS4-HMAC-SHA256 Credential={}/{}/{}/{}/aws4_request, SignedHeaders={}, Signature={}",
+                    rng.utf8_edge_string(3),
+                    rng.utf8_edge_string(3),
+                    rng.utf8_edge_string(2),
+                    rng.utf8_edge_string(2),
+                    rng.utf8_edge_string(4),
+                    rng.utf8_edge_string(6),
+                );
+                let _ = canonical::parse_authorization(&auth_candidate);
+
+                let mut map = HeaderMap::new();
+                if let Ok(hv) = http::HeaderValue::from_str(&fuzz_str) {
+                    map.insert("authorization", hv.clone());
+                    map.append("x-extra", hv);
+                }
+                if let Ok(hv) = http::HeaderValue::from_str(&auth_candidate) {
+                    map.insert("authorization", hv);
+                }
+                map.insert("host", http::HeaderValue::from_static(""));
+                let _ = verifier.verify_at(SK, req("GET", &fuzz_path, &fuzz_query, &map, &[]), NOW);
+
+                let _ = presign_v4(SigV4PresignRequest {
+                    credentials: SigV4Credentials {
+                        access_key: &fuzz_str,
+                        secret_key: SK,
+                        region: "us-east-1",
+                        service: "s3",
+                    },
+                    session_token: rng.next_bool().then_some(fuzz_str.as_str()),
+                    method: &fuzz_str,
+                    endpoint: &fuzz_str,
+                    path: &fuzz_path,
+                    extra_query: &[(&fuzz_str, &fuzz_query)],
+                    extra_headers: &[(&fuzz_str, &fuzz_query)],
+                    amz_date: &fuzz_str,
+                    expires_secs: rng.boundary_u64(),
+                });
+            });
+
+            // IAM GlobMatcher exact equivalence against DP reference oracle (case-sensitive & ASCII-insensitive).
+            let pat_len = rng.gen_range(10);
+            let txt_len = rng.gen_range(12);
+            let pattern: String = (0..pat_len)
+                .map(|_| GLOB_CHARS[rng.gen_range(GLOB_CHARS.len())])
+                .collect();
+            let text: String = (0..txt_len)
+                .map(|_| {
+                    // Exclude wildcards from candidate text so glob semantics are exercised cleanly.
+                    let idx = 2 + rng.gen_range(GLOB_CHARS.len() - 2);
+                    GLOB_CHARS[idx]
+                })
+                .collect();
+            let compiled = GlobMatcher::compile(&pattern);
+            assert_eq!(
+                compiled.matches::<false>(&text),
+                dp_glob_oracle(&pattern, &text, false),
+                "case-sensitive glob mismatch for pattern={pattern:?} text={text:?}"
+            );
+            assert_eq!(
+                compiled.matches::<true>(&text),
+                dp_glob_oracle(&pattern, &text, true),
+                "case-insensitive glob mismatch for pattern={pattern:?} text={text:?}"
+            );
+
+            // IAM JSON policy parser never panics on adversarial JSON input.
+            let raw_policy = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"{}","Action":"{}","Resource":"{}"}}]}}"#,
+                if rng.next_bool() { "Allow" } else { "Deny" },
+                pattern,
+                fuzz_path.replace(['"', '\\'], "")
+            );
+            assert_no_panic("iam policy parse fuzz", || {
+                let _ =
+                    CompiledIamPolicy::from_json(&raw_policy, PolicyLimits::S3, PolicyScope::S3);
+                let _ = CompiledIamPolicy::from_json(
+                    &fuzz_str,
+                    PolicyLimits::GENERAL,
+                    PolicyScope::MultiService,
+                );
+            });
+        },
+    );
+}

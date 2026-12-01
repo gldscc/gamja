@@ -36,6 +36,8 @@ mod tree_batch;
 mod tree_bulk;
 #[path = "integration/tree_faults.rs"]
 mod tree_faults;
+#[path = "integration/tree_prop.rs"]
+mod tree_prop;
 #[path = "integration/tree_random.rs"]
 mod tree_random;
 #[path = "integration/tree_simd.rs"]

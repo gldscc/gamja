@@ -382,3 +382,369 @@ fn condition_filter_key_projection_and_update_expressions() {
     );
     assert_eq!(update::decimal_add("42.5", "42.5", true).unwrap(), "0");
 }
+
+struct ExprOracleEnv {
+    item: Item,
+    names: BTreeMap<String, String>,
+    values: BTreeMap<String, AttributeValue>,
+    count_val: i64,
+    score_val: i64,
+    status_val: String,
+    active_val: bool,
+    tag_present: bool,
+}
+
+fn build_expr_oracle_env(rng: &mut contracts::test_support::PropRng) -> ExprOracleEnv {
+    let count_val = rng.gen_range_i64(-50, 200);
+    let score_val = rng.gen_range_i64(0, 100);
+    let statuses = ["active_v1", "active_v2", "pending_job", "closed"];
+    let status_val = statuses[rng.gen_range(statuses.len())].to_owned();
+    let active_val = rng.next_bool();
+    let tag_present = rng.next_bool();
+
+    let mut tags = vec!["storage".to_owned()];
+    if tag_present {
+        tags.push("rust".to_owned());
+    }
+
+    let nested = BTreeMap::from([
+        ("score".into(), AttributeValue::N(score_val.to_string())),
+        ("active".into(), AttributeValue::Bool(active_val)),
+    ]);
+    let item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("user#1".into())),
+        ("sk".into(), AttributeValue::N("100".into())),
+        ("count".into(), AttributeValue::N(count_val.to_string())),
+        ("status".into(), AttributeValue::S(status_val.clone())),
+        ("tags".into(), AttributeValue::Ss(tags)),
+        (
+            "meta".into(),
+            AttributeValue::M(BTreeMap::from([
+                (
+                    "items".into(),
+                    AttributeValue::L(vec![AttributeValue::M(nested)]),
+                ),
+                (
+                    "reserved.key".into(),
+                    AttributeValue::S("escaped-ok".into()),
+                ),
+            ])),
+        ),
+    ]);
+
+    // Escaped expression attribute names (including reserved keywords and dotted literal keys).
+    let names = BTreeMap::from([
+        ("#cnt".into(), "count".into()),
+        ("#st".into(), "status".into()),
+        ("#meta".into(), "meta".into()),
+        ("#lit".into(), "reserved.key".into()),
+        ("#ghost".into(), "does_not_exist".into()),
+    ]);
+    let values = BTreeMap::from([
+        (":zero".into(), AttributeValue::N("0".into())),
+        (":fifty".into(), AttributeValue::N("50".into())),
+        (":hundred".into(), AttributeValue::N("100".into())),
+        (":pfx".into(), AttributeValue::S("active".into())),
+        (":tag".into(), AttributeValue::S("rust".into())),
+        (":t_num".into(), AttributeValue::S("N".into())),
+        (":t_str".into(), AttributeValue::S("S".into())),
+        (":esc".into(), AttributeValue::S("escaped-ok".into())),
+        (":one".into(), AttributeValue::N("1".into())),
+        (":two".into(), AttributeValue::N("2".into())),
+    ]);
+
+    ExprOracleEnv {
+        item,
+        names,
+        values,
+        count_val,
+        score_val,
+        status_val,
+        active_val,
+        tag_present,
+    }
+}
+
+fn gen_valid_condition(
+    rng: &mut contracts::test_support::PropRng,
+    env: &ExprOracleEnv,
+    depth: usize,
+) -> (String, bool) {
+    if depth >= 4 || rng.chance(2, 5) {
+        let leaf = match rng.gen_range(12) {
+            0 => ("#cnt = :fifty".to_owned(), env.count_val == 50),
+            1 => ("#cnt <> :fifty".to_owned(), env.count_val != 50),
+            2 => ("#cnt < :fifty".to_owned(), env.count_val < 50),
+            3 => ("#cnt <= :fifty".to_owned(), env.count_val <= 50),
+            4 => ("#cnt > :zero".to_owned(), env.count_val > 0),
+            5 => (
+                "#meta.items[0].score BETWEEN :zero AND :fifty".to_owned(),
+                (0..=50).contains(&env.score_val),
+            ),
+            6 => (
+                "begins_with(#st, :pfx)".to_owned(),
+                env.status_val.starts_with("active"),
+            ),
+            7 => ("contains(tags, :tag)".to_owned(), env.tag_present),
+            8 => ("attribute_exists(#meta.#lit)".to_owned(), true),
+            9 => ("attribute_not_exists(#ghost)".to_owned(), true),
+            10 => ("attribute_type(#cnt, :t_num)".to_owned(), true),
+            _ => (
+                "size(tags) = :two".to_owned(),
+                if env.tag_present { 2 } else { 1 } == 2,
+            ),
+        };
+        if rng.next_bool() {
+            return (format!("({})", leaf.0), leaf.1);
+        }
+        return leaf;
+    }
+
+    match rng.gen_range(4) {
+        0 => {
+            let (a, va) = gen_valid_condition(rng, env, depth + 1);
+            let (b, vb) = gen_valid_condition(rng, env, depth + 1);
+            (format!("({a} AND {b})"), va && vb)
+        }
+        1 => {
+            let (a, va) = gen_valid_condition(rng, env, depth + 1);
+            let (b, vb) = gen_valid_condition(rng, env, depth + 1);
+            (format!("({a} OR {b})"), va || vb)
+        }
+        2 => {
+            let (a, va) = gen_valid_condition(rng, env, depth + 1);
+            (format!("NOT ({a})"), !va)
+        }
+        _ => {
+            // Nested parens with escaped literal key check.
+            let (a, va) = gen_valid_condition(rng, env, depth + 1);
+            let expected = va && env.active_val || (!env.active_val && va);
+            (format!("((({a})) AND #meta.#lit = :esc)"), expected)
+        }
+    }
+}
+
+#[test]
+fn prop_expr_condition_tree_oracle_demorgan_and_projection() {
+    use contracts::test_support::run_prop;
+
+    run_prop(
+        "prop_expr_condition_tree_oracle_demorgan_and_projection",
+        150,
+        0xE490_0001,
+        |rng, _| {
+            let env = build_expr_oracle_env(rng);
+            let (expr_a, expected_a) = gen_valid_condition(rng, &env, 0);
+            let (expr_b, expected_b) = gen_valid_condition(rng, &env, 1);
+
+            let eval = |expression: String| -> bool {
+                let cond = ConditionExpr {
+                    expression: expression.clone(),
+                    expr_attr_names: env.names.clone(),
+                    expr_attr_values: env.values.clone(),
+                };
+                let c_res = CompiledCondition::compile(&cond)
+                    .unwrap()
+                    .eval(&env.item)
+                    .unwrap();
+                let filt = FilterExpr {
+                    expression,
+                    expr_attr_names: env.names.clone(),
+                    expr_attr_values: env.values.clone(),
+                };
+                let f_res = CompiledFilter::compile(&filt)
+                    .unwrap()
+                    .eval(&env.item)
+                    .unwrap();
+                assert_eq!(c_res, f_res);
+                c_res
+            };
+
+            assert_eq!(eval(expr_a.clone()), expected_a);
+            assert_eq!(eval(format!("NOT (NOT ({expr_a}))")), expected_a);
+            // De Morgan's law check: NOT (A AND B) == (NOT A) OR (NOT B).
+            let lhs = eval(format!("NOT (({expr_a}) AND ({expr_b}))"));
+            let rhs = eval(format!("(NOT ({expr_a})) OR (NOT ({expr_b}))"));
+            assert_eq!(lhs, !(expected_a && expected_b));
+            assert_eq!(lhs, rhs);
+
+            // Projection with escaped identifiers always preserves projected values.
+            let proj = CompiledProjection::compile("#cnt, #st, #meta.#lit, #ghost", &env.names)
+                .unwrap()
+                .apply(&env.item)
+                .unwrap();
+            assert_eq!(
+                proj.get("count"),
+                Some(&AttributeValue::N(env.count_val.to_string()))
+            );
+            assert_eq!(
+                proj.get("status"),
+                Some(&AttributeValue::S(env.status_val.clone()))
+            );
+            assert!(!proj.contains_key("does_not_exist"));
+            if let Some(AttributeValue::M(m)) = proj.get("meta") {
+                assert_eq!(
+                    m.get("reserved.key"),
+                    Some(&AttributeValue::S("escaped-ok".into()))
+                );
+            } else {
+                panic!("projected meta map missing");
+            }
+        },
+    );
+}
+
+#[test]
+fn fuzz_expr_lexer_parser_and_eval_adversarial_inputs_never_panic() {
+    use contracts::test_support::{assert_no_panic, run_prop};
+
+    let item = sample_item();
+    let schema = simple_schema(TableId(1), "t", "pk", true).key_schema;
+    let key = tkey("user#1", Some(100));
+    let names = BTreeMap::from([
+        ("#a".into(), "status".into()),
+        ("#b".into(), "count".into()),
+        ("#m".into(), "meta".into()),
+    ]);
+    let values = BTreeMap::from([
+        (":v".into(), AttributeValue::N("10".into())),
+        (":s".into(), AttributeValue::S("active".into())),
+    ]);
+
+    // Targeted boundary & depth-bomb expressions must fail cleanly.
+    let deep_parens = format!("{}#a = :s{}", "(".repeat(70), ")".repeat(70));
+    let deep_nots = format!("{}#a = :s", "NOT ".repeat(70));
+    let huge_expr = "a".repeat(5000);
+    let overflow_idx = "meta.items[99999999999999999999999999999999999999]";
+    for bad in [
+        "",
+        "   \t\n ",
+        "#",
+        ":",
+        "123abc = :v",
+        "(",
+        ")",
+        "#a = :v AND",
+        "AND #a = :v",
+        "#a IN ()",
+        "#a BETWEEN :v",
+        "SET",
+        "SET #a =",
+        "REMOVE",
+        deep_parens.as_str(),
+        deep_nots.as_str(),
+        huge_expr.as_str(),
+        overflow_idx,
+    ] {
+        assert!(parser::parse_condition(bad, &names, &values).is_err());
+        assert!(parser::parse_update(bad, &names, &values).is_err());
+        assert!(parser::parse_projection(bad, &names).is_err());
+    }
+
+    const TOKENS: &[&str] = &[
+        "(",
+        ")",
+        "[",
+        "]",
+        ".",
+        ",",
+        "=",
+        "<>",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "+",
+        "-",
+        "AND",
+        "OR",
+        "NOT",
+        "BETWEEN",
+        "IN",
+        "SET",
+        "REMOVE",
+        "ADD",
+        "DELETE",
+        "#a",
+        "#b",
+        "#missing",
+        ":v",
+        ":s",
+        ":missing",
+        "count",
+        "status",
+        "meta",
+        "0",
+        "99",
+        "attribute_exists",
+        "attribute_not_exists",
+        "attribute_type",
+        "begins_with",
+        "contains",
+        "size",
+        "if_not_exists",
+        "list_append",
+        "#",
+        ":",
+        "!",
+        "@",
+        "\"",
+        "\0",
+    ];
+
+    run_prop(
+        "fuzz_expr_lexer_parser_and_eval_adversarial_inputs_never_panic",
+        250,
+        0xE490_F002,
+        |rng, _| {
+            let expr_str = if rng.chance(3, 4) {
+                // Random token soup stressing recursive descent and error recovery.
+                let len = rng.gen_range(24);
+                let mut s = String::new();
+                for i in 0..len {
+                    if i > 0 && rng.chance(4, 5) {
+                        s.push(' ');
+                    }
+                    s.push_str(TOKENS[rng.gen_range(TOKENS.len())]);
+                }
+                s
+            } else {
+                // Arbitrary UTF-8 edge string with control chars and Unicode.
+                rng.utf8_edge_string(16)
+            };
+
+            assert_no_panic("expr fuzz", || {
+                let _ = lexer::tokenize(&expr_str);
+
+                let cond = ConditionExpr {
+                    expression: expr_str.clone(),
+                    expr_attr_names: names.clone(),
+                    expr_attr_values: values.clone(),
+                };
+                if let Ok(compiled) = CompiledCondition::compile(&cond) {
+                    let _ = compiled.eval(&item);
+                }
+
+                let kc = contracts::table::KeyCondition {
+                    expression: expr_str.clone(),
+                    expr_attr_names: names.clone(),
+                    expr_attr_values: values.clone(),
+                };
+                let _ = CompiledKeyCondition::compile(&kc, &schema);
+
+                let upd = UpdateExpr {
+                    expression: expr_str.clone(),
+                    expr_attr_names: names.clone(),
+                    expr_attr_values: values.clone(),
+                };
+                if let Ok(compiled) = CompiledUpdate::compile(&upd) {
+                    let _ = compiled.apply(Some(&item), &key, &schema, ReturnValues::AllNew);
+                }
+
+                if let Ok(proj) = CompiledProjection::compile(&expr_str, &names) {
+                    let _ = proj.apply(&item);
+                }
+            });
+        },
+    );
+}
