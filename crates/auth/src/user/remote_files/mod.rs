@@ -1,0 +1,506 @@
+//! Canonical remote [`Storage`] + [`CollectionStorage`] + [`PropertyStorage`] adapter
+//! bridging `contracts::containers::Directory` and `contracts::files::FilesPort`.
+//!
+//! App-specific behavioral differences (read-only mode, custom writability checks, upload
+//! size caps, conditional overwrite support, and cross-share error messages) are injected
+//! via the [`RemoteFilesPolicy`] strategy trait.
+
+pub mod cache;
+mod collection;
+mod delegate;
+pub mod io;
+pub mod policy;
+mod properties;
+#[cfg(test)]
+mod tests;
+
+pub use cache::{ContainerListCache, SHARE_CACHE_TTL};
+#[doc(hidden)]
+pub use model::Result as StorageResult;
+pub use policy::{DefaultFilesPolicy, RemoteFilesPolicy};
+
+use crate::user::storage::{
+    Binding, CollectionStorage, Directory as ListingDir, MoveOutcome, Node, PropertyStorage,
+    Reader, Share, Storage,
+};
+use cache::ExportInfoCache;
+use contracts::{
+    containers::{Directory as CatalogDirectory, Kind as ContainerKind},
+    files::{EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesPort},
+};
+use io::{RemotePinnedReader, RemoteVersionReader, format_version, map_files_error, to_node};
+use model::{DatasetId, Error, Result};
+use policy::BoundedReader;
+use std::{
+    io::{Read, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// Factory producing a [`FilesPort`] scoped to a share's [`DatasetId`].
+pub type FilesPortFactory = dyn Fn(DatasetId) -> Arc<dyn FilesPort> + Send + Sync;
+
+/// Remote file-share storage adapter parameterized by an app-defined [`RemoteFilesPolicy`].
+pub struct RemoteFilesStorage<P: RemoteFilesPolicy = DefaultFilesPolicy> {
+    catalog: Arc<dyn CatalogDirectory>,
+    open_files: Arc<FilesPortFactory>,
+    public_host: String,
+    public_port: u16,
+    policy: P,
+    shares_cache: ContainerListCache,
+    export_info_cache: ExportInfoCache,
+}
+
+impl RemoteFilesStorage<DefaultFilesPolicy> {
+    /// Creates a remote file-share adapter with [`DefaultFilesPolicy`] configured for `read_only`.
+    pub fn new(
+        catalog: Arc<dyn CatalogDirectory>,
+        open_files: Arc<FilesPortFactory>,
+        public_host: String,
+        public_port: u16,
+        read_only: bool,
+    ) -> Self {
+        Self::with_policy(
+            catalog,
+            open_files,
+            public_host,
+            public_port,
+            DefaultFilesPolicy::default().with_read_only(read_only),
+        )
+    }
+}
+
+impl<P: RemoteFilesPolicy> RemoteFilesStorage<P> {
+    /// Creates a remote file-share adapter with an explicit [`RemoteFilesPolicy`] strategy.
+    pub fn with_policy(
+        catalog: Arc<dyn CatalogDirectory>,
+        open_files: Arc<FilesPortFactory>,
+        public_host: String,
+        public_port: u16,
+        policy: P,
+    ) -> Self {
+        Self {
+            catalog,
+            open_files,
+            public_host,
+            public_port,
+            policy,
+            shares_cache: ContainerListCache::new(ContainerKind::Share, SHARE_CACHE_TTL),
+            export_info_cache: ExportInfoCache::new(),
+        }
+    }
+
+    /// Returns the underlying catalog directory handle (for app-specific telemetry/reporting).
+    pub fn catalog(&self) -> &Arc<dyn CatalogDirectory> {
+        &self.catalog
+    }
+
+    /// Opens a [`FilesPort`] handle scoped to `dataset`.
+    pub fn open_files(&self, dataset: DatasetId) -> Arc<dyn FilesPort> {
+        (self.open_files)(dataset)
+    }
+
+    /// Returns the active [`RemoteFilesPolicy`] strategy.
+    pub fn policy(&self) -> &P {
+        &self.policy
+    }
+
+    fn replace_file_with_limit(
+        &self,
+        files: &dyn FilesPort,
+        parent: u64,
+        name: &str,
+        condition: EntryCondition,
+        metadata: &[u8],
+        input: &mut dyn Read,
+    ) -> Result<FileAttributes> {
+        match self.policy.max_file_bytes() {
+            Some(limit) => {
+                let mut bounded = BoundedReader::new(input, limit);
+                let result =
+                    files.replace_file(parent, name, condition, metadata, None, &mut bounded);
+                if bounded.exceeded() {
+                    return Err(Error::ResourceExhausted(format!(
+                        "file exceeds maximum size of {limit} bytes"
+                    )));
+                }
+                result.map_err(map_files_error)
+            }
+            None => files
+                .replace_file(parent, name, condition, metadata, None, input)
+                .map_err(map_files_error),
+        }
+    }
+}
+
+impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
+    fn as_collection(&self) -> Option<&dyn CollectionStorage> {
+        Some(self)
+    }
+
+    fn as_properties(&self) -> Option<&dyn PropertyStorage> {
+        Some(self)
+    }
+
+    fn bind(&self, share: &str) -> Result<Binding> {
+        let entered = self.enter_share(share)?;
+        Ok(Binding {
+            id: entered.container.dataset.to_string(),
+            lease: Arc::from(entered.lease),
+        })
+    }
+
+    fn open_read(&self, share: &str, path: &str, version: &str) -> Result<Box<dyn Reader>> {
+        self.with_share(share, |a, _, _| {
+            let attrs = a.version(path, version)?;
+            if attrs.kind != FileKind::File {
+                return Err(Error::InvalidArgument("only regular files can be read"));
+            }
+            a.files.open(attrs.inode).map_err(map_files_error)?;
+            Ok(Box::new(RemotePinnedReader {
+                files: a.files.clone(),
+                attributes: attrs,
+            }) as Box<dyn Reader>)
+        })
+    }
+
+    fn copy_conditional(
+        &self,
+        share: &str,
+        path: &str,
+        version: &str,
+        target: &str,
+        target_version: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Node> {
+        if target_version.is_some() && !self.policy.allow_conditional_overwrite() {
+            return Err(Error::InvalidArgument("conditional overwrite unsupported"));
+        }
+        self.with_share(share, |a, c, shares| {
+            self.check_writable_path(c, shares, target)?;
+            a.writable()?;
+            let attrs = a.version(path, version)?;
+            if attrs.kind != FileKind::File {
+                return Err(Error::InvalidArgument("only regular files can be copied"));
+            }
+            let condition = a.target_condition(target, target_version)?;
+            let props = a
+                .files
+                .properties_get(attrs.inode)
+                .map_err(map_files_error)?;
+            let (_, metadata) = a
+                .files
+                .metadata_for_version(attrs.inode, attrs.generation, attrs.change)
+                .map_err(map_files_error)?;
+            let (parent, name) = a.parent(target)?;
+            let mut input = RemoteVersionReader {
+                cancel,
+                files: a.files.as_ref(),
+                attributes: attrs,
+                offset: 0,
+            };
+            let next = a
+                .files
+                .replace_file(
+                    parent,
+                    &name,
+                    condition,
+                    &metadata,
+                    Some(&props),
+                    &mut input,
+                )
+                .map_err(map_files_error)?;
+            Ok(to_node(name, next))
+        })
+    }
+
+    fn move_conditional(
+        &self,
+        share: &str,
+        path: &str,
+        version: &str,
+        target: &str,
+        target_version: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<MoveOutcome> {
+        if target_version.is_some() && !self.policy.allow_conditional_overwrite() {
+            return Err(Error::InvalidArgument("conditional overwrite unsupported"));
+        }
+        self.with_share(share, |a, c, shares| {
+            self.check_writable_path(c, shares, path)?;
+            self.check_writable_path(c, shares, target)?;
+            a.writable()?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::ResourceExhausted("move canceled".into()));
+            }
+            let src = a.version(path, version)?;
+            let target_cond = a.target_condition(target, target_version)?;
+            let (from, name) = a.parent(path)?;
+            let (to, new_name) = a.parent(target)?;
+            a.files
+                .rename_checked(
+                    from,
+                    &name,
+                    to,
+                    &new_name,
+                    EntryCondition::Version {
+                        inode: src.inode,
+                        generation: src.generation,
+                        change: src.change,
+                    },
+                    target_cond,
+                )
+                .map_err(map_files_error)?;
+            Ok(MoveOutcome {
+                source_removed: true,
+            })
+        })
+    }
+
+    fn shares(&self) -> Vec<Share> {
+        self.shares_cache
+            .get_or_load(self.catalog.as_ref())
+            .map(|(shares, _)| {
+                shares
+                    .iter()
+                    .map(|c| Share {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        host: self.public_host.clone(),
+                        port: self.public_port,
+                        read_only: self.policy.is_share_read_only(c),
+                        export_path: if c.slot == 0 {
+                            "/".into()
+                        } else {
+                            format!("/{}", c.name)
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn list(
+        &self,
+        share: &str,
+        path: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ListingDir> {
+        self.with_share(share, |a, _, _| {
+            let inode = a.resolve(path)?;
+            let before = a.files.getattr(inode).map_err(map_files_error)?;
+            let page = a
+                .files
+                .readdir_names(inode, after, limit)
+                .map_err(map_files_error)?;
+            let next_cursor = if page.eof {
+                None
+            } else {
+                page.entries.last().map(|e| e.name.clone())
+            };
+            let entries = page
+                .entries
+                .into_iter()
+                .map(|e| {
+                    Ok(to_node(
+                        e.name,
+                        a.files.getattr(e.inode).map_err(map_files_error)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let after_attrs = a.files.getattr(inode).map_err(map_files_error)?;
+            if before.change != after_attrs.change {
+                return Err(Error::Conflict("directory changed while listing".into()));
+            }
+            Ok(ListingDir {
+                version: format_version(&before),
+                entries,
+                next_cursor,
+            })
+        })
+    }
+
+    fn stat(&self, share: &str, path: &str) -> Result<Node> {
+        self.with_share(share, |a, _, _| {
+            let inode = a.resolve(path)?;
+            let attrs = a.files.getattr(inode).map_err(map_files_error)?;
+            Ok(to_node(path.rsplit('/').next().unwrap_or("").into(), attrs))
+        })
+    }
+
+    fn download(
+        &self,
+        share: &str,
+        path: &str,
+        version: &str,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        self.with_share(share, |a, _, _| {
+            let inode = a.resolve(path)?;
+            let attrs = a.files.getattr(inode).map_err(map_files_error)?;
+            if attrs.kind != FileKind::File || format_version(&attrs) != version {
+                return Err(Error::Conflict("file changed before download".into()));
+            }
+            a.files.open(inode).map_err(map_files_error)?;
+            let res = a
+                .files
+                .read_stream(
+                    inode,
+                    Some((attrs.generation, attrs.change)),
+                    0,
+                    attrs.size,
+                    output,
+                )
+                .map_err(map_files_error)
+                .and_then(|copied| {
+                    if copied != attrs.size {
+                        Err(Error::Conflict("file changed while downloading".into()))
+                    } else {
+                        Ok(())
+                    }
+                });
+            let closed = a.files.close(inode).map_err(map_files_error);
+            res.and(closed)
+        })
+    }
+
+    fn upload(&self, share: &str, path: &str, input: &mut dyn Read) -> Result<Node> {
+        self.upload_typed(share, path, input, "application/octet-stream")
+    }
+
+    fn upload_typed(
+        &self,
+        share: &str,
+        path: &str,
+        input: &mut dyn Read,
+        content_type: &str,
+    ) -> Result<Node> {
+        let metadata = self.policy.encode_upload_metadata(content_type)?;
+        self.with_share(share, |a, c, shares| {
+            self.check_writable_path(c, shares, path)?;
+            a.writable()?;
+            let (parent, name) = a.parent(path)?;
+            match a.files.lookup(parent, &name) {
+                Ok(_) => return Err(Error::Conflict("file already exists".into())),
+                Err(FilesError::NotFound) => {}
+                Err(e) => return Err(map_files_error(e)),
+            }
+            let attrs = self.replace_file_with_limit(
+                a.files.as_ref(),
+                parent,
+                &name,
+                EntryCondition::Missing,
+                &metadata,
+                input,
+            )?;
+            Ok(to_node(name, attrs))
+        })
+    }
+
+    fn replace(
+        &self,
+        share: &str,
+        path: &str,
+        version: &str,
+        input: &mut dyn Read,
+        content_type: &str,
+    ) -> Result<Node> {
+        let metadata = self.policy.encode_upload_metadata(content_type)?;
+        self.with_share(share, |a, c, shares| {
+            self.check_writable_path(c, shares, path)?;
+            a.writable()?;
+            let attrs = a.version(path, version)?;
+            let (parent, name) = a.parent(path)?;
+            let next = self.replace_file_with_limit(
+                a.files.as_ref(),
+                parent,
+                &name,
+                EntryCondition::Version {
+                    inode: attrs.inode,
+                    generation: attrs.generation,
+                    change: attrs.change,
+                },
+                &metadata,
+                input,
+            )?;
+            Ok(to_node(name, next))
+        })
+    }
+
+    fn mkdir(&self, share: &str, path: &str) -> Result<()> {
+        self.with_share(share, |a, c, shares| {
+            self.check_writable_path(c, shares, path)?;
+            a.writable()?;
+            let (parent, name) = a.parent(path)?;
+            let parent_attrs = a.files.getattr(parent).map_err(map_files_error)?;
+            a.files
+                .create(
+                    parent,
+                    &name,
+                    FileKind::Directory,
+                    &FileSetAttributes {
+                        mode: Some(0o755),
+                        uid: Some(parent_attrs.uid),
+                        gid: Some(parent_attrs.gid),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .map_err(map_files_error)?;
+            Ok(())
+        })
+    }
+
+    fn delete(&self, share: &str, path: &str, version: &str) -> Result<()> {
+        self.with_share(share, |a, c, shares| {
+            self.check_writable_path(c, shares, path)?;
+            a.writable()?;
+            let attrs = a.version(path, version)?;
+            let (parent, name) = a.parent(path)?;
+            a.files
+                .remove_checked(
+                    parent,
+                    &name,
+                    EntryCondition::Version {
+                        inode: attrs.inode,
+                        generation: attrs.generation,
+                        change: attrs.change,
+                    },
+                )
+                .map_err(map_files_error)
+        })
+    }
+
+    fn copy(
+        &self,
+        share: &str,
+        path: &str,
+        version: &str,
+        target_share: &str,
+        target: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Node> {
+        if share != target_share {
+            return Err(Error::InvalidArgument(self.policy.cross_share_copy_error()));
+        }
+        self.copy_conditional(share, path, version, target, None, cancel)
+    }
+
+    fn move_item(
+        &self,
+        share: &str,
+        path: &str,
+        version: &str,
+        target_share: &str,
+        target: &str,
+        cancel: &AtomicBool,
+    ) -> Result<MoveOutcome> {
+        if share != target_share {
+            return Err(Error::InvalidArgument(self.policy.cross_share_move_error()));
+        }
+        self.move_conditional(share, path, version, target, None, cancel)
+    }
+}

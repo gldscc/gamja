@@ -1,4 +1,6 @@
-use auth::user::storage::{Node, Reader, validate_path};
+//! Per-share path resolution, versioned readers, and `FilesError` / `FileAttributes` conversions.
+
+use crate::user::storage::{Node, Reader, validate_path};
 use contracts::files::{EntryCondition, FileAttributes, FileKind, FilesError, FilesPort};
 use model::{Error, Result};
 use std::{
@@ -10,20 +12,20 @@ use std::{
 };
 
 pub(super) struct SingleShareAdapter {
-    pub files: Arc<dyn FilesPort>,
-    pub root: u64,
-    pub read_only: bool,
+    pub(super) files: Arc<dyn FilesPort>,
+    pub(super) root: u64,
+    pub(super) read_only: bool,
 }
 
 impl SingleShareAdapter {
-    pub fn writable(&self) -> Result<()> {
+    pub(super) fn writable(&self) -> Result<()> {
         if self.read_only {
             return Err(Error::Unauthorized);
         }
         Ok(())
     }
 
-    pub fn resolve(&self, path: &str) -> Result<u64> {
+    pub(super) fn resolve(&self, path: &str) -> Result<u64> {
         validate_path(path)?;
         let mut inode = self.root;
         if !path.is_empty() {
@@ -37,7 +39,7 @@ impl SingleShareAdapter {
         Ok(inode)
     }
 
-    pub fn parent(&self, path: &str) -> Result<(u64, String)> {
+    pub(super) fn parent(&self, path: &str) -> Result<(u64, String)> {
         validate_path(path)?;
         if path.is_empty() {
             return Err(Error::InvalidArgument("root cannot be replaced"));
@@ -46,7 +48,7 @@ impl SingleShareAdapter {
         Ok((self.resolve(parent)?, name.to_owned()))
     }
 
-    pub fn version(&self, path: &str, expected: &str) -> Result<FileAttributes> {
+    pub(super) fn version(&self, path: &str, expected: &str) -> Result<FileAttributes> {
         let inode = self.resolve(path)?;
         let attrs = self.files.getattr(inode).map_err(map_files_error)?;
         if format_version(&attrs) != expected {
@@ -55,7 +57,7 @@ impl SingleShareAdapter {
         Ok(attrs)
     }
 
-    pub fn target_condition(
+    pub(super) fn target_condition(
         &self,
         target: &str,
         target_version: Option<&str>,
@@ -75,10 +77,10 @@ impl SingleShareAdapter {
 }
 
 pub(super) struct RemoteVersionReader<'a> {
-    pub cancel: &'a AtomicBool,
-    pub files: &'a dyn FilesPort,
-    pub attributes: FileAttributes,
-    pub offset: u64,
+    pub(super) cancel: &'a AtomicBool,
+    pub(super) files: &'a dyn FilesPort,
+    pub(super) attributes: FileAttributes,
+    pub(super) offset: u64,
 }
 
 impl Read for RemoteVersionReader<'_> {
@@ -105,8 +107,8 @@ impl Read for RemoteVersionReader<'_> {
 }
 
 pub(super) struct RemotePinnedReader {
-    pub files: Arc<dyn FilesPort>,
-    pub attributes: FileAttributes,
+    pub(super) files: Arc<dyn FilesPort>,
+    pub(super) attributes: FileAttributes,
 }
 
 impl Reader for RemotePinnedReader {
@@ -134,11 +136,13 @@ impl Drop for RemotePinnedReader {
     }
 }
 
-pub(super) fn format_version(a: &FileAttributes) -> String {
+/// Formats a stable optimistic-concurrency version token for a [`FileAttributes`] snapshot.
+pub fn format_version(a: &FileAttributes) -> String {
     format!("{}:{}:{}", a.inode, a.generation, a.change)
 }
 
-pub(super) fn to_node(name: String, a: FileAttributes) -> Node {
+/// Converts [`FileAttributes`] and entry `name` into a storage [`Node`].
+pub fn to_node(name: String, a: FileAttributes) -> Node {
     let version = format_version(&a);
     Node {
         name,
@@ -157,7 +161,8 @@ pub(super) fn to_node(name: String, a: FileAttributes) -> Node {
     }
 }
 
-pub(super) fn map_files_error(error: FilesError) -> Error {
+/// Maps a [`FilesError`] into the canonical [`model::Error`] domain.
+pub fn map_files_error(error: FilesError) -> Error {
     match error {
         FilesError::NotFound | FilesError::Stale => Error::NotFound,
         FilesError::Exists | FilesError::Conflict { .. } => {

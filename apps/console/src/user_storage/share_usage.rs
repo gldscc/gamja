@@ -16,7 +16,7 @@ impl RemoteFileShareStorage {
         max_items_per_share: usize,
         max_dirs_per_share: usize,
     ) -> Result<(Vec<StorageSpaceUsage>, bool)> {
-        let mut containers = self.catalog.containers(ContainerKind::Share)?;
+        let mut containers = self.inner.catalog().containers(ContainerKind::Share)?;
         if let Some(allowed) = filter {
             containers.retain(|c| allowed.iter().any(|a| a == &c.id || a == &c.name));
         }
@@ -39,10 +39,10 @@ impl RemoteFileShareStorage {
         max_dirs: usize,
     ) -> StorageSpaceUsage {
         let dataset = DatasetId(container.dataset);
-        let Ok(_lease) = self.catalog.enter(dataset) else {
+        let Ok(_lease) = self.inner.catalog().enter(dataset) else {
             return unmeasured_space(StorageSpaceKind::Share, container);
         };
-        let files = (self.open_files)(dataset);
+        let files = self.inner.open_files(dataset);
         let Ok(info) = files.export_info() else {
             return unmeasured_space(StorageSpaceKind::Share, container);
         };
