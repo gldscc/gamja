@@ -10,7 +10,7 @@ use std::{
 use contracts::{ObjectService, StateStore};
 use model::{DatasetId, Error, Result};
 
-use super::spool::Quota;
+use super::staging::Quota;
 
 /// Shared owner charge retained until the final stream frame is dropped.
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
@@ -39,6 +39,7 @@ pub struct Config {
     pub credentials: Vec<Credential>,
     pub credential_provider: Option<Arc<dyn crate::CredentialProvider>>,
     pub policies: BTreeMap<String, crate::Policy>,
+    /// Gateway lock directory and bounded spill fallback for unreserved or large request bodies.
     pub multipart_dir: PathBuf,
     pub persistent_state: PersistentState,
     pub max_connections: usize,
@@ -57,6 +58,7 @@ pub struct Config {
     /// Reserve bytes on ingress and acquire a node request slot for storage work.
     pub staged_credits: bool,
     pub max_object_bytes: u64,
+    /// Aggregate byte cap across in-flight staged request bodies and durable multipart uploads.
     pub max_spool_bytes: u64,
     pub max_multipart_uploads: usize,
     pub request_timeout: Duration,
@@ -182,17 +184,14 @@ pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Q
             "reference multipart uploads require explicit migration before native mode".to_owned(),
         ));
     }
-    // The workspace belongs to this gateway. Incomplete transient spools are never objects.
+    // The workspace belongs to this gateway. Incomplete transient spill files are never objects.
     for entry in std::fs::read_dir(config.multipart_dir.join("temporary"))? {
         let entry = entry?;
         if entry.file_type()?.is_file() {
             std::fs::remove_file(entry.path())?;
         }
     }
-    let quota = Arc::new(Quota::open(&config.multipart_dir, config.max_spool_bytes)?);
     let used = crate::multipart::initialize(&config.persistent_state)?;
-    quota
-        .reserve(used)
-        .map_err(|error| model::Error::Backend(Box::new(error)))?;
+    let quota = Arc::new(Quota::with_used(used, config.max_spool_bytes)?);
     Ok((lock, quota))
 }

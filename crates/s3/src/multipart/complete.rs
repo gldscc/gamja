@@ -43,7 +43,7 @@ pub(crate) async fn complete(
     let request_checksums = RequestChecksums::take_from_complete(&mut req.input);
     let signature = completion_signature(&parts, &request_checksums)?;
     let id = req.input.upload_id;
-    crate::server::spool::safe_id(&id)?;
+    crate::server::safe_id(&id)?;
     let lock = gateway.state.upload_locks[stripe(&id)]
         .clone()
         .lock_owned()

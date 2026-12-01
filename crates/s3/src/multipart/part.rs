@@ -2,13 +2,13 @@ use std::collections::HashMap;
 
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
-use super::common::{upload_part_output, validate_spooled_part, validate_upload_part_request};
+use super::common::{upload_part_output, validate_staged_part, validate_upload_part_request};
 use super::{records::*, *};
 use crate::{
     Gateway,
     authentication::authorize,
     object::now,
-    server::{Spool, State, spool::random_id},
+    server::{StagedBody, State, random_id},
 };
 
 struct PartCommit {
@@ -20,7 +20,7 @@ struct PartCommit {
     bytes: u64,
     etag: String,
     checksums: HashMap<String, String>,
-    spool: Spool,
+    staged: StagedBody,
 }
 
 pub(crate) async fn upload(
@@ -30,7 +30,7 @@ pub(crate) async fn upload(
     let principal = crate::authentication::owner(&gateway.state, &req)?;
     authorize(&gateway.state, &req, &req.input.bucket, true)?;
     validate_upload_part_request(&req)?;
-    recover_before_spool(
+    recover_before_stage(
         gateway,
         &req.input.upload_id,
         &req.input.bucket,
@@ -38,14 +38,16 @@ pub(crate) async fn upload(
         &principal,
     )
     .await?;
-    let spool = gateway.spool_body(req.input.body, &req.headers).await?;
-    let (etag, checksums) = validate_spooled_part(
-        &spool,
+    let staged = gateway
+        .receive_part(req.input.body, &req.headers, req.input.content_length)
+        .await?;
+    let (etag, checksums) = validate_staged_part(
+        &staged,
         req.input.content_length,
         &req.headers,
         req.trailing_headers,
     )?;
-    let bytes = spool.bytes;
+    let bytes = staged.bytes;
     let output = checksums.clone();
     let response_etag = etag.clone();
     let id = req.input.upload_id;
@@ -63,7 +65,7 @@ pub(crate) async fn upload(
         bytes,
         etag,
         checksums,
-        spool,
+        staged,
     };
     gateway
         .blocking(move || {
@@ -75,7 +77,7 @@ pub(crate) async fn upload(
 }
 
 /// Recover a prior unacknowledged reservation before accepting another potentially large body.
-async fn recover_before_spool(
+async fn recover_before_stage(
     gateway: &Gateway,
     upload_id: &str,
     bucket: &str,
@@ -140,14 +142,14 @@ fn commit_part_blocking(state: &State, mut commit: PartCommit) -> S3Result<()> {
         &previous,
     )?;
     // Once durable reservation exists, Drop must not refund a possibly committed private body.
-    commit.spool.handoff();
+    commit.staged.handoff();
     write_part_payload(
         state,
         dataset,
         &commit.id,
         &data,
         commit.bytes,
-        &mut commit.spool,
+        &mut commit.staged,
     )?;
     finalize_part_commit(state, dataset, &intent_id, data, &previous, commit)
 }
@@ -203,21 +205,37 @@ fn write_part_payload(
     upload_id: &str,
     data: &str,
     bytes: u64,
-    spool: &mut Spool,
+    staged: &mut StagedBody,
 ) -> S3Result<()> {
-    let mut input = spool.reader()?;
-    let payload = state
-        .config
-        .persistent_state
-        .parts
-        .put_object(
-            model::DatasetId(dataset),
-            &data_key(upload_id, data),
-            &mut input,
-            model::ObjectCondition::Missing,
-            &[],
-        )
-        .map_err(error)?;
+    let key = data_key(upload_id, data);
+    let payload = if let Some(buffer) = staged.take_buffered() {
+        state
+            .config
+            .persistent_state
+            .parts
+            .put_object_bytes(
+                model::DatasetId(dataset),
+                &key,
+                buffer.as_slice(),
+                model::ObjectCondition::Missing,
+                &[],
+            )
+            .map_err(error)?
+    } else {
+        let mut input = staged.reader()?;
+        state
+            .config
+            .persistent_state
+            .parts
+            .put_object(
+                model::DatasetId(dataset),
+                &key,
+                &mut input,
+                model::ObjectCondition::Missing,
+                &[],
+            )
+            .map_err(error)?
+    };
     if payload.size != bytes {
         return Err(s3s::s3_error!(
             InternalError,

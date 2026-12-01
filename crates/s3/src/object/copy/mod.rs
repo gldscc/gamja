@@ -73,12 +73,12 @@ pub(crate) async fn copy(
             .unwrap_or_else(|| "application/octet-stream".to_owned());
     }
     let size = object.size;
-    let spool = gateway.download_spool(object, 0, size).await?;
+    let staged = gateway.download_staged(object, 0, size).await?;
     meta.modified = now();
     let modified = meta.modified;
     let etag = meta.etag.clone();
     gateway
-        .put_spool(destination, req.input.key, spool, meta, expected)
+        .put_staged(destination, req.input.key, staged, meta, expected)
         .await?;
     Ok(S3Response::new(CopyObjectOutput {
         copy_object_result: Some(CopyObjectResult {

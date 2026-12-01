@@ -82,7 +82,7 @@ impl Read for PartsReader {
                 {
                     return Err(io_error("part identity mismatch"));
                 }
-                crate::server::spool::safe_id(&record.part.data).map_err(io_error)?;
+                crate::server::safe_id(&record.part.data).map_err(io_error)?;
                 let object = self
                     .state
                     .config

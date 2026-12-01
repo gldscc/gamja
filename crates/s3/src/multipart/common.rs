@@ -10,10 +10,7 @@ use sha2::Sha256;
 use super::{Session, StoredPart};
 use crate::{
     object::{ObjectMeta, reject_unsupported_headers, timestamp, validate_body, validate_metadata},
-    server::{
-        Spool,
-        spool::{internal, safe_id},
-    },
+    server::{StagedBody, internal, safe_id},
 };
 
 pub(super) const MAX_PARTS: usize = 10_000;
@@ -97,41 +94,41 @@ pub(super) fn validate_upload_part_request(req: &S3Request<UploadPartInput>) -> 
     safe_id(&req.input.upload_id)
 }
 
-pub(super) fn spool_checksums(spool: &Spool) -> HashMap<String, String> {
+pub(super) fn staged_checksums(staged: &StagedBody) -> HashMap<String, String> {
     let mut checksums = HashMap::from([
         (
             "crc32".to_owned(),
-            base64::engine::general_purpose::STANDARD.encode(spool.crc32.to_be_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(staged.crc32.to_be_bytes()),
         ),
         (
             "md5".to_owned(),
-            base64::engine::general_purpose::STANDARD.encode(spool.md5),
+            base64::engine::general_purpose::STANDARD.encode(staged.md5),
         ),
         (
             "sha256".to_owned(),
-            base64::engine::general_purpose::STANDARD.encode(spool.sha256),
+            base64::engine::general_purpose::STANDARD.encode(staged.sha256),
         ),
     ]);
-    if let Some(value) = &spool.crc32c {
+    if let Some(value) = &staged.crc32c {
         checksums.insert("crc32c".to_owned(), value.clone());
     }
-    if let Some(value) = &spool.crc64nvme {
+    if let Some(value) = &staged.crc64nvme {
         checksums.insert("crc64nvme".to_owned(), value.clone());
     }
     checksums
 }
 
-pub(super) fn validate_spooled_part(
-    spool: &Spool,
+pub(super) fn validate_staged_part(
+    staged: &StagedBody,
     content_length: Option<i64>,
     headers: &http::HeaderMap,
     trailing_headers: Option<s3s::TrailingHeaders>,
 ) -> S3Result<(String, HashMap<String, String>)> {
-    if content_length.is_some_and(|length| length < 0 || length as u64 != spool.bytes) {
+    if content_length.is_some_and(|length| length < 0 || length as u64 != staged.bytes) {
         return Err(s3s::s3_error!(IncompleteBody));
     }
-    validate_body(spool, headers, trailing_headers)?;
-    Ok((hex::encode(spool.md5), spool_checksums(spool)))
+    validate_body(staged, headers, trailing_headers)?;
+    Ok((hex::encode(staged.md5), staged_checksums(staged)))
 }
 
 pub(super) fn upload_part_output(

@@ -1,4 +1,4 @@
-use crate::server::Spool;
+use crate::server::StagedBody;
 use base64::Engine;
 use s3s::{
     S3Result,
@@ -106,27 +106,27 @@ pub(crate) fn validate_metadata(metadata: &HashMap<String, String>) -> S3Result<
 }
 
 pub(crate) fn validate_body(
-    spool: &Spool,
+    staged: &StagedBody,
     headers: &http::HeaderMap,
     trailers: Option<s3s::TrailingHeaders>,
 ) -> S3Result<()> {
-    fn verify(spool: &Spool, headers: &http::HeaderMap) -> S3Result<()> {
+    fn verify(staged: &StagedBody, headers: &http::HeaderMap) -> S3Result<()> {
         for (header, expected) in [
             (
                 "content-md5",
-                base64::engine::general_purpose::STANDARD.encode(spool.md5),
+                base64::engine::general_purpose::STANDARD.encode(staged.md5),
             ),
             (
                 "x-amz-checksum-md5",
-                base64::engine::general_purpose::STANDARD.encode(spool.md5),
+                base64::engine::general_purpose::STANDARD.encode(staged.md5),
             ),
             (
                 "x-amz-checksum-sha256",
-                base64::engine::general_purpose::STANDARD.encode(spool.sha256),
+                base64::engine::general_purpose::STANDARD.encode(staged.sha256),
             ),
             (
                 "x-amz-checksum-crc32",
-                base64::engine::general_purpose::STANDARD.encode(spool.crc32.to_be_bytes()),
+                base64::engine::general_purpose::STANDARD.encode(staged.crc32.to_be_bytes()),
             ),
         ] {
             if let Some(value) = headers.get(header)
@@ -136,8 +136,8 @@ pub(crate) fn validate_body(
             }
         }
         for (header, expected) in [
-            ("x-amz-checksum-crc32c", spool.crc32c.as_deref()),
-            ("x-amz-checksum-crc64nvme", spool.crc64nvme.as_deref()),
+            ("x-amz-checksum-crc32c", staged.crc32c.as_deref()),
+            ("x-amz-checksum-crc64nvme", staged.crc64nvme.as_deref()),
         ] {
             if let Some(value) = headers.get(header)
                 && expected.is_none_or(|expected| value.as_bytes() != expected.as_bytes())
@@ -149,16 +149,16 @@ pub(crate) fn validate_body(
             .get("x-amz-content-sha256")
             .and_then(|value| value.to_str().ok())
             && hash.len() == 64
-            && !hash.eq_ignore_ascii_case(&hex::encode(spool.sha256))
+            && !hash.eq_ignore_ascii_case(&hex::encode(staged.sha256))
         {
             return Err(s3s::s3_error!(BadDigest));
         }
         Ok(())
     }
-    verify(spool, headers)?;
+    verify(staged, headers)?;
     if let Some(trailers) = trailers.and_then(|trailers| trailers.take()) {
         reject_unsupported_headers(&trailers)?;
-        verify(spool, &trailers)?;
+        verify(staged, &trailers)?;
     }
     Ok(())
 }

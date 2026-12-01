@@ -14,7 +14,7 @@ pub(crate) async fn parts(
 ) -> S3Result<S3Response<ListPartsOutput>> {
     let principal = crate::authentication::owner(&gateway.state, &req)?;
     authorize(&gateway.state, &req, &req.input.bucket, false)?;
-    crate::server::spool::safe_id(&req.input.upload_id)?;
+    crate::server::safe_id(&req.input.upload_id)?;
     let (marker, max_parts) =
         validate_list_parts_bounds(req.input.part_number_marker, req.input.max_parts)?;
     let max = max_parts as usize;
@@ -182,7 +182,7 @@ fn decode_index(base: &str, key: &str) -> S3Result<(String, String)> {
         }
     }
     let id = characters.collect::<String>();
-    crate::server::spool::safe_id(&id)?;
+    crate::server::safe_id(&id)?;
     if decoded.len() > MAX_OBJECT_KEY_BYTES {
         return Err(s3s::s3_error!(InternalError));
     }

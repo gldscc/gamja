@@ -6,7 +6,8 @@ mod md5_batch;
 mod middleware;
 mod request;
 mod router;
-pub(crate) mod spool;
+pub(crate) mod staging;
+pub(crate) mod util;
 
 pub use config::{Config, Credential, MemoryReserve, PersistentState, PutMemoryReserve};
 pub use middleware::{
@@ -28,7 +29,8 @@ use s3s::S3Result;
 use tokio::sync::{Mutex, Semaphore};
 
 pub(crate) use request::{hold as hold_request, trace as request_trace};
-pub(crate) use spool::{Quota, Spool};
+pub(crate) use staging::{Quota, StagedBody};
+pub(crate) use util::{internal, random_id, safe_id};
 
 pub(crate) fn storage_task<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,

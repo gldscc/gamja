@@ -51,8 +51,8 @@ fn delete_data(
     upload: &str,
     data: &str,
 ) -> S3Result<()> {
-    crate::server::spool::safe_id(upload)?;
-    crate::server::spool::safe_id(data)?;
+    crate::server::safe_id(upload)?;
+    crate::server::safe_id(data)?;
     match state.config.persistent_state.parts.delete_object(
         model::DatasetId(dataset),
         &data_key(upload, data),
