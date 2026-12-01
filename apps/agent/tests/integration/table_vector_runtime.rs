@@ -6,6 +6,7 @@ use super::{
     base_cfg, gid, http_get, j, make_target, rid,
 };
 use contracts::{
+    agent::AgentAdmin,
     replication::{
         AuthorityTerm, ErasureScheme, QuorumReplica, ReadFenceRequest, ReplicaId, ShardKey,
         ShardStore,
@@ -44,7 +45,7 @@ use table::{
     },
     workers::SpfreshMaintainer,
 };
-use transport::{ClientConfig, TableClient, TableSplitPort, TaskSupervisor};
+use transport::{AgentClient, ClientConfig, TableClient, TableSplitPort, TaskSupervisor};
 use volume::Limits;
 
 const TOK: &str = "gamja-agent-table-vector-runtime-32b";
@@ -376,6 +377,16 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
         });
         let ms = tr.metrics_snapshot();
         assert!(ms.vector_queries_total >= 18 && ms.vector_rabitq4_fastscan_queries_total > 0);
+        let rpc_tel =
+            AgentClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?.telemetry()?;
+        let rpc_table = rpc_tel
+            .table
+            .expect("authenticated /v1/agent/telemetry must include TableTelemetrySummary");
+        assert!(
+            rpc_table.vector_queries_total >= 18
+                && rpc_table.vector_rabitq4_fastscan_queries_total > 0
+                && rpc_table.tables.iter().any(|t| t.table_id == tid)
+        );
         node.shutdown()?;
     }
 
@@ -473,10 +484,7 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
     let dl = Instant::now() + Duration::from_secs(5);
     loop {
         let s = tr.metrics_snapshot();
-        if s.ttl_reaped_total >= 1
-            && s.vector_segments_total >= 1
-            && sink.0.lock().unwrap().len() >= 3
-        {
+        if s.ttl_reaped_total >= 1 && s.vector_segments >= 1 && sink.0.lock().unwrap().len() >= 3 {
             break;
         }
         assert!(Instant::now() < dl, "table workers timeout: {s:?}");

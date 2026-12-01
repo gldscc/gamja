@@ -1,5 +1,8 @@
-use super::super::workers::{
-    maintenance_loop, online_gc_loop, scrubber_loop, spawn_controller_loops, telemetry_loop,
+use super::super::{
+    admin::TableTelemetryAgentAdmin,
+    workers::{
+        maintenance_loop, online_gc_loop, scrubber_loop, spawn_controller_loops, telemetry_loop,
+    },
 };
 use super::{
     services::{DataServices, ReplicationAndShield},
@@ -65,6 +68,12 @@ pub(super) fn start_rpc_and_metrics(
         repl.startup_follower_catchup()?;
     }
 
+    let rpc_agent_admin = Arc::new(TableTelemetryAgentAdmin::new(
+        repl_shield.admin.clone(),
+        data.table_runtime.clone(),
+    ));
+    let services = services.with_agent_admin(rpc_agent_admin.clone());
+
     let server = if let Some((ca, cert, key)) = tls_tuple {
         start_multiplex_tls(server_cfg, services, cert, key, ca)?
     } else {
@@ -72,6 +81,7 @@ pub(super) fn start_rpc_and_metrics(
     };
     let rpc_addr = server.address();
     let rpc_metrics: Arc<RpcMetrics> = server.rpc_metrics();
+    rpc_agent_admin.attach_rpc_metrics(rpc_metrics.clone());
     let advertised = config
         .advertise_addr
         .clone()

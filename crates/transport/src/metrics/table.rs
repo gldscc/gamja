@@ -1,71 +1,11 @@
-//! Lock-free Table & Vector engine metrics snapshot and atomic RPC counters.
+//! Lock-free Table & Vector engine atomic RPC counters backed by canonical
+//! [`contracts::table::TableTelemetrySummary`].
 
-use contracts::table::TableMetricsSnapshot;
+pub use contracts::table::TableTelemetrySummary;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Point-in-time Table & Vector engine telemetry snapshot rendered on `:9090`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TableTelemetryMetrics {
-    pub read_ops_total: u64,
-    pub write_ops_total: u64,
-    pub read_errors_total: u64,
-    pub write_errors_total: u64,
-    pub op_latency_buckets: [u64; 64],
-    pub items_total: u64,
-    pub total_bytes: u64,
-    pub cdc_events_pending: u64,
-    pub partition_splits_total: u64,
-    pub vector_queries_total: u64,
-    pub vector_query_errors_total: u64,
-    pub vector_recall_ratio: f64,
-    pub vector_oversample: u64,
-    pub vector_nprobe: u64,
-    pub vector_segments: u64,
-    pub vector_segment_bytes: u64,
-    pub vector_compacted_delta_total: u64,
-    pub vector_hot_extent_bytes: u64,
-    pub vector_cold_lrc_range_bytes_total: u64,
-    pub vector_cold_lrc_segment_bytes: u64,
-    pub vector_cold_cache_hits_total: u64,
-    pub vector_cold_cache_misses_total: u64,
-    pub vector_spfresh_splits_total: u64,
-    pub vector_spfresh_merges_total: u64,
-    pub vector_rabitq4_fastscan_queries_total: u64,
-    pub tables: Vec<TableMetricsSnapshot>,
-}
-
-impl Default for TableTelemetryMetrics {
-    fn default() -> Self {
-        Self {
-            read_ops_total: 0,
-            write_ops_total: 0,
-            read_errors_total: 0,
-            write_errors_total: 0,
-            op_latency_buckets: [0; 64],
-            items_total: 0,
-            total_bytes: 0,
-            cdc_events_pending: 0,
-            partition_splits_total: 0,
-            vector_queries_total: 0,
-            vector_query_errors_total: 0,
-            vector_recall_ratio: 0.0,
-            vector_oversample: 0,
-            vector_nprobe: 0,
-            vector_segments: 0,
-            vector_segment_bytes: 0,
-            vector_compacted_delta_total: 0,
-            vector_hot_extent_bytes: 0,
-            vector_cold_lrc_range_bytes_total: 0,
-            vector_cold_lrc_segment_bytes: 0,
-            vector_cold_cache_hits_total: 0,
-            vector_cold_cache_misses_total: 0,
-            vector_spfresh_splits_total: 0,
-            vector_spfresh_merges_total: 0,
-            vector_rabitq4_fastscan_queries_total: 0,
-            tables: Vec::new(),
-        }
-    }
-}
+/// Backwards-compatible alias for [`contracts::table::TableTelemetrySummary`].
+pub type TableTelemetryMetrics = TableTelemetrySummary;
 
 /// Atomic Table & Vector counters updated lock-free by `:7000` `/v1/table/*` handlers.
 pub struct TableRpcMetrics {
@@ -172,7 +112,7 @@ impl TableRpcMetrics {
         self.op_latency_buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn snapshot(&self) -> TableTelemetryMetrics {
+    pub fn snapshot(&self) -> TableTelemetrySummary {
         let mut op_latency_buckets = [0u64; 64];
         for (dst, src) in op_latency_buckets
             .iter_mut()
@@ -180,33 +120,20 @@ impl TableRpcMetrics {
         {
             *dst = src.load(Ordering::Relaxed);
         }
-        TableTelemetryMetrics {
+        TableTelemetrySummary {
             read_ops_total: self.read_ops_total.load(Ordering::Relaxed),
             write_ops_total: self.write_ops_total.load(Ordering::Relaxed),
             read_errors_total: self.read_errors_total.load(Ordering::Relaxed),
             write_errors_total: self.write_errors_total.load(Ordering::Relaxed),
+            vector_query_errors_total: self.vector_query_errors_total.load(Ordering::Relaxed),
             op_latency_buckets,
-            items_total: 0,
-            total_bytes: 0,
-            cdc_events_pending: 0,
             partition_splits_total: self.partition_splits_total.load(Ordering::Relaxed),
             vector_queries_total: self.vector_queries_total.load(Ordering::Relaxed),
-            vector_query_errors_total: self.vector_query_errors_total.load(Ordering::Relaxed),
-            vector_recall_ratio: 0.0,
             vector_oversample: self.last_vector_oversample.load(Ordering::Relaxed),
             vector_nprobe: self.last_vector_nprobe.load(Ordering::Relaxed),
-            vector_segments: 0,
             vector_segment_bytes: self.vector_segment_bytes_last.load(Ordering::Relaxed),
             vector_compacted_delta_total: self.vector_compacted_delta_total.load(Ordering::Relaxed),
-            vector_hot_extent_bytes: 0,
-            vector_cold_lrc_range_bytes_total: 0,
-            vector_cold_lrc_segment_bytes: 0,
-            vector_cold_cache_hits_total: 0,
-            vector_cold_cache_misses_total: 0,
-            vector_spfresh_splits_total: 0,
-            vector_spfresh_merges_total: 0,
-            vector_rabitq4_fastscan_queries_total: 0,
-            tables: Vec::new(),
+            ..Default::default()
         }
     }
 }

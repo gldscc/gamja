@@ -1,5 +1,5 @@
 use super::maintenance::ActiveMaintenanceTracker;
-use crate::{config::encode_hex, lifecycle::ReplicationCluster};
+use crate::{config::encode_hex, lifecycle::ReplicationCluster, table_runtime::TableRuntime};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::{
@@ -10,6 +10,7 @@ use contracts::{
         StepDownRequest, StoreActivity,
     },
     replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
+    table::TableTelemetrySummary,
 };
 use model::{Error, MutexExt, Result};
 use std::{
@@ -21,7 +22,7 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use transport::ShutdownSignal;
+use transport::{RpcMetrics, ShutdownSignal};
 
 /// Live implementation of [`AgentAdmin`] backed by local `pool::approval::Owner` & `volume::Store`.
 pub struct AgentAdminService {
@@ -207,6 +208,7 @@ impl AgentAdminService {
             status,
             io,
             devices,
+            table: None,
         })
     }
 }
@@ -480,6 +482,81 @@ impl AgentAdmin for AgentAdminService {
                 })
             }
         }
+    }
+}
+
+/// Decorator around [`AgentAdminService`] that enriches authenticated `/v1/agent/telemetry`
+/// responses with live [`TableTelemetrySummary`] from [`TableRuntime`] and `:7000` [`RpcMetrics`].
+pub(super) struct TableTelemetryAgentAdmin {
+    inner: Arc<AgentAdminService>,
+    table_runtime: Arc<TableRuntime>,
+    rpc_metrics: ArcSwapOption<RpcMetrics>,
+}
+
+impl TableTelemetryAgentAdmin {
+    pub(super) fn new(inner: Arc<AgentAdminService>, table_runtime: Arc<TableRuntime>) -> Self {
+        Self {
+            inner,
+            table_runtime,
+            rpc_metrics: ArcSwapOption::empty(),
+        }
+    }
+
+    pub(super) fn attach_rpc_metrics(&self, rpc_metrics: Arc<RpcMetrics>) {
+        self.rpc_metrics.store(Some(rpc_metrics));
+    }
+}
+
+impl AgentAdmin for TableTelemetryAgentAdmin {
+    fn status(&self) -> Result<AgentStatus> {
+        self.inner.status()
+    }
+
+    fn telemetry(&self) -> Result<AgentTelemetry> {
+        let mut telemetry = self.inner.telemetry()?;
+        let rpc_table = self
+            .rpc_metrics
+            .load()
+            .as_deref()
+            .map_or_else(TableTelemetrySummary::default, RpcMetrics::table_snapshot);
+        telemetry.table = Some(self.table_runtime.telemetry_snapshot(rpc_table));
+        Ok(telemetry)
+    }
+
+    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
+        self.inner.replication_status()
+    }
+
+    fn trigger_online_gc(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
+        self.inner.trigger_online_gc(request)
+    }
+
+    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
+        self.inner.trigger_reconcile()
+    }
+
+    fn set_node_state(&self, request: NodeStateRequest) -> Result<NodeState> {
+        self.inner.set_node_state(request)
+    }
+
+    fn planned_step_down(&self, request: StepDownRequest) -> Result<StepDownReply> {
+        self.inner.planned_step_down(request)
+    }
+
+    fn promote_term(&self, request: PromoteTermRequest) -> Result<PromoteTermReply> {
+        self.inner.promote_term(request)
+    }
+
+    fn seal_segment(&self, request: SealSegmentRequest) -> Result<SealSegmentReport> {
+        self.inner.seal_segment(request)
+    }
+
+    fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
+        self.inner.analyze_capacity()
+    }
+
+    fn device_op(&self, request: DeviceOpRequest) -> Result<DeviceOpOutcome> {
+        self.inner.device_op(request)
     }
 }
 

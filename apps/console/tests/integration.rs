@@ -6,9 +6,9 @@
 mod common;
 
 use common::{
-    DirectHarness, MockOidcMode, MockTableMetricsSource, MockTableService, Session,
-    TlsClusterHarness, assert_subset, http_get_raw, j, principal_hook_tag, rs256,
-    start_mock_autopilot_server, start_mock_oidc_idp, start_mock_webhook_server,
+    DirectHarness, MockOidcMode, MockTableService, Session, TlsClusterHarness, assert_subset,
+    http_get_raw, j, principal_hook_tag, rs256, start_mock_autopilot_server, start_mock_oidc_idp,
+    start_mock_webhook_server,
 };
 use contracts::{
     ObjectService, StateStore,
@@ -16,6 +16,7 @@ use contracts::{
     events::HookDlqEntry,
     files::FilesMetaPort,
     security_shield::{ShieldPolicy, ShieldStatusReply},
+    table::TableTelemetrySummary,
 };
 use model::{DatasetId, Result};
 use serde_json::Value;
@@ -23,7 +24,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, atomic::Ordering},
 };
-use transport::{TableTelemetryMetrics, pki::unix_now_secs, start_metrics_server};
+use transport::pki::unix_now_secs;
 
 async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
     let anon = Session::anon();
@@ -43,7 +44,7 @@ async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
 #[tokio::test]
 async fn console_direct_ui_telemetry_table_hooks_unconfigured_ap_and_guarded_ops_e2e() -> Result<()>
 {
-    let tm = TableTelemetryMetrics {
+    let tm = TableTelemetrySummary {
         items_total: 250, total_bytes: 65_536, cdc_events_pending: 3, vector_queries_total: 18,
         vector_recall_ratio: 0.96, vector_nprobe: 8, vector_oversample: 4, vector_segments: 2,
         vector_segment_bytes: 16_384, vector_compacted_delta_total: 90, vector_hot_extent_bytes: 24_576,
@@ -53,15 +54,11 @@ async fn console_direct_ui_telemetry_table_hooks_unconfigured_ap_and_guarded_ops
         tables: vec![serde_json::from_str(r#"{"table_id":7,"item_count":250,"total_bytes":65536,"read_ops_total":40,"write_ops_total":12,"vector_queries_total":18,"cdc_events_pending":3,"captured_at_ms":1700000123000}"#).unwrap()],
         ..Default::default()
     };
-    let msrv = start_metrics_server(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        Arc::new(MockTableMetricsSource(tm)),
-    )?;
     let tsvc = MockTableService::seeded_docs_vec();
     let h = DirectHarness::start(
         "pw-direct-123",
         Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        Some(msrv.address().to_string()),
+        Some(tm),
         Some(tsvc.clone()),
         None,
     )
@@ -221,8 +218,7 @@ POST /console/api/hooks/slack-test/delete | 200 | {{}} | {{"deleted":true}}
             && (sse.contains("cloudevent") || sse.contains(": connected"))
     );
     hsrv.abort();
-    h.shutdown().await?;
-    msrv.shutdown()
+    h.shutdown().await
 }
 
 #[tokio::test]

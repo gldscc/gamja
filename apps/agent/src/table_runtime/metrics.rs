@@ -1,44 +1,33 @@
-//! Lock-free atomic metrics for `TableRuntime` consumed by `:9090` `MetricsSource`.
+//! Lock-free atomic metrics for `TableRuntime` consumed by `:7000` `/v1/agent/telemetry`
+//! and `:9090` `MetricsSource`.
 
-use contracts::table::{TableMetricsSnapshot, TablePort};
-use std::sync::atomic::{AtomicU64, Ordering};
+use contracts::table::{TableMetricsSnapshot, TablePort, TableTelemetrySummary};
+use std::{
+    ops::Deref,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use table::{
     engine::{TableEngine, codec::VecIndexManifest},
     keys,
 };
-use transport::TableTelemetryMetrics;
 
 const MAX_METRICS_TABLES: usize = 64;
 
 /// Point-in-time snapshot of agent-local Table + Vector metrics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Embeds canonical [`TableTelemetrySummary`] via [`Deref`] for shared counters/gauges
+/// alongside runtime-local diagnostic counters.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableRuntimeMetricsSnapshot {
-    pub read_ops_total: u64,
-    pub write_ops_total: u64,
+    pub summary: TableTelemetrySummary,
     pub errors_total: u64,
     pub latency_ns_total: u64,
-    pub items_total: u64,
-    pub total_bytes: u64,
-    pub partition_splits_total: u64,
-    pub cdc_events_pending: u64,
     pub ttl_reaped_total: u64,
     pub gsi_applied_total: u64,
-    pub vector_queries_total: u64,
     pub vector_oversample_sum: u64,
     pub vector_nprobe_sum: u64,
-    pub vector_segments_total: u64,
-    pub vector_segment_bytes: u64,
     pub vector_compactions_total: u64,
-    pub vector_compacted_vectors_total: u64,
     pub bg_vector_compacted_total: u64,
-    pub vector_hot_extent_bytes: u64,
-    pub vector_cold_lrc_range_bytes_total: u64,
-    pub vector_cold_lrc_segment_bytes: u64,
-    pub vector_cold_cache_hits_total: u64,
-    pub vector_cold_cache_misses_total: u64,
-    pub vector_spfresh_splits_total: u64,
-    pub vector_spfresh_merges_total: u64,
-    pub vector_rabitq4_fastscan_queries_total: u64,
     pub vector_cascade_stage1_screened_total: u64,
     pub vector_cascade_stage1_kept_total: u64,
     pub vector_cascade_stage2_scored_total: u64,
@@ -47,6 +36,14 @@ pub struct TableRuntimeMetricsSnapshot {
     pub vector_microbatch_fused_batches_total: u64,
     pub vector_microbatch_fused_queries_total: u64,
     pub vector_microbatch_bypassed_total: u64,
+}
+
+impl Deref for TableRuntimeMetricsSnapshot {
+    type Target = TableTelemetrySummary;
+
+    fn deref(&self) -> &Self::Target {
+        &self.summary
+    }
 }
 
 /// Lock-free counters updated on Table/Vector operations and background sweeps.
@@ -265,10 +262,19 @@ impl TableRuntimeMetrics {
     pub fn build_telemetry(
         &self,
         engine: &TableEngine,
-        mut rpc_table: TableTelemetryMetrics,
-    ) -> TableTelemetryMetrics {
+        mut rpc_table: TableTelemetrySummary,
+    ) -> TableTelemetrySummary {
         let tables = self.collect_inventory(engine);
         let perf = engine.vector_perf_metrics();
+        rpc_table.read_ops_total = rpc_table
+            .read_ops_total
+            .max(self.read_ops_total.load(Ordering::Relaxed));
+        rpc_table.write_ops_total = rpc_table
+            .write_ops_total
+            .max(self.write_ops_total.load(Ordering::Relaxed));
+        rpc_table.vector_queries_total = rpc_table
+            .vector_queries_total
+            .max(self.vector_queries_total.load(Ordering::Relaxed));
         rpc_table.items_total = self.items_total.load(Ordering::Relaxed);
         rpc_table.total_bytes = self.total_bytes.load(Ordering::Relaxed);
         rpc_table.cdc_events_pending = self.cdc_events_pending.load(Ordering::Relaxed);
@@ -296,27 +302,19 @@ impl TableRuntimeMetrics {
     }
 
     pub fn snapshot(&self) -> TableRuntimeMetricsSnapshot {
-        TableRuntimeMetricsSnapshot {
+        let summary = TableTelemetrySummary {
             read_ops_total: self.read_ops_total.load(Ordering::Relaxed),
             write_ops_total: self.write_ops_total.load(Ordering::Relaxed),
-            errors_total: self.errors_total.load(Ordering::Relaxed),
-            latency_ns_total: self.latency_ns_total.load(Ordering::Relaxed),
             items_total: self.items_total.load(Ordering::Relaxed),
             total_bytes: self.total_bytes.load(Ordering::Relaxed),
             partition_splits_total: self.partition_splits_total.load(Ordering::Relaxed),
             cdc_events_pending: self.cdc_events_pending.load(Ordering::Relaxed),
-            ttl_reaped_total: self.ttl_reaped_total.load(Ordering::Relaxed),
-            gsi_applied_total: self.gsi_applied_total.load(Ordering::Relaxed),
             vector_queries_total: self.vector_queries_total.load(Ordering::Relaxed),
-            vector_oversample_sum: self.vector_oversample_sum.load(Ordering::Relaxed),
-            vector_nprobe_sum: self.vector_nprobe_sum.load(Ordering::Relaxed),
-            vector_segments_total: self.vector_segments_total.load(Ordering::Relaxed),
+            vector_segments: self.vector_segments_total.load(Ordering::Relaxed),
             vector_segment_bytes: self.vector_segment_bytes.load(Ordering::Relaxed),
-            vector_compactions_total: self.vector_compactions_total.load(Ordering::Relaxed),
-            vector_compacted_vectors_total: self
+            vector_compacted_delta_total: self
                 .vector_compacted_vectors_total
                 .load(Ordering::Relaxed),
-            bg_vector_compacted_total: self.bg_vector_compacted_total.load(Ordering::Relaxed),
             vector_hot_extent_bytes: self.vector_hot_extent_bytes.load(Ordering::Relaxed),
             vector_cold_lrc_range_bytes_total: self
                 .vector_cold_lrc_range_bytes_total
@@ -333,6 +331,18 @@ impl TableRuntimeMetrics {
             vector_rabitq4_fastscan_queries_total: self
                 .vector_rabitq4_fastscan_queries_total
                 .load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        TableRuntimeMetricsSnapshot {
+            summary,
+            errors_total: self.errors_total.load(Ordering::Relaxed),
+            latency_ns_total: self.latency_ns_total.load(Ordering::Relaxed),
+            ttl_reaped_total: self.ttl_reaped_total.load(Ordering::Relaxed),
+            gsi_applied_total: self.gsi_applied_total.load(Ordering::Relaxed),
+            vector_oversample_sum: self.vector_oversample_sum.load(Ordering::Relaxed),
+            vector_nprobe_sum: self.vector_nprobe_sum.load(Ordering::Relaxed),
+            vector_compactions_total: self.vector_compactions_total.load(Ordering::Relaxed),
+            bg_vector_compacted_total: self.bg_vector_compacted_total.load(Ordering::Relaxed),
             vector_cascade_stage1_screened_total: self
                 .vector_cascade_stage1_screened_total
                 .load(Ordering::Relaxed),

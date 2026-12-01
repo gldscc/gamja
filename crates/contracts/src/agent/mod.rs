@@ -16,6 +16,7 @@ pub use commands::{
     SealSegmentRequest, StepDownReply, StepDownRequest,
 };
 pub use port::AgentAdmin;
+pub(crate) use telemetry::latency_histogram_serde;
 pub use telemetry::{
     AgentStatus, AgentTelemetry, DeviceTelemetry, DiskGcStats, ElasticMemoryStats,
     IoTelemetryCounters, MaintenanceKind, NodeState, StoreActivity,

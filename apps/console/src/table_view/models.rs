@@ -4,39 +4,14 @@ use crate::encode_hex;
 use contracts::table::{
     DistanceMetric, MultiVectorIndexSpec, PartitionDirectorySnapshot, PayloadFieldType,
     PayloadIndexSpec, Projection, QuantizationKind, SparseIndexSpec, SparseMetric,
-    SparseTokenizerMode, TableMetricsSnapshot, TableSchema,
+    SparseTokenizerMode, TableMetricsSnapshot, TableSchema, TableTelemetrySummary,
 };
 use serde::{Deserialize, Serialize};
 
 const MAX_PARTITIONS_PER_VIEW: usize = 64;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TableClusterTelemetry {
-    pub read_ops_total: Option<u64>,
-    pub write_ops_total: Option<u64>,
-    pub read_errors_total: Option<u64>,
-    pub write_errors_total: Option<u64>,
-    pub vector_query_errors_total: Option<u64>,
-    pub items_total: Option<u64>,
-    pub total_bytes: Option<u64>,
-    pub cdc_events_pending: Option<u64>,
-    pub partition_splits_total: Option<u64>,
-    pub vector_queries_total: Option<u64>,
-    pub vector_recall_ratio: Option<f64>,
-    pub vector_oversample: Option<u64>,
-    pub vector_nprobe: Option<u64>,
-    pub vector_segments: Option<u64>,
-    pub vector_segment_bytes: Option<u64>,
-    pub vector_compacted_delta_total: Option<u64>,
-    pub vector_hot_extent_bytes: Option<u64>,
-    pub vector_cold_lrc_range_bytes_total: Option<u64>,
-    pub vector_cold_lrc_segment_bytes: Option<u64>,
-    pub vector_cold_cache_hits_total: Option<u64>,
-    pub vector_cold_cache_misses_total: Option<u64>,
-    pub vector_spfresh_splits_total: Option<u64>,
-    pub vector_spfresh_merges_total: Option<u64>,
-    pub vector_rabitq4_fastscan_queries_total: Option<u64>,
-}
+/// Cluster-wide Table & Vector telemetry summary served by `/console/api/cluster/snapshot`.
+pub type TableClusterTelemetry = TableTelemetrySummary;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableKeyAttrView {

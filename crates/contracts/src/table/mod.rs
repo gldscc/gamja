@@ -18,6 +18,7 @@ mod number;
 mod partition;
 pub mod ports;
 pub mod schema;
+pub mod telemetry;
 
 #[cfg(test)]
 mod tests;
@@ -70,3 +71,4 @@ pub use schema::{
     SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableName, TableSchema, TtlSpec,
     VectorCompression, VectorIndexSpec,
 };
+pub use telemetry::TableTelemetrySummary;
