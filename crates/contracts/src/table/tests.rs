@@ -541,3 +541,542 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
     ) {
     }
 }
+
+fn gen_num_str(rng: &mut crate::test_support::PropRng) -> String {
+    let neg = rng.next_bool();
+    let int_part = rng.gen_range_u64(0, 99_999);
+    let mut out = String::new();
+    if neg && int_part > 0 {
+        out.push('-');
+    }
+    out.push_str(&int_part.to_string());
+    if rng.chance(1, 2) {
+        let frac = rng.gen_range_u64(1, 9_999);
+        out.push('.');
+        out.push_str(&frac.to_string());
+    }
+    if rng.chance(1, 5) && int_part > 0 {
+        let exp = rng.gen_range_i64(-12, 12);
+        out.push('e');
+        out.push_str(&exp.to_string());
+    }
+    out
+}
+
+fn gen_attr(rng: &mut crate::test_support::PropRng, depth: usize) -> AttributeValue {
+    use AttributeValue::*;
+    let limit = if depth >= 3 { 11 } else { 13 };
+    match rng.gen_range(limit) {
+        0 => S(rng.utf8_edge_string(6)),
+        1 => N(gen_num_str(rng)),
+        2 => B(rng.bytes(32)),
+        3 => Bool(rng.next_bool()),
+        4 => Null,
+        5 => {
+            let count = 1 + rng.gen_range(4);
+            let mut vals = Vec::with_capacity(count);
+            for i in 0..count {
+                vals.push(format!("{}_{i}", rng.ascii_ident(1, 6)));
+            }
+            Ss(vals)
+        }
+        6 => {
+            let count = 1 + rng.gen_range(4);
+            let mut vals = Vec::with_capacity(count);
+            for i in 0..count {
+                vals.push(format!("{}.{}", i + 1, rng.gen_range_u64(1, 99)));
+            }
+            Ns(vals)
+        }
+        7 => {
+            let count = 1 + rng.gen_range(4);
+            let mut vals = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut b = rng.bytes(12);
+                b.push(i as u8);
+                vals.push(b);
+            }
+            Bs(vals)
+        }
+        8 => {
+            let dim = 1 + rng.gen_range(8);
+            V((0..dim)
+                .map(|_| rng.next_f32_finite(-100.0, 100.0))
+                .collect())
+        }
+        9 => {
+            let count = 1 + rng.gen_range(6);
+            let mut terms = Vec::with_capacity(count);
+            let mut tid = rng.gen_range_u64(0, 10) as u32;
+            for _ in 0..count {
+                tid = tid.saturating_add(1 + rng.gen_range(20) as u32);
+                let w = rng.next_f32_finite(0.01, 25.0);
+                terms.push((tid, w));
+            }
+            SparseVector(terms)
+        }
+        10 => {
+            let tokens = 1 + rng.gen_range(4);
+            let dim = 1 + rng.gen_range(4);
+            MultiVector(
+                (0..tokens)
+                    .map(|_| (0..dim).map(|_| rng.next_f32_finite(-10.0, 10.0)).collect())
+                    .collect(),
+            )
+        }
+        11 => {
+            let count = rng.gen_range(4);
+            L((0..count).map(|_| gen_attr(rng, depth + 1)).collect())
+        }
+        _ => {
+            let count = rng.gen_range(4);
+            let mut map = BTreeMap::new();
+            for _ in 0..count {
+                map.insert(rng.ascii_ident(1, 8), gen_attr(rng, depth + 1));
+            }
+            M(map)
+        }
+    }
+}
+
+fn gen_key_scalar(rng: &mut crate::test_support::PropRng) -> KeyScalar {
+    match rng.gen_range(3) {
+        0 => KeyScalar::String(rng.utf8_edge_string(4)),
+        1 => KeyScalar::Number(gen_num_str(rng)),
+        _ => KeyScalar::Binary(rng.bytes(24)),
+    }
+}
+
+fn gen_table_key(rng: &mut crate::test_support::PropRng) -> TableKey {
+    TableKey {
+        pk: gen_key_scalar(rng),
+        sk: rng.next_bool().then(|| gen_key_scalar(rng)),
+    }
+}
+
+fn gen_item(rng: &mut crate::test_support::PropRng) -> Item {
+    let count = 1 + rng.gen_range(6);
+    let mut item = BTreeMap::new();
+    for i in 0..count {
+        let name = format!("f{i}_{}", rng.ascii_ident(1, 6));
+        item.insert(name, gen_attr(rng, 1));
+    }
+    item
+}
+
+fn gen_payload_pred(rng: &mut crate::test_support::PropRng, depth: usize) -> PayloadPredicate {
+    let attr = rng.ascii_ident(1, 10);
+    let limit = if depth >= 3 { 5 } else { 7 };
+    match rng.gen_range(limit) {
+        0 => PayloadPredicate::Eq {
+            attribute: attr,
+            value: match rng.gen_range(4) {
+                0 => PayloadValue::Keyword(rng.ascii_ident(1, 12)),
+                1 => PayloadValue::Int(rng.boundary_i64()),
+                2 => PayloadValue::Float(rng.next_f64_finite(-1e6, 1e6)),
+                _ => PayloadValue::Bool(rng.next_bool()),
+            },
+        },
+        1 => PayloadPredicate::In {
+            attribute: attr,
+            values: (0..(1 + rng.gen_range(4)))
+                .map(|_| PayloadValue::Keyword(rng.ascii_ident(1, 8)))
+                .collect(),
+        },
+        2 => {
+            let lo = rng.next_f64_finite(-1000.0, 500.0);
+            let hi = lo + rng.next_f64_finite(0.0, 500.0);
+            PayloadPredicate::Range {
+                attribute: attr,
+                min: Some(lo),
+                max: Some(hi),
+            }
+        }
+        3 => PayloadPredicate::BoolEq {
+            attribute: attr,
+            value: rng.next_bool(),
+        },
+        4 => PayloadPredicate::TagContainsAny {
+            attribute: attr,
+            tags: (0..(1 + rng.gen_range(4)))
+                .map(|_| rng.ascii_ident(1, 8))
+                .collect(),
+        },
+        5 => PayloadPredicate::And(
+            (0..(1 + rng.gen_range(3)))
+                .map(|_| gen_payload_pred(rng, depth + 1))
+                .collect(),
+        ),
+        _ => PayloadPredicate::Or(
+            (0..(1 + rng.gen_range(3)))
+                .map(|_| gen_payload_pred(rng, depth + 1))
+                .collect(),
+        ),
+    }
+}
+
+fn gen_rpc_request(rng: &mut crate::test_support::PropRng) -> TableRpcRequest {
+    let tid = TableId(1 + rng.gen_range_u64(0, 10_000));
+    let pid = PartitionId(1 + rng.gen_range_u64(0, 128));
+    let key = gen_table_key(rng);
+    let item = gen_item(rng);
+    let cond = ConditionExpr {
+        expression: s("attribute_exists(#k)"),
+        expr_attr_names: BTreeMap::from([(s("#k"), rng.ascii_ident(1, 8))]),
+        expr_attr_values: BTreeMap::new(),
+    };
+    let rv = match rng.gen_range(5) {
+        0 => ReturnValues::None,
+        1 => ReturnValues::AllOld,
+        2 => ReturnValues::AllNew,
+        3 => ReturnValues::UpdatedOld,
+        _ => ReturnValues::UpdatedNew,
+    };
+    match rng.gen_range(9) {
+        0 => TableRpcRequest::PutItem(PutItemReq {
+            table_id: tid,
+            item,
+            condition: rng.next_bool().then_some(cond),
+            return_values: rv,
+        }),
+        1 => TableRpcRequest::GetItem(GetItemReq {
+            table_id: tid,
+            key,
+            consistent_read: rng.next_bool(),
+            projection_expr: rng.next_bool().then(|| s("#k")),
+            expr_attr_names: BTreeMap::from([(s("#k"), rng.ascii_ident(1, 8))]),
+        }),
+        2 => TableRpcRequest::DeleteItem(DeleteItemReq {
+            table_id: tid,
+            key,
+            condition: rng.next_bool().then_some(cond),
+            return_values: rv,
+        }),
+        3 => {
+            let total = 1 + rng.gen_range(8) as u32;
+            TableRpcRequest::Scan(ScanReq {
+                table_id: tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                consistent_read: rng.next_bool(),
+                segment: rng.gen_range(total as usize) as u32,
+                total_segments: total,
+                limit: 1 + rng.gen_range(100),
+                exclusive_start_key: rng.next_bool().then_some(key),
+            })
+        }
+        4 => TableRpcRequest::BatchWrite(BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: vec![BatchWriteOp::Put(item), BatchWriteOp::Delete(key)],
+            }],
+        }),
+        5 => {
+            let mut tx = [0u8; 16];
+            rng.fill_bytes(&mut tx);
+            tx[0] |= 1;
+            TableRpcRequest::PrepareTransact(PrepareTransactReq {
+                tx_id: TransactId(tx),
+                partition_id: pid,
+                action: TransactWriteAction::Put {
+                    table_id: tid,
+                    item,
+                    condition: None,
+                },
+            })
+        }
+        6 => TableRpcRequest::VectorQuery(VectorQueryReq {
+            table_id: tid,
+            index_name: format!("vec-{}", rng.ascii_ident(1, 6)),
+            partition_key: rng
+                .next_bool()
+                .then(|| AttributeValue::S(rng.ascii_ident(1, 8))),
+            vector: (0..(1 + rng.gen_range(8)))
+                .map(|_| rng.next_f32_finite(-1.0, 1.0))
+                .collect(),
+            top_k: 1 + rng.gen_range(32),
+            nprobe: rng.next_bool().then(|| 1 + rng.gen_range(16)),
+            oversample: rng.next_bool().then(|| 1 + rng.gen_range(8)),
+            filter: None,
+            consistent_read: rng.next_bool(),
+            include_vector: rng.next_bool(),
+            include_item: rng.next_bool(),
+        }),
+        7 => TableRpcRequest::HybridQuery(HybridQueryReq {
+            table_id: tid,
+            dense_index: Some(s("dense-idx")),
+            dense_vector: Some(
+                (0..(1 + rng.gen_range(6)))
+                    .map(|_| rng.next_f32_finite(-2.0, 2.0))
+                    .collect(),
+            ),
+            sparse_index: Some(s("sparse-idx")),
+            sparse_vector: Some(vec![(1, 0.5), (7, 1.25)]),
+            text_query: None,
+            fusion: if rng.next_bool() {
+                FusionStrategy::Rrf {
+                    k: 1 + rng.gen_range(120) as u32,
+                }
+            } else {
+                FusionStrategy::WeightedLinear {
+                    dense_weight: 0.6,
+                    sparse_weight: 0.4,
+                }
+            },
+            payload_filter: rng.next_bool().then(|| gen_payload_pred(rng, 0)),
+            top_k: 1 + rng.gen_range(20),
+            nprobe: Some(4),
+            ef_search: Some(32),
+            consistent_read: rng.next_bool(),
+            include_item: rng.next_bool(),
+            explain: rng.next_bool(),
+        }),
+        _ => TableRpcRequest::RouteKey {
+            table_id: tid,
+            pk_bytes: rng.bytes(48),
+        },
+    }
+}
+
+#[test]
+fn prop_table_codecs_roundtrip_and_canonical_order() {
+    use crate::test_support::run_prop;
+
+    run_prop(
+        "prop_table_codecs_roundtrip_and_canonical_order",
+        120,
+        0x7AB1_E001,
+        |rng, _| {
+            // 1. AttributeValue round-trip.
+            let attr = gen_attr(rng, 0);
+            let enc = encode_attribute_value(&attr).unwrap();
+            assert_eq!(&enc[..6], TABLE_WIRE_MAGIC);
+            assert_eq!(decode_attribute_value(&enc).unwrap(), attr);
+
+            // 2. Item zero-clone encoding parity with AttributeValue::M.
+            let item = gen_item(rng);
+            let mut item_buf = Vec::new();
+            encode_item_into(&item, &mut item_buf).unwrap();
+            assert_eq!(
+                item_buf,
+                encode_attribute_value(&AttributeValue::M(item.clone())).unwrap()
+            );
+
+            // 3. RPC request round-trip across randomized variants.
+            let req = gen_rpc_request(rng);
+            let req_enc = encode_rpc_request(&req).unwrap();
+            assert_eq!(decode_rpc_request(&req_enc).unwrap(), req);
+
+            // 4. TransactWriteAction round-trip.
+            let act = TransactWriteAction::Put {
+                table_id: TableId(1 + rng.gen_range_u64(0, 500)),
+                item: item.clone(),
+                condition: None,
+            };
+            let mut act_buf = Vec::new();
+            encode_transact_action_into(&act, &mut act_buf).unwrap();
+            assert_eq!(decode_transact_action(&act_buf).unwrap(), act);
+
+            // 5. PartitionDirectorySnapshot round-trip with randomized split keys.
+            let mid_len = 1 + rng.gen_range(8);
+            let mid = rng.bytes_exact(mid_len);
+            let dir = PartitionDirectorySnapshot {
+                table_id: TableId(42),
+                epoch: 1 + rng.gen_range_u64(0, 1000),
+                partitions: vec![
+                    PartitionRange {
+                        id: PartitionId(1),
+                        table_id: TableId(42),
+                        start_key: Vec::new(),
+                        end_key: Some(mid.clone()),
+                        group_id: ReplicaGroupId([1; 16]),
+                        epoch: 1,
+                    },
+                    PartitionRange {
+                        id: PartitionId(2),
+                        table_id: TableId(42),
+                        start_key: mid,
+                        end_key: None,
+                        group_id: ReplicaGroupId([2; 16]),
+                        epoch: 1,
+                    },
+                ],
+            };
+            let dir_enc = encode_partition_directory(&dir).unwrap();
+            assert_eq!(decode_partition_directory(&dir_enc).unwrap(), dir);
+
+            // 6. Canonical number byte order strictly agrees with cmp_number_str.
+            let a = gen_num_str(rng);
+            let b = gen_num_str(rng);
+            let mut ea = Vec::new();
+            let mut eb = Vec::new();
+            encode_canonical_number(&a, &mut ea).unwrap();
+            encode_canonical_number(&b, &mut eb).unwrap();
+            assert_eq!(cmp_number_str(&a, &b).unwrap(), ea.cmp(&eb));
+        },
+    );
+}
+
+#[test]
+fn fuzz_table_codecs_reject_corrupted_truncated_and_adversarial_frames() {
+    use crate::test_support::{assert_no_panic, run_prop};
+
+    let schema_enc = encode_table_schema(&sample_schema()).unwrap();
+    let dir_enc = encode_partition_directory(&sample_directory()).unwrap();
+    let range_enc = encode_partition_range(&sample_directory().partitions[1]).unwrap();
+    let attr_enc = encode_attribute_value(&AttributeValue::M(sample_item())).unwrap();
+    let mut act_enc = Vec::new();
+    encode_transact_action_into(
+        &TransactWriteAction::Put {
+            table_id: TableId(42),
+            item: sample_item(),
+            condition: None,
+        },
+        &mut act_enc,
+    )
+    .unwrap();
+    let req_enc = encode_rpc_request(&TableRpcRequest::PutItem(PutItemReq {
+        table_id: TableId(42),
+        item: sample_item(),
+        condition: None,
+        return_values: ReturnValues::AllOld,
+    }))
+    .unwrap();
+    let resp_enc = encode_rpc_response(&TableRpcResponse::PutItem(PutItemResp {
+        attributes: Some(sample_item()),
+    }))
+    .unwrap();
+
+    // Cross-kind rejection: every frame kind must fail under every other decoder.
+    assert!(decode_attribute_value(&schema_enc).is_err());
+    assert!(decode_table_schema(&dir_enc).is_err());
+    assert!(decode_partition_range(&dir_enc).is_err());
+    assert!(decode_partition_directory(&range_enc).is_err());
+    assert!(decode_transact_action(&req_enc).is_err());
+    assert!(decode_rpc_request(&resp_enc).is_err());
+    assert!(decode_rpc_response(&attr_enc).is_err());
+
+    // Exhaustive truncation on representative frames must always return Err.
+    for frame in [
+        &attr_enc, &range_enc, &dir_enc, &act_enc, &req_enc, &resp_enc,
+    ] {
+        for cut in [0, 1, 5, 6, 7, frame.len() / 2, frame.len() - 1] {
+            let slice = &frame[..cut.min(frame.len())];
+            assert!(decode_attribute_value(slice).is_err());
+            assert!(decode_table_schema(slice).is_err());
+            assert!(decode_partition_range(slice).is_err());
+            assert!(decode_partition_directory(slice).is_err());
+            assert!(decode_transact_action(slice).is_err());
+            assert!(decode_rpc_request(slice).is_err());
+            assert!(decode_rpc_response(slice).is_err());
+        }
+    }
+
+    // Targeted oversize-length and garbage-tag frames must cleanly return Err.
+    for kind in 1u8..=7 {
+        for bad_tag in [0x7Fu8, 0x80, 0xFE, 0xFF] {
+            let mut frame = Vec::from(*TABLE_WIRE_MAGIC);
+            frame.push(kind);
+            frame.push(bad_tag);
+            frame.extend_from_slice(&u32::MAX.to_be_bytes());
+            assert!(decode_attribute_value(&frame).is_err());
+            assert!(decode_table_schema(&frame).is_err());
+            assert!(decode_partition_range(&frame).is_err());
+            assert!(decode_partition_directory(&frame).is_err());
+            assert!(decode_transact_action(&frame).is_err());
+            assert!(decode_rpc_request(&frame).is_err());
+            assert!(decode_rpc_response(&frame).is_err());
+        }
+    }
+
+    // Targeted nesting depth bomb (> MAX_ATTRIBUTE_DEPTH = 32 nested Lists).
+    let mut deep_list = Vec::from(*TABLE_WIRE_MAGIC);
+    deep_list.push(1); // FrameKind::AttributeValue
+    for _ in 0..40 {
+        deep_list.push(5); // AttributeValue::L tag
+        deep_list.extend_from_slice(&1u32.to_be_bytes());
+    }
+    deep_list.push(4); // Null
+    assert!(decode_attribute_value(&deep_list).is_err());
+
+    // Targeted non-finite f32 (NaN / Inf) inside Vector attribute frame.
+    for bad_bits in [
+        f32::NAN.to_bits(),
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+    ] {
+        let mut bad_vec = Vec::from(*TABLE_WIRE_MAGIC);
+        bad_vec.push(1); // FrameKind::AttributeValue
+        bad_vec.push(10); // AttributeValue::V tag
+        bad_vec.extend_from_slice(&1u32.to_be_bytes());
+        bad_vec.extend_from_slice(&bad_bits.to_be_bytes());
+        assert!(decode_attribute_value(&bad_vec).is_err());
+    }
+
+    let valid_frames: [&[u8]; 7] = [
+        &attr_enc,
+        &schema_enc,
+        &range_enc,
+        &dir_enc,
+        &req_enc,
+        &resp_enc,
+        &act_enc,
+    ];
+
+    run_prop(
+        "fuzz_table_codecs_reject_corrupted_truncated_and_adversarial_frames",
+        240,
+        0x7AB1_EF02,
+        |rng, _| {
+            // Mutate a valid frame (preserving header half the time to hit deep parser paths).
+            let idx = rng.gen_range(valid_frames.len());
+            let mutated = rng.corrupt_frame(valid_frames[idx], 7);
+            assert_no_panic("mutated frame decode", || {
+                if let Ok(v) = decode_attribute_value(&mutated) {
+                    let re = encode_attribute_value(&v).unwrap();
+                    assert_eq!(decode_attribute_value(&re).unwrap(), v);
+                }
+                if let Ok(v) = decode_table_schema(&mutated) {
+                    let re = encode_table_schema(&v).unwrap();
+                    assert_eq!(decode_table_schema(&re).unwrap(), v);
+                }
+                if let Ok(v) = decode_partition_range(&mutated) {
+                    let re = encode_partition_range(&v).unwrap();
+                    assert_eq!(decode_partition_range(&re).unwrap(), v);
+                }
+                if let Ok(v) = decode_partition_directory(&mutated) {
+                    let re = encode_partition_directory(&v).unwrap();
+                    assert_eq!(decode_partition_directory(&re).unwrap(), v);
+                }
+                if let Ok(v) = decode_transact_action(&mutated) {
+                    let mut re = Vec::new();
+                    encode_transact_action_into(&v, &mut re).unwrap();
+                    assert_eq!(decode_transact_action(&re).unwrap(), v);
+                }
+                if let Ok(v) = decode_rpc_request(&mutated) {
+                    let re = encode_rpc_request(&v).unwrap();
+                    assert_eq!(decode_rpc_request(&re).unwrap(), v);
+                }
+                if let Ok(v) = decode_rpc_response(&mutated) {
+                    let re = encode_rpc_response(&v).unwrap();
+                    assert_eq!(decode_rpc_response(&re).unwrap(), v);
+                }
+            });
+
+            // Completely adversarial payload with valid GJTB01 + kind header.
+            let mut framed = Vec::from(*TABLE_WIRE_MAGIC);
+            framed.push(1 + rng.gen_range(7) as u8);
+            framed.extend(rng.adversarial_bytes(96));
+            assert_no_panic("adversarial payload decode", || {
+                let _ = decode_attribute_value(&framed);
+                let _ = decode_table_schema(&framed);
+                let _ = decode_partition_range(&framed);
+                let _ = decode_partition_directory(&framed);
+                let _ = decode_transact_action(&framed);
+                let _ = decode_rpc_request(&framed);
+                let _ = decode_rpc_response(&framed);
+            });
+        },
+    );
+}
