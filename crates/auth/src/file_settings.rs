@@ -518,7 +518,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serde_preserves_deny_unknown_fields_and_defaults() {
+    fn serde_defaults_and_to_auth_config_validation() -> Result<()> {
         assert!(serde_json::from_str::<OriginAuthFileSettings>(r#"{"unknown": true}"#).is_err());
         assert!(serde_json::from_str::<RegistryAuthFileSettings>(r#"{"saml": {}}"#).is_err());
         assert!(
@@ -532,18 +532,20 @@ mod tests {
             .is_err()
         );
 
-        let origin_default: OriginAuthFileSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(origin_default.public_origin, "https://gamja.local");
-
-        let full_default: AuthFileSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(full_default.session_ttl_seconds, 3600);
-        assert_eq!(full_default.credential_max_ttl_seconds, 3600);
-    }
-
-    #[test]
-    fn to_auth_config_builds_and_validates_all_variants() -> Result<()> {
-        let origin_cfg = OriginAuthFileSettings::default().to_auth_config()?;
-        assert_eq!(origin_cfg.public_origin.as_str(), "https://gamja.local/");
+        let origin_def: OriginAuthFileSettings = serde_json::from_str("{}").unwrap();
+        let full_def: AuthFileSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(origin_def.public_origin, "https://gamja.local");
+        assert_eq!(
+            (
+                full_def.session_ttl_seconds,
+                full_def.credential_max_ttl_seconds
+            ),
+            (3600, 3600)
+        );
+        assert_eq!(
+            origin_def.to_auth_config()?.public_origin.as_str(),
+            "https://gamja.local/"
+        );
 
         let reg = RegistryAuthFileSettings {
             rbac: None,
@@ -554,73 +556,26 @@ mod tests {
                 approved_endpoint_origins: Vec::new(),
             }),
         };
-        let reg_cfg = reg.to_auth_config(AuthOriginContext::new("https://registry.gamja.local"))?;
         assert_eq!(
-            reg_cfg
+            reg.to_auth_config(AuthOriginContext::new("https://registry.gamja.local"))?
                 .oidc
-                .as_ref()
-                .map(|o| o.allowed_algorithms.as_slice()),
-            Some([oidc::JwtAlgorithm::ES256].as_slice())
+                .unwrap()
+                .allowed_algorithms,
+            vec![oidc::JwtAlgorithm::ES256]
         );
-
-        let bad_cidr = OriginAuthFileSettings {
-            trusted_proxy_cidrs: vec!["not-a-cidr".into()],
-            ..Default::default()
-        };
-        assert!(bad_cidr.to_auth_config().is_err());
+        assert!(
+            OriginAuthFileSettings {
+                trusted_proxy_cidrs: vec!["not-a-cidr".into()],
+                ..Default::default()
+            }
+            .to_auth_config()
+            .is_err()
+        );
 
         let full = AuthFileSettings {
             bootstrap_admin_password: Some("console-test-password-123".into()),
             session_ttl_seconds: 1800,
             credential_max_ttl_seconds: 900,
-            ..Default::default()
-        };
-        let mut ctx = AuthOriginContext::new("https://console.gamja.local");
-        ctx.s3_endpoint = Some("https://s3.gamja.local");
-        let full_cfg = full.to_auth_config(ctx)?;
-        assert_eq!(full_cfg.session_ttl, Duration::from_secs(1800));
-        assert_eq!(full_cfg.credential_max_ttl, Duration::from_secs(900));
-        assert_eq!(
-            full_cfg.s3_endpoint.as_deref(),
-            Some("https://s3.gamja.local")
-        );
-        assert_eq!(
-            full_cfg
-                .bootstrap_admin_password
-                .as_ref()
-                .map(|s| s.as_str()),
-            Some("console-test-password-123")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn origin_and_auth_settings_build_and_validate_workload_oidc_issuers() -> Result<()> {
-        let origin_json = r#"{
-            "public_origin": "https://s3.gamja.local",
-            "workload_oidc_issuers": [{
-                "name": "k8s-prod",
-                "issuer_url": "https://kubernetes.default.svc.cluster.local",
-                "audiences": ["sts.gamja.internal"],
-                "jwks_uri_override": "https://10.96.0.1:443/openid/v1/jwks",
-                "enabled": true
-            }]
-        }"#;
-        let origin_settings: OriginAuthFileSettings =
-            serde_json::from_str(origin_json).map_err(|_| Error::InvalidArgument("json"))?;
-        let origin_cfg = origin_settings.to_auth_config()?;
-        assert_eq!(origin_cfg.workload_oidc.len(), 1);
-        assert_eq!(origin_cfg.workload_oidc[0].name, "k8s-prod");
-        assert_eq!(
-            origin_cfg.workload_oidc[0].allowed_algorithms,
-            WorkloadOidcConfig::default_algorithms()
-        );
-        assert_eq!(
-            origin_cfg.workload_oidc[0].jwks_uri_override.as_deref(),
-            Some("https://10.96.0.1:443/openid/v1/jwks")
-        );
-
-        let full_settings = AuthFileSettings {
             workload_oidc_issuers: vec![WorkloadOidcIssuerConfig {
                 name: "gha".into(),
                 issuer_url: "https://token.actions.githubusercontent.com".into(),
@@ -631,41 +586,51 @@ mod tests {
             }],
             ..Default::default()
         };
-        let full_cfg =
-            full_settings.to_auth_config(AuthOriginContext::new("https://console.gamja.local"))?;
-        assert_eq!(full_cfg.workload_oidc.len(), 1);
+        let mut ctx = AuthOriginContext::new("https://console.gamja.local");
+        ctx.s3_endpoint = Some("https://s3.gamja.local");
+        let cfg = full.to_auth_config(ctx)?;
         assert_eq!(
-            full_cfg.workload_oidc[0].allowed_algorithms,
+            (cfg.session_ttl.as_secs(), cfg.credential_max_ttl.as_secs()),
+            (1800, 900)
+        );
+        assert_eq!(cfg.s3_endpoint.as_deref(), Some("https://s3.gamja.local"));
+        assert_eq!(
+            cfg.bootstrap_admin_password.as_deref().map(String::as_str),
+            Some("console-test-password-123")
+        );
+        assert_eq!(
+            cfg.workload_oidc[0].allowed_algorithms,
             vec![oidc::JwtAlgorithm::RS256]
         );
 
-        let mut too_many = OriginAuthFileSettings::default();
-        for idx in 0..17 {
-            too_many
-                .workload_oidc_issuers
-                .push(WorkloadOidcIssuerConfig {
-                    name: format!("issuer-{idx}"),
-                    issuer_url: format!("https://issuer-{idx}.example.com"),
-                    audiences: vec!["sts.gamja.internal".into()],
-                    allowed_algorithms: Vec::new(),
-                    jwks_uri_override: None,
-                    enabled: true,
-                });
-        }
-        assert!(too_many.to_auth_config().is_err());
+        let origin_wl: OriginAuthFileSettings = serde_json::from_str(r#"{"public_origin":"https://s3.gamja.local","workload_oidc_issuers":[{"name":"k8s-prod","issuer_url":"https://kubernetes.default.svc.cluster.local","audiences":["sts.gamja.internal"],"jwks_uri_override":"https://10.96.0.1:443/openid/v1/jwks","enabled":true}]}"#).unwrap();
+        let wl_cfg = origin_wl.to_auth_config()?;
+        assert_eq!(
+            wl_cfg.workload_oidc[0].allowed_algorithms,
+            WorkloadOidcConfig::default_algorithms()
+        );
+        assert_eq!(
+            wl_cfg.workload_oidc[0].jwks_uri_override.as_deref(),
+            Some("https://10.96.0.1:443/openid/v1/jwks")
+        );
 
-        let mut bad_alg = OriginAuthFileSettings::default();
-        bad_alg
-            .workload_oidc_issuers
-            .push(WorkloadOidcIssuerConfig {
-                name: "bad".into(),
-                issuer_url: "https://issuer.example.com".into(),
-                audiences: vec!["sts.gamja.internal".into()],
-                allowed_algorithms: vec!["HS256".into()],
-                jwks_uri_override: None,
-                enabled: true,
-            });
-        assert!(bad_alg.to_auth_config().is_err());
+        let mk_wl = |i: usize, alg: Vec<String>| WorkloadOidcIssuerConfig {
+            name: format!("issuer-{i}"),
+            issuer_url: format!("https://issuer-{i}.example.com"),
+            audiences: vec!["sts.gamja.internal".into()],
+            allowed_algorithms: alg,
+            jwks_uri_override: None,
+            enabled: true,
+        };
+        let too_many = OriginAuthFileSettings {
+            workload_oidc_issuers: (0..17).map(|i| mk_wl(i, vec![])).collect(),
+            ..Default::default()
+        };
+        let bad_alg = OriginAuthFileSettings {
+            workload_oidc_issuers: vec![mk_wl(0, vec!["HS256".into()])],
+            ..Default::default()
+        };
+        assert!(too_many.to_auth_config().is_err() && bad_alg.to_auth_config().is_err());
         Ok(())
     }
 }

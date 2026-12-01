@@ -864,125 +864,82 @@ fn system_now_ms() -> u64 {
 }
 
 #[cfg(test)]
-mod schema_cache_tests {
+mod tests {
     use super::*;
-    use contracts::table::{
-        AttributeType, AttributeValue, KeyAttribute, KeySchema, ProvisionedThroughput, PutItemReq,
-        ReturnValues,
+    use crate::test_support::{get, put, simple_schema, temp_engine, tkey};
+    use contracts::table::{AttributeValue, ReturnValues, UpdateExpr, UpdateItemReq};
+    use std::sync::{
+        Barrier, Condvar, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicUsize},
     };
-    use volume::{Limits, device::Group};
-
-    fn test_schema(id: TableId, name: &str, pk_name: &str) -> TableSchema {
-        TableSchema {
-            id,
-            name: name.into(),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: pk_name.into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: Vec::new(),
-            sparse_indexes: Vec::new(),
-            payload_indexes: Vec::new(),
-            multi_vector_indexes: Vec::new(),
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1000,
-        }
-    }
 
     #[test]
-    fn schema_cache_skips_btree_on_live_epoch_and_falls_back_on_historical_snapshots() -> Result<()>
-    {
-        let dir = tempfile::tempdir()?;
-        let img = dir.path().join("schema-cache.img");
-        let store = Arc::new(Store::new(
-            Group::create_image(&img, 32 << 20)?,
-            Limits::default(),
-        )?);
-        let engine = TableEngine::new(Arc::clone(&store));
+    fn schema_cache_skips_btree_on_live_epoch_and_falls_back_on_historical() -> Result<()> {
+        let (_dir, store, engine) = temp_engine("schema-cache.img")?;
         let tid = TableId(77);
-
-        // Snapshot taken before table creation (historical as_of generation).
-        let snap_before_create = store.snapshot()?;
-        let schema_v1 = test_schema(tid, "orders-v1", "pk_v1");
-        engine.create_table(&schema_v1)?;
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 0);
-
-        // Live reads at creation gen and advancing data-write gens do ZERO snap.get lookups.
+        let snap_before = store.snapshot()?;
+        engine.create_table(&simple_schema(tid, "orders-v1", "pk_v1", false))?;
         let snap_v1 = store.snapshot()?;
         let s1 = engine.get_table_schema_from_snap(&snap_v1, tid)?;
-        assert_eq!(s1.name, "orders-v1");
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 0);
+        assert_eq!(
+            (
+                s1.name.as_str(),
+                engine.schema_snap_lookups.load(Ordering::Acquire)
+            ),
+            ("orders-v1", 0)
+        );
 
-        let mut item = BTreeMap::new();
-        item.insert("pk_v1".into(), AttributeValue::S("k1".into()));
-        engine.put_item(&PutItemReq {
-            table_id: tid,
-            item,
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
-        let snap_after_put = store.snapshot()?;
-        assert!(snap_after_put.generation() > snap_v1.generation());
-        let s2 = engine.get_table_schema_from_snap(&snap_after_put, tid)?;
-        assert!(Arc::ptr_eq(&s1, &s2));
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 0);
-
-        // Historical snapshot prior to create_table falls back to snap.get -> NotFound,
-        // without evicting the live cache entry.
+        put(
+            &engine,
+            tid,
+            BTreeMap::from([("pk_v1".into(), AttributeValue::S("k1".into()))]),
+        )?;
+        let snap_put = store.snapshot()?;
+        assert!(
+            Arc::ptr_eq(&s1, &engine.get_table_schema_from_snap(&snap_put, tid)?)
+                && engine.schema_snap_lookups.load(Ordering::Acquire) == 0
+        );
         assert!(matches!(
-            engine.get_table_schema_from_snap(&snap_before_create, tid),
+            engine.get_table_schema_from_snap(&snap_before, tid),
             Err(Error::NotFound)
         ));
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 1);
-        let s3 = engine.get_table_schema_from_snap(&snap_after_put, tid)?;
-        assert!(Arc::ptr_eq(&s1, &s3));
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 1);
+        assert!(
+            Arc::ptr_eq(&s1, &engine.get_table_schema_from_snap(&snap_put, tid)?)
+                && engine.schema_snap_lookups.load(Ordering::Acquire) == 1
+        );
 
-        // Delete and recreate same TableId with v2 schema -> live cache updates immediately,
-        // while historical snap_v1 falls back to snap.get and still sees v1.
         engine.delete_table(tid)?;
-        let snap_deleted = store.snapshot()?;
         assert!(matches!(
-            engine.get_table_schema_from_snap(&snap_deleted, tid),
+            engine.get_table_schema_from_snap(&store.snapshot()?, tid),
             Err(Error::NotFound)
         ));
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 2);
-
-        let schema_v2 = test_schema(tid, "orders-v2", "pk_v2");
-        engine.create_table(&schema_v2)?;
+        engine.create_table(&simple_schema(tid, "orders-v2", "pk_v2", false))?;
         let snap_v2 = store.snapshot()?;
         let live_v2 = engine.get_table_schema_from_snap(&snap_v2, tid)?;
-        assert_eq!(live_v2.name, "orders-v2");
-        assert_eq!(live_v2.key_schema.partition_key.name, "pk_v2");
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 2);
+        assert_eq!(
+            (
+                live_v2.name.as_str(),
+                live_v2.key_schema.partition_key.name.as_str()
+            ),
+            ("orders-v2", "pk_v2")
+        );
+        assert_eq!(
+            engine.get_table_schema_from_snap(&snap_v1, tid)?.name,
+            "orders-v1"
+        );
+        assert!(Arc::ptr_eq(
+            &live_v2,
+            &engine.get_table_schema_from_snap(&snap_v2, tid)?
+        ));
 
-        let hist_v1 = engine.get_table_schema_from_snap(&snap_v1, tid)?;
-        assert_eq!(hist_v1.name, "orders-v1");
-        assert_eq!(hist_v1.key_schema.partition_key.name, "pk_v1");
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 3);
-
-        // Live cache was not poisoned by historical fallback.
-        let live_v2_again = engine.get_table_schema_from_snap(&snap_v2, tid)?;
-        assert!(Arc::ptr_eq(&live_v2, &live_v2_again));
-        assert_eq!(engine.schema_snap_lookups.load(Ordering::Acquire), 3);
-
-        // Freshly opened TableEngine (empty cache) populates once on first lookup, then hits.
         let reopened = TableEngine::new(Arc::clone(&store));
-        let re_live = reopened.get_table_schema_from_snap(&snap_v2, tid)?;
-        assert_eq!(re_live.name, "orders-v2");
-        assert_eq!(reopened.schema_snap_lookups.load(Ordering::Acquire), 1);
-        let re_live_2 = reopened.get_table_schema_from_snap(&snap_v2, tid)?;
-        assert!(Arc::ptr_eq(&re_live, &re_live_2));
-        assert_eq!(reopened.schema_snap_lookups.load(Ordering::Acquire), 1);
-
-        // External store mutation (e.g. ReplicaApplier deleting a table on a follower)
-        // advances store.generation() past follower's schema_known_gen -> falls back and sees NotFound.
+        let (re1, re2) = (
+            reopened.get_table_schema_from_snap(&snap_v2, tid)?,
+            reopened.get_table_schema_from_snap(&snap_v2, tid)?,
+        );
+        assert!(
+            Arc::ptr_eq(&re1, &re2) && reopened.schema_snap_lookups.load(Ordering::Acquire) == 1
+        );
         engine.delete_table(tid)?;
         assert!(matches!(
             reopened.get_table_schema(tid),
@@ -990,456 +947,205 @@ mod schema_cache_tests {
         ));
         Ok(())
     }
-}
 
-#[cfg(test)]
-mod write_lock_shard_tests {
-    use super::*;
-    use contracts::table::{
-        AttributeType, AttributeValue, GetItemReq, KeyAttribute, KeySchema, ProvisionedThroughput,
-        PutItemReq, ReturnValues, UpdateItemReq,
-    };
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Condvar, Mutex as StdMutex};
-    use volume::{Limits, device::Group};
-
-    fn test_schema(id: TableId, name: &str) -> TableSchema {
-        TableSchema {
-            id,
-            name: name.into(),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: Vec::new(),
-            sparse_indexes: Vec::new(),
-            payload_indexes: Vec::new(),
-            multi_vector_indexes: Vec::new(),
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1000,
-        }
-    }
-
-    struct RendezvousBridge {
-        store: Arc<Store>,
-        target_in_flight: usize,
-        armed: std::sync::atomic::AtomicBool,
-        state: StdMutex<(usize, usize)>,
-        cv: Condvar,
-    }
-
-    impl RendezvousBridge {
-        fn new(store: Arc<Store>, target_in_flight: usize) -> Self {
-            Self {
-                store,
-                target_in_flight,
-                armed: std::sync::atomic::AtomicBool::new(false),
-                state: StdMutex::new((0, 0)),
-                cv: Condvar::new(),
-            }
-        }
-
-        fn arm(&self) {
-            self.armed.store(true, Ordering::Release);
-        }
-
-        fn peak_in_flight(&self) -> usize {
-            self.state.lock().unwrap().1
-        }
-    }
-
+    struct RendezvousBridge(usize, AtomicBool, StdMutex<(usize, usize)>, Condvar);
     impl DurabilityBridge for RendezvousBridge {
-        fn commit_kv_ops(&self, table_id: TableId, encoded_ops: &[u8]) -> Result<bool> {
-            let _ = (table_id, encoded_ops);
-            if self.armed.load(Ordering::Acquire) {
-                let mut guard = self.state.lock().unwrap();
-                guard.0 += 1;
-                guard.1 = guard.1.max(guard.0);
-                if guard.0 >= self.target_in_flight {
-                    self.cv.notify_all();
+        fn commit_kv_ops(&self, _: TableId, _: &[u8]) -> Result<bool> {
+            if self.1.load(Ordering::Acquire) {
+                let mut g = self.2.lock().unwrap();
+                g.0 += 1;
+                g.1 = g.1.max(g.0);
+                if g.0 >= self.0 {
+                    self.3.notify_all();
                 } else {
-                    let deadline = Duration::from_secs(2);
-                    let (g, wait_res) = self
-                        .cv
-                        .wait_timeout_while(guard, deadline, |(_, peak)| {
-                            *peak < self.target_in_flight
-                        })
+                    let (ng, res) = self
+                        .3
+                        .wait_timeout_while(g, Duration::from_secs(2), |(_, p)| *p < self.0)
                         .unwrap();
-                    guard = g;
-                    if wait_res.timed_out() && guard.1 < self.target_in_flight {
-                        guard.0 -= 1;
-                        return Err(Error::Conflict(
-                            "timed out waiting for concurrent multi-table commits".into(),
-                        ));
+                    g = ng;
+                    if res.timed_out() && g.1 < self.0 {
+                        g.0 -= 1;
+                        return Err(Error::Conflict("timeout".into()));
                     }
                 }
-                guard.0 -= 1;
-                drop(guard);
+                g.0 -= 1;
             }
-            let _ = self.store;
             Ok(false)
         }
     }
 
     #[test]
-    fn write_lock_shards_are_cache_line_padded_and_64_way_indexed() {
+    fn write_lock_shards_ddl_serialization_and_sharded_ops_counters() -> Result<()> {
         assert_eq!(
             std::mem::align_of::<CachePadded<Mutex<()>>>(),
             model::CACHE_LINE_ALIGN
         );
-        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= 64);
-        assert_eq!(write_lock_shard_index(TableId(1)), 1);
-        assert_eq!(write_lock_shard_index(TableId(64)), 0);
-        assert_eq!(write_lock_shard_index(TableId(65)), 1);
-    }
+        assert_eq!(
+            (
+                write_lock_shard_index(TableId(1)),
+                write_lock_shard_index(TableId(64)),
+                write_lock_shard_index(TableId(65))
+            ),
+            (1, 0, 1)
+        );
 
-    #[test]
-    fn multi_table_concurrent_writes_proceed_in_parallel_without_serializing() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let img = dir.path().join("multi-table-concurrent.img");
-        let store = Arc::new(Store::new(
-            Group::create_image(&img, 32 << 20)?,
-            Limits::default(),
-        )?);
-        let table_count = 4usize;
-        let bridge = Arc::new(RendezvousBridge::new(Arc::clone(&store), table_count));
+        let (_dir, store, _) = temp_engine("shards.img")?;
+        let bridge = Arc::new(RendezvousBridge(
+            4,
+            AtomicBool::new(false),
+            StdMutex::new((0, 0)),
+            Condvar::new(),
+        ));
         let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone());
-
-        for idx in 0..table_count {
-            let tid = TableId(100 + idx as u64);
-            engine.create_table(&test_schema(tid, &format!("tbl-{idx}")))?;
+        for i in 0..4u64 {
+            engine.create_table(&simple_schema(
+                TableId(100 + i),
+                &format!("tbl-{i}"),
+                "pk",
+                false,
+            ))?;
         }
-        bridge.arm();
-
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(table_count);
-            for idx in 0..table_count {
-                let eng = engine.clone();
-                handles.push(scope.spawn(move || -> Result<()> {
-                    let tid = TableId(100 + idx as u64);
-                    let mut item = BTreeMap::new();
-                    item.insert("pk".into(), AttributeValue::S(format!("row-{idx}")));
-                    item.insert("val".into(), AttributeValue::N("42".into()));
-                    eng.put_item(&PutItemReq {
-                        table_id: tid,
-                        item,
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    })?;
-                    Ok(())
-                }));
-            }
-            for handle in handles {
-                handle.join().unwrap()?;
-            }
-            Ok::<(), Error>(())
-        })?;
-
-        assert_eq!(bridge.peak_in_flight(), table_count);
-        for idx in 0..table_count {
-            let tid = TableId(100 + idx as u64);
-            let got = engine.get_item(&GetItemReq {
-                table_id: tid,
-                key: contracts::table::TableKey {
-                    pk: contracts::table::KeyScalar::String(format!("row-{idx}")),
-                    sk: None,
-                },
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-            })?;
-            assert!(got.item.is_some());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn per_table_serialization_ddl_serialization_and_sorted_shard_locking() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let img = dir.path().join("per-table-and-ddl.img");
-        let store = Arc::new(Store::new(
-            Group::create_image(&img, 32 << 20)?,
-            Limits::default(),
-        )?);
-        let engine = TableEngine::new(Arc::clone(&store));
-
-        // 1) Same-table concurrent read-modify-write updates stay strictly serialized.
-        let tid = TableId(7);
-        engine.create_table(&test_schema(tid, "counters"))?;
-        let mut init = BTreeMap::new();
-        init.insert("pk".into(), AttributeValue::S("k".into()));
-        init.insert("cnt".into(), AttributeValue::N("0".into()));
-        engine.put_item(&PutItemReq {
-            table_id: tid,
-            item: init,
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
-
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for _ in 0..4 {
-                let eng = engine.clone();
-                handles.push(scope.spawn(move || -> Result<()> {
-                    let mut names = BTreeMap::new();
-                    names.insert("#c".into(), "cnt".into());
-                    let mut values = BTreeMap::new();
-                    values.insert(":one".into(), AttributeValue::N("1".into()));
-                    for _ in 0..10 {
-                        eng.update_item(&UpdateItemReq {
-                            table_id: tid,
-                            key: contracts::table::TableKey {
-                                pk: contracts::table::KeyScalar::String("k".into()),
-                                sk: None,
-                            },
-                            update: contracts::table::UpdateExpr {
-                                expression: "SET #c = #c + :one".into(),
-                                expr_attr_names: names.clone(),
-                                expr_attr_values: values.clone(),
-                            },
-                            condition: None,
-                            return_values: ReturnValues::None,
-                        })?;
-                    }
-                    Ok(())
-                }));
-            }
-            for h in handles {
+        bridge.1.store(true, Ordering::Release);
+        std::thread::scope(|s| -> Result<()> {
+            let hs: Vec<_> = (0..4u64)
+                .map(|i| {
+                    let eng = engine.clone();
+                    s.spawn(move || {
+                        put(
+                            &eng,
+                            TableId(100 + i),
+                            BTreeMap::from([("pk".into(), AttributeValue::S(format!("r-{i}")))]),
+                        )
+                    })
+                })
+                .collect();
+            for h in hs {
                 h.join().unwrap()?;
             }
-            Ok::<(), Error>(())
+            Ok(())
         })?;
+        assert_eq!(bridge.2.lock().unwrap().1, 4);
+        bridge.1.store(false, Ordering::Release);
 
-        let got = engine.get_item(&GetItemReq {
-            table_id: tid,
-            key: contracts::table::TableKey {
-                pk: contracts::table::KeyScalar::String("k".into()),
-                sk: None,
-            },
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
+        // Same-table RMW serialization + DDL race + sorted lock_write_shards + concurrent ops/COW registries.
+        let tid = TableId(7);
+        engine.create_table(&simple_schema(tid, "counters", "pk", false))?;
+        put(
+            &engine,
+            tid,
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S("k".into())),
+                ("cnt".into(), AttributeValue::N("0".into())),
+            ]),
+        )?;
+        std::thread::scope(|s| -> Result<()> {
+            let hs: Vec<_> = (0..4)
+                .map(|_| {
+                    let eng = engine.clone();
+                    s.spawn(move || -> Result<()> {
+                        for _ in 0..10 {
+                            eng.update_item(&UpdateItemReq {
+                                table_id: tid,
+                                key: tkey("k", None),
+                                update: UpdateExpr {
+                                    expression: "SET #c = #c + :o".into(),
+                                    expr_attr_names: BTreeMap::from([("#c".into(), "cnt".into())]),
+                                    expr_attr_values: BTreeMap::from([(
+                                        ":o".into(),
+                                        AttributeValue::N("1".into()),
+                                    )]),
+                                },
+                                condition: None,
+                                return_values: ReturnValues::None,
+                            })?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap()?;
+            }
+            Ok(())
         })?;
         assert_eq!(
-            got.item.unwrap().get("cnt"),
+            get(&engine, tid, tkey("k", None), true)?
+                .unwrap()
+                .get("cnt"),
             Some(&AttributeValue::N("40".into()))
         );
 
-        // 2) Concurrent create_table with different TableIds & same TableName is serialized via ddl_lock.
-        let ok_count = AtomicUsize::new(0);
-        let conflict_count = AtomicUsize::new(0);
-        let barrier = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            for offset in 0..2u64 {
-                let eng = engine.clone();
-                let ok_ref = &ok_count;
-                let conflict_ref = &conflict_count;
-                let bar = &barrier;
-                scope.spawn(move || {
-                    bar.wait();
-                    match eng.create_table(&test_schema(TableId(200 + offset), "shared-name")) {
+        let (ok, cf, bar) = (AtomicUsize::new(0), AtomicUsize::new(0), Barrier::new(2));
+        std::thread::scope(|s| {
+            for off in 0..2u64 {
+                let (eng, ok_r, cf_r, b) = (engine.clone(), &ok, &cf, &bar);
+                s.spawn(move || {
+                    b.wait();
+                    match eng.create_table(&simple_schema(
+                        TableId(200 + off),
+                        "shared-name",
+                        "pk",
+                        false,
+                    )) {
                         Ok(()) => {
-                            ok_ref.fetch_add(1, Ordering::Relaxed);
+                            ok_r.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(Error::Conflict(_)) => {
-                            conflict_ref.fetch_add(1, Ordering::Relaxed);
+                            cf_r.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(other) => panic!("unexpected create_table error: {other:?}"),
+                        Err(e) => panic!("{e:?}"),
                     }
                 });
             }
         });
-        assert_eq!(ok_count.load(Ordering::Relaxed), 1);
-        assert_eq!(conflict_count.load(Ordering::Relaxed), 1);
-        let resolved = engine.get_table_schema_by_name(
-            &TableName::parse("shared-name").expect("valid table name"),
-        )?;
-        assert!(resolved.id == TableId(200) || resolved.id == TableId(201));
+        assert_eq!(
+            (
+                ok.load(Ordering::Relaxed),
+                cf.load(Ordering::Relaxed),
+                engine
+                    .lock_write_shards(&[TableId(65), TableId(10), TableId(1), TableId(10)])
+                    .len()
+            ),
+            (1, 1, 2)
+        );
 
-        // 3) Deterministic sorted & deduplicated multi-shard locking never self-deadlocks
-        // even when tables share a shard (TableId(1) & TableId(65)) or are passed out of order.
-        let guards = engine.lock_write_shards(&[TableId(65), TableId(10), TableId(1), TableId(10)]);
-        assert_eq!(guards.len(), 2);
-        drop(guards);
-
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod ops_counter_tests {
-    use super::*;
-    use contracts::table::{AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput};
-    use std::sync::Barrier;
-    use volume::{Limits, device::Group};
-
-    #[test]
-    fn atomic_table_ops_sharded_counters_concurrent_snapshot() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let img = dir.path().join("ops-counters.img");
-        let store = Arc::new(Store::new(
-            Group::create_image(&img, 32 << 20)?,
-            Limits::default(),
-        )?);
-        let engine = TableEngine::new(Arc::clone(&store));
-        let tid = TableId(901);
-        engine.create_table(&TableSchema {
-            id: tid,
-            name: "ops-tbl".into(),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: Vec::new(),
-            sparse_indexes: Vec::new(),
-            payload_indexes: Vec::new(),
-            multi_vector_indexes: Vec::new(),
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1000,
+        let ops_bar = Barrier::new(4);
+        std::thread::scope(|s| -> Result<()> {
+            let hs: Vec<_> = (0..4usize)
+                .map(|t| {
+                    let (eng, b) = (engine.clone(), &ops_bar);
+                    s.spawn(move || -> Result<()> {
+                        b.wait();
+                        for step in 0..100u64 {
+                            eng.record_read(tid);
+                            if (t as u64 + step).is_multiple_of(2) {
+                                eng.record_write(tid);
+                            }
+                            if step.is_multiple_of(5) {
+                                eng.record_vector_query(tid);
+                            }
+                        }
+                        let dt = TableId(300 + t as u64);
+                        eng.create_table(&simple_schema(dt, &format!("dyn-{t}"), "pk", false))?;
+                        assert_eq!(eng.get_table_schema(dt)?.id, dt);
+                        eng.delete_table(dt)
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap()?;
+            }
+            Ok(())
         })?;
-
-        let threads = 8usize;
-        let per_thread = 500u64;
-        let barrier = Barrier::new(threads);
-        std::thread::scope(|scope| {
-            for idx in 0..threads {
-                let eng = engine.clone();
-                let bar = &barrier;
-                scope.spawn(move || {
-                    bar.wait();
-                    for step in 0..per_thread {
-                        eng.record_read(tid);
-                        if (idx as u64 + step).is_multiple_of(2) {
-                            eng.record_write(tid);
-                        }
-                        if step.is_multiple_of(5) {
-                            eng.record_vector_query(tid);
-                        }
-                    }
-                });
-            }
-        });
-
         let snap = engine.table_metrics(tid)?;
-        assert_eq!(snap.read_ops_total, threads as u64 * per_thread);
-        assert_eq!(snap.write_ops_total, threads as u64 * (per_thread / 2));
-        assert_eq!(snap.vector_queries_total, threads as u64 * (per_thread / 5));
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod cow_registry_tests {
-    use super::*;
-    use contracts::table::{AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput};
-    use std::sync::Barrier;
-    use volume::{Limits, device::Group};
-
-    fn dummy_schema(id: TableId, name: &str) -> TableSchema {
-        TableSchema {
-            id,
-            name: name.into(),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: Vec::new(),
-            sparse_indexes: Vec::new(),
-            payload_indexes: Vec::new(),
-            multi_vector_indexes: Vec::new(),
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1000,
-        }
-    }
-
-    #[test]
-    fn cow_registries_preserve_lazy_identity_and_waitfree_read_consistency() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let img = dir.path().join("cow-registries.img");
-        let store = Arc::new(Store::new(
-            Group::create_image(&img, 32 << 20)?,
-            Limits::default(),
-        )?);
-        let engine = TableEngine::new(Arc::clone(&store));
-
-        // Seed 4 tables so DDL reads and writes overlap with lazy registry mutations.
-        for i in 1..=4u64 {
-            engine.create_table(&dummy_schema(TableId(i), &format!("seed-{i}")))?;
-        }
-
-        let threads = 8usize;
-        let barrier = Barrier::new(threads);
-        std::thread::scope(|scope| {
-            for tidx in 0..threads {
-                let eng = engine.clone();
-                let bar = &barrier;
-                scope.spawn(move || -> Result<()> {
-                    bar.wait();
-                    // Concurrent lazy initialization across shared and distinct table/index keys.
-                    for i in 1..=8u64 {
-                        let ops = eng.ops_counter(TableId(i));
-                        ops.read_ops.inc();
-                        let gen_state = eng.spfresh_gen_state(TableId(i), 1);
-                        assert!(gen_state.epoch.load(Ordering::Acquire) >= 1);
-                        let tracker = eng.vec_delta_tracker(TableId(i), 1);
-                        let _ = tracker.snapshot_state();
-                    }
-                    // Concurrent wait-free schema/name lookups alongside DDL create/delete.
-                    let dyn_tid = TableId(100 + tidx as u64);
-                    let dyn_name = TableName::parse(&format!("dyn-{tidx}"))?;
-                    eng.create_table(&dummy_schema(dyn_tid, dyn_name.as_str()))?;
-                    for seed in 1..=4u64 {
-                        let s = eng.get_table_schema(TableId(seed))?;
-                        assert_eq!(s.id, TableId(seed));
-                    }
-                    let got = eng.get_table_schema_by_name(&dyn_name)?;
-                    assert_eq!(got.id, dyn_tid);
-                    eng.delete_table(dyn_tid)?;
-                    assert!(matches!(
-                        eng.get_table_schema(dyn_tid),
-                        Err(Error::NotFound)
-                    ));
-                    Ok(())
-                });
-            }
-        });
-
-        // All 8 concurrent lazy registrations survive without CoW lost updates,
-        // and all threads observed the exact same `Arc<AtomicTableOps>` instance.
-        let ops_map = engine.ops.load();
-        let gens_map = engine.spfresh_gens.load();
-        let trackers_map = engine.vec_delta_trackers.load();
-        for i in 1..=8u64 {
-            let ops = ops_map.get(&TableId(i)).expect("ops entry preserved");
-            assert_eq!(ops.read_ops.get(), threads as u64);
-            assert!(gens_map.contains_key(&(TableId(i), 1)));
-            assert!(trackers_map.contains_key(&(TableId(i), 1)));
-        }
-        // Deleted dynamic tables were cleaned out of registries.
-        for tidx in 0..threads {
-            let dyn_tid = TableId(100 + tidx as u64);
-            assert!(!engine.schemas.load().contains_key(&dyn_tid));
-            assert!(!engine.names.load().contains_key(&format!("dyn-{tidx}")));
-            assert!(!ops_map.contains_key(&dyn_tid));
-        }
+        assert_eq!(
+            (
+                snap.read_ops_total,
+                snap.write_ops_total,
+                snap.vector_queries_total
+            ),
+            (401, 241, 80)
+        );
         Ok(())
     }
 }

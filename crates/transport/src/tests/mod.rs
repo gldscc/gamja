@@ -19,63 +19,115 @@ use model::{
 };
 use std::{
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream},
     sync::Arc,
     time::Duration,
 };
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-fn config() -> ServerConfig {
-    let mut config = ServerConfig::loopback(0, TOKEN);
-    config.request_timeout = Duration::from_secs(3);
-    config.max_workers = 2;
-    config.max_connections = 4;
-    config
+
+pub(crate) struct MtlsPair {
+    pub ca_pem: Vec<u8>,
+    pub srv_cert: Vec<u8>,
+    pub srv_key: Vec<u8>,
+    pub cli_cert: Vec<u8>,
+    pub cli_key: Vec<u8>,
 }
+
+pub(crate) fn mtls_pair(
+    cn: &str,
+    srv_role: crate::PeerRole,
+    cli_role: crate::PeerRole,
+) -> Result<MtlsPair> {
+    let now = crate::unix_now_secs();
+    let (ca_mat, ca) = crate::CaAuthority::generate(cn, now)?;
+    let skp = crate::generate_keypair_and_pop(|_| vec![])?;
+    let ckp = crate::generate_keypair_and_pop(|_| vec![])?;
+    let dns = ["localhost".to_owned()];
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let sc = ca.sign_leaf(&crate::LeafCertSpec {
+        serial: 1,
+        role: srv_role,
+        node_id: "srv-1",
+        pubkey_sec1: &skp.pubkey_sec1,
+        dns_names: &dns,
+        ip_addrs: &ips,
+        ttl_secs: 3600,
+        now_unix_secs: now,
+    })?;
+    let cc = ca.sign_leaf(&crate::LeafCertSpec {
+        serial: 2,
+        role: cli_role,
+        node_id: "cli-1",
+        pubkey_sec1: &ckp.pubkey_sec1,
+        dns_names: &[],
+        ip_addrs: &[],
+        ttl_secs: 3600,
+        now_unix_secs: now,
+    })?;
+    Ok(MtlsPair {
+        ca_pem: ca_mat.cert_pem.into_bytes(),
+        srv_cert: sc.cert_pem.into_bytes(),
+        srv_key: skp.key_pem.as_bytes().to_vec(),
+        cli_cert: cc.cert_pem.into_bytes(),
+        cli_key: ckp.key_pem.as_bytes().to_vec(),
+    })
+}
+
+fn config() -> ServerConfig {
+    let mut c = ServerConfig::loopback(0, TOKEN);
+    c.request_timeout = Duration::from_secs(3);
+    c.max_workers = 2;
+    c.max_connections = 4;
+    c
+}
+
+fn mk_pool() -> (tempfile::TempDir, pool::Pool) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pool::Pool::create_image(
+        dir.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    (dir, p)
+}
+
 fn blob_server() -> (
     tempfile::TempDir,
     Arc<pool::blob::NativeBlob>,
     ServerHandle,
     BlobClient,
 ) {
-    let parent = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        parent.path().join("pool.img"),
-        128 << 20,
-        volume::Limits::default(),
-    )
-    .unwrap();
-    let backend = pool.blob();
-    let server = start_blob(config(), backend.clone()).unwrap();
-    let client = BlobClient::new(server.address(), TOKEN).unwrap();
-    (parent, backend, server, client)
+    let (dir, p) = mk_pool();
+    let b = p.blob();
+    let s = start_blob(config(), b.clone()).unwrap();
+    let c = BlobClient::new(s.address(), TOKEN).unwrap();
+    (dir, b, s, c)
 }
+
 fn metadata_server() -> (
     tempfile::TempDir,
     Arc<metadata::MetadataStore>,
     ServerHandle,
     MetadataClient,
 ) {
-    let parent = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        parent.path().join("pool.img"),
-        128 << 20,
-        volume::Limits::default(),
-    )
-    .unwrap();
-    let backend = pool.metadata();
-    let server = start_metadata(config(), backend.clone()).unwrap();
-    let client = MetadataClient::new(server.address(), TOKEN).unwrap();
-    (parent, backend, server, client)
+    let (dir, p) = mk_pool();
+    let b = p.metadata();
+    let s = start_metadata(config(), b.clone()).unwrap();
+    let c = MetadataClient::new(s.address(), TOKEN).unwrap();
+    (dir, b, s, c)
 }
-fn request(operation: OperationId, key: &str) -> UploadRequest {
+
+fn request(operation_id: OperationId, key: &str) -> UploadRequest {
     UploadRequest {
         dataset_id: DatasetId(7),
-        operation_id: operation,
+        operation_id,
         key: key.into(),
         expected_generation: 0,
     }
 }
+
 fn committed(receipt: &PreparedReceipt) -> OperationDecision {
     OperationDecision::Committed(CommittedObject {
         dataset_id: receipt.dataset_id,
@@ -84,55 +136,83 @@ fn committed(receipt: &PreparedReceipt) -> OperationDecision {
         receipt: receipt.clone(),
     })
 }
-fn raw(
-    address: SocketAddr,
-    path: &str,
-    body: &[u8],
-    token: Option<&str>,
-) -> Result<(u16, Vec<u8>)> {
-    raw_with_headers(address, path, body, token, &[], None, true)
-}
 
-fn raw_with_headers(
-    address: SocketAddr,
+fn encode_req_head(
     path: &str,
-    body: &[u8],
     token: Option<&str>,
-    extra_headers: &[(&str, &str)],
-    declared_len: Option<u64>,
-    send_body: bool,
-) -> Result<(u16, Vec<u8>)> {
-    use crate::rpc::{
-        frame::{FLAG_FIN, FrameHeader, HEADER_BYTES, RequestHead, ResponseHead},
-        qos::{opcode_for_route, tier_for_route},
-    };
-    let mut stream = TcpStream::connect(address)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let mut headers = Vec::new();
-    headers.push((
+    extra: &[(&str, &str)],
+    decl: Option<u64>,
+) -> Result<Vec<u8>> {
+    let mut headers = vec![(
         "content-type".to_owned(),
         b"application/x-gamja-rpc".to_vec(),
-    ));
+    )];
     if let Some(t) = token {
         headers.push((
             "authorization".to_owned(),
             format!("Bearer {t}").into_bytes(),
         ));
     }
-    for (k, v) in extra_headers {
-        headers.push(((*k).to_owned(), v.as_bytes().to_vec()));
-    }
-    let head = RequestHead {
+    headers.extend(
+        extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec())),
+    );
+    crate::rpc::frame::RequestHead {
         path: path.to_owned(),
-        declared_len: declared_len.or(Some(body.len() as u64)),
+        declared_len: decl,
         headers,
     }
-    .encode()?;
-    let mut payload = head;
-    if send_body {
+    .encode()
+}
+
+fn read_gjrpc_resp(stream: &mut TcpStream) -> Result<(u16, Vec<u8>)> {
+    use crate::rpc::frame::{FrameHeader, HEADER_BYTES, ResponseHead};
+    let (mut out, mut status) = (Vec::new(), None);
+    loop {
+        let mut raw = [0u8; HEADER_BYTES];
+        stream.read_exact(&mut raw)?;
+        let hdr = FrameHeader::decode(&raw)?;
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        if !payload.is_empty() {
+            stream.read_exact(&mut payload)?;
+        }
+        if hdr.is_credit() {
+            continue;
+        }
+        if status.is_none() {
+            let (head, n) = ResponseHead::decode(&payload)?;
+            status = Some(head.status);
+            out.extend_from_slice(&payload[n..]);
+        } else {
+            out.extend_from_slice(&payload);
+        }
+        if hdr.is_fin() {
+            return Ok((status.unwrap_or(500), out));
+        }
+    }
+}
+
+fn send_frame(
+    addr: SocketAddr,
+    path: &str,
+    body: &[u8],
+    tok: Option<&str>,
+    extra: &[(&str, &str)],
+    decl: Option<u64>,
+    fin: bool,
+) -> Result<TcpStream> {
+    use crate::rpc::{
+        frame::{FLAG_FIN, FrameHeader},
+        qos::{opcode_for_route, tier_for_route},
+    };
+    let mut s = TcpStream::connect(addr)?;
+    s.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut payload = encode_req_head(path, tok, extra, decl.or(Some(body.len() as u64)))?;
+    if fin || !body.is_empty() {
         payload.extend_from_slice(body);
     }
-    let flags = if send_body { FLAG_FIN } else { 0 };
+    let flags = if fin { FLAG_FIN } else { 0 };
     let hdr = FrameHeader::new(
         tier_for_route(path),
         flags,
@@ -141,87 +221,53 @@ fn raw_with_headers(
         payload.len() as u32,
         1024,
     )?;
-    stream.write_all(&hdr.encode())?;
-    stream.write_all(&payload)?;
-
-    let mut out_body = Vec::new();
-    let mut status = None;
-    loop {
-        let mut raw_hdr = [0u8; HEADER_BYTES];
-        stream.read_exact(&mut raw_hdr)?;
-        let resp_hdr = FrameHeader::decode(&raw_hdr)?;
-        let mut frame_payload = vec![0u8; resp_hdr.payload_len as usize];
-        if !frame_payload.is_empty() {
-            stream.read_exact(&mut frame_payload)?;
-        }
-        if resp_hdr.is_credit() {
-            continue;
-        }
-        if status.is_none() {
-            let (resp_head, consumed) = ResponseHead::decode(&frame_payload)?;
-            status = Some(resp_head.status);
-            out_body.extend_from_slice(&frame_payload[consumed..]);
-        } else {
-            out_body.extend_from_slice(&frame_payload);
-        }
-        if resp_hdr.is_fin() {
-            break;
-        }
-    }
-    Ok((status.unwrap_or(500), out_body))
+    s.write_all(&hdr.encode())?;
+    s.write_all(&payload)?;
+    Ok(s)
 }
 
-fn lost_reply(address: SocketAddr, path: &str, body: &[u8]) -> Result<()> {
-    use crate::rpc::{
-        frame::{FLAG_FIN, FrameHeader, RequestHead},
-        qos::{opcode_for_route, tier_for_route},
-    };
-    let mut stream = TcpStream::connect(address)?;
-    let head = RequestHead {
-        path: path.to_owned(),
-        declared_len: Some(body.len() as u64),
-        headers: vec![
-            (
-                "content-type".to_owned(),
-                b"application/x-gamja-rpc".to_vec(),
-            ),
-            (
-                "authorization".to_owned(),
-                format!("Bearer {TOKEN}").into_bytes(),
-            ),
-        ],
-    }
-    .encode()?;
-    let mut payload = head;
-    payload.extend_from_slice(body);
-    let hdr = FrameHeader::new(
-        tier_for_route(path),
-        FLAG_FIN,
-        opcode_for_route(path),
-        1,
-        payload.len() as u32,
-        1024,
+fn raw(addr: SocketAddr, path: &str, body: &[u8], tok: Option<&str>) -> Result<(u16, Vec<u8>)> {
+    let mut s = send_frame(addr, path, body, tok, &[], None, true)?;
+    read_gjrpc_resp(&mut s)
+}
+
+fn raw_with_headers(
+    addr: SocketAddr,
+    path: &str,
+    body: &[u8],
+    tok: Option<&str>,
+    extra: &[(&str, &str)],
+    decl: Option<u64>,
+    send_body: bool,
+) -> Result<(u16, Vec<u8>)> {
+    let mut s = send_frame(
+        addr,
+        path,
+        if send_body { body } else { &[] },
+        tok,
+        extra,
+        decl,
+        send_body,
     )?;
-    stream.write_all(&hdr.encode())?;
-    stream.write_all(&payload)?;
-    stream.shutdown(Shutdown::Both)?;
+    read_gjrpc_resp(&mut s)
+}
+
+fn lost_reply(addr: SocketAddr, path: &str, body: &[u8]) -> Result<()> {
+    let s = send_frame(addr, path, body, Some(TOKEN), &[], None, true)?;
+    s.shutdown(Shutdown::Both)?;
     Ok(())
 }
 
-fn retry_prepare(
-    client: &BlobClient,
-    operation: OperationId,
-    bytes: &[u8],
-) -> Result<PreparedReceipt> {
+fn retry_prepare(client: &BlobClient, op: OperationId, bytes: &[u8]) -> Result<PreparedReceipt> {
     let mut last = model::Error::OutcomeUnknown("retry budget exhausted".into());
     for _ in 0..100 {
-        match client.prepare(DatasetId(7), operation, &mut &bytes[..]) {
-            Ok(receipt) => return Ok(receipt),
-            Err(error @ (model::Error::ResourceExhausted(_) | model::Error::OutcomeUnknown(_))) => {
-                last = error;
+        match client.prepare(DatasetId(7), op, &mut &bytes[..]) {
+            Ok(r) => return Ok(r),
+            Err(e @ (model::Error::ResourceExhausted(_) | model::Error::OutcomeUnknown(_))) => {
+                last = e;
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => return Err(error),
+            Err(e) => return Err(e),
         }
     }
     Err(last)

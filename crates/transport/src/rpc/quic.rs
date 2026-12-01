@@ -548,124 +548,87 @@ async fn read_quic_response(
 mod tests {
     use super::*;
     use crate::{
-        CaAuthority, LeafCertSpec, PeerRole, ServerConfig,
-        control::Request as ControlRequest,
-        generate_keypair_and_pop,
+        PeerRole, ServerConfig,
+        control::Request as Ctrl,
         rpc::{RpcClient, RpcRequestBody},
         server::{MultiplexServices, ObjectServices},
-        start_multiplex_tls, unix_now_secs, wire,
+        start_multiplex_tls, wire,
     };
     use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
     use std::num::NonZeroU64;
 
     #[test]
     fn quic_single_frame_fin_inline_rpc_and_window_config() -> Result<()> {
-        // Verify datacenter bounded flow-control windows compile and validate on both configs.
-        let now = unix_now_secs();
-        let (ca_mat, ca) = CaAuthority::generate("quic-inline-test-ca", now)?;
-        let srv_kp = generate_keypair_and_pop(|_| Vec::new())?;
-        let srv_cert = ca.sign_leaf(&LeafCertSpec {
-            serial: 1,
-            role: PeerRole::Agent,
-            node_id: "quic-inline-srv",
-            pubkey_sec1: &srv_kp.pubkey_sec1,
-            dns_names: &["localhost".to_owned()],
-            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            ttl_secs: 3600,
-            now_unix_secs: now,
-        })?;
-        let cli_kp = generate_keypair_and_pop(|_| Vec::new())?;
-        let cli_cert = ca.sign_leaf(&LeafCertSpec {
-            serial: 2,
-            role: PeerRole::Agent,
-            node_id: "quic-inline-cli",
-            pubkey_sec1: &cli_kp.pubkey_sec1,
-            dns_names: &[],
-            ip_addrs: &[],
-            ttl_secs: 3600,
-            now_unix_secs: now,
-        })?;
-
-        let mut srv_cfg = ServerConfig::mtls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-        srv_cfg.request_timeout = Duration::from_secs(5);
-        srv_cfg.object_activation_digest = Some([0x77u8; 32]);
-        let server = start_multiplex_tls(
-            srv_cfg,
+        let p = crate::tests::mtls_pair("quic-inline-test-ca", PeerRole::Agent, PeerRole::Agent)?;
+        let mut cfg = ServerConfig::mtls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        (cfg.request_timeout, cfg.object_activation_digest) =
+            (Duration::from_secs(5), Some([0x77; 32]));
+        let srv = start_multiplex_tls(
+            cfg,
             MultiplexServices::default()
                 .with_objects(ObjectServices::default().with_epoch(NonZeroU64::new(9).unwrap()))
-                .with_control(Arc::new(|req| {
-                    assert!(matches!(req, ControlRequest::Probe));
+                .with_control(Arc::new(|r| {
+                    assert!(matches!(r, Ctrl::Probe));
                     Ok(())
                 })),
-            srv_cert.cert_pem.as_bytes(),
-            srv_kp.key_pem.as_bytes(),
-            ca_mat.cert_pem.as_bytes(),
+            &p.srv_cert,
+            &p.srv_key,
+            &p.ca_pem,
         )?;
-
-        let tls_cfg = crate::tls::client(
-            ca_mat.cert_pem.as_bytes(),
-            cli_cert.cert_pem.as_bytes(),
-            cli_kp.key_pem.as_bytes(),
-        )?;
+        let tls = crate::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
         let rpc = RpcClient::new(
-            server.address(),
-            "127.0.0.1".to_owned(),
-            Some(tls_cfg),
+            srv.address(),
+            "127.0.0.1".into(),
+            Some(tls),
             Duration::from_secs(5),
         );
-        let mut headers = HeaderMap::new();
-        headers.insert(
+        let mut h = HeaderMap::new();
+        h.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/x-gamja-rpc"),
         );
-        headers.insert(
+        h.insert(
             wire::OBJECT_OWNER_EPOCH_HEADER,
             HeaderValue::from_static("9"),
         );
-        headers.insert(wire::OBJECT_SCOPE_HEADER, HeaderValue::from_static("user"));
+        h.insert(wire::OBJECT_SCOPE_HEADER, HeaderValue::from_static("user"));
 
-        // 1. Empty single-frame FIN RPC over QUIC (`InboundBody::Inline(None)`).
-        let empty_resp = rpc.send(
-            wire::OBJECT_ACTIVATION_PATH,
-            &headers,
-            RpcRequestBody::Bytes(&[]),
-            Some(0),
-        )?;
-        assert_eq!(empty_resp.status, 200);
+        assert_eq!(
+            rpc.send(
+                wire::OBJECT_ACTIVATION_PATH,
+                &h,
+                RpcRequestBody::Bytes(&[]),
+                Some(0)
+            )?
+            .status,
+            200
+        );
         assert!(rpc.is_quic_active());
-
-        // 2. Non-empty single-frame FIN RPC (`InboundBody::Inline(Some(bytes))`) on activation -> 400.
-        let bad_activation = rpc.send(
-            wire::OBJECT_ACTIVATION_PATH,
-            &headers,
-            RpcRequestBody::Bytes(b"non-empty"),
-            Some(9),
-        )?;
-        assert_eq!(bad_activation.status, 400);
-
-        // 3. Non-empty single-frame FIN RPC (`InboundBody::Inline(Some(bytes))`) on `/v1/control` -> 200.
-        let probe_json = serde_json::to_vec(&ControlRequest::Probe).unwrap();
+        assert_eq!(
+            rpc.send(
+                wire::OBJECT_ACTIVATION_PATH,
+                &h,
+                RpcRequestBody::Bytes(b"non-empty"),
+                Some(9)
+            )?
+            .status,
+            400
+        );
         let mut enc = wire::Encoder::request(1);
-        enc.metadata(&probe_json)?;
-        let req_bytes = enc.finish()?;
-        let ok_resp = rpc.send(
-            crate::control::PATH,
-            &headers,
-            RpcRequestBody::Owned(Bytes::from(req_bytes.clone())),
-            Some(req_bytes.len() as u64),
-        )?;
-        assert_eq!(ok_resp.status, 200);
-
-        // 4. Single-frame FIN RPC with `declared_len: None` -> 200.
-        let no_len_resp = rpc.send(
-            crate::control::PATH,
-            &headers,
-            RpcRequestBody::Owned(Bytes::from(req_bytes)),
-            None,
-        )?;
-        assert_eq!(no_len_resp.status, 200);
-
-        server.shutdown()?;
-        Ok(())
+        enc.metadata(&serde_json::to_vec(&Ctrl::Probe).unwrap())?;
+        let req = Bytes::from(enc.finish()?);
+        for decl in [Some(req.len() as u64), None] {
+            assert_eq!(
+                rpc.send(
+                    crate::control::PATH,
+                    &h,
+                    RpcRequestBody::Owned(req.clone()),
+                    decl
+                )?
+                .status,
+                200
+            );
+        }
+        srv.shutdown()
     }
 }

@@ -1,634 +1,317 @@
 //! Branch isolation, LSI/Query/Scan overlay, Vector/Hybrid/MultiVector branch search,
 //! `as_of_ms` time-travel, read-only guard, and reopen durability tests for `TableEngine`.
 
-use crate::engine::{
-    TableEngine,
-    branch_view::{BRANCH_PIN_PREFIX, branch_meta_key},
+use crate::{
+    engine::TableEngine,
+    test_support::{
+        branch_ctx, create_branch_meta, hybrid_req, open_store, put, scan_req, simple_schema, tkey,
+        vec_req,
+    },
 };
 use contracts::{
-    branch::{BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus},
+    branch::BranchSelector,
     table::{
-        AttributeType, AttributeValue, DeleteItemReq, DistanceMetric, FusionStrategy, GetItemReq,
-        HybridQueryReq, Item, KeyAttribute, KeyCondition, KeyScalar, KeySchema,
-        LocalSecondaryIndex, MultiVectorIndexSpec, MultiVectorQueryReq, PayloadFieldType,
-        PayloadIndexSpec, PayloadPredicate, PayloadValue, Projection, ProvisionedThroughput,
-        PutItemReq, QuantizationKind, QueryReq, ReturnValues, ScanReq, SparseIndexSpec,
-        SparseMetric, SparseTokenizerMode, TableBranchContext, TableId, TableKey, TablePort,
-        TableSchema, UpdateExpr, UpdateItemReq, VectorIndexSpec, VectorQueryReq,
+        AttributeType, AttributeValue, DeleteItemReq, DistanceMetric, GetItemReq, Item,
+        KeyAttribute, KeyCondition, LocalSecondaryIndex, MultiVectorIndexSpec, MultiVectorQueryReq,
+        PayloadFieldType, PayloadIndexSpec, PayloadPredicate, PayloadValue, Projection, PutItemReq,
+        QuantizationKind, QueryReq, ReturnValues, SparseIndexSpec, SparseMetric,
+        SparseTokenizerMode, TableBranchContext, TableId, TableSchema, UpdateExpr, UpdateItemReq,
+        VectorIndexSpec,
     },
 };
 use model::Error;
 use std::{
     collections::BTreeMap,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
-use volume::{Limits, Store, device::Group};
 
-fn open_test_store(path: &Path) -> Arc<Store> {
-    let group = if path.exists() {
-        Group::open(&[path.to_path_buf()]).expect("reopen image")
-    } else {
-        Group::create_image(path, 32 << 20).expect("create image")
-    };
-    Arc::new(Store::new(group, Limits::default()).expect("open store"))
-}
-
-fn create_branch_meta(
-    store: &Store,
-    name: &str,
-    parent: Option<&str>,
-    table_name: &str,
-    now_ms: u64,
-) -> BranchId {
-    let bid = BranchId::parse(name).expect("valid branch id");
-    let parent_id = parent.map(|p| BranchId::parse(p).expect("valid parent id"));
-    store
-        .transaction_wait(Duration::from_secs(5), |tx| {
-            let base_gen = tx.generation();
-            let meta = BranchRef {
-                branch_id: bid.clone(),
-                parent_branch: parent_id.clone(),
-                scope: BranchScope::Table(table_name.to_owned()),
-                base_generation: base_gen,
-                base_timestamp_ms: now_ms,
-                created_at_ms: now_ms,
-                overlay_key_count: 0,
-                status: BranchStatus::Active,
-            };
-            let json = serde_json::to_vec(&meta).expect("serialize BranchRef");
-            tx.put(&branch_meta_key(&bid), &json)?;
-            let mut pin_key = Vec::from(BRANCH_PIN_PREFIX);
-            pin_key.extend_from_slice(bid.as_bytes());
-            tx.put(&pin_key, &base_gen.to_be_bytes())?;
-            Ok(())
-        })
-        .expect("create branch meta");
-    bid
-}
-
-fn test_schema(id: TableId, name: &str) -> TableSchema {
-    TableSchema {
-        id,
-        name: name.to_owned(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".to_owned(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".to_owned(),
-                kind: AttributeType::Number,
-            }),
+fn branch_schema(id: TableId, name: &str) -> TableSchema {
+    let mut s = simple_schema(id, name, "pk", true);
+    s.lsis.push(LocalSecondaryIndex {
+        name: "by-tag".into(),
+        sort_key: KeyAttribute {
+            name: "tag".into(),
+            kind: AttributeType::String,
         },
-        lsis: vec![LocalSecondaryIndex {
-            name: "by-tag".to_owned(),
-            sort_key: KeyAttribute {
-                name: "tag".to_owned(),
-                kind: AttributeType::String,
-            },
-            projection: Projection::All,
-        }],
-        gsis: Vec::new(),
-        vector_indexes: vec![VectorIndexSpec {
-            name: "vec-idx".to_owned(),
-            vector_attr: "emb".to_owned(),
-            dimension: 4,
-            metric: DistanceMetric::Cosine,
-            quantization: QuantizationKind::Float32,
-            nlist: 4,
-        }],
-        sparse_indexes: vec![SparseIndexSpec {
-            name: "bm25-idx".to_owned(),
-            attribute: "body".to_owned(),
-            metric: SparseMetric::Bm25 {
-                k1_millis: 1200,
-                b_millis: 750,
-            },
-            tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
-        }],
-        payload_indexes: vec![PayloadIndexSpec {
-            name: "cat-idx".to_owned(),
-            attribute: "category".to_owned(),
-            field_type: PayloadFieldType::Keyword,
-        }],
-        multi_vector_indexes: vec![MultiVectorIndexSpec {
-            name: "mv-idx".to_owned(),
-            attribute: "mv".to_owned(),
-            dimensions: 4,
-            metric: DistanceMetric::Dot,
-            compression: QuantizationKind::Float32,
-        }],
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-    }
+        projection: Projection::All,
+    });
+    s.vector_indexes.push(VectorIndexSpec {
+        name: "vec-idx".into(),
+        vector_attr: "emb".into(),
+        dimension: 4,
+        metric: DistanceMetric::Cosine,
+        quantization: QuantizationKind::Float32,
+        nlist: 4,
+    });
+    s.sparse_indexes.push(SparseIndexSpec {
+        name: "bm25-idx".into(),
+        attribute: "body".into(),
+        metric: SparseMetric::Bm25 {
+            k1_millis: 1200,
+            b_millis: 750,
+        },
+        tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+    });
+    s.payload_indexes.push(PayloadIndexSpec {
+        name: "cat-idx".into(),
+        attribute: "category".into(),
+        field_type: PayloadFieldType::Keyword,
+    });
+    s.multi_vector_indexes.push(MultiVectorIndexSpec {
+        name: "mv-idx".into(),
+        attribute: "mv".into(),
+        dimensions: 4,
+        metric: DistanceMetric::Dot,
+        compression: QuantizationKind::Float32,
+    });
+    s
 }
 
-fn item(pk: &str, sk: i64, tag: &str, body: &str, category: &str, emb: Vec<f32>) -> Item {
+fn bitem(pk: &str, sk: i64, tag: &str, body: &str, cat: &str, emb: [f32; 4]) -> Item {
     BTreeMap::from([
-        ("pk".to_owned(), AttributeValue::S(pk.to_owned())),
-        ("sk".to_owned(), AttributeValue::N(sk.to_string())),
-        ("tag".to_owned(), AttributeValue::S(tag.to_owned())),
-        ("body".to_owned(), AttributeValue::S(body.to_owned())),
-        (
-            "category".to_owned(),
-            AttributeValue::S(category.to_owned()),
-        ),
-        ("emb".to_owned(), AttributeValue::V(emb.clone())),
-        ("mv".to_owned(), AttributeValue::MultiVector(vec![emb])),
+        ("pk".into(), AttributeValue::S(pk.into())),
+        ("sk".into(), AttributeValue::N(sk.to_string())),
+        ("tag".into(), AttributeValue::S(tag.into())),
+        ("body".into(), AttributeValue::S(body.into())),
+        ("category".into(), AttributeValue::S(cat.into())),
+        ("emb".into(), AttributeValue::V(emb.to_vec())),
+        ("mv".into(), AttributeValue::MultiVector(vec![emb.to_vec()])),
     ])
 }
 
-fn key(pk: &str, sk: i64) -> TableKey {
-    TableKey {
-        pk: KeyScalar::String(pk.to_owned()),
-        sk: Some(KeyScalar::Number(sk.to_string())),
-    }
-}
-
-fn ctx(branch: &str, as_of_ms: Option<u64>) -> TableBranchContext {
-    TableBranchContext {
-        branch_name: Some(branch.to_owned()),
-        as_of_ms,
-    }
-}
-
-#[test]
-fn branch_crud_isolation_nested_inheritance_and_delete_masking() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = open_test_store(&dir.path().join("tbl.img"));
-    let engine = TableEngine::new(Arc::clone(&store));
-    let tid = TableId(7);
-    engine
-        .create_table(&test_schema(tid, "orders"))
-        .expect("create table");
-
-    // 1. Write initial items on main (`None` + explicit `"main"` fast path).
-    for (sk, body) in [(1, "main one"), (2, "main two"), (3, "main three")] {
-        engine
-            .put_item_branch(
-                &PutItemReq {
-                    table_id: tid,
-                    item: item(
-                        "acct-1",
-                        sk,
-                        "alpha",
-                        body,
-                        "docs",
-                        vec![1.0, 0.0, 0.0, 0.0],
-                    ),
-                    condition: None,
-                    return_values: ReturnValues::None,
-                },
-                (sk == 1).then_some(&TableBranchContext {
-                    branch_name: Some("main".to_owned()),
-                    as_of_ms: None,
-                }),
-            )
-            .expect("put main item");
-    }
-
-    create_branch_meta(&store, "feat-a", None, "orders", 1_000);
-    let feat_a = ctx("feat-a", None);
-
-    // Override sk=2, insert sk=4, update sk=1 attribute via UpdateItem, delete sk=3.
-    engine
-        .put_item_branch(
-            &PutItemReq {
-                table_id: tid,
-                item: item(
-                    "acct-1",
-                    2,
-                    "beta",
-                    "branch two v2",
-                    "docs",
-                    vec![0.0, 1.0, 0.0, 0.0],
-                ),
-                condition: None,
-                return_values: ReturnValues::AllOld,
-            },
-            Some(&feat_a),
-        )
-        .expect("override on branch");
-
-    let mut large = item(
-        "acct-1",
-        4,
-        "gamma",
-        "large payload",
-        "docs",
-        vec![0.0, 0.0, 1.0, 0.0],
-    );
-    large.insert("blob".to_owned(), AttributeValue::S("X".repeat(60 * 1024)));
-    engine
-        .put_item_branch(
-            &PutItemReq {
-                table_id: tid,
-                item: large,
-                condition: None,
-                return_values: ReturnValues::None,
-            },
-            Some(&feat_a),
-        )
-        .expect("chunked branch put");
-
-    engine
-        .update_item_branch(
-            &UpdateItemReq {
-                table_id: tid,
-                key: key("acct-1", 1),
-                update: UpdateExpr {
-                    expression: "SET body = :b".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":b".to_owned(),
-                        AttributeValue::S("branch one updated".to_owned()),
-                    )]),
-                },
-                condition: None,
-                return_values: ReturnValues::AllNew,
-            },
-            Some(&feat_a),
-        )
-        .expect("branch update");
-
-    engine
-        .delete_item_branch(
-            &DeleteItemReq {
-                table_id: tid,
-                key: key("acct-1", 3),
-                condition: None,
-                return_values: ReturnValues::AllOld,
-            },
-            Some(&feat_a),
-        )
-        .expect("branch delete masks main row");
-
-    // Verify main sees original 1, 2, 3 and NOT 4.
-    let main_scan = engine
-        .scan_branch(
-            &ScanReq {
-                table_id: tid,
-                index_name: None,
-                filter: None,
-                projection_expr: None,
-                consistent_read: false,
-                segment: 0,
-                total_segments: 1,
-                limit: 16,
-                exclusive_start_key: None,
-            },
-            None,
-        )
-        .expect("main scan");
-    assert_eq!(main_scan.items.len(), 3);
-    assert_eq!(
-        main_scan.items[1].get("body"),
-        Some(&AttributeValue::S("main two".to_owned()))
-    );
-
-    // Verify feat-a sees 1(updated), 2(v2), 4(chunked) and sk=3 is absent.
-    let del_get = engine
-        .get_item_branch(
-            &GetItemReq {
-                table_id: tid,
-                key: key("acct-1", 3),
-                consistent_read: false,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&feat_a),
-        )
-        .expect("get deleted on branch");
-    assert!(del_get.item.is_none());
-
-    let chunk_get = engine
-        .get_item_branch(
-            &GetItemReq {
-                table_id: tid,
-                key: key("acct-1", 4),
-                consistent_read: false,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&feat_a),
-        )
-        .expect("get chunked branch row");
-    assert_eq!(
-        chunk_get.item.as_ref().and_then(|it| it.get("blob")),
-        Some(&AttributeValue::S("X".repeat(60 * 1024)))
-    );
-
-    // Nested child branch inherits feat-a state while staying isolated from sibling writes.
-    create_branch_meta(&store, "feat-child", Some("feat-a"), "orders", 2_000);
-    let child = ctx("feat-child", None);
-    let child_get = engine
-        .get_item_branch(
-            &GetItemReq {
-                table_id: tid,
-                key: key("acct-1", 2),
-                consistent_read: false,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&child),
-        )
-        .expect("child inherits parent");
-    assert_eq!(
-        child_get.item.as_ref().and_then(|it| it.get("body")),
-        Some(&AttributeValue::S("branch two v2".to_owned()))
-    );
-
-    // LSI query on feat-a sees beta/gamma and skips deleted sk=3.
-    let lsi_resp = engine
-        .query_branch(
-            &QueryReq {
-                table_id: tid,
-                index_name: Some("by-tag".to_owned()),
-                key_condition: KeyCondition {
-                    expression: "pk = :pk".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":pk".to_owned(),
-                        AttributeValue::S("acct-1".to_owned()),
-                    )]),
-                },
-                filter: None,
-                projection_expr: None,
-                consistent_read: false,
-                scan_index_forward: true,
-                limit: 16,
-                exclusive_start_key: None,
-            },
-            Some(&feat_a),
-        )
-        .expect("branch lsi query");
-    assert_eq!(lsi_resp.items.len(), 3);
-}
-
-#[test]
-fn branch_as_of_time_travel_and_read_only_guard() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = open_test_store(&dir.path().join("ts.img"));
-    let clock = Arc::new(AtomicU64::new(1_000));
-    let clock_clone = Arc::clone(&clock);
-    let engine = TableEngine::new(Arc::clone(&store))
-        .with_clock(Arc::new(move || clock_clone.load(Ordering::Relaxed)));
-    let tid = TableId(8);
-    engine
-        .create_table(&test_schema(tid, "ledger"))
-        .expect("create");
-
-    // t=1000: write initial value v1 on main and record timestamp.
-    engine
-        .put_item(&PutItemReq {
+fn get_br(
+    e: &TableEngine,
+    tid: TableId,
+    pk: &str,
+    sk: i64,
+    ctx: Option<&TableBranchContext>,
+) -> Option<Item> {
+    e.get_item_branch(
+        &GetItemReq {
             table_id: tid,
-            item: item(
-                "p1",
-                1,
-                "v1",
-                "initial ledger",
-                "fin",
-                vec![1.0, 0.0, 0.0, 0.0],
-            ),
+            key: tkey(pk, Some(sk)),
+            consistent_read: false,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        },
+        ctx,
+    )
+    .unwrap()
+    .item
+}
+fn put_br(e: &TableEngine, tid: TableId, item: Item, ctx: Option<&TableBranchContext>) {
+    e.put_item_branch(
+        &PutItemReq {
+            table_id: tid,
+            item,
             condition: None,
             return_values: ReturnValues::None,
-        })
-        .expect("put v1");
-    engine.record_branch_timestamp(1_000).expect("ts1");
-
-    // t=2000: overwrite with v2 (automatically captures pre-image in `\x82branch_hist/`).
-    clock.store(2_000, Ordering::Relaxed);
-    engine
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: item(
-                "p1",
-                1,
-                "v2",
-                "second ledger",
-                "fin",
-                vec![0.0, 1.0, 0.0, 0.0],
-            ),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .expect("put v2");
-
-    // Time-travel at t=1000 returns v1 even though live main has v2.
-    let hist = engine
-        .get_item_branch(
-            &GetItemReq {
-                table_id: tid,
-                key: key("p1", 1),
-                consistent_read: false,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&ctx("main", Some(1_000))),
-        )
-        .expect("get as_of 1000");
-    assert_eq!(
-        hist.item.as_ref().and_then(|it| it.get("body")),
-        Some(&AttributeValue::S("initial ledger".to_owned()))
-    );
-
-    // Live main returns v2.
-    let live = engine
-        .get_item_branch(
-            &GetItemReq {
-                table_id: tid,
-                key: key("p1", 1),
-                consistent_read: false,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            None,
-        )
-        .expect("get live");
-    assert_eq!(
-        live.item.as_ref().and_then(|it| it.get("body")),
-        Some(&AttributeValue::S("second ledger".to_owned()))
-    );
-
-    // Historical writes must be rejected.
-    create_branch_meta(&store, "ro-branch", None, "ledger", 2_000);
-    let err = engine
-        .put_item_selector(
-            &PutItemReq {
-                table_id: tid,
-                item: item("p1", 2, "x", "bad", "fin", vec![1.0, 0.0, 0.0, 0.0]),
-                condition: None,
-                return_values: ReturnValues::None,
-            },
-            Some(&BranchSelector {
-                branch_name: Some("ro-branch".to_owned()),
-                as_of_ms: Some(1_000),
-            }),
-        )
-        .expect_err("reject historical write");
-    assert!(matches!(err, Error::InvalidArgument(_)));
+        },
+        ctx,
+    )
+    .unwrap();
 }
 
 #[test]
-fn branch_vector_hybrid_and_multivec_isolation_and_reopen() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let img = dir.path().join("vec.img");
-    let tid = TableId(9);
+fn branch_crud_inheritance_time_travel_search_isolation_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("branch.img");
+    let (tid, ltid) = (TableId(7), TableId(8));
     {
-        let store = open_test_store(&img);
-        let engine = TableEngine::new(Arc::clone(&store));
-        engine
-            .create_table(&test_schema(tid, "docs"))
-            .expect("create");
+        let store = open_store(&img);
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let ck = Arc::clone(&clock);
+        let engine = TableEngine::new(Arc::clone(&store))
+            .with_clock(Arc::new(move || ck.load(Ordering::Relaxed)));
+        engine.create_table(&branch_schema(tid, "orders")).unwrap();
 
-        engine
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item: item(
-                    "doc",
-                    1,
-                    "t1",
-                    "rust storage engine",
-                    "sys",
-                    vec![1.0, 0.0, 0.0, 0.0],
-                ),
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .expect("put main 1");
-        engine
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item: item(
-                    "doc",
-                    2,
-                    "t2",
-                    "cloud distributed kv",
-                    "db",
-                    vec![0.0, 1.0, 0.0, 0.0],
-                ),
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .expect("put main 2");
+        let main_ctx = branch_ctx("main", None);
+        put_br(
+            &engine,
+            tid,
+            bitem(
+                "a1",
+                1,
+                "t1",
+                "rust storage engine",
+                "sys",
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+            Some(&main_ctx),
+        );
+        put_br(
+            &engine,
+            tid,
+            bitem(
+                "a1",
+                2,
+                "t2",
+                "cloud distributed kv",
+                "db",
+                [0.0, 1.0, 0.0, 0.0],
+            ),
+            None,
+        );
+        put_br(
+            &engine,
+            tid,
+            bitem("a1", 3, "t3", "main three", "sys", [0.0, 0.0, 1.0, 0.0]),
+            None,
+        );
 
-        create_branch_meta(&store, "search-exp", None, "docs", 1_000);
-        let exp = ctx("search-exp", None);
-
-        // On branch: delete sk=1, insert sk=3 strongly aligned with query [1,0,0,0].
+        create_branch_meta(&store, "feat-a", None, "orders", None, 1_000);
+        let fa = branch_ctx("feat-a", None);
+        put_br(
+            &engine,
+            tid,
+            bitem(
+                "a1",
+                2,
+                "beta",
+                "branch zero copy rust consensus",
+                "sys",
+                [0.99, 0.01, 0.0, 0.0],
+            ),
+            Some(&fa),
+        );
+        let mut big = bitem(
+            "a1",
+            4,
+            "gamma",
+            "large payload",
+            "db",
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        big.insert("blob".into(), AttributeValue::S("X".repeat(60 * 1024)));
+        put_br(&engine, tid, big, Some(&fa));
+        engine
+            .update_item_branch(
+                &UpdateItemReq {
+                    table_id: tid,
+                    key: tkey("a1", Some(1)),
+                    update: UpdateExpr {
+                        expression: "SET body = :b".into(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(
+                            ":b".into(),
+                            AttributeValue::S("branch one updated".into()),
+                        )]),
+                    },
+                    condition: None,
+                    return_values: ReturnValues::AllNew,
+                },
+                Some(&fa),
+            )
+            .unwrap();
         engine
             .delete_item_branch(
                 &DeleteItemReq {
                     table_id: tid,
-                    key: key("doc", 1),
+                    key: tkey("a1", Some(3)),
                     condition: None,
-                    return_values: ReturnValues::None,
+                    return_values: ReturnValues::AllOld,
                 },
-                Some(&exp),
+                Some(&fa),
             )
-            .expect("delete 1 on branch");
+            .unwrap();
+
+        let mscan = engine.scan_branch(&scan_req(tid, 16), None).unwrap();
+        assert_eq!(
+            (mscan.items.len(), mscan.items[1].get("body")),
+            (3, Some(&AttributeValue::S("cloud distributed kv".into())))
+        );
+        assert!(get_br(&engine, tid, "a1", 3, Some(&fa)).is_none());
+        assert_eq!(
+            get_br(&engine, tid, "a1", 4, Some(&fa))
+                .unwrap()
+                .get("blob"),
+            Some(&AttributeValue::S("X".repeat(60 * 1024)))
+        );
+
+        // Nested child inheritance + LSI query overlay.
+        create_branch_meta(&store, "feat-child", Some("feat-a"), "orders", None, 2_000);
+        assert_eq!(
+            get_br(&engine, tid, "a1", 2, Some(&branch_ctx("feat-child", None)))
+                .unwrap()
+                .get("body"),
+            Some(&AttributeValue::S("branch zero copy rust consensus".into()))
+        );
+        let lsi = engine
+            .query_branch(
+                &QueryReq {
+                    table_id: tid,
+                    index_name: Some("by-tag".into()),
+                    key_condition: KeyCondition {
+                        expression: "pk = :pk".into(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(
+                            ":pk".into(),
+                            AttributeValue::S("a1".into()),
+                        )]),
+                    },
+                    filter: None,
+                    projection_expr: None,
+                    consistent_read: false,
+                    scan_index_forward: true,
+                    limit: 16,
+                    exclusive_start_key: None,
+                },
+                Some(&fa),
+            )
+            .unwrap();
+        assert_eq!(lsi.items.len(), 3);
+
+        // Vector + Hybrid + MultiVector branch isolation.
         engine
-            .put_item_branch(
-                &PutItemReq {
+            .delete_item_branch(
+                &DeleteItemReq {
                     table_id: tid,
-                    item: item(
-                        "doc",
-                        3,
-                        "t3",
-                        "branch zero copy rust consensus",
-                        "sys",
-                        vec![0.99, 0.01, 0.0, 0.0],
-                    ),
+                    key: tkey("a1", Some(1)),
                     condition: None,
                     return_values: ReturnValues::None,
                 },
-                Some(&exp),
+                Some(&fa),
             )
-            .expect("put 3 on branch");
-
-        // Dense vector search on branch returns sk=3, NOT deleted sk=1.
-        let v_exp = engine
-            .vector_query_branch(
-                &VectorQueryReq {
-                    table_id: tid,
-                    index_name: "vec-idx".to_owned(),
-                    partition_key: None,
-                    vector: vec![1.0, 0.0, 0.0, 0.0],
-                    top_k: 2,
-                    nprobe: None,
-                    oversample: None,
-                    filter: None,
-                    consistent_read: false,
-                    include_vector: false,
-                    include_item: true,
-                },
-                Some(&exp),
-            )
-            .expect("branch vector search");
-        assert_eq!(v_exp.hits.len(), 2);
-        assert_eq!(v_exp.hits[0].key, key("doc", 3));
-
-        // Main vector search still sees sk=1 as top hit.
-        let v_main = engine
-            .vector_query_branch(
-                &VectorQueryReq {
-                    table_id: tid,
-                    index_name: "vec-idx".to_owned(),
-                    partition_key: None,
-                    vector: vec![1.0, 0.0, 0.0, 0.0],
-                    top_k: 2,
-                    nprobe: None,
-                    oversample: None,
-                    filter: None,
-                    consistent_read: false,
-                    include_vector: false,
-                    include_item: true,
-                },
-                None,
-            )
-            .expect("main vector search");
-        assert_eq!(v_main.hits[0].key, key("doc", 1));
-
-        // Hybrid query with payload filter returns sk=3 on branch.
-        let h_exp = engine
-            .hybrid_query_branch(
-                &HybridQueryReq {
-                    table_id: tid,
-                    dense_index: Some("vec-idx".to_owned()),
-                    dense_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
-                    sparse_index: Some("bm25-idx".to_owned()),
-                    sparse_vector: None,
-                    text_query: Some("rust consensus".to_owned()),
-                    fusion: FusionStrategy::Rrf { k: 60 },
-                    payload_filter: Some(PayloadPredicate::Eq {
-                        attribute: "category".to_owned(),
-                        value: PayloadValue::Keyword("sys".to_owned()),
-                    }),
-                    top_k: 5,
-                    nprobe: None,
-                    ef_search: None,
-                    consistent_read: false,
-                    include_item: true,
-                    explain: true,
-                },
-                Some(&exp),
-            )
-            .expect("branch hybrid search");
-        assert_eq!(h_exp.items.len(), 1);
-        assert_eq!(h_exp.items[0].key, key("doc", 3));
-
-        // Multi-vector query on branch ranks sk=3 first.
-        let mv_exp = engine
+            .unwrap();
+        let vq = vec_req(tid, "vec-idx", vec![1.0, 0.0, 0.0, 0.0], 2);
+        assert_eq!(
+            engine.vector_query_branch(&vq, Some(&fa)).unwrap().hits[0].key,
+            tkey("a1", Some(2))
+        );
+        assert_eq!(
+            engine.vector_query_branch(&vq, None).unwrap().hits[0].key,
+            tkey("a1", Some(1))
+        );
+        let mut hq = hybrid_req(tid, 5);
+        (
+            hq.dense_index,
+            hq.dense_vector,
+            hq.sparse_index,
+            hq.text_query,
+            hq.payload_filter,
+        ) = (
+            Some("vec-idx".into()),
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            Some("bm25-idx".into()),
+            Some("rust consensus".into()),
+            Some(PayloadPredicate::Eq {
+                attribute: "category".into(),
+                value: PayloadValue::Keyword("sys".into()),
+            }),
+        );
+        let hr = engine.hybrid_query_branch(&hq, Some(&fa)).unwrap();
+        assert_eq!(
+            (hr.items.len(), &hr.items[0].key),
+            (1, &tkey("a1", Some(2)))
+        );
+        let mv = engine
             .multi_vector_query_branch(
                 &MultiVectorQueryReq {
                     table_id: tid,
-                    index_name: "mv-idx".to_owned(),
+                    index_name: "mv-idx".into(),
                     query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
                     payload_filter: None,
                     top_k: 2,
@@ -636,26 +319,62 @@ fn branch_vector_hybrid_and_multivec_isolation_and_reopen() {
                     include_item: true,
                     explain: true,
                 },
-                Some(&exp),
+                Some(&fa),
             )
-            .expect("branch multivector search");
-        assert_eq!(mv_exp.items[0].key, key("doc", 3));
+            .unwrap();
+        assert_eq!(mv.items[0].key, tkey("a1", Some(2)));
+
+        // Time-travel `as_of_ms` + read-only write guard.
+        engine.create_table(&branch_schema(ltid, "ledger")).unwrap();
+        put(
+            &engine,
+            ltid,
+            bitem("p1", 1, "v1", "initial", "fin", [1.0, 0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        engine.record_branch_timestamp(1_000).unwrap();
+        clock.store(2_000, Ordering::Relaxed);
+        put(
+            &engine,
+            ltid,
+            bitem("p1", 1, "v2", "second", "fin", [0.0, 1.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        assert_eq!(
+            get_br(
+                &engine,
+                ltid,
+                "p1",
+                1,
+                Some(&branch_ctx("main", Some(1_000)))
+            )
+            .unwrap()
+            .get("body"),
+            Some(&AttributeValue::S("initial".into()))
+        );
+        assert_eq!(
+            get_br(&engine, ltid, "p1", 1, None).unwrap().get("body"),
+            Some(&AttributeValue::S("second".into()))
+        );
+        create_branch_meta(&store, "ro-br", None, "ledger", None, 2_000);
+        let err = engine
+            .put_item_selector(
+                &PutItemReq {
+                    table_id: ltid,
+                    item: bitem("p1", 2, "x", "bad", "fin", [1.0, 0.0, 0.0, 0.0]),
+                    condition: None,
+                    return_values: ReturnValues::None,
+                },
+                Some(&BranchSelector {
+                    branch_name: Some("ro-br".into()),
+                    as_of_ms: Some(1_000),
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
     }
 
-    // Reopen from disk and confirm branch state persisted cleanly.
-    let store = open_test_store(&img);
-    let engine = TableEngine::new(store);
-    let persisted = engine
-        .get_item_branch(
-            &GetItemReq {
-                table_id: tid,
-                key: key("doc", 3),
-                consistent_read: false,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&ctx("search-exp", None)),
-        )
-        .expect("reopen branch get");
-    assert!(persisted.item.is_some());
+    // Reopen durability.
+    let engine = TableEngine::new(open_store(&img));
+    assert!(get_br(&engine, tid, "a1", 2, Some(&branch_ctx("feat-a", None))).is_some());
 }

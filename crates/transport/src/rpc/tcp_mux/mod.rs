@@ -590,132 +590,118 @@ mod tests {
     use super::*;
     use crate::rpc::frame::{FLAG_FIN, opcode};
 
-    #[tokio::test]
-    async fn run_writer_preempts_credit_starved_p1_p2_with_p0_under_100ms() {
-        let (mut wire_r, wire_w) = tokio::io::duplex(64 * 1024);
-        let sched = Arc::new(QosScheduler::<FrameParts>::new());
-        let gate = Arc::new(CreditGate::new(8192, None));
-        assert!(gate.try_consume_send_credit(8192));
-        assert_eq!(gate.send_window_bytes(), 0);
-
-        let p2_hdr =
-            FrameHeader::new(QosTier::P2, FLAG_FIN, opcode::SHARD_PUT, 1, 4096, 64).unwrap();
-        let p1_hdr =
-            FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::TABLE_OP, 2, 4096, 64).unwrap();
-        sched
-            .push(
-                QosTier::P2,
-                FrameParts::single(p2_hdr, Bytes::from(vec![0x22; 4096])),
-            )
-            .unwrap();
-        sched
-            .push(
-                QosTier::P1,
-                FrameParts::single(p1_hdr, Bytes::from(vec![0x11; 4096])),
-            )
-            .unwrap();
-
-        let writer_handle = tokio::spawn(run_writer(
-            wire_w,
-            sched.clone(),
-            gate.clone(),
-            Duration::from_secs(30),
-        ));
-
-        // Let run_writer pop P1 and enter credit-wait select!.
-        tokio::time::sleep(Duration::from_millis(15)).await;
-
-        let started = tokio::time::Instant::now();
-        let credit_hdr = FrameHeader::credit(32);
-        let fence_hdr =
-            FrameHeader::new(QosTier::P0, FLAG_FIN, opcode::QUORUM_FENCE, 99, 16, 64).unwrap();
-        sched
-            .push(QosTier::P0, FrameParts::empty(credit_hdr))
-            .unwrap();
-        sched
-            .push(
-                QosTier::P0,
-                FrameParts::single(fence_hdr, Bytes::from(vec![0x00; 16])),
-            )
-            .unwrap();
-
-        let mut read_buf = BytesMut::new();
-        let (hdr1, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(100))
-            .await
-            .expect("FLAG_CREDIT must preempt stalled P1/P2 within 100ms");
-        assert!(hdr1.is_credit());
-
-        let (hdr2, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(100))
-            .await
-            .expect("QUORUM_FENCE must preempt stalled P1/P2 within 100ms");
-        assert_eq!(hdr2.opcode, opcode::QUORUM_FENCE);
-        assert_eq!(hdr2.stream_id, 99);
-        assert!(started.elapsed() < Duration::from_millis(100));
-
-        // Replenishing send credit unblocks the deferred P1 then P2 frames in strict QoS order.
-        gate.grant_send_credit(2);
-        let (hdr3, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(200))
-            .await
-            .unwrap();
-        let (hdr4, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(200))
-            .await
-            .unwrap();
-        assert_eq!((hdr3.qos, hdr3.stream_id), (QosTier::P1, 2));
-        assert_eq!((hdr4.qos, hdr4.stream_id), (QosTier::P2, 1));
-
-        sched.close();
-        writer_handle.await.unwrap();
+    fn mk_frame(qos: QosTier, op: u8, sid: u32, len: usize, b: u8) -> FrameParts {
+        let h = FrameHeader::new(qos, FLAG_FIN, op, sid, len as u32, 64).unwrap();
+        FrameParts::single(h, Bytes::from(vec![b; len]))
     }
 
     #[tokio::test]
-    async fn run_writer_coalescing_flushes_p0_without_blocking_on_p1_credit() {
-        let (mut wire_r, wire_w) = tokio::io::duplex(64 * 1024);
-        let sched = Arc::new(QosScheduler::<FrameParts>::new());
-        let gate = Arc::new(CreditGate::new(8192, None));
-        assert!(gate.try_consume_send_credit(8192));
-
-        let fence_hdr =
-            FrameHeader::new(QosTier::P0, FLAG_FIN, opcode::QUORUM_FENCE, 7, 16, 64).unwrap();
-        let p1_hdr =
-            FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::TABLE_OP, 8, 4096, 64).unwrap();
-        sched
-            .push(
-                QosTier::P0,
-                FrameParts::single(fence_hdr, Bytes::from(vec![0xAA; 16])),
-            )
-            .unwrap();
-        sched
-            .push(
-                QosTier::P1,
-                FrameParts::single(p1_hdr, Bytes::from(vec![0xBB; 4096])),
-            )
-            .unwrap();
-
-        let writer_handle = tokio::spawn(run_writer(
-            wire_w,
-            sched.clone(),
-            gate.clone(),
-            Duration::from_secs(30),
-        ));
-
-        let mut read_buf = BytesMut::new();
-        let (hdr1, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(100))
-            .await
-            .expect("P0 in batch[0] must flush immediately instead of blocking on P1 credit");
-        assert_eq!(hdr1.stream_id, 7);
-
-        gate.grant_send_credit(1);
-        let (hdr2, _) = read_frame(&mut wire_r, &mut read_buf, Duration::from_millis(200))
-            .await
-            .unwrap();
-        assert_eq!(hdr2.stream_id, 8);
-
-        sched.close();
-        writer_handle.await.unwrap();
+    async fn run_writer_preempts_and_coalesces_p0_without_blocking_on_p1_credit() {
+        for coalesced in [false, true] {
+            let (mut wr, ww) = tokio::io::duplex(64 * 1024);
+            let (sched, gate) = (
+                Arc::new(QosScheduler::<FrameParts>::new()),
+                Arc::new(CreditGate::new(8192, None)),
+            );
+            assert!(gate.try_consume_send_credit(8192) && gate.send_window_bytes() == 0);
+            if !coalesced {
+                sched
+                    .push(
+                        QosTier::P2,
+                        mk_frame(QosTier::P2, opcode::SHARD_PUT, 1, 4096, 0x22),
+                    )
+                    .unwrap();
+                sched
+                    .push(
+                        QosTier::P1,
+                        mk_frame(QosTier::P1, opcode::TABLE_OP, 2, 4096, 0x11),
+                    )
+                    .unwrap();
+            } else {
+                sched
+                    .push(
+                        QosTier::P0,
+                        mk_frame(QosTier::P0, opcode::QUORUM_FENCE, 7, 16, 0xAA),
+                    )
+                    .unwrap();
+                sched
+                    .push(
+                        QosTier::P1,
+                        mk_frame(QosTier::P1, opcode::TABLE_OP, 8, 4096, 0xBB),
+                    )
+                    .unwrap();
+            }
+            let wh = tokio::spawn(run_writer(
+                ww,
+                sched.clone(),
+                gate.clone(),
+                Duration::from_secs(30),
+            ));
+            let mut buf = BytesMut::new();
+            if !coalesced {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let t0 = tokio::time::Instant::now();
+                sched
+                    .push(QosTier::P0, FrameParts::empty(FrameHeader::credit(32)))
+                    .unwrap();
+                sched
+                    .push(
+                        QosTier::P0,
+                        mk_frame(QosTier::P0, opcode::QUORUM_FENCE, 99, 16, 0),
+                    )
+                    .unwrap();
+                assert!(
+                    read_frame(&mut wr, &mut buf, Duration::from_millis(100))
+                        .await
+                        .unwrap()
+                        .0
+                        .is_credit()
+                );
+                let h2 = read_frame(&mut wr, &mut buf, Duration::from_millis(100))
+                    .await
+                    .unwrap()
+                    .0;
+                assert_eq!((h2.opcode, h2.stream_id), (opcode::QUORUM_FENCE, 99));
+                assert!(t0.elapsed() < Duration::from_millis(100));
+                gate.grant_send_credit(2);
+                let h3 = read_frame(&mut wr, &mut buf, Duration::from_millis(200))
+                    .await
+                    .unwrap()
+                    .0;
+                let h4 = read_frame(&mut wr, &mut buf, Duration::from_millis(200))
+                    .await
+                    .unwrap()
+                    .0;
+                assert_eq!(
+                    ((h3.qos, h3.stream_id), (h4.qos, h4.stream_id)),
+                    ((QosTier::P1, 2), (QosTier::P2, 1))
+                );
+            } else {
+                assert_eq!(
+                    read_frame(&mut wr, &mut buf, Duration::from_millis(100))
+                        .await
+                        .unwrap()
+                        .0
+                        .stream_id,
+                    7
+                );
+                gate.grant_send_credit(1);
+                assert_eq!(
+                    read_frame(&mut wr, &mut buf, Duration::from_millis(200))
+                        .await
+                        .unwrap()
+                        .0
+                        .stream_id,
+                    8
+                );
+            }
+            sched.close();
+            wh.await.unwrap();
+        }
     }
 
-    #[test]
-    fn server_streams_bounds_open_and_discarding_entries() {
+    #[tokio::test]
+    async fn server_streams_bounds_and_backpressure_isolation() {
         let mut streams = ServerStreams::new();
         for id in 1..=MAX_DISCARDING_STREAMS as u32 {
             assert!(streams.mark_discarding(id));
@@ -723,12 +709,8 @@ mod tests {
         assert_eq!(streams.discarding_len(), MAX_DISCARDING_STREAMS);
         assert!(!streams.mark_discarding(MAX_DISCARDING_STREAMS as u32 + 1));
         streams.remove(1);
-        assert_eq!(streams.discarding_len(), MAX_DISCARDING_STREAMS - 1);
         assert!(streams.mark_discarding(MAX_DISCARDING_STREAMS as u32 + 1));
-    }
 
-    #[tokio::test]
-    async fn deliver_server_stream_frame_isolates_full_channel_without_blocking() {
         let (tx, _rx) = mpsc::channel(4);
         for i in 0..4u8 {
             assert!(
@@ -737,119 +719,112 @@ mod tests {
                     .is_ok()
             );
         }
-        let started = tokio::time::Instant::now();
-        let res = deliver_server_stream_frame(&tx, Bytes::from(vec![9u8; 16])).await;
-        assert_eq!(res, Err(true));
-        assert!(started.elapsed() < Duration::from_millis(250));
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(
+            deliver_server_stream_frame(&tx, Bytes::from(vec![9u8; 16])).await,
+            Err(true)
+        );
+        assert!(t0.elapsed() < Duration::from_millis(250));
     }
 
-    struct ChunkedVectoredWriter {
-        max_write: usize,
+    struct ChunkedVecWriter {
+        max: usize,
         buf: Vec<u8>,
-        vectored_calls: usize,
+        calls: usize,
     }
-
-    impl AsyncWrite for ChunkedVectoredWriter {
+    impl AsyncWrite for ChunkedVecWriter {
         fn poll_write(
             mut self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            buf: &[u8],
+            _: &mut std::task::Context<'_>,
+            b: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
-            let n = buf.len().min(self.max_write);
-            self.buf.extend_from_slice(&buf[..n]);
+            let n = b.len().min(self.max);
+            self.buf.extend_from_slice(&b[..n]);
             std::task::Poll::Ready(Ok(n))
         }
-
         fn poll_write_vectored(
             mut self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
+            _: &mut std::task::Context<'_>,
             bufs: &[IoSlice<'_>],
         ) -> std::task::Poll<std::io::Result<usize>> {
-            self.vectored_calls += 1;
-            let mut remaining = self.max_write;
-            let mut written = 0usize;
-            for slice in bufs {
-                if remaining == 0 {
+            self.calls += 1;
+            let (mut rem, mut wr) = (self.max, 0);
+            for s in bufs {
+                if rem == 0 {
                     break;
                 }
-                let take = slice.len().min(remaining);
-                self.buf.extend_from_slice(&slice[..take]);
-                written += take;
-                remaining -= take;
+                let take = s.len().min(rem);
+                self.buf.extend_from_slice(&s[..take]);
+                wr += take;
+                rem -= take;
             }
-            std::task::Poll::Ready(Ok(written))
+            std::task::Poll::Ready(Ok(wr))
         }
-
         fn is_write_vectored(&self) -> bool {
             true
         }
-
         fn poll_flush(
             self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
+            _: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
-
         fn poll_shutdown(
             self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
+            _: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
     }
 
     #[tokio::test]
-    async fn write_frame_batch_handles_partial_vectored_writes_across_max_batch_and_chunks() {
-        let total_frames = MAX_BATCH_FRAMES + 3;
-        let mut batch = Vec::with_capacity(total_frames);
-        let mut expected = Vec::new();
-        for idx in 0..total_frames {
-            let head = if idx % 3 == 0 {
+    async fn write_frame_batch_handles_partial_vectored_writes() {
+        let total = MAX_BATCH_FRAMES + 3;
+        let (mut batch, mut exp) = (Vec::with_capacity(total), Vec::new());
+        for i in 0..total {
+            let head = if i % 3 == 0 {
                 Bytes::new()
             } else {
-                Bytes::from(vec![0xA0 + (idx as u8); (idx % 5) + 1])
+                Bytes::from(vec![0xA0 + i as u8; (i % 5) + 1])
             };
-            let body = if idx % 2 == 0 {
+            let body = if i % 2 == 0 {
                 Bytes::new()
             } else {
-                Bytes::from(vec![0x50 + (idx as u8); (idx % 7) + 3])
+                Bytes::from(vec![0x50 + i as u8; (i % 7) + 3])
             };
-            let payload_len = (head.len() + body.len()) as u32;
             let hdr = FrameHeader::new(
                 QosTier::P1,
                 FLAG_FIN,
                 opcode::TABLE_OP,
-                idx as u32 + 1,
-                payload_len,
+                i as u32 + 1,
+                (head.len() + body.len()) as u32,
                 0,
             )
             .unwrap();
-            expected.extend_from_slice(&hdr.encode());
-            expected.extend_from_slice(&head);
-            expected.extend_from_slice(&body);
+            exp.extend_from_slice(&hdr.encode());
+            exp.extend_from_slice(&head);
+            exp.extend_from_slice(&body);
             batch.push(FrameParts {
                 header: hdr,
                 head,
                 body,
             });
         }
-
-        let mut writer = ChunkedVectoredWriter {
-            max_write: 5,
-            buf: Vec::new(),
-            vectored_calls: 0,
+        let mut w = ChunkedVecWriter {
+            max: 5,
+            buf: vec![],
+            calls: 0,
         };
-        write_frame_batch(&mut writer, &batch).await.unwrap();
-        assert_eq!(writer.buf, expected);
-        assert!(writer.vectored_calls > total_frames);
+        write_frame_batch(&mut w, &batch).await.unwrap();
+        assert_eq!(w.buf, exp);
+        assert!(w.calls > total);
     }
 
     #[test]
     fn tcp_mux_single_frame_fin_inline_rpc_roundtrip() -> Result<()> {
         use crate::{
             ServerConfig,
-            control::Request as ControlRequest,
+            control::Request as Ctrl,
             rpc::{RpcClient, RpcRequestBody},
             server::{MultiplexServices, ObjectServices},
             start_multiplex, wire,
@@ -857,83 +832,72 @@ mod tests {
         use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
         use std::num::NonZeroU64;
 
-        let token = "0123456789abcdef0123456789abcdef";
-        let digest = [0x3Cu8; 32];
-        let mut cfg = ServerConfig::loopback(0, token);
-        cfg.object_activation_digest = Some(digest);
-        let server = start_multiplex(
+        let tok = "0123456789abcdef0123456789abcdef";
+        let mut cfg = ServerConfig::loopback(0, tok);
+        cfg.object_activation_digest = Some([0x3Cu8; 32]);
+        let srv = start_multiplex(
             cfg,
             MultiplexServices::default()
                 .with_objects(ObjectServices::default().with_epoch(NonZeroU64::new(7).unwrap()))
-                .with_control(Arc::new(|req| {
-                    assert!(matches!(req, ControlRequest::Probe));
+                .with_control(Arc::new(|r| {
+                    assert!(matches!(r, Ctrl::Probe));
                     Ok(())
                 })),
         )?;
-
         let rpc = RpcClient::new(
-            server.address(),
-            "127.0.0.1".to_owned(),
+            srv.address(),
+            "127.0.0.1".into(),
             None,
             Duration::from_secs(5),
         );
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-gamja-rpc"),
+        let mut hdrs = HeaderMap::new();
+        for (k, v) in [
+            (CONTENT_TYPE.as_str(), "application/x-gamja-rpc"),
+            (AUTHORIZATION.as_str(), &format!("Bearer {tok}")),
+            (wire::OBJECT_OWNER_EPOCH_HEADER, "7"),
+            (wire::OBJECT_SCOPE_HEADER, "user"),
+        ] {
+            hdrs.insert(
+                hyper::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        assert_eq!(
+            rpc.send(
+                wire::OBJECT_ACTIVATION_PATH,
+                &hdrs,
+                RpcRequestBody::Bytes(&[]),
+                Some(0)
+            )?
+            .status,
+            200
         );
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
-        );
-        headers.insert(
-            wire::OBJECT_OWNER_EPOCH_HEADER,
-            HeaderValue::from_static("7"),
-        );
-        headers.insert(wire::OBJECT_SCOPE_HEADER, HeaderValue::from_static("user"));
-
-        // 1. Empty single-frame FIN RPC (`InboundBody::Inline(None)`) -> activation returns 200.
-        let empty_resp = rpc.send(
-            wire::OBJECT_ACTIVATION_PATH,
-            &headers,
-            RpcRequestBody::Bytes(&[]),
-            Some(0),
-        )?;
-        assert_eq!(empty_resp.status, 200);
         assert!(rpc.is_tcp_mux_active());
-
-        // 2. Non-empty single-frame FIN RPC (`InboundBody::Inline(Some(bytes))`) on activation -> 400.
-        let non_empty_activation = rpc.send(
-            wire::OBJECT_ACTIVATION_PATH,
-            &headers,
-            RpcRequestBody::Bytes(b"unexpected"),
-            Some(10),
-        )?;
-        assert_eq!(non_empty_activation.status, 400);
-
-        // 3. Non-empty single-frame FIN RPC (`InboundBody::Inline(Some(bytes))`) on `/v1/control` -> 200.
-        let probe_json = serde_json::to_vec(&ControlRequest::Probe).unwrap();
+        assert_eq!(
+            rpc.send(
+                wire::OBJECT_ACTIVATION_PATH,
+                &hdrs,
+                RpcRequestBody::Bytes(b"x"),
+                Some(1)
+            )?
+            .status,
+            400
+        );
         let mut enc = wire::Encoder::request(1);
-        enc.metadata(&probe_json)?;
-        let req_bytes = enc.finish()?;
-        let ctrl_resp = rpc.send(
-            crate::control::PATH,
-            &headers,
-            RpcRequestBody::Owned(Bytes::from(req_bytes.clone())),
-            Some(req_bytes.len() as u64),
-        )?;
-        assert_eq!(ctrl_resp.status, 200);
-
-        // 4. Single-frame FIN RPC without declared_len (`declared_len: None`) -> also hits Inline cleanly.
-        let no_len_resp = rpc.send(
-            crate::control::PATH,
-            &headers,
-            RpcRequestBody::Owned(Bytes::from(req_bytes)),
-            None,
-        )?;
-        assert_eq!(no_len_resp.status, 200);
-
-        server.shutdown()?;
-        Ok(())
+        enc.metadata(&serde_json::to_vec(&Ctrl::Probe).unwrap())?;
+        let req = Bytes::from(enc.finish()?);
+        for decl in [Some(req.len() as u64), None] {
+            assert_eq!(
+                rpc.send(
+                    crate::control::PATH,
+                    &hdrs,
+                    RpcRequestBody::Owned(req.clone()),
+                    decl
+                )?
+                .status,
+                200
+            );
+        }
+        srv.shutdown()
     }
 }

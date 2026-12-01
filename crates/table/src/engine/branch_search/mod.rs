@@ -251,342 +251,162 @@ fn payload_eq(val: &VPayloadValue, q: &VPayloadQueryValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::branch_view::{BRANCH_PIN_PREFIX, branch_meta_key};
-    use contracts::{
-        branch::{BranchId, BranchRef, BranchScope, BranchStatus},
-        table::{
-            AttributeType, AttributeValue, DeleteItemReq, DistanceMetric, KeyAttribute, KeyScalar,
-            KeySchema, MultiVectorIndexSpec, ProvisionedThroughput, PutItemReq, QuantizationKind,
-            ReturnValues, TableId, TablePort, TableSchema, VectorIndexSpec,
-        },
+    use crate::test_support::{
+        branch_ctx, create_branch_meta, put, simple_schema, temp_engine, tkey, vec_req,
     };
-    use std::{collections::BTreeMap, sync::Arc, time::Duration};
-    use volume::{Limits, Store, device::Group};
-
-    fn open_test_engine() -> (tempfile::TempDir, Arc<Store>, TableEngine) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let group =
-            Group::create_image(dir.path().join("branch_search.img"), 32 << 20).expect("image");
-        let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
-        let engine = TableEngine::new(Arc::clone(&store));
-        (dir, store, engine)
-    }
-
-    fn create_branch(store: &Store, name: &str, table_name: &str) {
-        let bid = BranchId::parse(name).expect("valid branch");
-        store
-            .transaction_wait(Duration::from_secs(5), |tx| {
-                let base_gen = tx.generation();
-                let meta = BranchRef {
-                    branch_id: bid.clone(),
-                    parent_branch: None,
-                    scope: BranchScope::Table(table_name.to_owned()),
-                    base_generation: base_gen,
-                    base_timestamp_ms: 1_000,
-                    created_at_ms: 1_000,
-                    overlay_key_count: 0,
-                    status: BranchStatus::Active,
-                };
-                tx.put(
-                    &branch_meta_key(&bid),
-                    &serde_json::to_vec(&meta).expect("serialize BranchRef"),
-                )?;
-                let mut pin_key = Vec::from(BRANCH_PIN_PREFIX);
-                pin_key.extend_from_slice(bid.as_bytes());
-                tx.put(&pin_key, &base_gen.to_be_bytes())?;
-                Ok(())
-            })
-            .expect("create branch");
-    }
+    use contracts::table::{
+        AttributeValue, DeleteItemReq, DistanceMetric, KeyScalar, MultiVectorIndexSpec, PutItemReq,
+        QuantizationKind, ReturnValues, TableId, TableSchema, VectorIndexSpec,
+    };
+    use std::collections::BTreeMap;
 
     fn search_schema(id: TableId) -> TableSchema {
-        TableSchema {
-            id,
-            name: "docs".to_owned(),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".to_owned(),
-                    kind: AttributeType::String,
-                },
-                sort_key: Some(KeyAttribute {
-                    name: "sk".to_owned(),
-                    kind: AttributeType::Number,
-                }),
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: vec![VectorIndexSpec {
-                name: "vec-idx".to_owned(),
-                vector_attr: "emb".to_owned(),
-                dimension: 4,
-                metric: DistanceMetric::Cosine,
-                quantization: QuantizationKind::Float32,
-                nlist: 4,
-            }],
-            sparse_indexes: Vec::new(),
-            payload_indexes: Vec::new(),
-            multi_vector_indexes: vec![MultiVectorIndexSpec {
-                name: "mv-idx".to_owned(),
-                attribute: "mv".to_owned(),
-                dimensions: 4,
-                metric: DistanceMetric::Dot,
-                compression: QuantizationKind::Float32,
-            }],
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1_700_000_000_000,
-        }
+        let mut s = simple_schema(id, "docs", "pk", true);
+        s.vector_indexes.push(VectorIndexSpec {
+            name: "vec-idx".into(),
+            vector_attr: "emb".into(),
+            dimension: 4,
+            metric: DistanceMetric::Cosine,
+            quantization: QuantizationKind::Float32,
+            nlist: 4,
+        });
+        s.multi_vector_indexes.push(MultiVectorIndexSpec {
+            name: "mv-idx".into(),
+            attribute: "mv".into(),
+            dimensions: 4,
+            metric: DistanceMetric::Dot,
+            compression: QuantizationKind::Float32,
+        });
+        s
     }
 
-    fn make_item(pk: &str, sk: i64, emb: Vec<f32>) -> Item {
+    fn vitem(sk: i64, emb: Vec<f32>) -> Item {
         BTreeMap::from([
-            ("pk".to_owned(), AttributeValue::S(pk.to_owned())),
-            ("sk".to_owned(), AttributeValue::N(sk.to_string())),
-            ("emb".to_owned(), AttributeValue::V(emb.clone())),
-            ("mv".to_owned(), AttributeValue::MultiVector(vec![emb])),
+            ("pk".into(), AttributeValue::S("p".into())),
+            ("sk".into(), AttributeValue::N(sk.to_string())),
+            ("emb".into(), AttributeValue::V(emb.clone())),
+            ("mv".into(), AttributeValue::MultiVector(vec![emb])),
         ])
     }
 
-    fn tkey(pk: &str, sk: i64) -> TableKey {
+    fn tkey_num(sk: &str) -> TableKey {
         TableKey {
-            pk: KeyScalar::String(pk.to_owned()),
-            sk: Some(KeyScalar::Number(sk.to_string())),
-        }
-    }
-
-    fn tkey_num(pk: &str, sk: &str) -> TableKey {
-        TableKey {
-            pk: KeyScalar::String(pk.to_owned()),
-            sk: Some(KeyScalar::Number(sk.to_owned())),
+            pk: KeyScalar::String("p".into()),
+            sk: Some(KeyScalar::Number(sk.into())),
         }
     }
 
     #[test]
-    fn vector_query_selector_topk_tie_breaking_and_include_item_flag() {
-        let (_dir, store, engine) = open_test_engine();
+    fn vector_and_multivec_selector_topk_tie_breaking_and_include_item_flag() {
+        let (_dir, store, engine) = temp_engine("branch_search.img").unwrap();
         let tid = TableId(41);
-        engine.create_table(&search_schema(tid)).expect("create");
-
-        // Seed main with 4 rows; sk=1 will be deleted on branch.
-        for (sk, vec) in [
-            (1, vec![1.0, 0.0, 0.0, 0.0]),
-            (30, vec![1.0, 0.0, 0.0, 0.0]),
-            (5, vec![0.0, 1.0, 0.0, 0.0]),
-            (10, vec![1.0, 0.0, 0.0, 0.0]),
-        ] {
-            engine
-                .put_item(&PutItemReq {
-                    table_id: tid,
-                    item: make_item("p", sk, vec),
-                    condition: None,
-                    return_values: ReturnValues::None,
-                })
-                .expect("put main");
-        }
-
-        create_branch(&store, "vec-topk", "docs");
-        let sel = BranchSelector {
-            branch_name: Some("vec-topk".to_owned()),
-            as_of_ms: None,
-        };
-        let ctx = TableBranchContext {
-            branch_name: Some("vec-topk".to_owned()),
-            as_of_ms: None,
-        };
-        engine
-            .delete_item_branch(
-                &DeleteItemReq {
-                    table_id: tid,
-                    key: tkey("p", 1),
-                    condition: None,
-                    return_values: ReturnValues::None,
-                },
-                Some(&ctx),
-            )
-            .expect("delete sk=1 on branch");
-        // Insert sk=20 (exact tie with 10 and 30) and sk=2 (worse score).
-        for (sk, vec) in [
-            (20, vec![1.0, 0.0, 0.0, 0.0]),
-            (2, vec![0.8, 0.6, 0.0, 0.0]),
-            (40, vec![0.5, 0.866, 0.0, 0.0]),
-        ] {
-            engine
-                .put_item_branch(
-                    &PutItemReq {
-                        table_id: tid,
-                        item: make_item("p", sk, vec),
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    },
-                    Some(&ctx),
-                )
-                .expect("put branch");
-        }
-
-        // Top-3 must return exact tie-broken order: sk=10, sk=20, sk=30.
-        let with_item = engine
-            .vector_query_selector(
-                &VectorQueryReq {
-                    table_id: tid,
-                    index_name: "vec-idx".to_owned(),
-                    partition_key: None,
-                    vector: vec![1.0, 0.0, 0.0, 0.0],
-                    top_k: 3,
-                    nprobe: None,
-                    oversample: None,
-                    filter: None,
-                    consistent_read: false,
-                    include_vector: false,
-                    include_item: true,
-                },
-                Some(&sel),
-            )
-            .expect("vector_query_selector include_item=true");
-        let keys_with: Vec<TableKey> = with_item.hits.iter().map(|h| h.key.clone()).collect();
-        assert_eq!(
-            keys_with,
-            vec![
-                tkey_num("p", "1e1"),
-                tkey_num("p", "2e1"),
-                tkey_num("p", "3e1")
-            ]
-        );
-        assert!(
-            with_item
-                .hits
-                .iter()
-                .all(|h| h.item.as_ref().is_some_and(|it| !it.contains_key("emb")))
-        );
-
-        let without_item = engine
-            .vector_query_selector(
-                &VectorQueryReq {
-                    table_id: tid,
-                    index_name: "vec-idx".to_owned(),
-                    partition_key: None,
-                    vector: vec![1.0, 0.0, 0.0, 0.0],
-                    top_k: 3,
-                    nprobe: None,
-                    oversample: None,
-                    filter: None,
-                    consistent_read: false,
-                    include_vector: false,
-                    include_item: false,
-                },
-                Some(&sel),
-            )
-            .expect("vector_query_selector include_item=false");
-        let keys_without: Vec<TableKey> = without_item.hits.iter().map(|h| h.key.clone()).collect();
-        assert_eq!(keys_without, keys_with);
-        assert!(without_item.hits.iter().all(|h| h.item.is_none()));
-    }
-
-    #[test]
-    fn multi_vector_query_selector_topk_tie_breaking_and_include_item_flag() {
-        let (_dir, store, engine) = open_test_engine();
-        let tid = TableId(42);
-        engine.create_table(&search_schema(tid)).expect("create");
-
-        for (sk, vec) in [
+        engine.create_table(&search_schema(tid)).unwrap();
+        for (sk, v) in [
             (1, vec![1.0, 0.0, 0.0, 0.0]),
             (30, vec![0.9, 0.0, 0.0, 0.0]),
-            (5, vec![0.1, 0.0, 0.0, 0.0]),
+            (5, vec![0.0, 1.0, 0.0, 0.0]),
             (10, vec![0.9, 0.0, 0.0, 0.0]),
         ] {
-            engine
-                .put_item(&PutItemReq {
-                    table_id: tid,
-                    item: make_item("p", sk, vec),
-                    condition: None,
-                    return_values: ReturnValues::None,
-                })
-                .expect("put main");
+            put(&engine, tid, vitem(sk, v)).unwrap();
         }
-
-        create_branch(&store, "mv-topk", "docs");
-        let sel = BranchSelector {
-            branch_name: Some("mv-topk".to_owned()),
-            as_of_ms: None,
-        };
-        let ctx = TableBranchContext {
-            branch_name: Some("mv-topk".to_owned()),
-            as_of_ms: None,
-        };
+        create_branch_meta(&store, "topk", None, "docs", None, 1_000);
+        let (sel, ctx) = (
+            BranchSelector {
+                branch_name: Some("topk".into()),
+                as_of_ms: None,
+            },
+            branch_ctx("topk", None),
+        );
         engine
             .delete_item_branch(
                 &DeleteItemReq {
                     table_id: tid,
-                    key: tkey("p", 1),
+                    key: tkey("p", Some(1)),
                     condition: None,
                     return_values: ReturnValues::None,
                 },
                 Some(&ctx),
             )
-            .expect("delete sk=1 on branch");
-        for (sk, vec) in [
+            .unwrap();
+        for (sk, v) in [
             (20, vec![0.9, 0.0, 0.0, 0.0]),
-            (2, vec![0.5, 0.0, 0.0, 0.0]),
+            (2, vec![0.5, 0.5, 0.0, 0.0]),
             (40, vec![1.5, 0.0, 0.0, 0.0]),
         ] {
             engine
                 .put_item_branch(
                     &PutItemReq {
                         table_id: tid,
-                        item: make_item("p", sk, vec),
+                        item: vitem(sk, v),
                         condition: None,
                         return_values: ReturnValues::None,
                     },
                     Some(&ctx),
                 )
-                .expect("put branch");
+                .unwrap();
         }
 
-        // Top-3 must return highest score first (sk=40), then ties in ascending TableKey (sk=10, sk=20).
-        let with_item = engine
-            .multi_vector_query_selector(
-                &MultiVectorQueryReq {
-                    table_id: tid,
-                    index_name: "mv-idx".to_owned(),
-                    query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
-                    payload_filter: None,
-                    top_k: 3,
-                    consistent_read: false,
-                    include_item: true,
-                    explain: true,
-                },
-                Some(&sel),
-            )
-            .expect("multi_vector_query_selector include_item=true");
-        let keys_with: Vec<TableKey> = with_item.items.iter().map(|h| h.key.clone()).collect();
+        // Dense cosine: sk=10, 20, 30, 40 are collinear ties -> tie-broken ascending (10, 20, 30).
+        let mut vq = vec_req(tid, "vec-idx", vec![1.0, 0.0, 0.0, 0.0], 3);
+        let with_it = engine.vector_query_selector(&vq, Some(&sel)).unwrap();
+        let keys_w: Vec<_> = with_it.hits.iter().map(|h| h.key.clone()).collect();
         assert_eq!(
-            keys_with,
-            vec![
-                tkey_num("p", "4e1"),
-                tkey_num("p", "1e1"),
-                tkey_num("p", "2e1")
-            ]
+            keys_w,
+            vec![tkey_num("1e1"), tkey_num("2e1"), tkey_num("3e1")]
         );
-        assert!(with_item.items.iter().all(|h| h.item.is_some()));
+        assert!(
+            with_it
+                .hits
+                .iter()
+                .all(|h| h.item.as_ref().is_some_and(|i| !i.contains_key("emb")))
+        );
+        vq.include_item = false;
+        let without_it = engine.vector_query_selector(&vq, Some(&sel)).unwrap();
+        assert_eq!(
+            without_it
+                .hits
+                .iter()
+                .map(|h| h.key.clone())
+                .collect::<Vec<_>>(),
+            keys_w
+        );
+        assert!(without_it.hits.iter().all(|h| h.item.is_none()));
 
-        let without_item = engine
-            .multi_vector_query_selector(
-                &MultiVectorQueryReq {
-                    table_id: tid,
-                    index_name: "mv-idx".to_owned(),
-                    query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
-                    payload_filter: None,
-                    top_k: 3,
-                    consistent_read: false,
-                    include_item: false,
-                    explain: true,
-                },
-                Some(&sel),
-            )
-            .expect("multi_vector_query_selector include_item=false");
-        let keys_without: Vec<TableKey> =
-            without_item.items.iter().map(|h| h.key.clone()).collect();
-        assert_eq!(keys_without, keys_with);
-        assert!(without_item.items.iter().all(|h| h.item.is_none()));
-        assert_eq!(without_item.plan, with_item.plan);
+        // MultiVector dot: sk=40 (1.5) wins, then ties 10 and 20 (0.9) ascending.
+        let mut mvq = MultiVectorQueryReq {
+            table_id: tid,
+            index_name: "mv-idx".into(),
+            query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
+            payload_filter: None,
+            top_k: 3,
+            consistent_read: false,
+            include_item: true,
+            explain: true,
+        };
+        let mv_w = engine
+            .multi_vector_query_selector(&mvq, Some(&sel))
+            .unwrap();
+        let mv_keys: Vec<_> = mv_w.items.iter().map(|h| h.key.clone()).collect();
+        assert_eq!(
+            mv_keys,
+            vec![tkey_num("4e1"), tkey_num("1e1"), tkey_num("2e1")]
+        );
+        assert!(mv_w.items.iter().all(|h| h.item.is_some()));
+        mvq.include_item = false;
+        let mv_wo = engine
+            .multi_vector_query_selector(&mvq, Some(&sel))
+            .unwrap();
+        assert_eq!(
+            (
+                mv_wo
+                    .items
+                    .iter()
+                    .map(|h| h.key.clone())
+                    .collect::<Vec<_>>(),
+                mv_wo.plan
+            ),
+            (mv_keys, mv_w.plan)
+        );
+        assert!(mv_wo.items.iter().all(|h| h.item.is_none()));
     }
 }

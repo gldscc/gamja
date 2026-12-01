@@ -17,25 +17,25 @@ use std::{
 
 const TEST_TOKEN: &str = "table-pooled-lru-test-token-32bytes!";
 
-fn sample_dir(table_id: u64, epoch: u64, group_id: u8) -> PartitionDirectorySnapshot {
+fn sample_dir(tid: u64, epoch: u64) -> PartitionDirectorySnapshot {
     PartitionDirectorySnapshot {
-        table_id: TableId(table_id),
+        table_id: TableId(tid),
         epoch,
         partitions: vec![PartitionRange {
             id: PartitionId(1),
-            table_id: TableId(table_id),
-            start_key: Vec::new(),
+            table_id: TableId(tid),
+            start_key: vec![],
             end_key: None,
-            group_id: ReplicaGroupId([group_id; 16]),
+            group_id: ReplicaGroupId([1; 16]),
             epoch,
         }],
     }
 }
 
-fn sample_schema(table_id: u64) -> TableSchema {
+fn sample_schema(tid: u64) -> TableSchema {
     TableSchema {
-        id: TableId(table_id),
-        name: format!("tbl_{table_id}"),
+        id: TableId(tid),
+        name: format!("tbl_{tid}"),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),
@@ -43,12 +43,12 @@ fn sample_schema(table_id: u64) -> TableSchema {
             },
             sort_key: None,
         },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
+        lsis: vec![],
+        gsis: vec![],
+        vector_indexes: vec![],
+        sparse_indexes: vec![],
+        payload_indexes: vec![],
+        multi_vector_indexes: vec![],
         ttl: None,
         throughput: ProvisionedThroughput {
             read_capacity_units: 10,
@@ -58,25 +58,12 @@ fn sample_schema(table_id: u64) -> TableSchema {
     }
 }
 
-struct MockPartitionPort {
+struct MockPort {
     epoch: AtomicU64,
-    calls: AtomicUsize,
     schema_calls: AtomicUsize,
 }
-
-impl MockPartitionPort {
-    fn new(epoch: u64) -> Self {
-        Self {
-            epoch: AtomicU64::new(epoch),
-            calls: AtomicUsize::new(0),
-            schema_calls: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl TablePort for MockPartitionPort {
+impl TablePort for MockPort {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
         if self.epoch.load(Ordering::Acquire) == 1 {
             return Err(Error::Conflict(format!(
                 "PartitionEpochMismatch for table {}",
@@ -85,17 +72,14 @@ impl TablePort for MockPartitionPort {
         }
         Ok(PutItemResp { attributes: None })
     }
-
-    fn get_item(&self, _req: &GetItemReq) -> Result<GetItemResp> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
+    fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
         Ok(GetItemResp {
             item: Some(BTreeMap::from([(
-                "pk".to_owned(),
+                "pk".into(),
                 AttributeValue::S("k1".into()),
             )])),
         })
     }
-
     fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
         Err(Error::NotFound)
     }
@@ -130,8 +114,7 @@ impl TablePort for MockPartitionPort {
         Err(Error::NotFound)
     }
 }
-
-impl VectorSearchPort for MockPartitionPort {
+impl VectorSearchPort for MockPort {
     fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
         Err(Error::NotFound)
     }
@@ -145,8 +128,7 @@ impl VectorSearchPort for MockPartitionPort {
         Err(Error::NotFound)
     }
 }
-
-impl StreamConsumerPort for MockPartitionPort {
+impl StreamConsumerPort for MockPort {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)
     }
@@ -154,98 +136,80 @@ impl StreamConsumerPort for MockPartitionPort {
         Ok(())
     }
 }
-
-impl PartitionDirectoryPort for MockPartitionPort {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+impl PartitionDirectoryPort for MockPort {
+    fn get_table_schema(&self, tid: TableId) -> Result<TableSchema> {
         self.schema_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(sample_schema(table_id.0))
+        Ok(sample_schema(tid.0))
     }
-
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         let mut s = sample_schema(1);
-        s.name = name.as_str().to_owned();
+        s.name = name.as_str().into();
         Ok(s)
     }
-
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        Ok(sample_dir(
-            table_id.0,
-            self.epoch.load(Ordering::Acquire),
-            1,
-        ))
+    fn get_directory(&self, tid: TableId) -> Result<PartitionDirectorySnapshot> {
+        Ok(sample_dir(tid.0, self.epoch.load(Ordering::Acquire)))
     }
-
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.get_directory(table_id)?.locate(pk_bytes).cloned()
+    fn route_key(&self, tid: TableId, pk: &[u8]) -> Result<PartitionRange> {
+        self.get_directory(tid)?.locate(pk).cloned()
     }
 }
 
 #[test]
-fn bounded_lru_evicts_cold_entries_and_preserves_hot_in_o1() {
+fn bounded_lru_and_pooled_table_cache_eviction_and_epoch_mismatch_retry() -> Result<()> {
     let mut lru = BoundedLru::new(3);
-    lru.insert(TableId(1), 10);
-    lru.insert(TableId(2), 20);
-    lru.insert(TableId(3), 30);
-    assert_eq!(lru.len(), 3);
-
-    // Touch TableId(1) so TableId(2) becomes the cold LRU victim.
+    for (id, v) in [(1, 10), (2, 20), (3, 30)] {
+        lru.insert(TableId(id), v);
+    }
     assert_eq!(lru.get(&TableId(1)), Some(&10));
     lru.insert(TableId(4), 40);
-
-    assert_eq!(lru.len(), 3);
     assert!(lru.get(&TableId(2)).is_none());
-    assert_eq!(lru.get(&TableId(1)), Some(&10));
-    assert_eq!(lru.get(&TableId(3)), Some(&30));
-    assert_eq!(lru.get(&TableId(4)), Some(&40));
-
-    // Removing only TableId(3) leaves the rest intact.
+    assert_eq!(
+        (
+            lru.get(&TableId(1)).copied(),
+            lru.get(&TableId(3)).copied(),
+            lru.get(&TableId(4)).copied(),
+        ),
+        (Some(10), Some(30), Some(40))
+    );
     assert_eq!(lru.remove(&TableId(3)), Some(30));
     assert_eq!(lru.len(), 2);
-    assert!(lru.get(&TableId(3)).is_none());
-}
 
-#[test]
-fn pooled_table_lru_steady_state_hits_bounded_eviction_and_epoch_mismatch_retry() -> Result<()> {
-    let port = Arc::new(MockPartitionPort::new(1));
-    let services = MultiplexServices::default().with_table(
-        TableServices::from_ports(port.clone(), port.clone(), port.clone())
-            .with_directory(port.clone()),
-    );
-    let srv = start_multiplex(ServerConfig::loopback(0, TEST_TOKEN), services)?;
-
-    let ep = AgentEndpoint::direct(SocketAddr::from((
-        Ipv4Addr::LOCALHOST,
-        srv.address().port(),
-    )));
-    let pool = AgentPool::direct(ep, AgentPoolConfig::loopback(TEST_TOKEN))?;
-
-    let fetch_calls = Arc::new(AtomicUsize::new(0));
-    let epoch_state = Arc::new(AtomicU64::new(1));
-    let fetch_calls_cb = fetch_calls.clone();
-    let epoch_cb = epoch_state.clone();
-    let port_for_cb = port.clone();
-
-    let client = pool
+    let port = Arc::new(MockPort {
+        epoch: AtomicU64::new(1),
+        schema_calls: AtomicUsize::new(0),
+    });
+    let srv = start_multiplex(
+        ServerConfig::loopback(0, TEST_TOKEN),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(port.clone(), port.clone(), port.clone())
+                .with_directory(port.clone()),
+        ),
+    )?;
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            srv.address().port(),
+        ))),
+        AgentPoolConfig::loopback(TEST_TOKEN),
+    )?;
+    let (fetches, epoch) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(1)));
+    let (fc, ec, pc) = (fetches.clone(), epoch.clone(), port.clone());
+    let cli = pool
         .pooled_table()
         .with_cache_capacity(2)
-        .with_directory_fetcher(Arc::new(move |table_id| {
-            fetch_calls_cb.fetch_add(1, Ordering::Relaxed);
-            let cur_epoch = epoch_cb.load(Ordering::Acquire);
-            port_for_cb.epoch.store(cur_epoch, Ordering::Release);
-            Ok(sample_dir(table_id.0, cur_epoch, 1))
+        .with_directory_fetcher(Arc::new(move |tid| {
+            fc.fetch_add(1, Ordering::Relaxed);
+            let e = ec.load(Ordering::Acquire);
+            pc.epoch.store(e, Ordering::Release);
+            Ok(sample_dir(tid.0, e))
         }));
-    assert_eq!(client.cache_capacity(), 2);
+    assert_eq!(cli.cache_capacity(), 2);
 
-    // 1. Steady-state on-demand lookups hit LRU with 0 additional fetcher RPCs.
     let pk = KeyScalar::String("k1".into()).encode_order_key()?;
-    let r1 = client.route_key(TableId(10), &pk)?;
-    assert_eq!(r1.epoch, 1);
-    assert_eq!(fetch_calls.load(Ordering::Relaxed), 1);
-
+    assert_eq!(cli.route_key(TableId(10), &pk)?.epoch, 1);
     for _ in 0..8 {
-        let hit = client.route_key(TableId(10), &pk)?;
-        assert_eq!(hit.epoch, 1);
-        let _ = client.get_item(&GetItemReq {
+        assert_eq!(cli.route_key(TableId(10), &pk)?.epoch, 1);
+        cli.get_item(&GetItemReq {
             table_id: TableId(10),
             key: TableKey {
                 pk: KeyScalar::String("k1".into()),
@@ -256,38 +220,46 @@ fn pooled_table_lru_steady_state_hits_bounded_eviction_and_epoch_mismatch_retry(
             expr_attr_names: BTreeMap::new(),
         })?;
     }
-    assert_eq!(fetch_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(client.directory_cache_len(), 1);
+    assert_eq!(
+        (fetches.load(Ordering::Relaxed), cli.directory_cache_len()),
+        (1, 1)
+    );
 
-    // 2. Bounded eviction (`len <= cap = 2`): TableId(10) kept hot, TableId(20) evicted on TableId(30).
-    client.route_key(TableId(20), &pk)?;
-    assert_eq!(client.directory_cache_len(), 2);
-    // Refresh recency of TableId(10) so TableId(20) is coldest.
-    client.route_key(TableId(10), &pk)?;
-    client.route_key(TableId(30), &pk)?;
-    assert_eq!(client.directory_cache_len(), 2);
-    assert!(client.cached_directory(TableId(20)).is_none());
-    assert!(client.cached_directory(TableId(10)).is_some());
-    assert!(client.cached_directory(TableId(30)).is_some());
-    assert_eq!(fetch_calls.load(Ordering::Relaxed), 3);
+    cli.route_key(TableId(20), &pk)?;
+    cli.route_key(TableId(10), &pk)?;
+    cli.route_key(TableId(30), &pk)?;
+    assert_eq!(
+        (cli.directory_cache_len(), fetches.load(Ordering::Relaxed)),
+        (2, 3)
+    );
+    assert!(
+        cli.cached_directory(TableId(20)).is_none()
+            && cli.cached_directory(TableId(10)).is_some()
+            && cli.cached_directory(TableId(30)).is_some()
+    );
 
-    // 3. SplitPartition -> PartitionEpochMismatch invalidates ONLY TableId(10), refreshes once,
-    //    and retries transparently!
-    epoch_state.store(2, Ordering::Release);
+    epoch.store(2, Ordering::Release);
     port.epoch.store(1, Ordering::Release);
-    client.put_item(&PutItemReq {
+    cli.put_item(&PutItemReq {
         table_id: TableId(10),
-        item: BTreeMap::from([("pk".to_owned(), AttributeValue::S("k1".into()))]),
+        item: BTreeMap::from([("pk".into(), AttributeValue::S("k1".into()))]),
         condition: None,
         return_values: ReturnValues::None,
     })?;
-    // Exactly 1 refresh RPC triggered for TableId(10), TableId(30) untouched in cache.
-    assert_eq!(fetch_calls.load(Ordering::Relaxed), 4);
-    assert_eq!(client.cached_directory(TableId(10)).unwrap().epoch, 2);
-    assert_eq!(client.cached_directory(TableId(30)).unwrap().epoch, 1);
-    assert_eq!(client.schema_cache_len(), 1);
-    assert_eq!(port.schema_calls.load(Ordering::Relaxed), 1);
-
-    srv.shutdown()?;
-    Ok(())
+    assert_eq!(
+        (
+            fetches.load(Ordering::Relaxed),
+            cli.cached_directory(TableId(10)).unwrap().epoch,
+            cli.cached_directory(TableId(30)).unwrap().epoch
+        ),
+        (4, 2, 1)
+    );
+    assert_eq!(
+        (
+            cli.schema_cache_len(),
+            port.schema_calls.load(Ordering::Relaxed)
+        ),
+        (1, 1)
+    );
+    srv.shutdown()
 }

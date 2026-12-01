@@ -19,6 +19,10 @@ mod hybrid_tests;
 #[cfg(test)]
 mod lru_tests;
 #[cfg(test)]
+mod sts_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use config::TableGatewayConfig;

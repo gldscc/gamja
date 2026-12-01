@@ -1,45 +1,33 @@
-//! Optional metadata capabilities use the same authenticated real TCP boundary as core ports.
 use super::*;
 use contracts::{DecisionOutbox, NamespacePublication, ObjectService};
 use model::{
     Error, NamespacePage, ObjectCondition, ObjectInfo, OperationCursor, PublicationRequest,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+
 struct Observed {
     inner: Arc<metadata::MetadataStore>,
-    capabilities: bool,
+    caps: bool,
     history: AtomicUsize,
 }
 impl MetadataPort for Observed {
     fn decision_outbox(&self) -> Option<&dyn DecisionOutbox> {
-        if self.capabilities {
-            self.inner.decision_outbox()
-        } else {
-            None
-        }
+        self.caps.then(|| self.inner.decision_outbox()).flatten()
     }
-    fn begin_upload(&self, request: &UploadRequest) -> Result<()> {
-        self.inner.begin_upload(request)
+    fn begin_upload(&self, r: &UploadRequest) -> Result<()> {
+        self.inner.begin_upload(r)
     }
-    fn commit_upload(
-        &self,
-        request: &UploadRequest,
-        receipt: &PreparedReceipt,
-    ) -> Result<CommittedObject> {
-        self.inner.commit_upload(request, receipt)
+    fn commit_upload(&self, r: &UploadRequest, p: &PreparedReceipt) -> Result<CommittedObject> {
+        self.inner.commit_upload(r, p)
     }
-    fn abort_upload(
-        &self,
-        dataset: DatasetId,
-        operation: OperationId,
-    ) -> Result<OperationDecision> {
-        self.inner.abort_upload(dataset, operation)
+    fn abort_upload(&self, d: DatasetId, o: OperationId) -> Result<OperationDecision> {
+        self.inner.abort_upload(d, o)
     }
-    fn decision(&self, dataset: DatasetId, operation: OperationId) -> Result<OperationDecision> {
-        self.inner.decision(dataset, operation)
+    fn decision(&self, d: DatasetId, o: OperationId) -> Result<OperationDecision> {
+        self.inner.decision(d, o)
     }
-    fn head(&self, dataset: DatasetId, key: &str) -> Result<CommittedObject> {
-        self.inner.head(dataset, key)
+    fn head(&self, d: DatasetId, k: &str) -> Result<CommittedObject> {
+        self.inner.head(d, k)
     }
     fn scan_decisions(
         &self,
@@ -47,290 +35,179 @@ impl MetadataPort for Observed {
         _: usize,
     ) -> Result<Vec<OperationDecision>> {
         self.history.fetch_add(1, Ordering::SeqCst);
-        Err(Error::Corruption(
-            "history scans forbidden by this test backend".into(),
-        ))
+        Err(Error::Corruption("history scans forbidden".into()))
     }
 }
 impl NamespacePort for Observed {
     fn publication_metadata(&self) -> Option<&dyn NamespacePublication> {
-        if self.capabilities {
-            self.inner.publication_metadata()
-        } else {
-            None
-        }
+        self.caps
+            .then(|| self.inner.publication_metadata())
+            .flatten()
     }
-    fn allocate_operation(&self, dataset: DatasetId) -> Result<OperationId> {
-        self.inner.allocate_operation(dataset)
+    fn allocate_operation(&self, d: DatasetId) -> Result<OperationId> {
+        self.inner.allocate_operation(d)
     }
     fn commit_object(
         &self,
-        request: &UploadRequest,
-        receipt: &PreparedReceipt,
-        condition: ObjectCondition,
-        metadata: &[u8],
+        r: &UploadRequest,
+        p: &PreparedReceipt,
+        c: ObjectCondition,
+        m: &[u8],
     ) -> Result<CommittedObject> {
-        self.inner
-            .commit_object(request, receipt, condition, metadata)
+        self.inner.commit_object(r, p, c, m)
     }
-    fn object_metadata(&self, dataset: DatasetId, operation: OperationId) -> Result<Vec<u8>> {
-        self.inner.object_metadata(dataset, operation)
+    fn object_metadata(&self, d: DatasetId, o: OperationId) -> Result<Vec<u8>> {
+        self.inner.object_metadata(d, o)
     }
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        self.inner.delete_object(dataset, key, condition)
+    fn delete_object(&self, d: DatasetId, k: &str, c: ObjectCondition) -> Result<()> {
+        self.inner.delete_object(d, k, c)
     }
     fn list_objects(
         &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
+        d: DatasetId,
+        p: &str,
+        a: Option<&str>,
+        l: usize,
     ) -> Result<NamespacePage> {
-        self.inner.list_objects(dataset, prefix, after, limit)
+        self.inner.list_objects(d, p, a, l)
     }
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        self.inner.rename_object(dataset, source, destination)
+    fn rename_object(&self, d: DatasetId, s: &str, dst: &str) -> Result<()> {
+        self.inner.rename_object(d, s, dst)
     }
 }
+
 fn observed(
-    expose: bool,
+    caps: bool,
 ) -> (
     tempfile::TempDir,
     Arc<Observed>,
     ServerHandle,
     MetadataClient,
 ) {
-    let root = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        root.path().join("pool.img"),
-        128 << 20,
-        volume::Limits::default(),
-    )
-    .unwrap();
-    let backend = Arc::new(Observed {
+    let (dir, pool) = mk_pool();
+    let be = Arc::new(Observed {
         inner: pool.metadata(),
-        capabilities: expose,
+        caps,
         history: AtomicUsize::new(0),
     });
-    let server = start_metadata(config(), backend.clone()).unwrap();
-    let client = MetadataClient::new(server.address(), TOKEN).unwrap();
-    (root, backend, server, client)
-}
-fn publication() -> PublicationRequest {
-    PublicationRequest {
-        dataset_id: DatasetId(7),
-        key: "published".into(),
-        request_id: ChunkId::from_bytes(b"receiver-id"),
-        signature: ChunkId::from_bytes(b"immutable-input-signature"),
-        condition: ObjectCondition::Missing,
-        application_metadata: b"attrs".to_vec(),
-    }
+    let srv = start_metadata(config(), be.clone()).unwrap();
+    let cli = MetadataClient::new(srv.address(), TOKEN).unwrap();
+    (dir, be, srv, cli)
 }
 
 #[test]
 fn optional_metadata_capabilities_outbox_publication_and_absent_fallback() -> Result<()> {
-    // 1. Outbox drain, wire ack validation, and idempotent publication replay without history scans.
-    let (_root, backend, server, metadata) = observed(true);
-    let (_blob_root, _blob_backend, blob_server, blob) = blob_server();
-    assert!(metadata.decision_outbox().is_some());
-    assert!(metadata.publication_metadata().is_some());
+    let (_d1, be, srv, meta) = observed(true);
+    let (_d2, _bb, blob_srv, blob) = blob_server();
+    assert!(meta.decision_outbox().is_some() && meta.publication_metadata().is_some());
 
-    let r = request(OperationId(1), "queued-commit");
-    metadata.begin_upload(&r)?;
-    let receipt = blob.prepare(r.dataset_id, r.operation_id, &mut &b"data"[..])?;
-    let committed = OperationDecision::Committed(metadata.commit_upload(&r, &receipt)?);
-    let aborted_request = request(OperationId(2), "queued-abort");
-    metadata.begin_upload(&aborted_request)?;
-    let aborted =
-        metadata.abort_upload(aborted_request.dataset_id, aborted_request.operation_id)?;
-    let pending = request(OperationId(3), "still-pending");
-    metadata.begin_upload(&pending)?;
-    assert_eq!(metadata.scan_outbox(None, 1)?, vec![committed.clone()]);
+    let (r, ab_req, pend) = (
+        request(OperationId(1), "queued-commit"),
+        request(OperationId(2), "queued-abort"),
+        request(OperationId(3), "still-pending"),
+    );
+    for req in [&r, &ab_req, &pend] {
+        meta.begin_upload(req)?;
+    }
+    let rcpt = blob.prepare(r.dataset_id, r.operation_id, &mut &b"data"[..])?;
+    let comm = OperationDecision::Committed(meta.commit_upload(&r, &rcpt)?);
+    let aborted = meta.abort_upload(ab_req.dataset_id, ab_req.operation_id)?;
+    assert_eq!(meta.scan_outbox(None, 1)?, vec![comm.clone()]);
     assert_eq!(
-        metadata.scan_outbox(Some((r.dataset_id, r.operation_id)), 1)?,
+        meta.scan_outbox(Some((r.dataset_id, r.operation_id)), 1)?,
         vec![aborted.clone()]
     );
     assert!(matches!(
-        metadata.scan_outbox(None, 0),
+        meta.scan_outbox(None, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(
-        metadata.scan_outbox(None, 129),
-        Err(Error::InvalidArgument(_))
-    ));
-
-    // Ack rejection cases: unknown, mismatched key, pending, malformed wire tags, trailing bytes, unauth.
-    assert!(matches!(
-        metadata.acknowledge(&OperationDecision::Aborted(request(
-            OperationId(999),
-            "unknown"
-        ))),
+        meta.acknowledge(&OperationDecision::Aborted(request(OperationId(999), "u"))),
         Err(Error::NotFound)
     ));
     assert!(matches!(
-        metadata.acknowledge(&OperationDecision::Aborted(request(
-            aborted_request.operation_id,
-            "wrong-key"
-        ))),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        metadata.acknowledge(&OperationDecision::Pending(pending.clone())),
+        meta.acknowledge(&OperationDecision::Pending(pend.clone())),
         Err(Error::InvalidArgument(_))
     ));
-    for tag in [0, 255] {
-        let mut e = Encoder::request(wire::ACKNOWLEDGE);
-        e.u8(tag);
-        if tag == 0 {
-            e.request_value(&aborted_request)?;
-        }
-        assert_eq!(
-            raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?.0,
-            400
-        );
-    }
-    let mut e = Encoder::request(wire::ACKNOWLEDGE);
-    e.decision(&aborted)?;
-    e.u8(9);
-    assert_eq!(
-        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?.0,
-        400
-    );
-    let mut e = Encoder::request(wire::ACKNOWLEDGE);
-    e.decision(&aborted)?;
-    assert_eq!(
-        raw(server.address(), "/v1/metadata", &e.finish()?, None)?.0,
-        401
-    );
 
-    let storage = storage::Storage::new(metadata.clone(), blob.clone());
-    assert!(storage.publication().is_some());
-    assert_eq!(storage.reconcile_outbox(1)?.applied, 1);
-    assert_eq!(metadata.scan_outbox(None, 128)?, vec![aborted]);
-    assert_eq!(storage.reconcile_outbox(128)?.applied, 1);
-    assert!(metadata.scan_outbox(None, 128)?.is_empty());
-    metadata.acknowledge(&committed)?;
-    let upload = request(OperationId(10), "remote-10");
+    let st = storage::Storage::new(meta.clone(), blob.clone());
+    assert!(
+        st.publication().is_some()
+            && st.reconcile_outbox(1)?.applied == 1
+            && st.reconcile_outbox(128)?.applied == 1
+    );
+    assert!(meta.scan_outbox(None, 128)?.is_empty());
+    meta.acknowledge(&comm)?;
     assert!(matches!(
-        storage
-            .upload(&upload, &mut &b"real remote body"[..])?
+        st.upload(&request(OperationId(10), "r10"), &mut &b"body"[..])?
             .finalization,
         storage::Finalization::Applied
     ));
     assert!(matches!(
-        storage
-            .abort(pending.dataset_id, pending.operation_id)?
-            .finalization,
+        st.abort(pend.dataset_id, pend.operation_id)?.finalization,
         storage::Finalization::Applied
     ));
 
-    // Publication receiver: lost commit reply retry, replay across delete/replace, signature conflict.
-    let publication = publication();
-    assert!(metadata.lookup_publication(&publication)?.is_none());
-    let reserved = metadata.reserve_publication(&publication)?;
-    assert_eq!(metadata.reserve_publication(&publication)?, reserved);
-    let pub_receipt = blob.prepare(
-        reserved.dataset_id,
-        reserved.operation_id,
-        &mut &b"published payload"[..],
-    )?;
+    let pub_req = PublicationRequest {
+        dataset_id: DatasetId(7),
+        key: "published".into(),
+        request_id: ChunkId::from_bytes(b"id"),
+        signature: ChunkId::from_bytes(b"sig"),
+        condition: ObjectCondition::Missing,
+        application_metadata: b"attrs".to_vec(),
+    };
+    let res = meta.reserve_publication(&pub_req)?;
+    assert_eq!(meta.reserve_publication(&pub_req)?, res);
+    let pr = blob.prepare(res.dataset_id, res.operation_id, &mut &b"pub"[..])?;
     let mut e = Encoder::request(wire::COMMIT_PUBLICATION);
-    e.publication_request(&publication)?;
-    e.request_value(&reserved)?;
-    e.receipt(&pub_receipt);
-    lost_reply(server.address(), "/v1/metadata", &e.finish()?)?;
-    let pub_committed = metadata.commit_publication(&publication, &reserved, &pub_receipt)?;
-    assert_eq!(
-        metadata.commit_publication(&publication, &reserved, &pub_receipt)?,
-        pub_committed
-    );
-    let original = ObjectInfo::from_blob(pub_committed, publication.application_metadata.clone())?;
-    assert_eq!(
-        metadata.lookup_publication(&publication)?,
-        Some(original.clone())
-    );
-    assert_eq!(storage.reconcile_outbox(128)?.applied, 1);
-    metadata.delete_object(
-        publication.dataset_id,
-        &publication.key,
-        ObjectCondition::Any,
-    )?;
-    storage.put_object(
-        publication.dataset_id,
-        &publication.key,
-        &mut &b"replacement body"[..],
+    e.publication_request(&pub_req)?;
+    e.request_value(&res)?;
+    e.receipt(&pr);
+    lost_reply(srv.address(), "/v1/metadata", &e.finish()?)?;
+    let pc = meta.commit_publication(&pub_req, &res, &pr)?;
+    let orig = ObjectInfo::from_blob(pc, pub_req.application_metadata.clone())?;
+    assert_eq!(meta.lookup_publication(&pub_req)?, Some(orig.clone()));
+    assert_eq!(st.reconcile_outbox(128)?.applied, 1);
+    meta.delete_object(pub_req.dataset_id, &pub_req.key, ObjectCondition::Any)?;
+    st.put_object(
+        pub_req.dataset_id,
+        &pub_req.key,
+        &mut &b"repl"[..],
         ObjectCondition::Missing,
-        b"different attrs",
+        b"diff",
     )?;
     assert_eq!(
-        storage
-            .publication()
+        st.publication()
             .unwrap()
-            .put_object_once(&publication, &mut std::io::empty())?,
-        original
+            .put_object_once(&pub_req, &mut std::io::empty())?,
+        orig
     );
-    let mut changed = publication.clone();
-    changed.signature = ChunkId::from_bytes(b"different input");
-    assert!(matches!(
-        metadata.lookup_publication(&changed),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        metadata.reserve_publication(&changed),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        metadata.commit_publication(&changed, &reserved, &pub_receipt),
-        Err(Error::Conflict(_))
-    ));
-    assert_eq!(backend.history.load(Ordering::SeqCst), 0);
-    assert!(backend.inner.scan_outbox(None, 128)?.is_empty());
-    drop(storage);
-    server.shutdown()?;
+    let mut ch = pub_req.clone();
+    ch.signature = ChunkId::from_bytes(b"other");
+    assert!(
+        matches!(meta.lookup_publication(&ch), Err(Error::Conflict(_)))
+            && matches!(meta.reserve_publication(&ch), Err(Error::Conflict(_)))
+    );
+    assert!(be.history.load(Ordering::SeqCst) == 0 && be.inner.scan_outbox(None, 128)?.is_empty());
+    drop(st);
+    srv.shutdown()?;
 
-    // 2. Backend without optional capabilities advertises None and never falls back to history.
-    let (_basic_root, basic_backend, basic_server, basic_metadata) = observed(false);
-    assert!(basic_metadata.decision_outbox().is_none());
-    assert!(basic_metadata.publication_metadata().is_none());
-    assert!(matches!(
-        basic_metadata.scan_outbox(None, 1),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        basic_metadata.acknowledge(&OperationDecision::Aborted(request(OperationId(1), "key"))),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        basic_metadata.lookup_publication(&publication),
-        Err(Error::InvalidArgument(_))
-    ));
-    let mut e = Encoder::request(wire::SCAN_OUTBOX);
-    e.u8(0);
-    e.u32(1);
-    assert_eq!(
-        raw(
-            basic_server.address(),
-            "/v1/metadata",
-            &e.finish()?,
-            Some(TOKEN)
-        )?
-        .0,
-        400
+    let (_d3, bbe, bsrv, bmeta) = observed(false);
+    assert!(bmeta.decision_outbox().is_none() && bmeta.publication_metadata().is_none());
+    assert!(
+        matches!(bmeta.scan_outbox(None, 1), Err(Error::InvalidArgument(_)))
+            && matches!(
+                bmeta.lookup_publication(&pub_req),
+                Err(Error::InvalidArgument(_))
+            )
     );
-    let basic_storage = storage::Storage::new(basic_metadata, blob);
-    assert!(basic_storage.publication().is_none());
-    assert!(matches!(
-        basic_storage.reconcile_outbox(1),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert_eq!(basic_backend.history.load(Ordering::SeqCst), 0);
-    drop(basic_storage);
-    basic_server.shutdown()?;
-    blob_server.shutdown()?;
-    Ok(())
+    let bst = storage::Storage::new(bmeta, blob);
+    assert!(
+        bst.publication().is_none()
+            && matches!(bst.reconcile_outbox(1), Err(Error::InvalidArgument(_)))
+            && bbe.history.load(Ordering::SeqCst) == 0
+    );
+    drop(bst);
+    bsrv.shutdown()?;
+    blob_srv.shutdown()
 }

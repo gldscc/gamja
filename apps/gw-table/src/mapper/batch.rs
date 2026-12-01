@@ -429,178 +429,96 @@ fn encode_unprocessed_writes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{
-        replication::ReplicaGroupId,
-        table::{
-            AbortTransactReq, AttributeType, AttributeValue, BatchGetResp, BatchGetTableItems,
-            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq,
-            GetItemResp, Item, KeyAttribute, KeyScalar, KeySchema, PartitionDirectorySnapshot,
-            PartitionRange, PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput,
-            PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableMetricsSnapshot,
-            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        },
+    use crate::test_support::{
+        ConcurrencyProbe, MapCluster, TestTablePort, encode_pk, impl_table_port, make_range,
+        make_schema, split_dir, test_adm,
+    };
+    use contracts::table::{
+        AttributeValue, BatchGetResp, BatchGetTableItems, BatchWriteResp, GetItemReq, GetItemResp,
+        Item, KeyScalar, PartitionDirectorySnapshot,
     };
     use model::{Error as ModelError, Result as ModelResult};
     use serde_json::json;
     use std::{
         collections::BTreeSet,
         sync::{
-            Condvar, Mutex,
+            Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
-        time::Duration,
     };
 
     #[derive(Default)]
-    struct InFlightTracker {
-        active: usize,
-        peak: usize,
-    }
-
-    struct ConcurrencyProbe {
-        state: Mutex<InFlightTracker>,
-        cv: Condvar,
-        expected: usize,
-    }
-
-    impl ConcurrencyProbe {
-        fn new(expected: usize) -> Self {
-            Self {
-                state: Mutex::new(InFlightTracker::default()),
-                cv: Condvar::new(),
-                expected,
-            }
-        }
-
-        fn enter_and_wait(&self) {
-            let mut g = self.state.lock().unwrap();
-            g.active += 1;
-            g.peak = g.peak.max(g.active);
-            self.cv.notify_all();
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while g.peak < self.expected {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (next, _) = self.cv.wait_timeout(g, remaining).unwrap();
-                g = next;
-            }
-            g.active -= 1;
-        }
-
-        fn peak(&self) -> usize {
-            self.state.lock().unwrap().peak
-        }
-    }
-
-    struct MockBatchPort {
+    struct MockBatch {
         rows: Mutex<BTreeMap<String, Item>>,
-        unprocessed_get_pks: Mutex<BTreeSet<String>>,
-        unprocessed_write_pks: Mutex<BTreeSet<String>>,
-        fail_moved_once: AtomicBool,
-        get_item_calls: AtomicUsize,
-        batch_get_calls: AtomicUsize,
-        batch_write_calls: AtomicUsize,
+        unp_get: Mutex<BTreeSet<String>>,
+        unp_write: Mutex<BTreeSet<String>>,
+        fail_moved: AtomicBool,
+        get_calls: AtomicUsize,
+        bg_calls: AtomicUsize,
         probe: Option<Arc<ConcurrencyProbe>>,
     }
-
-    impl MockBatchPort {
-        fn new(probe: Option<Arc<ConcurrencyProbe>>) -> Self {
+    impl MockBatch {
+        fn with_probe(probe: Option<Arc<ConcurrencyProbe>>) -> Self {
             Self {
-                rows: Mutex::new(BTreeMap::new()),
-                unprocessed_get_pks: Mutex::new(BTreeSet::new()),
-                unprocessed_write_pks: Mutex::new(BTreeSet::new()),
-                fail_moved_once: AtomicBool::new(false),
-                get_item_calls: AtomicUsize::new(0),
-                batch_get_calls: AtomicUsize::new(0),
-                batch_write_calls: AtomicUsize::new(0),
                 probe,
+                ..Default::default()
             }
         }
-
-        fn insert_row(&self, pk: &str) {
-            let mut item = Item::new();
-            item.insert("pk".into(), AttributeValue::S(pk.to_owned()));
-            item.insert("val".into(), AttributeValue::S(format!("v-{pk}")));
-            self.rows.lock().unwrap().insert(pk.to_owned(), item);
+        fn put(&self, pk: &str) {
+            self.rows.lock().unwrap().insert(
+                pk.into(),
+                BTreeMap::from([("pk".into(), AttributeValue::S(pk.into()))]),
+            );
         }
     }
-
-    impl TablePort for MockBatchPort {
-        fn put_item(&self, _req: &PutItemReq) -> ModelResult<PutItemResp> {
-            Err(ModelError::InvalidArgument("unused"))
+    impl TestTablePort for MockBatch {
+        fn get_item(&self, _: &GetItemReq) -> ModelResult<GetItemResp> {
+            self.get_calls.fetch_add(1, Ordering::Relaxed);
+            Err(ModelError::InvalidArgument("no get_item fallback"))
         }
-
-        fn get_item(&self, _req: &GetItemReq) -> ModelResult<GetItemResp> {
-            self.get_item_calls.fetch_add(1, Ordering::Relaxed);
-            Err(ModelError::InvalidArgument(
-                "multi-partition BatchGet must not fall back to get_item",
-            ))
-        }
-
-        fn update_item(&self, _req: &UpdateItemReq) -> ModelResult<UpdateItemResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn delete_item(&self, _req: &DeleteItemReq) -> ModelResult<DeleteItemResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn query(&self, _req: &QueryReq) -> ModelResult<QueryResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn scan(&self, _req: &ScanReq) -> ModelResult<ScanResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
         fn batch_get(&self, req: &BatchGetReq) -> ModelResult<BatchGetResp> {
-            self.batch_get_calls.fetch_add(1, Ordering::Relaxed);
-            if let Some(probe) = &self.probe {
-                probe.enter_and_wait();
+            self.bg_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(p) = &self.probe {
+                p.enter_and_wait();
             }
-            if self.fail_moved_once.swap(false, Ordering::AcqRel) {
+            if self.fail_moved.swap(false, Ordering::AcqRel) {
                 return Err(ModelError::Conflict("partition moved".into()));
             }
-            let rows = self.rows.lock().unwrap();
-            let unp = self.unprocessed_get_pks.lock().unwrap();
-            let mut tables = Vec::with_capacity(req.tables.len());
-            for entry in &req.tables {
-                let mut items = Vec::new();
-                let mut unprocessed_keys = Vec::new();
-                for k in &entry.keys {
-                    let KeyScalar::String(pk) = &k.pk else {
-                        continue;
-                    };
-                    if unp.contains(pk) {
-                        unprocessed_keys.push(k.clone());
-                    } else if let Some(it) = rows.get(pk) {
-                        items.push(it.clone());
+            let (rows, unp) = (self.rows.lock().unwrap(), self.unp_get.lock().unwrap());
+            let tables = req
+                .tables
+                .iter()
+                .map(|e| {
+                    let (mut items, mut unprocessed_keys) = (vec![], vec![]);
+                    for k in &e.keys {
+                        if let KeyScalar::String(pk) = &k.pk {
+                            if unp.contains(pk) {
+                                unprocessed_keys.push(k.clone());
+                            } else if let Some(it) = rows.get(pk) {
+                                items.push(it.clone());
+                            }
+                        }
                     }
-                }
-                tables.push(BatchGetTableItems {
-                    table_id: entry.table_id,
-                    items,
-                    unprocessed_keys,
-                });
-            }
+                    BatchGetTableItems {
+                        table_id: e.table_id,
+                        items,
+                        unprocessed_keys,
+                    }
+                })
+                .collect();
             Ok(BatchGetResp { tables })
         }
-
         fn batch_write(&self, req: &BatchWriteReq) -> ModelResult<BatchWriteResp> {
-            self.batch_write_calls.fetch_add(1, Ordering::Relaxed);
-            if let Some(probe) = &self.probe {
-                probe.enter_and_wait();
+            if let Some(p) = &self.probe {
+                p.enter_and_wait();
             }
-            let mut rows = self.rows.lock().unwrap();
-            let unp_pks = self.unprocessed_write_pks.lock().unwrap();
-            let mut unprocessed = Vec::new();
-            for entry in &req.tables {
-                let mut unp_ops = Vec::new();
-                for op in &entry.ops {
+            let (mut rows, unp) = (self.rows.lock().unwrap(), self.unp_write.lock().unwrap());
+            let mut unprocessed = vec![];
+            for e in &req.tables {
+                let mut uops = vec![];
+                for op in &e.ops {
                     let pk = match op {
-                        BatchWriteOp::Put(item) => match item.get("pk") {
+                        BatchWriteOp::Put(it) => match it.get("pk") {
                             Some(AttributeValue::S(s)) => s.clone(),
                             _ => String::new(),
                         },
@@ -609,363 +527,154 @@ mod tests {
                             _ => String::new(),
                         },
                     };
-                    if unp_pks.contains(&pk) {
-                        unp_ops.push(op.clone());
+                    if unp.contains(&pk) {
+                        uops.push(op.clone());
+                    } else if let BatchWriteOp::Put(it) = op {
+                        rows.insert(pk, it.clone());
                     } else {
-                        match op {
-                            BatchWriteOp::Put(item) => {
-                                rows.insert(pk, item.clone());
-                            }
-                            BatchWriteOp::Delete(_) => {
-                                rows.remove(&pk);
-                            }
-                        }
+                        rows.remove(&pk);
                     }
                 }
-                if !unp_ops.is_empty() {
+                if !uops.is_empty() {
                     unprocessed.push(BatchWriteTableOps {
-                        table_id: entry.table_id,
-                        ops: unp_ops,
+                        table_id: e.table_id,
+                        ops: uops,
                     });
                 }
             }
             Ok(BatchWriteResp { unprocessed })
         }
-
-        fn transact_write(&self, _req: &TransactWriteReq) -> ModelResult<TransactWriteResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn prepare_transact_item(
-            &self,
-            _req: &PrepareTransactReq,
-        ) -> ModelResult<PrepareTransactResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn commit_transact(&self, _req: &CommitTransactReq) -> ModelResult<()> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn abort_transact(&self, _req: &AbortTransactReq) -> ModelResult<()> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn table_metrics(&self, table_id: TableId) -> ModelResult<TableMetricsSnapshot> {
-            Ok(TableMetricsSnapshot {
-                table_id,
-                ..Default::default()
-            })
-        }
     }
+    impl_table_port!(MockBatch);
 
-    struct MockBatchExecutor {
-        schema: Arc<TableSchema>,
-        dir: Mutex<Arc<PartitionDirectorySnapshot>>,
-        refreshed_dir: Mutex<Option<Arc<PartitionDirectorySnapshot>>>,
-        ports: BTreeMap<PartitionId, Arc<MockBatchPort>>,
+    fn bcluster(probe: Option<Arc<ConcurrencyProbe>>) -> Arc<MapCluster<MockBatch>> {
+        let s = make_schema(42, "batch_tbl", false, 0, 0);
+        let d = split_dir(s.id, 1, &["m"]);
+        MapCluster::with_ports(
+            Some(s),
+            Some(d),
+            BTreeMap::from([
+                (
+                    PartitionId(1),
+                    Arc::new(MockBatch::with_probe(probe.clone())),
+                ),
+                (PartitionId(2), Arc::new(MockBatch::with_probe(probe))),
+            ]),
+        )
     }
-
-    impl MockBatchExecutor {
-        fn two_partition(probe: Option<Arc<ConcurrencyProbe>>) -> Self {
-            let schema = Arc::new(TableSchema {
-                id: TableId(42),
-                name: "batch_tbl".into(),
-                key_schema: KeySchema {
-                    partition_key: KeyAttribute {
-                        name: "pk".into(),
-                        kind: AttributeType::String,
-                    },
-                    sort_key: None,
-                },
-                lsis: Vec::new(),
-                gsis: Vec::new(),
-                vector_indexes: Vec::new(),
-                sparse_indexes: Vec::new(),
-                payload_indexes: Vec::new(),
-                multi_vector_indexes: Vec::new(),
-                ttl: None,
-                throughput: ProvisionedThroughput {
-                    read_capacity_units: 0,
-                    write_capacity_units: 0,
-                },
-                created_at_ms: 1_700_000_000_000,
-            });
-            let split_key = KeyScalar::String("m".into()).encode_order_key().unwrap();
-            let dir = Arc::new(PartitionDirectorySnapshot {
-                table_id: schema.id,
-                epoch: 1,
-                partitions: vec![
-                    PartitionRange {
-                        id: PartitionId(1),
-                        table_id: schema.id,
-                        start_key: Vec::new(),
-                        end_key: Some(split_key.clone()),
-                        group_id: ReplicaGroupId([1; 16]),
-                        epoch: 1,
-                    },
-                    PartitionRange {
-                        id: PartitionId(2),
-                        table_id: schema.id,
-                        start_key: split_key,
-                        end_key: None,
-                        group_id: ReplicaGroupId([2; 16]),
-                        epoch: 1,
-                    },
-                ],
-            });
-            let mut ports = BTreeMap::new();
-            ports.insert(PartitionId(1), Arc::new(MockBatchPort::new(probe.clone())));
-            ports.insert(PartitionId(2), Arc::new(MockBatchPort::new(probe)));
-            Self {
-                schema,
-                dir: Mutex::new(dir),
-                refreshed_dir: Mutex::new(None),
-                ports,
-            }
-        }
-    }
-
-    impl PartitionExecutor for MockBatchExecutor {
-        fn resolve_schema(&self, table_name: &str) -> Result<Arc<TableSchema>, DynamoError> {
-            if table_name == self.schema.name {
-                Ok(Arc::clone(&self.schema))
-            } else {
-                Err(DynamoError::not_found("table not found"))
-            }
-        }
-
-        fn resolve_schema_by_id(&self, table_id: TableId) -> Result<Arc<TableSchema>, DynamoError> {
-            if table_id == self.schema.id {
-                Ok(Arc::clone(&self.schema))
-            } else {
-                Err(DynamoError::not_found("table not found"))
-            }
-        }
-
-        fn directory(
-            &self,
-            _table_id: TableId,
-        ) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
-            Ok(Arc::clone(&self.dir.lock().unwrap()))
-        }
-
-        fn refresh_directory(
-            &self,
-            _table_id: TableId,
-        ) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
-            if let Some(new_dir) = self.refreshed_dir.lock().unwrap().take() {
-                *self.dir.lock().unwrap() = Arc::clone(&new_dir);
-                return Ok(new_dir);
-            }
-            self.directory(self.schema.id)
-        }
-
-        fn route_key(
-            &self,
-            _table_id: TableId,
-            pk_bytes: &[u8],
-        ) -> Result<PartitionRange, DynamoError> {
-            let dir = self.dir.lock().unwrap();
-            dir.locate(pk_bytes)
-                .cloned()
-                .map_err(|_| DynamoError::not_found("route missing"))
-        }
-
-        fn port_for_partition(
-            &self,
-            _table_id: TableId,
-            partition_id: PartitionId,
-        ) -> Result<Arc<dyn TablePort>, DynamoError> {
-            self.ports
-                .get(&partition_id)
-                .map(|p| Arc::clone(p) as Arc<dyn TablePort>)
-                .ok_or_else(|| DynamoError::not_found("partition missing"))
-        }
-
-        fn primary_port(&self) -> Result<Arc<dyn TablePort>, DynamoError> {
-            self.port_for_partition(self.schema.id, PartitionId(1))
-        }
+    fn pk_set(v: &Value) -> BTreeSet<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["pk"]["S"].as_str().unwrap().into())
+            .collect()
     }
 
     #[test]
-    fn multi_partition_batch_get_runs_in_parallel_and_aggregates_unprocessed() {
-        let probe = Arc::new(ConcurrencyProbe::new(2));
-        let exec = MockBatchExecutor::two_partition(Some(Arc::clone(&probe)));
-        exec.ports[&PartitionId(1)].insert_row("alpha");
-        exec.ports[&PartitionId(2)].insert_row("zeta");
-        exec.ports[&PartitionId(1)]
-            .unprocessed_get_pks
+    fn multi_partition_batch_get_write_parallel_unprocessed_and_split_retry() {
+        let adm = test_adm();
+        // 1. Parallel BatchGet + unprocessed aggregation + no get_item fallback.
+        let p = Arc::new(ConcurrencyProbe::new(2));
+        let ex = bcluster(Some(Arc::clone(&p)));
+        ex.port(PartitionId(1)).put("alpha");
+        ex.port(PartitionId(2)).put("zeta");
+        ex.port(PartitionId(1))
+            .unp_get
             .lock()
             .unwrap()
             .insert("beta".into());
-        exec.ports[&PartitionId(2)]
-            .unprocessed_get_pks
+        ex.port(PartitionId(2))
+            .unp_get
             .lock()
             .unwrap()
             .insert("omega".into());
-
-        let adm = TableAdmissionController::new(16, 1024 * 1024, 0, 0, 1).unwrap();
-        let body = json!({
-            "RequestItems": {
-                "batch_tbl": {
-                    "Keys": [
-                        { "pk": { "S": "alpha" } },
-                        { "pk": { "S": "beta" } },
-                        { "pk": { "S": "zeta" } },
-                        { "pk": { "S": "omega" } }
-                    ]
-                }
-            }
-        });
-
-        let resp = handle_batch_get(&body, &exec, &adm).unwrap();
-        assert_eq!(probe.peak(), 2);
+        let r = handle_batch_get(&json!({"RequestItems":{"batch_tbl":{"Keys":[{"pk":{"S":"alpha"}},{"pk":{"S":"beta"}},{"pk":{"S":"zeta"}},{"pk":{"S":"omega"}}]}}}), ex.as_ref(), &adm).unwrap();
+        assert_eq!(p.peak(), 2);
+        for pid in [PartitionId(1), PartitionId(2)] {
+            let port = ex.port(pid);
+            assert_eq!(
+                (
+                    port.get_calls.load(Ordering::Relaxed),
+                    port.bg_calls.load(Ordering::Relaxed)
+                ),
+                (0, 1)
+            );
+        }
         assert_eq!(
-            exec.ports[&PartitionId(1)]
-                .get_item_calls
-                .load(Ordering::Relaxed),
-            0
+            pk_set(&r["Responses"]["batch_tbl"]),
+            BTreeSet::from(["alpha".into(), "zeta".into()])
         );
         assert_eq!(
-            exec.ports[&PartitionId(2)]
-                .get_item_calls
-                .load(Ordering::Relaxed),
-            0
-        );
-        assert_eq!(
-            exec.ports[&PartitionId(1)]
-                .batch_get_calls
-                .load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            exec.ports[&PartitionId(2)]
-                .batch_get_calls
-                .load(Ordering::Relaxed),
-            1
+            pk_set(&r["UnprocessedKeys"]["batch_tbl"]["Keys"]),
+            BTreeSet::from(["beta".into(), "omega".into()])
         );
 
-        let found: BTreeSet<String> = resp["Responses"]["batch_tbl"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["pk"]["S"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(found, BTreeSet::from(["alpha".into(), "zeta".into()]));
-
-        let unp: BTreeSet<String> = resp["UnprocessedKeys"]["batch_tbl"]["Keys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|k| k["pk"]["S"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(unp, BTreeSet::from(["beta".into(), "omega".into()]));
-    }
-
-    #[test]
-    fn multi_partition_batch_get_retries_on_partition_moved() {
-        let mut exec = MockBatchExecutor::two_partition(None);
-        let p3 = Arc::new(MockBatchPort::new(None));
-        p3.insert_row("alpha");
-        exec.ports.insert(PartitionId(3), Arc::clone(&p3));
-        exec.ports[&PartitionId(2)].insert_row("zeta");
-        exec.ports[&PartitionId(1)]
-            .fail_moved_once
-            .store(true, Ordering::Release);
-
-        let split_key = KeyScalar::String("m".into()).encode_order_key().unwrap();
-        *exec.refreshed_dir.lock().unwrap() = Some(Arc::new(PartitionDirectorySnapshot {
-            table_id: exec.schema.id,
-            epoch: 2,
-            partitions: vec![
-                PartitionRange {
-                    id: PartitionId(3),
-                    table_id: exec.schema.id,
-                    start_key: Vec::new(),
-                    end_key: Some(split_key.clone()),
-                    group_id: ReplicaGroupId([3; 16]),
-                    epoch: 2,
-                },
-                PartitionRange {
-                    id: PartitionId(2),
-                    table_id: exec.schema.id,
-                    start_key: split_key,
-                    end_key: None,
-                    group_id: ReplicaGroupId([2; 16]),
-                    epoch: 2,
-                },
-            ],
-        }));
-
-        let adm = TableAdmissionController::new(16, 1024 * 1024, 0, 0, 1).unwrap();
-        let body = json!({
-            "RequestItems": {
-                "batch_tbl": {
-                    "Keys": [
-                        { "pk": { "S": "alpha" } },
-                        { "pk": { "S": "zeta" } }
-                    ]
-                }
-            }
-        });
-
-        let resp = handle_batch_get(&body, &exec, &adm).unwrap();
-        let found: BTreeSet<String> = resp["Responses"]["batch_tbl"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["pk"]["S"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(found, BTreeSet::from(["alpha".into(), "zeta".into()]));
-        assert_eq!(p3.batch_get_calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn multi_partition_batch_write_runs_in_parallel_and_aggregates_unprocessed() {
-        let probe = Arc::new(ConcurrencyProbe::new(2));
-        let exec = MockBatchExecutor::two_partition(Some(Arc::clone(&probe)));
-        exec.ports[&PartitionId(1)]
-            .unprocessed_write_pks
+        // 2. Parallel BatchWrite + unprocessed aggregation.
+        let wp = Arc::new(ConcurrencyProbe::new(2));
+        let wex = bcluster(Some(Arc::clone(&wp)));
+        wex.port(PartitionId(1))
+            .unp_write
             .lock()
             .unwrap()
             .insert("beta".into());
-        exec.ports[&PartitionId(2)]
-            .unprocessed_write_pks
+        wex.port(PartitionId(2))
+            .unp_write
             .lock()
             .unwrap()
             .insert("omega".into());
-
-        let adm = TableAdmissionController::new(16, 1024 * 1024, 0, 0, 1).unwrap();
-        let body = json!({
-            "RequestItems": {
-                "batch_tbl": [
-                    { "PutRequest": { "Item": { "pk": { "S": "alpha" } } } },
-                    { "PutRequest": { "Item": { "pk": { "S": "beta" } } } },
-                    { "PutRequest": { "Item": { "pk": { "S": "zeta" } } } },
-                    { "DeleteRequest": { "Key": { "pk": { "S": "omega" } } } }
-                ]
-            }
-        });
-
-        let resp = handle_batch_write(&body, &exec, &adm).unwrap();
-        assert_eq!(probe.peak(), 2);
+        let wr = handle_batch_write(&json!({"RequestItems":{"batch_tbl":[{"PutRequest":{"Item":{"pk":{"S":"alpha"}}}},{"PutRequest":{"Item":{"pk":{"S":"beta"}}}},{"PutRequest":{"Item":{"pk":{"S":"zeta"}}}},{"DeleteRequest":{"Key":{"pk":{"S":"omega"}}}}]}}), wex.as_ref(), &adm).unwrap();
+        assert_eq!(
+            (
+                wp.peak(),
+                wr["UnprocessedItems"]["batch_tbl"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            ),
+            (2, 2)
+        );
         assert!(
-            exec.ports[&PartitionId(1)]
+            wex.port(PartitionId(1))
                 .rows
                 .lock()
                 .unwrap()
                 .contains_key("alpha")
-        );
-        assert!(
-            exec.ports[&PartitionId(2)]
-                .rows
-                .lock()
-                .unwrap()
-                .contains_key("zeta")
+                && wex
+                    .port(PartitionId(2))
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .contains_key("zeta")
         );
 
-        let unp = resp["UnprocessedItems"]["batch_tbl"].as_array().unwrap();
-        assert_eq!(unp.len(), 2);
+        // 3. BatchGet retries on partition moved after directory refresh.
+        let rex = bcluster(None);
+        let p3 = Arc::new(MockBatch::default());
+        p3.put("alpha");
+        rex.ports
+            .lock()
+            .unwrap()
+            .insert(PartitionId(3), Arc::clone(&p3));
+        rex.port(PartitionId(2)).put("zeta");
+        rex.port(PartitionId(1))
+            .fail_moved
+            .store(true, Ordering::Release);
+        let sp = encode_pk("m");
+        *rex.refreshed_dir.lock().unwrap() = Some(Arc::new(PartitionDirectorySnapshot {
+            table_id: TableId(42),
+            epoch: 2,
+            partitions: vec![
+                make_range(3, TableId(42), vec![], Some(sp.clone()), 2),
+                make_range(2, TableId(42), sp, None, 2),
+            ],
+        }));
+        let rr = handle_batch_get(&json!({"RequestItems":{"batch_tbl":{"Keys":[{"pk":{"S":"alpha"}},{"pk":{"S":"zeta"}}]}}}), rex.as_ref(), &adm).unwrap();
+        assert_eq!(
+            (
+                pk_set(&rr["Responses"]["batch_tbl"]),
+                p3.bg_calls.load(Ordering::Relaxed)
+            ),
+            (BTreeSet::from(["alpha".into(), "zeta".into()]), 1)
+        );
     }
 }

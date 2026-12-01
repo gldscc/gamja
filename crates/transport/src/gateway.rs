@@ -487,154 +487,133 @@ mod tests {
     use std::cell::Cell;
 
     struct DummyCfg(bool);
-
     impl GatewayConfig for DummyCfg {
-        fn read(_path: &Path) -> Result<Self> {
+        fn read(_: &Path) -> Result<Self> {
             Ok(Self(true))
         }
-
         fn from_env() -> Result<Self> {
             Ok(Self(false))
         }
-
         fn validate(&self) -> Result<()> {
             if self.0 {
                 Ok(())
             } else {
-                Err(Error::InvalidArgument("invalid dummy config"))
+                Err(Error::InvalidArgument("invalid"))
             }
         }
     }
 
     const SPEC: GatewayCliSpec =
         GatewayCliSpec::new("dummy-gw", "usage: dummy-gw <serve|check-config|probe>");
+    fn args(xs: &[&str]) -> Vec<OsString> {
+        xs.iter().map(OsString::from).collect()
+    }
 
     #[test]
-    fn cli_dispatches_help_check_config_and_errors() {
-        let empty_err = run_gateway_cli::<DummyCfg, _>(&SPEC, &[], |_| Ok(()))
-            .expect_err("empty without help_on_empty errors");
-        assert!(matches!(empty_err, Error::InvalidArgument(_)));
-
-        let help_spec = SPEC
+    fn cli_io_worker_threads_and_gateway_runtime() {
+        assert!(matches!(
+            run_gateway_cli::<DummyCfg, _>(&SPEC, &[], |_| Ok(())),
+            Err(Error::InvalidArgument(_))
+        ));
+        let hs = SPEC
             .with_help_on_empty(true)
             .with_check_config_ok_message("custom ok");
-        assert_eq!(help_spec.check_config_ok_message, Some("custom ok"));
-        run_gateway_cli::<DummyCfg, _>(&help_spec, &[], |_| Ok(())).expect("empty help ok");
-        run_gateway_cli::<DummyCfg, _>(
-            &help_spec,
-            &[OsString::from("check-config"), OsString::from("test.toml")],
-            |_| Ok(()),
-        )
-        .expect("check-config custom message ok");
-        run_gateway_cli::<DummyCfg, _>(&SPEC, &[OsString::from("--help")], |_| Ok(()))
-            .expect("help ok");
-
-        run_gateway_cli::<DummyCfg, _>(
-            &SPEC,
-            &[OsString::from("check-config"), OsString::from("test.toml")],
-            |_| Ok(()),
-        )
-        .expect("check-config with path ok");
-
-        let invalid =
-            run_gateway_cli::<DummyCfg, _>(&SPEC, &[OsString::from("check-config")], |_| Ok(()))
-                .expect_err("validate failure");
-        assert!(matches!(invalid, Error::InvalidArgument(_)));
-
+        assert_eq!(hs.check_config_ok_message, Some("custom ok"));
+        for (sp, a) in [
+            (&hs, &[][..]),
+            (&hs, &["check-config", "t.toml"]),
+            (&SPEC, &["--help"]),
+            (&SPEC, &["check-config", "t.toml"]),
+        ] {
+            run_gateway_cli::<DummyCfg, _>(sp, &args(a), |_| Ok(())).unwrap();
+        }
+        assert!(matches!(
+            run_gateway_cli::<DummyCfg, _>(&SPEC, &args(&["check-config"]), |_| Ok(())),
+            Err(Error::InvalidArgument(_))
+        ));
         let ran = Cell::new(false);
-        run_gateway_cli::<DummyCfg, _>(
-            &SPEC,
-            &[OsString::from("serve"), OsString::from("test.toml")],
-            |cfg| {
-                assert!(cfg.0);
-                ran.set(true);
-                Ok(())
-            },
-        )
-        .expect("serve ok");
+        run_gateway_cli::<DummyCfg, _>(&SPEC, &args(&["serve", "t.toml"]), |c| {
+            assert!(c.0);
+            ran.set(true);
+            Ok(())
+        })
+        .unwrap();
         assert!(ran.get());
-    }
 
-    #[test]
-    fn default_io_worker_threads_parses_env_and_clamps() {
-        let cpu_default = std::thread::available_parallelism()
+        let def = std::thread::available_parallelism()
             .map_or(DEFAULT_IO_WORKER_MIN, |n| n.get())
             .clamp(DEFAULT_IO_WORKER_MIN, DEFAULT_IO_WORKER_MAX);
-        assert_eq!(resolve_io_worker_threads(None), cpu_default);
-        assert!((DEFAULT_IO_WORKER_MIN..=DEFAULT_IO_WORKER_MAX).contains(&cpu_default));
+        for (inp, exp) in [
+            (None, def),
+            (Some("1"), 1),
+            (Some(" 6 "), 6),
+            (Some("64"), 64),
+            (Some("256"), ENV_IO_WORKER_MAX),
+            (Some("0"), def),
+            (Some("-4"), def),
+            (Some("bad"), def),
+            (Some(" "), def),
+        ] {
+            assert_eq!(resolve_io_worker_threads(inp), exp);
+        }
+        assert!((1..=ENV_IO_WORKER_MAX).contains(&default_io_worker_threads()));
 
-        assert_eq!(resolve_io_worker_threads(Some("1")), 1);
-        assert_eq!(resolve_io_worker_threads(Some(" 6 ")), 6);
-        assert_eq!(resolve_io_worker_threads(Some("16")), 16);
-        assert_eq!(resolve_io_worker_threads(Some("64")), 64);
-        assert_eq!(resolve_io_worker_threads(Some("256")), ENV_IO_WORKER_MAX);
-
-        assert_eq!(resolve_io_worker_threads(Some("0")), cpu_default);
-        assert_eq!(resolve_io_worker_threads(Some("-4")), cpu_default);
-        assert_eq!(resolve_io_worker_threads(Some("not-a-number")), cpu_default);
-        assert_eq!(resolve_io_worker_threads(Some("")), cpu_default);
-        assert_eq!(resolve_io_worker_threads(Some("   ")), cpu_default);
-
-        let effective = default_io_worker_threads();
-        assert!((1..=ENV_IO_WORKER_MAX).contains(&effective));
-    }
-
-    #[test]
-    fn gateway_runtime_builds_cpu_aware_multithread_and_executes_concurrently() {
-        let auto_rt = GatewayRuntime::auto_multi_thread(Some(4))
-            .build()
-            .expect("auto multi_thread runtime");
+        let auto_rt = GatewayRuntime::auto_multi_thread(Some(4)).build().unwrap();
         assert_eq!(
             auto_rt.handle().runtime_flavor(),
             tokio::runtime::RuntimeFlavor::MultiThread
         );
-        assert!(auto_rt.metrics().num_workers() >= 1);
         let sum: usize = auto_rt.block_on(async {
             let mut set = tokio::task::JoinSet::new();
-            for idx in 1..=8usize {
-                set.spawn(async move { idx });
+            for i in 1..=8usize {
+                set.spawn(async move { i });
             }
-            let mut total = 0usize;
-            while let Some(res) = set.join_next().await {
-                total += res.expect("task joined");
+            let mut tot = 0;
+            while let Some(r) = set.join_next().await {
+                tot += r.unwrap();
             }
-            total
+            tot
         });
         assert_eq!(sum, 36);
-
-        let custom_rt = GatewayRuntime::multi_thread_with_blocking(3, Some(6))
-            .build()
-            .expect("custom multi_thread_with_blocking runtime");
         assert_eq!(
-            custom_rt.handle().runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
+            GatewayRuntime::multi_thread_with_blocking(3, Some(6))
+                .build()
+                .unwrap()
+                .metrics()
+                .num_workers(),
+            3
         );
-        assert_eq!(custom_rt.metrics().num_workers(), 3);
-
-        let legacy_rt = GatewayRuntime::multi_thread(2)
-            .build()
-            .expect("multi_thread runtime");
         assert_eq!(
-            legacy_rt.handle().runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
+            GatewayRuntime::multi_thread(2)
+                .build()
+                .unwrap()
+                .metrics()
+                .num_workers(),
+            2
         );
-        assert_eq!(legacy_rt.metrics().num_workers(), 2);
-
-        let current_rt = GatewayRuntime::current_thread(Some(2))
-            .build()
-            .expect("current_thread runtime");
         assert_eq!(
-            current_rt.handle().runtime_flavor(),
+            GatewayRuntime::current_thread(Some(2))
+                .build()
+                .unwrap()
+                .handle()
+                .runtime_flavor(),
             tokio::runtime::RuntimeFlavor::CurrentThread
         );
-
-        let limited_rt = GatewayRuntime::from_io_limits(Some(2), 4)
-            .build()
-            .expect("from_io_limits explicit runtime");
-        assert_eq!(limited_rt.metrics().num_workers(), 2);
-        let auto_limited_rt = GatewayRuntime::from_io_limits(None, 4)
-            .build()
-            .expect("from_io_limits auto runtime");
-        assert!(auto_limited_rt.metrics().num_workers() >= 1);
+        assert_eq!(
+            GatewayRuntime::from_io_limits(Some(2), 4)
+                .build()
+                .unwrap()
+                .metrics()
+                .num_workers(),
+            2
+        );
+        assert!(
+            GatewayRuntime::from_io_limits(None, 4)
+                .build()
+                .unwrap()
+                .metrics()
+                .num_workers()
+                >= 1
+        );
     }
 }

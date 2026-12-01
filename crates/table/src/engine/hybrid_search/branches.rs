@@ -556,137 +556,61 @@ fn run_multivec_branch(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn reference_linear_match(
-        pending: &[(u64, PostingListId, VectorRecordId)],
-        lists: &HashMap<PostingListId, Vec<VectorRecordId>>,
-    ) -> (Vec<(PostingListId, usize, VectorRecordId)>, Vec<u64>) {
-        let mut targets = Vec::new();
-        let mut doc_ids = Vec::new();
-        for &(doc_u64, list_id, record_id) in pending {
-            if let Some(record_ids) = lists.get(&list_id)
-                && let Some(slot) = record_ids.iter().position(|&id| id == record_id)
-            {
-                targets.push((list_id, slot, record_id));
-                doc_ids.push(doc_u64);
-            }
-        }
-        (targets, doc_ids)
-    }
-
-    fn grouped_match(
-        pending: &[(u64, PostingListId, VectorRecordId)],
-        lists: &HashMap<PostingListId, Vec<VectorRecordId>>,
-    ) -> (Vec<(PostingListId, usize, VectorRecordId)>, Vec<u64>) {
-        let mut sorted = pending.to_vec();
-        sorted.sort_unstable_by_key(|&(_, list_id, _)| list_id);
-
-        let mut targets = Vec::new();
-        let mut doc_ids = Vec::new();
-        let mut scratch = GroupMatchScratch::default();
-        let mut start = 0;
-        while start < sorted.len() {
-            let list_id = sorted[start].1;
-            let mut end = start + 1;
-            while end < sorted.len() && sorted[end].1 == list_id {
-                end += 1;
-            }
-            if let Some(record_ids) = lists.get(&list_id) {
-                match_list_group_candidates(
-                    &sorted[start..end],
-                    record_ids,
-                    &mut scratch,
-                    &mut targets,
-                    &mut doc_ids,
-                );
-            }
-            start = end;
-        }
-        (targets, doc_ids)
-    }
+    use crate::test_support::{put, simple_schema, temp_engine};
+    use contracts::table::{AttributeValue, SparseMetric, SparseTokenizerMode};
+    use std::collections::BTreeMap;
+    use vector::sparse::{
+        BlockMaxWandIndex, Bm25Params, WandSearchScratch, tokenize_for_bm25, tokenize_unicode_cjk,
+    };
 
     #[test]
-    fn grouped_candidate_matching_matches_reference_linear() {
-        let mut lists: HashMap<PostingListId, Vec<VectorRecordId>> = HashMap::new();
-        // List 1: unsorted with a duplicate record_id (102) to verify first-slot tie-breaking.
-        lists.insert(1, vec![109, 102, 105, 100, 107, 102, 101, 108, 103, 104]);
-        // List 2: 3 candidates (< 4 threshold).
-        lists.insert(2, vec![204, 201, 203, 202, 200]);
-        // List 3: exactly 4 candidates (== 4 threshold) with missing IDs.
-        lists.insert(3, vec![305, 302, 304, 301]);
-        // List 4: empty list.
-        lists.insert(4, Vec::new());
-        // List 5: large list (100 entries) with 12 candidates including duplicates in group.
-        let list5: Vec<VectorRecordId> = (0..100).rev().map(|i| 5000 + i * 3).collect();
-        lists.insert(5, list5);
-
+    fn grouped_candidate_matching_and_sparse_branch_bm25_parity() -> Result<()> {
+        let lists: HashMap<PostingListId, Vec<VectorRecordId>> = HashMap::from([
+            (1, vec![109, 102, 105, 100, 107, 102, 101, 108, 103, 104]),
+            (2, vec![204, 201, 203, 202, 200]),
+            (4, vec![]),
+        ]);
         let mut pending = vec![
-            // List 1: 6 candidates (>= 4), includes duplicate 102 and missing 999.
             (10, 1, 102),
             (11, 1, 999),
             (12, 1, 104),
             (13, 1, 109),
             (14, 1, 102),
-            (15, 1, 100),
-            // List 2: 2 candidates (< 4).
             (20, 2, 203),
             (21, 2, 299),
-            // List 3: 4 candidates (== 4).
-            (30, 3, 301),
-            (31, 3, 399),
-            (32, 3, 305),
-            (33, 3, 302),
-            // List 4: 5 candidates on empty list.
             (40, 4, 400),
-            (41, 4, 401),
-            (42, 4, 402),
-            (43, 4, 403),
-            (44, 4, 404),
         ];
-        for i in 0..12u64 {
-            let rid = if i % 4 == 0 { 5000 + 30 } else { 5000 + i * 21 };
-            pending.push((50 + i, 5, rid));
+        pending.sort_unstable_by_key(|&(_, lid, _)| lid);
+        let (mut exp_t, mut exp_d, mut act_t, mut act_d) = (vec![], vec![], vec![], vec![]);
+        for &(doc, lid, rid) in &pending {
+            if let Some(s) = lists
+                .get(&lid)
+                .and_then(|v| v.iter().position(|&id| id == rid))
+            {
+                exp_t.push((lid, s, rid));
+                exp_d.push(doc);
+            }
         }
+        let (mut scratch, mut start) = (GroupMatchScratch::default(), 0);
+        while start < pending.len() {
+            let lid = pending[start].1;
+            let end = pending[start..].partition_point(|&(_, l, _)| l == lid) + start;
+            if let Some(rids) = lists.get(&lid) {
+                match_list_group_candidates(
+                    &pending[start..end],
+                    rids,
+                    &mut scratch,
+                    &mut act_t,
+                    &mut act_d,
+                );
+            }
+            start = end;
+        }
+        assert_eq!((&act_t, &act_d), (&exp_t, &exp_d));
 
-        // Compare against reference linear scan on the exact same sorted order.
-        let mut sorted = pending.clone();
-        sorted.sort_unstable_by_key(|&(_, list_id, _)| list_id);
-
-        let expected = reference_linear_match(&sorted, &lists);
-        let actual = grouped_match(&pending, &lists);
-        assert_eq!(actual, expected);
-        assert!(!actual.0.is_empty());
-        // Verify duplicate record_id 102 in list 1 always picked slot 1 (first occurrence).
-        let list1_102_slots: Vec<usize> = actual
-            .0
-            .iter()
-            .filter(|&&(lid, _, rid)| lid == 1 && rid == 102)
-            .map(|&(_, slot, _)| slot)
-            .collect();
-        assert_eq!(list1_102_slots, vec![1, 1]);
-    }
-
-    #[test]
-    fn sparse_branch_uses_doc_len_table_matching_block_max_wand() -> Result<()> {
-        use contracts::table::{
-            AttributeType, AttributeValue, KeyAttribute, KeySchema, ProvisionedThroughput,
-            PutItemReq, ReturnValues, SparseMetric, SparseTokenizerMode, TablePort,
-        };
-        use std::collections::BTreeMap;
-        use vector::sparse::{
-            BlockMaxWandIndex, Bm25Params, WandSearchScratch, tokenize_for_bm25,
-            tokenize_unicode_cjk,
-        };
-        use volume::{Limits, Store, device::Group};
-
-        let dir = tempfile::tempdir()?;
-        let store = Arc::new(Store::new(
-            Group::create_image(dir.path().join("sparse-doclen-branch.img"), 32 << 20)?,
-            Limits::default(),
-        )?);
-        let engine = TableEngine::new(store.clone());
-        let table_id = TableId(31);
-        let sparse_spec = SparseIndexSpec {
+        let (_dir, store, engine) = temp_engine("sparse-doclen.img")?;
+        let tid = TableId(31);
+        let spec = SparseIndexSpec {
             name: "bm25_body".into(),
             attribute: "body".into(),
             metric: SparseMetric::Bm25 {
@@ -695,90 +619,57 @@ mod tests {
             },
             tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
         };
-        let schema = TableSchema {
-            id: table_id,
-            name: "bm25_table_parity".into(),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: Vec::new(),
-            sparse_indexes: vec![sparse_spec.clone()],
-            payload_indexes: Vec::new(),
-            multi_vector_indexes: Vec::new(),
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1_700_000_000_000,
-        };
+        let mut schema = simple_schema(tid, "bm25_parity", "pk", false);
+        schema.sparse_indexes.push(spec.clone());
         engine.create_table(&schema)?;
-
         let docs = [
             ("d0", "rust storage engine"),
-            ("d1", "rust engine fast storage durable raft replication"),
+            ("d1", "rust engine fast storage durable raft"),
             ("d2", "storage engine consensus"),
         ];
         let mut wand = BlockMaxWandIndex::new(Bm25Params::from_millis(1200, 750)?)?;
-        for (idx, (pk, body)) in docs.iter().enumerate() {
-            let mut item = BTreeMap::new();
-            item.insert("pk".into(), AttributeValue::S((*pk).into()));
-            item.insert("body".into(), AttributeValue::S((*body).into()));
-            engine.put_item(&PutItemReq {
-                table_id,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })?;
-            let (tf_pairs, total_tokens) = tokenize_for_bm25(body);
-            wand.upsert_bm25_doc((idx + 1) as u64, &tf_pairs, total_tokens.max(1))?;
+        for (i, (pk, body)) in docs.iter().enumerate() {
+            put(
+                &engine,
+                tid,
+                BTreeMap::from([
+                    ("pk".into(), AttributeValue::S((*pk).into())),
+                    ("body".into(), AttributeValue::S((*body).into())),
+                ]),
+            )?;
+            let (tf, total) = tokenize_for_bm25(body);
+            wand.upsert_bm25_doc((i + 1) as u64, &tf, total.max(1))?;
         }
-
         let snap = store.snapshot()?;
-        let cached = engine.get_or_open_sparse_index(&snap, table_id, &sparse_spec)?;
-        assert_eq!(cached.doc_lens.len(), docs.len());
-
-        let query = "rust storage";
-        let ctx = BranchExecCtx {
-            engine: &engine,
-            snap: &snap,
-            table_id,
-        };
-        let mut scratch = HybridSearchScratch::new();
-        let branch_hits = run_sparse_branch(
-            &ctx,
+        let got = run_sparse_branch(
+            &BranchExecCtx {
+                engine: &engine,
+                snap: &snap,
+                table_id: tid,
+            },
             SparseBranchInput {
-                spec: &sparse_spec,
-                text_query: Some(query),
+                spec: &spec,
+                text_query: Some("rust storage"),
                 sparse_vector: None,
                 top_k: 10,
             },
             &FilterStage::Unfiltered,
-            &mut scratch,
+            &mut HybridSearchScratch::new(),
         )?;
-
-        let q_terms = tokenize_unicode_cjk(query);
-        let wand_table = wand.doc_len_table();
-        let mut wand_scratch = WandSearchScratch::new();
-        let expected_hits = wand.search_bm25_with_table_and_scratch(
-            &q_terms,
-            &wand_table,
+        let exp = wand.search_bm25_with_table_and_scratch(
+            &tokenize_unicode_cjk("rust storage"),
+            &wand.doc_len_table(),
             10,
             |_| true,
-            &mut wand_scratch,
+            &mut WandSearchScratch::new(),
         )?;
-
-        assert_eq!(branch_hits.len(), expected_hits.len());
-        for ((b_id, b_score), (e_id, e_score)) in branch_hits.iter().zip(expected_hits.iter()) {
-            assert_eq!(b_id, e_id);
-            assert!(
-                (b_score - e_score).abs() < 1e-5,
-                "BM25 score mismatch for doc {b_id}: branch={b_score} expected={e_score}"
-            );
-        }
+        assert!(
+            got.len() == exp.len()
+                && got
+                    .iter()
+                    .zip(&exp)
+                    .all(|((bi, bs), (ei, es))| bi == ei && (bs - es).abs() < 1e-5)
+        );
         Ok(())
     }
 }

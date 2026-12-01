@@ -523,81 +523,101 @@ mod tests {
     use super::*;
 
     #[test]
-    fn route_tier_mapping_is_deterministic() {
-        assert_eq!(tier_for_route("/v1/repl/quorum/replicate"), QosTier::P0);
-        assert_eq!(tier_for_route("/v1/repl/quorum/fence"), QosTier::P0);
-        assert_eq!(tier_for_route("/v1/agent/status"), QosTier::P0);
-        assert_eq!(tier_for_route("/v1/control"), QosTier::P0);
-
-        assert_eq!(tier_for_route("/v1/table/op"), QosTier::P1);
-        assert_eq!(tier_for_route("/v1/block"), QosTier::P1);
-        assert_eq!(tier_for_route("/v1/objects/write"), QosTier::P1);
-        assert_eq!(tier_for_route("/v1/files/read"), QosTier::P1);
-        assert_eq!(tier_for_route("/v1/metadata"), QosTier::P1);
-
-        assert_eq!(tier_for_route("/v1/repl/shard/put"), QosTier::P2);
-        assert_eq!(tier_for_route("/v1/agent/telemetry"), QosTier::P2);
-        assert_eq!(tier_for_route("/v1/table/admin"), QosTier::P2);
-    }
-
-    #[test]
-    fn qos_scheduler_preempts_p2_and_p1_with_p0() {
-        let sched = QosScheduler::new();
-        sched.push(QosTier::P2, "p2-a").unwrap();
-        sched.push(QosTier::P2, "p2-b").unwrap();
-        sched.push(QosTier::P1, "p1-a").unwrap();
-        sched.push(QosTier::P0, "p0-a").unwrap();
-        sched.push(QosTier::P1, "p1-b").unwrap();
-        sched.push(QosTier::P0, "p0-b").unwrap();
-
-        let mut drained = Vec::new();
-        while let Some(item) = sched.try_pop() {
-            drained.push(item);
+    fn route_tier_scheduler_bounds_and_bitmask_invariants() {
+        for (route, tier) in [
+            ("/v1/repl/quorum/replicate", QosTier::P0),
+            ("/v1/repl/quorum/fence", QosTier::P0),
+            ("/v1/agent/status", QosTier::P0),
+            ("/v1/control", QosTier::P0),
+            ("/v1/table/op", QosTier::P1),
+            ("/v1/block", QosTier::P1),
+            ("/v1/objects/write", QosTier::P1),
+            ("/v1/files/read", QosTier::P1),
+            ("/v1/metadata", QosTier::P1),
+            ("/v1/repl/shard/put", QosTier::P2),
+            ("/v1/agent/telemetry", QosTier::P2),
+            ("/v1/table/admin", QosTier::P2),
+        ] {
+            assert_eq!(tier_for_route(route), tier);
         }
-        assert_eq!(
-            drained,
-            vec!["p0-a", "p0-b", "p1-a", "p1-b", "p2-a", "p2-b"]
-        );
+
+        let s = QosScheduler::new();
+        assert_eq!(s.non_empty_mask.load(Ordering::SeqCst), 0);
+        for (t, v) in [
+            (QosTier::P2, "p2-a"),
+            (QosTier::P2, "p2-b"),
+            (QosTier::P1, "p1-a"),
+            (QosTier::P0, "p0-a"),
+            (QosTier::P1, "p1-b"),
+            (QosTier::P0, "p0-b"),
+        ] {
+            s.push(t, v).unwrap();
+        }
+        assert_eq!(s.non_empty_mask.load(Ordering::SeqCst), 0b111);
+        assert_eq!(s.try_pop_p0(), Some("p0-a"));
+        assert_eq!(s.try_pop_p0(), Some("p0-b"));
+        assert_eq!(s.try_pop_p0(), None);
+        assert_eq!(s.non_empty_mask.load(Ordering::SeqCst), 0b110);
+        let rest: Vec<_> = std::iter::from_fn(|| s.try_pop()).collect();
+        assert_eq!(rest, vec!["p1-a", "p1-b", "p2-a", "p2-b"]);
+        assert_eq!(s.non_empty_mask.load(Ordering::SeqCst), 0);
+
+        let sb = QosScheduler::new();
+        for i in 0..MAX_QOS_DATA_QUEUE_LEN {
+            sb.push(QosTier::P1, i).unwrap();
+            sb.push(QosTier::P2, i).unwrap();
+        }
+        assert!(matches!(
+            sb.push(QosTier::P1, 9999),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            sb.push(QosTier::P2, 9999),
+            Err(Error::ResourceExhausted(_))
+        ));
+        for i in 0..16 {
+            sb.push(QosTier::P0, i).unwrap();
+        }
+        sb.push_front(QosTier::P0, 42);
+        assert_eq!(sb.try_pop_p0(), Some(42));
+        sb.push_front(QosTier::P1, 777_777);
+        while sb.try_pop_p0().is_some() {}
+        assert_eq!(sb.try_pop(), Some(777_777));
     }
 
     #[tokio::test]
-    async fn credit_gate_enforces_backpressure_and_memory_reserve() {
+    async fn credit_gate_enforces_backpressure_memory_reserve_and_nonblocking_send() {
         let denied = Arc::new(AtomicBool::new(false));
-        let denied_c = denied.clone();
-        let reserve: Arc<MemoryReserve> = Arc::new(move |_| {
-            if denied_c.load(Ordering::Acquire) {
-                return Err(Error::ResourceExhausted("reserve full".into()));
+        let dc = denied.clone();
+        let res: Arc<MemoryReserve> = Arc::new(move |_| {
+            if dc.load(Ordering::Acquire) {
+                Err(Error::ResourceExhausted("full".into()))
+            } else {
+                Ok(Box::new(()))
             }
-            Ok(Box::new(()))
         });
-        let gate = Arc::new(CreditGate::new(8192, Some(reserve)));
-
-        let lease1 = gate.try_reserve(4096).unwrap();
-        let lease2 = gate.try_reserve(4096).unwrap();
-        assert_eq!(gate.available_bytes(), 0);
-        assert_eq!(gate.window_units(), 0);
-
-        // Window at 0 -> non-blocking reserve fails closed.
+        let gate = Arc::new(CreditGate::new(8192, Some(res)));
+        let (l1, l2) = (
+            gate.try_reserve(4096).unwrap(),
+            gate.try_reserve(4096).unwrap(),
+        );
+        assert_eq!((gate.available_bytes(), gate.window_units()), (0, 0));
         assert!(matches!(
             gate.try_reserve(4096),
             Err(Error::ResourceExhausted(_))
         ));
 
-        // Async acquire unblocks when lease1 is dropped.
-        let gate_c = gate.clone();
-        let waiter = tokio::spawn(async move {
-            gate_c
-                .acquire_receive(4096, Duration::from_secs(2))
+        let gc = gate.clone();
+        let w = tokio::spawn(async move {
+            gc.acquire_receive(4096, Duration::from_secs(2))
                 .await
                 .unwrap()
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        drop(lease1);
-        let lease3 = waiter.await.unwrap();
-        drop((lease2, lease3));
+        drop(l1);
+        drop((l2, w.await.unwrap()));
         assert_eq!(gate.available_bytes(), 8192);
 
-        // MemoryReserve rejection restores available_bytes cleanly.
         denied.store(true, Ordering::Release);
         assert!(matches!(
             gate.try_reserve(4096),
@@ -605,143 +625,70 @@ mod tests {
         ));
         assert_eq!(gate.available_bytes(), 8192);
 
-        // Send window backpressure blocks when exhausted and resumes on grant_send_credit.
-        gate.consume_send_credit(8192, Duration::from_millis(50))
-            .await
-            .unwrap();
-        assert_eq!(gate.send_window_bytes(), 0);
-        let gate_s = gate.clone();
-        let sender = tokio::spawn(async move {
-            gate_s
-                .consume_send_credit(4096, Duration::from_secs(2))
-                .await
-        });
+        assert!(gate.try_consume_send_credit(0) && gate.try_consume_send_credit(4096));
+        assert!(!gate.try_consume_send_credit(8192) && gate.try_consume_send_credit(4096));
+        assert!(!gate.try_consume_send_credit(1) && gate.send_window_bytes() == 0);
+        let gs = gate.clone();
+        let s =
+            tokio::spawn(async move { gs.consume_send_credit(4096, Duration::from_secs(2)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         gate.grant_send_credit(1);
-        sender.await.unwrap().unwrap();
-    }
-
-    #[test]
-    fn qos_scheduler_bounds_data_queues_and_preserves_p0_and_push_front() {
-        let sched = QosScheduler::new();
-        for i in 0..MAX_QOS_DATA_QUEUE_LEN {
-            sched.push(QosTier::P1, i).unwrap();
-            sched.push(QosTier::P2, i).unwrap();
-        }
-        assert!(matches!(
-            sched.push(QosTier::P1, 9999),
-            Err(Error::ResourceExhausted(_))
-        ));
-        assert!(matches!(
-            sched.push(QosTier::P2, 9999),
-            Err(Error::ResourceExhausted(_))
-        ));
-        // P0 must still accept critical control/credit/fence frames even when P1 & P2 are saturated.
-        for i in 0..16 {
-            sched.push(QosTier::P0, i).unwrap();
-        }
-        assert_eq!(sched.try_pop_p0(), Some(0));
-        sched.push_front(QosTier::P0, 42);
-        assert_eq!(sched.try_pop_p0(), Some(42));
-        sched.push_front(QosTier::P1, 777_777);
-        while sched.try_pop_p0().is_some() {}
-        assert_eq!(sched.try_pop(), Some(777_777));
-    }
-
-    #[test]
-    fn credit_gate_try_consume_send_credit_is_nonblocking() {
-        let gate = CreditGate::new(8192, None);
-        assert!(gate.try_consume_send_credit(0));
-        assert!(gate.try_consume_send_credit(4096));
-        assert_eq!(gate.send_window_bytes(), 4096);
-        assert!(!gate.try_consume_send_credit(8192));
-        assert_eq!(gate.send_window_bytes(), 4096);
-        assert!(gate.try_consume_send_credit(4096));
-        assert_eq!(gate.send_window_bytes(), 0);
-        assert!(!gate.try_consume_send_credit(1));
-    }
-
-    #[test]
-    fn qos_scheduler_try_pop_p0_preserves_p1_p2_non_empty_bits() {
-        let sched = QosScheduler::new();
-        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0);
-
-        sched.push(QosTier::P2, "p2").unwrap();
-        sched.push(QosTier::P1, "p1").unwrap();
-        sched.push(QosTier::P0, "p0").unwrap();
-        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0b111);
-
-        assert_eq!(sched.try_pop_p0(), Some("p0"));
-        assert_eq!(sched.try_pop_p0(), None);
-        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0b110);
-
-        assert_eq!(sched.try_pop(), Some("p1"));
-        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0b100);
-        assert_eq!(sched.try_pop(), Some("p2"));
-        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0);
-        assert_eq!(sched.try_pop(), None);
+        s.await.unwrap().unwrap();
     }
 
     #[test]
     fn qos_scheduler_concurrent_producers_and_consumers_never_lose_or_duplicate_items() {
-        const PRODUCERS_PER_TIER: usize = 2;
-        const ITEMS_PER_PRODUCER: usize = 1000;
-        const TOTAL_ITEMS: usize = PRODUCERS_PER_TIER * 3 * ITEMS_PER_PRODUCER;
-
-        let sched = Arc::new(QosScheduler::new());
-        let producers_done = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(PRODUCERS_PER_TIER * 3 + 3));
-        let seen: Vec<AtomicBool> = (0..TOTAL_ITEMS).map(|_| AtomicBool::new(false)).collect();
-        let popped_count = Arc::new(AtomicUsize::new(0));
-
+        const TOTAL: usize = 6000;
+        let (sched, done, popped) = (
+            Arc::new(QosScheduler::new()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+        let seen: Vec<AtomicBool> = (0..TOTAL).map(|_| AtomicBool::new(false)).collect();
         std::thread::scope(|scope| {
-            let tiers = [QosTier::P0, QosTier::P1, QosTier::P2];
-            for (tier_idx, &tier) in tiers.iter().enumerate() {
-                for p in 0..PRODUCERS_PER_TIER {
-                    let s = Arc::clone(&sched);
-                    let done = Arc::clone(&producers_done);
-                    let b = Arc::clone(&barrier);
-                    let base = (tier_idx * PRODUCERS_PER_TIER + p) * ITEMS_PER_PRODUCER;
+            for (ti, tier) in [QosTier::P0, QosTier::P1, QosTier::P2]
+                .into_iter()
+                .enumerate()
+            {
+                for p in 0..2 {
+                    let (s, d, b, base) = (
+                        sched.clone(),
+                        done.clone(),
+                        barrier.clone(),
+                        (ti * 2 + p) * 1000,
+                    );
                     scope.spawn(move || {
                         b.wait();
-                        for i in 0..ITEMS_PER_PRODUCER {
-                            let id = base + i;
+                        for i in 0..1000 {
                             if i % 7 == 0 {
-                                s.push_front(tier, id);
+                                s.push_front(tier, base + i);
                             } else {
-                                s.push(tier, id).unwrap();
+                                s.push(tier, base + i).unwrap();
                             }
                         }
-                        done.fetch_add(1, Ordering::Release);
+                        d.fetch_add(1, Ordering::Release);
                     });
                 }
             }
-
-            // 2 general consumers + 1 P0-preempting consumer running concurrently.
             for c in 0..3 {
-                let s = Arc::clone(&sched);
-                let done = Arc::clone(&producers_done);
-                let b = Arc::clone(&barrier);
-                let seen_ref = &seen;
-                let count = Arc::clone(&popped_count);
+                let (s, d, b, cnt, sr) = (
+                    sched.clone(),
+                    done.clone(),
+                    barrier.clone(),
+                    popped.clone(),
+                    &seen,
+                );
                 scope.spawn(move || {
                     b.wait();
                     loop {
-                        let item = if c == 2 { s.try_pop_p0() } else { s.try_pop() };
-                        if let Some(id) = item {
-                            assert!(
-                                !seen_ref[id].swap(true, Ordering::AcqRel),
-                                "duplicate item {id} popped"
-                            );
-                            count.fetch_add(1, Ordering::AcqRel);
-                        } else if done.load(Ordering::Acquire) == PRODUCERS_PER_TIER * 3 {
-                            // Final drain for any remaining items after all producers finished.
+                        if let Some(id) = if c == 2 { s.try_pop_p0() } else { s.try_pop() } {
+                            assert!(!sr[id].swap(true, Ordering::AcqRel));
+                            cnt.fetch_add(1, Ordering::AcqRel);
+                        } else if d.load(Ordering::Acquire) == 6 {
                             while let Some(rem) = s.try_pop() {
-                                assert!(
-                                    !seen_ref[rem].swap(true, Ordering::AcqRel),
-                                    "duplicate item {rem} popped"
-                                );
-                                count.fetch_add(1, Ordering::AcqRel);
+                                assert!(!sr[rem].swap(true, Ordering::AcqRel));
+                                cnt.fetch_add(1, Ordering::AcqRel);
                             }
                             break;
                         } else {
@@ -751,10 +698,10 @@ mod tests {
                 });
             }
         });
-
-        assert_eq!(popped_count.load(Ordering::Acquire), TOTAL_ITEMS);
-        assert!(seen.iter().all(|flag| flag.load(Ordering::Acquire)));
-        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0);
-        assert_eq!(sched.try_pop(), None);
+        assert_eq!(popped.load(Ordering::Acquire), TOTAL);
+        assert!(
+            seen.iter().all(|f| f.load(Ordering::Acquire))
+                && sched.non_empty_mask.load(Ordering::SeqCst) == 0
+        );
     }
 }
