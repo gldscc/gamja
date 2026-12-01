@@ -2,10 +2,18 @@
 
 use super::{
     codec::{TableRpcRequest, Writer},
-    dto::{BatchWriteOp, BatchWriteTableOps, TransactWriteAction},
-    expr::ReturnValues,
+    dto::{
+        AckCdcReq, BatchGetReq, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CompactVectorsReq,
+        PollCdcReq, PrepareTransactReq, TransactId, TransactWriteAction, TransactWriteReq,
+        VectorQueryReq,
+    },
+    expr::{
+        ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, PutItemReq, QueryReq, ReturnValues,
+        ScanReq, UpdateItemReq,
+    },
     item::AttributeValue,
-    schema::MAX_PARTITION_BOUNDARY_BYTES,
+    partition::PartitionId,
+    schema::{MAX_PARTITION_BOUNDARY_BYTES, TableId},
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
@@ -34,6 +42,18 @@ impl Writer<'_> {
             self.write_attr(v, 0)?;
         }
         Ok(())
+    }
+
+    fn write_opt_cond(&mut self, cond: Option<&ConditionExpr>) -> Result<()> {
+        self.opt(cond, |w, c| {
+            w.write_expr_parts(&c.expression, &c.expr_attr_names, &c.expr_attr_values)
+        })
+    }
+
+    fn write_opt_filter(&mut self, filter: Option<&FilterExpr>) -> Result<()> {
+        self.opt(filter, |w, f| {
+            w.write_expr_parts(&f.expression, &f.expr_attr_names, &f.expr_attr_values)
+        })
     }
 
     fn write_rv(&mut self, rv: ReturnValues) {
@@ -70,9 +90,7 @@ impl Writer<'_> {
                 self.u8(1);
                 self.u64(table_id.0);
                 self.write_item(item)?;
-                self.opt(condition.as_ref(), |w, c| {
-                    w.write_expr_parts(&c.expression, &c.expr_attr_names, &c.expr_attr_values)
-                })?;
+                self.write_opt_cond(condition.as_ref())?;
             }
             TransactWriteAction::Update {
                 table_id,
@@ -88,9 +106,7 @@ impl Writer<'_> {
                     &update.expr_attr_names,
                     &update.expr_attr_values,
                 )?;
-                self.opt(condition.as_ref(), |w, c| {
-                    w.write_expr_parts(&c.expression, &c.expr_attr_names, &c.expr_attr_values)
-                })?;
+                self.write_opt_cond(condition.as_ref())?;
             }
             TransactWriteAction::Delete {
                 table_id,
@@ -100,9 +116,7 @@ impl Writer<'_> {
                 self.u8(3);
                 self.u64(table_id.0);
                 self.write_key(key)?;
-                self.opt(condition.as_ref(), |w, c| {
-                    w.write_expr_parts(&c.expression, &c.expr_attr_names, &c.expr_attr_values)
-                })?;
+                self.write_opt_cond(condition.as_ref())?;
             }
         }
         Ok(())
@@ -126,212 +140,238 @@ impl Writer<'_> {
 
     pub(crate) fn write_rpc_req(&mut self, req: &TableRpcRequest) -> Result<()> {
         match req {
-            TableRpcRequest::PutItem(r) => {
-                r.validate()?;
-                self.u8(0);
-                self.u64(r.table_id.0);
-                self.write_item(&r.item)?;
-                self.opt(r.condition.as_ref(), |w, c| {
-                    w.write_expr_parts(&c.expression, &c.expr_attr_names, &c.expr_attr_values)
-                })?;
-                self.write_rv(r.return_values);
-            }
-            TableRpcRequest::GetItem(r) => {
-                r.validate()?;
-                self.u8(1);
-                self.u64(r.table_id.0);
-                self.write_key(&r.key)?;
-                self.bool(r.consistent_read);
-                self.opt(r.projection_expr.as_deref(), |w, p| w.str(p))?;
-                self.write_names_map(&r.expr_attr_names)?;
-            }
-            TableRpcRequest::UpdateItem(r) => {
-                r.validate()?;
-                self.u8(2);
-                self.u64(r.table_id.0);
-                self.write_key(&r.key)?;
-                self.write_expr_parts(
-                    &r.update.expression,
-                    &r.update.expr_attr_names,
-                    &r.update.expr_attr_values,
-                )?;
-                self.opt(r.condition.as_ref(), |w, c| {
-                    w.write_expr_parts(&c.expression, &c.expr_attr_names, &c.expr_attr_values)
-                })?;
-                self.write_rv(r.return_values);
-            }
-            TableRpcRequest::DeleteItem(r) => {
-                r.validate()?;
-                self.u8(3);
-                self.u64(r.table_id.0);
-                self.write_key(&r.key)?;
-                self.opt(r.condition.as_ref(), |w, c| {
-                    w.write_expr_parts(&c.expression, &c.expr_attr_names, &c.expr_attr_values)
-                })?;
-                self.write_rv(r.return_values);
-            }
-            TableRpcRequest::Query(r) => {
-                r.validate()?;
-                self.u8(4);
-                self.u64(r.table_id.0);
-                self.opt(r.index_name.as_deref(), |w, s| w.str(s))?;
-                self.write_expr_parts(
-                    &r.key_condition.expression,
-                    &r.key_condition.expr_attr_names,
-                    &r.key_condition.expr_attr_values,
-                )?;
-                self.opt(r.filter.as_ref(), |w, f| {
-                    w.write_expr_parts(&f.expression, &f.expr_attr_names, &f.expr_attr_values)
-                })?;
-                self.opt(r.projection_expr.as_deref(), |w, s| w.str(s))?;
-                self.bool(r.consistent_read);
-                self.bool(r.scan_index_forward);
-                self.u32(r.limit as u32);
-                self.opt(r.exclusive_start_key.as_ref(), Self::write_key)?;
-            }
-            TableRpcRequest::Scan(r) => {
-                r.validate()?;
-                self.u8(5);
-                self.u64(r.table_id.0);
-                self.opt(r.index_name.as_deref(), |w, s| w.str(s))?;
-                self.opt(r.filter.as_ref(), |w, f| {
-                    w.write_expr_parts(&f.expression, &f.expr_attr_names, &f.expr_attr_values)
-                })?;
-                self.opt(r.projection_expr.as_deref(), |w, s| w.str(s))?;
-                self.bool(r.consistent_read);
-                self.u32(r.segment);
-                self.u32(r.total_segments);
-                self.u32(r.limit as u32);
-                self.opt(r.exclusive_start_key.as_ref(), Self::write_key)?;
-            }
-            TableRpcRequest::BatchGet(r) => {
-                r.validate()?;
-                self.u8(6);
-                self.vec(&r.tables, |w, t| {
-                    w.u64(t.table_id.0);
-                    w.vec(&t.keys, Self::write_key)?;
-                    w.bool(t.consistent_read);
-                    w.opt(t.projection_expr.as_deref(), |w, s| w.str(s))?;
-                    w.write_names_map(&t.expr_attr_names)
-                })?;
-            }
-            TableRpcRequest::BatchWrite(r) => {
-                r.validate()?;
-                self.u8(7);
-                self.write_batch_write_tables(&r.tables)?;
-            }
-            TableRpcRequest::TransactWrite(r) => {
-                r.validate()?;
-                self.u8(8);
-                self.opt(r.client_request_token.as_deref(), |w, s| w.str(s))?;
-                self.vec(&r.items, Self::write_tx_action)?;
-            }
-            TableRpcRequest::PrepareTransact(r) => {
-                r.validate()?;
-                self.u8(9);
-                self.buf.extend_from_slice(&r.tx_id.0);
-                self.u64(r.partition_id.0);
-                self.write_tx_action(&r.action)?;
-            }
+            TableRpcRequest::PutItem(r) => self.write_put_item(r),
+            TableRpcRequest::GetItem(r) => self.write_get_item(r),
+            TableRpcRequest::UpdateItem(r) => self.write_update_item(r),
+            TableRpcRequest::DeleteItem(r) => self.write_delete_item(r),
+            TableRpcRequest::Query(r) => self.write_query(r),
+            TableRpcRequest::Scan(r) => self.write_scan(r),
+            TableRpcRequest::BatchGet(r) => self.write_batch_get(r),
+            TableRpcRequest::BatchWrite(r) => self.write_batch_write(r),
+            TableRpcRequest::TransactWrite(r) => self.write_transact_write(r),
+            TableRpcRequest::PrepareTransact(r) => self.write_prepare_transact(r),
             TableRpcRequest::CommitTransact(r) => {
-                r.tx_id.validate()?;
-                r.partition_id.validate()?;
-                self.u8(10);
-                self.buf.extend_from_slice(&r.tx_id.0);
-                self.u64(r.partition_id.0);
+                self.write_transact_decision(10, r.tx_id, r.partition_id)
             }
             TableRpcRequest::AbortTransact(r) => {
-                r.tx_id.validate()?;
-                r.partition_id.validate()?;
-                self.u8(11);
-                self.buf.extend_from_slice(&r.tx_id.0);
-                self.u64(r.partition_id.0);
+                self.write_transact_decision(11, r.tx_id, r.partition_id)
             }
-            TableRpcRequest::VectorQuery(r) => {
-                r.validate()?;
-                self.u8(12);
-                self.u64(r.table_id.0);
-                self.str(&r.index_name)?;
-                self.opt(r.partition_key.as_ref(), |w, pk| w.write_attr(pk, 0))?;
-                self.vec(&r.vector, |w, &f| w.f32(f))?;
-                self.u32(r.top_k as u32);
-                self.opt(r.nprobe.as_ref(), |w, &n| {
-                    w.u32(n as u32);
-                    Ok(())
-                })?;
-                self.opt(r.oversample.as_ref(), |w, &o| {
-                    w.u32(o as u32);
-                    Ok(())
-                })?;
-                self.opt(r.filter.as_ref(), |w, f| {
-                    w.write_expr_parts(&f.expression, &f.expr_attr_names, &f.expr_attr_values)
-                })?;
-                self.bool(r.consistent_read);
-                self.bool(r.include_vector);
-                self.bool(r.include_item);
-            }
-            TableRpcRequest::CompactVectors(r) => {
-                r.validate()?;
-                self.u8(13);
-                self.u64(r.table_id.0);
-                self.str(&r.index_name)?;
-                self.opt(r.partition_id.as_ref(), |w, pid| {
-                    w.u64(pid.0);
-                    Ok(())
-                })?;
-            }
-            TableRpcRequest::GetTableSchema(id) => {
-                id.validate()?;
-                self.u8(14);
-                self.u64(id.0);
-            }
+            TableRpcRequest::VectorQuery(r) => self.write_vector_query(r),
+            TableRpcRequest::CompactVectors(r) => self.write_compact_vectors(r),
+            TableRpcRequest::GetTableSchema(id) => self.write_table_id_req(14, *id),
             TableRpcRequest::GetTableSchemaByName(name) => {
                 self.u8(15);
-                self.str(name.as_str())?;
+                self.str(name.as_str())
             }
-            TableRpcRequest::GetDirectory(id) => {
-                id.validate()?;
-                self.u8(16);
-                self.u64(id.0);
-            }
+            TableRpcRequest::GetDirectory(id) => self.write_table_id_req(16, *id),
             TableRpcRequest::RouteKey { table_id, pk_bytes } => {
-                table_id.validate()?;
-                if pk_bytes.len() > MAX_PARTITION_BOUNDARY_BYTES {
-                    return Err(Error::InvalidArgument("route key exceeds 2048 bytes"));
-                }
-                self.u8(17);
-                self.u64(table_id.0);
-                self.bytes(pk_bytes)?;
+                self.write_route_key(*table_id, pk_bytes)
             }
-            TableRpcRequest::PollCdc(r) => {
-                r.validate()?;
-                self.u8(18);
-                self.u64(r.table_id.0);
-                self.u64(r.partition_id.0);
-                self.u64(r.after_sequence);
-                self.u32(r.limit as u32);
-            }
-            TableRpcRequest::AckCdc(r) => {
-                r.validate()?;
-                self.u8(19);
-                self.u64(r.table_id.0);
-                self.u64(r.partition_id.0);
-                self.u64(r.up_to_sequence);
-            }
-            TableRpcRequest::GetMetrics(id) => {
-                id.validate()?;
-                self.u8(20);
-                self.u64(id.0);
-            }
+            TableRpcRequest::PollCdc(r) => self.write_poll_cdc(r),
+            TableRpcRequest::AckCdc(r) => self.write_ack_cdc(r),
+            TableRpcRequest::GetMetrics(id) => self.write_table_id_req(20, *id),
             TableRpcRequest::HybridQuery(r) => {
                 self.u8(21);
-                self.write_hybrid_query_req(r)?;
+                self.write_hybrid_query_req(r)
             }
             TableRpcRequest::MultiVectorQuery(r) => {
                 self.u8(22);
-                self.write_multi_vector_query_req(r)?;
+                self.write_multi_vector_query_req(r)
             }
         }
+    }
+
+    fn write_put_item(&mut self, r: &PutItemReq) -> Result<()> {
+        r.validate()?;
+        self.u8(0);
+        self.u64(r.table_id.0);
+        self.write_item(&r.item)?;
+        self.write_opt_cond(r.condition.as_ref())?;
+        self.write_rv(r.return_values);
+        Ok(())
+    }
+
+    fn write_get_item(&mut self, r: &GetItemReq) -> Result<()> {
+        r.validate()?;
+        self.u8(1);
+        self.u64(r.table_id.0);
+        self.write_key(&r.key)?;
+        self.bool(r.consistent_read);
+        self.opt(r.projection_expr.as_deref(), |w, p| w.str(p))?;
+        self.write_names_map(&r.expr_attr_names)
+    }
+
+    fn write_update_item(&mut self, r: &UpdateItemReq) -> Result<()> {
+        r.validate()?;
+        self.u8(2);
+        self.u64(r.table_id.0);
+        self.write_key(&r.key)?;
+        self.write_expr_parts(
+            &r.update.expression,
+            &r.update.expr_attr_names,
+            &r.update.expr_attr_values,
+        )?;
+        self.write_opt_cond(r.condition.as_ref())?;
+        self.write_rv(r.return_values);
+        Ok(())
+    }
+
+    fn write_delete_item(&mut self, r: &DeleteItemReq) -> Result<()> {
+        r.validate()?;
+        self.u8(3);
+        self.u64(r.table_id.0);
+        self.write_key(&r.key)?;
+        self.write_opt_cond(r.condition.as_ref())?;
+        self.write_rv(r.return_values);
+        Ok(())
+    }
+
+    fn write_query(&mut self, r: &QueryReq) -> Result<()> {
+        r.validate()?;
+        self.u8(4);
+        self.u64(r.table_id.0);
+        self.opt(r.index_name.as_deref(), |w, s| w.str(s))?;
+        self.write_expr_parts(
+            &r.key_condition.expression,
+            &r.key_condition.expr_attr_names,
+            &r.key_condition.expr_attr_values,
+        )?;
+        self.write_opt_filter(r.filter.as_ref())?;
+        self.opt(r.projection_expr.as_deref(), |w, s| w.str(s))?;
+        self.bool(r.consistent_read);
+        self.bool(r.scan_index_forward);
+        self.u32(r.limit as u32);
+        self.opt(r.exclusive_start_key.as_ref(), Self::write_key)
+    }
+
+    fn write_scan(&mut self, r: &ScanReq) -> Result<()> {
+        r.validate()?;
+        self.u8(5);
+        self.u64(r.table_id.0);
+        self.opt(r.index_name.as_deref(), |w, s| w.str(s))?;
+        self.write_opt_filter(r.filter.as_ref())?;
+        self.opt(r.projection_expr.as_deref(), |w, s| w.str(s))?;
+        self.bool(r.consistent_read);
+        self.u32(r.segment);
+        self.u32(r.total_segments);
+        self.u32(r.limit as u32);
+        self.opt(r.exclusive_start_key.as_ref(), Self::write_key)
+    }
+
+    fn write_batch_get(&mut self, r: &BatchGetReq) -> Result<()> {
+        r.validate()?;
+        self.u8(6);
+        self.vec(&r.tables, |w, t| {
+            w.u64(t.table_id.0);
+            w.vec(&t.keys, Self::write_key)?;
+            w.bool(t.consistent_read);
+            w.opt(t.projection_expr.as_deref(), |w, s| w.str(s))?;
+            w.write_names_map(&t.expr_attr_names)
+        })
+    }
+
+    fn write_batch_write(&mut self, r: &BatchWriteReq) -> Result<()> {
+        r.validate()?;
+        self.u8(7);
+        self.write_batch_write_tables(&r.tables)
+    }
+
+    fn write_transact_write(&mut self, r: &TransactWriteReq) -> Result<()> {
+        r.validate()?;
+        self.u8(8);
+        self.opt(r.client_request_token.as_deref(), |w, s| w.str(s))?;
+        self.vec(&r.items, Self::write_tx_action)
+    }
+
+    fn write_prepare_transact(&mut self, r: &PrepareTransactReq) -> Result<()> {
+        r.validate()?;
+        self.u8(9);
+        self.buf.extend_from_slice(&r.tx_id.0);
+        self.u64(r.partition_id.0);
+        self.write_tx_action(&r.action)
+    }
+
+    fn write_transact_decision(
+        &mut self,
+        tag: u8,
+        tx_id: TransactId,
+        partition_id: PartitionId,
+    ) -> Result<()> {
+        tx_id.validate()?;
+        partition_id.validate()?;
+        self.u8(tag);
+        self.buf.extend_from_slice(&tx_id.0);
+        self.u64(partition_id.0);
+        Ok(())
+    }
+
+    fn write_vector_query(&mut self, r: &VectorQueryReq) -> Result<()> {
+        r.validate()?;
+        self.u8(12);
+        self.u64(r.table_id.0);
+        self.str(&r.index_name)?;
+        self.opt(r.partition_key.as_ref(), |w, pk| w.write_attr(pk, 0))?;
+        self.vec(&r.vector, |w, &f| w.f32(f))?;
+        self.u32(r.top_k as u32);
+        self.opt(r.nprobe.as_ref(), |w, &n| {
+            w.u32(n as u32);
+            Ok(())
+        })?;
+        self.opt(r.oversample.as_ref(), |w, &o| {
+            w.u32(o as u32);
+            Ok(())
+        })?;
+        self.write_opt_filter(r.filter.as_ref())?;
+        self.bool(r.consistent_read);
+        self.bool(r.include_vector);
+        self.bool(r.include_item);
+        Ok(())
+    }
+
+    fn write_compact_vectors(&mut self, r: &CompactVectorsReq) -> Result<()> {
+        r.validate()?;
+        self.u8(13);
+        self.u64(r.table_id.0);
+        self.str(&r.index_name)?;
+        self.opt(r.partition_id.as_ref(), |w, pid| {
+            w.u64(pid.0);
+            Ok(())
+        })
+    }
+
+    fn write_table_id_req(&mut self, tag: u8, id: TableId) -> Result<()> {
+        id.validate()?;
+        self.u8(tag);
+        self.u64(id.0);
+        Ok(())
+    }
+
+    fn write_route_key(&mut self, table_id: TableId, pk_bytes: &[u8]) -> Result<()> {
+        table_id.validate()?;
+        if pk_bytes.len() > MAX_PARTITION_BOUNDARY_BYTES {
+            return Err(Error::InvalidArgument("route key exceeds 2048 bytes"));
+        }
+        self.u8(17);
+        self.u64(table_id.0);
+        self.bytes(pk_bytes)
+    }
+
+    fn write_poll_cdc(&mut self, r: &PollCdcReq) -> Result<()> {
+        r.validate()?;
+        self.u8(18);
+        self.u64(r.table_id.0);
+        self.u64(r.partition_id.0);
+        self.u64(r.after_sequence);
+        self.u32(r.limit as u32);
+        Ok(())
+    }
+
+    fn write_ack_cdc(&mut self, r: &AckCdcReq) -> Result<()> {
+        r.validate()?;
+        self.u8(19);
+        self.u64(r.table_id.0);
+        self.u64(r.partition_id.0);
+        self.u64(r.up_to_sequence);
         Ok(())
     }
 }

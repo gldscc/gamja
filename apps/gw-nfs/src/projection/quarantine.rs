@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 //! Thin Decorator enforcing [`QuarantineSet`] containment around [`FilesPort`] projections.
 
-use crate::shield::QuarantineSet;
 use contracts::{
-    FileProperty,
+    FileProperty, QuarantineSet,
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
         FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult, FilesTreePort,

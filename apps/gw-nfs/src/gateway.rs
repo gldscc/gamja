@@ -4,9 +4,8 @@
 use crate::{
     config::NfsGatewayConfig,
     projection::{ProjectionMountContext, UnifiedExports},
-    shield::{QuarantineSet, sync_quarantine_from_agent},
 };
-use contracts::{files::FilesPort, security_shield::QuarantinedPrincipal};
+use contracts::{QuarantineSet, files::FilesPort, security_shield::QuarantinedPrincipal};
 use model::{DatasetId, Error, LockExt, MutexExt, Result};
 use nfs::remote::RemoteMountRouter;
 use std::{
@@ -120,7 +119,7 @@ impl NfsGatewayNode {
             .name("gw-nfs-shield-sync".into())
             .spawn(move || {
                 loop {
-                    let _ = sync_quarantine_from_agent(&pool, &sync_q_bg);
+                    let _ = pool.sync_quarantine_set(&sync_q_bg);
                     let guard = sync_stop_bg.0.lock_or_recover();
                     if *guard {
                         break;
@@ -186,7 +185,8 @@ impl NfsGatewayNode {
         let Some(boot) = &self.bootstrap else {
             return Ok(());
         };
-        sync_quarantine_from_agent(boot.agent_pool(), &self.quarantine)
+        let _ = boot.agent_pool().sync_quarantine_set(&self.quarantine)?;
+        Ok(())
     }
 
     /// Graceful drain without handoff freeze.

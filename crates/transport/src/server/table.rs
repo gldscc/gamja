@@ -2,11 +2,14 @@
 //! using strict `GJTB01` / `GJTBS1` binary framing bounded by `MemoryReserve`.
 
 use super::{ResponseBody, ServerState, dispatch::RpcRequest, work};
-use crate::{pki::PeerRole, wire::table as table_wire};
+use crate::{metrics::TableRpcMetrics, pki::PeerRole, wire::table as table_wire};
 use contracts::table::{
-    MAX_WIRE_FRAME_BYTES, PartitionDirectoryPort, StreamConsumerPort, TableId, TablePort,
-    TableRpcRequest, TableRpcResponse, TableSchema, VectorSearchPort, decode_rpc_request,
-    encode_rpc_response,
+    AbortTransactReq, AckCdcReq, BatchGetReq, BatchWriteReq, CommitTransactReq, CompactVectorsReq,
+    DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES, MultiVectorQueryReq,
+    PartitionDirectoryPort, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq,
+    StreamConsumerPort, TableId, TableName, TablePort, TableRpcRequest, TableRpcResponse,
+    TableSchema, TransactWriteReq, UpdateItemReq, VectorQueryReq, VectorSearchPort,
+    decode_rpc_request, encode_rpc_response,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
@@ -171,6 +174,78 @@ pub(super) async fn split(request: RpcRequest, state: &Arc<ServerState>) -> Resp
     .await
 }
 
+fn elapsed_ns_since(start: Instant) -> u64 {
+    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+fn require_vector(services: &TableServices) -> Result<&dyn VectorSearchPort> {
+    services.vector.as_deref().ok_or(Error::InvalidArgument(
+        "vector search service is not mounted",
+    ))
+}
+
+fn require_directory(services: &TableServices) -> Result<&dyn PartitionDirectoryPort> {
+    services.directory.as_deref().ok_or(Error::InvalidArgument(
+        "partition directory service is not mounted",
+    ))
+}
+
+fn require_stream(services: &TableServices) -> Result<&dyn StreamConsumerPort> {
+    services
+        .stream
+        .as_deref()
+        .ok_or(Error::InvalidArgument("CDC stream service is not mounted"))
+}
+
+enum CrudOp {
+    GetItem(GetItemReq),
+    Query(QueryReq),
+    Scan(ScanReq),
+    GetMetrics(TableId),
+    PutItem(PutItemReq),
+    UpdateItem(UpdateItemReq),
+    DeleteItem(DeleteItemReq),
+    GetTableSchema(TableId),
+    GetTableSchemaByName(TableName),
+    GetDirectory(TableId),
+    RouteKey {
+        table_id: TableId,
+        pk_bytes: Vec<u8>,
+    },
+}
+
+enum BatchTxOp {
+    BatchGet(BatchGetReq),
+    BatchWrite(BatchWriteReq),
+    TransactWrite(TransactWriteReq),
+    PrepareTransact(PrepareTransactReq),
+    CommitTransact(CommitTransactReq),
+    AbortTransact(AbortTransactReq),
+}
+
+enum VectorCdcOp {
+    VectorQuery(VectorQueryReq),
+    HybridQuery(HybridQueryReq),
+    MultiVectorQuery(MultiVectorQueryReq),
+    CompactVectors(CompactVectorsReq),
+    PollCdc(PollCdcReq),
+    AckCdc(AckCdcReq),
+}
+
+fn record_standard_op(
+    kind: OpKind,
+    resp: Result<TableRpcResponse>,
+    start: Instant,
+    table_metrics: &TableRpcMetrics,
+) -> Result<Vec<u8>> {
+    let elapsed_ns = elapsed_ns_since(start);
+    match kind {
+        OpKind::Read => table_metrics.record_read(resp.is_ok(), elapsed_ns),
+        OpKind::Write => table_metrics.record_write(resp.is_ok(), elapsed_ns),
+    }
+    encode_rpc_response(&resp?)
+}
+
 fn dispatch_op(
     services: &TableServices,
     role: Option<PeerRole>,
@@ -181,126 +256,263 @@ fn dispatch_op(
     let start = Instant::now();
     let table_metrics = metrics.table();
 
-    let (kind, resp) = match req {
-        TableRpcRequest::GetItem(r) => (
+    match req {
+        TableRpcRequest::GetItem(r) => {
+            dispatch_crud(services, CrudOp::GetItem(r), start, table_metrics)
+        }
+        TableRpcRequest::Query(r) => {
+            dispatch_crud(services, CrudOp::Query(r), start, table_metrics)
+        }
+        TableRpcRequest::Scan(r) => dispatch_crud(services, CrudOp::Scan(r), start, table_metrics),
+        TableRpcRequest::GetMetrics(id) => {
+            dispatch_crud(services, CrudOp::GetMetrics(id), start, table_metrics)
+        }
+        TableRpcRequest::PutItem(r) => {
+            dispatch_crud(services, CrudOp::PutItem(r), start, table_metrics)
+        }
+        TableRpcRequest::UpdateItem(r) => {
+            dispatch_crud(services, CrudOp::UpdateItem(r), start, table_metrics)
+        }
+        TableRpcRequest::DeleteItem(r) => {
+            dispatch_crud(services, CrudOp::DeleteItem(r), start, table_metrics)
+        }
+        TableRpcRequest::GetTableSchema(id) => {
+            dispatch_crud(services, CrudOp::GetTableSchema(id), start, table_metrics)
+        }
+        TableRpcRequest::GetTableSchemaByName(name) => dispatch_crud(
+            services,
+            CrudOp::GetTableSchemaByName(name),
+            start,
+            table_metrics,
+        ),
+        TableRpcRequest::GetDirectory(id) => {
+            dispatch_crud(services, CrudOp::GetDirectory(id), start, table_metrics)
+        }
+        TableRpcRequest::RouteKey { table_id, pk_bytes } => dispatch_crud(
+            services,
+            CrudOp::RouteKey { table_id, pk_bytes },
+            start,
+            table_metrics,
+        ),
+        TableRpcRequest::BatchGet(r) => {
+            dispatch_batch_tx(services, BatchTxOp::BatchGet(r), start, table_metrics)
+        }
+        TableRpcRequest::BatchWrite(r) => {
+            dispatch_batch_tx(services, BatchTxOp::BatchWrite(r), start, table_metrics)
+        }
+        TableRpcRequest::TransactWrite(r) => {
+            dispatch_batch_tx(services, BatchTxOp::TransactWrite(r), start, table_metrics)
+        }
+        TableRpcRequest::PrepareTransact(r) => dispatch_batch_tx(
+            services,
+            BatchTxOp::PrepareTransact(r),
+            start,
+            table_metrics,
+        ),
+        TableRpcRequest::CommitTransact(r) => {
+            dispatch_batch_tx(services, BatchTxOp::CommitTransact(r), start, table_metrics)
+        }
+        TableRpcRequest::AbortTransact(r) => {
+            dispatch_batch_tx(services, BatchTxOp::AbortTransact(r), start, table_metrics)
+        }
+        TableRpcRequest::VectorQuery(r) => dispatch_vector_cdc(
+            services,
+            role,
+            VectorCdcOp::VectorQuery(r),
+            start,
+            table_metrics,
+        ),
+        TableRpcRequest::HybridQuery(r) => dispatch_vector_cdc(
+            services,
+            role,
+            VectorCdcOp::HybridQuery(r),
+            start,
+            table_metrics,
+        ),
+        TableRpcRequest::MultiVectorQuery(r) => dispatch_vector_cdc(
+            services,
+            role,
+            VectorCdcOp::MultiVectorQuery(r),
+            start,
+            table_metrics,
+        ),
+        TableRpcRequest::CompactVectors(r) => dispatch_vector_cdc(
+            services,
+            role,
+            VectorCdcOp::CompactVectors(r),
+            start,
+            table_metrics,
+        ),
+        TableRpcRequest::PollCdc(r) => dispatch_vector_cdc(
+            services,
+            role,
+            VectorCdcOp::PollCdc(r),
+            start,
+            table_metrics,
+        ),
+        TableRpcRequest::AckCdc(r) => {
+            dispatch_vector_cdc(services, role, VectorCdcOp::AckCdc(r), start, table_metrics)
+        }
+    }
+}
+
+fn dispatch_crud(
+    services: &TableServices,
+    op: CrudOp,
+    start: Instant,
+    table_metrics: &TableRpcMetrics,
+) -> Result<Vec<u8>> {
+    let (kind, resp) = match op {
+        CrudOp::GetItem(r) => (
             OpKind::Read,
             services.table.get_item(&r).map(TableRpcResponse::GetItem),
         ),
-        TableRpcRequest::Query(r) => (
+        CrudOp::Query(r) => (
             OpKind::Read,
             services.table.query(&r).map(TableRpcResponse::Query),
         ),
-        TableRpcRequest::Scan(r) => (
+        CrudOp::Scan(r) => (
             OpKind::Read,
             services.table.scan(&r).map(TableRpcResponse::Scan),
         ),
-        TableRpcRequest::BatchGet(r) => (
-            OpKind::Read,
-            services.table.batch_get(&r).map(TableRpcResponse::BatchGet),
-        ),
-        TableRpcRequest::GetMetrics(id) => (
+        CrudOp::GetMetrics(id) => (
             OpKind::Read,
             services
                 .table
                 .table_metrics(id)
                 .map(TableRpcResponse::Metrics),
         ),
-        TableRpcRequest::PutItem(r) => (
+        CrudOp::PutItem(r) => (
             OpKind::Write,
             services.table.put_item(&r).map(TableRpcResponse::PutItem),
         ),
-        TableRpcRequest::UpdateItem(r) => (
+        CrudOp::UpdateItem(r) => (
             OpKind::Write,
             services
                 .table
                 .update_item(&r)
                 .map(TableRpcResponse::UpdateItem),
         ),
-        TableRpcRequest::DeleteItem(r) => (
+        CrudOp::DeleteItem(r) => (
             OpKind::Write,
             services
                 .table
                 .delete_item(&r)
                 .map(TableRpcResponse::DeleteItem),
         ),
-        TableRpcRequest::BatchWrite(r) => (
+        CrudOp::GetTableSchema(id) => (
+            OpKind::Read,
+            require_directory(services)
+                .and_then(|d| d.get_table_schema(id))
+                .map(TableRpcResponse::TableSchema),
+        ),
+        CrudOp::GetTableSchemaByName(name) => (
+            OpKind::Read,
+            require_directory(services)
+                .and_then(|d| d.get_table_schema_by_name(&name))
+                .map(TableRpcResponse::TableSchema),
+        ),
+        CrudOp::GetDirectory(id) => (
+            OpKind::Read,
+            require_directory(services)
+                .and_then(|d| d.get_directory(id))
+                .map(TableRpcResponse::DirectorySnapshot),
+        ),
+        CrudOp::RouteKey { table_id, pk_bytes } => (
+            OpKind::Read,
+            require_directory(services)
+                .and_then(|d| d.route_key(table_id, &pk_bytes))
+                .map(TableRpcResponse::PartitionRange),
+        ),
+    };
+    record_standard_op(kind, resp, start, table_metrics)
+}
+
+fn dispatch_batch_tx(
+    services: &TableServices,
+    op: BatchTxOp,
+    start: Instant,
+    table_metrics: &TableRpcMetrics,
+) -> Result<Vec<u8>> {
+    let (kind, resp) = match op {
+        BatchTxOp::BatchGet(r) => (
+            OpKind::Read,
+            services.table.batch_get(&r).map(TableRpcResponse::BatchGet),
+        ),
+        BatchTxOp::BatchWrite(r) => (
             OpKind::Write,
             services
                 .table
                 .batch_write(&r)
                 .map(TableRpcResponse::BatchWrite),
         ),
-        TableRpcRequest::TransactWrite(r) => (
+        BatchTxOp::TransactWrite(r) => (
             OpKind::Write,
             services
                 .table
                 .transact_write(&r)
                 .map(TableRpcResponse::TransactWrite),
         ),
-        TableRpcRequest::PrepareTransact(r) => (
+        BatchTxOp::PrepareTransact(r) => (
             OpKind::Write,
             services
                 .table
                 .prepare_transact_item(&r)
                 .map(TableRpcResponse::PrepareTransact),
         ),
-        TableRpcRequest::CommitTransact(r) => (
+        BatchTxOp::CommitTransact(r) => (
             OpKind::Write,
             services
                 .table
                 .commit_transact(&r)
                 .map(|()| TableRpcResponse::Ack),
         ),
-        TableRpcRequest::AbortTransact(r) => (
+        BatchTxOp::AbortTransact(r) => (
             OpKind::Write,
             services
                 .table
                 .abort_transact(&r)
                 .map(|()| TableRpcResponse::Ack),
         ),
-        TableRpcRequest::VectorQuery(r) => {
-            let nprobe = r.nprobe;
-            let oversample = r.oversample;
-            let res = services
-                .vector
-                .as_ref()
-                .ok_or(Error::InvalidArgument(
-                    "vector search service is not mounted",
-                ))
+    };
+    record_standard_op(kind, resp, start, table_metrics)
+}
+
+fn dispatch_vector_cdc(
+    services: &TableServices,
+    role: Option<PeerRole>,
+    op: VectorCdcOp,
+    start: Instant,
+    table_metrics: &TableRpcMetrics,
+) -> Result<Vec<u8>> {
+    match op {
+        VectorCdcOp::VectorQuery(r) => {
+            let res = require_vector(services)
                 .and_then(|v| v.vector_query(&r))
                 .map(TableRpcResponse::VectorQuery);
-            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            table_metrics.record_vector_query(res.is_ok(), elapsed_ns, nprobe, oversample);
-            return encode_rpc_response(&res?);
+            table_metrics.record_vector_query(
+                res.is_ok(),
+                elapsed_ns_since(start),
+                r.nprobe,
+                r.oversample,
+            );
+            encode_rpc_response(&res?)
         }
-        TableRpcRequest::HybridQuery(r) => {
-            let nprobe = r.nprobe;
-            let res = services
-                .vector
-                .as_ref()
-                .ok_or(Error::InvalidArgument(
-                    "vector search service is not mounted",
-                ))
+        VectorCdcOp::HybridQuery(r) => {
+            let res = require_vector(services)
                 .and_then(|v| v.hybrid_query(&r))
                 .map(TableRpcResponse::HybridQuery);
-            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            table_metrics.record_vector_query(res.is_ok(), elapsed_ns, nprobe, None);
-            return encode_rpc_response(&res?);
+            table_metrics.record_vector_query(res.is_ok(), elapsed_ns_since(start), r.nprobe, None);
+            encode_rpc_response(&res?)
         }
-        TableRpcRequest::MultiVectorQuery(r) => {
-            let res = services
-                .vector
-                .as_ref()
-                .ok_or(Error::InvalidArgument(
-                    "vector search service is not mounted",
-                ))
+        VectorCdcOp::MultiVectorQuery(r) => {
+            let res = require_vector(services)
                 .and_then(|v| v.multi_vector_query(&r))
                 .map(TableRpcResponse::MultiVectorQuery);
-            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            table_metrics.record_vector_query(res.is_ok(), elapsed_ns, None, None);
-            return encode_rpc_response(&res?);
+            table_metrics.record_vector_query(res.is_ok(), elapsed_ns_since(start), None, None);
+            encode_rpc_response(&res?)
         }
-        TableRpcRequest::CompactVectors(r) => {
+        VectorCdcOp::CompactVectors(r) => {
             if let Some(peer_role) = role
                 && !matches!(
                     peer_role,
@@ -309,97 +521,44 @@ fn dispatch_op(
             {
                 return Err(Error::Unauthorized);
             }
-            let res = model::io::with_class(Class::Background, || {
-                services
-                    .vector
-                    .as_ref()
-                    .ok_or(Error::InvalidArgument(
-                        "vector search service is not mounted",
-                    ))
-                    .and_then(|v| v.compact_vectors(&r))
-            });
-            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            match &res {
-                Ok(c) => table_metrics.record_compaction(
-                    true,
-                    elapsed_ns,
-                    c.compacted_vectors,
-                    c.segment_bytes,
-                ),
-                Err(_) => table_metrics.record_compaction(false, elapsed_ns, 0, 0),
-            }
-            return encode_rpc_response(&TableRpcResponse::CompactVectors(res?));
+            model::io::with_class(Class::Background, || {
+                run_compact_vectors(services, &r, start, table_metrics)
+            })
         }
-        TableRpcRequest::GetTableSchema(id) => (
+        VectorCdcOp::PollCdc(r) => record_standard_op(
             OpKind::Read,
-            services
-                .directory
-                .as_ref()
-                .ok_or(Error::InvalidArgument(
-                    "partition directory service is not mounted",
-                ))
-                .and_then(|d| d.get_table_schema(id))
-                .map(TableRpcResponse::TableSchema),
-        ),
-        TableRpcRequest::GetTableSchemaByName(name) => (
-            OpKind::Read,
-            services
-                .directory
-                .as_ref()
-                .ok_or(Error::InvalidArgument(
-                    "partition directory service is not mounted",
-                ))
-                .and_then(|d| d.get_table_schema_by_name(&name))
-                .map(TableRpcResponse::TableSchema),
-        ),
-        TableRpcRequest::GetDirectory(id) => (
-            OpKind::Read,
-            services
-                .directory
-                .as_ref()
-                .ok_or(Error::InvalidArgument(
-                    "partition directory service is not mounted",
-                ))
-                .and_then(|d| d.get_directory(id))
-                .map(TableRpcResponse::DirectorySnapshot),
-        ),
-        TableRpcRequest::RouteKey { table_id, pk_bytes } => (
-            OpKind::Read,
-            services
-                .directory
-                .as_ref()
-                .ok_or(Error::InvalidArgument(
-                    "partition directory service is not mounted",
-                ))
-                .and_then(|d| d.route_key(table_id, &pk_bytes))
-                .map(TableRpcResponse::PartitionRange),
-        ),
-        TableRpcRequest::PollCdc(r) => (
-            OpKind::Read,
-            services
-                .stream
-                .as_ref()
-                .ok_or(Error::InvalidArgument("CDC stream service is not mounted"))
+            require_stream(services)
                 .and_then(|s| s.poll_cdc(&r))
                 .map(TableRpcResponse::PollCdc),
+            start,
+            table_metrics,
         ),
-        TableRpcRequest::AckCdc(r) => (
+        VectorCdcOp::AckCdc(r) => record_standard_op(
             OpKind::Write,
-            services
-                .stream
-                .as_ref()
-                .ok_or(Error::InvalidArgument("CDC stream service is not mounted"))
+            require_stream(services)
                 .and_then(|s| s.ack_cdc(&r))
                 .map(|()| TableRpcResponse::Ack),
+            start,
+            table_metrics,
         ),
-    };
-
-    let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    match kind {
-        OpKind::Read => table_metrics.record_read(resp.is_ok(), elapsed_ns),
-        OpKind::Write => table_metrics.record_write(resp.is_ok(), elapsed_ns),
     }
-    encode_rpc_response(&resp?)
+}
+
+fn run_compact_vectors(
+    services: &TableServices,
+    req: &CompactVectorsReq,
+    start: Instant,
+    table_metrics: &TableRpcMetrics,
+) -> Result<Vec<u8>> {
+    let res = require_vector(services).and_then(|v| v.compact_vectors(req));
+    let elapsed_ns = elapsed_ns_since(start);
+    match &res {
+        Ok(c) => {
+            table_metrics.record_compaction(true, elapsed_ns, c.compacted_vectors, c.segment_bytes)
+        }
+        Err(_) => table_metrics.record_compaction(false, elapsed_ns, 0, 0),
+    }
+    encode_rpc_response(&TableRpcResponse::CompactVectors(res?))
 }
 
 fn dispatch_admin(
@@ -412,24 +571,7 @@ fn dispatch_admin(
     let table_metrics = metrics.table();
     match req {
         TableRpcRequest::CompactVectors(r) => {
-            let res = services
-                .vector
-                .as_ref()
-                .ok_or(Error::InvalidArgument(
-                    "vector search service is not mounted",
-                ))
-                .and_then(|v| v.compact_vectors(&r));
-            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            match &res {
-                Ok(c) => table_metrics.record_compaction(
-                    true,
-                    elapsed_ns,
-                    c.compacted_vectors,
-                    c.segment_bytes,
-                ),
-                Err(_) => table_metrics.record_compaction(false, elapsed_ns, 0, 0),
-            }
-            encode_rpc_response(&TableRpcResponse::CompactVectors(res?))
+            run_compact_vectors(services, &r, start, table_metrics)
         }
         _ => Err(Error::InvalidArgument(
             "unsupported command on /v1/table/admin",

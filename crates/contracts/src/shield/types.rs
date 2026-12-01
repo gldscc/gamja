@@ -11,6 +11,12 @@ pub const RANSOMWARE_SUSPECTED_EVENT_TYPE: &str = "io.gamja.security.ransomware_
 /// Canonical HTTP 403 message returned when a quarantined principal attempts a write/mutation/STS call.
 pub const QUARANTINED_PRINCIPAL_MESSAGE: &str = "principal quarantined by ransomware shield";
 
+/// State namespace exposing security shield status, policy, events, and quarantine list over `:7000`.
+pub const SHIELD_STATE_NS: &str = "__gamja_shield";
+
+/// State key inside [`SHIELD_STATE_NS`] holding the JSON-encoded [`QuarantinedPrincipal`] list.
+pub const QUARANTINE_LIST_KEY: &str = "quarantine_list";
+
 /// Reserved `volume::Store` keyspace prefix for fail-closed WORM lock records (`\x82worm_lock/<lock_id>`).
 pub const WORM_LOCK_PREFIX: &[u8] = b"\x82worm_lock/";
 

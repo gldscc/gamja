@@ -24,7 +24,7 @@ use std::{
 use tokio::sync::broadcast;
 
 /// State namespace exposing security shield status, policy, events, and quarantine list over `:7000`.
-pub const SHIELD_STATE_NS: &str = "__gamja_shield";
+pub use contracts::security_shield::SHIELD_STATE_NS;
 
 const MAX_RECENT_SHIELD_EVENTS: usize = 256;
 pub(super) const DEFAULT_AGENT_PRINCIPAL: &str = "agent:data-plane";
