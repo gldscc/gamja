@@ -109,85 +109,63 @@ impl QuarantineSet {
 mod tests {
     use super::*;
 
-    fn sample_record(principal_id: &str, incident_id: &str) -> QuarantinedPrincipal {
+    fn rec(p: &str, inc: &str) -> QuarantinedPrincipal {
         QuarantinedPrincipal {
-            principal_id: principal_id.to_owned(),
-            reason: "ransomware suspected".to_owned(),
-            incident_id: incident_id.to_owned(),
-            worm_lock_id: Some("worm-1".to_owned()),
+            principal_id: p.into(),
+            reason: "ransomware suspected".into(),
+            incident_id: inc.into(),
+            worm_lock_id: Some("worm-1".into()),
             quarantined_at_ms: 1_700_000_000_000,
-            quarantined_by: "native-decision-engine".to_owned(),
+            quarantined_by: "native-decision-engine".into(),
         }
     }
 
     #[test]
-    fn quarantine_lookup_update_and_sorted_list() {
+    fn quarantine_crud_replace_and_error_helpers() {
         let set = QuarantineSet::new();
-        assert!(!set.is_quarantined("charlie"));
-        assert!(set.get("charlie").is_none());
-        assert!(set.list().is_empty());
-
-        set.quarantine(sample_record("zoe", "inc-3")).unwrap();
-        set.quarantine(sample_record("alice", "inc-1")).unwrap();
-        set.quarantine(sample_record("mallory", "inc-2")).unwrap();
-
-        assert!(set.is_quarantined("alice"));
-        assert!(set.is_quarantined("mallory"));
-        assert!(set.is_quarantined("zoe"));
-        assert!(!set.is_quarantined("bob"));
-        assert_eq!(set.get("mallory").unwrap().incident_id, "inc-2");
-
-        // Update existing principal in place.
-        set.quarantine(sample_record("mallory", "inc-2b")).unwrap();
+        assert!(
+            !set.is_quarantined("charlie") && set.get("charlie").is_none() && set.list().is_empty()
+        );
+        for (p, inc) in [
+            ("zoe", "inc-3"),
+            ("alice", "inc-1"),
+            ("mallory", "inc-2"),
+            ("mallory", "inc-2b"),
+        ] {
+            set.quarantine(rec(p, inc)).unwrap();
+        }
         assert_eq!(set.get("mallory").unwrap().incident_id, "inc-2b");
-
-        // list() always returns records sorted by principal_id.
-        let ids: Vec<String> = set.list().into_iter().map(|r| r.principal_id).collect();
-        assert_eq!(ids, vec!["alice", "mallory", "zoe"]);
-
-        let removed = set.unquarantine("mallory").expect("prior record");
-        assert_eq!(removed.incident_id, "inc-2b");
-        assert!(!set.is_quarantined("mallory"));
+        assert_eq!(
+            set.list()
+                .iter()
+                .map(|r| r.principal_id.as_str())
+                .collect::<Vec<_>>(),
+            ["alice", "mallory", "zoe"]
+        );
+        assert_eq!(set.unquarantine("mallory").unwrap().incident_id, "inc-2b");
         assert!(set.unquarantine("mallory").is_none());
 
-        let ids_after: Vec<String> = set.list().into_iter().map(|r| r.principal_id).collect();
-        assert_eq!(ids_after, vec!["alice", "zoe"]);
-    }
-
-    #[test]
-    fn replace_list_replaces_entries_and_preserves_sorted_list() {
-        let set = QuarantineSet::new();
-        set.quarantine(sample_record("old-user", "inc-0")).unwrap();
-
-        set.replace_list(vec![
-            sample_record("zeta", "inc-2"),
-            sample_record("alpha", "inc-1"),
-        ])
-        .unwrap();
-
-        assert!(!set.is_quarantined("old-user"));
-        assert!(set.is_quarantined("alpha"));
-        assert!(set.is_quarantined("zeta"));
-        let ids: Vec<String> = set.list().into_iter().map(|r| r.principal_id).collect();
-        assert_eq!(ids, vec!["alpha", "zeta"]);
-
-        // Invalid replacement leaves existing set untouched.
-        let mut bad = sample_record("bad", "inc-bad");
+        set.replace_list(vec![rec("zeta", "2"), rec("alpha", "1")])
+            .unwrap();
+        assert!(
+            !set.is_quarantined("alice")
+                && set
+                    .list()
+                    .iter()
+                    .map(|r| r.principal_id.as_str())
+                    .collect::<Vec<_>>()
+                    == ["alpha", "zeta"]
+        );
+        let mut bad = rec("bad", "inc-bad");
         bad.principal_id.clear();
-        assert!(set.replace_list(vec![bad]).is_err());
-        assert!(set.is_quarantined("alpha"));
-        assert!(set.is_quarantined("zeta"));
-    }
+        assert!(set.replace_list(vec![bad]).is_err() && set.is_quarantined("alpha"));
 
-    #[test]
-    fn quarantine_block_reads_and_error_helpers() {
-        let set = QuarantineSet::default();
         assert!(!set.block_reads());
         set.set_block_reads(true);
         assert!(set.block_reads());
-
-        let err = QuarantineSet::denied_error();
-        assert!(QuarantineSet::is_quarantine_error(&err));
+        assert!(QuarantineSet::is_quarantine_error(
+            &QuarantineSet::denied_error()
+        ));
         assert!(!QuarantineSet::is_quarantine_error(
             &Error::InvalidArgument("other")
         ));

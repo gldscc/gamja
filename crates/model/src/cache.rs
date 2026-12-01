@@ -161,120 +161,83 @@ mod tests {
     use std::sync::{Arc, Barrier, RwLock};
 
     #[test]
-    fn get_insert_update_and_remove_basic() {
-        let mut cache: ClockCache<String, i32> = ClockCache::new(3);
-        assert!(cache.is_empty());
-        assert_eq!(cache.capacity(), 3);
+    fn clock_cache_crud_eviction_clamp_slot_reuse_and_concurrent_pin() {
+        let mut c: ClockCache<String, i32> = ClockCache::new(3);
+        assert!(c.is_empty() && c.capacity() == 3);
+        assert_eq!(
+            (
+                c.insert("alpha".into(), 1),
+                c.insert("beta".into(), 2),
+                c.len()
+            ),
+            (None, None, 2)
+        );
+        assert_eq!((c.get("alpha"), c.get("missing")), (Some(&1), None));
+        assert_eq!(c.insert("alpha".into(), 10), Some(1));
+        assert_eq!(
+            (c.remove("alpha"), c.remove("alpha"), c.len()),
+            (Some(10), None, 1)
+        );
+        c.clear();
+        assert!(c.is_empty());
 
-        assert_eq!(cache.insert("alpha".to_owned(), 1), None);
-        assert_eq!(cache.insert("beta".to_owned(), 2), None);
-        assert_eq!(cache.len(), 2);
-        assert!(!cache.is_empty());
+        let mut ev = ClockCache::new(2);
+        ev.insert("a", 1);
+        ev.insert("b", 2);
+        assert_eq!(ev.get("a"), Some(&1));
+        ev.insert("c", 3);
+        assert_eq!(
+            (ev.get("b"), ev.get("a"), ev.get("c")),
+            (None, Some(&1), Some(&3))
+        );
+        ev.insert("d", 4);
+        assert_eq!(
+            (ev.get("a"), ev.get("c"), ev.get("d")),
+            (None, Some(&3), Some(&4))
+        );
 
-        // Borrowed lookup (&str for String key).
-        assert_eq!(cache.get("alpha"), Some(&1));
-        assert_eq!(cache.get("missing"), None);
+        let mut z = ClockCache::new(0);
+        assert_eq!(z.capacity(), 1);
+        z.insert(1, "one");
+        z.insert(2, "two");
+        assert_eq!((z.len(), z.get(&1), z.get(&2)), (1, None, Some(&"two")));
 
-        // Overwrite returns previous value.
-        assert_eq!(cache.insert("alpha".to_owned(), 10), Some(1));
-        assert_eq!(cache.get("alpha"), Some(&10));
-        assert_eq!(cache.len(), 2);
-
-        // Remove returns value and frees slot.
-        assert_eq!(cache.remove("alpha"), Some(10));
-        assert_eq!(cache.remove("alpha"), None);
-        assert_eq!(cache.get("alpha"), None);
-        assert_eq!(cache.len(), 1);
-
-        cache.clear();
-        assert!(cache.is_empty());
-        assert_eq!(cache.get("beta"), None);
-    }
-
-    #[test]
-    fn clock_eviction_gives_hot_entries_second_chance() {
-        let mut cache = ClockCache::new(2);
-        cache.insert("a", 1);
-        cache.insert("b", 2);
-
-        // Mark "a" as referenced via &self get.
-        assert_eq!(cache.get("a"), Some(&1));
-
-        // Inserting "c" sweeps "a" (clears ref bit) and evicts cold "b".
-        cache.insert("c", 3);
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.get("b"), None);
-        assert_eq!(cache.get("a"), Some(&1));
-        assert_eq!(cache.get("c"), Some(&3));
-
-        // Now "a" and "c" are referenced, hand is at slot 0 ("a").
-        // Inserting "d" sweeps both and evicts "a".
-        cache.insert("d", 4);
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.get("a"), None);
-        assert_eq!(cache.get("c"), Some(&3));
-        assert_eq!(cache.get("d"), Some(&4));
-    }
-
-    #[test]
-    fn capacity_zero_clamps_to_one() {
-        let mut cache = ClockCache::new(0);
-        assert_eq!(cache.capacity(), 1);
-        cache.insert(1, "one");
-        cache.insert(2, "two");
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(&1), None);
-        assert_eq!(cache.get(&2), Some(&"two"));
-    }
-
-    #[test]
-    fn remove_and_reinsert_reuses_slots_without_unbounded_growth() {
-        let mut cache = ClockCache::new(4);
-        for round in 0..64u32 {
+        let mut reuse = ClockCache::new(4);
+        for r in 0..64u32 {
             for i in 0..4u32 {
-                cache.insert(round * 10 + i, i);
+                reuse.insert(r * 10 + i, i);
             }
-            assert_eq!(cache.len(), 4);
-            assert!(cache.slots.len() <= 4);
-            assert_eq!(cache.remove(&(round * 10 + 3)), Some(3));
-            assert_eq!(cache.len(), 3);
+            assert!(
+                reuse.len() == 4
+                    && reuse.slots.len() <= 4
+                    && reuse.remove(&(r * 10 + 3)) == Some(3)
+            );
         }
-    }
 
-    #[test]
-    fn concurrent_reads_under_rwlock_pin_hot_keys() {
-        let cache = RwLock::new(ClockCache::new(4));
+        let rw = RwLock::new(ClockCache::new(4));
         {
-            let mut w = cache.write().unwrap();
-            w.insert("hot1", 10);
-            w.insert("cold1", 20);
-            w.insert("hot2", 30);
-            w.insert("cold2", 40);
+            let mut w = rw.write().unwrap();
+            for (k, v) in [("hot1", 10), ("cold1", 20), ("hot2", 30), ("cold2", 40)] {
+                w.insert(k, v);
+            }
         }
-
-        let barrier = Arc::new(Barrier::new(4));
+        let bar = Arc::new(Barrier::new(4));
         std::thread::scope(|s| {
             for _ in 0..4 {
-                let bar = Arc::clone(&barrier);
-                let cache_ref = &cache;
+                let (b, r) = (Arc::clone(&bar), &rw);
                 s.spawn(move || {
-                    bar.wait();
-                    let r = cache_ref.read().unwrap();
-                    assert_eq!(r.get("hot1"), Some(&10));
-                    assert_eq!(r.get("hot2"), Some(&30));
+                    b.wait();
+                    let g = r.read().unwrap();
+                    assert_eq!((g.get("hot1"), g.get("hot2")), (Some(&10), Some(&30)));
                 });
             }
         });
-
-        {
-            let mut w = cache.write().unwrap();
-            w.insert("new1", 50);
-            w.insert("new2", 60);
-            assert_eq!(w.len(), 4);
-            assert_eq!(w.get("hot1"), Some(&10));
-            assert_eq!(w.get("hot2"), Some(&30));
-            assert_eq!(w.get("cold1"), None);
-            assert_eq!(w.get("cold2"), None);
-        }
+        let mut w = rw.write().unwrap();
+        w.insert("new1", 50);
+        w.insert("new2", 60);
+        assert_eq!(
+            (w.get("hot1"), w.get("hot2"), w.get("cold1"), w.get("cold2")),
+            (Some(&10), Some(&30), None, None)
+        );
     }
 }

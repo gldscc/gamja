@@ -6,46 +6,50 @@ use model::ChunkId;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+fn id16(id: u32) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[12..16].copy_from_slice(&(id + 1).to_be_bytes());
+    b
+}
 fn rep(id: u32) -> ReplicaId {
-    let mut b = [0u8; 16];
-    b[12..16].copy_from_slice(&(id + 1).to_be_bytes());
-    ReplicaId(b)
+    ReplicaId(id16(id))
 }
-
 fn grp(id: u32) -> ReplicaGroupId {
-    let mut b = [0u8; 16];
-    b[12..16].copy_from_slice(&(id + 1).to_be_bytes());
-    ReplicaGroupId(b)
+    ReplicaGroupId(id16(id))
+}
+fn mk_target(id: u32, node: String, zone: &str, rack: &str, dev: String) -> ReplicaTarget {
+    ReplicaTarget {
+        replica: rep(id),
+        pool: format!("{:032x}", u128::from(id) + 1),
+        node,
+        zone: Some(zone.into()),
+        rack: Some(rack.into()),
+        backing_devices: vec![dev],
+        capacity_bytes: 100 << 30,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: MediaClass::Nvme,
+        tier_role: TierRole::Hot,
+        labels: BTreeMap::new(),
+        primary_affinity: 100,
+        draining: false,
+        unhealthy: false,
+    }
 }
 
-fn pool_hex(id: u32) -> String {
-    format!("{:032x}", u128::from(id) + 1)
-}
-
-fn make_cluster(zones: usize, racks_per_zone: usize, nodes_per_rack: usize) -> Vec<ReplicaTarget> {
-    let total = zones * racks_per_zone * nodes_per_rack;
-    let mut out = Vec::with_capacity(total);
+fn make_cluster(zones: usize, racks: usize, nodes: usize) -> Vec<ReplicaTarget> {
+    let mut out = Vec::with_capacity(zones * racks * nodes);
     let mut id = 0u32;
     for z in 0..zones {
-        for r in 0..racks_per_zone {
-            for n in 0..nodes_per_rack {
-                out.push(ReplicaTarget {
-                    replica: rep(id),
-                    pool: pool_hex(id),
-                    node: format!("node-z{z}-r{r}-n{n}"),
-                    zone: Some(format!("zone-{z}")),
-                    rack: Some(format!("rack-z{z}-{r}")),
-                    backing_devices: vec![format!("nvme-{id}")],
-                    capacity_bytes: 100 << 30,
-                    unavailable_bytes: 0,
-                    weight: 1,
-                    media_class: MediaClass::Nvme,
-                    tier_role: TierRole::Hot,
-                    labels: BTreeMap::new(),
-                    primary_affinity: 100,
-                    draining: false,
-                    unhealthy: false,
-                });
+        for r in 0..racks {
+            for n in 0..nodes {
+                out.push(mk_target(
+                    id,
+                    format!("node-z{z}-r{r}-n{n}"),
+                    &format!("zone-{z}"),
+                    &format!("rack-z{z}-{r}"),
+                    format!("nvme-{id}"),
+                ));
                 id += 1;
             }
         }
@@ -54,9 +58,8 @@ fn make_cluster(zones: usize, racks_per_zone: usize, nodes_per_rack: usize) -> V
 }
 
 fn bench_select(map: &ClusterMap, count: usize, iters: usize) -> f64 {
-    let policy = PlacementPolicy::default();
-    let excl = BTreeSet::new();
-    let keys: Vec<ChunkId> = (0..iters as u32)
+    let (policy, excl) = (PlacementPolicy::default(), BTreeSet::new());
+    let keys: Vec<_> = (0..iters as u32)
         .map(|i| ChunkId::from_bytes(&i.to_le_bytes()))
         .collect();
     let mut out = Vec::with_capacity(count);
@@ -81,283 +84,196 @@ fn ten_thousand_node_lookup_latency_and_log_n_scaling() -> Result<()> {
     let map_10000 = ClusterMap::build(1, make_cluster(10, 20, 50), BTreeMap::new())?;
     assert_eq!(map_10000.targets().len(), 10_000);
 
-    let ns_100_r1 = bench_select(&map_100, 1, 2_000);
-    let ns_1000_r1 = bench_select(&map_1000, 1, 2_000);
     let ns_10000_r1 = bench_select(&map_10000, 1, 2_000);
     let ns_100 = bench_select(&map_100, 3, 2_000);
-    let ns_1000 = bench_select(&map_1000, 3, 2_000);
+    let _ns_1000 = bench_select(&map_1000, 3, 2_000);
     let ns_10000 = bench_select(&map_10000, 3, 2_000);
 
-    // Also verify full QuorumPlan construction on 10,000 nodes across 3 distinct zones & racks.
     let policy = PlacementPolicy::default();
-    let q_start = Instant::now();
     for i in 0..1_000u32 {
         let plan = map_10000.plan_quorum(grp(i), 3, 1 << 20, &policy)?;
-        assert_eq!(plan.members.len(), 3);
         let zones: BTreeSet<_> = plan.members.iter().map(|m| m.zone.as_deref()).collect();
         let racks: BTreeSet<_> = plan.members.iter().map(|m| m.rack.as_deref()).collect();
-        assert_eq!(zones.len(), 3);
-        assert_eq!(racks.len(), 3);
+        assert_eq!((plan.members.len(), zones.len(), racks.len()), (3, 3, 3));
     }
-    let quorum_ns_10000 = q_start.elapsed().as_nanos() as f64 / 1_000.0;
-
-    println!(
-        "O(log N) scaling r=1: N=100 -> {ns_100_r1:.1}ns, N=1000 -> {ns_1000_r1:.1}ns, N=10000 -> {ns_10000_r1:.1}ns"
-    );
-    println!(
-        "O(log N) scaling r=3: N=100 -> {ns_100:.1}ns, N=1000 -> {ns_1000:.1}ns, N=10000 -> {ns_10000:.1}ns; plan_quorum N=10000 -> {quorum_ns_10000:.1}ns"
-    );
-
-    assert!(
-        ns_10000 <= ns_100 * 4.0 + 200.0,
-        "expected O(log N) scaling: ns_100={ns_100:.1}, ns_10000={ns_10000:.1}"
-    );
+    assert!(ns_10000 <= ns_100 * 4.0 + 200.0);
     if !cfg!(debug_assertions) {
-        assert!(
-            ns_10000_r1 < 500.0 && ns_10000 < 500.0,
-            "release 10,000-node placement decision exceeded 500ns: r1={ns_10000_r1:.1}ns r3={ns_10000:.1}ns"
-        );
+        assert!(ns_10000_r1 < 500.0 && ns_10000 < 500.0);
     }
     Ok(())
 }
 
 #[test]
 fn minimal_churn_near_one_over_n_on_node_add_and_remove() -> Result<()> {
+    let (policy, excl, groups) = (PlacementPolicy::default(), BTreeSet::new(), 2_000usize);
     for (zones, racks, nodes) in [(10usize, 2usize, 5usize), (10, 20, 5)] {
         let base_n = zones * racks * nodes;
-        let base_targets = make_cluster(zones, racks, nodes);
-        let mut add_targets = base_targets.clone();
-        let extra_id = base_n as u32;
-        add_targets.push(ReplicaTarget {
-            replica: rep(extra_id),
-            pool: pool_hex(extra_id),
-            node: format!("node-z0-r0-n{nodes}"),
-            zone: Some("zone-0".into()),
-            rack: Some("rack-z0-0".into()),
-            backing_devices: vec![format!("nvme-{extra_id}")],
-            capacity_bytes: 100 << 30,
-            unavailable_bytes: 0,
-            weight: 1,
-            media_class: MediaClass::Nvme,
-            tier_role: TierRole::Hot,
-            labels: BTreeMap::new(),
-            primary_affinity: 100,
-            draining: false,
-            unhealthy: false,
-        });
-        let mut rem_targets = base_targets.clone();
-        rem_targets.pop();
+        let base = make_cluster(zones, racks, nodes);
+        let mut added = base.clone();
+        added.push(mk_target(
+            base_n as u32,
+            format!("node-z0-r0-n{nodes}"),
+            "zone-0",
+            "rack-z0-0",
+            format!("nvme-{base_n}"),
+        ));
+        let mut removed = base.clone();
+        removed.pop();
 
-        let map_base = ClusterMap::build(1, base_targets, BTreeMap::new())?;
-        let map_add = ClusterMap::build(2, add_targets, BTreeMap::new())?;
-        let map_rem = ClusterMap::build(3, rem_targets, BTreeMap::new())?;
-
-        let policy = PlacementPolicy::default();
-        let excl = BTreeSet::new();
-        let groups = 2_000usize;
-        let mut moved_add_r1 = 0usize;
-        let mut moved_rem_r1 = 0usize;
-        let mut moved_add_r3_slots = 0usize;
-
+        let mb = ClusterMap::build(1, base, BTreeMap::new())?;
+        let ma = ClusterMap::build(2, added, BTreeMap::new())?;
+        let mr = ClusterMap::build(3, removed, BTreeMap::new())?;
+        let (mut m_add, mut m_rem, mut m_r3) = (0usize, 0usize, 0usize);
         for g in 0..groups as u32 {
-            let key = ChunkId::from_bytes(&g.to_le_bytes());
-            let b1 = map_base.select_target_indices(key, 1, 1024, &policy, &excl)?;
-            let a1 = map_add.select_target_indices(key, 1, 1024, &policy, &excl)?;
-            let r1 = map_rem.select_target_indices(key, 1, 1024, &policy, &excl)?;
-            if map_base.targets()[b1[0]].replica != map_add.targets()[a1[0]].replica {
-                moved_add_r1 += 1;
-            }
-            if map_base.targets()[b1[0]].replica != map_rem.targets()[r1[0]].replica {
-                moved_rem_r1 += 1;
-            }
-
-            let b3 = map_base.select_target_indices(key, 3, 1024, &policy, &excl)?;
-            let a3 = map_add.select_target_indices(key, 3, 1024, &policy, &excl)?;
-            for slot in 0..3 {
-                if map_base.targets()[b3[slot]].replica != map_add.targets()[a3[slot]].replica {
-                    moved_add_r3_slots += 1;
-                }
-            }
+            let k = ChunkId::from_bytes(&g.to_le_bytes());
+            let b1 = mb.select_target_indices(k, 1, 1024, &policy, &excl)?;
+            let a1 = ma.select_target_indices(k, 1, 1024, &policy, &excl)?;
+            let r1 = mr.select_target_indices(k, 1, 1024, &policy, &excl)?;
+            m_add += usize::from(mb.targets()[b1[0]].replica != ma.targets()[a1[0]].replica);
+            m_rem += usize::from(mb.targets()[b1[0]].replica != mr.targets()[r1[0]].replica);
+            let b3 = mb.select_target_indices(k, 3, 1024, &policy, &excl)?;
+            let a3 = ma.select_target_indices(k, 3, 1024, &policy, &excl)?;
+            m_r3 += (0..3)
+                .filter(|&s| mb.targets()[b3[s]].replica != ma.targets()[a3[s]].replica)
+                .count();
         }
-
-        let add_ratio = moved_add_r1 as f64 / groups as f64;
-        let rem_ratio = moved_rem_r1 as f64 / groups as f64;
-        let r3_slot_ratio = moved_add_r3_slots as f64 / (groups * 3) as f64;
         let bound = 3.0 / base_n as f64;
-        println!(
-            "Churn N={base_n}: add_r1={add_ratio:.4}, rem_r1={rem_ratio:.4}, add_r3_slot={r3_slot_ratio:.4} (bound < {bound:.4})"
-        );
-        assert!(add_ratio < bound, "add_ratio {add_ratio:.4} >= {bound:.4}");
-        assert!(rem_ratio < bound, "rem_ratio {rem_ratio:.4} >= {bound:.4}");
-        assert!(
-            r3_slot_ratio < bound,
-            "r3_slot_ratio {r3_slot_ratio:.4} >= {bound:.4}"
-        );
+        assert!((m_add as f64 / groups as f64) < bound);
+        assert!((m_rem as f64 / groups as f64) < bound);
+        assert!((m_r3 as f64 / (groups * 3) as f64) < bound);
     }
     Ok(())
 }
 
 #[test]
 fn tier_labels_affinity_and_overrides_enforced() -> Result<()> {
-    let mut t_nvme = ReplicaTarget {
-        replica: rep(0),
-        pool: pool_hex(0),
-        node: "n0".into(),
-        zone: Some("z0".into()),
-        rack: Some("r0".into()),
-        backing_devices: vec!["d0".into()],
-        capacity_bytes: 100 << 30,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class: MediaClass::Nvme,
-        tier_role: TierRole::Hot,
-        labels: BTreeMap::from([("tier".into(), "fast".into()), ("az".into(), "a".into())]),
-        primary_affinity: 0, // should be avoided as primary!
-        draining: false,
-        unhealthy: false,
+    let mk = |id, media, role, aff, labels: &[(&str, &str)]| {
+        let mut t = mk_target(
+            id,
+            format!("n{id}"),
+            &format!("z{id}"),
+            &format!("r{id}"),
+            format!("d{id}"),
+        );
+        t.media_class = media;
+        t.tier_role = role;
+        t.primary_affinity = aff;
+        t.labels = labels.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        t
     };
-    let mut t_ssd = t_nvme.clone();
-    t_ssd.replica = rep(1);
-    t_ssd.pool = pool_hex(1);
-    t_ssd.node = "n1".into();
-    t_ssd.zone = Some("z1".into());
-    t_ssd.rack = Some("r1".into());
-    t_ssd.backing_devices = vec!["d1".into()];
-    t_ssd.media_class = MediaClass::Ssd;
-    t_ssd.tier_role = TierRole::Hybrid;
-    t_ssd.labels = BTreeMap::from([("tier".into(), "fast".into()), ("az".into(), "b".into())]);
-    t_ssd.primary_affinity = 80;
-
-    let mut t_hdd = t_nvme.clone();
-    t_hdd.replica = rep(2);
-    t_hdd.pool = pool_hex(2);
-    t_hdd.node = "n2".into();
-    t_hdd.zone = Some("z2".into());
-    t_hdd.rack = Some("r2".into());
-    t_hdd.backing_devices = vec!["d2".into()];
-    t_hdd.media_class = MediaClass::Hdd;
-    t_hdd.tier_role = TierRole::Cold;
-    t_hdd.labels = BTreeMap::from([("az".into(), "c".into())]);
-    t_hdd.primary_affinity = 100;
-
-    t_nvme.primary_affinity = 0;
-    let targets = vec![t_nvme.clone(), t_ssd.clone(), t_hdd.clone()];
-
-    // Hot non-strict places 1 on Hot/Nvme (and falls back cleanly to Hybrid/Ssd, Cold/Hdd)
-    // while avoiding primary_affinity == 0!
-    let hot_policy = PlacementPolicy {
-        target_tier: TierRole::Hot,
-        strict_tier: false,
-        ..Default::default()
+    let targets = vec![
+        mk(
+            0,
+            MediaClass::Nvme,
+            TierRole::Hot,
+            0,
+            &[("tier", "fast"), ("az", "a")],
+        ),
+        mk(
+            1,
+            MediaClass::Ssd,
+            TierRole::Hybrid,
+            80,
+            &[("tier", "fast"), ("az", "b")],
+        ),
+        mk(2, MediaClass::Hdd, TierRole::Cold, 100, &[("az", "c")]),
+    ];
+    let reps = |p: &crate::replication::QuorumPlan| {
+        p.members.iter().map(|m| m.replica).collect::<Vec<_>>()
     };
-    let plan_hot = plan_quorum_group_with_policy(grp(1), 3, 1024, &targets, &hot_policy)?;
-    assert_eq!(plan_hot.members[0].replica, rep(0)); // Hot+Nvme picked first
-    assert_eq!(plan_hot.members[1].replica, rep(1)); // Hybrid+Ssd second
-    assert_eq!(plan_hot.members[2].replica, rep(2)); // Cold+Hdd fallback third
-    assert_ne!(plan_hot.primary, rep(0)); // primary_affinity == 0 avoided!
-    assert_eq!(plan_hot.primary, rep(2)); // highest affinity (100 > 80)
 
-    // Cold policy picks Cold+Hdd first, Hybrid+Ssd second, Hot+Nvme third.
-    let cold_policy = PlacementPolicy {
-        target_tier: TierRole::Cold,
-        strict_tier: false,
-        ..Default::default()
-    };
-    let plan_cold = plan_quorum_group_with_policy(grp(1), 3, 1024, &targets, &cold_policy)?;
-    assert_eq!(plan_cold.members[0].replica, rep(2));
-    assert_eq!(plan_cold.members[1].replica, rep(1));
-    assert_eq!(plan_cold.members[2].replica, rep(0));
+    let hot = plan_quorum_group_with_policy(
+        grp(1),
+        3,
+        1024,
+        &targets,
+        &PlacementPolicy {
+            target_tier: TierRole::Hot,
+            strict_tier: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        (reps(&hot), hot.primary),
+        (vec![rep(0), rep(1), rep(2)], rep(2))
+    );
 
-    // strict_tier = true with Hot fails closed when needing 3 Hot nodes (only 1 exists).
-    let strict_hot = PlacementPolicy {
+    let cold = plan_quorum_group_with_policy(
+        grp(1),
+        3,
+        1024,
+        &targets,
+        &PlacementPolicy {
+            target_tier: TierRole::Cold,
+            strict_tier: false,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(reps(&cold), vec![rep(2), rep(1), rep(0)]);
+
+    let strict = PlacementPolicy {
         target_tier: TierRole::Hot,
         strict_tier: true,
         ..Default::default()
     };
     assert!(matches!(
-        plan_quorum_group_with_policy(grp(1), 3, 1024, &targets, &strict_hot),
+        plan_quorum_group_with_policy(grp(1), 3, 1024, &targets, &strict),
         Err(Error::ResourceExhausted(_))
     ));
 
-    // required_labels filters strictly; preferred_labels prefers matching nodes.
-    let req_policy = PlacementPolicy {
-        required_labels: BTreeMap::from([("tier".into(), "fast".into())]),
+    let fast = BTreeMap::from([("tier".into(), "fast".into())]);
+    let req = PlacementPolicy {
+        required_labels: fast.clone(),
         ..Default::default()
     };
-    let plan_req = plan_quorum_group_with_policy(grp(2), 2, 1024, &targets, &req_policy)?;
+    let p_req = plan_quorum_group_with_policy(grp(2), 2, 1024, &targets, &req)?;
     assert!(
-        plan_req
+        p_req
             .members
             .iter()
-            .all(|m| m.labels.get("tier") == Some(&"fast".to_owned()))
+            .all(|m| m.labels.get("tier").map(String::as_str) == Some("fast"))
     );
     assert!(matches!(
-        plan_quorum_group_with_policy(grp(2), 3, 1024, &targets, &req_policy),
+        plan_quorum_group_with_policy(grp(2), 3, 1024, &targets, &req),
         Err(Error::ResourceExhausted(_))
     ));
 
-    let pref_policy = PlacementPolicy {
-        preferred_labels: BTreeMap::from([("tier".into(), "fast".into())]),
+    let pref = PlacementPolicy {
+        preferred_labels: fast,
         ..Default::default()
     };
-    let plan_pref = plan_quorum_group_with_policy(grp(3), 2, 1024, &targets, &pref_policy)?;
+    let p_pref = plan_quorum_group_with_policy(grp(3), 2, 1024, &targets, &pref)?;
     assert!(
-        plan_pref
+        p_pref
             .members
             .iter()
-            .all(|m| m.labels.get("tier") == Some(&"fast".to_owned()))
+            .all(|m| m.labels.get("tier").map(String::as_str) == Some("fast"))
     );
 
-    // ClusterMap overrides honor explicit replica list.
-    let overrides = BTreeMap::from([(grp(9), vec![rep(2), rep(1), rep(0)])]);
-    let map = ClusterMap::build(7, targets, overrides)?;
-    let ov_plan = map.plan_quorum(grp(9), 3, 1024, &PlacementPolicy::default())?;
+    let map = ClusterMap::build(
+        7,
+        targets,
+        BTreeMap::from([(grp(9), vec![rep(2), rep(1), rep(0)])]),
+    )?;
+    let ov = map.plan_quorum(grp(9), 3, 1024, &PlacementPolicy::default())?;
     assert_eq!(
-        ov_plan
-            .members
-            .iter()
-            .map(|m| m.replica)
-            .collect::<Vec<_>>(),
-        vec![rep(2), rep(1), rep(0)]
+        (reps(&ov), ov.primary),
+        (vec![rep(2), rep(1), rep(0)], rep(2))
     );
-    assert_eq!(ov_plan.primary, rep(2));
 
-    // Hot (Nvme > Ssd > Hdd) vs Cold (Hdd > Ssd > Nvme) within the same TierRole & fallback
-    // plus shared backing_devices and all-zero primary_affinity fallback on a 4-node cluster.
-    let make_media_node =
-        |id: u32, zone: &str, rack: &str, media: MediaClass, role: TierRole, dev: &str| {
-            ReplicaTarget {
-                replica: rep(id),
-                pool: pool_hex(id),
-                node: format!("mnode-{id}"),
-                zone: Some(zone.into()),
-                rack: Some(rack.into()),
-                backing_devices: vec![dev.into()],
-                capacity_bytes: 100 << 30,
-                unavailable_bytes: 0,
-                weight: 1,
-                media_class: media,
-                tier_role: role,
-                labels: BTreeMap::new(),
-                primary_affinity: 0,
-                draining: false,
-                unhealthy: false,
-            }
-        };
+    // Media preference within same tier, shared backing_devices exclusion, all-zero affinity fallback.
+    let mk_m = |id, media, role, dev: &str| {
+        let mut t = mk(id, media, role, 0, &[]);
+        t.backing_devices = vec![dev.into()];
+        t
+    };
     let media_targets = vec![
-        make_media_node(10, "z0", "r0", MediaClass::Nvme, TierRole::Hot, "dev-nvme"),
-        make_media_node(11, "z1", "r1", MediaClass::Ssd, TierRole::Hot, "dev-ssd"),
-        make_media_node(12, "z2", "r2", MediaClass::Hdd, TierRole::Hot, "dev-shared"),
-        make_media_node(
-            13,
-            "z3",
-            "r3",
-            MediaClass::Hdd,
-            TierRole::Cold,
-            "dev-shared",
-        ),
+        mk_m(10, MediaClass::Nvme, TierRole::Hot, "dev-nvme"),
+        mk_m(11, MediaClass::Ssd, TierRole::Hot, "dev-ssd"),
+        mk_m(12, MediaClass::Hdd, TierRole::Hot, "dev-shared"),
+        mk_m(13, MediaClass::Hdd, TierRole::Cold, "dev-shared"),
     ];
-    let hot_1 = plan_quorum_group_with_policy(
+    let h1 = plan_quorum_group_with_policy(
         grp(10),
         2,
         1024,
@@ -367,11 +283,16 @@ fn tier_labels_affinity_and_overrides_enforced() -> Result<()> {
             ..Default::default()
         },
     )?;
-    assert_eq!(hot_1.members[0].media_class, MediaClass::Nvme);
-    assert_eq!(hot_1.members[1].media_class, MediaClass::Ssd);
-    assert_eq!(hot_1.primary, hot_1.members[0].replica);
+    assert_eq!(
+        (
+            h1.members[0].media_class,
+            h1.members[1].media_class,
+            h1.primary
+        ),
+        (MediaClass::Nvme, MediaClass::Ssd, h1.members[0].replica)
+    );
 
-    let cold_2 = plan_quorum_group_with_policy(
+    let c2 = plan_quorum_group_with_policy(
         grp(11),
         3,
         1024,
@@ -381,8 +302,6 @@ fn tier_labels_affinity_and_overrides_enforced() -> Result<()> {
             ..Default::default()
         },
     )?;
-    assert_eq!(cold_2.members[0].replica, rep(13));
-    assert_eq!(cold_2.members[1].replica, rep(11));
-    assert_eq!(cold_2.members[2].replica, rep(10));
+    assert_eq!(reps(&c2), vec![rep(13), rep(11), rep(10)]);
     Ok(())
 }

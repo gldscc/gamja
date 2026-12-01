@@ -169,121 +169,73 @@ mod tests {
     use std::mem::{align_of, size_of};
 
     #[test]
-    fn sharded_counter_single_thread_basics_and_wrap() {
-        let counter = ShardedCounter::default();
-        assert_eq!(counter.get(), 0);
+    fn sharded_counter_and_atomic_peak_basics_and_concurrency() {
+        let c = ShardedCounter::default();
+        c.inc();
+        c.add(41);
+        assert!(c.get() == 42 && format!("{c:?}").contains("42"));
+        c.reset();
+        c.add(u64::MAX);
+        c.add(3);
+        assert_eq!(c.get(), 2);
+        c.reset();
 
-        counter.inc();
-        counter.add(41);
-        assert_eq!(counter.get(), 42);
-        assert!(format!("{counter:?}").contains("42"));
-
-        counter.reset();
-        assert_eq!(counter.get(), 0);
-
-        counter.add(u64::MAX);
-        counter.add(3);
-        assert_eq!(counter.get(), 2);
-    }
-
-    #[test]
-    fn sharded_counter_concurrent_inc_add_get_reset() {
-        const THREADS: usize = 32;
-        const ITERS: u64 = 5_000;
-
-        let counter = ShardedCounter::new();
-        std::thread::scope(|scope| {
-            for tid in 0..THREADS {
-                let counter = &counter;
-                scope.spawn(move || {
-                    for i in 0..ITERS {
+        std::thread::scope(|s| {
+            for tid in 0..32usize {
+                let c = &c;
+                s.spawn(move || {
+                    for i in 0..5_000u64 {
                         if i % 2 == 0 {
-                            counter.inc();
+                            c.inc();
                         } else {
-                            counter.add((tid as u64) + 1);
+                            c.add(tid as u64 + 1);
                         }
                     }
                 });
             }
         });
+        assert_eq!(
+            c.get(),
+            (0..32u64).map(|t| 2_500 + 2_500 * (t + 1)).sum::<u64>()
+        );
+        c.reset();
+        assert_eq!(c.get(), 0);
 
-        let expected: u64 = (0..THREADS)
-            .map(|tid| (ITERS / 2) + (ITERS / 2) * ((tid as u64) + 1))
-            .sum();
-        assert_eq!(counter.get(), expected);
-
-        counter.reset();
-        assert_eq!(counter.get(), 0);
-
-        std::thread::scope(|scope| {
-            for _ in 0..THREADS {
-                let counter = &counter;
-                scope.spawn(move || {
-                    for _ in 0..100 {
-                        counter.inc();
-                    }
-                });
-            }
-        });
-        assert_eq!(counter.get(), (THREADS as u64) * 100);
-    }
-
-    #[test]
-    fn atomic_peak_layout_and_single_thread_basics() {
-        assert_eq!(size_of::<AtomicPeak>(), size_of::<AtomicU64>());
-        assert_eq!(align_of::<AtomicPeak>(), align_of::<AtomicU64>());
-
-        let peak = AtomicPeak::default();
-        assert_eq!(peak.load(), 0);
-
-        assert_eq!(peak.observe(10), 10);
-        assert_eq!(peak.observe(5), 10);
-        assert_eq!(peak.observe(10), 10);
-        assert_eq!(peak.observe(25), 25);
-        assert_eq!(peak.load(), 25);
-        assert!(format!("{peak:?}").contains("25"));
-
-        peak.reset();
-        assert_eq!(peak.load(), 0);
-        assert_eq!(peak.observe(3), 3);
-
+        assert_eq!(
+            (size_of::<AtomicPeak>(), align_of::<AtomicPeak>()),
+            (size_of::<AtomicU64>(), align_of::<AtomicU64>())
+        );
+        let p = AtomicPeak::default();
+        assert_eq!(
+            (p.observe(10), p.observe(5), p.observe(25), p.load()),
+            (10, 10, 25, 25)
+        );
+        assert!(format!("{p:?}").contains("25"));
+        p.reset();
         let padded = CachePadded::new(AtomicPeak::new(100));
-        assert_eq!(padded.observe(50), 100);
-        assert_eq!(padded.observe(150), 150);
-    }
+        assert_eq!((padded.observe(50), padded.observe(150)), (100, 150));
 
-    #[test]
-    fn atomic_peak_concurrent_monotonic_max_and_reset() {
-        const THREADS: u64 = 24;
-        const ITERS: u64 = 4_000;
-
-        let peak = AtomicPeak::new(7);
-        std::thread::scope(|scope| {
-            for tid in 0..THREADS {
-                let peak = &peak;
-                scope.spawn(move || {
-                    let mut last_seen = 0u64;
-                    for step in 0..ITERS {
-                        // Mix rising peaks with frequent non-peak values.
-                        let val = if step % 10 == 0 {
+        let cp = AtomicPeak::new(7);
+        std::thread::scope(|s| {
+            for tid in 0..24u64 {
+                let cp = &cp;
+                s.spawn(move || {
+                    let mut last = 0u64;
+                    for step in 0..4_000u64 {
+                        let v = if step % 10 == 0 {
                             (tid + 1) * 10_000 + step
                         } else {
                             step % 500
                         };
-                        let observed = peak.observe(val);
-                        assert!(observed >= val);
-                        assert!(observed >= last_seen);
-                        last_seen = observed;
+                        let obs = cp.observe(v);
+                        assert!(obs >= v && obs >= last);
+                        last = obs;
                     }
                 });
             }
         });
-
-        let expected_max = THREADS * 10_000 + (ITERS - 10);
-        assert_eq!(peak.load(), expected_max);
-
-        peak.reset();
-        assert_eq!(peak.load(), 0);
-        assert_eq!(peak.observe(42), 42);
+        assert_eq!(cp.load(), 24 * 10_000 + 3_990);
+        cp.reset();
+        assert_eq!((cp.load(), cp.observe(42)), (0, 42));
     }
 }

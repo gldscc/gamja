@@ -459,12 +459,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn branch_id_validation_and_main_constant() {
-        assert_eq!(BranchId::main().as_str(), MAIN_BRANCH);
-        assert!(BranchId::main().is_main());
-        assert!(BranchId::parse("feature/exp-1.v2_a").is_ok());
-        assert!(!BranchId::parse("feature/exp-1").unwrap().is_main());
-
+    fn branch_id_validation_and_selector_roundtrip() -> Result<()> {
+        assert!(BranchId::main().as_str() == MAIN_BRANCH && BranchId::main().is_main());
+        assert!(
+            BranchId::parse("feature/exp-1.v2_a").is_ok()
+                && !BranchId::parse("feature/exp-1")?.is_main()
+        );
+        let over = "a".repeat(MAX_BRANCH_ID_BYTES + 1);
         for bad in [
             "",
             "/leading",
@@ -476,33 +477,30 @@ mod tests {
             "a/./b",
             "bad space",
             "bad$char",
-            &"a".repeat(MAX_BRANCH_ID_BYTES + 1),
+            over.as_str(),
         ] {
-            assert!(BranchId::parse(bad).is_err(), "expected err for {bad:?}");
+            assert!(BranchId::parse(bad).is_err());
         }
         assert!(BranchId::parse("a".repeat(MAX_BRANCH_ID_BYTES)).is_ok());
-    }
 
-    #[test]
-    fn branch_dtos_and_selector_roundtrip() -> Result<()> {
         let sel = BranchSelector::default();
-        assert!(sel.is_main_latest());
-        assert_eq!(sel.as_of_point(), AsOfPoint::Latest);
-
-        let raw = r#"{"branch_name":"dev/test","as_of_ms":1700000000000}"#;
-        let decoded: BranchSelector =
-            serde_json::from_str(raw).map_err(|e| Error::Backend(Box::new(e)))?;
-        decoded.validate()?;
-        assert_eq!(decoded.branch_id()?.unwrap().as_str(), "dev/test");
+        assert!(sel.is_main_latest() && sel.as_of_point() == AsOfPoint::Latest);
+        let dec: BranchSelector =
+            serde_json::from_str(r#"{"branch_name":"dev/test","as_of_ms":1700000000000}"#).unwrap();
+        dec.validate()?;
         assert_eq!(
-            decoded.as_of_point(),
-            AsOfPoint::TimestampMs(1_700_000_000_000)
+            (
+                dec.branch_id()?.unwrap().as_str(),
+                dec.as_of_point(),
+                dec.is_main_latest()
+            ),
+            ("dev/test", AsOfPoint::TimestampMs(1_700_000_000_000), false)
         );
-        assert!(!decoded.is_main_latest());
-
-        let empty_sel: BranchSelector =
-            serde_json::from_str("{}").map_err(|e| Error::Backend(Box::new(e)))?;
-        assert!(empty_sel.is_main_latest());
+        assert!(
+            serde_json::from_str::<BranchSelector>("{}")
+                .unwrap()
+                .is_main_latest()
+        );
 
         let req = CreateBranchReq {
             branch_id: BranchId::parse("exp-1")?,
@@ -511,10 +509,10 @@ mod tests {
             as_of: Some(AsOfPoint::Generation(42)),
         };
         req.validate()?;
-        let json = serde_json::to_string(&req).map_err(|e| Error::Backend(Box::new(e)))?;
-        let round: CreateBranchReq =
-            serde_json::from_str(&json).map_err(|e| Error::Backend(Box::new(e)))?;
-        assert_eq!(round, req);
+        assert_eq!(
+            serde_json::from_str::<CreateBranchReq>(&serde_json::to_string(&req).unwrap()).unwrap(),
+            req
+        );
         Ok(())
     }
 }

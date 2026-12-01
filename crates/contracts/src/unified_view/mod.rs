@@ -465,35 +465,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn projection_id_and_path_validation() {
+    fn projection_validation_rbac_and_receipt_roundtrip() -> Result<()> {
         assert!(ProjectionId::parse("proj-analytics_v1.0").is_ok());
-        for bad in [
-            "",
-            ".",
-            "..",
-            "bad/slash",
-            "bad space",
-            &"x".repeat(MAX_PROJECTION_ID_BYTES + 1),
-        ] {
-            assert!(
-                ProjectionId::parse(bad).is_err(),
-                "expected err for {bad:?}"
-            );
+        let long = "x".repeat(MAX_PROJECTION_ID_BYTES + 1);
+        for bad in ["", ".", "..", "bad/slash", "bad space", long.as_str()] {
+            assert!(ProjectionId::parse(bad).is_err());
         }
-        assert!(validate_export_path("/").is_ok());
-        assert!(validate_export_path("/lake/parquet").is_ok());
-        assert!(validate_export_path("relative").is_err());
-        assert!(validate_export_path("/trailing/").is_err());
-        assert!(validate_export_path("/a/../b").is_err());
+        assert!(validate_export_path("/").is_ok() && validate_export_path("/lake/parquet").is_ok());
+        for bad in ["relative", "/trailing/", "/a/../b"] {
+            assert!(validate_export_path(bad).is_err());
+        }
         assert_eq!(
-            normalize_relative_path("/a/b/c.parquet").unwrap(),
+            normalize_relative_path("/a/b/c.parquet")?,
             vec!["a", "b", "c.parquet"]
         );
         assert!(normalize_relative_path("/a/../b").is_err());
-    }
 
-    #[test]
-    fn rbac_fail_closed_against_privilege_escalation() {
         let scope = ProjectionRbacScope {
             owner_principal: "alice".into(),
             allowed_principals: vec!["bob".into()],
@@ -501,36 +488,21 @@ mod tests {
             allow_write_roles: vec!["writer".into()],
             read_only_for_non_owners: false,
         };
-        scope.validate().unwrap();
-        // Owner can read & write.
-        assert!(scope.authorize("alice", &[] as &[&str], false).is_ok());
-        assert!(scope.authorize("alice", &[] as &[&str], true).is_ok());
-        // Allowed principal without write role can read, CANNOT write.
-        assert!(scope.authorize("bob", &[] as &[&str], false).is_ok());
-        assert!(matches!(
-            scope.authorize("bob", &[] as &[&str], true),
-            Err(Error::Unauthorized)
-        ));
-        // Read role cannot write.
-        assert!(scope.authorize("carol", &["reader"], false).is_ok());
-        assert!(matches!(
-            scope.authorize("carol", &["reader"], true),
-            Err(Error::Unauthorized)
-        ));
-        // Write role can read & write when read_only_for_non_owners is false.
-        assert!(scope.authorize("dave", &["writer"], false).is_ok());
-        assert!(scope.authorize("dave", &["writer"], true).is_ok());
-        // Unknown principal & empty/wildcard rejected.
-        assert!(matches!(
-            scope.authorize("eve", &["guest"], false),
-            Err(Error::Unauthorized)
-        ));
-        assert!(matches!(
-            scope.authorize("*", &["writer"], true),
-            Err(Error::Unauthorized)
-        ));
-
-        // read_only_for_non_owners blocks even write-role non-owners.
+        scope.validate()?;
+        for (p, r, w, ok) in [
+            ("alice", &[][..], false, true),
+            ("alice", &[][..], true, true),
+            ("bob", &[][..], false, true),
+            ("bob", &[][..], true, false),
+            ("carol", &["reader"][..], false, true),
+            ("carol", &["reader"][..], true, false),
+            ("dave", &["writer"][..], false, true),
+            ("dave", &["writer"][..], true, true),
+            ("eve", &["guest"][..], false, false),
+            ("*", &["writer"][..], true, false),
+        ] {
+            assert_eq!(scope.authorize(p, r, w).is_ok(), ok);
+        }
         let strict = ProjectionRbacScope {
             read_only_for_non_owners: true,
             ..scope
@@ -540,10 +512,7 @@ mod tests {
             strict.authorize("dave", &["writer"], true),
             Err(Error::Unauthorized)
         ));
-    }
 
-    #[test]
-    fn receipt_span_roundtrip_and_spec_validation() -> Result<()> {
         let receipt = PreparedReceipt {
             dataset_id: DatasetId(7),
             operation_id: OperationId(99),
@@ -551,19 +520,14 @@ mod tests {
             logical_bytes: 1024,
         };
         let span = ProjectedChunkSpan::from_receipt(0, 1024, &receipt);
-        let (decoded, offset) = span.decode_receipt()?;
-        assert_eq!(decoded, receipt);
-        assert_eq!(offset, 0);
-
+        assert_eq!(span.decode_receipt()?, (receipt.clone(), 0));
         let sub = ProjectedChunkSpan {
             logical_offset: 0,
             length: 512,
             chunk_id: receipt.content_hash.0,
             receipt_bytes: encode_receipt_span_bytes(&receipt, 256),
         };
-        let (decoded_sub, sub_off) = sub.decode_receipt()?;
-        assert_eq!(decoded_sub, receipt);
-        assert_eq!(sub_off, 256);
+        assert_eq!(sub.decode_receipt()?, (receipt, 256));
 
         let spec = MountProjectionSpec {
             projection_id: ProjectionId::parse("s3-view-1")?,
@@ -590,9 +554,8 @@ mod tests {
         };
         spec.validate()?;
         let req = CreateProjectionReq::from(spec);
-        let json = serde_json::to_string(&req).map_err(|e| Error::Backend(Box::new(e)))?;
         let back: CreateProjectionReq =
-            serde_json::from_str(&json).map_err(|e| Error::Backend(Box::new(e)))?;
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         assert_eq!(back, req);
         Ok(())
     }

@@ -235,25 +235,13 @@ mod tests {
     use bytes::Bytes;
     use model::ChunkId;
 
-    fn replica(n: u8) -> ReplicaId {
+    fn id16(n: u8) -> [u8; 16] {
         let mut b = [0u8; 16];
         b[15] = n;
-        ReplicaId(b)
+        b
     }
 
-    fn group(n: u8) -> ReplicaGroupId {
-        let mut b = [0u8; 16];
-        b[15] = n;
-        ReplicaGroupId(b)
-    }
-
-    fn segment(n: u8) -> SegmentId {
-        let mut b = [0u8; 16];
-        b[15] = n;
-        SegmentId(b)
-    }
-
-    fn sample_entry(order: u64, payload: &[u8]) -> ReplicatedEntry {
+    fn entry(order: u64, payload: &[u8]) -> ReplicatedEntry {
         ReplicatedEntry {
             order,
             epoch: 1,
@@ -266,13 +254,10 @@ mod tests {
     }
 
     #[test]
-    fn quorum_math_and_hex_ids_enforce_bounds() -> Result<()> {
-        assert_eq!(quorum_size(1), 1);
-        assert_eq!(quorum_size(2), 2);
-        assert_eq!(quorum_size(3), 2);
-        assert_eq!(quorum_size(5), 3);
-        assert_eq!(quorum_size(7), 4);
-
+    fn quorum_ids_and_replicated_batch_validation() -> Result<()> {
+        for (n, q) in [(1, 1), (2, 2), (3, 2), (5, 3), (7, 4)] {
+            assert_eq!(quorum_size(n), q);
+        }
         assert!(ReplicaId([0; 16]).validate().is_err());
         assert!(ReplicaGroupId([0; 16]).validate().is_err());
         assert!(SegmentId([0; 16]).validate().is_err());
@@ -280,66 +265,48 @@ mod tests {
         assert_eq!(AuthorityTerm(1).next()?, AuthorityTerm(2));
         assert!(AuthorityTerm(u64::MAX).next().is_err());
 
-        let id = replica(0xab);
+        let id = ReplicaId(id16(0xab));
         let hex = id.to_hex();
-        assert_eq!(hex.len(), 32);
-        assert_eq!(ReplicaId::from_hex(&hex)?, id);
-        // Reject uppercase, wrong length, and all-zero hex.
-        assert!(ReplicaId::from_hex(&hex.to_ascii_uppercase()).is_err());
-        assert!(ReplicaId::from_hex("00000000000000000000000000000000").is_err());
-        assert!(ReplicaId::from_hex("abcd").is_err());
-        Ok(())
-    }
+        assert_eq!((hex.len(), ReplicaId::from_hex(&hex)?), (32, id));
+        for bad in [hex.to_ascii_uppercase(), "0".repeat(32), "abcd".into()] {
+            assert!(ReplicaId::from_hex(&bad).is_err());
+        }
 
-    #[test]
-    fn replicated_batch_validates_contiguity_and_blake3() -> Result<()> {
-        let mut batch = ReplicatedBatch {
-            group: group(1),
+        let batch = ReplicatedBatch {
+            group: ReplicaGroupId(id16(1)),
             term: AuthorityTerm(3),
-            leader: replica(1),
+            leader: ReplicaId(id16(1)),
             prev_order: 10,
             prev_term: AuthorityTerm(2),
             leader_commit: 10,
-            entries: vec![sample_entry(11, b"alpha"), sample_entry(12, b"beta")],
+            entries: vec![entry(11, b"alpha"), entry(12, b"beta")],
         };
         batch.validate()?;
-        assert_eq!(batch.first_order(), 11);
-        assert_eq!(batch.last_order(), 12);
-        assert_eq!(batch.total_payload_bytes(), 9);
+        assert_eq!(
+            (
+                batch.first_order(),
+                batch.last_order(),
+                batch.total_payload_bytes()
+            ),
+            (11, 12, 9)
+        );
         let digest = batch.batch_digest();
 
-        // Corrupt payload triggers Corruption error.
         let mut corrupt = batch.clone();
         corrupt.entries[1].payload = Bytes::from_static(b"BETA");
         assert!(matches!(corrupt.validate(), Err(Error::Corruption(_))));
 
-        // Non-contiguous order triggers InvalidArgument.
-        let mut gap = batch.clone();
-        gap.entries[1].order = 13;
-        assert!(matches!(gap.validate(), Err(Error::InvalidArgument(_))));
+        for mutate in [
+            (|b: &mut ReplicatedBatch| b.entries[1].order = 13) as fn(&mut ReplicatedBatch),
+            |b| b.prev_term = AuthorityTerm(4),
+            |b| b.entries.clear(),
+        ] {
+            let mut bad = batch.clone();
+            mutate(&mut bad);
+            assert!(matches!(bad.validate(), Err(Error::InvalidArgument(_))));
+        }
 
-        // prev_term > term rejected.
-        let mut bad_term = batch.clone();
-        bad_term.prev_term = AuthorityTerm(4);
-        assert!(matches!(
-            bad_term.validate(),
-            Err(Error::InvalidArgument(_))
-        ));
-
-        // Empty entries rejected.
-        batch.entries.clear();
-        assert!(matches!(batch.validate(), Err(Error::InvalidArgument(_))));
-
-        // Digest changes when mutation changes.
-        let mut altered = ReplicatedBatch {
-            group: group(1),
-            term: AuthorityTerm(3),
-            leader: replica(1),
-            prev_order: 10,
-            prev_term: AuthorityTerm(2),
-            leader_commit: 10,
-            entries: vec![sample_entry(11, b"alpha"), sample_entry(12, b"beta")],
-        };
+        let mut altered = batch;
         assert_eq!(altered.batch_digest(), digest);
         altered.entries[0].mutation[0] ^= 1;
         assert_ne!(altered.batch_digest(), digest);
@@ -347,21 +314,25 @@ mod tests {
     }
 
     #[test]
-    fn stripe_manifest_rejects_duplicate_nodes_replicas_and_bad_geometry() -> Result<()> {
+    fn stripe_manifest_and_auto_erasure_policy_bounds() -> Result<()> {
         let scheme = ErasureScheme::RS_2_1;
         scheme.validate()?;
-        assert_eq!(scheme.data_shards(), 2);
-        assert_eq!(scheme.parity_shards(), 1);
-        assert_eq!(scheme.total_shards(), 3);
-        assert_eq!(scheme.shard_bytes_for(101)?, 51);
-
+        assert_eq!(
+            (
+                scheme.data_shards(),
+                scheme.parity_shards(),
+                scheme.total_shards(),
+                scheme.shard_bytes_for(101)?
+            ),
+            (2, 1, 3, 51)
+        );
         ErasureScheme::LRC_12_2_2.validate()?;
         assert_eq!(ErasureScheme::LRC_12_2_2.total_shards(), 16);
         assert!(
             ErasureScheme::Lrc {
                 data_shards: 5,
                 local_parities: 2,
-                global_parities: 2,
+                global_parities: 2
             }
             .validate()
             .is_err()
@@ -369,7 +340,7 @@ mod tests {
         assert!(
             ErasureScheme::Rs {
                 data_shards: 20,
-                parity_shards: 13,
+                parity_shards: 13
             }
             .validate()
             .is_err()
@@ -378,211 +349,163 @@ mod tests {
         let d = ShardDigest::from_bytes(b"shard");
         let manifest = StripeManifest {
             version: StripeManifest::VERSION,
-            segment: segment(9),
-            group: group(1),
+            segment: SegmentId(id16(9)),
+            group: ReplicaGroupId(id16(1)),
             manifest_epoch: 1,
             scheme,
             segment_bytes: 101,
             shard_bytes: 51,
             segment_digest: ShardDigest::from_bytes(b"whole"),
-            shards: vec![
-                ShardPlacement {
-                    shard_index: 0,
-                    replica: replica(1),
-                    node: "node-a".into(),
+            shards: ["node-a", "node-b", "node-c"]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| ShardPlacement {
+                    shard_index: i as u8,
+                    replica: ReplicaId(id16((i + 1) as u8)),
+                    node: (*n).into(),
                     digest: d,
-                },
-                ShardPlacement {
-                    shard_index: 1,
-                    replica: replica(2),
-                    node: "node-b".into(),
-                    digest: d,
-                },
-                ShardPlacement {
-                    shard_index: 2,
-                    replica: replica(3),
-                    node: "node-c".into(),
-                    digest: d,
-                },
-            ],
+                })
+                .collect(),
             state: StripeState::Sealed,
             hot_local_released: false,
         };
         manifest.validate()?;
         assert_eq!(manifest.shard_meta(1)?.len, 51);
+        for mutate in [
+            (|m: &mut StripeManifest| m.shards[2].node = "node-a".into())
+                as fn(&mut StripeManifest),
+            |m| m.shards[2].replica = ReplicaId(id16(1)),
+            |m| m.shard_bytes = 50,
+        ] {
+            let mut bad = manifest.clone();
+            mutate(&mut bad);
+            assert!(matches!(bad.validate(), Err(Error::InvalidArgument(_))));
+        }
 
-        // Duplicate node rejected.
-        let mut dup_node = manifest.clone();
-        dup_node.shards[2].node = "node-a".into();
-        assert!(matches!(
-            dup_node.validate(),
-            Err(Error::InvalidArgument(_))
-        ));
-
-        // Duplicate replica rejected.
-        let mut dup_rep = manifest.clone();
-        dup_rep.shards[2].replica = replica(1);
-        assert!(matches!(dup_rep.validate(), Err(Error::InvalidArgument(_))));
-
-        // Wrong shard_bytes rejected.
-        let mut bad_bytes = manifest.clone();
-        bad_bytes.shard_bytes = 50;
-        assert!(matches!(
-            bad_bytes.validate(),
-            Err(Error::InvalidArgument(_))
-        ));
-
-        // ReconcilePolicy brake ratios use exact integer math.
         let policy = ReconcilePolicy::default();
         policy.validate()?;
-        assert!(!policy.exceeds_unhealthy_ratio(1, 3));
-        assert!(policy.exceeds_unhealthy_ratio(2, 3));
-        assert!(!policy.exceeds_unhealthy_ratio(5, 16));
-        assert!(policy.exceeds_unhealthy_ratio(6, 16));
-        assert!(!policy.exceeds_unhealthy_ratio(0, 0));
-        Ok(())
-    }
-
-    #[test]
-    fn auto_erasure_policy_covers_all_bands_disk_ec_downgrade_guard_and_manual() -> Result<()> {
-        // D = 1 without single-node disk EC -> tier1=1, tier2=None
-        let r1 = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 1, 4, false, None);
-        assert_eq!(r1.tier1_replicas, 1);
-        assert_eq!(r1.tier2_scheme, None);
-        assert!(!r1.single_node_disk_ec);
-        assert!(r1.upgrade_blocked_reason.is_none());
-        assert!(r1.next_upgrade_hint.contains("2 more"));
-
-        // D = 1 with single-node disk EC: 3 disks -> skip EC; 4 disks -> RS(2,1); 6 disks -> RS(4,2)
-        let r1_3disks = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 1, 3, true, None);
-        assert_eq!(r1_3disks.tier2_scheme, None);
-        assert!(!r1_3disks.single_node_disk_ec);
-
-        let r1_4disks = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 1, 4, true, None);
-        assert_eq!(r1_4disks.tier1_replicas, 1);
-        assert_eq!(r1_4disks.tier2_scheme, Some(ErasureScheme::RS_2_1));
-        assert!(r1_4disks.single_node_disk_ec);
-
-        let r1_6disks = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 1, 6, true, None);
-        assert_eq!(r1_6disks.tier1_replicas, 1);
-        assert_eq!(r1_6disks.tier2_scheme, Some(ErasureScheme::RS_4_2));
-        assert!(r1_6disks.single_node_disk_ec);
-
-        // D = 2 -> tier1=2, tier2=None
-        let r2 = resolve_auto_erasure_scheme(ErasurePolicy::Auto, 2, 8, true, None);
-        assert_eq!(r2.tier1_replicas, 2);
-        assert_eq!(r2.tier2_scheme, None);
-        assert!(!r2.single_node_disk_ec);
-        assert!(r2.next_upgrade_hint.contains("1 more"));
-
-        // D = 3..=5 -> tier1=3, RS(2,1)
-        for nodes in [3, 5] {
-            let res = resolve_auto_erasure_scheme(ErasurePolicy::Auto, nodes, 1, false, None);
-            assert_eq!(res.tier1_replicas, 3);
-            assert_eq!(res.tier2_scheme, Some(ErasureScheme::RS_2_1));
-            assert!(!res.single_node_disk_ec);
-            assert!(res.upgrade_blocked_reason.is_none());
-            assert!(res.next_upgrade_hint.contains("RS(4,2)"));
+        for (u, t, ex) in [
+            (1, 3, false),
+            (2, 3, true),
+            (5, 16, false),
+            (6, 16, true),
+            (0, 0, false),
+        ] {
+            assert_eq!(policy.exceeds_unhealthy_ratio(u, t), ex);
         }
 
-        // D = 6..=9 -> tier1=3, RS(4,2)
-        for nodes in [6, 9] {
-            let res = resolve_auto_erasure_scheme(
-                ErasurePolicy::Auto,
-                nodes,
-                1,
-                false,
-                Some(ErasureScheme::RS_2_1),
-            );
-            assert_eq!(res.tier1_replicas, 3);
-            assert_eq!(res.tier2_scheme, Some(ErasureScheme::RS_4_2));
-            assert!(res.upgrade_blocked_reason.is_none());
-            assert!(res.next_upgrade_hint.contains("RS(8,2)"));
-        }
-
-        // D = 10..=15 -> tier1=3, RS(8,2)
-        for nodes in [10, 15] {
-            let res = resolve_auto_erasure_scheme(
-                ErasurePolicy::Auto,
-                nodes,
-                1,
-                false,
-                Some(ErasureScheme::RS_4_2),
-            );
-            assert_eq!(res.tier1_replicas, 3);
-            assert_eq!(res.tier2_scheme, Some(ErasureScheme::RS_8_2));
-            assert!(res.upgrade_blocked_reason.is_none());
-            assert!(res.next_upgrade_hint.contains("LRC(12,2,2)"));
-        }
-
-        // D >= 16 -> tier1=3, LRC(12,2,2)
-        for nodes in [16, 64] {
-            let res = resolve_auto_erasure_scheme(
-                ErasurePolicy::Auto,
-                nodes,
-                1,
-                false,
-                Some(ErasureScheme::RS_8_2),
-            );
-            assert_eq!(res.tier1_replicas, 3);
-            assert_eq!(res.tier2_scheme, Some(ErasureScheme::LRC_12_2_2));
-            assert!(res.upgrade_blocked_reason.is_none());
-        }
-
-        // Fail-closed downgrade guard: never silently downgrade durability!
-        let blocked_rs42_to_21 = resolve_auto_erasure_scheme(
-            ErasurePolicy::Auto,
+        use ErasurePolicy as P;
+        use ErasureScheme as E;
+        let chk = |pol, n, d, ec, cur, t1, t2: Option<E>, sdec, blk, hint: &str| {
+            let r = resolve_auto_erasure_scheme(pol, n, d, ec, cur);
+            assert_eq!(r.tier1_replicas, t1);
+            assert_eq!(r.tier2_scheme, t2);
+            assert_eq!(r.single_node_disk_ec, sdec);
+            assert_eq!(r.upgrade_blocked_reason.is_some(), blk);
+            assert!(hint.is_empty() || r.next_upgrade_hint.contains(hint));
+        };
+        chk(P::Auto, 1, 4, false, None, 1, None, false, false, "2 more");
+        chk(P::Auto, 1, 3, true, None, 1, None, false, false, "");
+        chk(
+            P::Auto,
+            1,
             4,
+            true,
+            None,
             1,
+            Some(E::RS_2_1),
+            true,
             false,
-            Some(ErasureScheme::RS_4_2),
+            "",
         );
-        assert_eq!(blocked_rs42_to_21.tier2_scheme, None);
-        assert!(blocked_rs42_to_21.upgrade_blocked_reason.is_some());
-
-        let blocked_lrc_to_rs82 = resolve_auto_erasure_scheme(
-            ErasurePolicy::Auto,
-            12,
+        chk(
+            P::Auto,
             1,
-            false,
-            Some(ErasureScheme::LRC_12_2_2),
-        );
-        assert_eq!(blocked_lrc_to_rs82.tier2_scheme, None);
-        assert!(blocked_lrc_to_rs82.upgrade_blocked_reason.is_some());
-
-        let blocked_rs21_to_none = resolve_auto_erasure_scheme(
-            ErasurePolicy::Auto,
-            2,
+            6,
+            true,
+            None,
             1,
+            Some(E::RS_4_2),
+            true,
             false,
-            Some(ErasureScheme::RS_2_1),
+            "",
         );
-        assert_eq!(blocked_rs21_to_none.tier2_scheme, None);
-        assert!(blocked_rs21_to_none.upgrade_blocked_reason.is_some());
-
-        // Manual override + serde roundtrip
-        let manual = resolve_auto_erasure_scheme(
-            ErasurePolicy::Manual(ErasureScheme::RS_4_2),
+        chk(P::Auto, 2, 8, true, None, 2, None, false, false, "1 more");
+        for n in [3, 5] {
+            chk(
+                P::Auto,
+                n,
+                1,
+                false,
+                None,
+                3,
+                Some(E::RS_2_1),
+                false,
+                false,
+                "RS(4,2)",
+            );
+        }
+        for n in [6, 9] {
+            chk(
+                P::Auto,
+                n,
+                1,
+                false,
+                Some(E::RS_2_1),
+                3,
+                Some(E::RS_4_2),
+                false,
+                false,
+                "RS(8,2)",
+            );
+        }
+        for n in [10, 15] {
+            chk(
+                P::Auto,
+                n,
+                1,
+                false,
+                Some(E::RS_4_2),
+                3,
+                Some(E::RS_8_2),
+                false,
+                false,
+                "LRC(12,2,2)",
+            );
+        }
+        for n in [16, 64] {
+            chk(
+                P::Auto,
+                n,
+                1,
+                false,
+                Some(E::RS_8_2),
+                3,
+                Some(E::LRC_12_2_2),
+                false,
+                false,
+                "",
+            );
+        }
+        for (n, cur, t1) in [(4, E::RS_4_2, 3), (12, E::LRC_12_2_2, 3), (2, E::RS_2_1, 2)] {
+            chk(P::Auto, n, 1, false, Some(cur), t1, None, false, true, "");
+        }
+        chk(
+            P::Manual(E::RS_4_2),
             3,
             1,
             false,
             None,
+            3,
+            Some(E::RS_4_2),
+            false,
+            false,
+            "",
         );
-        assert_eq!(manual.tier1_replicas, 3);
-        assert_eq!(manual.tier2_scheme, Some(ErasureScheme::RS_4_2));
-        assert!(manual.upgrade_blocked_reason.is_none());
-
-        let auto_json = serde_json::to_string(&ErasurePolicy::default()).unwrap();
-        assert_eq!(
-            serde_json::from_str::<ErasurePolicy>(&auto_json).unwrap(),
-            ErasurePolicy::Auto
-        );
-        let manual_json =
-            serde_json::to_string(&ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2)).unwrap();
-        assert_eq!(
-            serde_json::from_str::<ErasurePolicy>(&manual_json).unwrap(),
-            ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2)
-        );
+        for ep in [P::default(), P::Manual(E::LRC_12_2_2)] {
+            let s = serde_json::to_string(&ep).unwrap();
+            assert_eq!(serde_json::from_str::<P>(&s).unwrap(), ep);
+        }
         Ok(())
     }
 }

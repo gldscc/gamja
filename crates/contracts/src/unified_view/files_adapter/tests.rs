@@ -25,24 +25,26 @@ struct PagedSpyProjectionPort {
 
 impl PagedSpyProjectionPort {
     fn with_names(names: &[&str]) -> Self {
-        let mut entries = BTreeMap::new();
-        for (idx, name) in names.iter().enumerate() {
-            let inode = 100 + (names.len() - idx) as u64;
-            entries.insert(
-                (*name).to_owned(),
-                ProjectedInode {
-                    inode,
-                    parent_inode: ROOT_INODE,
-                    name: (*name).to_owned(),
-                    full_path: format!("/{name}"),
-                    kind: ProjectedInodeKind::File,
-                    size_bytes: 0,
-                    mode: 0o444,
-                    mtime_secs: 1,
-                    spans: Vec::new(),
-                },
-            );
-        }
+        let entries = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    (*n).to_owned(),
+                    ProjectedInode {
+                        inode: 100 + (names.len() - i) as u64,
+                        parent_inode: ROOT_INODE,
+                        name: (*n).to_owned(),
+                        full_path: format!("/{n}"),
+                        kind: ProjectedInodeKind::File,
+                        size_bytes: 0,
+                        mode: 0o444,
+                        mtime_secs: 1,
+                        spans: Vec::new(),
+                    },
+                )
+            })
+            .collect();
         Self {
             entries,
             full_readdir_calls: AtomicUsize::new(0),
@@ -52,10 +54,9 @@ impl PagedSpyProjectionPort {
 }
 
 impl ProjectionPort for PagedSpyProjectionPort {
-    fn create_projection(&self, _req: &CreateProjectionReq) -> model::Result<ProjectionRef> {
+    fn create_projection(&self, _: &CreateProjectionReq) -> model::Result<ProjectionRef> {
         Err(Error::InvalidArgument("unused"))
     }
-
     fn get_projection(&self, id: &ProjectionId) -> model::Result<ProjectionRef> {
         Ok(ProjectionRef {
             projection_id: id.clone(),
@@ -79,21 +80,18 @@ impl ProjectionPort for PagedSpyProjectionPort {
             created_at_ms: 0,
         })
     }
-
     fn list_projections(&self) -> model::Result<Vec<ProjectionRef>> {
         Ok(Vec::new())
     }
-
-    fn delete_projection(&self, _req: &DeleteProjectionReq) -> model::Result<()> {
+    fn delete_projection(&self, _: &DeleteProjectionReq) -> model::Result<()> {
         Ok(())
     }
-
     fn getattr(
         &self,
-        _id: &ProjectionId,
+        _: &ProjectionId,
         inode: u64,
-        _p: &str,
-        _r: &[String],
+        _: &str,
+        _: &[String],
     ) -> model::Result<ProjectedInode> {
         if inode == ROOT_INODE {
             return Ok(ProjectedInode {
@@ -114,40 +112,37 @@ impl ProjectionPort for PagedSpyProjectionPort {
             .cloned()
             .ok_or(Error::NotFound)
     }
-
     fn lookup(
         &self,
-        _id: &ProjectionId,
+        _: &ProjectionId,
         parent: u64,
         name: &str,
-        _p: &str,
-        _r: &[String],
+        _: &str,
+        _: &[String],
     ) -> model::Result<ProjectedInode> {
         if parent != ROOT_INODE {
             return Err(Error::NotFound);
         }
         self.entries.get(name).cloned().ok_or(Error::NotFound)
     }
-
     fn readdir(
         &self,
-        _id: &ProjectionId,
-        _dir: u64,
-        _p: &str,
-        _r: &[String],
+        _: &ProjectionId,
+        _: u64,
+        _: &str,
+        _: &[String],
     ) -> model::Result<Vec<ProjectedInode>> {
         self.full_readdir_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.entries.values().cloned().collect())
     }
-
     fn readdir_page(
         &self,
-        _id: &ProjectionId,
+        _: &ProjectionId,
         dir: u64,
         after: Option<&str>,
         limit: usize,
-        _p: &str,
-        _r: &[String],
+        _: &str,
+        _: &[String],
     ) -> model::Result<ProjectedDirPage> {
         if limit == 0 {
             return Err(Error::InvalidArgument("limit must be positive"));
@@ -156,10 +151,10 @@ impl ProjectionPort for PagedSpyProjectionPort {
             return Err(Error::NotFound);
         }
         self.page_calls.fetch_add(1, Ordering::Relaxed);
-        let mut filtered: Vec<ProjectedInode> = self
+        let mut filtered: Vec<_> = self
             .entries
             .iter()
-            .filter(|(k, _)| after.is_none_or(|cursor| k.as_str() > cursor))
+            .filter(|(k, _)| after.is_none_or(|c| k.as_str() > c))
             .take(limit + 1)
             .map(|(_, v)| v.clone())
             .collect();
@@ -170,73 +165,67 @@ impl ProjectionPort for PagedSpyProjectionPort {
             eof,
         })
     }
-
     fn read_range(
         &self,
-        _id: &ProjectionId,
-        _inode: u64,
-        _offset: u64,
-        _length: u64,
-        _actor: ProjectionActor<'_>,
-        _out: &mut dyn Write,
+        _: &ProjectionId,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: ProjectionActor<'_>,
+        _: &mut dyn Write,
     ) -> model::Result<u64> {
         Ok(0)
     }
-
     fn write_overlay(
         &self,
-        _id: &ProjectionId,
-        _inode: u64,
-        _offset: u64,
-        _data: &[u8],
-        _actor: ProjectionActor<'_>,
+        _: &ProjectionId,
+        _: u64,
+        _: u64,
+        _: &[u8],
+        _: ProjectionActor<'_>,
     ) -> model::Result<u64> {
         Err(Error::Unauthorized)
     }
-
     fn create_overlay_file(
         &self,
-        _id: &ProjectionId,
-        _parent: u64,
-        _name: &str,
-        _mode: u32,
-        _p: &str,
-        _r: &[String],
+        _: &ProjectionId,
+        _: u64,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: &[String],
     ) -> model::Result<ProjectedInode> {
         Err(Error::Unauthorized)
     }
-
     fn mkdir_overlay(
         &self,
-        _id: &ProjectionId,
-        _parent: u64,
-        _name: &str,
-        _mode: u32,
-        _p: &str,
-        _r: &[String],
+        _: &ProjectionId,
+        _: u64,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: &[String],
     ) -> model::Result<ProjectedInode> {
         Err(Error::Unauthorized)
     }
-
     fn unlink_overlay(
         &self,
-        _id: &ProjectionId,
-        _parent: u64,
-        _name: &str,
-        _p: &str,
-        _r: &[String],
+        _: &ProjectionId,
+        _: u64,
+        _: &str,
+        _: &str,
+        _: &[String],
     ) -> model::Result<()> {
         Err(Error::Unauthorized)
     }
-
     fn rename_overlay(
         &self,
-        _id: &ProjectionId,
-        _src_parent: u64,
-        _src_name: &str,
-        _dst_parent: u64,
-        _dst_name: &str,
-        _actor: ProjectionActor<'_>,
+        _: &ProjectionId,
+        _: u64,
+        _: &str,
+        _: u64,
+        _: &str,
+        _: ProjectionActor<'_>,
     ) -> model::Result<()> {
         Err(Error::Unauthorized)
     }
@@ -253,12 +242,15 @@ fn cursor_paging_readdir_and_readdir_names_avoid_full_readdir() {
     )
     .with_cursor_paging(true);
     let empty = empty_port.readdir(ROOT_INODE, 0, 4).unwrap();
-    assert!(empty.entries.is_empty());
-    assert!(empty.eof);
-    assert_eq!(empty_spy.full_readdir_calls.load(Ordering::Relaxed), 0);
+    assert!(
+        empty.entries.is_empty()
+            && empty.eof
+            && empty_spy.full_readdir_calls.load(Ordering::Relaxed) == 0
+    );
 
-    let names = ["a", "b", "c", "d", "e", "f", "g"];
-    let spy = Arc::new(PagedSpyProjectionPort::with_names(&names));
+    let spy = Arc::new(PagedSpyProjectionPort::with_names(&[
+        "a", "b", "c", "d", "e", "f", "g",
+    ]));
     let files = ProjectedFilesAdapter::new(
         spy.clone(),
         ProjectionId::parse("spy-proj").unwrap(),
@@ -266,69 +258,57 @@ fn cursor_paging_readdir_and_readdir_names_avoid_full_readdir() {
         Vec::new(),
     )
     .with_cursor_paging(true);
-
-    let p1 = files.readdir(ROOT_INODE, 0, 3).unwrap();
-    assert!(!p1.eof);
-    assert_eq!(
-        p1.entries
+    let pairs = |p: &crate::files::DirPage| -> Vec<(u64, String)> {
+        p.entries
             .iter()
-            .map(|e| (e.cookie, e.name.as_str()))
-            .collect::<Vec<_>>(),
-        vec![(1, "a"), (2, "b"), (3, "c")]
+            .map(|e| (e.cookie, e.name.clone()))
+            .collect()
+    };
+
+    for (cookie, limit, eof, expected) in [
+        (0, 3, false, vec![(1, "a"), (2, "b"), (3, "c")]),
+        (2, 3, false, vec![(3, "c"), (4, "d"), (5, "e")]),
+        (5, 2, true, vec![(6, "f"), (7, "g")]),
+    ] {
+        let p = files.readdir(ROOT_INODE, cookie, limit).unwrap();
+        assert_eq!(p.eof, eof);
+        assert_eq!(
+            pairs(&p),
+            expected
+                .into_iter()
+                .map(|(c, n)| (c, n.to_owned()))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        (
+            spy.full_readdir_calls.load(Ordering::Relaxed),
+            spy.page_calls.load(Ordering::Relaxed)
+        ),
+        (0, 3)
     );
 
-    let resumed = files.readdir(ROOT_INODE, 2, 3).unwrap();
-    assert!(!resumed.eof);
-    assert_eq!(
-        resumed
-            .entries
-            .iter()
-            .map(|e| (e.cookie, e.name.as_str()))
-            .collect::<Vec<_>>(),
-        vec![(3, "c"), (4, "d"), (5, "e")]
-    );
-
-    let p3 = files.readdir(ROOT_INODE, 5, 2).unwrap();
-    assert!(p3.eof);
-    assert_eq!(
-        p3.entries
-            .iter()
-            .map(|e| (e.cookie, e.name.as_str()))
-            .collect::<Vec<_>>(),
-        vec![(6, "f"), (7, "g")]
-    );
-    assert_eq!(spy.full_readdir_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(spy.page_calls.load(Ordering::Relaxed), 3);
-
-    // Cold cache miss ordinal fallback returns entries after ordinal 4 cleanly.
     files.cursor_cache.as_ref().unwrap().lock().unwrap().clear();
     let cold = files.readdir(ROOT_INODE, 4, 3).unwrap();
     assert!(cold.eof);
     assert_eq!(
-        cold.entries
-            .iter()
-            .map(|e| (e.cookie, e.name.as_str()))
-            .collect::<Vec<_>>(),
-        vec![(5, "e"), (6, "f"), (7, "g")]
+        pairs(&cold),
+        vec![(5, "e".into()), (6, "f".into()), (7, "g".into())]
     );
 
-    let n1 = files.readdir_names(ROOT_INODE, Some("c"), 2).unwrap();
-    assert!(!n1.eof);
-    assert_eq!(
-        n1.entries
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["d", "e"]
-    );
-    let n2 = files.readdir_names(ROOT_INODE, Some("e"), 2).unwrap();
-    assert!(n2.eof);
-    assert_eq!(
-        n2.entries
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["f", "g"]
-    );
+    for (after, eof, expected) in [
+        (Some("c"), false, vec!["d", "e"]),
+        (Some("e"), true, vec!["f", "g"]),
+    ] {
+        let p = files.readdir_names(ROOT_INODE, after, 2).unwrap();
+        assert_eq!(p.eof, eof);
+        assert_eq!(
+            p.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
     assert_eq!(spy.full_readdir_calls.load(Ordering::Relaxed), 0);
 }

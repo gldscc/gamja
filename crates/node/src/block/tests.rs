@@ -7,8 +7,8 @@ use volume::Limits;
 const VOLUME: VolumeId = VolumeId([4; 16]);
 const FIRST: ShardId = ShardId(3);
 const SECOND: ShardId = ShardId(17);
-const OWNER_EPOCH: OwnerEpoch = OwnerEpoch(12);
-const ATTACHMENT: Attachment = Attachment {
+const EPOCH: OwnerEpoch = OwnerEpoch(12);
+const ATT: Attachment = Attachment {
     generation: 1,
     writer: [1; 16],
 };
@@ -25,16 +25,16 @@ fn layout() -> Result<VolumeLayout> {
 
 fn owner(path: &Path, shard: ShardId) -> Result<Arc<NativeBlockShard>> {
     let pool = Pool::create_image(path, 128 << 20, Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard);
-    owner.create_volume(VOLUME, OWNER_EPOCH, layout()?.shard_bytes(shard).unwrap())?;
-    owner.attach(VOLUME, OWNER_EPOCH, ATTACHMENT)?;
-    Ok(Arc::new(owner))
+    let o = NativeBlockShard::new(pool.raw_store(), shard);
+    o.create_volume(VOLUME, EPOCH, layout()?.shard_bytes(shard).unwrap())?;
+    o.attach(VOLUME, EPOCH, ATT)?;
+    Ok(Arc::new(o))
 }
 
 fn routes(
-    first: Arc<NativeBlockShard>,
-    second: Arc<NativeBlockShard>,
-    second_epoch: OwnerEpoch,
+    a: Arc<NativeBlockShard>,
+    b: Arc<NativeBlockShard>,
+    b_epoch: OwnerEpoch,
 ) -> Result<Arc<OwnerMap<BlockRoute>>> {
     Ok(Arc::new(OwnerMap::new(
         11,
@@ -42,15 +42,15 @@ fn routes(
             (
                 FIRST,
                 BlockRoute {
-                    owner_epoch: OWNER_EPOCH,
-                    owner: first,
+                    owner_epoch: EPOCH,
+                    owner: a,
                 },
             ),
             (
                 SECOND,
                 BlockRoute {
-                    owner_epoch: second_epoch,
-                    owner: second,
+                    owner_epoch: b_epoch,
+                    owner: b,
                 },
             ),
         ],
@@ -60,35 +60,33 @@ fn routes(
 #[test]
 fn direct_stripe_dispatch_reopens_and_a_partial_mutation_is_never_retried() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let source = dir.path().join("first.img");
-    let target = dir.path().join("second.img");
-    let first = owner(&source, FIRST)?;
-    let second = owner(&target, SECOND)?;
+    let (p1, p2) = (dir.path().join("first.img"), dir.path().join("second.img"));
+    let (first, second) = (owner(&p1, FIRST)?, owner(&p2, SECOND)?);
     let missing = Arc::new(OwnerMap::new(
         1,
         [(
             FIRST,
             BlockRoute {
-                owner_epoch: OWNER_EPOCH,
+                owner_epoch: EPOCH,
                 owner: first.clone(),
             },
         )],
     )?);
-    assert!(BlockFrontend::new(layout()?, missing, ATTACHMENT).is_err());
+    assert!(BlockFrontend::new(layout()?, missing, ATT).is_err());
 
-    let frontend = BlockFrontend::new(
+    let fe = BlockFrontend::new(
         layout()?,
-        routes(first.clone(), second.clone(), OWNER_EPOCH)?,
-        ATTACHMENT,
+        routes(first.clone(), second.clone(), EPOCH)?,
+        ATT,
     )?;
     let input = vec![0x7B; 2 * SECTOR_BYTES];
-    frontend.write(SECTOR_BYTES as u64, &input)?;
-    frontend.flush()?;
+    fe.write(SECTOR_BYTES as u64, &input)?;
+    fe.flush()?;
 
     let stale = BlockFrontend::new(
         layout()?,
-        routes(first, second, OwnerEpoch(OWNER_EPOCH.0 + 1))?,
-        ATTACHMENT,
+        routes(first, second, OwnerEpoch(EPOCH.0 + 1))?,
+        ATT,
     )?;
     let next = vec![0x9A; 2 * SECTOR_BYTES];
     assert!(matches!(
@@ -99,30 +97,31 @@ fn direct_stripe_dispatch_reopens_and_a_partial_mutation_is_never_retried() -> R
         stale.write_and_flush(SECTOR_BYTES as u64, &next[..SECTOR_BYTES]),
         Err(Error::OutcomeUnknown(_))
     ));
-    drop((frontend, stale));
+    drop((fe, stale));
 
-    let source = Pool::open(&[source], Limits::default())?;
-    let target = Pool::open(&[target], Limits::default())?;
-    let frontend = BlockFrontend::new(
+    let (s1, s2) = (
+        Pool::open(&[p1], Limits::default())?,
+        Pool::open(&[p2], Limits::default())?,
+    );
+    let fe = BlockFrontend::new(
         layout()?,
         routes(
-            Arc::new(NativeBlockShard::new(source.raw_store(), FIRST)),
-            Arc::new(NativeBlockShard::new(target.raw_store(), SECOND)),
-            OWNER_EPOCH,
+            Arc::new(NativeBlockShard::new(s1.raw_store(), FIRST)),
+            Arc::new(NativeBlockShard::new(s2.raw_store(), SECOND)),
+            EPOCH,
         )?,
-        ATTACHMENT,
+        ATT,
     )?;
-    let mut output = vec![0xFF; BYTES];
-    frontend.read(0, &mut output)?;
-    assert!(output[..SECTOR_BYTES].iter().all(|&byte| byte == 0));
-    assert_eq!(
-        &output[SECTOR_BYTES..2 * SECTOR_BYTES],
-        &next[..SECTOR_BYTES]
+    let mut out = vec![0xFF; BYTES];
+    fe.read(0, &mut out)?;
+    assert!(
+        out[..SECTOR_BYTES].iter().all(|&b| b == 0)
+            && out[3 * SECTOR_BYTES..].iter().all(|&b| b == 0)
     );
+    assert_eq!(&out[SECTOR_BYTES..2 * SECTOR_BYTES], &next[..SECTOR_BYTES]);
     assert_eq!(
-        &output[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
+        &out[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
         &input[..SECTOR_BYTES]
     );
-    assert!(output[3 * SECTOR_BYTES..].iter().all(|&byte| byte == 0));
     Ok(())
 }

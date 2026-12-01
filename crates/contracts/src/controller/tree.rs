@@ -170,88 +170,50 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn make_nodes(count: usize) -> Vec<String> {
-        (0..count).map(|i| format!("node-{i:05}")).collect()
+    fn make_nodes(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("node-{i:05}")).collect()
     }
 
-    fn verify_tree_invariants(nodes: &[String], expected_max_depth: u8) {
-        let positions: BTreeMap<&str, TreePosition> = nodes
+    fn verify_tree(nodes: &[String], expected_max: u8) {
+        let pos: BTreeMap<&str, TreePosition> = nodes
             .iter()
-            .map(|id| {
-                let pos = compute_tree_position(nodes, id)
-                    .unwrap_or_else(|| panic!("missing position for {id}"));
-                (id.as_str(), pos)
-            })
+            .map(|id| (id.as_str(), compute_tree_position(nodes, id).unwrap()))
             .collect();
-
-        assert_eq!(positions.len(), nodes.len());
-
         let mut max_depth = 0u8;
-        let mut child_to_parent: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-
-        for (id, pos) in &positions {
-            assert!(pos.depth >= 1 && pos.depth <= expected_max_depth);
-            max_depth = max_depth.max(pos.depth);
+        for (&id, p) in &pos {
             assert!(
-                pos.children_node_ids.len() <= TREE_FANOUT,
-                "branching {} exceeded {TREE_FANOUT} at {id}",
-                pos.children_node_ids.len()
+                (1..=expected_max).contains(&p.depth) && p.children_node_ids.len() <= TREE_FANOUT
             );
-            if pos.depth == 1 {
-                assert!(pos.parent_node_id.is_none());
-                assert!(pos.fallback_parent_node_id.is_none());
+            max_depth = max_depth.max(p.depth);
+            if p.depth == 1 {
+                assert!(p.parent_node_id.is_none() && p.fallback_parent_node_id.is_none());
             } else {
-                let parent = pos
-                    .parent_node_id
-                    .as_deref()
-                    .expect("non-root must have parent");
-                let fallback = pos
-                    .fallback_parent_node_id
-                    .as_deref()
-                    .expect("non-root must have fallback parent");
-                assert_ne!(parent, *id);
-                assert_ne!(fallback, *id);
-                assert_ne!(parent, fallback);
-
-                let parent_pos = &positions[parent];
-                let fallback_pos = &positions[fallback];
-                assert_eq!(parent_pos.depth + 1, pos.depth);
-                assert_eq!(fallback_pos.depth + 1, pos.depth);
+                let (par, fb) = (
+                    p.parent_node_id.as_deref().unwrap(),
+                    p.fallback_parent_node_id.as_deref().unwrap(),
+                );
+                assert!(par != id && fb != id && par != fb);
+                assert_eq!((pos[par].depth + 1, pos[fb].depth + 1), (p.depth, p.depth));
+                assert!(pos[par].children_node_ids.iter().any(|c| c == id));
+            }
+            let mut seen = BTreeSet::new();
+            for c in &p.children_node_ids {
                 assert!(
-                    parent_pos.children_node_ids.iter().any(|c| c == id),
-                    "parent {parent} missing child {id}"
+                    seen.insert(c.as_str())
+                        && pos[c.as_str()].parent_node_id.as_deref() == Some(id)
                 );
             }
-
-            let mut seen_children = BTreeSet::new();
-            for child in &pos.children_node_ids {
-                assert!(seen_children.insert(child.as_str()));
-                let child_pos = &positions[child.as_str()];
-                assert_eq!(child_pos.parent_node_id.as_deref(), Some(*id));
-            }
-            child_to_parent.insert(*id, pos.parent_node_id.as_deref());
         }
-
-        assert_eq!(max_depth, expected_max_depth);
-
-        // Verify zero cycles across both primary and fallback parent pointers.
-        for use_fallback in [false, true] {
-            for &id in positions.keys() {
-                let mut cur = Some(id);
-                let mut steps = 0usize;
-                let mut visited = BTreeSet::new();
+        assert_eq!(max_depth, expected_max);
+        for use_fb in [false, true] {
+            for &id in pos.keys() {
+                let (mut cur, mut visited) = (Some(id), BTreeSet::new());
                 while let Some(node) = cur {
-                    assert!(
-                        visited.insert(node),
-                        "cycle detected at {node} (fallback={use_fallback})"
-                    );
-                    steps += 1;
-                    assert!(steps <= usize::from(expected_max_depth));
-                    let pos = &positions[node];
-                    cur = if use_fallback {
-                        pos.fallback_parent_node_id.as_deref()
+                    assert!(visited.insert(node) && visited.len() <= usize::from(expected_max));
+                    cur = if use_fb {
+                        pos[node].fallback_parent_node_id.as_deref()
                     } else {
-                        pos.parent_node_id.as_deref()
+                        pos[node].parent_node_id.as_deref()
                     };
                 }
             }
@@ -259,62 +221,26 @@ mod tests {
     }
 
     #[test]
-    fn tree_position_direct_and_small_clusters() {
+    fn tree_position_scales_deterministically_with_disjoint_fallback() {
         assert!(compute_tree_position(&[], "node-0").is_none());
-
-        let nodes_3 = make_nodes(3);
-        assert!(compute_tree_position(&nodes_3, "missing").is_none());
-        verify_tree_invariants(&nodes_3, 1);
-        for id in &nodes_3 {
-            let pos = compute_tree_position(&nodes_3, id).unwrap();
-            assert_eq!(pos.depth, 1);
-            assert!(pos.parent_node_id.is_none());
-            assert!(pos.fallback_parent_node_id.is_none());
-            assert!(pos.children_node_ids.is_empty());
+        assert!(compute_tree_position(&make_nodes(3), "missing").is_none());
+        for (n, d) in [(3, 1), (32, 1), (100, 2), (1_024, 2), (1_025, 3)] {
+            verify_tree(&make_nodes(n), d);
         }
-
-        let nodes_32 = make_nodes(32);
-        verify_tree_invariants(&nodes_32, 1);
-        for id in &nodes_32 {
-            let pos = compute_tree_position(&nodes_32, id).unwrap();
-            assert_eq!(pos.depth, 1);
-            assert!(pos.children_node_ids.is_empty());
-        }
-    }
-
-    #[test]
-    fn tree_position_scales_deterministically_to_10k_nodes() {
-        let nodes_100 = make_nodes(100);
-        verify_tree_invariants(&nodes_100, 2);
-
-        let nodes_1024 = make_nodes(1_024);
-        verify_tree_invariants(&nodes_1024, 2);
-
-        let nodes_1025 = make_nodes(1_025);
-        verify_tree_invariants(&nodes_1025, 3);
-
-        let nodes_10k = make_nodes(10_000);
-        verify_tree_invariants(&nodes_10k, 3);
-
-        // Parent failure deterministic fallback: L3 node's fallback parent is healthy L2 node
-        // under a different L1 root, and removing the failed parent preserves determinism.
-        let leaf_pos = compute_tree_position(&nodes_10k, &nodes_10k[5_000]).unwrap();
-        assert_eq!(leaf_pos.depth, 3);
-        let failed_parent = leaf_pos.parent_node_id.clone().unwrap();
-        let fallback_parent = leaf_pos.fallback_parent_node_id.clone().unwrap();
-        assert_ne!(failed_parent, fallback_parent);
-
-        let p1 = compute_tree_position(&nodes_10k, &failed_parent).unwrap();
-        let p2 = compute_tree_position(&nodes_10k, &fallback_parent).unwrap();
-        assert_ne!(p1.parent_node_id, p2.parent_node_id);
-
-        // Removing the failed parent still yields a valid cycle-free tree with depth <= 3.
-        let reduced: Vec<String> = nodes_10k
-            .into_iter()
-            .filter(|id| id != &failed_parent)
-            .collect();
-        let recomputed = compute_tree_position(&reduced, "node-05000").unwrap();
-        assert_eq!(recomputed.depth, 3);
-        assert!(recomputed.parent_node_id.is_some());
+        let nodes = make_nodes(10_000);
+        verify_tree(&nodes, 3);
+        let leaf = compute_tree_position(&nodes, &nodes[5_000]).unwrap();
+        let (p1, p2) = (
+            leaf.parent_node_id.unwrap(),
+            leaf.fallback_parent_node_id.unwrap(),
+        );
+        assert_ne!(p1, p2);
+        assert_ne!(
+            compute_tree_position(&nodes, &p1).unwrap().parent_node_id,
+            compute_tree_position(&nodes, &p2).unwrap().parent_node_id
+        );
+        let reduced: Vec<_> = nodes.into_iter().filter(|id| id != &p1).collect();
+        let rec = compute_tree_position(&reduced, "node-05000").unwrap();
+        assert!(rec.depth == 3 && rec.parent_node_id.is_some());
     }
 }
