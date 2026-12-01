@@ -7,13 +7,16 @@ use crate::{
     branch_ctrl::ControllerBranchService,
     consensus::ConsensusEngine,
 };
-use contracts::branch::{
-    AsOfPoint, BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
-    MergeBranchReq,
+use contracts::{
+    branch::{
+        AsOfPoint, BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq,
+        DiffBranchReq, MergeBranchReq,
+    },
+    controller::PeerRole,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
-use transport::{ControllerHttpRequest, ControllerHttpResponse};
+use transport::{ControllerHttpRequest, ControllerHttpResponse, pki::PeerPrincipal};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,165 +43,258 @@ pub(super) async fn handle_branch_request(
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     match route_path {
-        "/v1/ctrl/ops/branches/list" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(model::Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
-                return resp;
-            }
-            let body: BranchListRequest = match parse_optional_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = Arc::clone(consensus);
-            run_blocking("branch list worker failed", move || {
-                let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.list_branches_arc(body.scope.as_ref()) {
-                    Ok(branches) => ok_json_arcs(&branches),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/branches/get" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(model::Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
-                return resp;
-            }
-            let body: BranchGetRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = Arc::clone(consensus);
-            run_blocking("branch get worker failed", move || {
-                let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.get_branch_arc(&body.branch_id) {
-                    Ok(branch) => ok_json(&*branch),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/branches/create" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(model::Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: CreateBranchReq = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("branch create worker failed", move || {
-                let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.create_branch(&body) {
-                    Ok(created) => ok_json(&created),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/branches/diff" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(model::Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
-                return resp;
-            }
-            let body: DiffBranchReq = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = Arc::clone(consensus);
-            run_blocking("branch diff worker failed", move || {
-                let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.diff_branches(&body) {
-                    Ok(entries) => ok_json(&entries),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/branches/merge" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(model::Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: MergeBranchReq = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("branch merge worker failed", move || {
-                let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.merge_branch(&body) {
-                    Ok(report) => ok_json(&report),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/branches/delete" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(model::Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: DeleteBranchReq = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("branch delete worker failed", move || {
-                let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.delete_branch(&body) {
-                    Ok(()) => ok_json(&serde_json::json!({
-                        "deleted": true,
-                        "branch_id": body.branch_id,
-                    })),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/branches/resolve-as-of" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(model::Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
-                return resp;
-            }
-            let body: ResolveAsOfRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = Arc::clone(consensus);
-            run_blocking("branch resolve-as-of worker failed", move || {
-                let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
-                match svc.resolve_as_of(body.as_of) {
-                    Ok(generation) => ok_json(&serde_json::json!({ "generation": generation })),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
+        "/v1/ctrl/ops/branches/list" => handle_list_branches(consensus, req).await,
+        "/v1/ctrl/ops/branches/get" => handle_get_branch(consensus, req).await,
+        "/v1/ctrl/ops/branches/create" => handle_create_branch(consensus, req).await,
+        "/v1/ctrl/ops/branches/diff" => handle_diff_branches(consensus, req).await,
+        "/v1/ctrl/ops/branches/merge" => handle_merge_branch(consensus, req).await,
+        "/v1/ctrl/ops/branches/delete" => handle_delete_branch(consensus, req).await,
+        "/v1/ctrl/ops/branches/resolve-as-of" => handle_resolve_as_of(consensus, req).await,
         _ => super::error_json(404, "unknown controller branch ops API path"),
+    }
+}
+
+async fn handle_list_branches(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_read(
+        consensus,
+        req,
+        parse_optional_json::<BranchListRequest>,
+        "branch list worker failed",
+        |svc, body| match svc.list_branches_arc(body.scope.as_ref()) {
+            Ok(branches) => ok_json_arcs(&branches),
+            Err(err) => error_response(err),
+        },
+    )
+    .await
+}
+
+async fn handle_get_branch(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_read(
+        consensus,
+        req,
+        parse_json::<BranchGetRequest>,
+        "branch get worker failed",
+        |svc, body| match svc.get_branch_arc(&body.branch_id) {
+            Ok(branch) => ok_json(&*branch),
+            Err(err) => error_response(err),
+        },
+    )
+    .await
+}
+
+async fn handle_create_branch(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_write(
+        consensus,
+        req,
+        "branch create worker failed",
+        |svc, body: CreateBranchReq| map_branch_result(svc.create_branch(&body)),
+    )
+    .await
+}
+
+async fn handle_diff_branches(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_read(
+        consensus,
+        req,
+        parse_json::<DiffBranchReq>,
+        "branch diff worker failed",
+        |svc, body| map_branch_result(svc.diff_branches(&body)),
+    )
+    .await
+}
+
+async fn handle_merge_branch(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_write(
+        consensus,
+        req,
+        "branch merge worker failed",
+        |svc, body: MergeBranchReq| map_branch_result(svc.merge_branch(&body)),
+    )
+    .await
+}
+
+async fn handle_delete_branch(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_write(
+        consensus,
+        req,
+        "branch delete worker failed",
+        |svc, body: DeleteBranchReq| match svc.delete_branch(&body) {
+            Ok(()) => ok_json(&serde_json::json!({
+                "deleted": true,
+                "branch_id": body.branch_id,
+            })),
+            Err(err) => error_response(err),
+        },
+    )
+    .await
+}
+
+async fn handle_resolve_as_of(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_read(
+        consensus,
+        req,
+        parse_json::<ResolveAsOfRequest>,
+        "branch resolve-as-of worker failed",
+        |svc, body| match svc.resolve_as_of(body.as_of) {
+            Ok(generation) => ok_json(&serde_json::json!({ "generation": generation })),
+            Err(err) => error_response(err),
+        },
+    )
+    .await
+}
+
+fn authenticate_peer(
+    req: &ControllerHttpRequest,
+    allowed_roles: &[PeerRole],
+) -> Result<PeerPrincipal, ControllerHttpResponse> {
+    let Some(peer) = req.peer.as_ref() else {
+        return Err(error_response(model::Error::Unauthorized));
+    };
+    require_roles(Some(peer), allowed_roles)?;
+    Ok(peer.clone())
+}
+
+async fn dispatch_read<Req, P, F>(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+    parse: P,
+    worker_label: &'static str,
+    op: F,
+) -> ControllerHttpResponse
+where
+    Req: Send + 'static,
+    P: FnOnce(&[u8]) -> Result<Req, ControllerHttpResponse>,
+    F: FnOnce(&ControllerBranchService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    let peer = match authenticate_peer(&req, OPS_READ_ROLES) {
+        Ok(peer) => peer,
+        Err(resp) => return resp,
+    };
+    let body = match parse(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    run_branch_service(consensus, peer, worker_label, move |svc| op(svc, body)).await
+}
+
+async fn dispatch_admin_write<Req, F>(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+    worker_label: &'static str,
+    op: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(&ControllerBranchService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    let peer = match authenticate_peer(&req, OPS_ADMIN_ROLES) {
+        Ok(peer) => peer,
+        Err(resp) => return resp,
+    };
+    let body: Req = match parse_json(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = consensus.require_leader() {
+        return propose_error_response(err);
+    }
+    run_branch_service(consensus, peer, worker_label, move |svc| op(svc, body)).await
+}
+
+async fn run_branch_service<F>(
+    consensus: &Arc<ConsensusEngine>,
+    peer: PeerPrincipal,
+    worker_label: &'static str,
+    op: F,
+) -> ControllerHttpResponse
+where
+    F: FnOnce(&ControllerBranchService<'_>) -> ControllerHttpResponse + Send + 'static,
+{
+    let consensus = Arc::clone(consensus);
+    run_blocking(worker_label, move || {
+        let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
+        op(&svc)
+    })
+    .await
+}
+
+fn map_branch_result<T: Serialize>(result: model::Result<T>) -> ControllerHttpResponse {
+    match result {
+        Ok(value) => ok_json(&value),
+        Err(err) => error_response(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req_with_peer(peer: Option<PeerPrincipal>) -> ControllerHttpRequest {
+        ControllerHttpRequest {
+            path: "/v1/ctrl/ops/branches/list".into(),
+            body: Vec::new(),
+            fingerprint: peer.as_ref().map(|p| p.fingerprint),
+            peer,
+        }
+    }
+
+    fn peer(role: PeerRole) -> PeerPrincipal {
+        PeerPrincipal {
+            role,
+            node_id: "node-1".into(),
+            fingerprint: [2; 16],
+        }
+    }
+
+    #[test]
+    fn authenticate_peer_and_request_dtos_enforce_guards() {
+        assert_eq!(
+            authenticate_peer(&req_with_peer(None), OPS_READ_ROLES)
+                .unwrap_err()
+                .status,
+            401
+        );
+        assert_eq!(
+            authenticate_peer(&req_with_peer(Some(peer(PeerRole::Agent))), OPS_ADMIN_ROLES)
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            authenticate_peer(&req_with_peer(Some(peer(PeerRole::Agent))), OPS_READ_ROLES)
+                .unwrap()
+                .role,
+            PeerRole::Agent
+        );
+
+        let empty_list: BranchListRequest = parse_optional_json(b"").unwrap();
+        assert!(empty_list.scope.is_none());
+        assert_eq!(
+            parse_json::<BranchGetRequest>(br#"{"branch_id":"exp/a","extra":1}"#)
+                .unwrap_err()
+                .status,
+            400
+        );
     }
 }

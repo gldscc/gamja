@@ -7,12 +7,13 @@ use crate::{
     consensus::ConsensusEngine,
     shield_ctrl::ControllerShieldService,
 };
-use contracts::security_shield::ShieldPolicy;
+use contracts::{controller::PeerRole, security_shield::ShieldPolicy};
 use model::Error;
+use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 use transport::{
     ControllerHttpRequest, ControllerHttpResponse, DeleteWormRequest, QuarantineRequest,
-    RestoreWormRequest, SealWormRequest, UnquarantineRequest,
+    RestoreWormRequest, SealWormRequest, UnquarantineRequest, pki::PeerPrincipal,
 };
 
 pub(super) async fn handle_shield_request(
@@ -21,176 +22,244 @@ pub(super) async fn handle_shield_request(
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     match route_path {
-        "/v1/ctrl/ops/shield/status" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
-                return resp;
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("shield status worker failed", move || {
-                let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
-                match svc.status() {
-                    Ok(status) => ok_json(&status),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/shield/policy" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: ShieldPolicy = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("shield policy worker failed", move || {
-                let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
-                match svc.update_policy(&body) {
-                    Ok(saved) => ok_json(&saved),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/shield/worm/seal" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: SealWormRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("shield worm seal worker failed", move || {
-                let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
-                match svc.seal_worm_snapshot(&body) {
-                    Ok(lock) => ok_json(&lock),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/shield/worm/restore" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: RestoreWormRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("shield worm restore worker failed", move || {
-                let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
-                match svc.restore_worm_snapshot(&body) {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/shield/worm/delete" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: DeleteWormRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = body.validate() {
-                return error_response(err);
-            }
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("shield worm delete worker failed", move || {
-                let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
-                match svc.delete_worm_lock(&body.lock_id) {
-                    Ok(lock) => ok_json(&lock),
-                    Err(Error::Unauthorized) => {
-                        error_json(403, "WORM lock is immutable before retain_until_ms")
-                    }
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/shield/quarantine" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: QuarantineRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("shield quarantine worker failed", move || {
-                let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
-                match svc.quarantine_principal(&body) {
-                    Ok(record) => ok_json(&record),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
-        "/v1/ctrl/ops/shield/unquarantine" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_response(Error::Unauthorized);
-            };
-            if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: UnquarantineRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = body.validate() {
-                return error_response(err);
-            }
-            if let Err(err) = consensus.require_leader() {
-                return propose_error_response(err);
-            }
-            let consensus = Arc::clone(consensus);
-            run_blocking("shield unquarantine worker failed", move || {
-                let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
-                match svc.unquarantine_principal(&body.principal_id) {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => error_response(err),
-                }
-            })
-            .await
-        }
+        "/v1/ctrl/ops/shield/status" => handle_shield_status(consensus, req).await,
+        "/v1/ctrl/ops/shield/policy" => handle_update_policy(consensus, req).await,
+        "/v1/ctrl/ops/shield/worm/seal" => handle_seal_worm(consensus, req).await,
+        "/v1/ctrl/ops/shield/worm/restore" => handle_restore_worm(consensus, req).await,
+        "/v1/ctrl/ops/shield/worm/delete" => handle_delete_worm(consensus, req).await,
+        "/v1/ctrl/ops/shield/quarantine" => handle_quarantine(consensus, req).await,
+        "/v1/ctrl/ops/shield/unquarantine" => handle_unquarantine(consensus, req).await,
         _ => error_json(404, "unknown controller shield ops API path"),
+    }
+}
+
+async fn handle_shield_status(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    let peer = match authenticate_peer(&req, OPS_READ_ROLES) {
+        Ok(peer) => peer,
+        Err(resp) => return resp,
+    };
+    run_shield_service(consensus, peer, "shield status worker failed", |svc| {
+        map_shield_result(svc.status())
+    })
+    .await
+}
+
+async fn handle_update_policy(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_command(
+        consensus,
+        req,
+        "shield policy worker failed",
+        no_pre_validation,
+        |svc, body: ShieldPolicy| map_shield_result(svc.update_policy(&body)),
+    )
+    .await
+}
+
+async fn handle_seal_worm(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_command(
+        consensus,
+        req,
+        "shield worm seal worker failed",
+        no_pre_validation,
+        |svc, body: SealWormRequest| map_shield_result(svc.seal_worm_snapshot(&body)),
+    )
+    .await
+}
+
+async fn handle_restore_worm(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_command(
+        consensus,
+        req,
+        "shield worm restore worker failed",
+        no_pre_validation,
+        |svc, body: RestoreWormRequest| map_shield_result(svc.restore_worm_snapshot(&body)),
+    )
+    .await
+}
+
+async fn handle_delete_worm(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_command(
+        consensus,
+        req,
+        "shield worm delete worker failed",
+        DeleteWormRequest::validate,
+        |svc, body: DeleteWormRequest| match svc.delete_worm_lock(&body.lock_id) {
+            Ok(lock) => ok_json(&lock),
+            Err(err) => map_delete_worm_error(err),
+        },
+    )
+    .await
+}
+
+async fn handle_quarantine(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_command(
+        consensus,
+        req,
+        "shield quarantine worker failed",
+        no_pre_validation,
+        |svc, body: QuarantineRequest| map_shield_result(svc.quarantine_principal(&body)),
+    )
+    .await
+}
+
+async fn handle_unquarantine(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    dispatch_admin_command(
+        consensus,
+        req,
+        "shield unquarantine worker failed",
+        UnquarantineRequest::validate,
+        |svc, body: UnquarantineRequest| {
+            map_shield_result(svc.unquarantine_principal(&body.principal_id))
+        },
+    )
+    .await
+}
+
+fn no_pre_validation<T>(_body: &T) -> model::Result<()> {
+    Ok(())
+}
+
+fn authenticate_peer(
+    req: &ControllerHttpRequest,
+    allowed_roles: &[PeerRole],
+) -> Result<PeerPrincipal, ControllerHttpResponse> {
+    let Some(peer) = req.peer.as_ref() else {
+        return Err(error_response(Error::Unauthorized));
+    };
+    require_roles(Some(peer), allowed_roles)?;
+    Ok(peer.clone())
+}
+
+async fn dispatch_admin_command<Req, F>(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+    worker_label: &'static str,
+    validate: fn(&Req) -> model::Result<()>,
+    op: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(&ControllerShieldService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    let peer = match authenticate_peer(&req, OPS_ADMIN_ROLES) {
+        Ok(peer) => peer,
+        Err(resp) => return resp,
+    };
+    let body: Req = match parse_json(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = validate(&body) {
+        return error_response(err);
+    }
+    if let Err(err) = consensus.require_leader() {
+        return propose_error_response(err);
+    }
+    run_shield_service(consensus, peer, worker_label, move |svc| op(svc, body)).await
+}
+
+async fn run_shield_service<F>(
+    consensus: &Arc<ConsensusEngine>,
+    peer: PeerPrincipal,
+    worker_label: &'static str,
+    op: F,
+) -> ControllerHttpResponse
+where
+    F: FnOnce(&ControllerShieldService<'_>) -> ControllerHttpResponse + Send + 'static,
+{
+    let consensus = Arc::clone(consensus);
+    run_blocking(worker_label, move || {
+        let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
+        op(&svc)
+    })
+    .await
+}
+
+fn map_shield_result<T: Serialize>(result: model::Result<T>) -> ControllerHttpResponse {
+    match result {
+        Ok(value) => ok_json(&value),
+        Err(err) => error_response(err),
+    }
+}
+
+fn map_delete_worm_error(err: Error) -> ControllerHttpResponse {
+    match err {
+        Error::Unauthorized => error_json(403, "WORM lock is immutable before retain_until_ms"),
+        other => error_response(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req_with_peer(peer: Option<PeerPrincipal>) -> ControllerHttpRequest {
+        ControllerHttpRequest {
+            path: "/v1/ctrl/ops/shield/status".into(),
+            body: Vec::new(),
+            fingerprint: peer.as_ref().map(|p| p.fingerprint),
+            peer,
+        }
+    }
+
+    fn peer(role: PeerRole) -> PeerPrincipal {
+        PeerPrincipal {
+            role,
+            node_id: "node-1".into(),
+            fingerprint: [1; 16],
+        }
+    }
+
+    #[test]
+    fn authenticate_peer_enforces_presence_and_roles() {
+        let unauth = authenticate_peer(&req_with_peer(None), OPS_READ_ROLES).unwrap_err();
+        assert_eq!(unauth.status, 401);
+
+        let forbidden =
+            authenticate_peer(&req_with_peer(Some(peer(PeerRole::Agent))), OPS_ADMIN_ROLES)
+                .unwrap_err();
+        assert_eq!(forbidden.status, 403);
+
+        let allowed = authenticate_peer(
+            &req_with_peer(Some(peer(PeerRole::CliAdmin))),
+            OPS_ADMIN_ROLES,
+        )
+        .unwrap();
+        assert_eq!(allowed.role, PeerRole::CliAdmin);
+    }
+
+    #[test]
+    fn delete_worm_error_maps_immutable_unauthorized_to_403() {
+        let immutable = map_delete_worm_error(Error::Unauthorized);
+        assert_eq!(immutable.status, 403);
+        let body: serde_json::Value = serde_json::from_slice(&immutable.body).unwrap();
+        assert_eq!(
+            body["error"].as_str(),
+            Some("WORM lock is immutable before retain_until_ms")
+        );
+
+        let missing = map_delete_worm_error(Error::NotFound);
+        assert_eq!(missing.status, 404);
     }
 }
