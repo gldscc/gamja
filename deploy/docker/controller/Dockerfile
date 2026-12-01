@@ -21,5 +21,7 @@ COPY --from=build /out/gamja-controller /usr/local/bin/gamja-controller
 USER 10001:10001
 EXPOSE 7443 9090
 STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+    CMD ["/usr/local/bin/gamja-controller", "probe", "http://127.0.0.1:9090/readyz"]
 ENTRYPOINT ["/usr/local/bin/gamja-controller"]
 CMD ["serve", "/etc/gamja-controller/controller.json"]

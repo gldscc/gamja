@@ -132,7 +132,9 @@
         "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
         "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
         "affinity": { "type": "object" },
-        "tolerations": { "type": "array", "maxItems": 64 }
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "tolerations": { "type": "array", "maxItems": 64 },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" }
       }
     },
     "storage": {
@@ -239,7 +241,11 @@
         "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
         "allowDirectAdmin": { "type": "boolean" },
         "uploadSpoolSizeLimit": { "type": "string", "minLength": 1 },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
     "autopilot": {
@@ -263,7 +269,10 @@
         "llmEgressCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
         "aiApiKeySecret": { "$ref": "#/definitions/secretKeyRef" },
         "apiTokenSecret": { "$ref": "#/definitions/secretKeyRef" },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" }
       }
     },
     "s3": {
@@ -293,7 +302,11 @@
         "maxMultipartUploads": { "type": "integer", "minimum": 1, "maximum": 8192 },
         "multipartTTLSeconds": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "spoolSizeLimit": { "type": "string", "minLength": 1 },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
     "nfs": {
@@ -301,7 +314,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
-        "replicaCount": { "type": "integer", "enum": [1] },
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 16 },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "serviceType": { "enum": ["ClusterIP", "LoadBalancer"] },
@@ -322,7 +335,11 @@
         "maxReplayBytes": { "type": "integer", "minimum": 0, "maximum": 16777216 },
         "leaseSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
         "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
     "registry": {
@@ -385,7 +402,11 @@
         "maxSpoolBytes": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "uploadTTLSeconds": { "type": "integer", "minimum": 60, "maximum": 2592000 },
         "spoolSizeLimit": { "type": "string", "minLength": 1 },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
     "webdav": {
@@ -400,7 +421,11 @@
         "maxFileBytes": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "maxBlockingWorkers": { "type": "integer", "minimum": 1, "maximum": 64 },
         "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
     "table": {
@@ -421,7 +446,11 @@
         "defaultRcu": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
         "defaultWcu": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
         "spoolSizeLimit": { "type": "string", "minLength": 1 },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
     "secrets": {
@@ -449,6 +478,7 @@
     "probes": { "type": "object" },
     "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
     "affinity": { "type": "object" },
+    "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
     "tolerations": { "type": "array", "maxItems": 64 },
     "networkPolicy": {
       "type": "object",
@@ -585,6 +615,53 @@
         "properties": {
           "name": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
           "value": { "type": "string" }
+        }
+      }
+    },
+    "intOrPercent": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "integer", "minimum": 0, "maximum": 1000 },
+        { "type": "string", "pattern": "^([0-9]|[1-9][0-9]|100)%$" }
+      ]
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": { "$ref": "#/definitions/intOrPercent" },
+        "maxUnavailable": { "$ref": "#/definitions/intOrPercent" },
+        "unhealthyPodEvictionPolicy": { "enum": ["", "IfHealthyBudget", "AlwaysAllow"] }
+      }
+    },
+    "autoscaling": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minReplicas": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "maxReplicas": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "targetCPUUtilizationPercentage": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+        "targetMemoryUtilizationPercentage": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+        "behavior": { "type": "object" }
+      }
+    },
+    "topologySpreadConstraints": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "required": ["maxSkew", "topologyKey", "whenUnsatisfiable"],
+        "properties": {
+          "maxSkew": { "type": "integer", "minimum": 1 },
+          "topologyKey": { "type": "string", "minLength": 1 },
+          "whenUnsatisfiable": { "enum": ["DoNotSchedule", "ScheduleAnyway"] },
+          "labelSelector": { "type": "object" },
+          "minDomains": { "type": "integer", "minimum": 1 },
+          "nodeAffinityPolicy": { "enum": ["Honor", "Ignore"] },
+          "nodeTaintsPolicy": { "enum": ["Honor", "Ignore"] },
+          "matchLabelKeys": { "type": "array", "items": { "type": "string", "minLength": 1 } }
         }
       }
     }

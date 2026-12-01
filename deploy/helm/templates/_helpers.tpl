@@ -27,6 +27,25 @@ app.kubernetes.io/component: {{ $comp }}
 app.kubernetes.io/component: {{ $comp }}
 {{- end -}}
 
+{{- define "gamja.intOrPercent" -}}
+{{- if kindIs "string" . -}}{{ . | quote }}{{- else -}}{{ int . }}{{- end -}}
+{{- end -}}
+
+{{- define "gamja.topologySpreadConstraints" -}}
+{{- $root := index . 0 -}}
+{{- $comp := index . 1 -}}
+{{- $constraints := index . 2 -}}
+{{- $out := list -}}
+{{- range $c := $constraints -}}
+  {{- $item := deepCopy $c -}}
+  {{- if not (hasKey $item "labelSelector") -}}
+    {{- $_ := set $item "labelSelector" (dict "matchLabels" (include "gamja.componentSelector" (list $root $comp) | fromYaml)) -}}
+  {{- end -}}
+  {{- $out = append $out $item -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
 {{- define "gamja.imageRef" -}}
 {{- printf "%s:%s" .repository .tag -}}
 {{- end -}}
@@ -264,5 +283,41 @@ enabled = {{ $enabled }}
   {{- range $wAuds -}}
     {{- if empty (trim .) }}{{ fail "auth.workloadOidcIssuers[].audiences entries must be non-empty" }}{{ end -}}
   {{- end -}}
+{{- end -}}
+{{- $pdbChecks := list
+  (dict "name" "agent" "pdb" .Values.agent.podDisruptionBudget)
+  (dict "name" "console" "pdb" .Values.console.podDisruptionBudget)
+  (dict "name" "autopilot" "pdb" .Values.autopilot.podDisruptionBudget)
+  (dict "name" "s3" "pdb" .Values.s3.podDisruptionBudget)
+  (dict "name" "nfs" "pdb" .Values.nfs.podDisruptionBudget)
+  (dict "name" "registry" "pdb" .Values.registry.podDisruptionBudget)
+  (dict "name" "webdav" "pdb" .Values.webdav.podDisruptionBudget)
+  (dict "name" "table" "pdb" .Values.table.podDisruptionBudget)
+-}}
+{{- range $item := $pdbChecks -}}
+  {{- if and $item.pdb (ne $item.pdb.minAvailable nil) (ne $item.pdb.maxUnavailable nil) -}}
+    {{- fail (printf "%s.podDisruptionBudget cannot set both minAvailable and maxUnavailable" $item.name) -}}
+  {{- end -}}
+{{- end -}}
+{{- $hpaChecks := list
+  (dict "name" "console" "hpa" .Values.console.autoscaling)
+  (dict "name" "s3" "hpa" .Values.s3.autoscaling)
+  (dict "name" "nfs" "hpa" .Values.nfs.autoscaling)
+  (dict "name" "registry" "hpa" .Values.registry.autoscaling)
+  (dict "name" "webdav" "hpa" .Values.webdav.autoscaling)
+  (dict "name" "table" "hpa" .Values.table.autoscaling)
+-}}
+{{- range $item := $hpaChecks -}}
+  {{- if and $item.hpa $item.hpa.enabled -}}
+    {{- if lt (int $item.hpa.maxReplicas) (int $item.hpa.minReplicas) -}}
+      {{- fail (printf "%s.autoscaling.maxReplicas must be >= minReplicas" $item.name) -}}
+    {{- end -}}
+    {{- if and (eq $item.hpa.targetCPUUtilizationPercentage nil) (eq $item.hpa.targetMemoryUtilizationPercentage nil) -}}
+      {{- fail (printf "%s.autoscaling requires at least one of targetCPUUtilizationPercentage or targetMemoryUtilizationPercentage" $item.name) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and .Values.console.loopbackOnly .Values.console.autoscaling.enabled -}}
+  {{- fail "console.autoscaling cannot be enabled with console.loopbackOnly" -}}
 {{- end -}}
 {{- end -}}

@@ -7,9 +7,13 @@ metadata:
   labels:
     {{- include "gamja.componentLabels" (list . "gw-nfs") | nindent 4 }}
 spec:
+  {{- if not .Values.nfs.autoscaling.enabled }}
   replicas: {{ int .Values.nfs.replicaCount }}
+  {{- end }}
+  {{- if and (not .Values.nfs.autoscaling.enabled) (eq (int .Values.nfs.replicaCount) 1) }}
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "gamja.componentSelector" (list . "gw-nfs") | nindent 6 }}
@@ -32,9 +36,13 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with (default .Values.affinity .Values.nfs.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.topologySpreadConstraints .Values.nfs.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "gamja.topologySpreadConstraints" (list $ "gw-nfs" .) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

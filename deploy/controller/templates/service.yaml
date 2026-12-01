@@ -5,6 +5,7 @@ metadata:
   name: {{ include "controller.headlessName" . }}
   labels:
     {{- include "controller.labels" . | nindent 4 }}
+    gamja.io/metrics: "true"
 spec:
   clusterIP: None
   publishNotReadyAddresses: true

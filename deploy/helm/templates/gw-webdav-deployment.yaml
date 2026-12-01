@@ -7,7 +7,9 @@ metadata:
   labels:
     {{- include "gamja.componentLabels" (list . "gw-webdav") | nindent 4 }}
 spec:
+  {{- if not .Values.webdav.autoscaling.enabled }}
   replicas: {{ int .Values.webdav.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "gamja.componentSelector" (list . "gw-webdav") | nindent 6 }}
@@ -30,9 +32,13 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with (default .Values.affinity .Values.webdav.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.topologySpreadConstraints .Values.webdav.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "gamja.topologySpreadConstraints" (list $ "gw-webdav" .) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

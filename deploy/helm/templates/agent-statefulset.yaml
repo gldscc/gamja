@@ -40,6 +40,10 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with (default .Values.topologySpreadConstraints .Values.agent.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "gamja.topologySpreadConstraints" (list $ "agent" .) | nindent 8 }}
+      {{- end }}
       {{- with (default .Values.tolerations .Values.agent.tolerations) }}
       tolerations:
         {{- toYaml . | nindent 8 }}

@@ -41,7 +41,29 @@ networkPolicy:
 
 nodeSelector: {}
 affinity: {}
+topologySpreadConstraints: []
 tolerations: []
+
+# Opt-in PodDisruptionBudget for 3-node quorum HA (defaults to maxUnavailable: 1 when enabled).
+podDisruptionBudget:
+  enabled: false
+  minAvailable: null
+  maxUnavailable: null
+  unhealthyPodEvictionPolicy: ""
+
+# Opt-in Prometheus Operator ServiceMonitor (disabled by default so clusters without
+# Prometheus Operator CRDs stay 100% compatible).
+observability:
+  serviceMonitor:
+    enabled: false
+    namespace: "" # Optional override; defaults to Release.Namespace.
+    interval: 15s
+    scrapeTimeout: 10s
+    additionalLabels: {} # e.g. {release: kube-prometheus-stack}
+    annotations: {}
+    relabelings: []
+    metricRelabelings: []
+
 resources:
   requests:
     cpu: 50m

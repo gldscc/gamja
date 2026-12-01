@@ -1,0 +1,50 @@
+{{- if .Values.daemon.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+{{- $components := list
+  (dict "name" "console" "enabled" .Values.console.enabled "hpa" .Values.console.autoscaling)
+  (dict "name" "gw-s3" "enabled" .Values.s3.enabled "hpa" .Values.s3.autoscaling)
+  (dict "name" "gw-table" "enabled" .Values.table.enabled "hpa" .Values.table.autoscaling)
+  (dict "name" "gw-nfs" "enabled" .Values.nfs.enabled "hpa" .Values.nfs.autoscaling)
+  (dict "name" "gw-registry" "enabled" .Values.registry.enabled "hpa" .Values.registry.autoscaling)
+  (dict "name" "gw-webdav" "enabled" .Values.webdav.enabled "hpa" .Values.webdav.autoscaling)
+}}
+{{- range $c := $components }}
+{{- if and $c.enabled $c.hpa $c.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $fullname }}-{{ $c.name }}
+  labels:
+    {{- include "gamja.componentLabels" (list $ $c.name) | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $fullname }}-{{ $c.name }}
+  minReplicas: {{ int $c.hpa.minReplicas }}
+  maxReplicas: {{ int $c.hpa.maxReplicas }}
+  metrics:
+    {{- if ne $c.hpa.targetCPUUtilizationPercentage nil }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ int $c.hpa.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if ne $c.hpa.targetMemoryUtilizationPercentage nil }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ int $c.hpa.targetMemoryUtilizationPercentage }}
+    {{- end }}
+  {{- with $c.hpa.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

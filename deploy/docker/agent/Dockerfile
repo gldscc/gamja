@@ -21,5 +21,7 @@ COPY --from=build /out/gamja-agent /usr/local/bin/gamja-agent
 USER 10001:10001
 EXPOSE 7000 9090
 STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=10s --timeout=3s --start-period=25s --retries=3 \
+    CMD ["/usr/local/bin/gamja-agent", "probe", "http://127.0.0.1:9090/readyz"]
 ENTRYPOINT ["/usr/local/bin/gamja-agent"]
 CMD ["serve"]
