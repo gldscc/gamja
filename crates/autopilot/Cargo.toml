@@ -1,21 +1,21 @@
 [package]
 name = "autopilot"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
-blake3 = "1.8.7"
+blake3.workspace = true
 contracts = { path = "../contracts" }
-hex = "0.4"
+hex.workspace = true
 model = { path = "../model" }
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
-url = "2"
-zeroize = "1"
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+url.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

@@ -1,9 +1,9 @@
 [package]
 name = "contracts"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [features]
 default = []
@@ -11,14 +11,14 @@ async-admission = ["dep:tokio"]
 test-support = []
 
 [dependencies]
-arc-swap = "1.9.5"
-blake3 = "1.8.7"
-serde = { version="1", features=["derive"] }
-serde_json = "1"
-getrandom = "0.4"
+arc-swap.workspace = true
+blake3.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+getrandom.workspace = true
 model = { path = "../model" }
-bytes = "1"
-tokio = { version = "1", features = ["sync", "time"], optional = true }
+bytes.workspace = true
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
 
 [lints]
 workspace = true

@@ -1,9 +1,9 @@
 [package]
 name = "pool"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 model = { path = "../model" }
@@ -17,18 +17,18 @@ metadata = { path = "../metadata" }
 filesystem = { path = "../filesystem" }
 storage = { path = "../storage" }
 objects = { path = "../objects" }
-arc-swap = "1.9.5"
-blake3 = "1.8.7"
-bytes = "1"
-getrandom = "0.4"
-rustix = { version = "1", features = ["fs"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["sync", "macros"] }
+arc-swap.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "macros"] }
 
 [dev-dependencies]
-tempfile = "3"
-tokio = { version = "1", features = ["rt"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints]

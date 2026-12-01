@@ -1,30 +1,30 @@
 [package]
 name = "gamja-autopilot"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 autopilot = { path = "../../crates/autopilot" }
-bytes = "1"
+bytes.workspace = true
 contracts = { path = "../../crates/contracts" }
-http = "1"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 model = { path = "../../crates/model" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 streaming = { path = "../../crates/streaming", features = ["http"] }
-tokio = { version = "1", features = ["rt", "net", "time", "signal", "sync", "macros"] }
-toml = "1.2"
+tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
+toml.workspace = true
 transport = { path = "../../crates/transport" }
-url = "2"
-zeroize = "1"
+url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -1,36 +1,36 @@
 [package]
 name = "registry"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 contracts = { path = "../contracts" }
 model = { path = "../model" }
 streaming = { path = "../streaming", features = ["http"] }
-async-trait = "0.1"
-bytes = "1"
-getrandom = "0.4"
-hyper = { version = "1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http = "1"
-http-body-util = "0.1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-hex = "0.4"
+async-trait.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+hyper = { workspace = true, features = ["http1", "server", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http.workspace = true
+http-body-util.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
 regex = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
-url = "2"
-futures-util = "0.3"
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+url.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 pool = { path = "../pool" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 metadata = { path = "../metadata" }
 storage = { path = "../storage" }
-tempfile = "3"
+tempfile.workspace = true
 
 [lints]
 workspace = true

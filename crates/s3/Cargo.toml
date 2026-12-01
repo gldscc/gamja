@@ -1,9 +1,9 @@
 [package]
 name = "s3"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 contracts = { path = "../contracts", features = ["async-admission"] }
@@ -11,28 +11,28 @@ model = { path = "../model" }
 streaming = { path = "../streaming" }
 # The ordinary SigV4 PUT path relies on UploadStream verifying the literal body digest.
 s3s = "=0.17.0"
-async-trait = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time"] }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time"] }
 tokio-util = "0.7"
-hyper = { version = "1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http = "1"
-http-body-util = "0.1"
-futures-util = "0.3"
-bytes = "1"
-tempfile = "3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-getrandom = "0.4"
+hyper = { workspace = true, features = ["http1", "server", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http.workspace = true
+http-body-util.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+tempfile.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+getrandom.workspace = true
 md-5 = "0.11"
-sha2 = "0.11"
+sha2.workspace = true
 crc32fast = "1"
-base64 = "0.22"
-hex = "0.4"
-constant_time_eq = "0.6"
+base64.workspace = true
+hex.workspace = true
+constant_time_eq.workspace = true
 
 [dev-dependencies]
-hmac = "0.13"
+hmac.workspace = true
 objects = { path = "../objects" }
 filesystem = { path = "../filesystem" }
 pool = { path = "../pool" }
