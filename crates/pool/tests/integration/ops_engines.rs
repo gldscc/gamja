@@ -16,24 +16,27 @@ use std::{
 #[test]
 fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_and_gc() {
     let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().join("pool.img");
-    let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default()).unwrap();
-
-    // Put a user object and verify Pool + Rollups under b"\x82ops/" coexist cleanly.
-    let body = vec![0x55u8; 4096];
+    let pool = Pool::create_image(
+        dir.path().join("pool.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
     pool.user_objects()
         .put_object(
             DatasetId(1),
             "tenant-a/report.bin",
-            &mut Cursor::new(&body),
+            &mut Cursor::new(vec![0x55u8; 4096]),
             ObjectCondition::Missing,
             b"meta",
         )
         .unwrap();
 
     let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("telemetry-state")).unwrap());
-    assert_eq!(ring.capacity_bytes(), TELEMETRY_RING_CAPACITY_BYTES);
-    assert_eq!(TELEMETRY_RING_CAPACITY_BYTES, 32 * 1024 * 1024);
+    assert_eq!(
+        (ring.capacity_bytes(), TELEMETRY_RING_CAPACITY_BYTES),
+        (TELEMETRY_RING_CAPACITY_BYTES, 32 * 1024 * 1024)
+    );
 
     let store = pool.raw_store();
     let rollups = TelemetryRollupStore::new(store.clone(), ring);
@@ -41,11 +44,11 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
         .record_sample(TelemetrySample::point("pool_ops_bytes", 120_000, 4096))
         .unwrap();
     let report = rollups.downsample_and_prune(180_000).unwrap();
-    assert_eq!(report.flushed_1m, 1);
-    assert_eq!(report.written_5m, 1);
-    assert_eq!(report.written_1h, 1);
+    assert_eq!(
+        (report.flushed_1m, report.written_5m, report.written_1h),
+        (1, 1, 1)
+    );
 
-    // Verify keys live strictly under b"\x82ops/".
     let snap = store.snapshot().unwrap();
     let mut rows = snap.export(Some(OPS_KEY_PREFIX)).unwrap();
     let mut ops_keys = 0usize;
@@ -57,81 +60,69 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
     }
     assert_eq!(ops_keys, 3);
     drop(rows);
-
-    // Online/offline Pool scrub & roots traversal must tolerate b"\x82ops/" cleanly.
-    let scrubber = pool::BitRotScrubber::new(store).unwrap();
-    let scrub_report = scrubber.scrub_extents().unwrap();
-    assert_eq!(scrub_report.corruptions_detected, 0);
+    assert_eq!(
+        pool::BitRotScrubber::new(store)
+            .unwrap()
+            .scrub_extents()
+            .unwrap()
+            .corruptions_detected,
+        0
+    );
 }
 
 #[test]
 fn incremental_backup_chain_from_pool_objects_pitr_and_manifest_tamper_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let engine = IncrementalBackupEngine::open(dir.path().join("backups"), 512).unwrap();
+    let (v1_a, v1_b) = (vec![1u8; 1536], vec![2u8; 512]);
+    let inp = |key: &str, generation, payload| BackupObjectInput {
+        dataset_id: 1,
+        key: key.into(),
+        generation,
+        payload,
+    };
 
-    let v1_a = vec![1u8; 1536];
-    let v1_b = vec![2u8; 512];
     let m1 = engine
         .create_backup(
             "snap-001",
             None,
             10_000,
-            &[
-                BackupObjectInput {
-                    dataset_id: 1,
-                    key: "alpha".into(),
-                    generation: 1,
-                    payload: v1_a.clone(),
-                },
-                BackupObjectInput {
-                    dataset_id: 1,
-                    key: "beta".into(),
-                    generation: 1,
-                    payload: v1_b.clone(),
-                },
-            ],
+            &[inp("alpha", 1, v1_a.clone()), inp("beta", 1, v1_b.clone())],
         )
         .unwrap();
-    assert_eq!(m1.copied_chunk_count, 2); // 3 identical 512B blocks of 1u8 dedup to 1 + 1 block of 2u8
-
-    let mut v2_a = v1_a.clone();
+    assert_eq!(m1.copied_chunk_count, 2);
+    let mut v2_a = v1_a;
     v2_a[512..1024].fill(9);
     let m2 = engine
         .create_backup(
             "snap-002",
             Some("snap-001"),
             20_000,
-            &[
-                BackupObjectInput {
-                    dataset_id: 1,
-                    key: "alpha".into(),
-                    generation: 2,
-                    payload: v2_a.clone(),
-                },
-                BackupObjectInput {
-                    dataset_id: 1,
-                    key: "beta".into(),
-                    generation: 1,
-                    payload: v1_b.clone(),
-                },
-            ],
+            &[inp("alpha", 2, v2_a.clone()), inp("beta", 1, v1_b.clone())],
         )
         .unwrap();
-    assert_eq!(m2.copied_chunk_count, 1);
-    assert_eq!(m2.inherited_chunk_count, 3);
+    assert_eq!((m2.copied_chunk_count, m2.inherited_chunk_count), (1, 3));
 
     let restored = engine
         .restore_pitr(PitrTarget::TimestampMs(25_000))
         .unwrap();
-    assert_eq!(restored.snapshot_id, "snap-002");
-    assert_eq!(restored.objects[0].payload, v2_a);
-    assert_eq!(restored.objects[1].payload, v1_b);
+    assert_eq!(
+        (
+            restored.snapshot_id.as_str(),
+            &restored.objects[0].payload,
+            &restored.objects[1].payload
+        ),
+        ("snap-002", &v2_a, &v1_b)
+    );
 
-    // Tamper manifest timestamp -> must fail closed with Error::Corruption.
     let manifest_path = engine.snapshot_dir("snap-002").join("manifest.json");
-    let raw = fs::read_to_string(&manifest_path).unwrap();
-    let tampered = raw.replace("20000", "20001");
-    fs::write(&manifest_path, tampered).unwrap();
+    fs::write(
+        &manifest_path,
+        fs::read_to_string(&manifest_path)
+            .unwrap()
+            .replace("20000", "20001"),
+    )
+    .unwrap();
     assert!(matches!(
         engine.verify_backup("snap-002"),
         Err(Error::Corruption(_))
@@ -160,28 +151,28 @@ fn quota_concurrent_token_bucket_and_schedule_ilm_integration() {
         )
         .unwrap();
 
-    // 4 threads race to consume 10 available IOPS tokens at t=1_000; exact sum of allowed == 10.
-    let mut handles = Vec::new();
-    for _ in 0..4 {
-        let e = enforcer.clone();
-        let s = scope.clone();
-        handles.push(thread::spawn(move || {
-            let mut ok = 0usize;
-            for _ in 0..5 {
-                let adm = e.admit_write(&s, 100, 100, 100, 1_000).unwrap();
-                if adm.is_allowed() {
-                    ok += 1;
-                } else {
-                    assert!(matches!(
-                        adm.iops_limit,
-                        RateLimitDecision::Throttled { .. }
-                    ));
-                }
-            }
-            ok
-        }));
-    }
-    let total_allowed: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    let total_allowed: usize = (0..4)
+        .map(|_| {
+            let (e, s) = (enforcer.clone(), scope.clone());
+            thread::spawn(move || {
+                (0..5)
+                    .filter(|_| {
+                        let adm = e.admit_write(&s, 100, 100, 100, 1_000).unwrap();
+                        if !adm.is_allowed() {
+                            assert!(matches!(
+                                adm.iops_limit,
+                                RateLimitDecision::Throttled { .. }
+                            ));
+                        }
+                        adm.is_allowed()
+                    })
+                    .count()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .sum();
     assert_eq!(total_allowed, 10);
 
     enforcer.apply_usage_delta(&scope, 8_000, 8_000).unwrap();
@@ -214,8 +205,7 @@ fn quota_concurrent_token_bucket_and_schedule_ilm_integration() {
         3_600_000,
     )
     .unwrap();
-    assert!(eval.due);
-    assert_eq!(eval.retain_ids, vec!["s1"]);
+    assert!(eval.due && eval.retain_ids == ["s1"]);
 
     let ilm = IlmEvaluator::evaluate(
         &[IlmRule {
@@ -242,9 +232,14 @@ fn quota_concurrent_token_bucket_and_schedule_ilm_integration() {
         ],
         8 * 86_400_000,
     );
-    assert_eq!(ilm.skipped_internal, 1);
-    assert_eq!(ilm.to_cold.len(), 1);
-    assert_eq!(ilm.to_cold[0].key, "user/data.parquet");
+    assert_eq!(
+        (
+            ilm.skipped_internal,
+            ilm.to_cold.len(),
+            ilm.to_cold[0].key.as_str()
+        ),
+        (1, 1, "user/data.parquet")
+    );
 }
 
 #[test]
@@ -262,20 +257,13 @@ fn rollup_store_downsamples_1m_5m_1h_prunes_ttl_and_falls_back_nonblocking() {
     );
     let rollups = TelemetryRollupStore::new(store.clone(), ring.clone());
 
-    rollups
-        .record_sample(TelemetrySample::point("s3_get_latency_us", 60_000, 100))
-        .unwrap();
-    rollups
-        .record_sample(TelemetrySample::point("s3_get_latency_us", 65_000, 200))
-        .unwrap();
-    rollups
-        .record_sample(TelemetrySample::point("s3_get_latency_us", 120_000, 300))
-        .unwrap();
-
+    for (ts, val) in [(60_000, 100), (65_000, 200), (120_000, 300)] {
+        rollups
+            .record_sample(TelemetrySample::point("s3_get_latency_us", ts, val))
+            .unwrap();
+    }
     let r1 = rollups.downsample_and_prune(180_000).unwrap();
-    assert_eq!(r1.flushed_1m, 2);
-    assert_eq!(r1.written_5m, 1);
-    assert_eq!(r1.written_1h, 1);
+    assert_eq!((r1.flushed_1m, r1.written_5m, r1.written_1h), (2, 1, 1));
 
     let b1 = rollups
         .query(
@@ -286,10 +274,6 @@ fn rollup_store_downsamples_1m_5m_1h_prunes_ttl_and_falls_back_nonblocking() {
             10,
         )
         .unwrap();
-    assert_eq!(b1.len(), 2);
-    assert_eq!(b1[0].sum, 300);
-    assert_eq!(b1[0].count, 2);
-
     let b5 = rollups
         .query(
             RollupResolution::FiveMinutes,
@@ -299,12 +283,6 @@ fn rollup_store_downsamples_1m_5m_1h_prunes_ttl_and_falls_back_nonblocking() {
             10,
         )
         .unwrap();
-    assert_eq!(b5.len(), 1);
-    assert_eq!(b5[0].sum, 600);
-    assert_eq!(b5[0].count, 3);
-    assert_eq!(b5[0].min, 100);
-    assert_eq!(b5[0].max, 300);
-
     let b1h = rollups
         .query(
             RollupResolution::OneHour,
@@ -314,23 +292,31 @@ fn rollup_store_downsamples_1m_5m_1h_prunes_ttl_and_falls_back_nonblocking() {
             10,
         )
         .unwrap();
-    assert_eq!(b1h.len(), 1);
-    assert_eq!(b1h[0].sum, 600);
+    assert_eq!((b1.len(), b1[0].sum, b1[0].count), (2, 300, 2));
+    assert_eq!(
+        (b5.len(), b5[0].sum, b5[0].count, b5[0].min, b5[0].max),
+        (1, 600, 3, 100, 300)
+    );
+    assert_eq!((b1h.len(), b1h[0].sum), (1, 600));
 
-    // Non-blocking fallback to telemetry.ring when store writer is congested!
     let _active_tx = store.begin_write().unwrap();
     rollups
         .record_sample(TelemetrySample::point("s3_put_iops", 240_000, 42))
         .unwrap();
     let fallback = rollups.flush_pending().unwrap();
-    assert_eq!(fallback.flushed_to_store, 0);
-    assert_eq!(fallback.spilled_to_ring, 1);
-    assert_eq!(ring.read_recent(10).unwrap().len(), 1);
+    assert_eq!(
+        (
+            fallback.flushed_to_store,
+            fallback.spilled_to_ring,
+            ring.read_recent(10).unwrap().len()
+        ),
+        (0, 1, 1)
+    );
     drop(_active_tx);
 
-    // Next flush drains ring fallback into Store and TTL prune removes expired 1m at 24h.
-    let after_24h = 180_000 + pool::telemetry_ring::ROLLUP_1M_TTL_SECS * 1000;
-    let r2 = rollups.downsample_and_prune(after_24h).unwrap();
+    let r2 = rollups
+        .downsample_and_prune(180_000 + pool::telemetry_ring::ROLLUP_1M_TTL_SECS * 1000)
+        .unwrap();
     assert!(r2.pruned_1m >= 2);
     assert!(
         rollups
@@ -339,7 +325,7 @@ fn rollup_store_downsamples_1m_5m_1h_prunes_ttl_and_falls_back_nonblocking() {
                 Some("s3_get_latency_us"),
                 0,
                 200_000,
-                10,
+                10
             )
             .unwrap()
             .is_empty()
@@ -351,7 +337,7 @@ fn rollup_store_downsamples_1m_5m_1h_prunes_ttl_and_falls_back_nonblocking() {
                 Some("s3_get_latency_us"),
                 0,
                 300_000,
-                10,
+                10
             )
             .unwrap()
             .len(),
@@ -364,7 +350,7 @@ fn rollup_store_downsamples_1m_5m_1h_prunes_ttl_and_falls_back_nonblocking() {
                 Some("s3_get_latency_us"),
                 0,
                 3_600_000,
-                10,
+                10
             )
             .unwrap()
             .len(),
@@ -380,39 +366,33 @@ fn telemetry_ring_enforces_ceiling_wraps_cleanly_and_recovers_corrupted_tail() {
     assert_eq!(ring.capacity_bytes(), cap);
 
     for i in 1..=80u64 {
-        let payload = vec![(i & 0xff) as u8; 200];
-        let seq = ring.append(1_000 + i, &payload).unwrap();
-        assert_eq!(seq, i);
+        assert_eq!(ring.append(1_000 + i, &[(i & 0xff) as u8; 200]).unwrap(), i);
         assert!(ring.file_len().unwrap() <= cap as u64);
     }
     assert!(fs::metadata(ring.path()).unwrap().len() <= cap as u64);
-
     let recent = ring.read_recent(100).unwrap();
-    assert!(!recent.is_empty());
-    assert_eq!(recent.last().unwrap().seq, 80);
-    assert!(recent.first().unwrap().seq > 1);
-    for pair in recent.windows(2) {
-        assert!(pair[0].seq < pair[1].seq);
-    }
+    assert!(
+        !recent.is_empty() && recent.last().unwrap().seq == 80 && recent.first().unwrap().seq > 1
+    );
+    assert!(recent.windows(2).all(|p| p[0].seq < p[1].seq));
     drop(ring);
 
-    let ring_path = dir.path().join("telemetry.ring");
-    {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&ring_path)
-            .unwrap();
-        file.seek(SeekFrom::End(0)).unwrap();
-        file.write_all(b"TR01corrupt-partial-tail-bytes-that-must-be-skipped")
-            .unwrap();
-        file.sync_data().unwrap();
-    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("telemetry.ring"))
+        .unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(b"TR01corrupt-partial-tail-bytes-that-must-be-skipped")
+        .unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+
     let reopened = TelemetryRingBuffer::open_with_capacity(dir.path(), cap).unwrap();
-    assert!(reopened.file_len().unwrap() <= cap as u64);
-    assert!(reopened.recovery_stats().corrupted_tails_skipped >= 1);
-    let recovered = reopened.read_recent(100).unwrap();
-    assert_eq!(recovered.last().unwrap().seq, 80);
-    let next = reopened.append(9_999, b"after-recovery").unwrap();
-    assert_eq!(next, 81);
+    assert!(
+        reopened.file_len().unwrap() <= cap as u64
+            && reopened.recovery_stats().corrupted_tails_skipped >= 1
+    );
+    assert_eq!(reopened.read_recent(100).unwrap().last().unwrap().seq, 80);
+    assert_eq!(reopened.append(9_999, b"after-recovery").unwrap(), 81);
 }

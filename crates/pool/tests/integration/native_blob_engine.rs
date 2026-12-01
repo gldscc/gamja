@@ -18,14 +18,15 @@ impl Read for Generated {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         assert!(b.len() <= blob::chunking::MAX_BYTES);
         if self.position == self.length {
-            if self.fail {
-                return Err(io::Error::other("injected stream interruption"));
-            }
-            return Ok(0);
+            return if self.fail {
+                Err(io::Error::other("injected stream interruption"))
+            } else {
+                Ok(0)
+            };
         }
         let count = b.len().min(self.step).min(self.length - self.position);
-        for (index, byte) in b[..count].iter_mut().enumerate() {
-            *byte = ((self.position + index) % 251) as u8;
+        for (i, byte) in b[..count].iter_mut().enumerate() {
+            *byte = ((self.position + i) % 251) as u8;
         }
         self.position += count;
         Ok(count)
@@ -34,8 +35,6 @@ impl Read for Generated {
 
 #[test]
 fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> Result<()> {
-    // 1. Atomic encoded receipt hashes, single-root publish & rollback, payload-before-metadata
-    //    append ordering, internal ID collision skip, cross-pool rejection, and memory reservation.
     {
         let f = Fixture::new()?;
         for (length, expected_chunks) in [(0, 0), (65536, 1), (blob::chunking::MAX_BYTES + 1, 2)] {
@@ -52,8 +51,10 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
             let mut tx = f.store.begin_write()?;
             let receipt = f.blob.prepare_encoded_in(&mut tx, &encoded)?;
             tx.commit()?;
-            assert_eq!(receipt.content_hash, expected);
-            assert_eq!(read(&f.blob, &receipt)?, bytes);
+            assert_eq!(
+                (receipt.content_hash, read(&f.blob, &receipt)?),
+                (expected, bytes)
+            );
         }
 
         let baseline = f.store.budget_stats().used_bytes;
@@ -65,8 +66,10 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
             tx.put(b"\x01namespace/file", b"visible")?;
             r
         };
-        assert!(f.store.get(b"\x01namespace/file")?.is_none());
-        assert!(matches!(read(&f.blob, &rejected), Err(Error::NotFound)));
+        assert!(
+            f.store.get(b"\x01namespace/file")?.is_none()
+                && matches!(read(&f.blob, &rejected), Err(Error::NotFound))
+        );
         let mut tx = f.store.begin_write()?;
         let committed = f.blob.prepare_encoded_in(&mut tx, &encoded)?;
         tx.put(b"\x01namespace/file", b"visible")?;
@@ -90,20 +93,21 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         drop(encoded);
         assert!(f.store.budget_stats().used_bytes < retained);
 
-        // Multiple encoded blocks append payloads contiguously before metadata pages.
-        let first = f.blob.encode_small(DatasetId(7), &[1; 512])?;
-        let second = f.blob.encode_small(DatasetId(7), &[2; 512])?;
+        let (first, second) = (
+            f.blob.encode_small(DatasetId(7), &[1; 512])?,
+            f.blob.encode_small(DatasetId(7), &[2; 512])?,
+        );
         let mut tx = f.store.begin_write()?;
         let receipts = f
             .blob
             .prepare_many_encoded_in(&mut tx, &[&first, &second])?;
         tx.commit()?;
-        let mut a = f.blob.manifest(&receipts[0])?;
-        let mut b = f.blob.manifest(&receipts[1])?;
-        let ca = a.next_chunk()?.unwrap();
-        let cb = b.next_chunk()?.unwrap();
-        let la = a.locator(ca.handle)?;
-        let lb = b.locator(cb.handle)?;
+        let (mut a, mut b) = (
+            f.blob.manifest(&receipts[0])?,
+            f.blob.manifest(&receipts[1])?,
+        );
+        let (ca, cb) = (a.next_chunk()?.unwrap(), b.next_chunk()?.unwrap());
+        let (la, lb) = (a.locator(ca.handle)?, b.locator(cb.handle)?);
         assert_eq!(
             (
                 la.address.device,
@@ -114,37 +118,36 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         );
         drop((a, b));
 
-        // Explicit internal-bit operation IDs are skipped by subsequent internal allocations.
         let fresh = Fixture::new()?;
         let explicit = receipt(&fresh.blob, (1u128 << 127) | 1, b"explicit")?;
         let enc = fresh.blob.encode_small(DatasetId(7), b"internal")?;
         let mut tx = fresh.store.begin_write()?;
         let internal = fresh.blob.prepare_encoded_in(&mut tx, &enc)?;
         tx.commit()?;
-        assert_ne!(explicit.operation_id, internal.operation_id);
-        assert_eq!(internal.operation_id, OperationId((1u128 << 127) | 2));
+        assert!(
+            explicit.operation_id != internal.operation_id
+                && internal.operation_id == OperationId((1u128 << 127) | 2)
+        );
     }
 
-    // 2. Dataset-scoped compressed dedup, stable handles, indexed range reads, raw reads under
-    //    decoder budget pressure, and irreversible terminal decisions.
     {
         let f = Fixture::new()?;
         let bytes = vec![42; 2 * 1024 * 1024 + 17];
         let first = receipt(&f.blob, 1, &bytes)?;
         let a = f.blob.stats()?;
-        assert!(a.stored_chunk_bytes < a.logical_chunk_bytes / 10);
-        assert!(a.manifest_blocks < a.manifest_references);
+        assert!(
+            a.stored_chunk_bytes < a.logical_chunk_bytes / 10
+                && a.manifest_blocks < a.manifest_references
+        );
         let second = receipt(&f.blob, 2, &bytes)?;
         let b = f.blob.stats()?;
         assert_eq!(
             (a.unique_chunks, a.stored_chunk_bytes),
             (b.unique_chunks, b.stored_chunk_bytes)
         );
-        let mut left = f.blob.manifest(&first)?;
-        let mut right = f.blob.manifest(&second)?;
+        let (mut left, mut right) = (f.blob.manifest(&first)?, f.blob.manifest(&second)?);
         loop {
-            let l = left.next_chunk()?;
-            let r = right.next_chunk()?;
+            let (l, r) = (left.next_chunk()?, right.next_chunk()?);
             assert_eq!(l, r);
             if l.is_none() {
                 break;
@@ -166,8 +169,7 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
             f.blob.read_range(&first, 0, first.logical_bytes, &mut out),
             Err(Error::ResourceExhausted(_))
         ));
-        assert!(out.is_empty());
-        assert_eq!(f.store.activity().read_views, 0);
+        assert!(out.is_empty() && f.store.activity().read_views == 0);
         drop(pressure);
 
         f.blob.read_range(&second, 262140, 37, &mut out)?;
@@ -176,7 +178,6 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
             .prepare(DatasetId(8), OperationId(1), &mut &bytes[..])?;
         assert!(f.blob.stats()?.unique_chunks > a.unique_chunks);
 
-        // Irreversible terminal commit/abort decisions & retry comparison.
         f.blob.apply_decision(&commit(&first))?;
         f.blob.apply_decision(&commit(&first))?;
         assert!(matches!(
@@ -200,7 +201,6 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         ));
     }
 
-    // 3. Interrupted pending prefix survives reopen, rejects changed retry, and resumes cleanly.
     let f = Fixture::new()?;
     assert!(
         f.blob
@@ -222,8 +222,7 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         .iter()
         .find(|s| s.operation_id == OperationId(9))
         .unwrap();
-    assert_eq!(pending.kind, StageKind::Pending);
-    assert!(pending.logical_bytes > 0);
+    assert!(pending.kind == StageKind::Pending && pending.logical_bytes > 0);
     drop(page);
     let mut cursor = f.blob.stage_manifest(DatasetId(7), OperationId(9))?;
     let mut count = 0;
@@ -239,6 +238,7 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         blob,
     } = f;
     drop((blob, store));
+
     let store = Arc::new(Store::new(
         Group::open(std::slice::from_ref(&path))?,
         Limits::default(),

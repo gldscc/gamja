@@ -119,8 +119,7 @@ mod tests {
     use crate::blob::{NativeBlob, read};
     use bytes::Bytes;
     use model::DatasetId;
-    use std::os::unix::fs::FileExt;
-    use std::sync::Arc;
+    use std::{os::unix::fs::FileExt, sync::Arc};
     use volume::{Limits, device::Group};
 
     #[test]
@@ -142,16 +141,16 @@ mod tests {
             .fill(&mut body);
         let frozen = Bytes::from(body);
         let seed = blob.encode_frozen_small(dataset, &frozen)?;
-        let mut separate = blob.encode_frozen_small(dataset, &frozen)?;
-        let mut grouped = blob.encode_frozen_small(dataset, &frozen)?;
-        let mut mismatch = blob.encode_frozen_small(dataset, &frozen)?;
-        let mut incoming = blob.encode_frozen_small(dataset, &frozen)?;
-        store.transaction(|transaction| {
-            blob.prepare_encoded_in(transaction, &seed)?;
-            Ok(())
-        })?;
+        let (mut separate, mut grouped, mut mismatch, mut incoming) = (
+            blob.encode_frozen_small(dataset, &frozen)?,
+            blob.encode_frozen_small(dataset, &frozen)?,
+            blob.encode_frozen_small(dataset, &frozen)?,
+            blob.encode_frozen_small(dataset, &frozen)?,
+        );
+        store.transaction(|transaction| blob.prepare_encoded_in(transaction, &seed).map(|_| ()))?;
         let snapshot = store.snapshot()?;
         let locations = read::lookup_batch(&snapshot, dataset, &grouped.chunks)?;
+
         let before = store.telemetry().reads;
         for (chunk, &location) in separate.chunks.iter_mut().zip(&locations) {
             refresh_chunk(&snapshot, chunk, location)?;
@@ -167,9 +166,7 @@ mod tests {
                 .chunks
                 .iter()
                 .zip(&locations)
-                .all(|(chunk, &location)| {
-                    location.is_some() && chunk.verified == location && chunk.payload.is_none()
-                })
+                .all(|(c, &l)| l.is_some() && c.verified == l && c.payload.is_none())
         );
 
         let start = locations
@@ -188,15 +185,12 @@ mod tests {
             .expect("canonical fixture has adjacent RAW chunks");
         let pair = &locations[start..start + 2];
         {
-            let bytes = pair
-                .iter()
-                .map(|l| l.unwrap().stored_bytes as usize)
-                .sum::<usize>();
+            let bytes: usize = pair.iter().map(|l| l.unwrap().stored_bytes as usize).sum();
             let free = store.limits().memory_bytes - store.budget_stats().used_bytes;
             let _pressure = store.reserve_memory(free - bytes - 512)?;
             assert_eq!(
                 store.limits().memory_bytes - store.budget_stats().used_bytes,
-                bytes + 512,
+                bytes + 512
             );
             assert_eq!(
                 verify_raw_run(
@@ -211,7 +205,7 @@ mod tests {
             assert!(
                 mismatch.chunks[start..start + 2]
                     .iter()
-                    .all(|chunk| chunk.verified.is_none())
+                    .all(|c| c.verified.is_none())
             );
         }
         let second = &mut mismatch.chunks[start + 1];
@@ -221,11 +215,9 @@ mod tests {
             codec: compression::RAW,
             bytes: changed,
         });
-        assert!(matches!(
-            verify_raw_run(&store, &snapshot, &mut mismatch.chunks[start..start + 2],
-                           pair, chunking::MAX_BYTES),
-            Err(Error::Corruption(reason)) if reason == "hash collision on concurrent native insertion"
-        ));
+        assert!(
+            matches!(verify_raw_run(&store, &snapshot, &mut mismatch.chunks[start..start + 2], pair, chunking::MAX_BYTES), Err(Error::Corruption(r)) if r == "hash collision on concurrent native insertion")
+        );
 
         let byte = incoming.chunks[start + 1]
             .payload
@@ -239,11 +231,9 @@ mod tests {
             &[byte ^ 1],
             volume::format::physical(pair[1].unwrap().address)?,
         )?;
-        assert!(matches!(
-            verify_raw_run(&store, &snapshot, &mut incoming.chunks[start..start + 2],
-                           pair, chunking::MAX_BYTES),
-            Err(Error::Corruption(reason)) if reason == "native chunk digest mismatch"
-        ));
+        assert!(
+            matches!(verify_raw_run(&store, &snapshot, &mut incoming.chunks[start..start + 2], pair, chunking::MAX_BYTES), Err(Error::Corruption(r)) if r == "native chunk digest mismatch")
+        );
         Ok(())
     }
 }

@@ -17,6 +17,8 @@ pub mod page;
 pub mod space;
 #[forbid(unsafe_code)]
 pub mod telemetry;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[forbid(unsafe_code)]
 pub mod transaction;
 pub mod tree;

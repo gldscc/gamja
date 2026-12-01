@@ -316,175 +316,114 @@ fn poisoned() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    struct ManualClock(AtomicU64);
-
-    impl ManualClock {
-        fn new(initial_ms: u64) -> Arc<Self> {
-            Arc::new(Self(AtomicU64::new(initial_ms)))
-        }
-
-        fn advance_ms(&self, delta_ms: u64) {
-            self.0.fetch_add(delta_ms, Ordering::Release);
-        }
-
-        fn rewind_ms(&self, target_ms: u64) {
-            self.0.store(target_ms, Ordering::Release);
-        }
-    }
-
-    impl Clock for ManualClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+    use crate::test_support::ManualClock;
 
     #[test]
-    fn clock_bucket_refills_deterministically_and_clamps_to_burst() {
+    fn clock_bucket_deterministic_refill_debt_fractional_and_clamping() {
         let clock = ManualClock::new(10_000);
         let mut bucket = BandwidthBucket::with_clock(64 * 1024, 64 * 1024, clock.clone());
         assert_eq!(bucket.available_bytes(), 64 * 1024);
-        assert!(bucket.can_spend(0));
-        assert!(bucket.try_acquire(64 * 1024));
-        assert_eq!(bucket.available_bytes(), 0);
-        assert!(!bucket.try_acquire(1));
-
-        // +500ms at 64 KiB/s refills exactly 32 KiB.
+        assert!(
+            bucket.can_spend(0)
+                && bucket.try_acquire(64 * 1024)
+                && !bucket.try_acquire(1)
+                && bucket.available_bytes() == 0
+        );
         clock.advance_ms(500);
         bucket.refill();
         assert_eq!(bucket.available_bytes(), 32 * 1024);
-        assert!(!bucket.try_acquire(64 * 1024));
-        assert!(bucket.try_acquire(32 * 1024));
-        assert_eq!(bucket.available_bytes(), 0);
-
-        // Advancing far ahead clamps at burst_bytes, never over-accumulates.
+        assert!(
+            !bucket.try_acquire(64 * 1024)
+                && bucket.try_acquire(32 * 1024)
+                && bucket.available_bytes() == 0
+        );
         clock.advance_ms(60_000);
         bucket.refill();
         assert_eq!(bucket.available_bytes(), 64 * 1024);
-
-        // Backward clock jump is safely ignored.
         clock.rewind_ms(1_000);
         assert!(bucket.try_acquire(16 * 1024));
         bucket.refill();
         assert_eq!(bucket.available_bytes(), 48 * 1024);
-    }
 
-    #[test]
-    fn clock_bucket_tracks_overshoot_debt_for_items_exceeding_burst() {
+        // Overshoot debt tracking.
         let clock = ManualClock::new(1_000);
-        let mut bucket = BandwidthBucket::with_clock(1000, 1000, clock.clone());
+        let mut debt = BandwidthBucket::with_clock(1000, 1000, clock.clone());
+        assert!(debt.can_spend(2500) && debt.try_acquire(2500) && debt.available_bytes() == 0);
+        for (dt, avail, spend) in [(1000, 0, false), (500, 0, false), (1000, 1000, true)] {
+            clock.advance_ms(dt);
+            debt.refill();
+            assert_eq!((debt.available_bytes(), debt.can_spend(1)), (avail, spend));
+        }
+        assert!(debt.can_spend(2500));
 
-        // Single 2500-byte item exceeds 1000-byte burst: allowed once full, incurs 1500B debt.
-        assert!(bucket.can_spend(2500));
-        assert!(bucket.try_acquire(2500));
-        assert_eq!(bucket.available_bytes(), 0);
-
-        // +1000ms pays 1000B of debt -> still 500B in debt, 0 available.
-        clock.advance_ms(1000);
-        bucket.refill();
-        assert_eq!(bucket.available_bytes(), 0);
-        assert!(!bucket.can_spend(1));
-
-        // +500ms pays remaining 500B debt -> 0 available.
-        clock.advance_ms(500);
-        bucket.refill();
-        assert_eq!(bucket.available_bytes(), 0);
-
-        // +1000ms now refills a full 1000B burst.
-        clock.advance_ms(1000);
-        bucket.refill();
-        assert_eq!(bucket.available_bytes(), 1000);
-        assert!(bucket.can_spend(2500));
-    }
-
-    #[test]
-    fn sub_millisecond_ticks_do_not_lose_fractional_tokens() {
+        // Sub-millisecond fractional token accumulation + zero rate/burst clamping.
         let clock = ManualClock::new(0);
-        // 500 B/s: 1ms adds 0.5 bytes. Integer ms truncation would refill 0 bytes per 1ms tick.
-        let mut bucket = BandwidthBucket::with_clock(500, 500, clock.clone());
-        assert!(bucket.try_acquire(500));
+        let mut frac = BandwidthBucket::with_clock(500, 500, clock.clone());
+        assert!(frac.try_acquire(500));
         for _ in 0..1000 {
             clock.advance_ms(1);
-            bucket.refill();
+            frac.refill();
         }
-        assert_eq!(bucket.available_bytes(), 500);
+        assert_eq!(frac.available_bytes(), 500);
+
+        let mut zero = BandwidthBucket::with_clock(0, 0, clock);
+        assert_eq!((zero.rate_bytes_per_sec(), zero.burst_bytes()), (1, 1));
+        assert!(zero.try_acquire(1) && !zero.try_acquire(1));
     }
 
     #[test]
-    fn monotonic_acquire_enforces_rate_respects_stop_and_deadline() -> Result<()> {
+    fn monotonic_and_interruptible_acquire_enforce_rate_stop_and_deadline() -> Result<()> {
         let stop = AtomicBool::new(false);
         let mut bucket = BandwidthBucket::new(1024 * 1024, 64 * 1024);
         let deadline = Instant::now() + Duration::from_secs(5);
-
-        assert_eq!(bucket.acquire(0, deadline, &stop)?, Duration::ZERO);
-        assert_eq!(bucket.acquire(64 * 1024, deadline, &stop)?, Duration::ZERO);
-
-        let slept = bucket.acquire(128 * 1024, deadline, &stop)?;
-        assert!(
-            slept >= Duration::from_millis(80),
-            "expected >= 80ms sleep for 128 KiB @ 1 MiB/s, got {slept:?}"
+        assert_eq!(
+            (
+                bucket.acquire(0, deadline, &stop)?,
+                bucket.acquire(64 * 1024, deadline, &stop)?
+            ),
+            (Duration::ZERO, Duration::ZERO)
         );
-
-        let expired_deadline = Instant::now();
+        let slept = bucket.acquire(128 * 1024, deadline, &stop)?;
+        assert!(slept >= Duration::from_millis(80), "got {slept:?}");
         assert!(matches!(
-            bucket.acquire(64 * 1024, expired_deadline, &stop),
+            bucket.acquire(64 * 1024, Instant::now(), &stop),
             Err(Error::ResourceExhausted(_))
         ));
-
         stop.store(true, Ordering::Release);
         assert!(matches!(
             bucket.acquire(4096, Instant::now() + Duration::from_secs(5), &stop),
             Err(Error::ResourceExhausted(_))
         ));
-        Ok(())
-    }
 
-    #[test]
-    fn mutex_interruptible_acquire_returns_false_when_stopped_and_completes_when_refilled()
-    -> Result<()> {
         let clock = ManualClock::new(1_000);
-        let bucket = Arc::new(Mutex::new(BandwidthBucket::with_clock(
+        let mbucket = Arc::new(Mutex::new(BandwidthBucket::with_clock(
             1000,
             1000,
             clock.clone(),
         )));
-        let stop = Arc::new(AtomicBool::new(false));
-
+        let mstop = Arc::new(AtomicBool::new(false));
         assert!(BandwidthBucket::acquire_mutex_interruptible(
-            &bucket, 0, &stop
+            &mbucket, 0, &mstop
         )?);
         assert!(BandwidthBucket::acquire_mutex_interruptible(
-            &bucket, 1000, &stop
+            &mbucket, 1000, &mstop
         )?);
-
-        // Spawn helper thread that advances the ManualClock after a short pause so the
-        // mutex-guarded waiter acquires without holding the lock across sleeps.
-        let clock_bg = clock.clone();
-        let advancer = thread::spawn(move || {
-            #[allow(clippy::disallowed_methods)]
-            thread::sleep(Duration::from_millis(15));
-            clock_bg.advance_ms(500);
+        let advancer = thread::spawn({
+            let clock = clock.clone();
+            move || {
+                #[allow(clippy::disallowed_methods)]
+                thread::sleep(Duration::from_millis(15));
+                clock.advance_ms(500);
+            }
         });
         assert!(BandwidthBucket::acquire_mutex_interruptible(
-            &bucket, 500, &stop
+            &mbucket, 500, &mstop
         )?);
         let _ = advancer.join();
-
-        stop.store(true, Ordering::Release);
+        mstop.store(true, Ordering::Release);
         assert!(!BandwidthBucket::acquire_mutex_interruptible(
-            &bucket, 500, &stop
+            &mbucket, 500, &mstop
         )?);
         Ok(())
-    }
-
-    #[test]
-    fn zero_rate_and_burst_clamp_safely_to_one() {
-        let clock = ManualClock::new(0);
-        let mut bucket = BandwidthBucket::with_clock(0, 0, clock);
-        assert_eq!(bucket.rate_bytes_per_sec(), 1);
-        assert_eq!(bucket.burst_bytes(), 1);
-        assert!(bucket.try_acquire(1));
-        assert!(!bucket.try_acquire(1));
     }
 }

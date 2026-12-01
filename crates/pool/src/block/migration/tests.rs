@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
 use contracts::block::BlockImport;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use volume::{Limits, device::Group};
 
 const LIVE_ACCESS: Access = Access {
@@ -23,20 +23,30 @@ const NEXT_ACCESS: Access = Access {
 };
 const LIVE_CAPACITY: u64 = 64 << 20;
 
-fn live_owners(dir: &Path, create: bool) -> Result<(NativeBlockShard, NativeBlockShard)> {
-    let open = |name: &str| -> Result<NativeBlockShard> {
-        let path = dir.join(name);
-        let group = if create {
-            Group::create_image(&path, LIVE_CAPACITY)?
-        } else {
-            Group::open(&[path])?
-        };
-        Ok(NativeBlockShard::new(
-            Arc::new(Store::new(group, Limits::default())?),
-            LIVE_ACCESS.shard,
-        ))
+fn open_shard(path: &Path, create: bool) -> Result<NativeBlockShard> {
+    let group = if create {
+        Group::create_image(path, LIVE_CAPACITY)?
+    } else {
+        Group::open(&[path.to_path_buf()])?
     };
-    Ok((open("source")?, open("target")?))
+    Ok(NativeBlockShard::new(
+        Arc::new(Store::new(group, Limits::default())?),
+        LIVE_ACCESS.shard,
+    ))
+}
+
+fn live_owners(dir: &Path, create: bool) -> Result<(NativeBlockShard, NativeBlockShard)> {
+    Ok((
+        open_shard(&dir.join("source"), create)?,
+        open_shard(&dir.join("target"), create)?,
+    ))
+}
+
+fn kill_self() -> Result<()> {
+    std::process::Command::new("kill")
+        .args(["-KILL", &std::process::id().to_string()])
+        .status()?;
+    panic!("crash fixture survived SIGKILL");
 }
 
 #[test]
@@ -44,7 +54,7 @@ fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()
     use std::os::unix::process::ExitStatusExt;
     for stop_after in ["0", "1", "2"] {
         let dir = tempfile::tempdir()?;
-        let result = std::process::Command::new(std::env::current_exe()?)
+        let status = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "block::migration::tests::live_cow_crash_child",
@@ -53,19 +63,14 @@ fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()
             .env("GAMJA_BLOCK_COPY_FIXTURE", dir.path())
             .env("GAMJA_BLOCK_COPY_CUT", stop_after)
             .status()?;
-        assert_eq!(
-            result.signal(),
-            Some(9),
-            "process must reach the requested cut"
-        );
+        assert_eq!(status.signal(), Some(9));
         let (source, target) = live_owners(dir.path(), false)?;
+        let (next, access) = (NEXT_ACCESS, LIVE_ACCESS);
         if stop_after == "0" {
-            source.flush(LIVE_ACCESS)?;
+            source.flush(access)?;
         } else {
-            assert!(source.flush(LIVE_ACCESS).is_err());
+            assert!(source.flush(access).is_err());
         }
-        let next = NEXT_ACCESS;
-        let access = LIVE_ACCESS;
         assert!(
             target
                 .attach(access.volume, next.owner_epoch, next.attachment)
@@ -87,21 +92,27 @@ fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()
             source.move_volume_to(&target, access.volume, access.owner_epoch)?,
             next.owner_epoch
         );
-        assert!(source.flush(access).is_err());
         assert!(
-            target
-                .attach(access.volume, next.owner_epoch, access.attachment)
-                .is_err()
+            source.flush(access).is_err()
+                && target
+                    .attach(access.volume, next.owner_epoch, access.attachment)
+                    .is_err()
         );
         target.attach(access.volume, next.owner_epoch, next.attachment)?;
         let mut output = [0; 4 * SECTOR_BYTES];
         target.read(next, 0, &mut output)?;
-        assert_eq!(&output[..SECTOR_BYTES], &[5; SECTOR_BYTES]);
         assert_eq!(
-            &output[SECTOR_BYTES..3 * SECTOR_BYTES],
-            &[0; 2 * SECTOR_BYTES]
+            (
+                &output[..SECTOR_BYTES],
+                &output[SECTOR_BYTES..3 * SECTOR_BYTES],
+                &output[3 * SECTOR_BYTES..]
+            ),
+            (
+                &[5; SECTOR_BYTES][..],
+                &[0; 2 * SECTOR_BYTES][..],
+                &[6; SECTOR_BYTES][..]
+            )
         );
-        assert_eq!(&output[3 * SECTOR_BYTES..], &[6; SECTOR_BYTES]);
     }
     Ok(())
 }
@@ -110,21 +121,18 @@ fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()
 fn moved_writer_recovers_interruption_activates_once_and_cannot_reactivate_after_revoke()
 -> Result<()> {
     use contracts::block::{BlockAdmin, Relocation};
+    exercise_move(tempfile::tempdir()?.path())?;
 
-    // 1. Sparse move recovers before and after source retirement.
-    let sparse_dir = tempfile::tempdir()?;
-    exercise_move(sparse_dir.path())?;
-
-    // 2. Moved writer can activate once (rejected before finish or for unrelated writer)
-    //    and cannot reactivate after revoke even across reopen.
     for revoke_before_activation in [false, true] {
         let dir = tempfile::tempdir()?;
         let (source, target) = live_owners(dir.path(), true)?;
-        let access = LIVE_ACCESS;
-        let next = Access {
-            owner_epoch: NEXT_ACCESS.owner_epoch,
-            ..access
-        };
+        let (access, next) = (
+            LIVE_ACCESS,
+            Access {
+                owner_epoch: NEXT_ACCESS.owner_epoch,
+                ..LIVE_ACCESS
+            },
+        );
         source.create_volume(access.volume, access.owner_epoch, LIVE_CAPACITY)?;
         source.attach(access.volume, access.owner_epoch, access.attachment)?;
         source.write_and_flush(access, 0, &[9; SECTOR_BYTES])?;
@@ -142,13 +150,17 @@ fn moved_writer_recovers_interruption_activates_once_and_cannot_reactivate_after
         copy.finish()?;
         assert!(source.flush(access).is_err());
         if !revoke_before_activation {
-            let unrelated = Attachment {
-                writer: [15; 16],
-                ..access.attachment
-            };
             assert!(
                 target
-                    .activate_relocation(next.volume, next.owner_epoch, proof, unrelated)
+                    .activate_relocation(
+                        next.volume,
+                        next.owner_epoch,
+                        proof,
+                        Attachment {
+                            writer: [15; 16],
+                            ..access.attachment
+                        }
+                    )
                     .is_err()
             );
             target.activate_relocation(next.volume, next.owner_epoch, proof, next.attachment)?;
@@ -164,8 +176,8 @@ fn moved_writer_recovers_interruption_activates_once_and_cannot_reactivate_after
             target
                 .activate_relocation(next.volume, next.owner_epoch, proof, next.attachment)
                 .is_err()
+                && target.flush(next).is_err()
         );
-        assert!(target.flush(next).is_err());
         target.grant(next.volume, next.owner_epoch, NEXT_ACCESS.attachment)?;
         target.flush(NEXT_ACCESS)?;
     }
@@ -178,12 +190,11 @@ fn live_cow_crash_child() -> Result<()> {
     let Some(path) = std::env::var_os("GAMJA_BLOCK_COPY_FIXTURE") else {
         return Ok(());
     };
-    let stop_after = std::env::var("GAMJA_BLOCK_COPY_CUT")
+    let stop_after: u8 = std::env::var("GAMJA_BLOCK_COPY_CUT")
         .unwrap()
-        .parse::<u8>()
+        .parse()
         .unwrap();
-    let access = LIVE_ACCESS;
-    let next = NEXT_ACCESS;
+    let (access, next) = (LIVE_ACCESS, NEXT_ACCESS);
     let unrelated = Access {
         volume: VolumeId([6; 16]),
         ..access
@@ -196,11 +207,10 @@ fn live_cow_crash_child() -> Result<()> {
     let page = SECTOR_BYTES as u64;
     source.write_and_flush(access, 0, &[1; 2 * SECTOR_BYTES])?;
     let stale = source.prepare_cow_at(&target, access, || {
-        std::thread::scope(|threads| {
-            threads
-                .spawn(|| source.write_and_flush(access, 0, &[2; SECTOR_BYTES]))
+        std::thread::scope(|t| {
+            t.spawn(|| source.write_and_flush(access, 0, &[2; SECTOR_BYTES]))
                 .join()
-                .expect("foreground write completes during pre-copy")
+                .unwrap()
         })
     })?;
     assert!(
@@ -224,64 +234,49 @@ fn live_cow_crash_child() -> Result<()> {
             .attach(access.volume, next.owner_epoch, next.attachment)
             .is_err()
     );
-    let kill = || -> Result<()> {
-        std::process::Command::new("kill")
-            .args(["-KILL", &std::process::id().to_string()])
-            .status()?;
-        panic!("crash fixture survived SIGKILL");
-    };
     if stop_after == 0 {
-        return kill();
+        return kill_self();
     }
     let mut boundaries = 0;
     prepared.finish_at(|| {
         boundaries += 1;
-        assert!(source.write(access, 0, &[9; SECTOR_BYTES]).is_err());
         assert!(
-            target
-                .attach(access.volume, next.owner_epoch, next.attachment)
-                .is_err()
+            source.write(access, 0, &[9; SECTOR_BYTES]).is_err()
+                && target
+                    .attach(access.volume, next.owner_epoch, next.attachment)
+                    .is_err()
         );
         source.write_and_flush(unrelated, 0, &[7; SECTOR_BYTES])?;
         if boundaries == stop_after {
-            kill()?;
+            kill_self()?;
         }
         Ok(())
     })?;
-    panic!("crash fixture missed the cutover boundary");
+    panic!("missed cutover");
 }
 
 fn exercise_move(dir: &Path) -> Result<()> {
-    let source_path = dir.join("source");
-    let target_path = dir.join("target");
-    let alternate_path = dir.join("alternate");
-    let shard = ShardId(4);
-    let volume = VolumeId([2; 16]);
-    let epoch = OwnerEpoch(9);
-    let successor = OwnerEpoch(10);
-    let capacity = 64 << 20;
+    let (source_path, target_path, alternate_path) = (
+        dir.join("source"),
+        dir.join("target"),
+        dir.join("alternate"),
+    );
+    let (shard, volume, epoch, successor) =
+        (ShardId(4), VolumeId([2; 16]), OwnerEpoch(9), OwnerEpoch(10));
     let attachment = Attachment {
         generation: 8,
         writer: [3; 16],
     };
-    let next_attachment = Attachment {
+    let next_att = Attachment {
         generation: 9,
         writer: [4; 16],
     };
-    let open = |path: &PathBuf| -> Result<NativeBlockShard> {
-        let group = Group::open(std::slice::from_ref(path))?;
-        Ok(NativeBlockShard::new(
-            Arc::new(Store::new(group, Limits::default())?),
-            shard,
-        ))
-    };
-    for path in [&source_path, &target_path, &alternate_path] {
-        Group::create_image(path, capacity)?;
-    }
-    let source = open(&source_path)?;
-    let target = open(&target_path)?;
-    let alternate = open(&alternate_path)?;
-    source.create_volume(volume, epoch, capacity)?;
+    let (source, target, alternate) = (
+        open_shard(&source_path, true)?,
+        open_shard(&target_path, true)?,
+        open_shard(&alternate_path, true)?,
+    );
+    source.create_volume(volume, epoch, LIVE_CAPACITY)?;
     source.attach(volume, epoch, attachment)?;
     let access = Access {
         volume,
@@ -289,7 +284,7 @@ fn exercise_move(dir: &Path) -> Result<()> {
         owner_epoch: epoch,
         attachment,
     };
-    let offset = capacity - SECTOR_BYTES as u64;
+    let offset = LIVE_CAPACITY - SECTOR_BYTES as u64;
     let data = [17; SECTOR_BYTES];
     source.write_and_flush(access, 0, &[23; 2 * SECTOR_BYTES])?;
     source.discard(access, 0, SECTOR_BYTES)?;
@@ -303,44 +298,49 @@ fn exercise_move(dir: &Path) -> Result<()> {
     );
     drop((source, target));
 
-    let source = open(&source_path)?;
-    let target = open(&target_path)?;
-    assert!(source.attach(volume, epoch, next_attachment).is_err());
-    assert!(target.attach(volume, successor, next_attachment).is_err());
-    assert!(source.move_volume_to(&alternate, volume, epoch).is_err());
+    let (source, target) = (
+        open_shard(&source_path, false)?,
+        open_shard(&target_path, false)?,
+    );
+    assert!(
+        source.attach(volume, epoch, next_att).is_err()
+            && target.attach(volume, successor, next_att).is_err()
+            && source.move_volume_to(&alternate, volume, epoch).is_err()
+    );
     let mut boundaries = 0;
-    let result = source.move_volume(&target, volume, epoch, || {
-        boundaries += 1;
-        if boundaries == 2 {
-            return Err(conflict("retired"));
-        }
-        Ok(())
-    });
-    assert!(matches!(result, Err(Error::Conflict(message)) if message == "retired"));
+    assert!(
+        matches!(source.move_volume(&target, volume, epoch, || { boundaries += 1; if boundaries == 2 { Err(conflict("retired")) } else { Ok(()) } }), Err(Error::Conflict(m)) if m == "retired")
+    );
     drop((source, target));
 
-    let source = open(&source_path)?;
-    let target = open(&target_path)?;
-    assert!(source.attach(volume, epoch, next_attachment).is_err());
-    assert!(target.attach(volume, successor, next_attachment).is_err());
+    let (source, target) = (
+        open_shard(&source_path, false)?,
+        open_shard(&target_path, false)?,
+    );
+    assert!(
+        source.attach(volume, epoch, next_att).is_err()
+            && target.attach(volume, successor, next_att).is_err()
+    );
     assert_eq!(source.move_volume_to(&target, volume, epoch)?, successor);
     assert!(target.attach(volume, successor, attachment).is_err());
-    target.attach(volume, successor, next_attachment)?;
+    target.attach(volume, successor, next_att)?;
     assert_eq!(source.move_volume_to(&target, volume, epoch)?, successor);
     let access = Access {
         owner_epoch: successor,
-        attachment: next_attachment,
+        attachment: next_att,
         ..access
     };
     drop(target);
-    let target = open(&target_path)?;
+    let target = open_shard(&target_path, false)?;
     let mut read = [0; SECTOR_BYTES];
-    target.read(access, offset, &mut read)?;
-    assert_eq!(read, data);
-    target.read(access, 0, &mut read)?;
-    assert_eq!(read, [0; SECTOR_BYTES]);
-    target.read(access, SECTOR_BYTES as u64, &mut read)?;
-    assert_eq!(read, [23; SECTOR_BYTES]);
+    for (off, exp) in [
+        (offset, data),
+        (0, [0; SECTOR_BYTES]),
+        (SECTOR_BYTES as u64, [23; SECTOR_BYTES]),
+    ] {
+        target.read(access, off, &mut read)?;
+        assert_eq!(read, exp);
+    }
     Ok(())
 }
 
@@ -350,14 +350,9 @@ fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
         MAX_RELOCATION_SECTORS, RelocationAction, RelocationChange, RelocationImport,
         RelocationRequest, RelocationState,
     };
-    use std::time::Instant;
-
-    // 1. Drain waits for an admitted move and releases its snapshot on quiesce.
     let dir = tempfile::tempdir()?;
-    let source_path = dir.path().join("source.img");
-    let target_path = dir.path().join("target.img");
-    let limits = Limits::default();
-    let access = LIVE_ACCESS;
+    let (source_path, target_path) = (dir.path().join("source.img"), dir.path().join("target.img"));
+    let (limits, access) = (Limits::default(), LIVE_ACCESS);
     {
         let pool = crate::Pool::create_image(&source_path, LIVE_CAPACITY, limits.clone())?;
         let owner = pool.block_owner(access.shard);
@@ -378,12 +373,12 @@ fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
     let admin = RelocationAdmin::new(source.clone(), target.clone())?;
 
     std::thread::scope(|threads| -> Result<()> {
-        let target_writer = target.store.begin_write()?;
+        let tw = target.store.begin_write()?;
         let copy = threads.spawn(|| admin.relocate(request, RelocationAction::Prepare));
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while (source_store.activity().read_views == 0
             || target.store.activity().write_waiters == 0)
-            && Instant::now() < deadline
+            && std::time::Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -391,28 +386,25 @@ fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
             source_store.activity().read_views > 0 && target.store.activity().write_waiters > 0;
         admin.begin_drain();
         let busy = admin.try_quiesce();
-        drop(target_writer);
-        assert!(blocked);
-        assert!(!busy?);
-        assert_eq!(copy.join().unwrap()?, RelocationState::Prepared);
+        drop(tw);
+        assert!(blocked && !busy? && copy.join().unwrap()? == RelocationState::Prepared);
         Ok(())
     })?;
-
-    assert!(source_store.activity().read_views > 0);
-    assert!(admin.try_quiesce()?);
-    assert_eq!(source_store.activity().read_views, 0);
-    assert!(matches!(
-        admin.relocate(request, RelocationAction::Prepare),
-        Err(Error::ResourceExhausted(message)) if message == "Block relocation is draining"
-    ));
+    assert!(
+        source_store.activity().read_views > 0
+            && admin.try_quiesce()?
+            && source_store.activity().read_views == 0
+    );
+    assert!(
+        matches!(admin.relocate(request, RelocationAction::Prepare), Err(Error::ResourceExhausted(m)) if m == "Block relocation is draining")
+    );
     drop((admin, source, source_store));
     source_rt.close_admission()?;
     Arc::try_unwrap(source_rt)
         .ok()
-        .expect("sole source runtime")
+        .unwrap()
         .drain(Duration::from_secs(2))?;
 
-    // 2. Import batch negotiates max_write_operations and max_transfer_bytes limits.
     for (transfer_sectors, expected) in [(64, 36), (32, 32)] {
         let store = Arc::new(Store::new(
             Group::create_image(
@@ -446,12 +438,11 @@ fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
         limited.check_import(import, ticket.revision, 1)?;
     }
 
-    // 3. Relocation refits a rejected window under a tight append byte budget.
     let refit_dir = tempfile::tempdir()?;
     let (source, _) = live_owners(refit_dir.path(), true)?;
-    let tight_target = NativeBlockShard::new(
+    let tight = NativeBlockShard::new(
         Arc::new(Store::new(
-            Group::create_image(refit_dir.path().join("small-append-budget"), LIVE_CAPACITY)?,
+            Group::create_image(refit_dir.path().join("small-append"), LIVE_CAPACITY)?,
             Limits {
                 max_write_bytes: MAX_RELOCATION_SECTORS * (SECTOR_BYTES + SECTOR_KEY_BYTES) + 2048,
                 ..Limits::default()
@@ -467,20 +458,20 @@ fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
     )?;
     let input = vec![42; MAX_RELOCATION_SECTORS * SECTOR_BYTES];
     source.write_and_flush(LIVE_ACCESS, 0, &input)?;
-    let before = tight_target.store.telemetry().commit.device_commit.count;
-    let copied = source.prepare_cow_relocation(&tight_target, LIVE_ACCESS)?;
+    let before = tight.store.telemetry().commit.device_commit.count;
+    let copied = source.prepare_cow_relocation(&tight, LIVE_ACCESS)?;
     assert_eq!(
-        tight_target.store.telemetry().commit.device_commit.count - before,
+        tight.store.telemetry().commit.device_commit.count - before,
         3
     );
     copied.finish()?;
-    tight_target.attach(
+    tight.attach(
         NEXT_ACCESS.volume,
         NEXT_ACCESS.owner_epoch,
         NEXT_ACCESS.attachment,
     )?;
     let mut actual = vec![0; input.len()];
-    tight_target.read(NEXT_ACCESS, 0, &mut actual)?;
+    tight.read(NEXT_ACCESS, 0, &mut actual)?;
     assert_eq!(actual, input);
     Ok(())
 }
@@ -504,10 +495,9 @@ fn import_full_window(
 fn target_import_window_replays_or_retries_atomically_after_sigkill() -> Result<()> {
     use contracts::block::{MAX_RELOCATION_SECTORS, RelocationImport};
     use std::os::unix::process::ExitStatusExt;
-
     for cut in ["before-publication", "after-publication"] {
         let dir = tempfile::tempdir()?;
-        let process = std::process::Command::new(std::env::current_exe()?)
+        let status = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "block::migration::tests::target_import_window_crash_child",
@@ -516,7 +506,7 @@ fn target_import_window_replays_or_retries_atomically_after_sigkill() -> Result<
             .env("GAMJA_BLOCK_IMPORT_FIXTURE", dir.path())
             .env("GAMJA_BLOCK_IMPORT_CUT", cut)
             .status()?;
-        assert_eq!(process.signal(), Some(9), "target did not reach {cut}");
+        assert_eq!(status.signal(), Some(9));
         let (source, target) = live_owners(dir.path(), false)?;
         let import = RelocationImport {
             volume: LIVE_ACCESS.volume,
@@ -525,16 +515,16 @@ fn target_import_window_replays_or_retries_atomically_after_sigkill() -> Result<
             bytes: LIVE_CAPACITY,
             attachment: LIVE_ACCESS.attachment,
         };
-        let already_durable = cut == "after-publication";
-        target.check_import(import, 1, u64::from(already_durable))?;
-        if !already_durable {
+        let durable = cut == "after-publication";
+        target.check_import(import, 1, u64::from(durable))?;
+        if !durable {
             assert!(target.import_rows(import, 1, None)?.is_empty());
         }
         let before = target.store.telemetry().commit.device_commit.count;
         import_full_window(&target, import, 1, &[0x82; SECTOR_BYTES])?;
         assert_eq!(
             target.store.telemetry().commit.device_commit.count - before,
-            u64::from(!already_durable)
+            u64::from(!durable)
         );
         assert!(matches!(
             import_full_window(&target, import, 1, &[0x91; SECTOR_BYTES]),
@@ -542,9 +532,11 @@ fn target_import_window_replays_or_retries_atomically_after_sigkill() -> Result<
         ));
         let rows = target.import_rows(import, 1, None)?;
         assert_eq!(rows.len(), MAX_RELOCATION_SECTORS - 1);
-        assert!(rows.iter().all(|row| {
-            row.index != 3 && row.digest == *blake3::hash(&[0x82; SECTOR_BYTES]).as_bytes()
-        }));
+        assert!(
+            rows.iter().all(
+                |r| r.index != 3 && r.digest == *blake3::hash(&[0x82; SECTOR_BYTES]).as_bytes()
+            )
+        );
     }
     Ok(())
 }
@@ -554,7 +546,6 @@ fn target_import_window_replays_or_retries_atomically_after_sigkill() -> Result<
 fn target_import_window_crash_child() -> Result<()> {
     use contracts::block::{MAX_RELOCATION_SECTORS, RelocationImport};
     use volume::device::{FaultAction, FaultInjection};
-
     let Some(dir) = std::env::var_os("GAMJA_BLOCK_IMPORT_FIXTURE") else {
         return Ok(());
     };
@@ -568,9 +559,8 @@ fn target_import_window_crash_child() -> Result<()> {
     };
     let ticket = target.begin_import(import, false)?;
     assert_eq!(ticket.batch_sectors, MAX_RELOCATION_SECTORS);
-    let before_publication =
-        std::env::var("GAMJA_BLOCK_IMPORT_CUT").as_deref() == Ok("before-publication");
-    if before_publication {
+    let before_pub = std::env::var("GAMJA_BLOCK_IMPORT_CUT").as_deref() == Ok("before-publication");
+    if before_pub {
         let mut tx = target.store.begin_write()?;
         tx.inject_fault(Some(FaultInjection {
             event: 1,
@@ -578,10 +568,9 @@ fn target_import_window_crash_child() -> Result<()> {
         }))?;
         tx.abort()?;
     }
-    let result = import_full_window(&target, import, ticket.revision, &[0x82; SECTOR_BYTES]);
-    assert_eq!(result.is_err(), before_publication);
-    std::process::Command::new("kill")
-        .args(["-KILL", &std::process::id().to_string()])
-        .status()?;
-    panic!("target fixture survived SIGKILL");
+    assert_eq!(
+        import_full_window(&target, import, ticket.revision, &[0x82; SECTOR_BYTES]).is_err(),
+        before_pub
+    );
+    kill_self()
 }

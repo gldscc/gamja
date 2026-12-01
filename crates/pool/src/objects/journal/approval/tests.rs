@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::create_image;
 use std::{sync::mpsc, thread, time::Duration};
 use volume::{
     Limits,
@@ -18,17 +19,49 @@ fn put(
 ) -> Result<(Footprint, Mutation)> {
     let request = Request::new(pool, BUCKET, key.into(), condition, vec![byte])?;
     let footprint = request.footprint();
-    let body = Bytes::from(vec![byte; 64 * 1024]);
-    Ok((footprint, request.prepare(pool, &body)?))
+    Ok((
+        footprint,
+        request.prepare(pool, &Bytes::from(vec![byte; 64 * 1024]))?,
+    ))
+}
+
+fn approve_s3(
+    pool: &Pool,
+    view: &View,
+    work: Work<'_, Mutation>,
+    epoch: &mut dyn FnMut() -> Result<u64>,
+) -> BatchOutcomes<ObjectInfo> {
+    let Work::Mutations(items, publication) = work else {
+        unreachable!()
+    };
+    assert_eq!(items.len(), 1);
+    let (receipt, mutation) = items.into_iter().next().unwrap();
+    let outcome = mutation
+        .prepare_batch(pool, view, &publication, 0, epoch)
+        .and_then(|(mut stage, mut ctx)| {
+            let (ep, encoded, descriptor, iter) = stage.batch_parts();
+            let frames: Vec<&[u8]> = iter.collect();
+            let mut records = [BatchRecord {
+                batch_index: 0,
+                epoch: ep,
+                encoded,
+                descriptor,
+                frames: &frames,
+            }];
+            publication.commit_batch(&mut records, |_, payload, record| {
+                ctx.project(view, payload, record)
+            })?;
+            ctx.take_object()
+        });
+    BatchOutcomes::single((receipt, outcome))
 }
 
 #[test]
 fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let image = dir.path().join("pool");
-    let a = dir.path().join("a");
-    let b = dir.path().join("b");
-    let pool = Pool::create_image(&image, 128 << 20, Limits::default())?;
+    let image = create_image(dir.path(), "pool", 128 << 20, Limits::default())?;
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    let pool = Pool::open(std::slice::from_ref(&image), Limits::default())?;
     let view = View::new(pool.store.clone())?;
     let journal = ApprovalJournal::recover(
         [
@@ -38,70 +71,39 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
         |_, _, _| unreachable!("new journal"),
     )?;
     let executor = Executor::<Footprint, Mutation, 4>::new(journal)?;
-    let (footprint, first) = put(&pool, "exact", ObjectCondition::Missing, 31)?;
-    let original = executor.register(footprint)?;
+
+    let (fp, first) = put(&pool, "exact", ObjectCondition::Missing, 31)?;
+    let original = executor.register(fp)?;
     executor.prepared(original, first)?;
-    let (footprint, stale) = put(&pool, "exact", ObjectCondition::Missing, 32)?;
-    let conflict = executor.register(footprint)?;
+    let (fp, stale) = put(&pool, "exact", ObjectCondition::Missing, 32)?;
+    let conflict = executor.register(fp)?;
     executor.prepared(conflict, stale)?;
+
     let writer = pool.store.begin_write()?;
-    let approve_s3 = |pool: &Pool,
-                      view: &View,
-                      work: Work<'_, Mutation>,
-                      epoch: &mut dyn FnMut() -> Result<u64>|
-     -> BatchOutcomes<ObjectInfo> {
-        let Work::Mutations(items, publication) = work else {
-            unreachable!()
-        };
-        assert_eq!(items.len(), 1);
-        let (receipt, mutation) = items.into_iter().next().unwrap();
-        let outcome = match mutation.prepare_batch(pool, view, &publication, 0, epoch) {
-            Ok((mut stage, mut ctx)) => {
-                let (epoch, encoded, descriptor, iter) = stage.batch_parts();
-                let frames: Vec<&[u8]> = iter.collect();
-                let mut records = [BatchRecord {
-                    batch_index: 0,
-                    epoch,
-                    encoded,
-                    descriptor,
-                    frames: &frames,
-                }];
-                match publication.commit_batch(&mut records, |_, payload, record| {
-                    ctx.project(view, payload, record)
-                }) {
-                    Ok(_) => ctx.take_object(),
-                    Err(err) => Err(err),
-                }
-            }
-            Err(err) => Err(err),
-        };
-        BatchOutcomes::single((receipt, outcome))
-    };
     thread::scope(|scope| -> Result<()> {
-        let (checking, staged) = mpsc::channel();
-        let (resume, released) = mpsc::channel();
-        let executor = &executor;
-        let pool = &pool;
-        let view = &view;
-        let blocked = scope.spawn(move || {
-            executor.dispatch_batch(Duration::ZERO, |work| {
-                let mut epoch = || {
-                    checking.send(()).unwrap();
-                    released.recv_timeout(Duration::from_secs(3)).unwrap();
-                    Ok(8)
-                };
-                let outcomes = approve_s3(pool, view, work, &mut epoch);
-                assert_eq!(outcomes[0].0, original);
-                outcomes
-            })
+        let ((checking, staged), (resume, released)) = (mpsc::channel(), mpsc::channel());
+        let blocked = scope.spawn({
+            let (executor, pool, view) = (&executor, &pool, &view);
+            move || {
+                executor.dispatch_batch(Duration::ZERO, |work| {
+                    let mut epoch = || {
+                        checking.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(3)).unwrap();
+                        Ok(8)
+                    };
+                    let outcomes = approve_s3(pool, view, work, &mut epoch);
+                    assert_eq!(outcomes[0].0, original);
+                    outcomes
+                })
+            }
         });
         staged.recv_timeout(Duration::from_secs(3)).unwrap();
-        let (footprint, second) = put(pool, "exact/other", ObjectCondition::Missing, 33)?;
-        let independent = executor.register(footprint)?;
+        let (fp, second) = put(&pool, "exact/other", ObjectCondition::Missing, 33)?;
+        let independent = executor.register(fp)?;
         executor.prepared(independent, second)?;
         let run = |work: Work<'_, Mutation>| {
             let mut epoch = || Ok(8);
-            approve_s3(pool, view, work, &mut epoch)
+            approve_s3(&pool, &view, work, &mut epoch)
         };
         let (receipt, outcome) = executor
             .dispatch_batch(Duration::ZERO, run)?
@@ -109,18 +111,24 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
             .into_iter()
             .next()
             .unwrap();
-        assert_eq!(receipt, independent);
-        assert_eq!(outcome?.key, "exact/other");
+        assert_eq!(
+            (receipt, outcome?.key.as_str()),
+            (independent, "exact/other")
+        );
         assert!(executor.dispatch_batch(Duration::ZERO, run)?.is_none());
         resume.send(()).unwrap();
-        let (_, outcome) = blocked
-            .join()
-            .unwrap()?
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        assert_eq!(outcome?.application_metadata, [31]);
+        assert_eq!(
+            blocked
+                .join()
+                .unwrap()?
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .1?
+                .application_metadata,
+            [31]
+        );
         let (receipt, outcome) = executor
             .dispatch_batch(Duration::ZERO, run)?
             .unwrap()
@@ -134,15 +142,10 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
     writer.abort()?;
 
     let mut body = Vec::new();
-    let original = view.copy(&pool, BUCKET, "exact", &mut body)?;
+    let orig = view.copy(&pool, BUCKET, "exact", &mut body)?;
     assert_eq!(body, vec![31; 64 * 1024]);
-    let (footprint, replace) = put(
-        &pool,
-        "exact",
-        ObjectCondition::Version(original.version),
-        34,
-    )?;
-    let receipt = executor.register(footprint)?;
+    let (fp, replace) = put(&pool, "exact", ObjectCondition::Version(orig.version), 34)?;
+    let receipt = executor.register(fp)?;
     executor.prepared(receipt, replace)?;
     let (_, outcome) = executor
         .dispatch_batch(Duration::ZERO, |work| {
@@ -154,16 +157,20 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
         .next()
         .unwrap();
     let updated = outcome?;
-    assert_ne!(original.version, updated.version);
+    assert_ne!(orig.version, updated.version);
     assert_eq!(updated.generation, 2);
 
-    let cut = executor.checkpoint_prepared(
-        2,
-        |_| Ok(()),
-        |_, tx, payload, record, decision| checkpoint(tx, &pool, payload, record, decision),
-        |cut| view.retire(cut),
-    )?;
-    assert_eq!(cut.count(), 2);
+    assert_eq!(
+        executor
+            .checkpoint_prepared(
+                2,
+                |_| Ok(()),
+                |_, tx, p, r, d| checkpoint(tx, &pool, p, r, d),
+                |cut| view.retire(cut)
+            )?
+            .count(),
+        2
+    );
     drop((executor, view, pool));
 
     let pool = Pool::open(&[image], Limits::default())?;
@@ -173,27 +180,36 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
             Shard::open(&a, pool.store.clone(), 2)?,
             Shard::open(&b, pool.store.clone(), 3)?,
         ],
-        |payload, record, decision| view.project(payload, record, decision),
+        |p, r, d| view.project(p, r, d),
     )?;
     let executor = Executor::<Footprint, Mutation, 4>::new(journal)?;
     assert_eq!(view.head(&pool, BUCKET, "exact")?.version, updated.version);
-    let mut body = Vec::new();
-    assert_eq!(
-        view.copy(&pool, BUCKET, "exact/other", &mut body)?
-            .application_metadata,
-        [33]
-    );
-    assert_eq!(body, vec![33; 64 * 1024]);
-
-    let cut = executor.checkpoint_prepared(
-        1,
-        |_| Ok(()),
-        |_, tx, payload, record, decision| checkpoint(tx, &pool, payload, record, decision),
-        |cut| view.retire(cut),
-    )?;
-    assert_eq!(cut.count(), 1);
     body.clear();
-    assert_eq!(view.copy(&pool, BUCKET, "exact", &mut body)?, updated);
-    assert_eq!(body, vec![34; 64 * 1024]);
+    assert_eq!(
+        (
+            view.copy(&pool, BUCKET, "exact/other", &mut body)?
+                .application_metadata
+                .as_slice(),
+            body.as_slice()
+        ),
+        ([33].as_slice(), vec![33; 64 * 1024].as_slice())
+    );
+
+    assert_eq!(
+        executor
+            .checkpoint_prepared(
+                1,
+                |_| Ok(()),
+                |_, tx, p, r, d| checkpoint(tx, &pool, p, r, d),
+                |cut| view.retire(cut)
+            )?
+            .count(),
+        1
+    );
+    body.clear();
+    assert_eq!(
+        (view.copy(&pool, BUCKET, "exact", &mut body)?, body),
+        (updated, vec![34; 64 * 1024])
+    );
     Ok(())
 }

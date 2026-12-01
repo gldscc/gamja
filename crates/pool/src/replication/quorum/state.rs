@@ -344,6 +344,7 @@ mod tests {
     use crate::replication::{
         CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
     };
+    use crate::test_support::{create_image, grp_id, rep_id};
     use model::Error;
     use std::thread;
     use volume::{Limits, Store, device::Group};
@@ -351,10 +352,8 @@ mod tests {
     #[test]
     fn quorum_lifecycle_lock_poison_fences_fail_closed() -> model::Result<()> {
         let dir = tempfile::tempdir()?;
-        let store = Arc::new(Store::new(
-            Group::create_image(dir.path().join("quorum-poison.img"), 64 << 20)?,
-            Limits::default(),
-        )?);
+        let img = create_image(dir.path(), "quorum-poison.img", 64 << 20, Limits::default())?;
+        let store = Arc::new(Store::new(Group::open(&[img])?, Limits::default())?);
         let state = Arc::new(ReplState::new(store.clone()));
         let catchup = Arc::new(CatchupLog::open(
             dir.path().join("catchup"),
@@ -362,31 +361,27 @@ mod tests {
             DEFAULT_MAX_CATCHUP_BYTES,
         )?);
         let coord = QuorumCoordinator::new(
-            QuorumConfig::new(
-                ReplicaGroupId([1; 16]),
-                ReplicaId([2; 16]),
-                AuthorityTerm(1),
-            ),
+            QuorumConfig::new(grp_id(1), rep_id(2), AuthorityTerm(1)),
             vec![],
             state,
             catchup,
             0,
             AuthorityTerm::ZERO,
         )?;
-
         let shared = coord.shared_for_test().clone();
-        let handle = thread::spawn(move || {
-            let _guard = shared.lifecycle.lock().unwrap();
-            panic!("simulated panic while holding quorum lifecycle lock");
-        });
-        assert!(handle.join().is_err());
-
+        assert!(
+            thread::spawn(move || {
+                let _guard = shared.lifecycle.lock().unwrap();
+                panic!("poison");
+            })
+            .join()
+            .is_err()
+        );
         assert!(matches!(
             coord.begin_batch_guard(),
             Err(Error::OutcomeUnknown(_))
         ));
-        assert!(coord.is_stepped_down());
-        assert!(coord.shared_for_test().fenced.load(Ordering::Acquire));
+        assert!(coord.is_stepped_down() && coord.shared_for_test().fenced.load(Ordering::Acquire));
         assert!(matches!(coord.begin_batch(), Err(Error::Conflict(_))));
         Ok(())
     }

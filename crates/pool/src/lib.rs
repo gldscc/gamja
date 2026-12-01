@@ -20,6 +20,8 @@ pub mod scrub;
 pub mod shield;
 pub mod telemetry_ring;
 pub mod telemetry_rollup;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod throttle;
 pub use backup::{
     BackupManifest, BackupObjectInput, BackupVerifyReport, IncrementalBackupEngine, PitrTarget,

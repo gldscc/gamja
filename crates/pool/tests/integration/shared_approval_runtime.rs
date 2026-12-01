@@ -1,3 +1,4 @@
+use crate::support::{CountingSink, Workers, create_image, read_object};
 use bytes::Bytes;
 use contracts::{
     admission::Credits,
@@ -5,7 +6,6 @@ use contracts::{
         Access, Attachment, BlockAdmin, BlockImport, BlockOwner, RelocationAction,
         RelocationRequest, RelocationState, SECTOR_BYTES, VolumeId,
     },
-    frames::{FrameCredit, FrameSink},
     puts::PutPreparation,
     routing::{OwnerEpoch, ShardId},
 };
@@ -16,12 +16,11 @@ use filesystem::{
 use model::{ChunkId, DatasetId, Error, ObjectCondition, PublicationRequest, Result, io::Class};
 use pool::{
     OfflinePool, Pool, SYSTEM_DATASET,
-    approval::{Owner, Runtime},
+    approval::Owner,
     block::{ColdConfig, RelocationAdmin},
 };
 use std::{
     io::Cursor,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,82 +30,12 @@ use std::{
 };
 use volume::Limits;
 
-struct Workers {
-    runtime: Arc<Runtime>,
-    handles: Vec<thread::JoinHandle<Result<()>>>,
-}
-
-impl Workers {
-    fn start(runtime: &Arc<Runtime>, dispatchers: usize, checkpoint: bool) -> Self {
-        let mut handles = Vec::with_capacity(dispatchers + usize::from(checkpoint));
-        for _ in 0..dispatchers {
-            let rt = runtime.clone();
-            handles.push(thread::spawn(move || -> Result<()> {
-                while !rt.is_closed_and_idle()? {
-                    rt.dispatch_batch(Duration::from_millis(10))?;
-                }
-                Ok(())
-            }));
-        }
-        if checkpoint {
-            let rt = runtime.clone();
-            handles.push(thread::spawn(move || -> Result<()> {
-                let batch = rt.checkpoint_batch_limit();
-                while !rt.is_closed_and_idle()? {
-                    if !rt.pending_status()?.is_empty() {
-                        match rt.checkpoint(batch) {
-                            Ok(_) | Err(Error::ResourceExhausted(_)) => {}
-                            Err(error) => return Err(error),
-                        }
-                    } else {
-                        rt.wait_checkpoint(Duration::from_millis(20));
-                    }
-                }
-                Ok(())
-            }));
-        }
-        Self {
-            runtime: runtime.clone(),
-            handles,
-        }
-    }
-
-    fn shutdown(self) -> Result<()> {
-        self.runtime.close_admission()?;
-        for handle in self.handles {
-            handle.join().expect("approval worker panicked")?;
-        }
-        Ok(())
-    }
-}
-
-struct CollectingSink(Vec<u8>);
-impl FrameSink for CollectingSink {
-    fn frame_bytes(&self) -> usize {
-        65536
-    }
-    fn reserve_credit(&mut self) -> Result<FrameCredit> {
-        Ok(Box::new(()))
-    }
-    fn push(&mut self, _: FrameCredit, frame: Bytes) -> Result<()> {
-        self.0.extend_from_slice(&frame);
-        Ok(())
-    }
-}
-
-fn create_image(dir: &Path, name: &str, bytes: u64, limits: Limits) -> Result<std::path::PathBuf> {
-    let path = dir.join(name);
-    drop(Pool::create_image(&path, bytes, limits)?);
-    Ok(path)
-}
-
 #[test]
 fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Result<()> {
     const FILES: DatasetId = DatasetId(10);
     const BUCKET: DatasetId = DatasetId(20);
     let dir = tempfile::tempdir()?;
 
-    // 1. Mixed batch checkpoint splits cleanly under tight write-op limit and wakes Condvar at SLOTS/2.
     {
         let limits = Limits {
             max_write_operations: 72,
@@ -115,7 +44,6 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         let image = create_image(dir.path(), "split.img", 32 << 20, limits.clone())?;
         let runtime = Owner::open_for_serving(&[image], None, limits)?.into_runtime();
         let workers = Workers::start(&runtime, 2, false);
-
         let shard = ShardId(1);
         let access = Access {
             volume: VolumeId([21; 16]),
@@ -145,12 +73,14 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             .map_err(|e| Error::Backend(Box::new(e)))?;
         let objects = runtime.user_objects();
 
-        let block_data = vec![0xA5; 40 * SECTOR_BYTES];
+        let (block_data, s3_data, file_data) = (
+            vec![0xA5; 40 * SECTOR_BYTES],
+            vec![0x5A; 16 * 1024],
+            vec![0x3C; BLOCK_BYTES],
+        );
         block.write(access, 0, &block_data)?;
-        let s3_data = vec![0x5A; 16 * 1024];
         let obj =
             objects.put_object_bytes(BUCKET, "k1", &s3_data, ObjectCondition::Missing, b"m")?;
-        let file_data = vec![0x3C; BLOCK_BYTES];
         files
             .write(inode, 0, &file_data)
             .map_err(|e| Error::Backend(Box::new(e)))?;
@@ -168,19 +98,20 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
 
         let mut block_out = vec![0; block_data.len()];
         block.read(access, 0, &mut block_out)?;
-        assert_eq!(block_out, block_data);
-        let mut s3_out = Vec::new();
-        objects.get_range(&obj, 0, obj.size, &mut s3_out)?;
-        assert_eq!(s3_out, s3_data);
+        assert_eq!(
+            (block_out, read_object(objects.as_ref(), &obj)),
+            (block_data, s3_data)
+        );
 
         let woke = Arc::new(AtomicBool::new(false));
-        let woke_clone = woke.clone();
-        let rt_waiter = runtime.clone();
-        let waiter = thread::spawn(move || {
-            woke_clone.store(
-                rt_waiter.wait_checkpoint(Duration::from_secs(5)),
-                Ordering::Release,
-            );
+        let waiter = thread::spawn({
+            let (w, rt) = (woke.clone(), runtime.clone());
+            move || {
+                w.store(
+                    rt.wait_checkpoint(Duration::from_secs(5)),
+                    Ordering::Release,
+                )
+            }
         });
         thread::sleep(Duration::from_millis(20));
         let started = Instant::now();
@@ -194,8 +125,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             )?;
         }
         waiter.join().expect("waiter panicked");
-        assert!(woke.load(Ordering::Acquire));
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(woke.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(3));
 
         drop((files, objects, block));
         workers.shutdown()?;
@@ -205,23 +135,23 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             .drain(Duration::from_secs(5))?;
     }
 
-    // 2. Runtime user_objects: projected reads, merge-join listing, clone/rename/CAS delete,
-    //    >1MiB streaming, threshold=0, put_object_once, and concurrent checkpoint contention.
     let limits = Limits::default();
     let image = create_image(dir.path(), "s3.img", 32 << 20, limits.clone())?;
     let paths = [image];
     {
-        let pool = Pool::open(&paths, limits.clone())?;
-        let cow = pool.user_objects();
-        cow.put_object_bytes(BUCKET, "a", b"cow-a", ObjectCondition::Missing, b"ca")?;
-        cow.put_object_bytes(BUCKET, "c", b"cow-c", ObjectCondition::Missing, b"cc")?;
-        cow.put_object_bytes(BUCKET, "e", b"cow-e", ObjectCondition::Missing, b"ce")?;
+        let cow = Pool::open(&paths, limits.clone())?.user_objects();
+        for (k, v, m) in [
+            ("a", b"cow-a", b"ca"),
+            ("c", b"cow-c", b"cc"),
+            ("e", b"cow-e", b"ce"),
+        ] {
+            cow.put_object_bytes(BUCKET, k, v, ObjectCondition::Missing, m)?;
+        }
     }
 
     let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, false);
     let objects = runtime.user_objects();
-
     assert!(matches!(
         objects.head_object(SYSTEM_DATASET, "x"),
         Err(Error::InvalidArgument(_))
@@ -231,7 +161,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         .prepare_put(BUCKET, "b", 12)?
         .expect("buffered put")
     else {
-        panic!("expected Buffered put preparation");
+        panic!()
     };
     let obj_b = plan.publish(b"pending-b-01".to_vec(), ObjectCondition::Missing, b"mb1")?;
     let obj_c1 = objects.put_object_bytes(BUCKET, "c", b"v2-c", ObjectCondition::Any, b"mc2")?;
@@ -258,14 +188,14 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     assert_eq!(slice, b"b-01");
     let reply_a = objects.open_read(BUCKET, "a").unwrap()?;
     assert!(reply_a.body.supports_frames());
-    let mut frames = CollectingSink(Vec::new());
+    let mut frames = CountingSink::default();
     reply_a.body.frames(0, 5, &mut frames)?;
-    assert_eq!(frames.0, b"cow-a");
-    assert!(objects.verified_frames(&obj_b).is_none());
     assert!(
-        objects
-            .verified_frames(&objects.head_object(BUCKET, "a")?)
-            .is_some()
+        frames.data == b"cow-a"
+            && objects.verified_frames(&obj_b).is_none()
+            && objects
+                .verified_frames(&objects.head_object(BUCKET, "a")?)
+                .is_some()
     );
 
     let mut out = Vec::new();
@@ -279,6 +209,8 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     assert!(out.is_empty());
 
     let p1 = objects.list_objects(BUCKET, "", None, 2)?;
+    let p2 = objects.list_objects(BUCKET, "", p1.next_cursor.as_deref(), 2)?;
+    let p3 = objects.list_objects(BUCKET, "", p2.next_cursor.as_deref(), 4)?;
     assert_eq!(
         p1.objects
             .iter()
@@ -286,24 +218,26 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             .collect::<Vec<_>>(),
         ["a", "b"]
     );
-    let p2 = objects.list_objects(BUCKET, "", p1.next_cursor.as_deref(), 2)?;
     assert_eq!(
-        p2.objects
-            .iter()
-            .map(|o| o.key.as_str())
-            .collect::<Vec<_>>(),
-        ["c", "d"]
+        (
+            p2.objects
+                .iter()
+                .map(|o| o.key.as_str())
+                .collect::<Vec<_>>(),
+            p2.objects[0].version
+        ),
+        (vec!["c", "d"], obj_c2.version)
     );
-    assert_eq!(p2.objects[0].version, obj_c2.version);
-    let p3 = objects.list_objects(BUCKET, "", p2.next_cursor.as_deref(), 4)?;
     assert_eq!(
-        p3.objects
-            .iter()
-            .map(|o| o.key.as_str())
-            .collect::<Vec<_>>(),
-        ["e", "f"]
+        (
+            p3.objects
+                .iter()
+                .map(|o| o.key.as_str())
+                .collect::<Vec<_>>(),
+            p3.next_cursor
+        ),
+        (vec!["e", "f"], None)
     );
-    assert_eq!(p3.next_cursor, None);
 
     let cloner = objects.cloning().expect("cloning supported");
     let cloned = cloner.clone_object(
@@ -313,9 +247,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         ObjectCondition::Any,
         b"cloned",
     )?;
-    out.clear();
-    objects.get_range(&cloned, 0, cloned.size, &mut out)?;
-    assert_eq!(out, b"pending-b-01");
+    assert_eq!(read_object(objects.as_ref(), &cloned), b"pending-b-01");
 
     let pending_c =
         objects.put_object_bytes(BUCKET, "c", b"before-rename", ObjectCondition::Any, &[])?;
@@ -347,9 +279,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         ObjectCondition::Version(small_prev.version),
         b"bigmeta",
     )?;
-    out.clear();
-    objects.get_range(&big, 0, big.size, &mut out)?;
-    assert_eq!(out, big_body);
+    assert_eq!(read_object(objects.as_ref(), &big), big_body);
 
     let streaming_only = runtime.user_objects_with_threshold(0)?;
     let s0 = streaming_only.put_object_bytes(
@@ -386,33 +316,33 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         .expect("sole runtime")
         .drain(Duration::from_secs(5))?;
 
-    // 3. Concurrent PUTs, deletes, direct admit_put, and background checkpoint contention settle cleanly.
     let cont_img = create_image(dir.path(), "contention.img", 32 << 20, limits.clone())?;
     let runtime = Owner::open_for_serving(&[cont_img], None, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, true);
     let objects = runtime.user_objects();
     let credits = Credits::new(4, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
     thread::scope(|scope| -> Result<()> {
-        let mut tasks = Vec::new();
-        for t in 0..2usize {
-            let objects = objects.clone();
-            tasks.push(scope.spawn(move || -> Result<()> {
-                for i in 0..16usize {
-                    let key = format!("t{t}/k{i}");
-                    objects.put_object_bytes(
-                        BUCKET,
-                        &key,
-                        b"payload",
-                        ObjectCondition::Any,
-                        &[],
-                    )?;
-                    if i % 3 == 0 {
-                        objects.delete_object(BUCKET, &key, ObjectCondition::Any)?;
+        let tasks: Vec<_> = (0..2usize)
+            .map(|t| {
+                let objects = objects.clone();
+                scope.spawn(move || -> Result<()> {
+                    for i in 0..16usize {
+                        let key = format!("t{t}/k{i}");
+                        objects.put_object_bytes(
+                            BUCKET,
+                            &key,
+                            b"payload",
+                            ObjectCondition::Any,
+                            &[],
+                        )?;
+                        if i % 3 == 0 {
+                            objects.delete_object(BUCKET, &key, ObjectCondition::Any)?;
+                        }
                     }
-                }
-                Ok(())
-            }));
-        }
+                    Ok(())
+                })
+            })
+            .collect();
         let direct = runtime
             .admit_put(
                 BUCKET,
@@ -422,14 +352,17 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
                 credits.acquire(Class::S3, 1, 4)?,
             )?
             .submit(&Bytes::from_static(b"abcd"), || Ok(1))?;
-        for task in tasks {
-            task.join().expect("contention task panicked")?;
+        for t in tasks {
+            t.join().expect("contention task panicked")?;
         }
         runtime.settle_pending(|| Ok(!runtime.pending_status()?.is_empty()))?;
-        let head = objects.head_object(BUCKET, "direct-key")?;
-        let mut out = Vec::new();
-        objects.get_range(&head, 0, head.size, &mut out)?;
-        assert_eq!(out, b"abcd");
+        assert_eq!(
+            read_object(
+                objects.as_ref(),
+                &objects.head_object(BUCKET, "direct-key")?
+            ),
+            b"abcd"
+        );
         drop(direct);
         Ok(())
     })?;
@@ -449,8 +382,6 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
 
-    // 1. Filesystem via Runtime: Weak bridge, stale write_checked, projected reads/live_epoch,
-    //    commit, truncate/rename barriers, open-unlinked COW fallback, and uncheckpointed replay.
     {
         let image = create_image(dir.path(), "fs.img", 32 << 20, limits.clone())?;
         let paths = [image];
@@ -477,23 +408,24 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
         let epoch0 = files
             .live_epoch()
             .map_err(|e| Error::Backend(Box::new(e)))?;
-        assert!(matches!(
-            files.write_checked(inode, attrs0.generation + 99, 0, b"stale"),
-            Err(FsError::Stale)
-        ));
-        assert!(runtime.pending_status()?.is_empty());
+        assert!(
+            matches!(
+                files.write_checked(inode, attrs0.generation + 99, 0, b"stale"),
+                Err(FsError::Stale)
+            ) && runtime.pending_status()?.is_empty()
+        );
         assert_eq!(
             files
                 .write_checked(inode, attrs0.generation, 0, b"hello-nfs2-world")
                 .map_err(|e| Error::Backend(Box::new(e)))?,
             16
         );
-        assert_eq!(runtime.pending_status()?.total, 1);
         assert!(
-            files
-                .live_epoch()
-                .map_err(|e| Error::Backend(Box::new(e)))?
-                > epoch0
+            runtime.pending_status()?.total == 1
+                && files
+                    .live_epoch()
+                    .map_err(|e| Error::Backend(Box::new(e)))?
+                    > epoch0
         );
         let mut buf = [0u8; 16];
         files
@@ -581,21 +513,26 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
             .drain(Duration::from_secs(5))?;
     }
 
-    // 2. Block approval: Cold BAR1 sweep, write_and_flush, and live COW relocation across shared runtimes.
-    let src_path = create_image(dir.path(), "src.img", 32 << 20, limits.clone())?;
-    let dst_path = create_image(dir.path(), "dst.img", 32 << 20, limits.clone())?;
+    let (src_path, dst_path) = (
+        create_image(dir.path(), "src.img", 32 << 20, limits.clone())?,
+        create_image(dir.path(), "dst.img", 32 << 20, limits.clone())?,
+    );
     let src_rt = Owner::open_for_serving(&[src_path], None, limits.clone())?.into_runtime();
     let dst_rt = Owner::open_for_serving(&[dst_path], None, limits)?.into_runtime();
-    let src_workers = Workers::start(&src_rt, 2, true);
-    let dst_workers = Workers::start(&dst_rt, 2, true);
+    let (src_workers, dst_workers) = (
+        Workers::start(&src_rt, 2, true),
+        Workers::start(&dst_rt, 2, true),
+    );
 
-    let shard = ShardId(2);
-    let volume = VolumeId([42; 16]);
-    let epoch = OwnerEpoch(1);
-    let attachment = Attachment {
-        generation: 1,
-        writer: [43; 16],
-    };
+    let (shard, volume, epoch, attachment) = (
+        ShardId(2),
+        VolumeId([42; 16]),
+        OwnerEpoch(1),
+        Attachment {
+            generation: 1,
+            writer: [43; 16],
+        },
+    );
     let access = Access {
         volume,
         shard,
@@ -609,9 +546,11 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
             .with_cold_storage(ColdConfig::new(frame_bytes, 0)?)?
             .with_standalone_attachment_recovery(),
     );
-    assert!(src_block.has_background_checkpoint());
-    assert!(src_block.background_checkpoint_interval().is_some());
-    assert!(src_block.supports_attachment_capacity_recovery());
+    assert!(
+        src_block.has_background_checkpoint()
+            && src_block.background_checkpoint_interval().is_some()
+            && src_block.supports_attachment_capacity_recovery()
+    );
     let dst_block = Arc::new(
         dst_rt
             .block_owner(shard)
@@ -623,8 +562,11 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
     src_block.grant(volume, epoch, attachment)?;
     let first_frame = vec![0x22; frame_bytes];
     src_block.write_and_flush(access, 0, &first_frame)?;
-    let sector4 = Bytes::from(vec![0x33; SECTOR_BYTES]);
-    src_block.write_buffered_and_flush(access, (4 * SECTOR_BYTES) as u64, sector4.clone())?;
+    src_block.write_buffered_and_flush(
+        access,
+        (4 * SECTOR_BYTES) as u64,
+        Bytes::from(vec![0x33; SECTOR_BYTES]),
+    )?;
     src_rt.settle_pending(|| Ok(!src_rt.pending_status()?.is_empty()))?;
     for _ in 0..8 {
         src_block.checkpoint_background()?;
@@ -637,8 +579,7 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
 
     let patch_s1 = vec![0x99; SECTOR_BYTES];
     src_block.write(access, SECTOR_BYTES as u64, &patch_s1)?;
-    let target_import: Arc<dyn BlockImport> = dst_block.clone();
-    let admin = RelocationAdmin::new(src_block.clone(), target_import)?;
+    let admin = RelocationAdmin::new(src_block.clone(), dst_block.clone() as Arc<dyn BlockImport>)?;
     let req = RelocationRequest {
         id: [7; 16],
         source: access,
@@ -665,7 +606,7 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
     src_block.write(access, (6 * SECTOR_BYTES) as u64, &patch_s6)?;
     let RelocationState::Published(next_epoch) = admin.relocate(req, RelocationAction::Finish)?
     else {
-        panic!("expected Published state from Finish");
+        panic!()
     };
     assert_eq!(next_epoch, OwnerEpoch(epoch.0 + 1));
     assert!(src_block.write(access, 0, &[1; SECTOR_BYTES]).is_err());
@@ -683,26 +624,23 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
     };
     let mut dst_data = vec![0u8; 7 * SECTOR_BYTES];
     dst_block.read(dst_access, 0, &mut dst_data)?;
-    assert_eq!(&dst_data[0..SECTOR_BYTES], &vec![0x22; SECTOR_BYTES]);
     assert_eq!(
-        &dst_data[SECTOR_BYTES..2 * SECTOR_BYTES],
-        patch_s1.as_slice()
-    );
-    assert_eq!(
-        &dst_data[2 * SECTOR_BYTES..4 * SECTOR_BYTES],
-        &vec![0x22; 2 * SECTOR_BYTES]
-    );
-    assert_eq!(
-        &dst_data[4 * SECTOR_BYTES..5 * SECTOR_BYTES],
-        &vec![0x00; SECTOR_BYTES]
-    );
-    assert_eq!(
-        &dst_data[5 * SECTOR_BYTES..6 * SECTOR_BYTES],
-        patch_s5.as_slice()
-    );
-    assert_eq!(
-        &dst_data[6 * SECTOR_BYTES..7 * SECTOR_BYTES],
-        patch_s6.as_slice()
+        (
+            &dst_data[..SECTOR_BYTES],
+            &dst_data[SECTOR_BYTES..2 * SECTOR_BYTES],
+            &dst_data[2 * SECTOR_BYTES..4 * SECTOR_BYTES],
+            &dst_data[4 * SECTOR_BYTES..5 * SECTOR_BYTES],
+            &dst_data[5 * SECTOR_BYTES..6 * SECTOR_BYTES],
+            &dst_data[6 * SECTOR_BYTES..7 * SECTOR_BYTES]
+        ),
+        (
+            &vec![0x22; SECTOR_BYTES][..],
+            patch_s1.as_slice(),
+            &vec![0x22; 2 * SECTOR_BYTES][..],
+            &vec![0x00; SECTOR_BYTES][..],
+            patch_s5.as_slice(),
+            patch_s6.as_slice()
+        )
     );
 
     let post_move = vec![0xEE; SECTOR_BYTES];
@@ -734,7 +672,6 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     let image = create_image(dir.path(), "owner.img", 320 << 20, limits.clone())?;
     let paths = [image];
 
-    // 1. Implicit approval_directory binds at creation time and rejects device 0 replacement.
     let shared = Owner::open_for_serving(&paths, None, limits.clone())?;
     assert!(matches!(
         shared.validate_device_replacement(0),
@@ -744,8 +681,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
 
     let runtime = shared.runtime().clone();
     let workers = Workers::start(&runtime, 2, false);
-    let objects = shared.user_objects();
-    let files = shared.filesystem(FILES, true)?;
+    let (objects, files) = (shared.user_objects(), shared.filesystem(FILES, true)?);
     let inode = files
         .create_node(
             files.root(),
@@ -782,15 +718,17 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         Err(Error::Conflict(_))
     ));
     pool::gc::sweep_indexed(&drained)?;
-    let member1 = dir.path().join("member1.img");
-    let device_id = drained.join_image(&member1, 32 << 20)?;
+    let device_id = drained.join_image(dir.path().join("member1.img"), 32 << 20)?;
     assert_eq!(device_id, 1);
-    let member1_replaced = dir.path().join("member1-replaced.img");
-    drained.replace_device(device_id, &member1_replaced, Some(32 << 20), |_, _| Ok(()))?;
+    drained.replace_device(
+        device_id,
+        dir.path().join("member1-replaced.img"),
+        Some(32 << 20),
+        |_, _| Ok(()),
+    )?;
     pool::evacuation::remove(&drained, device_id, |_, _| Ok(()))?;
     drop(drained);
 
-    // 2. Uncheckpointed approvals cause raw Pool::open to fail closed; OfflinePool settles cleanly.
     let reopened = Owner::open_for_serving(&paths, None, limits.clone())?;
     let rt2 = reopened.runtime().clone();
     let workers2 = Workers::start(&rt2, 1, false);
@@ -804,7 +742,6 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     assert_eq!(rt2.pending_status()?.total, 1);
     workers2.shutdown()?;
     drop((rt2, reopened));
-
     assert!(matches!(
         Pool::open(&paths, limits.clone()),
         Err(Error::Conflict(_))
@@ -812,46 +749,39 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
 
     {
         let offline = OfflinePool::open(&paths, None, limits.clone())?;
-        let mut out = Vec::new();
-        offline
-            .user_objects()
-            .get_range(&obj, 0, obj.size, &mut out)?;
-        assert_eq!(out, vec![0x66; 32 * 1024]);
         assert_eq!(
-            offline
-                .user_objects()
-                .head_object(BUCKET, "pending-before-offline")?,
-            obj2
+            (
+                read_object(offline.user_objects().as_ref(), &obj),
+                offline
+                    .user_objects()
+                    .head_object(BUCKET, "pending-before-offline")?
+            ),
+            (vec![0x66; 32 * 1024], obj2.clone())
         );
-        out.clear();
-        offline
-            .user_objects()
-            .get_range(&obj2, 0, obj2.size, &mut out)?;
-        assert_eq!(out, b"offline-must-settle-me");
+        assert_eq!(
+            read_object(offline.user_objects().as_ref(), &obj2),
+            b"offline-must-settle-me"
+        );
     }
-    {
-        let maint = OfflinePool::open_for_maintenance(&paths, None, limits.clone())?;
-        assert!(matches!(
-            maint.validate_device_replacement(0),
-            Err(Error::Conflict(_))
-        ));
-    }
+    assert!(matches!(
+        OfflinePool::open_for_maintenance(&paths, None, limits.clone())?
+            .validate_device_replacement(0),
+        Err(Error::Conflict(_))
+    ));
     {
         let phys = OfflinePool::open_for_physical_maintenance(&paths, None, limits.clone())?;
         pool::gc::sweep_indexed(&phys)?;
     }
 
-    // 3. OfflinePool::move_files_to transfers a settled bound Files dataset.
     let target_img = create_image(dir.path(), "target.img", 32 << 20, limits.clone())?;
     {
         let src = OfflinePool::open_for_store_move(&paths, None, limits.clone(), None)?;
         let dst = OfflinePool::open_for_store_move(&[target_img], None, limits.clone(), None)?;
         src.validate_files_move(&dst, FILES)?;
         src.move_files_to(&dst, FILES)?;
-        let moved = dst.filesystem(FILES, false)?;
         let mut data = vec![0u8; BLOCK_BYTES];
         assert_eq!(
-            moved
+            dst.filesystem(FILES, false)?
                 .read(inode, 0, &mut data)
                 .map_err(|e| Error::Backend(Box::new(e)))?,
             BLOCK_BYTES
@@ -859,10 +789,11 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         assert_eq!(data, vec![0x55; BLOCK_BYTES]);
     }
 
-    // 4. Explicit approval_directory allows device 0 replacement and keeps journaled payloads intact.
-    let explicit_approval = dir.path().join("explicit-approval");
-    let explicit_src = dir.path().join("explicit-src.img");
-    let explicit_dst = dir.path().join("explicit-dst.img");
+    let (explicit_approval, explicit_src, explicit_dst) = (
+        dir.path().join("explicit-approval"),
+        dir.path().join("explicit-src.img"),
+        dir.path().join("explicit-dst.img"),
+    );
     drop(Pool::create_image_with_approval(
         &explicit_src,
         32 << 20,
@@ -894,16 +825,14 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     drained_explicit.replace_device(0, &explicit_dst, Some(32 << 20), |_, _| Ok(()))?;
     drop(drained_explicit);
     std::fs::remove_file(&explicit_src)?;
-
     let reopened_explicit = OfflinePool::open(
         std::slice::from_ref(&explicit_dst),
         Some(&explicit_approval),
         limits,
     )?;
-    let mut readback = Vec::new();
-    reopened_explicit
-        .user_objects()
-        .get_range(&kept, 0, kept.size, &mut readback)?;
-    assert_eq!(readback, kept_payload);
+    assert_eq!(
+        read_object(reopened_explicit.user_objects().as_ref(), &kept),
+        kept_payload
+    );
     Ok(())
 }

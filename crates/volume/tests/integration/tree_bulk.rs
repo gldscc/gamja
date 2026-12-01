@@ -13,10 +13,11 @@ fn sorted_bulk_load_uses_linear_packed_pages_and_supports_streaming_rewrite() ->
         &mut pages,
         (0u32..5000).map(|n| Ok((n.to_be_bytes().to_vec(), vec![n as u8; 24]))),
     )?;
-    assert!(pages.pages.len() < 100, "bulk pages={}", pages.pages.len());
-    assert_eq!(
-        tree.get(&pages, &4999u32.to_be_bytes())?,
-        Some(vec![4999u32 as u8; 24])
+    assert!(
+        pages.pages.len() < 100
+            && tree.get(&pages, &4999u32.to_be_bytes())? == Some(vec![4999u32 as u8; 24]),
+        "bulk pages={}",
+        pages.pages.len()
     );
     let start = pages.pages.len();
     let rewritten = tree.rewrite(&mut pages)?;
@@ -27,11 +28,9 @@ fn sorted_bulk_load_uses_linear_packed_pages_and_supports_streaming_rewrite() ->
         Ok(())
     })?;
     assert!(reached.iter().all(|index| *index >= start));
-    let mut left = tree.cursor(None)?;
-    let mut right = rewritten.cursor(None)?;
+    let (mut left, mut right) = (tree.cursor(None)?, rewritten.cursor(None)?);
     loop {
-        let a = left.next(&pages)?;
-        let b = right.next(&pages)?;
+        let (a, b) = (left.next(&pages)?, right.next(&pages)?);
         assert_eq!(a, b);
         if a.is_none() {
             break;
@@ -42,7 +41,6 @@ fn sorted_bulk_load_uses_linear_packed_pages_and_supports_streaming_rewrite() ->
 
 #[test]
 fn bulk_overflow_extent_rewrite_estimate_sorted_lookups_and_bad_input_rejection() -> Result<()> {
-    // 1. Bulk load rejects duplicate/unsorted input and handles empty input cleanly.
     {
         let mut pages = Pages::default();
         assert_eq!(
@@ -64,16 +62,14 @@ fn bulk_overflow_extent_rewrite_estimate_sorted_lookups_and_bad_input_rejection(
             Err(Error::InvalidArgument(_))
         ));
     }
-
-    // 2. Large overflow keys and values are all reachable and old roots remain independent.
     {
         let mut pages = Pages::default();
         let tree = Tree::bulk_load(
             &mut pages,
             (0u16..24).map(|n| {
-                let mut key = vec![2; 8192];
-                key[..2].copy_from_slice(&n.to_be_bytes());
-                Ok((key, vec![n as u8; 65536]))
+                let mut k = vec![2; 8192];
+                k[..2].copy_from_slice(&n.to_be_bytes());
+                Ok((k, vec![n as u8; 65536]))
             }),
         )?;
         let mut reached = BTreeSet::new();
@@ -82,21 +78,19 @@ fn bulk_overflow_extent_rewrite_estimate_sorted_lookups_and_bad_input_rejection(
             Ok(())
         })?;
         assert_eq!(reached.len(), pages.pages.len());
-        let old = tree;
-        let key = vec![0; 8192];
+        let (old, key) = (tree, vec![0; 8192]);
         let new = tree.insert(&mut pages, &key, b"new")?;
-        assert_eq!(old.get(&pages, &key)?, None);
-        assert_eq!(new.get(&pages, &key)?, Some(b"new".to_vec()));
+        assert_eq!(
+            (old.get(&pages, &key)?, new.get(&pages, &key)?),
+            (None, Some(b"new".to_vec()))
+        );
     }
-
-    // 3. Extent rewrite copies only intersecting chains and preserves untouched pages.
     {
         #[derive(Clone, Default)]
         struct Extents(Vec<[u8; PAGE_BYTES]>);
         impl PageRead for Extents {
             fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
-                let slot = address.segment as usize * 4 + address.offset as usize / PAGE_BYTES - 1;
-                Ok(self.0[slot])
+                Ok(self.0[address.segment as usize * 4 + address.offset as usize / PAGE_BYTES - 1])
             }
         }
         impl PageWrite for Extents {
@@ -111,13 +105,14 @@ fn bulk_overflow_extent_rewrite_estimate_sorted_lookups_and_bad_input_rejection(
                 })
             }
         }
-
         let mut source = Extents::default();
         let tree = Tree::bulk_load(
             &mut source,
             (0..12).map(|id| {
-                let value_len = if id % 2 == 0 { 8500 } else { PAGE_BYTES };
-                Ok((vec![id; 8192], vec![id + 1; value_len]))
+                Ok((
+                    vec![id; 8192],
+                    vec![id + 1; if id % 2 == 0 { 8500 } else { PAGE_BYTES }],
+                ))
             }),
         )?;
         let expected = tree.scan(&source, None, 12)?.entries;
@@ -140,12 +135,9 @@ fn bulk_overflow_extent_rewrite_estimate_sorted_lookups_and_bad_input_rejection(
                 shared |= page.segment as usize * 4 + page.offset as usize / PAGE_BYTES <= start;
                 Ok(())
             })?;
-            assert!(shared);
-            assert_eq!(rewritten.scan(&writer, None, 12)?.entries, expected);
+            assert!(shared && rewritten.scan(&writer, None, 12)?.entries == expected);
         }
     }
-
-    // 4. BulkEstimate upper bound covers mixed leaf fill and overflow shapes without retaining rows.
     for count in [0u32, 1, 14, 127] {
         for shape in 0..4 {
             let mut estimate = BulkEstimate::default();
@@ -174,12 +166,12 @@ fn bulk_overflow_extent_rewrite_estimate_sorted_lookups_and_bad_input_rejection(
             });
             let mut pages = Pages::default();
             Tree::bulk_load(&mut pages, rows)?;
-            assert!(estimate.pages_upper_bound()? >= pages.pages.len() as u64);
-            assert_eq!(estimate.entries(), count as u64);
+            assert!(
+                estimate.pages_upper_bound()? >= pages.pages.len() as u64
+                    && estimate.entries() == count as u64
+            );
         }
     }
-
-    // 5. Sorted inline lookups share pages, preserve hits/misses/duplicates, and reject unsorted keys.
     let mut pages = Pages::default();
     let tree = Tree::bulk_load(
         &mut pages,
@@ -205,8 +197,7 @@ fn bulk_overflow_extent_rewrite_estimate_sorted_lookups_and_bad_input_rejection(
         actual.push(value.map(<[u8]>::to_vec));
         Ok(())
     })?;
-    assert_eq!(actual, expected);
-    assert!(2 * pages.reads.get() < scalar_reads);
+    assert!(actual == expected && 2 * pages.reads.get() < scalar_reads);
     assert!(matches!(
         tree.visit_inline_sorted(&pages, &[b"b", b"a"], |_, _| Ok(())),
         Err(Error::InvalidArgument(_))

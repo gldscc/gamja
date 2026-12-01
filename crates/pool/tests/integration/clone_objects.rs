@@ -1,3 +1,4 @@
+use crate::support::read_object;
 use contracts::{BlobPort, ObjectService};
 use model::*;
 use pool::Pool;
@@ -16,18 +17,18 @@ fn bytes(size: usize) -> Vec<u8> {
 }
 
 fn key(kind: u8, dataset: DatasetId, operation: OperationId) -> Vec<u8> {
-    let mut key = pool::blob::PREFIX.to_vec();
-    key.push(kind);
-    key.extend(dataset.0.to_be_bytes());
-    key.extend(operation.0.to_be_bytes());
-    key
+    let mut k = pool::blob::PREFIX.to_vec();
+    k.push(kind);
+    k.extend(dataset.0.to_be_bytes());
+    k.extend(operation.0.to_be_bytes());
+    k
 }
 
 fn receipt(object: &ObjectInfo) -> &PreparedReceipt {
-    let ObjectReference::Blob(receipt) = &object.reference else {
+    let ObjectReference::Blob(r) = &object.reference else {
         panic!("native Blob expected")
     };
-    receipt
+    r
 }
 
 fn chunk_count(blob: &pool::blob::NativeBlob, receipt: &PreparedReceipt) -> usize {
@@ -51,14 +52,6 @@ fn put(service: &dyn ObjectService, key: &str, body: &[u8]) -> ObjectInfo {
         .unwrap()
 }
 
-fn read(service: &dyn ObjectService, object: &ObjectInfo) -> Vec<u8> {
-    let mut body = Vec::new();
-    service
-        .get_range(object, 0, object.size, &mut body)
-        .unwrap();
-    body
-}
-
 #[test]
 fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts_and_io_faults() {
     use volume::device::{FaultAction, FaultInjection};
@@ -72,12 +65,9 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let pool = Pool::create_image(&image, 256 << 20, volume::Limits::default()).unwrap();
         let service = pool.tenant_protocol_objects("clone-role").unwrap();
         let other = pool.tenant_protocol_objects("other-role").unwrap();
-        let blob = pool.blob();
-        let store = pool.raw_store();
-        let cap = service.cloning().unwrap();
+        let (blob, store, cap) = (pool.blob(), pool.raw_store(), service.cloning().unwrap());
         assert_eq!(cap.max_bytes(), pool::blob::MAX_SMALL_BYTES as u64);
 
-        // 1. Exactly 4 chunks stay direct NBS1 (no shared manifest header).
         let four_src = put(service.as_ref(), "four-src", &four_chunk_body);
         assert_eq!(chunk_count(&blob, receipt(&four_src)), 4);
         let four_clone = cap
@@ -89,25 +79,24 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
                 &[],
             )
             .unwrap();
-        let raw_four = store
-            .get(&key(b's', dataset, receipt(&four_clone).operation_id))
-            .unwrap()
-            .unwrap();
-        assert_eq!(&raw_four[..4], b"NBS1");
+        assert_eq!(
+            &store
+                .get(&key(b's', dataset, receipt(&four_clone).operation_id))
+                .unwrap()
+                .unwrap()[..4],
+            b"NBS1"
+        );
         assert!(
             store
                 .get(&key(b'n', dataset, receipt(&four_src).operation_id))
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(read(service.as_ref(), &four_clone), four_chunk_body);
+        assert_eq!(read_object(service.as_ref(), &four_clone), four_chunk_body);
 
-        // 2. Large (>=5 chunks) clone publishes 1 root without payload read, writes NBS2 shared
-        //    manifest header, supports clone-of-clone, and operation retry reads shared body.
         let source = put(service.as_ref(), "source", &large_body);
         assert!(chunk_count(&blob, receipt(&source)) >= 5);
-        let generation = store.generation().unwrap();
-        let counters = store.telemetry();
+        let (generation, counters) = (store.generation().unwrap(), store.telemetry());
         let first_clone = cap
             .clone_object(
                 cap.domain_id(),
@@ -117,22 +106,25 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
                 b"target-meta",
             )
             .unwrap();
-        let read_bytes = store.telemetry().read_bytes - counters.read_bytes;
-        assert_eq!(store.generation().unwrap(), generation + 1);
-        assert!(read_bytes < 65536);
-        assert_eq!(source.content_hash, first_clone.content_hash);
-        assert_ne!(source.reference, first_clone.reference);
+        assert_eq!(
+            (store.generation().unwrap(), source.content_hash),
+            (generation + 1, first_clone.content_hash)
+        );
+        assert!(
+            store.telemetry().read_bytes - counters.read_bytes < 65536
+                && source.reference != first_clone.reference
+        );
         let raw_shared = store
             .get(&key(b's', dataset, receipt(&first_clone).operation_id))
             .unwrap()
             .unwrap();
         assert_eq!(
-            (raw_shared.len(), &raw_shared[..4]),
-            (77, b"NBS2".as_slice())
-        );
-        assert_eq!(
-            &raw_shared[61..],
-            &receipt(&source).operation_id.0.to_be_bytes()
+            (raw_shared.len(), &raw_shared[..4], &raw_shared[61..]),
+            (
+                77,
+                b"NBS2".as_slice(),
+                receipt(&source).operation_id.0.to_be_bytes().as_slice()
+            )
         );
         assert_eq!(
             store
@@ -161,8 +153,9 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
             *receipt(&second_clone)
         );
 
-        // 3. Domain, scope, fabricated size, target CAS, and source ABA guards fail before commit.
         let before = store.generation().unwrap();
+        let mut fabricated = source.clone();
+        fabricated.size += 1;
         assert!(
             cap.clone_object([9; 16], &source, "bad-dom", ObjectCondition::Missing, &[])
                 .is_err()
@@ -180,8 +173,6 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
                 )
                 .is_err()
         );
-        let mut fabricated = source.clone();
-        fabricated.size += 1;
         assert!(
             cap.clone_object(
                 cap.domain_id(),
@@ -241,13 +232,14 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
     let service = reopened.tenant_protocol_objects("clone-role").unwrap();
     assert!(service.head_object(dataset, "source").is_err());
     assert_eq!(
-        service.head_object(dataset, "second").unwrap(),
-        second_clone
+        (
+            service.head_object(dataset, "second").unwrap(),
+            read_object(service.as_ref(), &second_clone)
+        ),
+        (second_clone.clone(), large_body.clone())
     );
-    assert_eq!(read(service.as_ref(), &second_clone), large_body);
     drop((service, reopened));
 
-    // 4. Aborted original cannot remove shared canonical body or allow OperationId reuse.
     let abort_path = dir.path().join("abort.img");
     let alias_receipt;
     {
@@ -299,7 +291,6 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         .unwrap();
     assert_eq!(out, large_body);
 
-    // 5. Clone publication I/O failure leaves source intact and target absent on reopen.
     let fault_img = dir.path().join("fault.img");
     let source;
     {
@@ -329,7 +320,12 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
     }
     let pool = Pool::open(&[fault_img], volume::Limits::default()).unwrap();
     let svc = pool.tenant_protocol_objects("failure").unwrap();
-    assert_eq!(svc.head_object(dataset, "source").unwrap(), source);
-    assert_eq!(read(svc.as_ref(), &source), b"durable source");
+    assert_eq!(
+        (
+            svc.head_object(dataset, "source").unwrap(),
+            read_object(svc.as_ref(), &source)
+        ),
+        (source, b"durable source".to_vec())
+    );
     assert!(svc.head_object(dataset, "target").is_err());
 }

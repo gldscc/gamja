@@ -439,21 +439,22 @@ fn decode_wal_ops(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Limits, Store, device::Group};
+    use crate::{
+        Limits, Store,
+        test_support::{create_store, open_store},
+    };
     use std::fs;
 
     #[test]
     fn wal_torn_tail_recovery_and_corruption_detection() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal-unit.img");
-        let store = Store::new(Group::create_image(&path, 32 << 20)?, Limits::default())?;
+        let limits = Limits::default();
+        let store = create_store(dir.path(), "wal-unit.img", 32 << 20, limits.clone());
         store.apply_overlay_batch(&[OverlayOp::Put(b"k1", b"v1"), OverlayOp::Put(b"k2", b"v2")])?;
         store.put_overlay(b"k3", b"v3")?;
         let wal_path = store.overlay_wal_path()?;
         drop(store);
 
-        // Append a torn trailing frame without finishing its body -> recovery must truncate cleanly
-        // and preserve all acknowledged writes (`k1`, `k2`, `k3`).
         let original_len = fs::metadata(&wal_path)?.len();
         {
             use std::io::Write;
@@ -470,14 +471,23 @@ mod tests {
         }
         assert!(fs::metadata(&wal_path)?.len() > original_len);
 
-        let reopened = Store::open(std::slice::from_ref(&path), Limits::default())?;
-        assert_eq!(reopened.get(b"k1")?.unwrap().as_slice(), b"v1");
-        assert_eq!(reopened.get(b"k2")?.unwrap().as_slice(), b"v2");
-        assert_eq!(reopened.get(b"k3")?.unwrap().as_slice(), b"v3");
-        assert_eq!(fs::metadata(&wal_path)?.len(), original_len);
+        let reopened = open_store(dir.path(), "wal-unit.img", limits.clone());
+        assert_eq!(
+            (
+                reopened.get(b"k1")?.unwrap().as_slice(),
+                reopened.get(b"k2")?.unwrap().as_slice(),
+                reopened.get(b"k3")?.unwrap().as_slice(),
+                fs::metadata(&wal_path)?.len()
+            ),
+            (
+                b"v1".as_slice(),
+                b"v2".as_slice(),
+                b"v3".as_slice(),
+                original_len
+            )
+        );
         drop(reopened);
 
-        // Corrupting a checksum-protected byte in an acknowledged WAL frame must fail closed.
         {
             use std::os::unix::fs::FileExt;
             let file = fs::OpenOptions::new()
@@ -491,7 +501,10 @@ mod tests {
             file.sync_all()?;
         }
         assert!(matches!(
-            Store::open(std::slice::from_ref(&path), Limits::default()),
+            Store::open(
+                std::slice::from_ref(&dir.path().join("wal-unit.img")),
+                limits
+            ),
             Err(Error::Corruption(_))
         ));
         Ok(())
@@ -500,49 +513,48 @@ mod tests {
     #[test]
     fn group_commit_coalesces_concurrent_writers_and_recovers_all_epochs() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal-group-commit.img");
-        let store = std::sync::Arc::new(Store::new(
-            Group::create_image(&path, 64 << 20)?,
+        let store = create_store(
+            dir.path(),
+            "wal-group-commit.img",
+            64 << 20,
             Limits::default(),
-        )?);
-
-        let threads = 8usize;
-        let ops_per_thread = 12usize;
+        );
+        let (threads, ops_per_thread) = (8usize, 12usize);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
         let syncs_before = wal_sync_count();
-        let mut handles = Vec::with_capacity(threads);
-
-        for tid in 0..threads {
-            let store = store.clone();
-            let barrier = barrier.clone();
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                for step in 0..ops_per_thread {
-                    let key = format!("gc/{tid:02}/{step:03}");
-                    if step % 5 == 4 {
-                        let victim = format!("gc/{tid:02}/{:03}", step - 1);
-                        store
-                            .apply_overlay_batch(&[
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let (s, b) = (store.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    for step in 0..ops_per_thread {
+                        let key = format!("gc/{tid:02}/{step:03}");
+                        if step % 5 == 4 {
+                            let victim = format!("gc/{tid:02}/{:03}", step - 1);
+                            s.apply_overlay_batch(&[
                                 OverlayOp::Put(key.as_bytes(), b"live"),
                                 OverlayOp::Delete(victim.as_bytes()),
                             ])
                             .unwrap();
-                    } else {
-                        let val = vec![(tid * 13 + step) as u8; 128 + (step % 3) * 2048];
-                        store.put_overlay(key.as_bytes(), &val).unwrap();
+                        } else {
+                            s.put_overlay(
+                                key.as_bytes(),
+                                &vec![(tid * 13 + step) as u8; 128 + (step % 3) * 2048],
+                            )
+                            .unwrap();
+                        }
                     }
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
         let total_syncs = wal_sync_count() - syncs_before;
         assert!(total_syncs > 0 && total_syncs <= threads * ops_per_thread);
-
-        // Simulate ungraceful crash without flush_delta_overlay and verify 100% recovery.
         drop(store);
-        let reopened = Store::open(std::slice::from_ref(&path), Limits::default())?;
+
+        let reopened = open_store(dir.path(), "wal-group-commit.img", Limits::default());
         for tid in 0..threads {
             for step in 0..ops_per_thread {
                 let key = format!("gc/{tid:02}/{step:03}");
@@ -554,39 +566,38 @@ mod tests {
                 } else if step % 5 == 4 {
                     assert_eq!(reopened.get(key.as_bytes())?.unwrap().as_slice(), b"live");
                 } else {
-                    let expected = vec![(tid * 13 + step) as u8; 128 + (step % 3) * 2048];
                     assert_eq!(
                         reopened.get(key.as_bytes())?.unwrap().as_slice(),
-                        expected.as_slice()
+                        vec![(tid * 13 + step) as u8; 128 + (step % 3) * 2048].as_slice()
                     );
                 }
             }
         }
 
-        // Flush, run a second concurrent epoch, crash again, and verify recovery.
         reopened.flush_delta_overlay()?;
-        let store2 = std::sync::Arc::new(reopened);
         let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let mut handles2 = Vec::new();
-        for tid in 0..4usize {
-            let store = store2.clone();
-            let barrier = barrier2.clone();
-            handles2.push(std::thread::spawn(move || {
-                barrier.wait();
-                let key = format!("gc2/{tid:02}");
-                store.put_overlay(key.as_bytes(), b"epoch2-ok").unwrap();
-            }));
+        let handles2: Vec<_> = (0..4usize)
+            .map(|tid| {
+                let (s, b) = (reopened.clone(), barrier2.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    s.put_overlay(format!("gc2/{tid:02}").as_bytes(), b"epoch2-ok")
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles2 {
+            h.join().unwrap();
         }
-        for handle in handles2 {
-            handle.join().unwrap();
-        }
-        drop(store2);
+        drop(reopened);
 
-        let reopened2 = Store::open(std::slice::from_ref(&path), Limits::default())?;
+        let reopened2 = open_store(dir.path(), "wal-group-commit.img", Limits::default());
         for tid in 0..4usize {
-            let key = format!("gc2/{tid:02}");
             assert_eq!(
-                reopened2.get(key.as_bytes())?.unwrap().as_slice(),
+                reopened2
+                    .get(format!("gc2/{tid:02}").as_bytes())?
+                    .unwrap()
+                    .as_slice(),
                 b"epoch2-ok"
             );
         }

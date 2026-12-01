@@ -1,25 +1,13 @@
-use contracts::{DecisionOutbox, MetadataPort, ObjectService};
+use crate::support::{Unreadable, create_pool as create, read_object as read};
+use contracts::{DecisionOutbox, MetadataPort, ObjectService, puts::PutPreparation};
 use model::*;
 use pool::Pool;
 use std::{
     io::{Cursor, Read},
     sync::Arc,
+    time::Duration,
 };
-
-fn create() -> (tempfile::TempDir, std::path::PathBuf, Pool) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("small.img");
-    let pool = Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
-    (dir, path, pool)
-}
-
-fn read(service: &dyn ObjectService, object: &ObjectInfo) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    service
-        .get_range(object, 0, object.size, &mut bytes)
-        .unwrap();
-    bytes
-}
+use volume::device::{FaultAction, FaultInjection};
 
 struct Short {
     bytes: Cursor<Vec<u8>>,
@@ -27,21 +15,14 @@ struct Short {
 }
 impl Read for Short {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let length = out.len().min(self.maximum);
-        self.bytes.read(&mut out[..length])
-    }
-}
-
-struct Unreadable;
-impl Read for Unreadable {
-    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-        panic!("precondition/role rejection must precede input")
+        let len = out.len().min(self.maximum);
+        self.bytes.read(&mut out[..len])
     }
 }
 
 #[test]
 fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
-    let (_dir, path, pool) = create();
+    let (_dir, path, pool) = create("small.img", 32 << 20);
     let service = pool.user_objects();
     for size in [0, 4096, 65536, 1024 * 1024] {
         let bytes = vec![size as u8; size];
@@ -55,9 +36,14 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
                 b"attributes",
             )
             .unwrap();
-        assert_eq!(pool.raw_store().generation().unwrap(), before + 1);
-        assert_eq!(read(service.as_ref(), &object), bytes);
-        assert_eq!(object.application_metadata, b"attributes");
+        assert_eq!(
+            (
+                pool.raw_store().generation().unwrap(),
+                read(service.as_ref(), &object),
+                object.application_metadata.as_slice()
+            ),
+            (before + 1, bytes, b"attributes".as_slice())
+        );
         let ObjectReference::Blob(receipt) = &object.reference else {
             panic!()
         };
@@ -69,14 +55,13 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
         ));
         assert!(pool.metadata().scan_outbox(None, 128).unwrap().is_empty());
     }
-    drop(service);
-    drop(pool);
-    let pool = Pool::open(&[path], volume::Limits::default()).unwrap();
-    let service = pool.user_objects();
+    drop((service, pool));
+    let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
+    let svc = reopened.user_objects();
     assert_eq!(
         read(
-            service.as_ref(),
-            &service.head_object(DatasetId(2), "key-4096").unwrap()
+            svc.as_ref(),
+            &svc.head_object(DatasetId(2), "key-4096").unwrap()
         ),
         vec![0; 4096]
     );
@@ -84,15 +69,15 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
 
 #[test]
 fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
-    let (_dir, path, pool) = create();
-    let (_foreign_dir, _foreign_path, foreign_pool) = create();
+    let (_dir, path, pool) = create("small.img", 32 << 20);
+    let (_fdir, _fpath, foreign_pool) = create("small.img", 32 << 20);
     let pool = Arc::new(pool);
 
-    // 1. Protocol system & tenant role isolation, short-read fallback, terminal EOF error, and
-    //    receiver publication ledger replay.
-    let system = pool.protocol_objects("protocol-a").unwrap();
-    let other = pool.protocol_objects("protocol-b").unwrap();
-    let tenant = pool.tenant_protocol_objects("protocol-a").unwrap();
+    let (system, other, tenant) = (
+        pool.protocol_objects("protocol-a").unwrap(),
+        pool.protocol_objects("protocol-b").unwrap(),
+        pool.tenant_protocol_objects("protocol-a").unwrap(),
+    );
     for (svc, dataset) in [(&system, pool::SYSTEM_DATASET), (&tenant, DatasetId(7))] {
         for size in [0, 65536, 65537] {
             let bytes = vec![size as u8; size];
@@ -110,10 +95,12 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
                 )
                 .unwrap();
             assert_eq!(
-                pool.raw_store().generation().unwrap() - before,
-                if size <= 65536 { 1 } else { 7 }
+                (
+                    pool.raw_store().generation().unwrap() - before,
+                    read(svc.as_ref(), &obj)
+                ),
+                (if size <= 65536 { 1 } else { 7 }, bytes)
             );
-            assert_eq!(read(svc.as_ref(), &obj), bytes);
             assert!(matches!(
                 pool.metadata()
                     .head(dataset, &format!("protocol-a/key-{size}")),
@@ -147,6 +134,7 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             )
             .is_err()
     );
+
     struct ErrorAfter(Cursor<Vec<u8>>);
     impl Read for ErrorAfter {
         fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
@@ -173,6 +161,7 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             .is_err()
     );
     assert_eq!(pool.raw_store().generation().unwrap(), before);
+
     let request = PublicationRequest {
         dataset_id: pool::SYSTEM_DATASET,
         key: "published".into(),
@@ -195,7 +184,6 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
         pub_obj
     );
 
-    // 2. Threshold boundaries (0 streaming, 4096, MAX_SMALL_BYTES) & short-read fallback.
     assert!(
         pool.user_objects_with_threshold(pool::blob::MAX_SMALL_BYTES + 1)
             .is_err()
@@ -210,7 +198,7 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
     ] {
         let svc = pool.user_objects_with_threshold(threshold).unwrap();
         for size in sizes {
-            let bytes = (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+            let bytes: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
             let before = pool.raw_store().generation().unwrap();
             let obj = svc
                 .put_object(
@@ -226,18 +214,19 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
                 .unwrap();
             let commits = pool.raw_store().generation().unwrap() - before;
             assert_eq!(read(svc.as_ref(), &obj), bytes);
-            if threshold != 0 && size <= threshold {
-                assert_eq!(commits, 1);
+            assert!(if threshold != 0 && size <= threshold {
+                commits == 1
             } else {
-                assert!(commits > 1);
-            }
+                commits > 1
+            });
         }
     }
 
-    // 3. VerifiedBufferedPut with own vs foreign memory lease + CAS precondition.
-    let service = pool.user_objects();
-    let store = pool.raw_store();
-    let foreign = foreign_pool.raw_store();
+    let (service, store, foreign) = (
+        pool.user_objects(),
+        pool.raw_store(),
+        foreign_pool.raw_store(),
+    );
     let mut buf_bytes = vec![0; contracts::MAX_BUFFERED_PUT_BYTES];
     blake3::Hasher::new()
         .update(b"verified buffered small object")
@@ -263,16 +252,16 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             b"verified",
         )
     };
-    let own = publish_buf("owned-buffer", &store).unwrap();
-    let borrowed = publish_buf("foreign-buffer", &foreign).unwrap();
+    let (own, borrowed) = (
+        publish_buf("owned-buffer", &store).unwrap(),
+        publish_buf("foreign-buffer", &foreign).unwrap(),
+    );
     let before = store.generation().unwrap();
-    assert!(matches!(
-        publish_buf("owned-buffer", &store),
-        Err(Error::Conflict(_))
-    ));
-    assert_eq!(store.generation().unwrap(), before);
+    assert!(
+        matches!(publish_buf("owned-buffer", &store), Err(Error::Conflict(_)))
+            && store.generation().unwrap() == before
+    );
 
-    // 4. Tenant guard, manual op_id preservation, ABA guard, concurrent CAS race, and callback rollback.
     assert!(
         service
             .put_object(
@@ -303,12 +292,13 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
     let ObjectReference::Blob(first_receipt) = &first.reference else {
         panic!()
     };
-    assert_ne!(first_receipt.operation_id, manual.operation_id);
-    assert_eq!(
-        pool.metadata()
-            .decision(DatasetId(2), manual.operation_id)
-            .unwrap(),
-        OperationDecision::Pending(manual)
+    assert!(
+        first_receipt.operation_id != manual.operation_id
+            && pool
+                .metadata()
+                .decision(DatasetId(2), manual.operation_id)
+                .unwrap()
+                == OperationDecision::Pending(manual)
     );
     assert!(
         service
@@ -333,20 +323,19 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             &[],
         )
         .unwrap();
-    assert_ne!(first.version, recreated.version);
     assert!(
-        service
-            .put_object(
-                DatasetId(2),
-                "target",
-                &mut Unreadable,
-                ObjectCondition::Version(first.version),
-                &[]
-            )
-            .is_err()
+        first.version != recreated.version
+            && service
+                .put_object(
+                    DatasetId(2),
+                    "target",
+                    &mut Unreadable,
+                    ObjectCondition::Version(first.version),
+                    &[]
+                )
+                .is_err()
     );
 
-    // Racing delete+recreate during input read invalidates CAS before commit.
     struct Gate {
         input: Cursor<Vec<u8>>,
         entered: Arc<std::sync::Barrier>,
@@ -372,23 +361,29 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             &[],
         )
         .unwrap();
-    let entered = Arc::new(std::sync::Barrier::new(2));
-    let release = Arc::new(std::sync::Barrier::new(2));
-    let worker_svc = service.clone();
-    let mut gate = Gate {
-        input: Cursor::new(b"must not replace".to_vec()),
-        entered: entered.clone(),
-        release: release.clone(),
-        first: true,
-    };
-    let racer = std::thread::spawn(move || {
-        worker_svc.put_object(
-            DatasetId(2),
-            "race",
-            &mut gate,
-            ObjectCondition::Version(race_v1.version),
-            &[],
-        )
+    let (entered, release) = (
+        Arc::new(std::sync::Barrier::new(2)),
+        Arc::new(std::sync::Barrier::new(2)),
+    );
+    let racer = std::thread::spawn({
+        let (ws, mut gate) = (
+            service.clone(),
+            Gate {
+                input: Cursor::new(b"must not replace".to_vec()),
+                entered: entered.clone(),
+                release: release.clone(),
+                first: true,
+            },
+        );
+        move || {
+            ws.put_object(
+                DatasetId(2),
+                "race",
+                &mut gate,
+                ObjectCondition::Version(race_v1.version),
+                &[],
+            )
+        }
     });
     entered.wait();
     service
@@ -404,18 +399,18 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
         )
         .unwrap();
     release.wait();
-    assert!(matches!(racer.join().unwrap(), Err(Error::Conflict(_))));
-    assert_eq!(read(service.as_ref(), &race_v2), b"recreated");
+    assert!(
+        matches!(racer.join().unwrap(), Err(Error::Conflict(_)))
+            && read(service.as_ref(), &race_v2) == b"recreated"
+    );
 
-    // Concurrent unconditional small publications serialize cleanly.
     let barrier = Arc::new(std::sync::Barrier::new(4));
     std::thread::scope(|scope| {
         for worker in 0..4u8 {
-            let pool = pool.clone();
-            let barrier = barrier.clone();
+            let (p, b) = (pool.clone(), barrier.clone());
             scope.spawn(move || {
-                let svc = pool.user_objects();
-                barrier.wait();
+                let svc = p.user_objects();
+                b.wait();
                 for n in 0..4 {
                     let bytes = vec![worker; 4096];
                     let obj = svc
@@ -433,13 +428,13 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
         }
     });
 
-    // Native callback failure rolls back encoded payload & cross-pool commit is rejected.
     let blob = pool.blob();
-    let unique_before = blob.stats().unwrap().unique_chunks;
-    let encoded = blob
-        .encode_small(DatasetId(99), b"must rollback unique chunk")
-        .unwrap();
-    let gen_before = store.generation().unwrap();
+    let (unique_before, encoded, gen_before) = (
+        blob.stats().unwrap().unique_chunks,
+        blob.encode_small(DatasetId(99), b"must rollback unique chunk")
+            .unwrap(),
+        store.generation().unwrap(),
+    );
     assert!(
         pool.metadata()
             .commit_native_object(
@@ -450,13 +445,18 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
                 &[],
                 |tx| {
                     tx.with_native(|raw| blob.prepare_encoded_in(raw, &encoded))?;
-                    Err(Error::InvalidArgument("stop after encoded payload"))
-                },
+                    Err(Error::InvalidArgument("stop"))
+                }
             )
             .is_err()
     );
-    assert_eq!(store.generation().unwrap(), gen_before);
-    assert_eq!(blob.stats().unwrap().unique_chunks, unique_before);
+    assert_eq!(
+        (
+            store.generation().unwrap(),
+            blob.stats().unwrap().unique_chunks
+        ),
+        (gen_before, unique_before)
+    );
     assert!(
         pool.metadata()
             .commit_native_object(
@@ -465,17 +465,17 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
                 "foreign",
                 ObjectCondition::Missing,
                 &[],
-                |_| panic!("wrong owner must reject before callback"),
+                |_| panic!("wrong owner")
             )
             .is_err()
     );
 
-    // Reopen verifies protocol ledger and verified buffered puts.
     drop((blob, service, store, system, other, tenant, pool));
     let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
-    let proto = reopened.protocol_objects("protocol-a").unwrap();
     assert_eq!(
-        proto
+        reopened
+            .protocol_objects("protocol-a")
+            .unwrap()
             .publication()
             .unwrap()
             .lookup_publication(&request)
@@ -485,17 +485,19 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
     let user = reopened.user_objects();
     for expected in [own, borrowed] {
         let obj = user.head_object(DatasetId(2), &expected.key).unwrap();
-        assert_eq!(obj.version, expected.version);
-        assert_eq!(obj.application_metadata, b"verified");
-        assert_eq!(read(user.as_ref(), &obj), buf_bytes);
+        assert_eq!(
+            (
+                obj.version,
+                obj.application_metadata.as_slice(),
+                read(user.as_ref(), &obj)
+            ),
+            (expected.version, b"verified".as_slice(), buf_bytes.clone())
+        );
     }
 }
 
 #[test]
 fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_graph() {
-    use contracts::puts::PutPreparation;
-    use std::time::Duration;
-    use volume::device::{FaultAction, FaultInjection};
     let publish = |service: &Arc<dyn ObjectService>| {
         let bytes = b"new body".to_vec();
         let Some(PutPreparation::Buffered(plan)) = service
@@ -503,11 +505,11 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
             .prepare_put(DatasetId(2), "candidate", bytes.len())
             .unwrap()
         else {
-            panic!("expected owner-reserved candidate");
+            panic!()
         };
         plan.publish(bytes, ObjectCondition::Missing, b"attrs")
     };
-    let (_dir, _path, pool) = create();
+    let (_dir, _path, pool) = create("small.img", 32 << 20);
     let service = pool.user_objects();
     service
         .put_object(
@@ -520,21 +522,18 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
         .unwrap();
     let tx = pool.raw_store();
     {
-        let mut writer = tx.begin_write().unwrap();
-        writer.inject_fault(None).unwrap();
-        writer.abort().unwrap();
+        let mut w = tx.begin_write().unwrap();
+        w.inject_fault(None).unwrap();
+        w.abort().unwrap();
     }
     publish(&service).unwrap();
     drop(service);
     pool.drain(Duration::from_secs(1)).unwrap();
-    let events = tx
-        .maintenance(|session| Ok(session.group().io_events()))
-        .unwrap()
-        - 5;
-    drop(tx);
-    drop(pool);
+    let events = tx.maintenance(|s| Ok(s.group().io_events())).unwrap() - 5;
+    drop((tx, pool));
+
     for event in 1..=events {
-        let (_dir, path, pool) = create();
+        let (_dir, path, pool) = create("small.img", 32 << 20);
         let service = pool.user_objects();
         let seed = service
             .put_object(
@@ -547,31 +546,37 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
             .unwrap();
         {
             let store = pool.raw_store();
-            let mut writer = store.begin_write().unwrap();
-            writer
-                .inject_fault(Some(FaultInjection {
-                    event,
-                    action: if event % 2 == 0 {
-                        FaultAction::Tear { bytes: 211 }
-                    } else {
-                        FaultAction::FailAfter
-                    },
-                }))
-                .unwrap();
-            writer.abort().unwrap();
+            let mut w = store.begin_write().unwrap();
+            w.inject_fault(Some(FaultInjection {
+                event,
+                action: if event % 2 == 0 {
+                    FaultAction::Tear { bytes: 211 }
+                } else {
+                    FaultAction::FailAfter
+                },
+            }))
+            .unwrap();
+            w.abort().unwrap();
         }
-        let result = publish(&service);
-        assert!(result.is_err(), "event {event} should inject failure");
-        drop(service);
-        drop(pool);
+        assert!(
+            publish(&service).is_err(),
+            "event {event} should inject failure"
+        );
+        drop((service, pool));
+
         let pool = Pool::open(&[path], volume::Limits::default()).unwrap();
         let service = pool.user_objects();
         assert_eq!(read(service.as_ref(), &seed), b"seed");
         match service.head_object(DatasetId(2), "candidate") {
             Err(Error::NotFound) => {}
             Ok(object) => {
-                assert_eq!(read(service.as_ref(), &object), b"new body");
-                assert_eq!(object.application_metadata, b"attrs");
+                assert_eq!(
+                    (
+                        read(service.as_ref(), &object),
+                        object.application_metadata.as_slice()
+                    ),
+                    (b"new body".to_vec(), b"attrs".as_slice())
+                );
                 let ObjectReference::Blob(receipt) = object.reference else {
                     panic!()
                 };
@@ -583,7 +588,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
                 ));
             }
             Err(error) => panic!("event {event}: {error}"),
-        };
+        }
         assert!(pool.metadata().scan_outbox(None, 128).unwrap().is_empty());
     }
 }

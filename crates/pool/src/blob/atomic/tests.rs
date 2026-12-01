@@ -8,7 +8,6 @@ use std::{
 #[test]
 fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_corrupt_bytes()
 -> Result<()> {
-    // 1. Compressibility screening skips uniform noise and keeps text/repeated words.
     let mut noise = vec![0; 64 * 1024];
     blake3::Hasher::new()
         .update(b"native compression probe")
@@ -35,7 +34,6 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
     let blob = NativeBlob::initialize(store.clone())?;
     let dataset = DatasetId(9);
 
-    // 2. Frozen small uploads retain verified SharedRaw slices & body lease, then reuse hits.
     let baseline = store.budget_stats().used_bytes;
     let mut body = vec![0; MAX_SMALL_BYTES];
     blake3::Hasher::new()
@@ -63,10 +61,9 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
         for (fc, bc) in encoded.chunks.iter().zip(&borrowed.chunks) {
             let end = at + fc.logical as usize;
             let Some(Payload::SharedRaw(slice)) = &fc.payload else {
-                panic!("incompressible chunk should keep SharedRaw");
+                panic!("incompressible chunk should keep SharedRaw")
             };
-            assert_eq!(fc.hash, bc.hash);
-            assert_eq!(slice.as_ptr(), raw[at..end].as_ptr());
+            assert_eq!((fc.hash, slice.as_ptr()), (bc.hash, raw[at..end].as_ptr()));
             at = end;
         }
         assert_eq!(
@@ -98,18 +95,19 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
     tx.commit()?;
     drop(borrowed);
 
-    // Frozen reuse + batched refresh hit vs mutated-byte Corruption detection.
     let reused = blob.encode_frozen_small(dataset, &Bytes::from(body))?;
     assert!(
         reused
             .chunks
             .iter()
             .all(|c| c.payload.is_none() && c.verified.is_some())
+            && reused.body_backing.is_none()
     );
-    assert!(reused.body_backing.is_none());
     let compressed = blob.encode_frozen_small(dataset, &Bytes::from(vec![7; MAX_SMALL_BYTES]))?;
-    assert!(compressed.body_backing.is_none());
-    assert!(compressed.payload_frames().map(|b| b.len()).sum::<usize>() < MAX_SMALL_BYTES);
+    assert!(
+        compressed.body_backing.is_none()
+            && compressed.payload_frames().map(|b| b.len()).sum::<usize>() < MAX_SMALL_BYTES
+    );
     drop((reused, compressed));
 
     blob.refresh_encoded(std::slice::from_mut(&mut hits))?;
@@ -124,8 +122,6 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
     ));
     drop((hits, mismatch));
 
-    // 3. Request-local shared context emits identical frames, rejects invalid batches before
-    //    codec creation, and cleans up all leases on disk corruption.
     let mut first = vec![0; 65536];
     blake3::Hasher::new()
         .update(b"request-local-raw-codec-test")
@@ -199,15 +195,20 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
     file.write_all(&byte)?;
     file.sync_all()?;
     drop(file);
-    let baseline = store.budget_stats().used_bytes;
-    let generation = store.generation()?;
+
+    let (baseline, generation) = (store.budget_stats().used_bytes, store.generation()?);
     assert!(matches!(
         blob.encode_many_small(dataset, &[&vec![9; 65536], &second]),
         Err(Error::Corruption(_))
     ));
-    assert_eq!(store.budget_stats().used_bytes, baseline);
-    assert_eq!(store.generation()?, generation);
-    assert_eq!(store.activity().read_views, 0);
-    assert_eq!(blob.inner.active.load(Ordering::Acquire), 0);
+    assert_eq!(
+        (
+            store.budget_stats().used_bytes,
+            store.generation()?,
+            store.activity().read_views,
+            blob.inner.active.load(Ordering::Acquire)
+        ),
+        (baseline, generation, 0, 0)
+    );
     Ok(())
 }

@@ -612,7 +612,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Group;
+    use crate::test_support::{create_store, open_store};
 
     fn expected_charge(model: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> usize {
         model
@@ -621,126 +621,108 @@ mod tests {
             .sum()
     }
 
+    fn ptr_of(v: &Option<Arc<[u8]>>) -> Result<*const u8> {
+        v.as_ref()
+            .map(|b| Arc::as_ptr(b) as *const u8)
+            .ok_or_else(|| Error::Corruption("missing value".into()))
+    }
+
     #[test]
     fn amortized_doubling_compaction_arc_sharing_and_exact_charge() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("delta-overlay-unit.img");
-        let limits = Limits::for_memory_budget(16 * 1024 * 1024)?;
-        let store = Store::new(Group::create_image(&path, 32 << 20)?, limits)?;
-
+        let limits = Limits::for_memory_budget(16 << 20)?;
+        let store = create_store(dir.path(), "delta-overlay-unit.img", 32 << 20, limits);
         let mut model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-
-        // 1. Insert 63 keys: no compaction yet (`delta.len() < 64`).
-        for i in 0..63u32 {
-            let key = format!("k/{i:04}").into_bytes();
-            let val = format!("v/{i:04}").into_bytes();
-            store.put_overlay(&key, &val)?;
-            model.insert(key, Some(val));
-        }
-        {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert_eq!(state.base.len(), 0);
-            assert_eq!(state.delta.len(), 63);
-            assert_eq!(state.unique_entries, 63);
-            assert_eq!(state.charged, expected_charge(&model));
-            assert_eq!(state.lease.bytes(), state.charged);
-        }
-
-        // 2. 64th key compacts `delta` into `base` (`64 >= 0.max(64)`).
-        store.put_overlay(b"k/0063", b"v/0063")?;
-        model.insert(b"k/0063".to_vec(), Some(b"v/0063".to_vec()));
-
-        // Pin a snapshot so `Arc::strong_count(&state.base) > 1` on the next compaction,
-        // and capture the `Arc<[u8]>` data pointers for `k/0000`.
-        let snap_64 = store.snapshot()?;
-        let (k0_ptr, v0_ptr) = {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert_eq!(state.base.len(), 64);
-            assert_eq!(state.delta.len(), 0);
-            assert_eq!(state.unique_entries, 64);
-            let (k0, v0) = state
-                .base
-                .get_key_value(b"k/0000".as_slice())
-                .ok_or_else(|| Error::Corruption("missing k/0000".into()))?;
-            (
-                Arc::as_ptr(k0),
-                v0.as_ref()
-                    .map(Arc::as_ptr)
-                    .ok_or_else(|| Error::Corruption("missing v0".into()))?,
-            )
+        let insert_range = |model: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+                            r: std::ops::Range<u32>|
+         -> Result<()> {
+            for i in r {
+                let (k, v) = (
+                    format!("k/{i:04}").into_bytes(),
+                    format!("v/{i:04}").into_bytes(),
+                );
+                store.put_overlay(&k, &v)?;
+                model.insert(k, Some(v));
+            }
+            Ok(())
         };
 
-        // 3. Insert 63 more keys (total 127): still in `delta` (`63 < base.len() == 64`).
-        for i in 64..127u32 {
-            let key = format!("k/{i:04}").into_bytes();
-            let val = format!("v/{i:04}").into_bytes();
-            store.put_overlay(&key, &val)?;
-            model.insert(key, Some(val));
-        }
+        insert_range(&mut model, 0..63)?;
         {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert_eq!(state.base.len(), 64);
-            assert_eq!(state.delta.len(), 63);
-            assert_eq!(state.unique_entries, 127);
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(
+                (
+                    s.base.len(),
+                    s.delta.len(),
+                    s.unique_entries,
+                    s.charged,
+                    s.lease.bytes()
+                ),
+                (0, 63, 63, expected_charge(&model), expected_charge(&model))
+            );
         }
+        insert_range(&mut model, 63..64)?;
+        let snap_64 = store.snapshot()?;
+        let (k0_ptr, v0_ptr) = {
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!((s.base.len(), s.delta.len(), s.unique_entries), (64, 0, 64));
+            let (k0, v0) = s.base.get_key_value(b"k/0000".as_slice()).unwrap();
+            (Arc::as_ptr(k0), ptr_of(v0)?)
+        };
 
-        // 4. 128th key compacts (`64 >= 64`) via `Arc::make_mut`, preserving `Arc<[u8]>` pointers
-        // without copying existing payload bytes even while `snap_64` is alive.
-        store.put_overlay(b"k/0127", b"v/0127")?;
-        model.insert(b"k/0127".to_vec(), Some(b"v/0127".to_vec()));
+        insert_range(&mut model, 64..127)?;
         {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert_eq!(state.base.len(), 128);
-            assert_eq!(state.delta.len(), 0);
-            assert_eq!(state.unique_entries, 128);
-            let (k0, v0) = state
-                .base
-                .get_key_value(b"k/0000".as_slice())
-                .ok_or_else(|| Error::Corruption("missing k/0000 after compact".into()))?;
-            assert!(std::ptr::eq(Arc::as_ptr(k0), k0_ptr));
-            assert!(std::ptr::eq(
-                v0.as_ref()
-                    .map(Arc::as_ptr)
-                    .ok_or_else(|| Error::Corruption("missing v0 after compact".into()))?,
-                v0_ptr
-            ));
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(
+                (s.base.len(), s.delta.len(), s.unique_entries),
+                (64, 63, 127)
+            );
         }
-        assert!(snap_64.get(b"k/0064")?.is_none());
-        assert_eq!(snap_64.get(b"k/0063")?.unwrap().as_slice(), b"v/0063");
-
-        // 5. Insert 127 more keys (total 255): must NOT compact at 64, stays in `delta` until 128.
-        for i in 128..255u32 {
-            let key = format!("k/{i:04}").into_bytes();
-            let val = format!("v/{i:04}").into_bytes();
-            store.put_overlay(&key, &val)?;
-            model.insert(key, Some(val));
-        }
+        insert_range(&mut model, 127..128)?;
         {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert_eq!(state.base.len(), 128);
-            assert_eq!(state.delta.len(), 127);
-            assert_eq!(state.unique_entries, 255);
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(
+                (s.base.len(), s.delta.len(), s.unique_entries),
+                (128, 0, 128)
+            );
+            let (k0, v0) = s.base.get_key_value(b"k/0000".as_slice()).unwrap();
+            assert!(std::ptr::eq(Arc::as_ptr(k0), k0_ptr) && std::ptr::eq(ptr_of(v0)?, v0_ptr));
         }
+        assert!(
+            snap_64.get(b"k/0064")?.is_none()
+                && snap_64.get(b"k/0063")?.unwrap().as_slice() == b"v/0063"
+        );
 
-        // 6. 256th distinct key triggers compaction (`128 >= 128`) to `base.len() == 256`.
-        store.put_overlay(b"k/0255", b"v/0255")?;
-        model.insert(b"k/0255".to_vec(), Some(b"v/0255".to_vec()));
+        insert_range(&mut model, 128..255)?;
         {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert_eq!(state.base.len(), 256);
-            assert_eq!(state.delta.len(), 0);
-            assert_eq!(state.unique_entries, 256);
-            assert_eq!(state.charged, expected_charge(&model));
-            assert_eq!(state.lease.bytes(), state.charged);
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(
+                (s.base.len(), s.delta.len(), s.unique_entries),
+                (128, 127, 255)
+            );
+        }
+        insert_range(&mut model, 255..256)?;
+        {
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(
+                (
+                    s.base.len(),
+                    s.delta.len(),
+                    s.unique_entries,
+                    s.charged,
+                    s.lease.bytes()
+                ),
+                (
+                    256,
+                    0,
+                    256,
+                    expected_charge(&model),
+                    expected_charge(&model)
+                )
+            );
         }
 
-        // 7. Add new keys to `delta`, then overwrite & delete keys in both `base` and `delta`
-        // so both tiers are populated and overlapping at flush time.
-        store.put_overlay(b"k/0256", b"v/0256")?;
-        store.put_overlay(b"k/0257", b"v/0257")?;
-        model.insert(b"k/0256".to_vec(), Some(b"v/0256".to_vec()));
-        model.insert(b"k/0257".to_vec(), Some(b"v/0257".to_vec()));
-
+        insert_range(&mut model, 256..258)?;
         store.apply_overlay_batch(&[
             OverlayOp::Put(b"k/0001", b"base-overwrite-long-value"),
             OverlayOp::Put(b"k/0001", b"base-overwrite-short"),
@@ -752,37 +734,51 @@ mod tests {
         model.insert(b"k/0002".to_vec(), None);
         model.insert(b"k/0256".to_vec(), Some(b"delta-overwrite".to_vec()));
         model.insert(b"k/0257".to_vec(), None);
-
         {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert_eq!(state.base.len(), 256);
-            assert_eq!(state.delta.len(), 4);
-            assert_eq!(state.unique_entries, model.len());
-            assert_eq!(state.charged, expected_charge(&model));
-            assert_eq!(state.lease.bytes(), state.charged);
-            assert_eq!(store.overlay_pending_ops(), model.len());
-            assert_eq!(store.overlay_pending_bytes(), state.charged);
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert_eq!(
+                (
+                    s.base.len(),
+                    s.delta.len(),
+                    s.unique_entries,
+                    s.charged,
+                    s.lease.bytes(),
+                    store.overlay_pending_ops(),
+                    store.overlay_pending_bytes()
+                ),
+                (
+                    256,
+                    4,
+                    model.len(),
+                    expected_charge(&model),
+                    expected_charge(&model),
+                    model.len(),
+                    expected_charge(&model)
+                )
+            );
         }
 
         let stats = store.flush_delta_overlay()?;
-        assert_eq!(stats.flushed_ops, 258);
-        assert_eq!(stats.flushed_bytes, expected_charge(&model));
-        {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert!(state.is_empty());
-            assert_eq!(state.unique_entries, 0);
-            assert_eq!(state.charged, 0);
-            assert_eq!(state.lease.bytes(), 0);
-        }
-        assert!(store.get(b"k/0002")?.is_none());
-        assert!(store.get(b"k/0257")?.is_none());
         assert_eq!(
-            store.get(b"k/0001")?.unwrap().as_slice(),
-            b"base-overwrite-short"
+            (stats.flushed_ops, stats.flushed_bytes),
+            (258, expected_charge(&model))
         );
+        {
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert!(
+                s.is_empty() && s.unique_entries == 0 && s.charged == 0 && s.lease.bytes() == 0
+            );
+        }
+        assert!(store.get(b"k/0002")?.is_none() && store.get(b"k/0257")?.is_none());
         assert_eq!(
-            store.get(b"k/0256")?.unwrap().as_slice(),
-            b"delta-overwrite"
+            (
+                store.get(b"k/0001")?.unwrap().as_slice(),
+                store.get(b"k/0256")?.unwrap().as_slice()
+            ),
+            (
+                b"base-overwrite-short".as_slice(),
+                b"delta-overwrite".as_slice()
+            )
         );
         Ok(())
     }
@@ -791,10 +787,13 @@ mod tests {
     fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge() -> Result<()>
     {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("delta-overlay-owned-zero-copy.img");
-        let limits = Limits::for_memory_budget(16 * 1024 * 1024)?;
-        let store = Store::new(Group::create_image(&path, 32 << 20)?, limits)?;
-
+        let limits = Limits::for_memory_budget(16 << 20)?;
+        let store = create_store(
+            dir.path(),
+            "delta-overlay-owned-zero-copy.img",
+            32 << 20,
+            limits.clone(),
+        );
         let mut model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         let owned_k1 = group_commit::OwnedOverlayOp::from_op(OverlayOp::Put(
             b"zc/alpha",
@@ -804,19 +803,12 @@ mod tests {
             b"zc/beta",
             b"payload-beta-zero-copy",
         ));
-        let k1_ptr = Arc::as_ptr(&owned_k1.key);
-        let v1_ptr = owned_k1
-            .value
-            .as_ref()
-            .map(Arc::as_ptr)
-            .ok_or_else(|| Error::Corruption("missing owned_k1 value".into()))?;
-        let k2_ptr = Arc::as_ptr(&owned_k2.key);
-        let v2_ptr = owned_k2
-            .value
-            .as_ref()
-            .map(Arc::as_ptr)
-            .ok_or_else(|| Error::Corruption("missing owned_k2 value".into()))?;
-
+        let (k1_ptr, v1_ptr, k2_ptr, v2_ptr) = (
+            Arc::as_ptr(&owned_k1.key),
+            ptr_of(&owned_k1.value)?,
+            Arc::as_ptr(&owned_k2.key),
+            ptr_of(&owned_k2.value)?,
+        );
         model.insert(
             b"zc/alpha".to_vec(),
             Some(b"payload-alpha-zero-copy".to_vec()),
@@ -825,163 +817,130 @@ mod tests {
             b"zc/beta".to_vec(),
             Some(b"payload-beta-zero-copy".to_vec()),
         );
-
         let added = entry_charge(b"zc/alpha".len(), Some(b"payload-alpha-zero-copy"))
             + entry_charge(b"zc/beta".len(), Some(b"payload-beta-zero-copy"));
         store.commit_owned_overlay_epoch(vec![owned_k1, owned_k2], added)?;
-
         {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            let (stored_k1, stored_v1) = state
-                .delta
-                .get_key_value(b"zc/alpha".as_slice())
-                .ok_or_else(|| Error::Corruption("missing zc/alpha".into()))?;
-            let (stored_k2, stored_v2) = state
-                .delta
-                .get_key_value(b"zc/beta".as_slice())
-                .ok_or_else(|| Error::Corruption("missing zc/beta".into()))?;
-
-            // Exact pointer identity proves zero-copy Arc<[u8]> ownership transfer.
-            assert!(std::ptr::eq(Arc::as_ptr(stored_k1), k1_ptr));
-            assert!(std::ptr::eq(
-                stored_v1
-                    .as_ref()
-                    .map(Arc::as_ptr)
-                    .ok_or_else(|| Error::Corruption("missing stored_v1".into()))?,
-                v1_ptr
-            ));
-            assert!(std::ptr::eq(Arc::as_ptr(stored_k2), k2_ptr));
-            assert!(std::ptr::eq(
-                stored_v2
-                    .as_ref()
-                    .map(Arc::as_ptr)
-                    .ok_or_else(|| Error::Corruption("missing stored_v2".into()))?,
-                v2_ptr
-            ));
-            assert_eq!(state.charged, expected_charge(&model));
-            assert_eq!(state.lease.bytes(), state.charged);
-            assert_eq!(store.overlay_pending_bytes(), state.charged);
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            let (sk1, sv1) = s.delta.get_key_value(b"zc/alpha".as_slice()).unwrap();
+            let (sk2, sv2) = s.delta.get_key_value(b"zc/beta".as_slice()).unwrap();
+            assert!(
+                std::ptr::eq(Arc::as_ptr(sk1), k1_ptr)
+                    && std::ptr::eq(ptr_of(sv1)?, v1_ptr)
+                    && std::ptr::eq(Arc::as_ptr(sk2), k2_ptr)
+                    && std::ptr::eq(ptr_of(sv2)?, v2_ptr)
+            );
+            assert_eq!(
+                (s.charged, s.lease.bytes(), store.overlay_pending_bytes()),
+                (
+                    expected_charge(&model),
+                    expected_charge(&model),
+                    expected_charge(&model)
+                )
+            );
         }
 
-        // Overwrite an existing delta key with a new OwnedOverlayOp -> value Arc moves zero-copy.
         let owned_update =
             group_commit::OwnedOverlayOp::from_op(OverlayOp::Put(b"zc/alpha", b"updated-alpha"));
-        let v1_new_ptr = owned_update
-            .value
-            .as_ref()
-            .map(Arc::as_ptr)
-            .ok_or_else(|| Error::Corruption("missing updated value".into()))?;
+        let v1_new_ptr = ptr_of(&owned_update.value)?;
         let owned_delete = group_commit::OwnedOverlayOp::from_op(OverlayOp::Delete(b"zc/beta"));
         model.insert(b"zc/alpha".to_vec(), Some(b"updated-alpha".to_vec()));
         model.insert(b"zc/beta".to_vec(), None);
-
-        let added2 = entry_charge(b"zc/alpha".len(), Some(b"updated-alpha"))
-            + entry_charge(b"zc/beta".len(), None);
-        store.commit_owned_overlay_epoch(vec![owned_update, owned_delete], added2)?;
-
-        {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            let (stored_k1, stored_v1) = state
-                .delta
-                .get_key_value(b"zc/alpha".as_slice())
-                .ok_or_else(|| Error::Corruption("missing zc/alpha after update".into()))?;
-            assert!(std::ptr::eq(Arc::as_ptr(stored_k1), k1_ptr));
-            assert!(std::ptr::eq(
-                stored_v1
-                    .as_ref()
-                    .map(Arc::as_ptr)
-                    .ok_or_else(|| Error::Corruption("missing updated stored_v1".into()))?,
-                v1_new_ptr
-            ));
-            assert_eq!(state.unique_entries, 2);
-            assert_eq!(state.charged, expected_charge(&model));
-            assert_eq!(state.lease.bytes(), state.charged);
-        }
-
-        assert_eq!(
-            store.get(b"zc/alpha")?.unwrap().as_slice(),
-            b"updated-alpha"
-        );
-        assert!(store.get(b"zc/beta")?.is_none());
-
-        drop(store);
-        let reopened = Store::open(
-            std::slice::from_ref(&path),
-            Limits::for_memory_budget(16 * 1024 * 1024)?,
+        store.commit_owned_overlay_epoch(
+            vec![owned_update, owned_delete],
+            entry_charge(b"zc/alpha".len(), Some(b"updated-alpha"))
+                + entry_charge(b"zc/beta".len(), None),
         )?;
-        assert_eq!(
-            reopened.get(b"zc/alpha")?.unwrap().as_slice(),
-            b"updated-alpha"
+        {
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            let (sk1, sv1) = s.delta.get_key_value(b"zc/alpha".as_slice()).unwrap();
+            assert!(
+                std::ptr::eq(Arc::as_ptr(sk1), k1_ptr) && std::ptr::eq(ptr_of(sv1)?, v1_new_ptr)
+            );
+            assert_eq!(
+                (s.unique_entries, s.charged, s.lease.bytes()),
+                (2, expected_charge(&model), expected_charge(&model))
+            );
+        }
+        assert!(
+            store.get(b"zc/alpha")?.unwrap().as_slice() == b"updated-alpha"
+                && store.get(b"zc/beta")?.is_none()
         );
-        assert!(reopened.get(b"zc/beta")?.is_none());
+        drop(store);
+
+        let reopened = open_store(dir.path(), "delta-overlay-owned-zero-copy.img", limits);
+        assert!(
+            reopened.get(b"zc/alpha")?.unwrap().as_slice() == b"updated-alpha"
+                && reopened.get(b"zc/beta")?.is_none()
+        );
         Ok(())
     }
 
     #[test]
     fn soft_watermark_proactive_chunk_flush_drains_without_early_wal_checkpoint() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("delta-overlay-soft-watermark.img");
-        let limits = Limits::for_memory_budget(4 * 1024 * 1024)?;
-        let store = Store::new(Group::create_image(&path, 32 << 20)?, limits)?;
+        let store = create_store(
+            dir.path(),
+            "delta-overlay-soft-watermark.img",
+            32 << 20,
+            Limits::for_memory_budget(4 << 20)?,
+        );
         store.set_overlay_flush_threshold_bytes(32 * 1024)?;
         assert_eq!(store.overlay_soft_watermark_bytes(), 24 * 1024);
 
-        let gen0 = store.generation()?;
-        let payload = vec![0xA5u8; 2048];
+        let (gen0, payload) = (store.generation()?, vec![0xA5u8; 2048]);
         let mut expected = BTreeMap::new();
-
-        // 11 entries * (64 + 8 + 2048) = 23,320 bytes < 24,576 (75% soft watermark).
         for i in 0u32..11 {
             let key = format!("sw/{i:05}").into_bytes();
             store.put_overlay(&key, &payload)?;
             expected.insert(key, payload.clone());
         }
-        assert_eq!(store.generation()?, gen0);
-        assert_eq!(store.overlay_pending_ops(), 11);
-        assert!(store.overlay_pending_bytes() < store.overlay_soft_watermark_bytes());
-        assert!(store.try_flush_delta_overlay_proactive()?.is_none());
+        assert!(
+            store.generation()? == gen0
+                && store.overlay_pending_ops() == 11
+                && store.overlay_pending_bytes() < store.overlay_soft_watermark_bytes()
+                && store.try_flush_delta_overlay_proactive()?.is_none()
+        );
 
-        // 12th entry crosses 24 KiB soft watermark while remaining well below 32 KiB hard limit,
-        // triggering a bounded proactive chunk flush without checkpointing the un-drained WAL.
-        let k11 = b"sw/00011".to_vec();
-        store.put_overlay(&k11, &payload)?;
-        expected.insert(k11, payload.clone());
-
-        let gen_after_soft = store.generation()?;
-        assert!(gen_after_soft > gen0);
-        let pending_after_soft = store.overlay_pending_bytes();
-        assert!(pending_after_soft > 0 && pending_after_soft < 24 * 1024);
+        store.put_overlay(b"sw/00011", &payload)?;
+        expected.insert(b"sw/00011".to_vec(), payload);
+        assert!(
+            store.generation()? > gen0
+                && store.overlay_pending_bytes() > 0
+                && store.overlay_pending_bytes() < 24 * 1024
+        );
 
         let wal_path = store.overlay_wal_path()?;
         {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert!(state.proactive_draining);
-            assert_eq!(state.lease.bytes(), state.charged);
-            assert_eq!(store.overlay_pending_bytes(), state.charged);
-            assert!(std::fs::metadata(&wal_path)?.len() > crate::PAGE_BYTES as u64);
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert!(
+                s.proactive_draining
+                    && s.lease.bytes() == s.charged
+                    && store.overlay_pending_bytes() == s.charged
+                    && std::fs::metadata(&wal_path)?.len() > crate::PAGE_BYTES as u64
+            );
         }
-
-        // Complete draining via non-blocking proactive steps; WAL checkpoints only when empty.
         let mut steps = 0usize;
         while store.overlay_pending_ops() > 0 {
-            let stats = store
-                .try_flush_delta_overlay_proactive()?
-                .ok_or_else(|| Error::Corruption("expected proactive flush step".into()))?;
-            assert!(stats.flushed_ops > 0);
+            assert!(
+                store
+                    .try_flush_delta_overlay_proactive()?
+                    .unwrap()
+                    .flushed_ops
+                    > 0
+            );
             steps += 1;
-            assert!(steps < 32, "proactive drain should converge rapidly");
+            assert!(steps < 32);
         }
         assert_eq!(store.overlay_pending_bytes(), 0);
         {
-            let state = store.inner.delta_overlay.lock_state(&store.inner)?;
-            assert!(!state.proactive_draining);
-            assert_eq!(state.lease.bytes(), 0);
-            assert_eq!(
-                std::fs::metadata(&wal_path)?.len(),
-                crate::PAGE_BYTES as u64
+            let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+            assert!(
+                !s.proactive_draining
+                    && s.lease.bytes() == 0
+                    && std::fs::metadata(&wal_path)?.len() == crate::PAGE_BYTES as u64
             );
         }
-
         for (k, v) in &expected {
             assert_eq!(store.get(k)?.unwrap().as_slice(), v.as_slice());
         }

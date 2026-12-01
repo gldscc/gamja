@@ -183,52 +183,34 @@ mod tests {
     use super::retention::MIN_CATCHUP_BYTES;
     use super::*;
     use crate::Pool;
+    use crate::replication::test_support::dummy_batch;
+    use crate::test_support::grp_id;
     use bytes::Bytes;
-    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicatedEntry};
     use std::{fs, path::Path, thread};
     use volume::Limits;
 
     fn test_batch(order: u64, payload_bytes: usize) -> ReplicatedBatch {
-        let payload = Bytes::from(vec![(order & 0xff) as u8; payload_bytes]);
-        ReplicatedBatch {
-            group: ReplicaGroupId([7; 16]),
-            term: AuthorityTerm(1),
-            leader: ReplicaId([1; 16]),
-            prev_order: order - 1,
-            prev_term: if order == 1 {
-                AuthorityTerm::ZERO
-            } else {
-                AuthorityTerm(1)
-            },
-            leader_commit: order,
-            entries: vec![ReplicatedEntry {
-                order,
-                epoch: 1,
-                origin_incarnation: [1; 16],
-                origin_sequence: order,
-                mutation: b"BLK1dummy".to_vec(),
-                payload_hash: ChunkId::from_bytes(&payload),
-                payload,
-            }],
-        }
+        dummy_batch(
+            grp_id(7),
+            1,
+            order,
+            u64::from(order > 1),
+            Bytes::from(vec![(order & 0xff) as u8; payload_bytes]),
+        )
     }
 
     fn segment_orders_on_disk(dir: &Path) -> Result<Vec<u64>> {
-        let mut orders = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if let Some(stem) = name
-                .strip_prefix("seg-")
-                .and_then(|s| s.strip_suffix(".clog"))
-                && let Ok(order) = stem.parse::<u64>()
-            {
-                orders.push(order);
-            }
-        }
+        let mut orders: Vec<u64> = fs::read_dir(dir)?
+            .filter_map(|e| {
+                e.ok()?
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("seg-")?
+                    .strip_suffix(".clog")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
         orders.sort_unstable();
         Ok(orders)
     }
@@ -236,8 +218,8 @@ mod tests {
     #[test]
     fn eviction_dequeues_oldest_segments_in_order_and_unlinks_from_disk() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let img = dir.path().join("store.img");
-        let store = Pool::create_image(&img, 64 << 20, Limits::default())?.raw_store();
+        let store = Pool::create_image(dir.path().join("store.img"), 64 << 20, Limits::default())?
+            .raw_store();
         let clog_dir = dir.path().join("clog");
         let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
 
@@ -250,113 +232,109 @@ mod tests {
         }
 
         let earliest = log.earliest_retained_order();
-        assert!(earliest > 1, "oldest segments should be evicted");
-        assert_eq!(log.last_order(), 12);
-
-        // Verify disk segments match retained deque front-to-back and evicted files are gone.
-        let disk_orders = segment_orders_on_disk(&clog_dir)?;
-        assert!(!disk_orders.is_empty());
-        assert_eq!(disk_orders[0], earliest);
-        assert!(
-            !clog_dir.join("seg-00000000000000000001.clog").exists(),
-            "oldest segment file should be unlinked from disk"
-        );
+        assert!(earliest > 1 && log.last_order() == 12);
+        assert_eq!(segment_orders_on_disk(&clog_dir)?[0], earliest);
+        assert!(!clog_dir.join("seg-00000000000000000001.clog").exists());
 
         for &(order, digest) in &digests {
-            if order < earliest {
-                assert_eq!(log.lookup_digest(order, order), None);
-            } else {
-                assert_eq!(log.lookup_digest(order, order), Some(digest));
-            }
+            assert_eq!(
+                log.lookup_digest(order, order),
+                (order >= earliest).then_some(digest)
+            );
         }
-
         assert!(matches!(log.fetch(0, 16, 1 << 20), Err(Error::Conflict(_))));
-
         let slice = log.fetch(earliest - 1, 64, 1 << 20)?;
         assert_eq!(slice.earliest_retained_order, earliest);
         assert!(!slice.has_more);
-        let fetched_orders: Vec<u64> = slice.batches.iter().map(|b| b.first_order()).collect();
-        let expected_orders: Vec<u64> = (earliest..=12).collect();
-        assert_eq!(fetched_orders, expected_orders);
+        assert_eq!(
+            slice
+                .batches
+                .iter()
+                .map(|b| b.first_order())
+                .collect::<Vec<_>>(),
+            (earliest..=12).collect::<Vec<_>>()
+        );
 
-        // Reopen confirms out-of-lock unlink + sync_dir left durable contiguous segments.
         let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened.earliest_retained_order(), earliest);
-        assert_eq!(reopened.last_order(), 12);
-        assert_eq!(reopened.total_bytes(), log.total_bytes());
+        assert_eq!(
+            (
+                reopened.earliest_retained_order(),
+                reopened.last_order(),
+                reopened.total_bytes()
+            ),
+            (earliest, 12, log.total_bytes())
+        );
         Ok(())
     }
 
     #[test]
     fn concurrent_fetch_during_eviction_preserves_state_and_never_corrupts() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let img = dir.path().join("store.img");
-        let store = Pool::create_image(&img, 64 << 20, Limits::default())?.raw_store();
+        let store = Pool::create_image(dir.path().join("store.img"), 64 << 20, Limits::default())?
+            .raw_store();
         let clog_dir = dir.path().join("clog-concurrent");
         let log = Arc::new(CatchupLog::open(
             clog_dir.clone(),
             store.clone(),
             MIN_CATCHUP_BYTES,
         )?);
-
         for order in 1..=4u64 {
             log.append(&test_batch(order, 20 * 1024))?;
         }
 
         let target_order = 40u64;
         thread::scope(|scope| -> Result<()> {
-            let writer_log = Arc::clone(&log);
+            let w_log = Arc::clone(&log);
             let writer = scope.spawn(move || -> Result<()> {
                 for order in 5..=target_order {
-                    writer_log.append(&test_batch(order, 20 * 1024))?;
-                    assert!(writer_log.total_bytes() <= MIN_CATCHUP_BYTES);
+                    w_log.append(&test_batch(order, 20 * 1024))?;
+                    assert!(w_log.total_bytes() <= MIN_CATCHUP_BYTES);
                 }
                 Ok(())
             });
-
-            let mut readers = Vec::new();
-            for _ in 0..2 {
-                let reader_log = Arc::clone(&log);
-                readers.push(scope.spawn(move || -> Result<()> {
-                    let mut cursor = 0u64;
-                    while cursor < target_order {
-                        match reader_log.fetch(cursor, 4, 256 * 1024) {
-                            Ok(slice) => {
-                                for batch in &slice.batches {
-                                    assert_eq!(batch.first_order(), cursor + 1);
-                                    cursor = batch.last_order();
-                                    let _ = reader_log.lookup_digest(cursor, cursor);
-                                }
-                                if slice.batches.is_empty()
-                                    && reader_log.last_order() == target_order
-                                {
-                                    break;
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn({
+                        let r_log = Arc::clone(&log);
+                        move || -> Result<()> {
+                            let mut cursor = 0u64;
+                            while cursor < target_order {
+                                match r_log.fetch(cursor, 4, 256 * 1024) {
+                                    Ok(slice) => {
+                                        for b in &slice.batches {
+                                            assert_eq!(b.first_order(), cursor + 1);
+                                            cursor = b.last_order();
+                                            let _ = r_log.lookup_digest(cursor, cursor);
+                                        }
+                                        if slice.batches.is_empty()
+                                            && r_log.last_order() == target_order
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(Error::Conflict(_)) => {
+                                        cursor = r_log.earliest_retained_order().saturating_sub(1)
+                                    }
+                                    Err(e) => return Err(e),
                                 }
                             }
-                            Err(Error::Conflict(_)) => {
-                                cursor = reader_log.earliest_retained_order().saturating_sub(1);
-                            }
-                            Err(err) => return Err(err),
+                            Ok(())
                         }
-                    }
-                    Ok(())
-                }));
-            }
-
+                    })
+                })
+                .collect();
             writer.join().expect("catchup writer panicked")?;
-            for reader in readers {
-                reader.join().expect("catchup reader panicked")?;
+            for r in readers {
+                r.join().expect("catchup reader panicked")?;
             }
             Ok(())
         })?;
 
-        assert_eq!(log.last_order(), target_order);
-        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
+        assert!(log.last_order() == target_order && log.total_bytes() <= MIN_CATCHUP_BYTES);
         let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened.last_order(), target_order);
         assert_eq!(
-            reopened.earliest_retained_order(),
-            log.earliest_retained_order()
+            (reopened.last_order(), reopened.earliest_retained_order()),
+            (target_order, log.earliest_retained_order())
         );
         Ok(())
     }

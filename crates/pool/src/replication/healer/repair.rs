@@ -220,75 +220,34 @@ fn get_or_build_cluster_map<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::replication::{ErasureScheme, ReplicaGroupId, SegmentId, ShardDigest};
-    use placement::{
-        MediaClass, TierRole, default_primary_affinity, replication::plan_shard_replacement,
-    };
+    use crate::test_support::{grp_id, make_target, seg_id};
+    use contracts::replication::{ErasureScheme, ShardDigest};
+    use placement::replication::plan_shard_replacement;
     use std::sync::Arc;
-
-    fn id_replica(n: u8) -> ReplicaId {
-        let mut b = [0u8; 16];
-        b[15] = n;
-        ReplicaId(b)
-    }
-
-    fn id_group(n: u8) -> ReplicaGroupId {
-        let mut b = [0u8; 16];
-        b[15] = n;
-        ReplicaGroupId(b)
-    }
-
-    fn id_segment(n: u8) -> SegmentId {
-        let mut b = [0u8; 16];
-        b[15] = n;
-        SegmentId(b)
-    }
-
-    fn make_target(idx: u8, rack: &str) -> ReplicaTarget {
-        ReplicaTarget {
-            replica: id_replica(idx),
-            pool: format!("{idx:032x}"),
-            node: format!("node-{idx:02}"),
-            zone: None,
-            rack: Some(rack.to_owned()),
-            backing_devices: vec![format!("nvme-{idx:02}")],
-            capacity_bytes: 100 << 30,
-            unavailable_bytes: 0,
-            weight: 1,
-            media_class: MediaClass::default(),
-            tier_role: TierRole::default(),
-            labels: BTreeMap::new(),
-            primary_affinity: default_primary_affinity(),
-            draining: false,
-            unhealthy: false,
-        }
-    }
 
     fn make_manifest(seg: u8, targets: &[ReplicaTarget], epoch: u64) -> Result<StripeManifest> {
         let scheme = ErasureScheme::RS_2_1;
         let segment_bytes = 64 * 1024;
-        let shard_bytes = scheme.shard_bytes_for(segment_bytes)?;
         let digest = ShardDigest::from_bytes(b"healer-test-shard");
-        let shards = targets[..scheme.total_shards()]
-            .iter()
-            .enumerate()
-            .map(|(idx, target)| ShardPlacement {
-                shard_index: idx as u8,
-                replica: target.replica,
-                node: target.node.clone(),
-                digest,
-            })
-            .collect();
         let manifest = StripeManifest {
             version: StripeManifest::VERSION,
-            segment: id_segment(seg),
-            group: id_group(1),
+            segment: seg_id(seg),
+            group: grp_id(1),
             manifest_epoch: epoch,
             scheme,
             segment_bytes,
-            shard_bytes,
+            shard_bytes: scheme.shard_bytes_for(segment_bytes)?,
             segment_digest: ShardDigest::from_bytes(b"healer-test-segment"),
-            shards,
+            shards: targets[..scheme.total_shards()]
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| ShardPlacement {
+                    shard_index: idx as u8,
+                    replica: t.replica,
+                    node: t.node.clone(),
+                    digest,
+                })
+                .collect(),
             state: StripeState::Sealed,
             hot_local_released: false,
         };
@@ -298,40 +257,29 @@ mod tests {
 
     #[test]
     fn lazy_cluster_map_reuses_tree_and_matches_plan_shard_replacement() -> Result<()> {
-        let mut targets: Vec<ReplicaTarget> = (1..=6u8)
-            .map(|idx| make_target(idx, &format!("rack-{idx}")))
+        let mut targets: Vec<_> = (1..=6u8)
+            .map(|i| make_target(i, &format!("rack-{i}")))
             .collect();
         targets[0].unhealthy = true;
+        let (mut cached, policy) = (None, PlacementPolicy::default());
+        let first_tree_ptr = Arc::clone(get_or_build_cluster_map(&mut cached, &targets)?.tree());
 
-        let mut cached: Option<ClusterMap> = None;
-        let policy = PlacementPolicy::default();
-
-        let first_tree_ptr = {
+        for idx in 1..=5u8 {
+            let manifest = make_manifest(idx, &targets, u64::from(idx))?;
+            let exclude = BTreeSet::from([manifest.shards[0].replica]);
             let map = get_or_build_cluster_map(&mut cached, &targets)?;
-            Arc::clone(map.tree())
-        };
-        assert!(cached.is_some());
-
-        for seg_idx in 1..=5u8 {
-            let manifest = make_manifest(seg_idx, &targets, u64::from(seg_idx))?;
-            let missing = [0u8];
-            let mut exclude = BTreeSet::new();
-            exclude.insert(manifest.shards[0].replica);
-
-            let map = get_or_build_cluster_map(&mut cached, &targets)?;
-            assert!(
-                Arc::ptr_eq(map.tree(), &first_tree_ptr),
-                "ClusterMap tree must be built once and reused across stripes"
+            assert!(Arc::ptr_eq(map.tree(), &first_tree_ptr));
+            assert_eq!(
+                map.plan_replacement(&manifest, &[0], &policy, &exclude)?,
+                plan_shard_replacement(&manifest, &[0], &targets, &exclude)?
             );
-
-            let reused = map.plan_replacement(&manifest, &missing, &policy, &exclude)?;
-            let direct = plan_shard_replacement(&manifest, &missing, &targets, &exclude)?;
-            assert_eq!(reused, direct);
         }
 
-        let mut empty_cache: Option<ClusterMap> = None;
-        let err = get_or_build_cluster_map(&mut empty_cache, &[]);
-        assert!(matches!(err, Err(Error::InvalidArgument(_))));
+        let mut empty_cache = None;
+        assert!(matches!(
+            get_or_build_cluster_map(&mut empty_cache, &[]),
+            Err(Error::InvalidArgument(_))
+        ));
         assert!(empty_cache.is_none());
         Ok(())
     }

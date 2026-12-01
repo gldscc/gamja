@@ -1,67 +1,35 @@
-use contracts::{BlobPort, DecisionOutbox, NamespacePort};
+use crate::support::{PartialRead, Unreadable, create_image, pattern_bytes as bytes, read_object};
+use contracts::{BlobPort, DecisionOutbox, NamespacePort, agent::OnlineGcRequest};
 use model::*;
 use pool::{
     Pool,
-    gc::{Options, collect},
+    gc::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine, Options, collect},
 };
 use std::{
-    io::{Cursor, Read},
+    io::Cursor,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-fn bytes(length: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed;
-    (0..length)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
-}
-
 fn body(pool: &Pool, object: &ObjectInfo) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    pool.user_objects()
-        .get_range(object, 0, object.size, &mut bytes)
-        .unwrap();
-    bytes
-}
-
-struct Unreadable;
-impl Read for Unreadable {
-    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-        panic!("receiver replay must not consume body")
-    }
-}
-
-struct Partial {
-    bytes: Cursor<Vec<u8>>,
-    left: usize,
-}
-impl Read for Partial {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        if self.left == 0 {
-            return Err(std::io::Error::other("interrupted upload"));
-        }
-        let length = output.len().min(self.left);
-        let n = self.bytes.read(&mut output[..length])?;
-        self.left -= n;
-        Ok(n)
-    }
+    read_object(pool.user_objects().as_ref(), object)
 }
 
 #[test]
 fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_roots() {
     let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("pool.img");
-    let live_bytes = bytes(300_000, 1);
-    let dead_bytes = bytes(1_400_000, 2);
-    let base_bytes = bytes(180_000, 3);
-    let prepared_bytes = bytes(170_000, 4);
-    let pending_bytes = bytes(2_500_000, 5);
-    let detached_bytes = bytes(200_000, 50);
+    let image = create_image(dir.path(), "pool.img", 384 << 20, volume::Limits::default()).unwrap();
+    let (live_bytes, dead_bytes, base_bytes, prepared_bytes, pending_bytes, detached_bytes) = (
+        bytes(300_000, 1),
+        bytes(1_400_000, 2),
+        bytes(180_000, 3),
+        bytes(170_000, 4),
+        bytes(2_500_000, 5),
+        bytes(200_000, 50),
+    );
     let request = PublicationRequest {
         dataset_id: DatasetId(1),
         key: "object".into(),
@@ -70,13 +38,9 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         condition: ObjectCondition::Missing,
         application_metadata: b"old metadata result".to_vec(),
     };
-    let original;
-    let current;
-    let prepared;
-    let inode;
-    let detached_receipt;
+    let (original, current, prepared, inode, detached_receipt);
     {
-        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
+        let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
         let objects = pool.user_objects();
         original = objects
             .publication()
@@ -119,7 +83,6 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
             )
             .unwrap();
 
-        // Filesystem open-unlinked orphan + private detached Node3 stage base.
         let fs = pool.filesystem(DatasetId(2), true).unwrap();
         inode = fs
             .replace_object(
@@ -149,8 +112,10 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         let mut namespace = b"filesystem/".to_vec();
         namespace.extend(2u64.to_be_bytes());
         let db = kv::Database::raw(pool.raw_store(), &namespace).unwrap();
-        let nodes = kv::TableDefinition::<u64, &[u8]>::new("nodes");
-        let stages = kv::TableDefinition::<u64, &[u8]>::new("stages");
+        let (nodes, stages) = (
+            kv::TableDefinition::<u64, &[u8]>::new("nodes"),
+            kv::TableDefinition::<u64, &[u8]>::new("stages"),
+        );
         let mut found = None;
         filesystem::roots::visit_snapshot_receipts(
             &db.begin_read().unwrap(),
@@ -191,7 +156,6 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         }
         fs.remove(1, "temporary").unwrap();
 
-        // Prepared blob and protocol state large record.
         prepared = pool
             .blob()
             .prepare(
@@ -204,7 +168,6 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
             .unwrap()
             .save("large", &vec![9; 80_000])
             .unwrap();
-
         drop((fs, db, objects));
         pool.drain(Duration::from_secs(2)).unwrap();
         let stats = collect(&pool, Options::default()).unwrap();
@@ -213,22 +176,22 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
                 && stats.pruned_locators > 0
                 && stats.pruned_hash_entries > 0
         );
-        assert!(stats.retired_operations > 0);
-        assert!(stats.copied_chunks > 0);
-        assert!(stats.physical.free_segments > 0);
+        assert!(
+            stats.retired_operations > 0
+                && stats.copied_chunks > 0
+                && stats.physical.free_segments > 0
+        );
     }
 
-    // Reopen and verify all roots survived and second GC is a no-op.
     {
         let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
         let objects = pool.user_objects();
         assert_eq!(
-            body(&pool, &objects.head_object(DatasetId(1), "object").unwrap()),
-            live_bytes
-        );
-        assert_eq!(
-            body(&pool, &objects.head_object(DatasetId(1), "shared").unwrap()),
-            live_bytes
+            (
+                body(&pool, &objects.head_object(DatasetId(1), "object").unwrap()),
+                body(&pool, &objects.head_object(DatasetId(1), "shared").unwrap())
+            ),
+            (live_bytes.clone(), live_bytes.clone())
         );
         assert!(pool.metadata().scan_outbox(None, 128).unwrap().is_empty());
         assert_eq!(
@@ -272,13 +235,15 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         fs.read(inode, 0, &mut fs_out).unwrap();
         let mut expected = base_bytes.clone();
         expected[10..15].copy_from_slice(b"dirty");
-        assert_eq!(fs_out, expected);
         assert_eq!(
-            pool.protocol_records("gc-state")
-                .unwrap()
-                .load("large")
-                .unwrap(),
-            Some(contracts::StateValue::from(vec![9; 80_000]))
+            (
+                fs_out,
+                pool.protocol_records("gc-state")
+                    .unwrap()
+                    .load("large")
+                    .unwrap()
+            ),
+            (expected, Some(contracts::StateValue::from(vec![9; 80_000])))
         );
         let unique = pool.blob().stats().unwrap().unique_chunks;
         objects
@@ -299,21 +264,29 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         );
     }
 
-    // Interrupted Pending stream prefix survives GC and resumes with the same operation ID.
     {
-        let pending_img = dir.path().join("pending.img");
+        let pending_img = create_image(
+            dir.path(),
+            "pending.img",
+            384 << 20,
+            volume::Limits::default(),
+        )
+        .unwrap();
         let operation = OperationId(123);
         {
-            let pool =
-                Pool::create_image(&pending_img, 384 << 20, volume::Limits::default()).unwrap();
+            let pool = Pool::open(
+                std::slice::from_ref(&pending_img),
+                volume::Limits::default(),
+            )
+            .unwrap();
             assert!(
                 pool.blob()
                     .prepare(
                         DatasetId(7),
                         operation,
-                        &mut Partial {
+                        &mut PartialRead {
                             bytes: Cursor::new(pending_bytes.clone()),
-                            left: 1_800_000,
+                            left: 1_800_000
                         }
                     )
                     .is_err()
@@ -341,9 +314,8 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         assert_eq!(out, pending_bytes);
     }
 
-    // Repeated tiny live appends across GC passes keep reusing the same payload tail segment.
-    let tiny_img = dir.path().join("tiny.img");
-    drop(Pool::create_image(&tiny_img, 320 << 20, volume::Limits::default()).unwrap());
+    let tiny_img =
+        create_image(dir.path(), "tiny.img", 320 << 20, volume::Limits::default()).unwrap();
     for round in 0..4 {
         let pool = Pool::open(std::slice::from_ref(&tiny_img), volume::Limits::default()).unwrap();
         pool.user_objects()
@@ -362,18 +334,17 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
     let mut prefix = pool::blob::PREFIX.to_vec();
     prefix.push(b'l');
     let mut rows = pool.raw_store().export(Some(&prefix)).unwrap();
-    let mut segment = None;
-    let mut count = 0;
+    let (mut segment, mut count) = (None, 0);
     while let Some(row) = rows.next_row().unwrap() {
         if !row.key().starts_with(&prefix) {
             break;
         }
-        let (address, _) = pool::blob::NativeBlob::payload_reference(row.key(), row.value())
+        let (addr, _) = pool::blob::NativeBlob::payload_reference(row.key(), row.value())
             .unwrap()
             .unwrap();
-        let identity = (address.device, address.segment, address.generation);
-        assert!(segment.is_none_or(|value| value == identity));
-        segment = Some(identity);
+        let id = (addr.device, addr.segment, addr.generation);
+        assert!(segment.is_none_or(|v| v == id));
+        segment = Some(id);
         count += 1;
     }
     assert_eq!(count, 4);
@@ -382,109 +353,100 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
 #[test]
 fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_limits() {
     let dir = tempfile::tempdir().unwrap();
-
-    // 1. Each GC pass relocates only one mixed segment and never repeats all live tails.
     {
-        let image = dir.path().join("mixed.img");
-        let a = bytes(100_000, 40);
-        let b = bytes(110_000, 41);
+        let image = create_image(
+            dir.path(),
+            "mixed.img",
+            384 << 20,
+            volume::Limits::default(),
+        )
+        .unwrap();
+        let (a, b) = (bytes(100_000, 40), bytes(110_000, 41));
+        let seed = |dead: &str, dead_seed: u64, live: &str, live_bytes: &[u8]| {
+            let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+            let objs = pool.user_objects();
+            objs.put_object(
+                DatasetId(1),
+                dead,
+                &mut Cursor::new(bytes(
+                    1_200_000 + (dead_seed as usize - 42) * 100_000,
+                    dead_seed,
+                )),
+                ObjectCondition::Missing,
+                &[],
+            )
+            .unwrap();
+            objs.put_object(
+                DatasetId(1),
+                live,
+                &mut Cursor::new(live_bytes),
+                ObjectCondition::Missing,
+                &[],
+            )
+            .unwrap();
+            objs.delete_object(DatasetId(1), dead, ObjectCondition::Any)
+                .unwrap();
+            pool
+        };
         {
-            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
-            let objects = pool.user_objects();
-            objects
-                .put_object(
-                    DatasetId(1),
-                    "dead-a",
-                    &mut Cursor::new(bytes(1_200_000, 42)),
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .unwrap();
-            objects
-                .put_object(
-                    DatasetId(1),
-                    "a",
-                    &mut Cursor::new(&a),
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .unwrap();
-            objects
-                .delete_object(DatasetId(1), "dead-a", ObjectCondition::Any)
-                .unwrap();
-            drop(objects);
+            let pool = seed("dead-a", 42, "a", &a);
             pool.drain(Duration::from_secs(2)).unwrap();
             pool.raw_store()
-                .maintenance(|session| {
-                    session.group().seal_active_segments()?;
-                    let root = session.group().root();
-                    session.group().commit(root)?;
+                .maintenance(|s| {
+                    s.group().seal_active_segments()?;
+                    let r = s.group().root();
+                    s.group().commit(r)?;
                     Ok(())
                 })
                 .unwrap();
         }
         {
-            let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-            let objects = pool.user_objects();
-            objects
-                .put_object(
-                    DatasetId(1),
-                    "dead-b",
-                    &mut Cursor::new(bytes(1_300_000, 43)),
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .unwrap();
-            objects
-                .put_object(
-                    DatasetId(1),
-                    "b",
-                    &mut Cursor::new(&b),
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .unwrap();
-            objects
-                .delete_object(DatasetId(1), "dead-b", ObjectCondition::Any)
-                .unwrap();
-            drop(objects);
+            let pool = seed("dead-b", 43, "b", &b);
             pool.drain(Duration::from_secs(2)).unwrap();
             let first = collect(&pool, Options::default()).unwrap();
-            assert!(first.copied_bytes > 0 && first.copied_bytes < 150_000);
-            assert!(first.pruned_locators > 0);
+            assert!(
+                first.copied_bytes > 0 && first.copied_bytes < 150_000 && first.pruned_locators > 0
+            );
         }
         {
             let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
             assert_eq!(
-                body(
-                    &pool,
-                    &pool.user_objects().head_object(DatasetId(1), "a").unwrap()
+                (
+                    body(
+                        &pool,
+                        &pool.user_objects().head_object(DatasetId(1), "a").unwrap()
+                    ),
+                    body(
+                        &pool,
+                        &pool.user_objects().head_object(DatasetId(1), "b").unwrap()
+                    )
                 ),
-                a
-            );
-            assert_eq!(
-                body(
-                    &pool,
-                    &pool.user_objects().head_object(DatasetId(1), "b").unwrap()
-                ),
-                b
+                (a.clone(), b.clone())
             );
             pool.drain(Duration::from_secs(2)).unwrap();
             let second = collect(&pool, Options::default()).unwrap();
-            assert!(second.copied_bytes > 0 && second.copied_bytes <= (a.len() + b.len()) as u64);
-            assert!(second.pruned_locators > 0);
+            assert!(
+                second.copied_bytes > 0
+                    && second.copied_bytes <= (a.len() + b.len()) as u64
+                    && second.pruned_locators > 0
+            );
         }
         let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
         pool.drain(Duration::from_secs(2)).unwrap();
         assert_eq!(collect(&pool, Options::default()).unwrap().copied_chunks, 0);
     }
 
-    // 2. Live namespace pointing to ABORTED stage fails closed without mutating namespace.
     {
-        let image = dir.path().join("aborted-ref.img");
+        let image = create_image(
+            dir.path(),
+            "aborted-ref.img",
+            384 << 20,
+            volume::Limits::default(),
+        )
+        .unwrap();
         let original;
         {
-            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
+            let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
             original = pool
                 .user_objects()
                 .put_object(
@@ -504,9 +466,9 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
             key.extend(receipt.operation_id.0.to_be_bytes());
             pool.raw_store()
                 .transaction(|tx| {
-                    let mut value = tx.get(&key)?.unwrap().to_vec();
-                    value[4] = 3;
-                    tx.put(&key, &value)
+                    let mut v = tx.get(&key)?.unwrap().to_vec();
+                    v[4] = 3;
+                    tx.put(&key, &v)
                 })
                 .unwrap();
             pool.drain(Duration::from_secs(2)).unwrap();
@@ -515,17 +477,17 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                 Err(Error::Corruption(_))
             ));
         }
-        let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
         assert_eq!(
-            pool.user_objects()
+            Pool::open(&[image], volume::Limits::default())
+                .unwrap()
+                .user_objects()
                 .head_object(DatasetId(1), "object")
                 .unwrap(),
             original
         );
     }
 
-    // 3. Scratch mark-page and pool-capacity limits reject before rewrite and keep current bytes.
-    for (idx, (capacity, options)) in [
+    for (idx, (cap, opts)) in [
         (
             384 << 20,
             Options {
@@ -533,15 +495,21 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                 ..Options::default()
             },
         ),
-        (64 * 1024 * 1024, Options::default()),
+        (64 << 20, Options::default()),
     ]
     .into_iter()
     .enumerate()
     {
-        let image = dir.path().join(format!("scratch-{idx}.img"));
+        let image = create_image(
+            dir.path(),
+            &format!("scratch-{idx}.img"),
+            cap,
+            volume::Limits::default(),
+        )
+        .unwrap();
         let input = bytes(2_000_000, 70);
         {
-            let pool = Pool::create_image(&image, capacity, volume::Limits::default()).unwrap();
+            let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
             pool.user_objects()
                 .put_object(
                     DatasetId(1),
@@ -553,7 +521,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                 .unwrap();
             pool.drain(Duration::from_secs(2)).unwrap();
             assert!(matches!(
-                collect(&pool, options),
+                collect(&pool, opts),
                 Err(Error::ResourceExhausted(_))
             ));
         }
@@ -573,23 +541,18 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
 
 #[test]
 fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thresholds() {
-    use contracts::agent::OnlineGcRequest;
-    use pool::gc::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    };
-
-    // 1. 3-phase online GC under active concurrent foreground reads & writes:
-    //    0 corruption, 0 clobbered keys, mixed segment compacted & reclaimed, survives reopen.
     {
         let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("online-concurrent.img");
+        let image = create_image(
+            dir.path(),
+            "online-concurrent.img",
+            384 << 20,
+            volume::Limits::default(),
+        )
+        .unwrap();
         let pool =
-            Arc::new(Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap());
+            Arc::new(Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap());
         let objects = pool.user_objects();
-
-        // Populate segment 0 with ~1.5 MiB dead + ~200 KiB live (~12% live -> well below 50%).
         let live_keep = bytes(200_000, 101);
         objects
             .put_object(
@@ -612,7 +575,6 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         objects
             .delete_object(DatasetId(1), "dead-big", ObjectCondition::Any)
             .unwrap();
-        // Close the mixed segment online (zero drain!) so Phase 1/2/3 can compact & reclaim it.
         pool.raw_store().seal_active_data_segments().unwrap();
 
         let engine = Arc::new(
@@ -627,125 +589,112 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             )
             .unwrap(),
         );
+        let (stop, writes_done, reads_done) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let writes_done = Arc::new(AtomicU64::new(0));
-        let reads_done = Arc::new(AtomicU64::new(0));
-
-        // Concurrent foreground writer overwriting and creating keys continuously.
-        let writer_pool = pool.clone();
-        let writer_stop = stop.clone();
-        let writer_count = writes_done.clone();
-        let writer = std::thread::spawn(move || {
-            let svc = writer_pool.user_objects();
-            let mut seq = 0u64;
-            while !writer_stop.load(Ordering::Acquire) {
-                let key = format!("hot-{}", seq % 8);
-                let payload = format!("version-{seq:06}-payload-data").into_bytes();
-                match svc.put_object(
-                    DatasetId(1),
-                    &key,
-                    &mut Cursor::new(&payload),
-                    ObjectCondition::Any,
-                    &[],
-                ) {
-                    Ok(info) => {
-                        let got = body(&writer_pool, &info);
-                        assert_eq!(got, payload, "concurrent writer saw clobbered value");
-                        writer_count.fetch_add(1, Ordering::Relaxed);
-                        seq += 1;
+        let writer = std::thread::spawn({
+            let (wp, ws, wc) = (pool.clone(), stop.clone(), writes_done.clone());
+            move || {
+                let svc = wp.user_objects();
+                let mut seq = 0u64;
+                while !ws.load(Ordering::Acquire) {
+                    let payload = format!("version-{seq:06}-payload-data").into_bytes();
+                    match svc.put_object(
+                        DatasetId(1),
+                        &format!("hot-{}", seq % 8),
+                        &mut Cursor::new(&payload),
+                        ObjectCondition::Any,
+                        &[],
+                    ) {
+                        Ok(info) => {
+                            assert_eq!(body(&wp, &info), payload);
+                            wc.fetch_add(1, Ordering::Relaxed);
+                            seq += 1;
+                        }
+                        Err(Error::ResourceExhausted(_)) => {
+                            std::thread::sleep(Duration::from_millis(1))
+                        }
+                        Err(e) => panic!("unexpected foreground write error during online GC: {e}"),
                     }
-                    Err(Error::ResourceExhausted(_)) => {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(err) => panic!("unexpected foreground write error during online GC: {err}"),
+                }
+                seq
+            }
+        });
+        let reader = std::thread::spawn({
+            let (rp, rs, rc, exp) = (
+                pool.clone(),
+                stop.clone(),
+                reads_done.clone(),
+                live_keep.clone(),
+            );
+            move || {
+                let svc = rp.user_objects();
+                while !rs.load(Ordering::Acquire) {
+                    let info = svc.head_object(DatasetId(1), "keep-me").unwrap();
+                    assert_eq!(body(&rp, &info), exp);
+                    rc.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            seq
         });
 
-        // Concurrent foreground reader hammering `keep-me` with 0ms pause.
-        let reader_pool = pool.clone();
-        let reader_stop = stop.clone();
-        let reader_count = reads_done.clone();
-        let expected_keep = live_keep.clone();
-        let reader = std::thread::spawn(move || {
-            let svc = reader_pool.user_objects();
-            while !reader_stop.load(Ordering::Acquire) {
-                let info = svc.head_object(DatasetId(1), "keep-me").unwrap();
-                let got = body(&reader_pool, &info);
-                assert_eq!(
-                    got, expected_keep,
-                    "reader saw corrupted keep-me during online GC"
-                );
-                reader_count.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-
-        // Give foreground threads a brief head start, then run Online GC live!
         while writes_done.load(Ordering::Relaxed) < 5 || reads_done.load(Ordering::Relaxed) < 5 {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let report1 = engine.run_once(OnlineGcRequest::default()).unwrap();
-        assert!(report1.ran);
-        // Run a second pass in case any reader pin deferred reclamation during pass 1.
-        let report2 = engine.run_once(OnlineGcRequest::default()).unwrap();
-        assert!(report2.ran);
-
+        assert!(engine.run_once(OnlineGcRequest::default()).unwrap().ran);
+        assert!(engine.run_once(OnlineGcRequest::default()).unwrap().ran);
         stop.store(true, Ordering::Release);
         let written = writer.join().unwrap();
         reader.join().unwrap();
-        assert!(written >= 5);
-        assert!(reads_done.load(Ordering::Relaxed) >= 5);
+        assert!(written >= 5 && reads_done.load(Ordering::Relaxed) >= 5);
 
-        // One final reclamation flush after concurrent readers stop guarantees physical reclaim.
-        let report3 = engine.run_once(OnlineGcRequest::default()).unwrap();
+        let _r3 = engine.run_once(OnlineGcRequest::default()).unwrap();
         let snap = engine.snapshot();
-        assert!(snap.runs_total >= 3);
         assert!(
-            snap.compacted_chunks_total > 0 && snap.compacted_bytes_total > 0,
-            "expected surviving live chunks to be compacted: {snap:?} r1={report1:?} r2={report2:?} r3={report3:?}"
-        );
-        assert!(
-            snap.reclaimed_bytes_total >= volume::SEGMENT_BYTES,
-            "expected mixed segment to be physically reclaimed: {snap:?} r1={report1:?} r2={report2:?} r3={report3:?}"
+            snap.runs_total >= 3
+                && snap.compacted_chunks_total > 0
+                && snap.compacted_bytes_total > 0
+                && snap.reclaimed_bytes_total >= volume::SEGMENT_BYTES
         );
         assert!(pool.raw_store().reusable_free_segments() >= 1);
+        drop((objects, engine, pool));
 
-        // Verify live object + all hot keys survive reopen and pass strict offline GC check.
-        drop(objects);
-        drop(engine);
-        drop(pool);
         let reopened = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-        let obj = reopened
-            .user_objects()
-            .head_object(DatasetId(1), "keep-me")
-            .unwrap();
-        assert_eq!(body(&reopened, &obj), live_keep);
+        assert_eq!(
+            body(
+                &reopened,
+                &reopened
+                    .user_objects()
+                    .head_object(DatasetId(1), "keep-me")
+                    .unwrap()
+            ),
+            live_keep
+        );
         for slot in 0..8u64.min(written) {
-            let key = format!("hot-{slot}");
             let info = reopened
                 .user_objects()
-                .head_object(DatasetId(1), &key)
+                .head_object(DatasetId(1), &format!("hot-{slot}"))
                 .unwrap();
-            let data = body(&reopened, &info);
-            assert!(data.starts_with(b"version-"));
+            assert!(body(&reopened, &info).starts_with(b"version-"));
         }
         reopened.drain(Duration::from_secs(2)).unwrap();
         collect(&reopened, Options::default()).unwrap();
     }
 
-    // 2. Adaptive disk-pressure thresholds (50% Normal / 70% Elevated / 85% High),
-    //    dry-run non-mutation, epoch-deferred pinning, and bandwidth throttling.
     {
         let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("online-adaptive.img");
-        let pool = Pool::create_image(&image, 512 << 20, volume::Limits::default()).unwrap();
+        let image = create_image(
+            dir.path(),
+            "online-adaptive.img",
+            512 << 20,
+            volume::Limits::default(),
+        )
+        .unwrap();
+        let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
         let objects = pool.user_objects();
-
-        // Build a closed mixed segment with ~60% live (600 KiB live, 400 KiB dead; incompressible).
-        let live60 = bytes(600_000, 201);
-        let dead40 = bytes(400_000, 202);
+        let (live60, dead40) = (bytes(600_000, 201), bytes(400_000, 202));
         objects
             .put_object(
                 DatasetId(1),
@@ -769,7 +718,6 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             .unwrap();
         pool.raw_store().seal_active_data_segments().unwrap();
 
-        // Engine with tight 1 MiB/s ceiling to verify deterministic bandwidth throttling too.
         let engine = OnlineGcEngine::for_pool(
             &pool,
             OnlineGcConfig {
@@ -780,8 +728,6 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             },
         )
         .unwrap();
-
-        // Dry-run at Normal (50% threshold): 0 candidates, ran=false.
         let dry = engine
             .run_once_with_usage_override(
                 OnlineGcRequest {
@@ -791,24 +737,17 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 Some(50),
             )
             .unwrap();
-        assert!(!dry.ran);
-        assert!(dry.detail.contains("candidates=0"));
-
-        // Normal tier (<75%, threshold 50%): 60%-live segment MUST NOT be compacted.
+        assert!(!dry.ran && dry.detail.contains("candidates=0"));
         let r_normal = engine
             .run_once_with_usage_override(OnlineGcRequest::default(), Some(50))
             .unwrap();
-        assert!(r_normal.ran);
-        assert_eq!(
-            engine.snapshot().adaptive_threshold_tier,
-            AdaptiveThresholdTier::Normal
+        assert!(
+            r_normal.ran
+                && engine.snapshot().adaptive_threshold_tier == AdaptiveThresholdTier::Normal
+                && engine.snapshot().compacted_chunks_total == 0
         );
-        assert_eq!(engine.snapshot().compacted_chunks_total, 0);
 
-        // Pin a snapshot so Phase 3 defers reclamation into pending_free!
         let pinned = pool.raw_store().snapshot().unwrap();
-
-        // Elevated tier (75..85%, threshold 70%): 60%-live segment IS compacted & throttled!
         let started = std::time::Instant::now();
         let r_elevated = engine
             .run_once_with_usage_override(
@@ -820,39 +759,32 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             )
             .unwrap();
         let elapsed = started.elapsed();
-        assert!(r_elevated.ran);
-        assert_eq!(
-            engine.snapshot().adaptive_threshold_tier,
-            AdaptiveThresholdTier::Elevated
-        );
-        assert!(engine.snapshot().compacted_bytes_total >= 500_000);
-        // 600 KiB at Elevated 75% of 1 MiB/s (~768 KiB/s, burst 192 KiB) must throttle >= 300ms.
         assert!(
-            elapsed >= Duration::from_millis(250),
-            "expected bandwidth throttle >= 250ms, elapsed={elapsed:?}"
+            r_elevated.ran
+                && engine.snapshot().adaptive_threshold_tier == AdaptiveThresholdTier::Elevated
+                && engine.snapshot().compacted_bytes_total >= 500_000
         );
-        // Segment was retired into pending_free, HELD while `pinned` is alive!
-        assert_eq!(r_elevated.reclaimed_bytes, 0);
-        assert!(pool.raw_store().queued_pending_free_segments() >= 1);
+        assert!(
+            elapsed >= Duration::from_millis(250)
+                && r_elevated.reclaimed_bytes == 0
+                && pool.raw_store().queued_pending_free_segments() >= 1
+        );
         assert_eq!(
             body(&pool, &objects.head_object(DatasetId(1), "live60").unwrap()),
             live60
         );
 
-        // Drop `pinned`: next Online GC run immediately reclaims the queued segment!
         drop(pinned);
         let r_release = engine
             .run_once_with_usage_override(OnlineGcRequest::default(), Some(80))
             .unwrap();
-        assert!(r_release.reclaimed_bytes >= volume::SEGMENT_BYTES);
-        assert_eq!(pool.raw_store().queued_pending_free_segments(), 0);
-
-        // Seal the segment holding relocated `live60` so the next test segment starts clean at 78% live.
+        assert!(
+            r_release.reclaimed_bytes >= volume::SEGMENT_BYTES
+                && pool.raw_store().queued_pending_free_segments() == 0
+        );
         pool.raw_store().seal_active_data_segments().unwrap();
 
-        // Now build a closed mixed segment with ~78% live (780 KiB live, 220 KiB dead).
-        let live78 = bytes(780_000, 203);
-        let dead22 = bytes(220_000, 204);
+        let (live78, dead22) = (bytes(780_000, 203), bytes(220_000, 204));
         objects
             .put_object(
                 DatasetId(1),
@@ -876,17 +808,11 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             .unwrap();
         pool.raw_store().seal_active_data_segments().unwrap();
 
-        let compacted_before_high = engine.snapshot().compacted_bytes_total;
-        // Elevated tier (threshold 70%): 78%-live segment is NOT compacted.
+        let compacted_before = engine.snapshot().compacted_bytes_total;
         engine
             .run_once_with_usage_override(OnlineGcRequest::default(), Some(80))
             .unwrap();
-        assert_eq!(
-            engine.snapshot().compacted_bytes_total,
-            compacted_before_high
-        );
-
-        // High tier (>=85%, threshold 85%): 78%-live segment IS compacted & reclaimed!
+        assert_eq!(engine.snapshot().compacted_bytes_total, compacted_before);
         let r_high = engine
             .run_once_with_usage_override(
                 OnlineGcRequest {
@@ -896,19 +822,17 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 Some(88),
             )
             .unwrap();
-        assert_eq!(
-            engine.snapshot().adaptive_threshold_tier,
-            AdaptiveThresholdTier::High
-        );
-        assert!(engine.snapshot().compacted_bytes_total > compacted_before_high);
-        assert!(r_high.reclaimed_bytes >= volume::SEGMENT_BYTES);
-        assert_eq!(
-            body(&pool, &objects.head_object(DatasetId(1), "live78").unwrap()),
-            live78
+        assert!(
+            engine.snapshot().adaptive_threshold_tier == AdaptiveThresholdTier::High
+                && engine.snapshot().compacted_bytes_total > compacted_before
+                && r_high.reclaimed_bytes >= volume::SEGMENT_BYTES
         );
         assert_eq!(
-            body(&pool, &objects.head_object(DatasetId(1), "live60").unwrap()),
-            live60
+            (
+                body(&pool, &objects.head_object(DatasetId(1), "live78").unwrap()),
+                body(&pool, &objects.head_object(DatasetId(1), "live60").unwrap())
+            ),
+            (live78, live60)
         );
     }
 }

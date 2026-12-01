@@ -361,9 +361,10 @@ mod tests {
 
     #[test]
     fn object_owner_copy_rebase_and_strict_role_settlement_rules() -> Result<()> {
-        use contracts::block::VolumeId;
-        use contracts::routing::{OwnerEpoch, ShardId};
-
+        use contracts::{
+            block::VolumeId,
+            routing::{OwnerEpoch, ShardId},
+        };
         let root = tempfile::tempdir()?;
         let image = root.path().join("source.img");
         let limits = Limits::default;
@@ -379,7 +380,6 @@ mod tests {
         let source_instance = source.object_store_instance()?;
         drop(source);
 
-        // 1. Copy validates before publication, preserves existing dir on error, and reopens independently.
         let original = image_hash(&image)?;
         let source =
             OfflinePool::open_for_object_owner_copy(std::slice::from_ref(&image), None, limits())?;
@@ -416,21 +416,31 @@ mod tests {
 
         let destination = root.path().join("target");
         let copied = source.prepare_object_owner_copy(&destination, |pool| {
-            assert!(!destination.join("pool.img").exists());
-            assert_ne!(pool.object_store_instance()?, source_instance);
+            assert!(
+                !destination.join("pool.img").exists()
+                    && pool.object_store_instance()? != source_instance
+            );
             verify(pool)
         })?;
-        assert_eq!(copied, destination.canonicalize()?.join("pool.img"));
-        assert_eq!(fs::metadata(&destination)?.permissions().mode() & 0o077, 0);
-        assert!(!destination.join(".pool.stage").exists());
-        assert_eq!(image_hash(&image)?, original);
+        assert_eq!(
+            (
+                copied,
+                fs::metadata(&destination)?.permissions().mode() & 0o077,
+                destination.join(".pool.stage").exists(),
+                image_hash(&image)?
+            ),
+            (
+                destination.canonicalize()?.join("pool.img"),
+                0,
+                false,
+                original
+            )
+        );
         let source_approval = source.shared_anchor()?;
         drop(source);
-
         fs::remove_file(&image)?;
         fs::remove_dir_all(&source_approval)?;
 
-        // 2. Rebase verifies moved copy without mutating on validation error, then succeeds.
         let moved = root.path().join("moved");
         fs::rename(&destination, &moved)?;
         let moved_img = moved.join("pool.img");
@@ -439,7 +449,7 @@ mod tests {
         assert!(matches!(
             OfflinePool::rebase_object_owner_copy(moved_paths, None, limits(), |pool| {
                 verify(pool)?;
-                Err::<(), _>(Error::Conflict("test rejected owner validation".into()))
+                Err::<(), _>(Error::Conflict("rejected".into()))
             }),
             Err(Error::Conflict(_))
         ));
@@ -454,22 +464,21 @@ mod tests {
         verify(&reopened)?;
         drop(reopened);
 
-        // 3. Strict copy rejects Block/Files pools and unsettled bound S3, then succeeds once settled.
         for files in [false, true] {
             let role_img = root
                 .path()
                 .join(if files { "files.img" } else { "block.img" });
-            let source = Pool::create_image(&role_img, 16 << 20, limits())?;
+            let s = Pool::create_image(&role_img, 16 << 20, limits())?;
             if files {
-                source.filesystem(DATASET, true)?;
+                s.filesystem(DATASET, true)?;
             } else {
-                crate::block::NativeBlockShard::new(source.raw_store(), ShardId(0)).create_volume(
+                crate::block::NativeBlockShard::new(s.raw_store(), ShardId(0)).create_volume(
                     VolumeId([1; 16]),
                     OwnerEpoch(1),
                     4096,
                 )?;
             }
-            drop(source);
+            drop(s);
             assert!(matches!(
                 OfflinePool::open_for_object_owner_copy(&[role_img], None, limits()),
                 Err(Error::InvalidArgument(_))
@@ -479,13 +488,13 @@ mod tests {
         let shared = root.path().join("shared.img");
         drop(Pool::create_image(&shared, 16 << 20, limits())?);
         let owner = Owner::open_for_serving(std::slice::from_ref(&shared), None, limits())?;
-        let runtime = owner.runtime();
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_rt = Arc::clone(runtime);
-        let worker_stop = Arc::clone(&stop);
-        let dispatch = thread::spawn(move || {
-            while !worker_stop.load(Ordering::Acquire) {
-                let _ = worker_rt.dispatch_batch(Duration::from_millis(5));
+        let (runtime, stop) = (owner.runtime(), Arc::new(AtomicBool::new(false)));
+        let dispatch = thread::spawn({
+            let (rt, stop) = (Arc::clone(runtime), Arc::clone(&stop));
+            move || {
+                while !stop.load(Ordering::Acquire) {
+                    let _ = rt.dispatch_batch(Duration::from_millis(5));
+                }
             }
         });
         let payload = vec![0x5Au8; 32 * 1024];
@@ -504,7 +513,7 @@ mod tests {
 
         let before = image_hash(&shared)?;
         assert!(matches!(
-            OfflinePool::open_for_object_owner_copy(std::slice::from_ref(&shared), None, limits(),),
+            OfflinePool::open_for_object_owner_copy(std::slice::from_ref(&shared), None, limits()),
             Err(Error::Conflict(_))
         ));
         assert_eq!(image_hash(&shared)?, before);
@@ -523,7 +532,6 @@ mod tests {
             Ok(())
         })?;
         drop(source);
-
         fs::remove_file(&shared)?;
         fs::remove_dir_all(&src_approval)?;
         let reopened = OfflinePool::open_for_object_owner_copy(&[copied_img], None, limits())?;
