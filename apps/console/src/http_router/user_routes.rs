@@ -77,28 +77,203 @@ pub async fn authorize_user_http(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserRouteMethod {
+    Get,
+    Post,
+    Other,
+}
+
+impl UserRouteMethod {
+    fn from_http(method: &Method) -> Self {
+        match *method {
+            Method::GET => Self::Get,
+            Method::POST => Self::Post,
+            _ => Self::Other,
+        }
+    }
+
+    fn is_get(self) -> bool {
+        self == Self::Get
+    }
+
+    fn is_post(self) -> bool {
+        self == Self::Post
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UserRouteCtx<'a> {
+    auth: &'a UserHttpAuth,
+    method: UserRouteMethod,
+    path: &'a str,
+    query: &'a str,
+    body_bytes: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserExactRoute {
+    ObjectsCopy,
+    ObjectsPresign,
+    ObjectsSummary,
+    FilesRename,
+    RegistryCreateRepo,
+    StsCredentials,
+    Endpoints,
+}
+
+struct ExactRouteSpec {
+    method: UserRouteMethod,
+    path: &'static str,
+    route: UserExactRoute,
+}
+
+const EXACT_ROUTES: &[ExactRouteSpec] = &[
+    ExactRouteSpec {
+        method: UserRouteMethod::Post,
+        path: "/console/api/user/objects/copy",
+        route: UserExactRoute::ObjectsCopy,
+    },
+    ExactRouteSpec {
+        method: UserRouteMethod::Post,
+        path: "/console/api/user/objects/presign",
+        route: UserExactRoute::ObjectsPresign,
+    },
+    ExactRouteSpec {
+        method: UserRouteMethod::Get,
+        path: "/console/api/user/objects/summary",
+        route: UserExactRoute::ObjectsSummary,
+    },
+    ExactRouteSpec {
+        method: UserRouteMethod::Post,
+        path: "/console/api/user/files/rename",
+        route: UserExactRoute::FilesRename,
+    },
+    ExactRouteSpec {
+        method: UserRouteMethod::Post,
+        path: "/console/api/user/registry/repositories",
+        route: UserExactRoute::RegistryCreateRepo,
+    },
+    ExactRouteSpec {
+        method: UserRouteMethod::Post,
+        path: "/console/api/user/sts/credentials",
+        route: UserExactRoute::StsCredentials,
+    },
+    ExactRouteSpec {
+        method: UserRouteMethod::Get,
+        path: "/console/api/user/endpoints",
+        route: UserExactRoute::Endpoints,
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserDomain {
+    Tables,
+    Volumes,
+    Webhooks,
+    Branches,
+    Projections,
+    AutoRag,
+}
+
+struct DomainRouteSpec {
+    base_path: &'static str,
+    prefix: &'static str,
+    domain: UserDomain,
+}
+
+const DOMAIN_ROUTES: &[DomainRouteSpec] = &[
+    DomainRouteSpec {
+        base_path: "/console/api/user/tables",
+        prefix: "/console/api/user/tables/",
+        domain: UserDomain::Tables,
+    },
+    DomainRouteSpec {
+        base_path: "/console/api/user/volumes",
+        prefix: "/console/api/user/volumes/",
+        domain: UserDomain::Volumes,
+    },
+    DomainRouteSpec {
+        base_path: "/console/api/user/webhooks",
+        prefix: "/console/api/user/webhooks/",
+        domain: UserDomain::Webhooks,
+    },
+    DomainRouteSpec {
+        base_path: "/console/api/user/branches",
+        prefix: "/console/api/user/branches/",
+        domain: UserDomain::Branches,
+    },
+    DomainRouteSpec {
+        base_path: "/console/api/user/projections",
+        prefix: "/console/api/user/projections/",
+        domain: UserDomain::Projections,
+    },
+    DomainRouteSpec {
+        base_path: "/console/api/user/autorag",
+        prefix: "/console/api/user/autorag/",
+        domain: UserDomain::AutoRag,
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TablePostSubroute {
+    ItemsQuery,
+    ItemsPut,
+    ItemsUpdate,
+    ItemsDelete,
+    Delete,
+    HybridSearch,
+    MultiVecSearch,
+}
+
+/// Ordered table POST subroute suffixes (`/items/delete` MUST precede `/delete`).
+const TABLE_POST_SUBROUTES: &[(&str, TablePostSubroute)] = &[
+    ("/items/query", TablePostSubroute::ItemsQuery),
+    ("/items/put", TablePostSubroute::ItemsPut),
+    ("/items/update", TablePostSubroute::ItemsUpdate),
+    ("/items/delete", TablePostSubroute::ItemsDelete),
+    ("/delete", TablePostSubroute::Delete),
+    ("/hybrid-search", TablePostSubroute::HybridSearch),
+    ("/multivec-search", TablePostSubroute::MultiVecSearch),
+];
+
+fn match_exact_route(method: UserRouteMethod, path: &str) -> Option<UserExactRoute> {
+    EXACT_ROUTES
+        .iter()
+        .find(|spec| spec.method == method && spec.path == path)
+        .map(|spec| spec.route)
+}
+
+fn match_domain_route(path: &str) -> Option<(UserDomain, Option<&str>)> {
+    DOMAIN_ROUTES.iter().find_map(|spec| {
+        if path == spec.base_path {
+            Some((spec.domain, None))
+        } else {
+            path.strip_prefix(spec.prefix)
+                .map(|rest| (spec.domain, Some(rest)))
+        }
+    })
+}
+
+fn match_suffix_route<'a, T: Copy>(rest: &'a str, table: &[(&str, T)]) -> Option<(&'a str, T)> {
+    table
+        .iter()
+        .find_map(|&(suffix, route)| rest.strip_suffix(suffix).map(|id| (id, route)))
+}
+
+fn extract_segment_between<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    if !path.starts_with(prefix) || !path.ends_with(suffix) {
+        return None;
+    }
+    Some(
+        path.strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+            .unwrap_or(""),
+    )
+}
+
 pub(super) fn is_user_wave25_route(path: &str) -> bool {
-    matches!(
-        path,
-        "/console/api/user/objects/copy"
-            | "/console/api/user/objects/presign"
-            | "/console/api/user/objects/summary"
-            | "/console/api/user/files/rename"
-            | "/console/api/user/registry/repositories"
-            | "/console/api/user/tables"
-            | "/console/api/user/volumes"
-            | "/console/api/user/webhooks"
-            | "/console/api/user/sts/credentials"
-            | "/console/api/user/endpoints"
-            | "/console/api/user/branches"
-            | "/console/api/user/projections"
-            | "/console/api/user/autorag"
-    ) || path.starts_with("/console/api/user/branches/")
-        || path.starts_with("/console/api/user/projections/")
-        || path.starts_with("/console/api/user/autorag/")
-        || path.starts_with("/console/api/user/tables/")
-        || path.starts_with("/console/api/user/volumes/")
-        || path.starts_with("/console/api/user/webhooks/")
+    EXACT_ROUTES.iter().any(|spec| spec.path == path) || match_domain_route(path).is_some()
 }
 
 pub(super) fn map_user_error_response(err: &UserApiError) -> Response<BoxBody> {
@@ -118,15 +293,18 @@ impl RouterState {
         )
         .await?;
 
-        let is_get = *req.method() == Method::GET;
-        let is_post = *req.method() == Method::POST;
+        let method = UserRouteMethod::from_http(req.method());
         if !matches!(*req.method(), Method::GET | Method::HEAD)
-            && let Err(_err) = self.authority.check_write_allowed(&auth.principal, None)
+            && self
+                .authority
+                .check_write_allowed(&auth.principal, None)
+                .is_err()
         {
             return Err(UserApiError::Forbidden(
                 contracts::QUARANTINED_PRINCIPAL_MESSAGE,
             ));
         }
+
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
         let branch_hdr = req
@@ -139,135 +317,124 @@ impl RouterState {
                 .validate_user_branch_selector(&auth, Some(b))
                 .await?;
         }
-        let body_bytes = if is_post {
+
+        let body_bytes = if method.is_post() {
             read_json_body(req).await?
         } else {
             Bytes::new()
         };
 
-        let val = self
-            .dispatch_user_wave25(&auth, is_get, is_post, &path, &query, &body_bytes)
-            .await?;
+        let ctx = UserRouteCtx {
+            auth: &auth,
+            method,
+            path: &path,
+            query: &query,
+            body_bytes: &body_bytes,
+        };
+        let val = self.dispatch_user_wave25(ctx).await?;
         Ok(json_response(&val)?)
     }
 
-    async fn dispatch_user_wave25(
+    async fn dispatch_user_wave25(&self, ctx: UserRouteCtx<'_>) -> ApiResult<serde_json::Value> {
+        if let Some(exact) = match_exact_route(ctx.method, ctx.path) {
+            return self.dispatch_exact_user_route(ctx, exact).await;
+        }
+        let Some((domain, sub_path)) = match_domain_route(ctx.path) else {
+            return Err(Error::NotFound.into());
+        };
+        match domain {
+            UserDomain::Tables => self.dispatch_user_tables(ctx, sub_path).await,
+            UserDomain::Volumes => self.dispatch_user_volumes(ctx, sub_path).await,
+            UserDomain::Webhooks => self.dispatch_user_webhooks(ctx, sub_path).await,
+            UserDomain::Branches => {
+                self.handle_user_branches(
+                    ctx.auth,
+                    ctx.method.is_get(),
+                    ctx.method.is_post(),
+                    ctx.path,
+                    ctx.query,
+                    ctx.body_bytes,
+                )
+                .await
+            }
+            UserDomain::Projections => {
+                self.handle_user_projections(
+                    ctx.auth,
+                    ctx.method.is_get(),
+                    ctx.method.is_post(),
+                    ctx.path,
+                    ctx.query,
+                    ctx.body_bytes,
+                )
+                .await
+            }
+            UserDomain::AutoRag => {
+                self.handle_user_autorag(
+                    ctx.auth,
+                    ctx.method.is_get(),
+                    ctx.method.is_post(),
+                    ctx.path,
+                    ctx.query,
+                    ctx.body_bytes,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn dispatch_exact_user_route(
         &self,
-        auth: &UserHttpAuth,
-        is_get: bool,
-        is_post: bool,
-        path: &str,
-        query: &str,
-        body_bytes: &[u8],
+        ctx: UserRouteCtx<'_>,
+        route: UserExactRoute,
     ) -> ApiResult<serde_json::Value> {
-        match (is_get, is_post, path) {
-            (false, true, "/console/api/user/objects/copy") => {
-                let req: CopyObjectRequest = parse_json(body_bytes)?;
-                self.user_ops.copy_object(auth, req).await
+        match route {
+            UserExactRoute::ObjectsCopy => {
+                let req: CopyObjectRequest = parse_json(ctx.body_bytes)?;
+                self.user_ops.copy_object(ctx.auth, req).await
             }
-            (false, true, "/console/api/user/objects/presign") => {
-                let req: PresignObjectRequest = parse_json(body_bytes)?;
-                Ok(to_val(self.user_ops.presign_object(auth, req).await?)?)
+            UserExactRoute::ObjectsPresign => {
+                let req: PresignObjectRequest = parse_json(ctx.body_bytes)?;
+                Ok(to_val(self.user_ops.presign_object(ctx.auth, req).await?)?)
             }
-            (true, false, "/console/api/user/objects/summary") => {
-                let params = parse_query(query);
+            UserExactRoute::ObjectsSummary => {
+                let params = parse_query(ctx.query);
                 let bucket = query_param(&params, "bucket")
                     .ok_or(Error::InvalidArgument("bucket query parameter required"))?;
-                Ok(to_val(self.user_ops.bucket_summary(auth, bucket).await?)?)
-            }
-            (false, true, "/console/api/user/files/rename") => {
-                let req: RenameFileRequest = parse_json(body_bytes)?;
-                self.user_ops.rename_file(auth, req).await
-            }
-            (false, true, "/console/api/user/registry/repositories") => {
-                let req: CreateRepositoryRequest = parse_json(body_bytes)?;
-                self.user_ops.create_repository(auth, req).await
-            }
-            (true, false, "/console/api/user/tables") => {
-                Ok(to_val(self.user_ops.list_tables(auth).await?)?)
-            }
-            (false, true, "/console/api/user/tables") => {
-                let req: CreateUserTableRequest = parse_json(body_bytes)?;
-                self.user_ops.create_table(auth, req).await
-            }
-            (false, true, p) if p.starts_with("/console/api/user/tables/") => {
-                self.dispatch_user_table_subroute(auth, p, body_bytes).await
-            }
-            (true, false, "/console/api/user/volumes") => {
-                Ok(to_val(self.user_ops.list_volumes(auth).await?)?)
-            }
-            (true, false, p) if p.starts_with("/console/api/user/volumes/") => {
-                let rest = p.strip_prefix("/console/api/user/volumes/").unwrap_or("");
-                let vol_id = rest.strip_suffix("/snapshots").ok_or(Error::NotFound)?;
-                validate_segment_id(vol_id)?;
-                let snapshots = self.user_ops.list_volume_snapshots(auth, vol_id).await?;
-                Ok(serde_json::json!({ "snapshots": snapshots }))
-            }
-            (false, true, p) if p.starts_with("/console/api/user/volumes/") => {
-                self.dispatch_user_volume_post(auth, p, body_bytes).await
-            }
-            (true, false, "/console/api/user/webhooks") => {
-                let hooks = self.user_ops.list_webhooks(auth).await?;
-                Ok(serde_json::json!({ "hooks": hooks }))
-            }
-            (false, true, "/console/api/user/webhooks") => {
-                let req: HookUpsertRequest = parse_json(body_bytes)?;
-                Ok(to_val(self.user_ops.upsert_webhook(auth, req).await?)?)
-            }
-            (false, true, "/console/api/user/webhooks/test") => {
-                let req: HookTestRequest = parse_json(body_bytes)?;
-                self.user_ops.test_webhook(auth, req).await
-            }
-            (true, false, "/console/api/user/webhooks/dlq") => {
-                let entries = self.user_ops.list_webhook_dlq(auth).await?;
-                Ok(serde_json::json!({ "entries": entries }))
-            }
-            (false, true, p)
-                if p.starts_with("/console/api/user/webhooks/dlq/") && p.ends_with("/replay") =>
-            {
-                let id = p
-                    .strip_prefix("/console/api/user/webhooks/dlq/")
-                    .and_then(|s| s.strip_suffix("/replay"))
-                    .unwrap_or("");
-                validate_segment_id(id)?;
-                self.user_ops.replay_webhook_dlq(auth, id).await
-            }
-            (false, true, p)
-                if p.starts_with("/console/api/user/webhooks/") && p.ends_with("/delete") =>
-            {
-                let id = p
-                    .strip_prefix("/console/api/user/webhooks/")
-                    .and_then(|s| s.strip_suffix("/delete"))
-                    .unwrap_or("");
-                validate_segment_id(id)?;
-                self.user_ops.delete_webhook(auth, id).await
-            }
-            (false, true, "/console/api/user/sts/credentials") => {
-                let req: StsCredentialsRequest = parse_json(body_bytes)?;
                 Ok(to_val(
-                    self.user_ops.issue_sts_credentials(auth, req).await?,
+                    self.user_ops.bucket_summary(ctx.auth, bucket).await?,
                 )?)
             }
-            (true, false, "/console/api/user/endpoints") => Ok(to_val(self.user_ops.endpoints())?),
-            (_, _, p)
-                if p == "/console/api/user/branches"
-                    || p.starts_with("/console/api/user/branches/") =>
-            {
-                self.handle_user_branches(auth, is_get, is_post, p, query, body_bytes)
-                    .await
+            UserExactRoute::FilesRename => {
+                let req: RenameFileRequest = parse_json(ctx.body_bytes)?;
+                self.user_ops.rename_file(ctx.auth, req).await
             }
-            (_, _, p)
-                if p == "/console/api/user/projections"
-                    || p.starts_with("/console/api/user/projections/") =>
-            {
-                self.handle_user_projections(auth, is_get, is_post, p, query, body_bytes)
-                    .await
+            UserExactRoute::RegistryCreateRepo => {
+                let req: CreateRepositoryRequest = parse_json(ctx.body_bytes)?;
+                self.user_ops.create_repository(ctx.auth, req).await
             }
-            (_, _, p)
-                if p == "/console/api/user/autorag"
-                    || p.starts_with("/console/api/user/autorag/") =>
-            {
-                self.handle_user_autorag(auth, is_get, is_post, p, query, body_bytes)
+            UserExactRoute::StsCredentials => {
+                let req: StsCredentialsRequest = parse_json(ctx.body_bytes)?;
+                Ok(to_val(
+                    self.user_ops.issue_sts_credentials(ctx.auth, req).await?,
+                )?)
+            }
+            UserExactRoute::Endpoints => Ok(to_val(self.user_ops.endpoints())?),
+        }
+    }
+
+    async fn dispatch_user_tables(
+        &self,
+        ctx: UserRouteCtx<'_>,
+        sub_path: Option<&str>,
+    ) -> ApiResult<serde_json::Value> {
+        match (ctx.method, sub_path) {
+            (UserRouteMethod::Get, None) => Ok(to_val(self.user_ops.list_tables(ctx.auth).await?)?),
+            (UserRouteMethod::Post, None) => {
+                let req: CreateUserTableRequest = parse_json(ctx.body_bytes)?;
+                self.user_ops.create_table(ctx.auth, req).await
+            }
+            (UserRouteMethod::Post, Some(rest)) => {
+                self.dispatch_user_table_subroute(ctx.auth, rest, ctx.body_bytes)
                     .await
             }
             _ => Err(Error::NotFound.into()),
@@ -277,99 +444,137 @@ impl RouterState {
     async fn dispatch_user_table_subroute(
         &self,
         auth: &UserHttpAuth,
-        path: &str,
+        rest: &str,
         body_bytes: &[u8],
     ) -> ApiResult<serde_json::Value> {
-        let rest = path
-            .strip_prefix("/console/api/user/tables/")
-            .ok_or(Error::NotFound)?;
-        if let Some(name) = rest.strip_suffix("/items/query") {
-            validate_segment_id(name)?;
-            let req: TableItemsQueryRequest = parse_json(body_bytes)?;
-            self.user_ops
-                .validate_user_branch_selector(auth, req.branch_name.as_deref())
-                .await?;
-            return Ok(to_val(
-                self.user_ops.query_table_items(auth, name, req).await?,
-            )?);
-        }
-        if let Some(name) = rest.strip_suffix("/items/put") {
-            validate_segment_id(name)?;
-            let req: PutUserTableItemRequest = parse_json(body_bytes)?;
-            self.user_ops
-                .validate_user_branch_selector(auth, req.branch_name.as_deref())
-                .await?;
-            return self.user_ops.put_table_item(auth, name, req.item).await;
-        }
-        if let Some(name) = rest.strip_suffix("/items/update") {
-            validate_segment_id(name)?;
-            let req: UpdateUserTableItemRequest = parse_json(body_bytes)?;
-            self.user_ops
-                .validate_user_branch_selector(auth, req.branch_name.as_deref())
-                .await?;
-            return self
-                .user_ops
-                .update_table_item(auth, name, req.key, req.updates)
-                .await;
-        }
-        if let Some(name) = rest.strip_suffix("/items/delete") {
-            validate_segment_id(name)?;
-            let req: DeleteUserTableItemRequest = parse_json(body_bytes)?;
-            self.user_ops
-                .validate_user_branch_selector(auth, req.branch_name.as_deref())
-                .await?;
-            return self.user_ops.delete_table_item(auth, name, req.key).await;
-        }
-        if let Some(name) = rest.strip_suffix("/delete") {
-            validate_segment_id(name)?;
-            return self.user_ops.delete_table(auth, name).await;
-        }
-        if let Some(name) = rest.strip_suffix("/hybrid-search") {
-            validate_segment_id(name)?;
-            self.user_ops.authorize_table(auth, name, "query").await?;
-            let provider = Arc::clone(self.ops.provider());
-            let table = name.to_owned();
-            let req: ConsoleHybridSearchRequest = parse_json(body_bytes)?;
-            let resp = run_blocking(move || {
-                execute_hybrid_search(
-                    provider.agent_pool(),
-                    provider.controller_client(),
-                    &table,
-                    req,
+        let Some((name, subroute)) = match_suffix_route(rest, TABLE_POST_SUBROUTES) else {
+            return Err(Error::NotFound.into());
+        };
+        validate_segment_id(name)?;
+        match subroute {
+            TablePostSubroute::ItemsQuery => {
+                let req: TableItemsQueryRequest = parse_json(body_bytes)?;
+                self.user_ops
+                    .validate_user_branch_selector(auth, req.branch_name.as_deref())
+                    .await?;
+                Ok(to_val(
+                    self.user_ops.query_table_items(auth, name, req).await?,
+                )?)
+            }
+            TablePostSubroute::ItemsPut => {
+                let req: PutUserTableItemRequest = parse_json(body_bytes)?;
+                self.user_ops
+                    .validate_user_branch_selector(auth, req.branch_name.as_deref())
+                    .await?;
+                self.user_ops.put_table_item(auth, name, req.item).await
+            }
+            TablePostSubroute::ItemsUpdate => {
+                let req: UpdateUserTableItemRequest = parse_json(body_bytes)?;
+                self.user_ops
+                    .validate_user_branch_selector(auth, req.branch_name.as_deref())
+                    .await?;
+                self.user_ops
+                    .update_table_item(auth, name, req.key, req.updates)
+                    .await
+            }
+            TablePostSubroute::ItemsDelete => {
+                let req: DeleteUserTableItemRequest = parse_json(body_bytes)?;
+                self.user_ops
+                    .validate_user_branch_selector(auth, req.branch_name.as_deref())
+                    .await?;
+                self.user_ops.delete_table_item(auth, name, req.key).await
+            }
+            TablePostSubroute::Delete => self.user_ops.delete_table(auth, name).await,
+            TablePostSubroute::HybridSearch => {
+                self.run_authorized_table_search::<ConsoleHybridSearchRequest, _, _>(
+                    auth,
+                    name,
+                    body_bytes,
+                    execute_hybrid_search,
                 )
-            })
-            .await?;
-            return Ok(to_val(resp)?);
-        }
-        if let Some(name) = rest.strip_suffix("/multivec-search") {
-            validate_segment_id(name)?;
-            self.user_ops.authorize_table(auth, name, "query").await?;
-            let provider = Arc::clone(self.ops.provider());
-            let table = name.to_owned();
-            let req: ConsoleMultiVecSearchRequest = parse_json(body_bytes)?;
-            let resp = run_blocking(move || {
-                execute_multivec_search(
-                    provider.agent_pool(),
-                    provider.controller_client(),
-                    &table,
-                    req,
+                .await
+            }
+            TablePostSubroute::MultiVecSearch => {
+                self.run_authorized_table_search::<ConsoleMultiVecSearchRequest, _, _>(
+                    auth,
+                    name,
+                    body_bytes,
+                    execute_multivec_search,
                 )
-            })
-            .await?;
-            return Ok(to_val(resp)?);
+                .await
+            }
         }
-        Err(Error::NotFound.into())
+    }
+
+    async fn run_authorized_table_search<Req, Resp, F>(
+        &self,
+        auth: &UserHttpAuth,
+        table_name: &str,
+        body_bytes: &[u8],
+        execute: F,
+    ) -> ApiResult<serde_json::Value>
+    where
+        Req: serde::de::DeserializeOwned + Send + 'static,
+        Resp: serde::Serialize + Send + 'static,
+        F: FnOnce(
+                &transport::AgentPool,
+                Option<&transport::ControllerClient>,
+                &str,
+                Req,
+            ) -> Result<Resp>
+            + Send
+            + 'static,
+    {
+        self.user_ops
+            .authorize_table(auth, table_name, "query")
+            .await?;
+        let provider = Arc::clone(self.ops.provider());
+        let table = table_name.to_owned();
+        let req: Req = parse_json(body_bytes)?;
+        let resp = run_blocking(move || {
+            execute(
+                provider.agent_pool(),
+                provider.controller_client(),
+                &table,
+                req,
+            )
+        })
+        .await?;
+        Ok(to_val(resp)?)
+    }
+
+    async fn dispatch_user_volumes(
+        &self,
+        ctx: UserRouteCtx<'_>,
+        sub_path: Option<&str>,
+    ) -> ApiResult<serde_json::Value> {
+        match (ctx.method, sub_path) {
+            (UserRouteMethod::Get, None) => {
+                Ok(to_val(self.user_ops.list_volumes(ctx.auth).await?)?)
+            }
+            (UserRouteMethod::Get, Some(rest)) => {
+                let vol_id = rest.strip_suffix("/snapshots").ok_or(Error::NotFound)?;
+                validate_segment_id(vol_id)?;
+                let snapshots = self
+                    .user_ops
+                    .list_volume_snapshots(ctx.auth, vol_id)
+                    .await?;
+                Ok(serde_json::json!({ "snapshots": snapshots }))
+            }
+            (UserRouteMethod::Post, Some(rest)) => {
+                self.dispatch_user_volume_post(ctx.auth, rest, ctx.body_bytes)
+                    .await
+            }
+            _ => Err(Error::NotFound.into()),
+        }
     }
 
     async fn dispatch_user_volume_post(
         &self,
         auth: &UserHttpAuth,
-        path: &str,
+        rest: &str,
         body_bytes: &[u8],
     ) -> ApiResult<serde_json::Value> {
-        let rest = path
-            .strip_prefix("/console/api/user/volumes/")
-            .ok_or(Error::NotFound)?;
         if let Some(vol_id) = rest.strip_suffix("/snapshots") {
             validate_segment_id(vol_id)?;
             let req: CreateVolumeSnapshotRequest = parse_json(body_bytes)?;
@@ -390,5 +595,128 @@ impl RouterState {
                 .await;
         }
         Err(Error::NotFound.into())
+    }
+
+    async fn dispatch_user_webhooks(
+        &self,
+        ctx: UserRouteCtx<'_>,
+        sub_path: Option<&str>,
+    ) -> ApiResult<serde_json::Value> {
+        match (ctx.method, sub_path) {
+            (UserRouteMethod::Get, None) => {
+                let hooks = self.user_ops.list_webhooks(ctx.auth).await?;
+                Ok(serde_json::json!({ "hooks": hooks }))
+            }
+            (UserRouteMethod::Post, None) => {
+                let req: HookUpsertRequest = parse_json(ctx.body_bytes)?;
+                Ok(to_val(self.user_ops.upsert_webhook(ctx.auth, req).await?)?)
+            }
+            (UserRouteMethod::Post, Some("test")) => {
+                let req: HookTestRequest = parse_json(ctx.body_bytes)?;
+                self.user_ops.test_webhook(ctx.auth, req).await
+            }
+            (UserRouteMethod::Get, Some("dlq")) => {
+                let entries = self.user_ops.list_webhook_dlq(ctx.auth).await?;
+                Ok(serde_json::json!({ "entries": entries }))
+            }
+            (UserRouteMethod::Post, Some(_)) => self.dispatch_user_webhook_item_post(ctx).await,
+            _ => Err(Error::NotFound.into()),
+        }
+    }
+
+    async fn dispatch_user_webhook_item_post(
+        &self,
+        ctx: UserRouteCtx<'_>,
+    ) -> ApiResult<serde_json::Value> {
+        if let Some(id) =
+            extract_segment_between(ctx.path, "/console/api/user/webhooks/dlq/", "/replay")
+        {
+            validate_segment_id(id)?;
+            return self.user_ops.replay_webhook_dlq(ctx.auth, id).await;
+        }
+        if let Some(id) =
+            extract_segment_between(ctx.path, "/console/api/user/webhooks/", "/delete")
+        {
+            validate_segment_id(id)?;
+            return self.user_ops.delete_webhook(ctx.auth, id).await;
+        }
+        Err(Error::NotFound.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave25_route_classifier_matches_exact_and_domain_paths() {
+        for path in [
+            "/console/api/user/objects/copy",
+            "/console/api/user/objects/presign",
+            "/console/api/user/objects/summary",
+            "/console/api/user/files/rename",
+            "/console/api/user/registry/repositories",
+            "/console/api/user/sts/credentials",
+            "/console/api/user/endpoints",
+            "/console/api/user/tables",
+            "/console/api/user/tables/orders/items/query",
+            "/console/api/user/volumes",
+            "/console/api/user/volumes/vol-1/snapshots",
+            "/console/api/user/webhooks",
+            "/console/api/user/webhooks/dlq",
+            "/console/api/user/branches",
+            "/console/api/user/branches/diff",
+            "/console/api/user/projections",
+            "/console/api/user/projections/p1/delete",
+            "/console/api/user/autorag",
+            "/console/api/user/autorag/pol-1/dlq",
+        ] {
+            assert!(is_user_wave25_route(path), "expected match for {path}");
+        }
+
+        for path in [
+            "/console/api/user/unknown",
+            "/console/api/user/tables_extra",
+            "/console/api/admin/branches",
+            "/console/api/user/objects/copy/extra",
+        ] {
+            assert!(!is_user_wave25_route(path), "unexpected match for {path}");
+        }
+    }
+
+    #[test]
+    fn exact_and_table_subroute_tables_preserve_precedence() {
+        assert_eq!(
+            match_exact_route(UserRouteMethod::Post, "/console/api/user/objects/copy"),
+            Some(UserExactRoute::ObjectsCopy)
+        );
+        assert_eq!(
+            match_exact_route(UserRouteMethod::Get, "/console/api/user/objects/copy"),
+            None
+        );
+        assert_eq!(
+            match_suffix_route("orders/items/delete", TABLE_POST_SUBROUTES),
+            Some(("orders", TablePostSubroute::ItemsDelete))
+        );
+        assert_eq!(
+            match_suffix_route("orders/delete", TABLE_POST_SUBROUTES),
+            Some(("orders", TablePostSubroute::Delete))
+        );
+        assert_eq!(
+            extract_segment_between(
+                "/console/api/user/webhooks/dlq/entry-1/replay",
+                "/console/api/user/webhooks/dlq/",
+                "/replay",
+            ),
+            Some("entry-1")
+        );
+        assert_eq!(
+            extract_segment_between(
+                "/console/api/user/webhooks/dlq/replay",
+                "/console/api/user/webhooks/dlq/",
+                "/replay",
+            ),
+            Some("")
+        );
     }
 }

@@ -8,6 +8,50 @@ use super::{
 };
 use crate::{Error, PAGE_BYTES, Result};
 
+enum BatchStep {
+    Advance { tail: Cursor, consumed: usize },
+    Stop(Cursor),
+}
+
+fn matches_batch(record: &Record, expected_seq: u64, batch_len: usize) -> bool {
+    record.batch_start == expected_seq && usize::from(record.batch_len) == batch_len
+}
+
+fn inspect_batch_members(
+    batch: &[Option<Record>],
+    expected_seq: u64,
+    batch_len: usize,
+) -> Result<bool> {
+    let mut complete = true;
+    for slot in batch.iter().skip(1) {
+        let Some(member) = slot.as_ref() else {
+            complete = false;
+            continue;
+        };
+        if !matches_batch(member, expected_seq, batch_len) {
+            return Err(corrupt("conflicting shard publication batch"));
+        }
+    }
+    Ok(complete)
+}
+
+fn is_valid_torn_tail(
+    window: &[Option<Record>],
+    expected_seq: u64,
+    first_present: &Record,
+    batch_len: usize,
+) -> bool {
+    if batch_len == 0 || first_present.batch_start != expected_seq || batch_len > window.len() {
+        return false;
+    }
+    let batch_members_match = window[1..batch_len]
+        .iter()
+        .flatten()
+        .all(|r| matches_batch(r, expected_seq, batch_len));
+    let no_later_records = window[batch_len..].iter().all(Option::is_none);
+    batch_members_match && no_later_records
+}
+
 impl Shard {
     pub(in crate::journal) fn record(
         &self,
@@ -29,14 +73,31 @@ impl Shard {
         Ok(result)
     }
 
+    fn load_slot_window(
+        &self,
+        checkpoint: u64,
+        slots: &mut [Option<Record>; SLOTS as usize],
+    ) -> Result<usize> {
+        let mut valid_len = 0usize;
+        for delta in 1..=SLOTS {
+            let Some(sequence) = checkpoint.checked_add(delta) else {
+                break;
+            };
+            slots[(delta - 1) as usize] = self.read_approval(sequence, checkpoint)?;
+            valid_len = delta as usize;
+        }
+        Ok(valid_len)
+    }
+
     fn clear_torn_tail(&self, base_seq: u64, records: &[Option<Record>]) -> Result<()> {
         let mut cleared = false;
         for (idx, slot) in records.iter().enumerate() {
-            if slot.is_some() {
-                let seq = base_seq + idx as u64;
-                proof::clear_slot(&self.log, offsets(seq)[0])?;
-                cleared = true;
+            if slot.is_none() {
+                continue;
             }
+            let seq = base_seq + idx as u64;
+            proof::clear_slot(&self.log, offsets(seq)[0])?;
+            cleared = true;
         }
         if cleared {
             self.log.sync_data()?;
@@ -63,90 +124,82 @@ impl Shard {
 
     pub(super) fn recover(&self, checkpointed: Cursor) -> Result<Cursor> {
         let mut slots: [Option<Record>; SLOTS as usize] = std::array::from_fn(|_| None);
-        let mut valid_len = 0usize;
-        for delta in 1..=SLOTS {
-            let Some(sequence) = checkpointed.sequence.checked_add(delta) else {
-                break;
-            };
-            slots[(delta - 1) as usize] = self.read_approval(sequence, checkpointed.sequence)?;
-            valid_len = delta as usize;
-        }
+        let valid_len = self.load_slot_window(checkpointed.sequence, &mut slots)?;
 
         let mut tail = checkpointed;
         let mut i = 0usize;
         while i < valid_len {
             let expected_seq = checkpointed.sequence + 1 + i as u64;
-            match &slots[i] {
-                Some(first) => {
-                    if first.batch_start != expected_seq {
-                        return Err(corrupt("shard publication batch boundary mismatch"));
-                    }
-                    let batch_len = usize::from(first.batch_len);
-                    if i + batch_len > valid_len {
-                        return Err(corrupt("shard publication batch exceeds slot window"));
-                    }
-                    let mut complete = true;
-                    for m in 1..batch_len {
-                        match &slots[i + m] {
-                            Some(member)
-                                if member.batch_start == expected_seq
-                                    && usize::from(member.batch_len) == batch_len => {}
-                            Some(_) => {
-                                return Err(corrupt("conflicting shard publication batch"));
-                            }
-                            None => {
-                                complete = false;
-                            }
-                        }
-                    }
-                    if complete {
-                        for m in 0..batch_len {
-                            let Some(mut record) = slots[i + m].take() else {
-                                return Err(corrupt("shard publication batch member missing"));
-                            };
-                            tail = self.advance(tail, record.extent())?;
-                            record.cut = tail;
-                            self.verify(&record)?;
-                        }
-                        i += batch_len;
-                    } else {
-                        // Incomplete batch: valid ONLY if no later batch exists beyond it.
-                        if slots[i + batch_len..valid_len].iter().any(Option::is_some) {
-                            return Err(corrupt("shard publication has a gap"));
-                        }
-                        self.clear_torn_tail(expected_seq, &slots[i..i + batch_len])?;
-                        break;
-                    }
+            if slots[i].is_none() {
+                self.recover_missing_head(expected_seq, &slots[i..valid_len])?;
+                break;
+            }
+            match self.recover_present_batch(expected_seq, tail, &mut slots[i..valid_len])? {
+                BatchStep::Advance {
+                    tail: next_tail,
+                    consumed,
+                } => {
+                    tail = next_tail;
+                    i += consumed;
                 }
-                None => {
-                    let Some(rel) = slots[i + 1..valid_len].iter().position(Option::is_some) else {
-                        break;
-                    };
-                    let Some(first_present) = slots[i + 1 + rel].as_ref() else {
-                        break;
-                    };
-                    let batch_len = usize::from(first_present.batch_len);
-                    let batch_end = i + batch_len;
-                    let is_torn_tail = first_present.batch_start == expected_seq
-                        && batch_end <= valid_len
-                        && slots[i + 1..batch_end].iter().all(|slot| match slot {
-                            None => true,
-                            Some(r) => {
-                                r.batch_start == expected_seq
-                                    && usize::from(r.batch_len) == batch_len
-                            }
-                        })
-                        && slots[batch_end..valid_len].iter().all(Option::is_none);
-                    if !is_torn_tail {
-                        return Err(corrupt("shard publication has a gap"));
-                    }
-                    self.clear_torn_tail(expected_seq, &slots[i..batch_end])?;
+                BatchStep::Stop(final_tail) => {
+                    tail = final_tail;
                     break;
                 }
             }
         }
         self.segments.recover_tail(tail.tail)?;
         Ok(tail)
+    }
+
+    fn recover_present_batch(
+        &self,
+        expected_seq: u64,
+        mut tail: Cursor,
+        window: &mut [Option<Record>],
+    ) -> Result<BatchStep> {
+        let Some(first) = window[0].as_ref() else {
+            return Err(corrupt("shard publication batch member missing"));
+        };
+        if first.batch_start != expected_seq {
+            return Err(corrupt("shard publication batch boundary mismatch"));
+        }
+        let batch_len = usize::from(first.batch_len);
+        if batch_len > window.len() {
+            return Err(corrupt("shard publication batch exceeds slot window"));
+        }
+        if !inspect_batch_members(&window[..batch_len], expected_seq, batch_len)? {
+            // Incomplete batch: valid ONLY if no later batch exists beyond it.
+            if window[batch_len..].iter().any(Option::is_some) {
+                return Err(corrupt("shard publication has a gap"));
+            }
+            self.clear_torn_tail(expected_seq, &window[..batch_len])?;
+            return Ok(BatchStep::Stop(tail));
+        }
+
+        for slot in &mut window[..batch_len] {
+            let Some(mut record) = slot.take() else {
+                return Err(corrupt("shard publication batch member missing"));
+            };
+            tail = self.advance(tail, record.extent())?;
+            record.cut = tail;
+            self.verify(&record)?;
+        }
+        Ok(BatchStep::Advance {
+            tail,
+            consumed: batch_len,
+        })
+    }
+
+    fn recover_missing_head(&self, expected_seq: u64, window: &[Option<Record>]) -> Result<()> {
+        let Some(first_present) = window[1..].iter().flatten().next() else {
+            return Ok(());
+        };
+        let batch_len = usize::from(first_present.batch_len);
+        if !is_valid_torn_tail(window, expected_seq, first_present, batch_len) {
+            return Err(corrupt("shard publication has a gap"));
+        }
+        self.clear_torn_tail(expected_seq, &window[..batch_len])
     }
 
     fn verify(&self, record: &Record) -> Result<()> {

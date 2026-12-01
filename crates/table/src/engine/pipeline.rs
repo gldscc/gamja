@@ -8,17 +8,77 @@ use crate::{
             ItemTransition, apply_item_transition, enforce_split_range_snapshot,
             enforce_split_range_tx, load_row_tx, load_schema_tx, validate_key_against_schema,
         },
+        write_tx::TableWriteTx,
     },
     expr::{CompiledCondition, CompiledProjection, CompiledUpdate, compute_put_delete_return},
     keys,
 };
 use contracts::table::{
-    BatchGetReq, BatchGetResp, BatchGetTableItems, BatchWriteOp, BatchWriteReq, BatchWriteResp,
-    DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, TableKey,
-    UpdateItemReq, UpdateItemResp,
+    BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
+    BatchWriteResp, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeySchema,
+    PutItemReq, PutItemResp, TableId, TableKey, TableSchema, UpdateItemReq, UpdateItemResp,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
+use volume::Snapshot;
+
+fn load_existing_row(
+    tx: &TableWriteTx,
+    table_id: TableId,
+    key: &TableKey,
+) -> Result<(Option<Item>, usize)> {
+    Ok(match load_row_tx(tx, table_id, key)? {
+        Some((doc, len)) => (Some(doc), len),
+        None => (None, 0),
+    })
+}
+
+fn check_condition(
+    cond: Option<&CompiledCondition>,
+    old_item: Option<&Item>,
+    failure_msg: &str,
+) -> Result<()> {
+    let Some(c) = cond else {
+        return Ok(());
+    };
+    if !c.eval_opt(old_item)? {
+        return Err(Error::Conflict(failure_msg.into()));
+    }
+    Ok(())
+}
+
+fn load_projected_row(
+    snap: &Snapshot,
+    table_id: TableId,
+    key: &TableKey,
+    proj: Option<&CompiledProjection>,
+) -> Result<Option<Item>> {
+    let r_key = keys::row_key(table_id, key)?;
+    let Some(raw) = snap.get(&r_key)? else {
+        return Ok(None);
+    };
+    let doc = decode_row_from_snapshot(snap, &raw)?;
+    match proj {
+        Some(p) => Ok(Some(p.apply(&doc)?)),
+        None => Ok(Some(doc)),
+    }
+}
+
+fn resolve_batch_op<'a>(
+    op: &'a BatchWriteOp,
+    key_schema: &KeySchema,
+) -> Result<(Cow<'a, TableKey>, Option<&'a Item>)> {
+    match op {
+        BatchWriteOp::Put(item) => Ok((
+            Cow::Owned(TableKey::from_item(item, key_schema)?),
+            Some(item),
+        )),
+        BatchWriteOp::Delete(key) => {
+            validate_key_against_schema(key, key_schema)?;
+            Ok((Cow::Borrowed(key), None))
+        }
+    }
+}
 
 impl TableEngine {
     pub(crate) fn put_item_impl(&self, req: &PutItemReq) -> Result<PutItemResp> {
@@ -41,16 +101,12 @@ impl TableEngine {
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &key.pk)?;
-            let existing = load_row_tx(tx, req.table_id, &key)?;
-            let (old_item, old_bytes) = match existing {
-                Some((doc, len)) => (Some(doc), len),
-                None => (None, 0),
-            };
-            if let Some(c) = &cond
-                && !c.eval_opt(old_item.as_ref())?
-            {
-                return Err(Error::Conflict("conditional put check failed".into()));
-            }
+            let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &key)?;
+            check_condition(
+                cond.as_ref(),
+                old_item.as_ref(),
+                "conditional put check failed",
+            )?;
             apply_item_transition(
                 tx,
                 ItemTransition {
@@ -89,17 +145,7 @@ impl TableEngine {
 
         let snap = self.store.snapshot()?;
         enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
-        let r_key = keys::row_key(req.table_id, &req.key)?;
-        let item = match snap.get(&r_key)? {
-            Some(raw) => {
-                let doc = decode_row_from_snapshot(&snap, &raw)?;
-                match &proj {
-                    Some(p) => Some(p.apply(&doc)?),
-                    None => Some(doc),
-                }
-            }
-            None => None,
-        };
+        let item = load_projected_row(&snap, req.table_id, &req.key, proj.as_ref())?;
         self.record_read(req.table_id);
         Ok(GetItemResp { item })
     }
@@ -125,16 +171,12 @@ impl TableEngine {
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
-            let existing = load_row_tx(tx, req.table_id, &req.key)?;
-            let (old_item, old_bytes) = match existing {
-                Some((doc, len)) => (Some(doc), len),
-                None => (None, 0),
-            };
-            if let Some(c) = &cond
-                && !c.eval_opt(old_item.as_ref())?
-            {
-                return Err(Error::Conflict("conditional update check failed".into()));
-            }
+            let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
+            check_condition(
+                cond.as_ref(),
+                old_item.as_ref(),
+                "conditional update check failed",
+            )?;
             let (new_item, returned) = compiled_update.apply(
                 old_item.as_ref(),
                 &req.key,
@@ -183,16 +225,12 @@ impl TableEngine {
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
-            let existing = load_row_tx(tx, req.table_id, &req.key)?;
-            let (old_item, old_bytes) = match existing {
-                Some((doc, len)) => (Some(doc), len),
-                None => (None, 0),
-            };
-            if let Some(c) = &cond
-                && !c.eval_opt(old_item.as_ref())?
-            {
-                return Err(Error::Conflict("conditional delete check failed".into()));
-            }
+            let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
+            check_condition(
+                cond.as_ref(),
+                old_item.as_ref(),
+                "conditional delete check failed",
+            )?;
             if old_item.is_some() {
                 apply_item_transition(
                     tx,
@@ -227,34 +265,36 @@ impl TableEngine {
         let snap = self.store.snapshot()?;
         let mut tables_out = Vec::with_capacity(req.tables.len());
         for entry in &req.tables {
-            let schema = self.get_table_schema(entry.table_id)?;
-            let proj = entry
-                .projection_expr
-                .as_deref()
-                .map(|p| CompiledProjection::compile(p, &entry.expr_attr_names))
-                .transpose()?;
-            let mut items = Vec::new();
-            for key in &entry.keys {
-                validate_key_against_schema(key, &schema.key_schema)?;
-                enforce_split_range_snapshot(&snap, entry.table_id, &key.pk)?;
-                let r_key = keys::row_key(entry.table_id, key)?;
-                if let Some(raw) = snap.get(&r_key)? {
-                    let doc = decode_row_from_snapshot(&snap, &raw)?;
-                    let projected = match &proj {
-                        Some(p) => p.apply(&doc)?,
-                        None => doc,
-                    };
-                    items.push(projected);
-                }
-            }
-            self.record_read(entry.table_id);
-            tables_out.push(BatchGetTableItems {
-                table_id: entry.table_id,
-                items,
-                unprocessed_keys: Vec::new(),
-            });
+            tables_out.push(self.load_batch_get_table(&snap, entry)?);
         }
         Ok(BatchGetResp { tables: tables_out })
+    }
+
+    fn load_batch_get_table(
+        &self,
+        snap: &Snapshot,
+        entry: &BatchGetTableKeys,
+    ) -> Result<BatchGetTableItems> {
+        let schema = self.get_table_schema(entry.table_id)?;
+        let proj = entry
+            .projection_expr
+            .as_deref()
+            .map(|p| CompiledProjection::compile(p, &entry.expr_attr_names))
+            .transpose()?;
+        let mut items = Vec::new();
+        for key in &entry.keys {
+            validate_key_against_schema(key, &schema.key_schema)?;
+            enforce_split_range_snapshot(snap, entry.table_id, &key.pk)?;
+            if let Some(projected) = load_projected_row(snap, entry.table_id, key, proj.as_ref())? {
+                items.push(projected);
+            }
+        }
+        self.record_read(entry.table_id);
+        Ok(BatchGetTableItems {
+            table_id: entry.table_id,
+            items,
+            unprocessed_keys: Vec::new(),
+        })
     }
 
     pub(crate) fn batch_write_impl(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
@@ -274,65 +314,18 @@ impl TableEngine {
             kind: WriteOpKind::BatchWrite,
         };
         self.execute_write_tx(primary_tid, &primary_ctx, |tx| {
-            let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+            let mut seen_keys = BTreeSet::new();
             for table_ops in &req.tables {
                 let schema = load_schema_tx(tx, table_ops.table_id)?;
                 for op in &table_ops.ops {
-                    let key = match op {
-                        BatchWriteOp::Put(item) => {
-                            Cow::Owned(TableKey::from_item(item, &schema.key_schema)?)
-                        }
-                        BatchWriteOp::Delete(key) => {
-                            validate_key_against_schema(key, &schema.key_schema)?;
-                            Cow::Borrowed(key)
-                        }
-                    };
-                    let r_key = keys::row_key(table_ops.table_id, &key)?;
-                    if !seen_keys.insert(r_key) {
-                        return Err(Error::InvalidArgument(
-                            "duplicate key in single BatchWrite request",
-                        ));
-                    }
-                    enforce_split_range_tx(tx, table_ops.table_id, &key.pk)?;
-                    let existing = load_row_tx(tx, table_ops.table_id, &key)?;
-                    let (old_item, old_bytes) = match existing {
-                        Some((doc, len)) => (Some(doc), len),
-                        None => (None, 0),
-                    };
-                    match op {
-                        BatchWriteOp::Put(item) => {
-                            apply_item_transition(
-                                tx,
-                                ItemTransition {
-                                    schema: &schema,
-                                    partition_id: self.default_partition_id,
-                                    key: &key,
-                                    old_item: old_item.as_ref(),
-                                    old_logical_bytes: old_bytes,
-                                    new_item: Some(item),
-                                    timestamp_ms: now_ms,
-                                    emit_cdc: true,
-                                },
-                            )?;
-                        }
-                        BatchWriteOp::Delete(_) => {
-                            if old_item.is_some() {
-                                apply_item_transition(
-                                    tx,
-                                    ItemTransition {
-                                        schema: &schema,
-                                        partition_id: self.default_partition_id,
-                                        key: &key,
-                                        old_item: old_item.as_ref(),
-                                        old_logical_bytes: old_bytes,
-                                        new_item: None,
-                                        timestamp_ms: now_ms,
-                                        emit_cdc: true,
-                                    },
-                                )?;
-                            }
-                        }
-                    }
+                    self.apply_batch_write_op(
+                        tx,
+                        &schema,
+                        table_ops.table_id,
+                        op,
+                        &mut seen_keys,
+                        now_ms,
+                    )?;
                 }
             }
             Ok(())
@@ -352,5 +345,41 @@ impl TableEngine {
         Ok(BatchWriteResp {
             unprocessed: Vec::new(),
         })
+    }
+
+    fn apply_batch_write_op(
+        &self,
+        tx: &mut TableWriteTx,
+        schema: &TableSchema,
+        table_id: TableId,
+        op: &BatchWriteOp,
+        seen_keys: &mut BTreeSet<Vec<u8>>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
+        let r_key = keys::row_key(table_id, &key)?;
+        if !seen_keys.insert(r_key) {
+            return Err(Error::InvalidArgument(
+                "duplicate key in single BatchWrite request",
+            ));
+        }
+        enforce_split_range_tx(tx, table_id, &key.pk)?;
+        let (old_item, old_bytes) = load_existing_row(tx, table_id, &key)?;
+        if new_item.is_none() && old_item.is_none() {
+            return Ok(());
+        }
+        apply_item_transition(
+            tx,
+            ItemTransition {
+                schema,
+                partition_id: self.default_partition_id,
+                key: &key,
+                old_item: old_item.as_ref(),
+                old_logical_bytes: old_bytes,
+                new_item,
+                timestamp_ms: now_ms,
+                emit_cdc: true,
+            },
+        )
     }
 }
