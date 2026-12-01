@@ -3,20 +3,15 @@ use crate::filesystem::{FileSystem, Kind, SetAttributes, routing::EXPORT_ROOT};
 use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
     files::{
-        DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-        FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPort,
-        FilesPropertyPort, FilesResult, FilesTreePort, PropertyChange, TreeEditRequest,
+        FilesError, FilesIoPort, FilesMetaPort, FilesPort, FilesPropertyPort, FilesTreePort,
         WriteGroupError as PortWriteGroupError, WriteOp, WriteSlice,
     },
+    test_support::MemFiles,
 };
 use model::DatasetId;
-use std::{
-    collections::BTreeMap,
-    io::Read,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
 macro_rules! stubs {
@@ -31,133 +26,31 @@ pub(super) struct RecSlice {
     pub len: usize,
     pub eg: Option<u64>,
 }
-fn unimpl<T>() -> FilesResult<T> {
-    Err(FilesError::invalid("unused"))
-}
-fn fa(inode: u64, kind: FileKind, mode: u32) -> FileAttributes {
-    let t = FileTime::default();
-    FileAttributes {
-        inode,
-        generation: 1,
-        kind,
-        size: 0,
-        mode,
-        uid: 0,
-        gid: 0,
-        nlink: 1,
-        change: 1,
-        atime: t,
-        mtime: t,
-        ctime: t,
-        exclusive_verifier: None,
-    }
-}
 
 pub(super) struct MemFilesPort {
-    info: FilesExportInfo,
-    files: Mutex<BTreeMap<u64, (FileAttributes, Vec<u8>)>>,
-    entries: Mutex<BTreeMap<(u64, String), u64>>,
-    next: AtomicU64,
+    inner: MemFiles,
     pub slice_calls: Mutex<Vec<Vec<RecSlice>>>,
     pub wg_calls: AtomicU64,
 }
 impl MemFilesPort {
     pub(super) fn new(dataset: u64, export_byte: u8) -> Self {
-        let info = FilesExportInfo {
-            export_id: [export_byte; 16],
-            root: 1,
-            dataset,
-            write_batch_limit: Some(8),
-        };
-        let root = (fa(1, FileKind::Directory, 0o755), vec![]);
         Self {
-            info,
-            files: Mutex::new(BTreeMap::from([(1, root)])),
-            entries: Mutex::default(),
-            next: 2.into(),
+            inner: MemFiles::new(dataset)
+                .with_export_id([export_byte; 16])
+                .with_write_batch_limit(Some(8)),
             slice_calls: Mutex::default(),
             wg_calls: 0.into(),
         }
     }
 }
 impl FilesMetaPort for MemFilesPort {
-    fn export_info(&self) -> FilesResult<FilesExportInfo> {
-        Ok(self.info)
-    }
-    fn getattr(&self, i: u64) -> FilesResult<FileAttributes> {
-        Ok(self
-            .files
-            .lock()
-            .unwrap()
-            .get(&i)
-            .ok_or(FilesError::NotFound)?
-            .0
-            .clone())
-    }
-    fn lookup(&self, d: u64, n: &str) -> FilesResult<u64> {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(&(d, n.into()))
-            .copied()
-            .ok_or(FilesError::NotFound)
-    }
-    fn create(
-        &self,
-        d: u64,
-        n: &str,
-        k: FileKind,
-        a: &FileSetAttributes,
-        _: Option<[u8; 8]>,
-    ) -> FilesResult<u64> {
-        let i = self.next.fetch_add(1, Ordering::Relaxed);
-        self.entries.lock().unwrap().insert((d, n.into()), i);
-        self.files
-            .lock()
-            .unwrap()
-            .insert(i, (fa(i, k, a.mode.unwrap_or(0o644)), vec![]));
-        Ok(i)
-    }
-    fn open(&self, i: u64) -> FilesResult<()> {
-        self.getattr(i).map(|_| ())
-    }
-    fn close(&self, i: u64) -> FilesResult<()> {
-        self.getattr(i).map(|_| ())
-    }
-    stubs! {
-        fn parent(u64) -> FilesResult<u64> = Ok(1);
-        fn readdir(u64, u64, usize) -> FilesResult<DirPage> = unimpl();
-        fn readdir_names(u64, Option<&str>, usize) -> FilesResult<DirPage> = unimpl();
-        fn remove(u64, &str) -> FilesResult<()> = unimpl();
-        fn remove_checked(u64, &str, EntryCondition) -> FilesResult<()> = unimpl();
-        fn rename(u64, &str, u64, &str) -> FilesResult<()> = unimpl();
-        fn rename_checked(u64, &str, u64, &str, EntryCondition, EntryCondition) -> FilesResult<()> = unimpl();
-        fn setattr(u64, &FileSetAttributes) -> FilesResult<()> = unimpl();
-        fn readlink(u64) -> FilesResult<String> = unimpl();
-        fn link(u64, u64, &str) -> FilesResult<()> = unimpl();
-    }
+    contracts::delegate_files_meta_port!(self => self.inner; all);
 }
 impl FilesIoPort for MemFilesPort {
-    fn commit(&self, i: u64, _: u64, _: u32) -> FilesResult<()> {
-        self.getattr(i).map(|_| ())
-    }
-    fn read(&self, i: u64, off: u64, out: &mut [u8]) -> FilesResult<usize> {
-        let f = self.files.lock().unwrap();
-        let (_, d) = f.get(&i).ok_or(FilesError::NotFound)?;
-        let s = (off as usize).min(d.len());
-        let n = (d.len() - s).min(out.len());
-        out[..n].copy_from_slice(&d[s..s + n]);
-        Ok(n)
-    }
-    fn write(&self, i: u64, off: u64, data: &[u8]) -> FilesResult<usize> {
-        let mut f = self.files.lock().unwrap();
-        let (a, d) = f.get_mut(&i).ok_or(FilesError::NotFound)?;
-        let end = off as usize + data.len();
-        d.resize(d.len().max(end), 0);
-        d[off as usize..end].copy_from_slice(data);
-        (a.size, a.change) = (d.len() as u64, a.change + 1);
-        Ok(data.len())
-    }
+    contracts::delegate_files_io_port!(
+        self => self.inner;
+        commit, read, read_version, read_stream, write, write_checked, replace_file
+    );
     fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, PortWriteGroupError> {
         self.wg_calls.fetch_add(1, Ordering::Relaxed);
         Err(PortWriteGroupError::Failed {
@@ -179,45 +72,14 @@ impl FilesIoPort for MemFilesPort {
             })
             .collect();
         self.slice_calls.lock().unwrap().push(recs);
-        for o in ops {
-            let a = self
-                .getattr(o.inode)
-                .map_err(|error| PortWriteGroupError::Rejected {
-                    inode: o.inode,
-                    error,
-                })?;
-            if let Some(p) = o.precondition {
-                p.check(&a).map_err(|error| PortWriteGroupError::Rejected {
-                    inode: o.inode,
-                    error,
-                })?;
-            }
-        }
-        ops.iter()
-            .map(|o| {
-                self.write(o.inode, o.offset, o.data)
-                    .map_err(|error| PortWriteGroupError::Failed { error })
-            })
-            .collect()
-    }
-    stubs! {
-        fn read_version(u64, u64, u64, u64, &mut [u8]) -> FilesResult<usize> = unimpl();
-        fn write_checked(u64, u64, u64, u64, &[u8]) -> FilesResult<usize> = unimpl();
-        fn replace_file(u64, &str, EntryCondition, &[u8], Option<&[FileProperty]>, &mut dyn Read) -> FilesResult<FileAttributes> = unimpl();
+        self.inner.write_group_slices(ops)
     }
 }
 impl FilesPropertyPort for MemFilesPort {
-    stubs! {
-        fn properties_get(u64) -> FilesResult<Vec<FileProperty>> = Ok(vec![]);
-        fn properties_patch(u64, &str, EntryCondition, &[PropertyChange]) -> FilesResult<FileAttributes> = unimpl();
-        fn metadata_for_version(u64, u64, u64) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> = Ok((None, vec![]));
-    }
+    contracts::delegate_files_property_port!(self => self.inner; all);
 }
 impl FilesTreePort for MemFilesPort {
-    stubs! {
-        fn tree_epoch() -> FilesResult<u64> = Ok(1);
-        fn tree_edit(&TreeEditRequest, &AtomicBool) -> FilesResult<FileAttributes> = unimpl();
-    }
+    contracts::delegate_files_tree_port!(self => self.inner; all);
 }
 
 pub(super) struct StaticDir(pub Vec<Container>);

@@ -6,15 +6,15 @@
 )]
 use bytes::Bytes;
 use contracts::{
-    ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
+    StateCondition, StateMutation, StatePage, StateStore, StateValue,
     agent::*,
     containers::{Container, Create, Directory, Kind as CK},
     controller::{AgentRecord, PeerRole, ReplicaGroupRecord},
     events::{HookConfig, HookDlqEntry, HookUpsertRequest},
-    files::*,
     replication::*,
     state::RecordVisit,
     table::*,
+    test_support::{MemFiles, MemObjects},
 };
 use gamja_console::{
     ConsoleConfig, ConsoleNode,
@@ -23,7 +23,7 @@ use gamja_console::{
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Response, service::service_fn};
 use hyper_util::rt::TokioIo;
-use model::{ChunkId, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
+use model::{ChunkId, DatasetId, Error, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -50,9 +50,6 @@ use transport::{
 
 pub const AGENT_TOKEN: &str = "gamja-console-integration-token-32b";
 
-macro_rules! stub_err {
-    {$err:expr; $(fn $f:ident($($a:ty),*) -> $r:ty;)*} => { $(fn $f(&self, $(_: $a),*) -> $r { Err($err) })* };
-}
 macro_rules! ret_stub {
     {$(fn $f:ident($($a:ty),*) -> $r:ty = $v:expr;)*} => { $(fn $f(&self, $(_: $a),*) -> $r { Ok($v) })* };
 }
@@ -157,101 +154,6 @@ fn json_http(st: u16, body: String) -> Response<Full<Bytes>> {
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body)))
         .unwrap()
-}
-
-type ObjMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
-#[derive(Default)]
-pub struct MemObjects(Mutex<ObjMap>);
-impl ObjectService for MemObjects {
-    fn head_object(&self, ds: DatasetId, k: &str) -> Result<ObjectInfo> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(&(ds.0, k.into()))
-            .map(|(i, _)| i.clone())
-            .ok_or(Error::NotFound)
-    }
-    fn put_object(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        r: &mut dyn Read,
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        let mut buf = Vec::new();
-        r.read_to_end(&mut buf)?;
-        self.put_object_bytes(ds, k, &buf, c, m)
-    }
-    fn put_object_bytes(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        b: &[u8],
-        _: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        let mut map = self.0.lock().unwrap();
-        let g = map.len() as u64 + 1;
-        let fr = model::FileReference {
-            export_id: [1; 16],
-            inode: g,
-            generation: g,
-            change: g,
-        };
-        let info = ObjectInfo::from_file(
-            ds,
-            k.into(),
-            fr,
-            b.len() as u64,
-            Some(ChunkId::from_bytes(b)),
-            m.to_vec(),
-            Some(1_700_000_000),
-        )?;
-        map.insert((ds.0, k.into()), (info.clone(), b.to_vec()));
-        Ok(info)
-    }
-    fn get_range(&self, o: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
-        let map = self.0.lock().unwrap();
-        let (_, b) = map
-            .get(&(o.dataset_id.0, o.key.clone()))
-            .ok_or(Error::NotFound)?;
-        out.write_all(&b[off as usize..(off + len) as usize])?;
-        Ok(())
-    }
-    fn delete_object(&self, ds: DatasetId, k: &str, _: ObjectCondition) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .remove(&(ds.0, k.into()))
-            .ok_or(Error::NotFound)
-            .map(|_| ())
-    }
-    fn list_objects(
-        &self,
-        ds: DatasetId,
-        pfx: &str,
-        after: Option<&str>,
-        lim: usize,
-    ) -> Result<ObjectPage> {
-        let v = self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((d, k), _)| {
-                *d == ds.0 && k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a)
-            })
-            .map(|(_, (i, _))| i.clone())
-            .take(lim + 1)
-            .collect();
-        let (objects, next_cursor) = paginate(v, lim, |i: &ObjectInfo| i.key.clone());
-        Ok(ObjectPage {
-            objects,
-            next_cursor,
-        })
-    }
-    stub_err! { Error::NotFound; fn rename_object(DatasetId, &str, &str) -> Result<()>; }
 }
 
 #[derive(Default)]
@@ -681,98 +583,6 @@ impl MetricsSource for MockTableMetricsSource {
             table: Some(self.0.clone()),
         }
     }
-}
-
-pub struct MockFilesService {
-    dataset: u64,
-    attrs: BTreeMap<u64, FileAttributes>,
-    dirs: Mutex<BTreeMap<(u64, String), u64>>,
-}
-impl MockFilesService {
-    pub fn new(dataset: u64) -> Self {
-        let mk = |i, k: &str, sz| {
-            de::<FileAttributes>(&format!(
-                r#"{{"inode":{i},"generation":1,"kind":"{k}","size":{sz},"mode":420,"uid":0,"gid":0,"nlink":1,"change":1,"atime":{{"seconds":0,"nanos":0}},"mtime":{{"seconds":1700000000,"nanos":0}},"ctime":{{"seconds":0,"nanos":0}},"exclusive_verifier":null}}"#
-            ))
-        };
-        Self {
-            dataset,
-            attrs: BTreeMap::from([
-                (1, mk(1, "directory", 0)),
-                (2, mk(2, "directory", 0)),
-                (3, mk(3, "file", 16)),
-            ]),
-            dirs: Mutex::new(BTreeMap::from([
-                ((1, "notes".into()), 2),
-                ((2, "v1.txt".into()), 3),
-            ])),
-        }
-    }
-}
-impl FilesMetaPort for MockFilesService {
-    fn export_info(&self) -> FilesResult<FilesExportInfo> {
-        Ok(FilesExportInfo {
-            export_id: [2; 16],
-            root: 1,
-            dataset: self.dataset,
-            write_batch_limit: None,
-        })
-    }
-    fn getattr(&self, ino: u64) -> FilesResult<FileAttributes> {
-        self.attrs.get(&ino).cloned().ok_or(FilesError::NotFound)
-    }
-    fn lookup(&self, dir: u64, nm: &str) -> FilesResult<u64> {
-        self.dirs
-            .lock()
-            .unwrap()
-            .get(&(dir, nm.into()))
-            .copied()
-            .ok_or(FilesError::NotFound)
-    }
-    fn rename_checked(
-        &self,
-        fd: u64,
-        fnm: &str,
-        td: u64,
-        tnm: &str,
-        _: EntryCondition,
-        _: EntryCondition,
-    ) -> FilesResult<()> {
-        let mut g = self.dirs.lock().unwrap();
-        let ino = g.remove(&(fd, fnm.into())).ok_or(FilesError::NotFound)?;
-        g.insert((td, tnm.into()), ino);
-        Ok(())
-    }
-    ret_stub! {
-        fn readdir(u64, u64, usize) -> FilesResult<DirPage> = DirPage { entries: vec![], eof: true };
-        fn readdir_names(u64, Option<&str>, usize) -> FilesResult<DirPage> = DirPage { entries: vec![], eof: true };
-        fn open(u64) -> FilesResult<()> = (); fn close(u64) -> FilesResult<()> = ();
-    }
-    stub_err! { FilesError::NotFound; fn parent(u64) -> FilesResult<u64>; fn readlink(u64) -> FilesResult<String>; }
-    stub_err! { FilesError::ReadOnly;
-        fn create(u64, &str, FileKind, &FileSetAttributes, Option<[u8; 8]>) -> FilesResult<u64>;
-        fn remove(u64, &str) -> FilesResult<()>; fn remove_checked(u64, &str, EntryCondition) -> FilesResult<()>;
-        fn rename(u64, &str, u64, &str) -> FilesResult<()>; fn setattr(u64, &FileSetAttributes) -> FilesResult<()>;
-        fn link(u64, u64, &str) -> FilesResult<()>;
-    }
-}
-impl FilesIoPort for MockFilesService {
-    stub_err! { FilesError::NotFound; fn read(u64, u64, &mut [u8]) -> FilesResult<usize>; fn read_version(u64, u64, u64, u64, &mut [u8]) -> FilesResult<usize>; }
-    stub_err! { FilesError::ReadOnly;
-        fn commit(u64, u64, u32) -> FilesResult<()>; fn write(u64, u64, &[u8]) -> FilesResult<usize>;
-        fn write_checked(u64, u64, u64, u64, &[u8]) -> FilesResult<usize>;
-        fn replace_file(u64, &str, EntryCondition, &[u8], Option<&[contracts::FileProperty]>, &mut dyn Read) -> FilesResult<FileAttributes>;
-    }
-    stub_err! { WriteGroupError::Failed { error: FilesError::ReadOnly }; fn write_group(&[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError>; }
-}
-impl FilesPropertyPort for MockFilesService {
-    ret_stub! { fn properties_get(u64) -> FilesResult<Vec<contracts::FileProperty>> = vec![]; }
-    stub_err! { FilesError::ReadOnly; fn properties_patch(u64, &str, EntryCondition, &[PropertyChange]) -> FilesResult<FileAttributes>; }
-    stub_err! { FilesError::NotFound; fn metadata_for_version(u64, u64, u64) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)>; }
-}
-impl FilesTreePort for MockFilesService {
-    ret_stub! { fn tree_epoch() -> FilesResult<u64> = 1; }
-    stub_err! { FilesError::ReadOnly; fn tree_edit(&TreeEditRequest, &AtomicBool) -> FilesResult<FileAttributes>; }
 }
 
 pub fn principal_hook_tag(p: &str) -> String {
@@ -1293,7 +1103,7 @@ pub struct TlsClusterHarness {
     pub origin: String,
     pub objects: Arc<MemObjects>,
     pub web_state: Arc<MemState>,
-    pub files: Arc<MockFilesService>,
+    pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
 }
 impl TlsClusterHarness {
@@ -1347,26 +1157,17 @@ impl TlsClusterHarness {
             MemCatalog::ctr(CK::Share, "share-a", 21, 3),
             MemCatalog::ctr(CK::Share, "share-b", 22, 4),
         ])));
-        objects.put_object_bytes(
-            DatasetId(11),
-            "hello.txt",
-            b"s3-obj",
-            ObjectCondition::Any,
-            b"",
-        )?;
-        objects.put_object_bytes(
-            DatasetId(21),
-            "notes/v1.txt",
-            b"file",
-            ObjectCondition::Any,
-            b"",
-        )?;
+        objects.put_bytes(DatasetId(11), "hello.txt", b"s3-obj")?;
+        objects.put_bytes(DatasetId(21), "notes/v1.txt", b"file")?;
 
-        let (files, group1, rep1) = (
-            Arc::new(MockFilesService::new(21)),
-            ReplicaGroupId([1; 16]),
-            ReplicaId([1; 16]),
+        let files = Arc::new(
+            MemFiles::new(21)
+                .with_export_id([2; 16])
+                .with_write_batch_limit(None),
         );
+        let notes = files.seed_dir(1, "notes").unwrap();
+        files.seed_file(notes, "v1.txt", &[0u8; 16]).unwrap();
+        let (group1, rep1) = (ReplicaGroupId([1; 16]), ReplicaId([1; 16]));
         let ts = Arc::new(Mutex::new(TableState {
             next_id: 1,
             ..Default::default()

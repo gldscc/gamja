@@ -21,6 +21,7 @@ zeroize = "1"
 
 [dev-dependencies]
 bytes = "1"
+contracts = { path = "../../crates/contracts", features = ["test-support"] }
 nfs-v4 = "1.3.1"
 onc-rpc-client = "1.3.1"
 onc-xdr = "1.3.1"
