@@ -1,0 +1,232 @@
+#![forbid(unsafe_code)]
+//! Native Hook & Alert Engine: filtering, dedup suppression, circuit breaking,
+//! exponential backoff retries, DLQ storage + replay, and reqwest/rustls HTTP dispatch.
+
+mod config;
+mod delivery;
+mod filter;
+mod state;
+#[cfg(test)]
+mod tests;
+
+pub use config::{DEFAULT_MAX_DEDUP_ENTRIES, HookDispatchReport, HookDispatcherConfig};
+pub use filter::wildcard_match;
+
+use crate::{
+    circuit::{CircuitBreaker, CircuitState},
+    error::{HookError, Result},
+    secret::HookSecret,
+};
+use config::{MAX_CONCURRENT_FANOUT, now_unix_ms};
+use contracts::events::{
+    CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry, HookEventFilter,
+    HookUpsertRequest,
+};
+use reqwest::Client;
+use state::{EngineState, RegisteredHook};
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
+use tokio::sync::Semaphore;
+
+/// Thread-safe Hook & Alert Engine supporting presets, HMAC signing, dedup, circuit breaking, and DLQ.
+#[derive(Clone)]
+pub struct HookEngine {
+    pub(super) config: HookDispatcherConfig,
+    pub(super) http: Client,
+    state: Arc<Mutex<EngineState>>,
+    pub(super) seq: Arc<AtomicU64>,
+}
+
+/// Canonical alias for [`HookEngine`].
+pub type HookDispatcher = HookEngine;
+
+impl HookEngine {
+    pub fn new(config: HookDispatcherConfig) -> Result<Self> {
+        let http = Client::builder()
+            .use_rustls_tls()
+            .timeout(config.request_timeout)
+            .build()
+            .map_err(|e| HookError::Http(format!("failed to build HTTP client: {e}")))?;
+        Ok(Self {
+            config,
+            http,
+            state: Arc::new(Mutex::new(EngineState::default())),
+            seq: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, EngineState>> {
+        self.state
+            .lock()
+            .map_err(|_| HookError::Internal("hook engine lock poisoned".into()))
+    }
+
+    /// Register or replace a hook target configuration (preserving circuit breaker if unchanged).
+    pub fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
+        req.validate()
+            .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+        let masked = req.to_masked_config();
+        let secret = req.secret.as_deref().map(HookSecret::new);
+        let mut state = self.lock_state()?;
+        let circuit = state
+            .hooks
+            .get(&req.id)
+            .map(|existing| existing.circuit.clone())
+            .unwrap_or_else(|| CircuitBreaker::new(self.config.circuit_breaker));
+        state.hooks.insert(
+            req.id.clone(),
+            RegisteredHook {
+                config: masked.clone(),
+                secret,
+                circuit,
+            },
+        );
+        Ok(masked)
+    }
+
+    pub fn remove_hook(&self, hook_id: &str) -> Result<bool> {
+        let mut state = self.lock_state()?;
+        Ok(state.hooks.remove(hook_id).is_some())
+    }
+
+    pub fn get_hook(&self, hook_id: &str) -> Option<HookConfig> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.hooks.get(hook_id).map(|h| h.config.clone()))
+    }
+
+    pub fn list_hooks(&self) -> Vec<HookConfig> {
+        self.state
+            .lock()
+            .map(|s| s.hooks.values().map(|h| h.config.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn circuit_state(&self, hook_id: &str) -> Option<CircuitState> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.hooks.get(hook_id).map(|h| h.circuit.state()))
+    }
+
+    pub fn list_dlq(&self) -> Vec<HookDlqEntry> {
+        self.state
+            .lock()
+            .map(|s| s.dlq.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn dedup_cache_len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|s| s.dedup_seen_ms.len())
+            .unwrap_or(0)
+    }
+
+    /// Evaluate whether `event` matches `filter` (`min_severity`, `event_types`, `subjects`).
+    pub fn matches_filter(filter: &HookEventFilter, event: &CloudEvent) -> bool {
+        filter::matches_event_filter(filter, event)
+    }
+
+    /// Dispatch `event` to all matching enabled hooks using current wall-clock time.
+    pub async fn dispatch_event(&self, event: &CloudEvent) -> Result<Vec<HookDispatchReport>> {
+        self.dispatch_event_at(event, now_unix_ms()).await
+    }
+
+    /// Dispatch `event` to all matching enabled hooks using caller-supplied `now_ms`.
+    pub async fn dispatch_event_at(
+        &self,
+        event: &CloudEvent,
+        now_ms: u64,
+    ) -> Result<Vec<HookDispatchReport>> {
+        event
+            .validate()
+            .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+        let enabled_hooks: Vec<HookConfig> = self
+            .list_hooks()
+            .into_iter()
+            .filter(|hook| hook.enabled)
+            .collect();
+        if enabled_hooks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FANOUT));
+        let mut join_set = tokio::task::JoinSet::new();
+        let total = enabled_hooks.len();
+        let shared_event = Arc::new(event.clone());
+
+        for (idx, hook) in enabled_hooks.into_iter().enumerate() {
+            let engine = self.clone();
+            let event = Arc::clone(&shared_event);
+            let permit_sem = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = permit_sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| HookError::Internal(format!("fanout semaphore closed: {e}")))?;
+                let report = engine
+                    .dispatch_to_hook(&hook.id, &event, now_ms, true)
+                    .await?;
+                Ok::<(usize, HookDispatchReport), HookError>((idx, report))
+            });
+        }
+
+        let mut ordered: Vec<Option<HookDispatchReport>> = vec![None; total];
+        while let Some(res) = join_set.join_next().await {
+            let (idx, report) =
+                res.map_err(|e| HookError::Internal(format!("hook fanout task failed: {e}")))??;
+            ordered[idx] = Some(report);
+        }
+
+        Ok(ordered.into_iter().flatten().collect())
+    }
+
+    /// Deliver a test or targeted event to a specific hook, bypassing filter & dedup checks.
+    pub async fn send_test_event(
+        &self,
+        hook_id: &str,
+        event: &CloudEvent,
+    ) -> Result<HookDispatchReport> {
+        event
+            .validate()
+            .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+        self.dispatch_to_hook(hook_id, event, now_unix_ms(), false)
+            .await
+    }
+
+    /// Replay a single DLQ entry by `entry_id`; removes it from the DLQ when delivered.
+    pub async fn replay_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
+        self.replay_dlq_at(entry_id, now_unix_ms()).await
+    }
+
+    /// Replay a single DLQ entry by `entry_id` at caller-supplied `now_ms`.
+    pub async fn replay_dlq_at(&self, entry_id: &str, now_ms: u64) -> Result<HookDeliveryRecord> {
+        let entry = {
+            let state = self.lock_state()?;
+            state
+                .dlq
+                .iter()
+                .find(|e| e.entry_id == entry_id)
+                .cloned()
+                .ok_or_else(|| HookError::NotFound(format!("DLQ entry {entry_id} not found")))?
+        };
+        let report = self
+            .dispatch_to_hook(&entry.hook_id, &entry.event, now_ms, false)
+            .await?;
+        if report.skipped_circuit_open {
+            return Err(HookError::CircuitOpen(format!(
+                "hook {} circuit breaker is open during DLQ replay",
+                entry.hook_id
+            )));
+        }
+        let record = report
+            .record
+            .ok_or_else(|| HookError::Internal("missing delivery record on DLQ replay".into()))?;
+        if record.status == HookDeliveryStatus::Delivered {
+            let mut state = self.lock_state()?;
+            state.dlq.retain(|e| e.entry_id != entry_id);
+        }
+        Ok(record)
+    }
+}

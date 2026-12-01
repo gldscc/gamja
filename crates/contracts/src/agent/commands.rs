@@ -1,0 +1,269 @@
+//! Operator control-plane command requests and reports routed to `gamja-agent`.
+
+use super::NodeState;
+use crate::replication::{
+    AuthorityTerm, ErasureScheme, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, SegmentId,
+    valid_domain_id,
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+/// Maximum `mark_timeout_ms` accepted for an online GC trigger (10 minutes).
+pub const MAX_ONLINE_GC_TIMEOUT_MS: u64 = 600_000;
+
+/// Maximum `drain_timeout_ms` accepted for planned primary step-down (5 minutes).
+pub const MAX_STEP_DOWN_TIMEOUT_MS: u64 = 300_000;
+
+/// Maximum length of operator reason/detail text fields in agent RPC DTOs.
+pub const MAX_AGENT_REASON_BYTES: usize = 512;
+
+/// Request to execute a bounded online segment-GC sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnlineGcRequest {
+    #[serde(default = "default_online_gc_timeout_ms")]
+    pub mark_timeout_ms: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+const fn default_online_gc_timeout_ms() -> u64 {
+    5_000
+}
+
+impl Default for OnlineGcRequest {
+    fn default() -> Self {
+        Self {
+            mark_timeout_ms: default_online_gc_timeout_ms(),
+            dry_run: false,
+        }
+    }
+}
+
+impl OnlineGcRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.mark_timeout_ms == 0 || self.mark_timeout_ms > MAX_ONLINE_GC_TIMEOUT_MS {
+            return Err(Error::InvalidArgument(
+                "online GC mark_timeout_ms outside allowed bounds",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of an online GC trigger.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnlineGcReport {
+    pub ran: bool,
+    pub generation: u64,
+    pub free_segments: u64,
+    pub retained_segments: u64,
+    pub reclaimed_bytes: u64,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Request to transition a node's lifecycle state (cordon, uncordon, drain, maintenance).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeStateRequest {
+    pub state: NodeState,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl NodeStateRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.reason.len() > MAX_AGENT_REASON_BYTES {
+            return Err(Error::InvalidArgument(
+                "node state change reason exceeds maximum length",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Planned Primary step-down request for zero-data-loss authority handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepDownRequest {
+    pub group: ReplicaGroupId,
+    pub expected_term: AuthorityTerm,
+    #[serde(default = "default_step_down_timeout_ms")]
+    pub drain_timeout_ms: u64,
+}
+
+const fn default_step_down_timeout_ms() -> u64 {
+    10_000
+}
+
+impl StepDownRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.group.validate()?;
+        self.expected_term.validate()?;
+        if self.drain_timeout_ms == 0 || self.drain_timeout_ms > MAX_STEP_DOWN_TIMEOUT_MS {
+            return Err(Error::InvalidArgument(
+                "step-down drain_timeout_ms outside allowed bounds",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Confirmation returned after the Primary stops admitting batches and fences its term.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepDownReply {
+    pub fenced_term: AuthorityTerm,
+    pub final_order: u64,
+}
+
+/// Peer endpoint descriptor passed during term promotion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotePeer {
+    pub replica: ReplicaId,
+    pub node: String,
+    pub rpc_addr: String,
+}
+
+impl PromotePeer {
+    pub fn validate(&self) -> Result<()> {
+        self.replica.validate()?;
+        if !valid_domain_id(&self.node) || self.rpc_addr.is_empty() || self.rpc_addr.len() > 256 {
+            return Err(Error::InvalidArgument("invalid promote peer descriptor"));
+        }
+        Ok(())
+    }
+}
+
+/// Request to promote a caught-up Follower to Primary at `new_term`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteTermRequest {
+    pub group: ReplicaGroupId,
+    pub new_term: AuthorityTerm,
+    pub min_required_order: u64,
+    #[serde(default)]
+    pub peers: Vec<PromotePeer>,
+    #[serde(default)]
+    pub force_subquorum: bool,
+}
+
+impl PromoteTermRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.group.validate()?;
+        self.new_term.validate()?;
+        if 1 + self.peers.len() > MAX_REPLICAS_PER_GROUP {
+            return Err(Error::InvalidArgument(
+                "promote peer list exceeds MAX_REPLICAS_PER_GROUP",
+            ));
+        }
+        for peer in &self.peers {
+            peer.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Confirmation returned after a replica persists `new_term` and verifies caught-up order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteTermReply {
+    pub term: AuthorityTerm,
+    pub leader: ReplicaId,
+    pub durable_order: u64,
+}
+
+/// Request to seal immutable segment(s) into Tier 2 erasure-coded stripes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealSegmentRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<SegmentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<ErasureScheme>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl SealSegmentRequest {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(segment) = self.segment {
+            segment.validate()?;
+        }
+        if let Some(scheme) = self.scheme {
+            scheme.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of a `seal_segment` RPC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealSegmentReport {
+    pub segments_sealed: u64,
+    pub bytes_sealed: u64,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Bounded capacity and logical deduplication/compression analysis payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityAnalysisDto {
+    pub allocated_extent_bytes: u64,
+    pub reusable_extent_bytes: u64,
+    pub unallocated_extent_bytes: u64,
+    pub reserved_bytes: u64,
+    pub captured_at_ms: u64,
+    pub generation: u64,
+    pub unique_logical_bytes: u64,
+    pub stored_payload_bytes: u64,
+    pub manifest_references: u64,
+    pub unique_chunks: u64,
+    pub referenced_logical_bytes: u64,
+    pub metadata_record_bytes: u64,
+}
+
+/// Operator device lifecycle command routed to an agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceOpRequest {
+    Grow {
+        device: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capacity_bytes: Option<u64>,
+    },
+    Join {
+        candidate: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capacity_bytes: Option<u64>,
+    },
+    Replace {
+        device: u32,
+        candidate: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capacity_bytes: Option<u64>,
+    },
+    Remove {
+        device: u32,
+    },
+    Drain {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+}
+
+/// Outcome of an agent device lifecycle command.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceOpOutcome {
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<CapacityAnalysisDto>,
+    #[serde(default)]
+    pub submitted: bool,
+}
