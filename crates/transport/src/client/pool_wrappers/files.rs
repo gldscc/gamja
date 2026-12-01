@@ -35,177 +35,95 @@ impl PooledFilesClient {
 }
 
 impl FilesMetaPort for PooledFilesClient {
-    fn export_info(&self) -> FilesResult<FilesExportInfo> {
-        self.current()?.export_info()
-    }
-
-    fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-        self.current()?.getattr(inode)
-    }
-
-    fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64> {
-        self.current()?.lookup(directory, name)
-    }
-
-    fn parent(&self, inode: u64) -> FilesResult<u64> {
-        self.current()?.parent(inode)
-    }
-
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        self.current()?.readdir(directory, after_cookie, limit)
-    }
-
-    fn readdir_names(
-        &self,
-        directory: u64,
-        after_name: Option<&str>,
-        limit: usize,
-    ) -> FilesResult<DirPage> {
-        self.current()?.readdir_names(directory, after_name, limit)
-    }
-
-    fn create(
-        &self,
-        directory: u64,
-        name: &str,
-        kind: FileKind,
-        attributes: &FileSetAttributes,
-        exclusive_verifier: Option<[u8; 8]>,
-    ) -> FilesResult<u64> {
-        self.current()?
-            .create(directory, name, kind, attributes, exclusive_verifier)
-    }
-
-    fn remove(&self, directory: u64, name: &str) -> FilesResult<()> {
-        self.current()?.remove(directory, name)
-    }
-
-    fn remove_checked(
-        &self,
-        directory: u64,
-        name: &str,
-        condition: EntryCondition,
-    ) -> FilesResult<()> {
-        self.current()?.remove_checked(directory, name, condition)
-    }
-
-    fn rename(
-        &self,
-        source_directory: u64,
-        source: &str,
-        target_directory: u64,
-        target: &str,
-    ) -> FilesResult<()> {
-        self.current()?
-            .rename(source_directory, source, target_directory, target)
-    }
-
-    fn rename_checked(
-        &self,
-        source_directory: u64,
-        source: &str,
-        target_directory: u64,
-        target: &str,
-        source_condition: EntryCondition,
-        target_condition: EntryCondition,
-    ) -> FilesResult<()> {
-        self.current()?.rename_checked(
-            source_directory,
-            source,
-            target_directory,
-            target,
-            source_condition,
-            target_condition,
-        )
-    }
-
-    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
-        self.current()?.setattr(inode, attributes)
-    }
-
-    fn readlink(&self, inode: u64) -> FilesResult<String> {
-        self.current()?.readlink(inode)
-    }
-
-    fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
-        self.current()?.link(inode, directory, name)
-    }
-
-    fn open(&self, inode: u64) -> FilesResult<()> {
-        self.current()?.open(inode)
-    }
-
-    fn close(&self, inode: u64) -> FilesResult<()> {
-        self.current()?.close(inode)
+    delegate_pooled! {
+        fn export_info(&self) -> FilesResult<FilesExportInfo>;
+        fn getattr(&self, inode: u64) -> FilesResult<FileAttributes>;
+        fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64>;
+        fn parent(&self, inode: u64) -> FilesResult<u64>;
+        fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage>;
+        fn readdir_names(
+            &self,
+            directory: u64,
+            after_name: Option<&str>,
+            limit: usize,
+        ) -> FilesResult<DirPage>;
+        fn create(
+            &self,
+            directory: u64,
+            name: &str,
+            kind: FileKind,
+            attributes: &FileSetAttributes,
+            exclusive_verifier: Option<[u8; 8]>,
+        ) -> FilesResult<u64>;
+        fn remove(&self, directory: u64, name: &str) -> FilesResult<()>;
+        fn remove_checked(
+            &self,
+            directory: u64,
+            name: &str,
+            condition: EntryCondition,
+        ) -> FilesResult<()>;
+        fn rename(
+            &self,
+            source_directory: u64,
+            source: &str,
+            target_directory: u64,
+            target: &str,
+        ) -> FilesResult<()>;
+        fn rename_checked(
+            &self,
+            source_directory: u64,
+            source: &str,
+            target_directory: u64,
+            target: &str,
+            source_condition: EntryCondition,
+            target_condition: EntryCondition,
+        ) -> FilesResult<()>;
+        fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()>;
+        fn readlink(&self, inode: u64) -> FilesResult<String>;
+        fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()>;
+        fn open(&self, inode: u64) -> FilesResult<()>;
+        fn close(&self, inode: u64) -> FilesResult<()>;
     }
 }
 
 impl FilesIoPort for PooledFilesClient {
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.current()?.commit(inode, offset, count)
-    }
-
-    fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
-        self.current()?.read(inode, offset, output)
-    }
-
-    fn read_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        output: &mut [u8],
-    ) -> FilesResult<usize> {
-        self.current()?
-            .read_version(inode, generation, change, offset, output)
-    }
-
-    fn read_stream(
-        &self,
-        inode: u64,
-        version: Option<(u64, u64)>,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> FilesResult<u64> {
-        self.current()?
-            .read_stream(inode, version, offset, length, output)
-    }
-
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
-        self.current()?.write(inode, offset, input)
-    }
-
-    fn write_checked(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        input: &[u8],
-    ) -> FilesResult<usize> {
-        self.current()?
-            .write_checked(inode, generation, change, offset, input)
-    }
-
-    fn replace_file(
-        &self,
-        parent: u64,
-        name: &str,
-        condition: EntryCondition,
-        application_metadata: &[u8],
-        properties: Option<&[FileProperty]>,
-        input: &mut dyn Read,
-    ) -> FilesResult<FileAttributes> {
-        self.current()?.replace_file(
-            parent,
-            name,
-            condition,
-            application_metadata,
-            properties,
-            input,
-        )
+    delegate_pooled! {
+        fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()>;
+        fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize>;
+        fn read_version(
+            &self,
+            inode: u64,
+            generation: u64,
+            change: u64,
+            offset: u64,
+            output: &mut [u8],
+        ) -> FilesResult<usize>;
+        fn read_stream(
+            &self,
+            inode: u64,
+            version: Option<(u64, u64)>,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> FilesResult<u64>;
+        fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize>;
+        fn write_checked(
+            &self,
+            inode: u64,
+            generation: u64,
+            change: u64,
+            offset: u64,
+            input: &[u8],
+        ) -> FilesResult<usize>;
+        fn replace_file(
+            &self,
+            parent: u64,
+            name: &str,
+            condition: EntryCondition,
+            application_metadata: &[u8],
+            properties: Option<&[FileProperty]>,
+            input: &mut dyn Read,
+        ) -> FilesResult<FileAttributes>;
     }
 
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
@@ -217,42 +135,31 @@ impl FilesIoPort for PooledFilesClient {
 }
 
 impl FilesPropertyPort for PooledFilesClient {
-    fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
-        self.current()?.properties_get(inode)
-    }
-
-    fn properties_patch(
-        &self,
-        parent: u64,
-        name: &str,
-        condition: EntryCondition,
-        changes: &[PropertyChange],
-    ) -> FilesResult<FileAttributes> {
-        self.current()?
-            .properties_patch(parent, name, condition, changes)
-    }
-
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        self.current()?
-            .metadata_for_version(inode, generation, change)
+    delegate_pooled! {
+        fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>>;
+        fn properties_patch(
+            &self,
+            parent: u64,
+            name: &str,
+            condition: EntryCondition,
+            changes: &[PropertyChange],
+        ) -> FilesResult<FileAttributes>;
+        fn metadata_for_version(
+            &self,
+            inode: u64,
+            generation: u64,
+            change: u64,
+        ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)>;
     }
 }
 
 impl FilesTreePort for PooledFilesClient {
-    fn tree_epoch(&self) -> FilesResult<u64> {
-        self.current()?.tree_epoch()
-    }
-
-    fn tree_edit(
-        &self,
-        request: &TreeEditRequest,
-        cancel: &AtomicBool,
-    ) -> FilesResult<FileAttributes> {
-        self.current()?.tree_edit(request, cancel)
+    delegate_pooled! {
+        fn tree_epoch(&self) -> FilesResult<u64>;
+        fn tree_edit(
+            &self,
+            request: &TreeEditRequest,
+            cancel: &AtomicBool,
+        ) -> FilesResult<FileAttributes>;
     }
 }

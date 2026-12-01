@@ -37,65 +37,45 @@ impl ObjectService for PooledObjectClient {
         Some(self)
     }
 
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.current()?.head_object(dataset, key)
-    }
-
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.current()?
-            .put_object(dataset, key, input, condition, metadata)
-    }
-
-    fn put_object_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &[u8],
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.current()?
-            .put_object_bytes(dataset, key, input, condition, metadata)
-    }
-
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        self.current()?.get_range(object, offset, length, output)
-    }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        self.current()?.delete_object(dataset, key, condition)
-    }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        self.current()?.list_objects(dataset, prefix, after, limit)
-    }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        self.current()?.rename_object(dataset, source, destination)
+    delegate_pooled! {
+        fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo>;
+        fn put_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            input: &mut dyn Read,
+            condition: ObjectCondition,
+            metadata: &[u8],
+        ) -> Result<ObjectInfo>;
+        fn put_object_bytes(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            input: &[u8],
+            condition: ObjectCondition,
+            metadata: &[u8],
+        ) -> Result<ObjectInfo>;
+        fn get_range(
+            &self,
+            object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()>;
+        fn delete_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            condition: ObjectCondition,
+        ) -> Result<()>;
+        fn list_objects(
+            &self,
+            dataset: DatasetId,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<ObjectPage>;
+        fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()>;
     }
 }
 
@@ -110,29 +90,25 @@ impl ObjectCloning for PooledObjectClient {
         self.current().ok().map_or(0, |client| client.max_bytes())
     }
 
-    fn clone_object(
-        &self,
-        domain: [u8; 16],
-        source: &ObjectInfo,
-        target: &str,
-        condition: ObjectCondition,
-        application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.current()?
-            .clone_object(domain, source, target, condition, application_metadata)
+    delegate_pooled! {
+        fn clone_object(
+            &self,
+            domain: [u8; 16],
+            source: &ObjectInfo,
+            target: &str,
+            condition: ObjectCondition,
+            application_metadata: &[u8],
+        ) -> Result<ObjectInfo>;
     }
 }
 
 impl ObjectPublication for PooledObjectClient {
-    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        self.current()?.lookup_publication(request)
-    }
-
-    fn put_object_once(
-        &self,
-        request: &PublicationRequest,
-        input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
-        self.current()?.put_object_once(request, input)
+    delegate_pooled! {
+        fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>>;
+        fn put_object_once(
+            &self,
+            request: &PublicationRequest,
+            input: &mut dyn Read,
+        ) -> Result<ObjectInfo>;
     }
 }

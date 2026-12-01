@@ -1,4 +1,4 @@
-use super::{lru::BoundedLru, *};
+use super::*;
 use crate::{
     AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices, start_multiplex,
 };
@@ -163,7 +163,7 @@ impl PartitionDirectoryPort for MockPort {
 
 #[test]
 fn bounded_lru_and_pooled_table_cache_eviction_and_epoch_mismatch_retry() -> Result<()> {
-    let mut lru = BoundedLru::new(3);
+    let mut lru = model::cache::ClockCache::new(3);
     for (id, v) in [(1, 10), (2, 20), (3, 30)] {
         lru.insert(TableId(id), v);
     }

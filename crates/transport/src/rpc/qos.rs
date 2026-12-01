@@ -292,17 +292,12 @@ impl CreditGate {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn max_window_bytes(&self) -> usize {
-        self.max_window_bytes
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn available_bytes(&self) -> usize {
         self.available_bytes.load(Ordering::Acquire)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn send_window_bytes(&self) -> usize {
         self.send_window_bytes.load(Ordering::Acquire)
     }
@@ -423,7 +418,7 @@ impl CreditGate {
     }
 
     /// Consume `bytes` from the peer's advertised send credit window (backpressure when 0).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub async fn consume_send_credit(&self, bytes: usize, timeout: Duration) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -492,13 +487,7 @@ impl std::fmt::Debug for CreditLease {
 }
 
 impl CreditLease {
-    #[allow(dead_code)]
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
     /// Explicitly release this credit lease before scope exit.
-    #[allow(dead_code)]
     pub fn release(mut self) {
         self.release_inner();
     }

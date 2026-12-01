@@ -1,17 +1,18 @@
-//! Sharded bounded LRU directory/schema cache (`CachePadded`) and wait-free `ArcSwap` client cache.
+//! Sharded bounded CLOCK (`RwLock<ClockCache>`) directory/schema cache (`CachePadded`)
+//! and wait-free `ArcSwap` client cache.
 
-use super::{TableClient, lru::BoundedLru};
+use super::TableClient;
 use crate::wire::table::is_partition_moved_error;
 use arc_swap::ArcSwap;
 use contracts::table::{PartitionDirectorySnapshot, TableId};
-use model::{CachePadded, Error, MutexExt, Result};
+use model::{CachePadded, Error, MutexExt, Result, RwLockExt, cache::ClockCache};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
-/// Default bounded LRU capacity for on-demand table directories and schemas.
+/// Default bounded capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
 
 const TABLE_CACHE_SHARDS: usize = 16;
@@ -24,7 +25,7 @@ type CachedClientsByAddr = BTreeMap<SocketAddr, (u64, Arc<TableClient>)>;
 
 pub(super) struct ShardedBoundedLru<V> {
     total_capacity: usize,
-    shards: [CachePadded<Mutex<BoundedLru<TableId, V>>>; TABLE_CACHE_SHARDS],
+    shards: [CachePadded<RwLock<ClockCache<TableId, V>>>; TABLE_CACHE_SHARDS],
 }
 
 impl<V> ShardedBoundedLru<V> {
@@ -33,14 +34,14 @@ impl<V> ShardedBoundedLru<V> {
         let shards = if total_capacity < TABLE_CACHE_SHARDS {
             std::array::from_fn(|idx| {
                 let cap = if idx == 0 { total_capacity } else { 1 };
-                CachePadded::new(Mutex::new(BoundedLru::new(cap)))
+                CachePadded::new(RwLock::new(ClockCache::new(cap)))
             })
         } else {
             let base = total_capacity / TABLE_CACHE_SHARDS;
             let rem = total_capacity % TABLE_CACHE_SHARDS;
             std::array::from_fn(|idx| {
                 let cap = base + usize::from(idx < rem);
-                CachePadded::new(Mutex::new(BoundedLru::new(cap)))
+                CachePadded::new(RwLock::new(ClockCache::new(cap)))
             })
         };
         Self {
@@ -70,14 +71,14 @@ impl<V> ShardedBoundedLru<V> {
     pub(super) fn capacity(&self) -> usize {
         self.shards[..self.active_shards()]
             .iter()
-            .map(|shard| shard.lock_or_recover().capacity())
+            .map(|shard| shard.read_or_recover().capacity())
             .sum()
     }
 
     pub(super) fn len(&self) -> usize {
         self.shards[..self.active_shards()]
             .iter()
-            .map(|shard| shard.lock_or_recover().len())
+            .map(|shard| shard.read_or_recover().len())
             .sum()
     }
 
@@ -86,20 +87,20 @@ impl<V> ShardedBoundedLru<V> {
         V: Clone,
     {
         self.shards[self.shard_index(table_id)]
-            .lock_or_recover()
+            .read_or_recover()
             .get(&table_id)
             .cloned()
     }
 
     pub(super) fn insert(&self, table_id: TableId, value: V) {
         self.shards[self.shard_index(table_id)]
-            .lock_or_recover()
+            .write_or_recover()
             .insert(table_id, value);
     }
 
     pub(super) fn remove(&self, table_id: TableId) {
         self.shards[self.shard_index(table_id)]
-            .lock_or_recover()
+            .write_or_recover()
             .remove(&table_id);
     }
 }
@@ -172,7 +173,7 @@ mod tests {
         }
         assert_eq!(cache.len(), 16);
         for shard in &cache.shards {
-            assert_eq!(shard.lock_or_recover().len(), 1);
+            assert_eq!(shard.read_or_recover().len(), 1);
         }
 
         // Insert 32 more entries (2 per shard), evicting the initial 16 entries.
