@@ -1,10 +1,12 @@
 use contracts::{
     ObjectService,
-    block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId, VolumeLayout},
+    block::{
+        Access, Attachment, BlockOwner, MAX_BLOCK_IO_BYTES, SECTOR_BYTES, VolumeId, VolumeLayout,
+        flush_after_write_error,
+    },
     routing::{OwnerEpoch, OwnerMap, ShardId},
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
-use node::{BlockFrontend, BlockRoute};
 use pool::{Pool, block::NativeBlockShard};
 use std::{
     io::{Read, Write},
@@ -19,6 +21,105 @@ use std::{
 use transport::{
     BlockClient, ClientConfig, ObjectClient, ServerConfig, start_block, start_objects,
 };
+
+struct BlockRoute {
+    owner_epoch: OwnerEpoch,
+    owner: Arc<dyn BlockOwner>,
+}
+
+struct BlockFrontend {
+    layout: VolumeLayout,
+    routes: Arc<OwnerMap<BlockRoute>>,
+    attachment: Attachment,
+    max_io_bytes: usize,
+}
+
+impl BlockFrontend {
+    fn new(
+        layout: VolumeLayout,
+        routes: Arc<OwnerMap<BlockRoute>>,
+        attachment: Attachment,
+    ) -> Result<Self> {
+        attachment.validate()?;
+        let mut max_io_bytes = MAX_BLOCK_IO_BYTES;
+        for &shard in layout.active_shards() {
+            let route = routes
+                .get(shard)
+                .ok_or_else(|| Error::Conflict("block volume has no active route".into()))?;
+            max_io_bytes = max_io_bytes.min(route.owner.max_io_bytes());
+        }
+        Ok(Self {
+            layout,
+            routes,
+            attachment,
+            max_io_bytes,
+        })
+    }
+
+    fn target(&self, shard: ShardId) -> Result<(Access, &dyn BlockOwner)> {
+        let route = self
+            .routes
+            .get(shard)
+            .ok_or_else(|| Error::Conflict("block volume has no active route".into()))?;
+        Ok((
+            Access {
+                volume: self.layout.volume(),
+                shard,
+                owner_epoch: route.owner_epoch,
+                attachment: self.attachment,
+            },
+            route.owner.as_ref(),
+        ))
+    }
+
+    fn read(&self, offset: u64, output: &mut [u8]) -> Result<()> {
+        for span in self
+            .layout
+            .segments_with_limit(offset, output.len(), self.max_io_bytes)?
+        {
+            let (access, owner) = self.target(span.shard)?;
+            owner.read(
+                access,
+                span.offset,
+                &mut output[span.buffer_offset..][..span.len],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, input: &[u8]) -> Result<()> {
+        for (accepted, span) in self
+            .layout
+            .segments_with_limit(offset, input.len(), self.max_io_bytes)?
+            .enumerate()
+        {
+            let (access, owner) = self.target(span.shard)?;
+            if let Err(error) = owner.write(
+                access,
+                span.offset,
+                &input[span.buffer_offset..][..span.len],
+            ) {
+                return if accepted == 0 {
+                    Err(error)
+                } else {
+                    Err(Error::OutcomeUnknown(format!(
+                        "{accepted} block spans committed before failure: {error}"
+                    )))
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn write_and_flush(&self, offset: u64, input: &[u8]) -> Result<()> {
+        self.write(offset, input)?;
+        for &shard in self.layout.active_shards() {
+            let (access, owner) = self.target(shard)?;
+            owner.flush(access).map_err(flush_after_write_error)?;
+        }
+        Ok(())
+    }
+}
 
 const TOKEN: &str = "authorization-token-only-for-loopback-tests";
 fn mk_pool(p: &Path) -> Pool {

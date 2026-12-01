@@ -91,11 +91,8 @@ fn build_object_pipeline(
         OutboxObjectService::new(raw_objects, Arc::clone(&outbox))
             .with_shield(Arc::clone(&shield), Arc::clone(&writers)),
     );
-    let objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
-        node::Owner::new(outbox_objects),
-    )));
     let objects: Arc<dyn ObjectService> =
-        Arc::new(crate::branch::BranchingObjectService::new(objects));
+        Arc::new(crate::branch::BranchingObjectService::new(outbox_objects));
 
     Ok(S3ObjectPipeline {
         objects,

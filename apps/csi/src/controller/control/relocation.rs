@@ -185,7 +185,7 @@ impl Control {
             Attachment::MovingLane {
                 request: current,
                 phase: LanePhase::Published,
-            } if current == &request && record.routes[index] == change.destination => {
+            } if current == &request && record.routes.get(index) == Some(&change.destination) => {
                 return Ok(Self::grant(record));
             }
             Attachment::MovingLane {
@@ -241,7 +241,7 @@ impl Control {
 
     pub(in crate::controller) fn complete_lane(&self, resumed: ResumedLane) -> Result<()> {
         let (mut record, index, _) = self.requested_lane(&resumed.request)?;
-        if record.routes[index] != resumed.request.intent.change.destination
+        if record.routes.get(index) != Some(&resumed.request.intent.change.destination)
             || resumed.grant.generation != record.generation
             || resumed.grant.bytes != record.bytes
             || resumed.grant.routes != record.routes
@@ -275,7 +275,7 @@ impl Control {
             ));
         }
         let index = change.index(&record)?;
-        if record.routes[index] == change.destination {
+        if record.routes.get(index) == Some(&change.destination) {
             return Ok(());
         }
         self.verify_move(&record, index, &change)?;
@@ -366,7 +366,7 @@ impl Control {
             Attachment::Attaching(node) | Attachment::Active(node)
                 if node == &intent.node
                     && record.generation == generation
-                    && record.routes[index] == intent.change.destination => {}
+                    && record.routes.get(index) == Some(&intent.change.destination) => {}
             _ => {
                 return Err(Error::Conflict(
                     "Block relocation is not fenced or already superseded".into(),
@@ -386,7 +386,7 @@ impl Control {
         index: usize,
         change: &RouteChange,
     ) -> Result<(&Target, u64)> {
-        if record.routes[index] != change.source {
+        if record.routes.get(index) != Some(&change.source) {
             return Err(Error::Conflict(
                 "CSI source route changed before relocation publication".into(),
             ));
@@ -453,7 +453,10 @@ impl Control {
             change.source.epoch,
             config::identity(&change.destination.pool)?,
         )?;
-        record.routes[index] = change.destination.clone();
+        let slot = record.routes.get_mut(index).ok_or(Error::InvalidArgument(
+            "relocated shard is absent from the CSI volume",
+        ))?;
+        *slot = change.destination.clone();
         self.ledger.publish_relocation(record, index, publication)
     }
 }

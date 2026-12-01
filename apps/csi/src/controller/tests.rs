@@ -12,14 +12,14 @@ use crate::{
 };
 use contracts::{
     block::{
-        Access, Attachment as Grant, BlockAdmin, BlockOwner, RelocationAction, RelocationRequest,
-        RelocationState, SECTOR_BYTES, VolumeId, VolumeLayout,
+        Access, Attachment as Grant, BlockAdmin, BlockOwner, MAX_BLOCK_IO_BYTES, RelocationAction,
+        RelocationRequest, RelocationState, SECTOR_BYTES, VolumeId, VolumeLayout,
+        flush_after_write_error,
     },
     routing::{OwnerEpoch, OwnerMap, ShardId},
 };
 use csi::controller_server::Controller as _;
 use model::Error;
-use node::{BlockFrontend, BlockRoute};
 use pool::block::NativeBlockShard;
 use std::{
     collections::BTreeMap,
@@ -30,6 +30,104 @@ use std::{
 };
 use tonic::Request;
 use volume::{Limits, Store, device::Group};
+
+struct BlockRoute {
+    owner_epoch: OwnerEpoch,
+    owner: Arc<dyn BlockOwner>,
+}
+
+struct BlockFrontend {
+    layout: VolumeLayout,
+    routes: Arc<OwnerMap<BlockRoute>>,
+    attachment: Grant,
+    max_io_bytes: usize,
+}
+
+impl BlockFrontend {
+    fn new(
+        layout: VolumeLayout,
+        routes: Arc<OwnerMap<BlockRoute>>,
+        attachment: Grant,
+    ) -> model::Result<Self> {
+        attachment.validate()?;
+        let mut max_io_bytes = MAX_BLOCK_IO_BYTES;
+        for &shard in layout.active_shards() {
+            let route = routes
+                .get(shard)
+                .ok_or_else(|| Error::Conflict("block volume has no active route".into()))?;
+            max_io_bytes = max_io_bytes.min(route.owner.max_io_bytes());
+        }
+        Ok(Self {
+            layout,
+            routes,
+            attachment,
+            max_io_bytes,
+        })
+    }
+
+    fn target(&self, shard: ShardId) -> model::Result<(Access, &dyn BlockOwner)> {
+        let route = self
+            .routes
+            .get(shard)
+            .ok_or_else(|| Error::Conflict("block volume has no active route".into()))?;
+        Ok((
+            Access {
+                volume: self.layout.volume(),
+                shard,
+                owner_epoch: route.owner_epoch,
+                attachment: self.attachment,
+            },
+            route.owner.as_ref(),
+        ))
+    }
+
+    fn read(&self, offset: u64, output: &mut [u8]) -> model::Result<()> {
+        for span in self
+            .layout
+            .segments_with_limit(offset, output.len(), self.max_io_bytes)?
+        {
+            let (access, owner) = self.target(span.shard)?;
+            owner.read(
+                access,
+                span.offset,
+                &mut output[span.buffer_offset..][..span.len],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_and_flush(&self, offset: u64, input: &[u8]) -> model::Result<()> {
+        for (accepted, span) in self
+            .layout
+            .segments_with_limit(offset, input.len(), self.max_io_bytes)?
+            .enumerate()
+        {
+            let (access, owner) = self.target(span.shard)?;
+            if let Err(error) = owner.write(
+                access,
+                span.offset,
+                &input[span.buffer_offset..][..span.len],
+            ) {
+                return if accepted == 0 {
+                    Err(error)
+                } else {
+                    Err(Error::OutcomeUnknown(format!(
+                        "{accepted} block spans committed before failure: {error}"
+                    )))
+                };
+            }
+        }
+        self.flush().map_err(flush_after_write_error)
+    }
+
+    fn flush(&self) -> model::Result<()> {
+        for &shard in self.layout.active_shards() {
+            let (access, owner) = self.target(shard)?;
+            owner.flush(access)?;
+        }
+        Ok(())
+    }
+}
 
 struct Interrupt {
     owner: Arc<NativeBlockShard>,

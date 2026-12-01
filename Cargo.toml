@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "crates/node",
     "apps/cli",
     "apps/controller",
     "apps/agent",

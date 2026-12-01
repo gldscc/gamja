@@ -917,7 +917,6 @@ dependencies = [
  "kv",
  "metadata",
  "model",
- "node",
  "objects",
  "placement",
  "pool",
@@ -1029,7 +1028,6 @@ dependencies = [
  "hyper-util",
  "kv",
  "model",
- "node",
  "placement",
  "pool",
  "prost",
@@ -1114,7 +1112,6 @@ dependencies = [
  "hmac",
  "ipnet",
  "model",
- "node",
  "reqwest",
  "s3",
  "serde",
@@ -1902,17 +1899,6 @@ dependencies = [
  "onc-rpc-client",
  "onc-xdr",
  "tracing",
-]
-
-[[package]]
-name = "node"
-version = "0.1.0"
-dependencies = [
- "contracts",
- "model",
- "pool",
- "tempfile",
- "volume",
 ]
 
 [[package]]
@@ -3611,7 +3597,6 @@ dependencies = [
  "model",
  "nfs",
  "nfs-v4",
- "node",
  "onc-xdr",
  "pem-rfc7468",
  "pool",

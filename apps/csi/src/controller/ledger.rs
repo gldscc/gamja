@@ -108,7 +108,11 @@ impl Ledger {
     ) -> Result<()> {
         let key = format!("volume/{}", record.id);
         let witness_key = format!("published-owner/{}/{lane}", record.id);
-        let route = serde_json::to_vec(&record.routes[lane]).map_err(backend)?;
+        let lane_route = record
+            .routes
+            .get(lane)
+            .ok_or(Error::InvalidArgument("CSI relocation lane out of range"))?;
+        let route = serde_json::to_vec(lane_route).map_err(backend)?;
         let witness = owner.encode(&route);
         let bytes = serde_json::to_vec(record).map_err(backend)?;
         let tx = self.0.begin_write()?;

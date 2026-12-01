@@ -13,7 +13,6 @@ filesystem = { path = "../../crates/filesystem" }
 kv = { path = "../../crates/kv" }
 metadata = { path = "../../crates/metadata" }
 model = { path = "../../crates/model" }
-node = { path = "../../crates/node" }
 objects = { path = "../../crates/objects" }
 placement = { path = "../../crates/placement" }
 pool = { path = "../../crates/pool" }
