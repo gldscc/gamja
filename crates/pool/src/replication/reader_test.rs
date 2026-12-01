@@ -2,6 +2,8 @@ use super::*;
 use crate::Pool;
 use crate::replication::{ReplState, SegmentSealer, test_support::ShardCluster};
 use crate::test_support::{create_image, grp_id, pattern_bytes, seg_id};
+use contracts::replication::STRIPE_CHUNK_BYTES;
+use std::fs::OpenOptions;
 use volume::Limits;
 
 #[test]

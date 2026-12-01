@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::make_target_ex;
+use contracts::events::EventSeverity;
 use placement::{MediaClass, TierRole};
 
 fn make_node_target(id: u8, node: &str, devices: &[&str]) -> ReplicaTarget {
