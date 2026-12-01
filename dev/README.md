@@ -8,11 +8,8 @@ Toolchain versions and top-level tasks live in [`.mise.toml`](../.mise.toml) and
 | --- | --- |
 | [`checks/README.md`](checks/README.md) | `build`, `test`, and `check` orchestration, affected-crate selection, and `deploy.py` |
 | [`chaos/README.md`](chaos/README.md) | Deterministic RPO=0 fault-injection scenarios (`scenarios.json`, `run_chaos.sh`) |
-| [`compose/tests/README.md`](compose/tests/README.md) | Compose HTTPS, drain, WebDAV, and kernel NFS integration tests |
 | [`helm/tests/check.py`](helm/tests/check.py) | Helm template rendering and invalid-values rejection checks |
-| [`registry/tests/README.md`](registry/tests/README.md) | OCI Distribution client interoperability fixtures and tests |
-| [`benchmarks/README.md`](benchmarks/README.md) | Load generators, Linux cgroup/disk observer, and window merger |
-| [`verification/`](verification/) | Reusable verification harnesses (`storage_control/`), CSI Kind reference notes, and patches |
+| [`benchmarks/block-csi/kernel-map/map_check.c`](benchmarks/block-csi/kernel-map/map_check.c) | C map-decoder fixture compiled by `apps/csi/src/kernel_map.rs` unit tests |
 
 ## Unified Command Matrix (`build` / `test` / `check`)
 
