@@ -28,12 +28,8 @@ pub(crate) struct Discovery {
 
 #[derive(Clone)]
 pub(crate) struct InteractiveDiscovery {
-    #[allow(dead_code)]
-    pub(crate) issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
-    #[allow(dead_code)]
-    pub(crate) jwks_uri: String,
 }
 
 #[derive(Clone)]
@@ -284,10 +280,8 @@ impl Client {
             .filter(|ep| !ep.trim().is_empty())
             .ok_or_else(|| upstream("OIDC discovery missing token_endpoint"))?;
         Ok(InteractiveDiscovery {
-            issuer: doc.issuer,
             authorization_endpoint,
             token_endpoint,
-            jwks_uri: doc.jwks_uri,
         })
     }
 

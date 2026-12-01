@@ -28,17 +28,6 @@ fn liveness_shard_index(replica_id: ReplicaId) -> usize {
     ((mixed ^ (mixed >> 32)) as usize) & (LIVENESS_SHARDS - 1)
 }
 
-/// Ephemeral per-agent liveness & telemetry lease held exclusively in Leader RAM.
-#[derive(Clone, Debug)]
-pub struct VolatileAgentLease {
-    pub replica_id: ReplicaId,
-    pub node_id: String,
-    pub last_heartbeat_ms: u64,
-    pub in_flight_maintenance: Vec<MaintenanceKind>,
-    pub last_status: Option<AgentStatus>,
-    pub reported_degraded: bool,
-}
-
 #[derive(Clone, Default)]
 struct LeaseMeta {
     in_flight_maintenance: Vec<MaintenanceKind>,
@@ -46,7 +35,6 @@ struct LeaseMeta {
 }
 
 struct LeaseEntry {
-    replica_id: ReplicaId,
     node_id: String,
     last_heartbeat_ms: AtomicU64,
     reported_degraded: AtomicBool,
@@ -55,7 +43,6 @@ struct LeaseEntry {
 
 impl LeaseEntry {
     fn new(
-        replica_id: ReplicaId,
         node_id: String,
         last_heartbeat_ms: u64,
         in_flight_maintenance: Vec<MaintenanceKind>,
@@ -63,7 +50,6 @@ impl LeaseEntry {
         reported_degraded: bool,
     ) -> Self {
         Self {
-            replica_id,
             node_id,
             last_heartbeat_ms: AtomicU64::new(last_heartbeat_ms),
             reported_degraded: AtomicBool::new(reported_degraded),
@@ -71,18 +57,6 @@ impl LeaseEntry {
                 in_flight_maintenance,
                 last_status,
             }),
-        }
-    }
-
-    fn snapshot(&self) -> VolatileAgentLease {
-        let meta = self.meta.load();
-        VolatileAgentLease {
-            replica_id: self.replica_id,
-            node_id: self.node_id.clone(),
-            last_heartbeat_ms: self.last_heartbeat_ms.load(Ordering::Acquire),
-            in_flight_maintenance: meta.in_flight_maintenance.clone(),
-            last_status: meta.last_status.clone(),
-            reported_degraded: self.reported_degraded.load(Ordering::Acquire),
         }
     }
 }
@@ -192,7 +166,6 @@ impl LivenessLeaseTable {
         guard.insert(
             replica_id,
             LeaseEntry::new(
-                replica_id,
                 node_id.to_owned(),
                 now_ms,
                 in_flight_maintenance,
@@ -215,14 +188,7 @@ impl LivenessLeaseTable {
         }
         let mut guard = shard.write_or_recover();
         let entry = guard.entry(replica_id).or_insert_with(|| {
-            LeaseEntry::new(
-                replica_id,
-                node_id.to_owned(),
-                now_ms,
-                Vec::new(),
-                None,
-                false,
-            )
+            LeaseEntry::new(node_id.to_owned(), now_ms, Vec::new(), None, false)
         });
         entry.last_heartbeat_ms.fetch_max(now_ms, Ordering::AcqRel);
         entry.reported_degraded.store(false, Ordering::Release);
@@ -230,13 +196,6 @@ impl LivenessLeaseTable {
 
     pub fn lease_count(&self) -> usize {
         self.shards.iter().map(|s| s.read_or_recover().len()).sum()
-    }
-
-    pub fn get_lease(&self, replica_id: ReplicaId) -> Option<VolatileAgentLease> {
-        self.shard(replica_id)
-            .read_or_recover()
-            .get(&replica_id)
-            .map(LeaseEntry::snapshot)
     }
 
     /// Effective last-seen timestamp for failover/liveness checks:

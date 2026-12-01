@@ -11,8 +11,8 @@ use crate::{
 use contracts::{
     agent::NodeState,
     controller::{
-        AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, PeerRole, TreePosition,
-        compute_tree_position, validate_node_id,
+        AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, PeerRole, compute_tree_position,
+        validate_node_id,
     },
     replication::ReplicaId,
 };
@@ -34,12 +34,6 @@ pub fn compute_sorted_live_nodes(agents: &[AgentRecord]) -> Vec<String> {
     nodes.sort();
     nodes.dedup();
     nodes
-}
-
-/// Compute `node_id`'s deterministic `k = 32` tree position over current live agents.
-pub fn compute_node_tree_position(agents: &[AgentRecord], node_id: &str) -> Option<TreePosition> {
-    let sorted = compute_sorted_live_nodes(agents);
-    compute_tree_position(&sorted, node_id)
 }
 
 /// Build the current epoch-stamped `ClusterMapEpoch` merged with Leader's `LivenessLeaseTable`.

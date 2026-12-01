@@ -446,13 +446,6 @@ const fn default_replay_limit() -> usize {
     64
 }
 
-#[derive(Serialize)]
-struct ReplayDlqResp {
-    attempted: usize,
-    recovered: usize,
-    still_failing: usize,
-}
-
 type ShieldEventHook = Arc<dyn Fn(CloudEvent) -> Result<()> + Send + Sync>;
 
 /// [`StateStore`] adapter exposing `__gamja_auto_rag` over `:7000` for `gw-s3` outbox & ops.
@@ -579,6 +572,3 @@ pub(crate) fn auto_rag_worker_interval(configured: Duration) -> Duration {
         configured.max(Duration::from_millis(5))
     }
 }
-
-#[allow(dead_code)]
-fn _keep_replay_resp(_: ReplayDlqResp) {}

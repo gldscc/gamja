@@ -7,8 +7,6 @@ mod mutations;
 mod projections;
 mod shield;
 
-pub use mutations::format_sse_stream;
-
 use crate::{
     api::{
         dispatch_with_roles, error_json, error_response, ok_json, ok_json_arcs, parse_json,
