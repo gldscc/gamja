@@ -1,33 +1,30 @@
+//! `CachedSpfreshIndex` lifecycle, generation validation, hot posting prefetch, and list selection.
+
+use super::{
+    list_cache::{CachedPostingEntry, MAX_CACHED_LISTS, ShardedBoundedListMap},
+    record_maps::{PkPostingIndex, RecordToDocMap, RecordToKeyMap, scan_spfresh_record_maps},
+};
 use crate::{
     engine::{
-        codec::SpfreshMapEntry,
-        store_io::{self, scan_snapshot_prefix},
+        store_io,
         vector_tiering::{AtomicVectorPerfMetrics, ColdVectorManifest, load_cold_manifest_snap},
     },
     keys,
 };
-use contracts::table::{TableId, TableKey};
-use model::{CachePadded, Result};
-use parking_lot::RwLock;
+use contracts::table::TableId;
+use model::Result;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 use vector::{
     Error as VecError,
-    spfresh::{CentroidDirectory, MicroBatchFusion, PostingList, PostingListId, VectorRecordId},
+    spfresh::{CentroidDirectory, MicroBatchFusion, PostingList, PostingListId},
 };
 use volume::{Address, Snapshot, extent::ExtentRef};
-
-const DENSE_RECORD_TO_DOC_LIMIT: usize = 4 * 1024 * 1024;
-const DENSE_RECORD_TO_KEY_LIMIT: usize = 262_144;
-
-/// Maximum number of hot SPFresh posting lists retained per [`CachedSpfreshIndex`].
-/// Bounds resident quantized posting-list memory across large vector indexes via CLOCK (second-chance) eviction.
-pub(crate) const MAX_CACHED_LISTS: usize = 1024;
 
 /// Lock-free per-`(table_id, vidx_id)` generation counter for `CachedSpfreshIndex` validation.
 #[derive(Debug)]
@@ -55,419 +52,6 @@ impl SpfreshIndexGeneration {
     pub(crate) fn bump_at(&self, store_gen: u64) {
         self.min_store_gen.fetch_max(store_gen, Ordering::AcqRel);
         self.epoch.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-/// Dense slice-indexed `VectorRecordId -> doc_id (u32)` map with sparse overflow fallback.
-pub(crate) struct RecordToDocMap {
-    dense: Vec<u32>,
-    overflow: HashMap<VectorRecordId, u32>,
-}
-
-impl RecordToDocMap {
-    fn from_pairs(pairs: &[(VectorRecordId, u32)]) -> Self {
-        let mut max_dense: Option<usize> = None;
-        for &(id, doc_id) in pairs {
-            if doc_id != u32::MAX
-                && let Ok(idx) = usize::try_from(id)
-                && idx < DENSE_RECORD_TO_DOC_LIMIT
-            {
-                max_dense = Some(max_dense.map_or(idx, |m| m.max(idx)));
-            }
-        }
-        let mut dense = match max_dense {
-            Some(max_idx) => vec![u32::MAX; max_idx + 1],
-            None => Vec::new(),
-        };
-        let mut overflow = HashMap::new();
-        for &(id, doc_id) in pairs {
-            if doc_id != u32::MAX
-                && let Ok(idx) = usize::try_from(id)
-                && idx < dense.len()
-            {
-                dense[idx] = doc_id;
-            } else {
-                overflow.insert(id, doc_id);
-            }
-        }
-        Self { dense, overflow }
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, id: VectorRecordId) -> Option<u32> {
-        if id < self.dense.len() as u64 {
-            let doc_id = self.dense[id as usize];
-            return (doc_id != u32::MAX).then_some(doc_id);
-        }
-        if self.overflow.is_empty() {
-            return None;
-        }
-        self.overflow.get(&id).copied()
-    }
-}
-
-/// Dense slice-indexed `VectorRecordId -> TableKey` cache with sparse overflow fallback.
-pub(crate) struct RecordToKeyMap {
-    dense: Vec<Option<TableKey>>,
-    overflow: HashMap<VectorRecordId, TableKey>,
-}
-
-impl RecordToKeyMap {
-    fn from_pairs(pairs: Vec<(VectorRecordId, TableKey)>) -> Self {
-        let mut max_dense: Option<usize> = None;
-        for &(id, _) in &pairs {
-            if let Ok(idx) = usize::try_from(id)
-                && idx < DENSE_RECORD_TO_KEY_LIMIT
-            {
-                max_dense = Some(max_dense.map_or(idx, |m| m.max(idx)));
-            }
-        }
-        let mut dense = match max_dense {
-            Some(max_idx) => vec![None; max_idx + 1],
-            None => Vec::new(),
-        };
-        let mut overflow = HashMap::new();
-        for (id, key) in pairs {
-            if let Ok(idx) = usize::try_from(id)
-                && idx < dense.len()
-            {
-                dense[idx] = Some(key);
-            } else {
-                overflow.insert(id, key);
-            }
-        }
-        Self { dense, overflow }
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, id: VectorRecordId) -> Option<&TableKey> {
-        if id < self.dense.len() as u64 {
-            return self.dense[id as usize].as_ref();
-        }
-        if self.overflow.is_empty() {
-            return None;
-        }
-        self.overflow.get(&id)
-    }
-}
-
-pub(crate) struct PkPostingIndex {
-    pub(super) lists: Vec<PostingListId>,
-    pub(super) vec_ids: Vec<VectorRecordId>,
-    pub(super) vec_lists: Vec<PostingListId>,
-}
-
-#[derive(Clone)]
-pub(super) struct CachedPostingEntry {
-    pub(super) list: Arc<PostingList>,
-    pub(super) raw_base_addr: Option<Address>,
-    pub(super) raw_byte_len: u32,
-}
-
-struct ClockSlot {
-    list_id: PostingListId,
-    entry: CachedPostingEntry,
-    referenced: AtomicBool,
-}
-
-/// Bounded hot posting-list cache with lock-free read-hit CLOCK (second-chance) eviction.
-struct BoundedListMap {
-    max_lists: usize,
-    slots: Vec<ClockSlot>,
-    index: HashMap<PostingListId, usize>,
-    hand: usize,
-}
-
-impl BoundedListMap {
-    fn with_capacity(max_lists: usize, initial_cap: usize) -> Self {
-        let cap = initial_cap.min(max_lists);
-        Self {
-            max_lists,
-            slots: Vec::with_capacity(cap),
-            index: HashMap::with_capacity(cap),
-            hand: 0,
-        }
-    }
-
-    #[inline]
-    fn get(&self, list_id: &PostingListId) -> Option<&CachedPostingEntry> {
-        let &slot_idx = self.index.get(list_id)?;
-        let slot = &self.slots[slot_idx];
-        // Set the CLOCK reference bit under the shared read lock with zero write-lock upgrades.
-        if !slot.referenced.load(Ordering::Relaxed) {
-            slot.referenced.store(true, Ordering::Relaxed);
-        }
-        Some(&slot.entry)
-    }
-
-    fn evict_clock_slot(&mut self) -> usize {
-        let len = self.slots.len();
-        debug_assert!(len > 0);
-        loop {
-            if self.hand >= len {
-                self.hand = 0;
-            }
-            let idx = self.hand;
-            self.hand = (idx + 1) % len;
-            if self.slots[idx].referenced.swap(false, Ordering::Relaxed) {
-                continue;
-            }
-            return idx;
-        }
-    }
-
-    fn insert_missing(&mut self, list_id: PostingListId, entry: CachedPostingEntry) {
-        if self.max_lists == 0 || self.index.contains_key(&list_id) {
-            return;
-        }
-        if self.slots.len() < self.max_lists {
-            let slot_idx = self.slots.len();
-            self.slots.push(ClockSlot {
-                list_id,
-                entry,
-                referenced: AtomicBool::new(false),
-            });
-            self.index.insert(list_id, slot_idx);
-            return;
-        }
-        let victim_idx = self.evict_clock_slot();
-        let old_id = self.slots[victim_idx].list_id;
-        self.index.remove(&old_id);
-        self.slots[victim_idx] = ClockSlot {
-            list_id,
-            entry,
-            referenced: AtomicBool::new(false),
-        };
-        self.index.insert(list_id, victim_idx);
-    }
-
-    fn get_or_insert(
-        &mut self,
-        list_id: PostingListId,
-        entry: CachedPostingEntry,
-    ) -> CachedPostingEntry {
-        if let Some(&slot_idx) = self.index.get(&list_id) {
-            let slot = &self.slots[slot_idx];
-            slot.referenced.store(true, Ordering::Relaxed);
-            return slot.entry.clone();
-        }
-        self.insert_missing(list_id, entry.clone());
-        entry
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    #[cfg(test)]
-    fn contains_key(&self, list_id: &PostingListId) -> bool {
-        self.index.contains_key(list_id)
-    }
-
-    #[cfg(test)]
-    fn values(&self) -> impl Iterator<Item = &CachedPostingEntry> {
-        self.slots.iter().map(|slot| &slot.entry)
-    }
-
-    #[cfg(test)]
-    fn clear(&mut self) {
-        self.slots.clear();
-        self.index.clear();
-        self.hand = 0;
-    }
-}
-
-const LIST_CACHE_SHARDS: usize = 16;
-
-#[inline]
-fn list_shard_index(list_id: PostingListId, mask: usize) -> usize {
-    let mixed = list_id ^ (list_id >> 8) ^ (list_id >> 16);
-    (mixed as usize) & mask
-}
-
-struct ShardedBoundedListMap {
-    shards: [CachePadded<RwLock<BoundedListMap>>; LIST_CACHE_SHARDS],
-    shard_mask: usize,
-}
-
-impl ShardedBoundedListMap {
-    fn with_capacity(max_lists: usize, initial_cap: usize) -> Self {
-        let use_multi = max_lists >= LIST_CACHE_SHARDS;
-        let shard_mask = if use_multi { LIST_CACHE_SHARDS - 1 } else { 0 };
-        let shards = if max_lists == 0 {
-            std::array::from_fn(|_| {
-                CachePadded::new(RwLock::new(BoundedListMap::with_capacity(0, 0)))
-            })
-        } else if use_multi {
-            let base = max_lists / LIST_CACHE_SHARDS;
-            let rem = max_lists % LIST_CACHE_SHARDS;
-            let per_shard_init = initial_cap.div_ceil(LIST_CACHE_SHARDS);
-            std::array::from_fn(|idx| {
-                let cap = base + usize::from(idx < rem);
-                CachePadded::new(RwLock::new(BoundedListMap::with_capacity(
-                    cap,
-                    per_shard_init.min(cap),
-                )))
-            })
-        } else {
-            std::array::from_fn(|idx| {
-                let cap = if idx == 0 { max_lists } else { 0 };
-                let init = if idx == 0 { initial_cap } else { 0 };
-                CachePadded::new(RwLock::new(BoundedListMap::with_capacity(cap, init)))
-            })
-        };
-        Self { shards, shard_mask }
-    }
-
-    #[inline]
-    fn shard(&self, list_id: PostingListId) -> &RwLock<BoundedListMap> {
-        &self.shards[list_shard_index(list_id, self.shard_mask)]
-    }
-
-    #[inline]
-    fn get(&self, list_id: PostingListId) -> Option<CachedPostingEntry> {
-        self.shard(list_id).read().get(&list_id).cloned()
-    }
-
-    fn get_or_insert(
-        &self,
-        list_id: PostingListId,
-        entry: CachedPostingEntry,
-    ) -> CachedPostingEntry {
-        self.shard(list_id).write().get_or_insert(list_id, entry)
-    }
-
-    fn insert_missing_batch(&self, mut entries: Vec<(PostingListId, CachedPostingEntry)>) {
-        let mask = self.shard_mask;
-        entries.sort_unstable_by_key(|(list_id, _)| list_shard_index(*list_id, mask));
-        let mut iter = entries.into_iter().peekable();
-        while let Some((first_id, first_entry)) = iter.next() {
-            let shard_idx = list_shard_index(first_id, mask);
-            let mut map = self.shards[shard_idx].write();
-            map.insert_missing(first_id, first_entry);
-            while iter
-                .peek()
-                .is_some_and(|(next_id, _)| list_shard_index(*next_id, mask) == shard_idx)
-            {
-                if let Some((next_id, next_entry)) = iter.next() {
-                    map.insert_missing(next_id, next_entry);
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn clear(&self) {
-        for idx in 0..=self.shard_mask {
-            self.shards[idx].write().clear();
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        (0..=self.shard_mask)
-            .map(|idx| self.shards[idx].read().len())
-            .sum()
-    }
-
-    #[cfg(test)]
-    fn raw_vecs_bytes(&self) -> usize {
-        (0..=self.shard_mask)
-            .map(|idx| {
-                self.shards[idx]
-                    .read()
-                    .values()
-                    .map(|e| e.list.raw_vecs.capacity())
-                    .sum::<usize>()
-            })
-            .sum()
-    }
-}
-
-/// Forward lockstep cursor joining `\x82tbl/<tid>/meta/doc_map/<comp_key>` sequentially
-/// with `\x82tbl/<tid>/meta/spfresh_map/<vidx>/<comp_key>` without per-vector `snap.get()`.
-struct DocMapJoinCursor<'a> {
-    snap: &'a Snapshot,
-    prefix: Vec<u8>,
-    entries: Vec<(Vec<u8>, u32)>,
-    pos: usize,
-    next_cursor: Option<Vec<u8>>,
-    initialized: bool,
-    exhausted: bool,
-}
-
-impl<'a> DocMapJoinCursor<'a> {
-    fn new(snap: &'a Snapshot, prefix: Vec<u8>) -> Self {
-        Self {
-            snap,
-            prefix,
-            entries: Vec::new(),
-            pos: 0,
-            next_cursor: None,
-            initialized: false,
-            exhausted: false,
-        }
-    }
-
-    fn refill(&mut self) -> Result<bool> {
-        if self.exhausted {
-            return Ok(false);
-        }
-        loop {
-            let after = if self.initialized {
-                match self.next_cursor.as_deref() {
-                    Some(cursor) => Some(cursor),
-                    None => {
-                        self.exhausted = true;
-                        return Ok(false);
-                    }
-                }
-            } else {
-                self.initialized = true;
-                None
-            };
-            let page = self
-                .snap
-                .scan_prefix(&self.prefix, after, volume::tree::MAX_SCAN)?;
-            self.entries.clear();
-            self.pos = 0;
-            for (k, v) in &page.entries {
-                if v.len() == 4
-                    && let Some(comp_key) = k.strip_prefix(self.prefix.as_slice())
-                {
-                    let doc_id = u32::from_be_bytes([v[0], v[1], v[2], v[3]]);
-                    self.entries.push((comp_key.to_vec(), doc_id));
-                }
-            }
-            self.next_cursor = page.next_cursor.clone();
-            if !self.entries.is_empty() {
-                return Ok(true);
-            }
-            if self.next_cursor.is_none() {
-                self.exhausted = true;
-                return Ok(false);
-            }
-        }
-    }
-
-    fn lookup_advance(&mut self, comp_key: &[u8]) -> Result<Option<u32>> {
-        loop {
-            while self.pos < self.entries.len() {
-                match self.entries[self.pos].0.as_slice().cmp(comp_key) {
-                    std::cmp::Ordering::Less => self.pos += 1,
-                    std::cmp::Ordering::Equal => {
-                        let doc_id = self.entries[self.pos].1;
-                        self.pos += 1;
-                        return Ok(Some(doc_id));
-                    }
-                    std::cmp::Ordering::Greater => return Ok(None),
-                }
-            }
-            if !self.refill()? {
-                return Ok(None);
-            }
-        }
     }
 }
 
@@ -508,55 +92,8 @@ impl CachedSpfreshIndex {
             return Ok(None);
         };
         let cold_manifest = load_cold_manifest_snap(snap, table_id, vidx_id)?.map(Arc::new);
-        let has_doc_map = snap.get(&keys::doc_seq_key(table_id)?)?.is_some();
-        let mut doc_cursor = if has_doc_map {
-            Some(DocMapJoinCursor::new(snap, keys::doc_map_prefix(table_id)?))
-        } else {
-            None
-        };
-        let mut grouped: HashMap<Vec<u8>, Vec<(VectorRecordId, PostingListId)>> = HashMap::new();
-        let mut doc_pairs: Vec<(VectorRecordId, u32)> = Vec::new();
-        let mut key_pairs: Vec<(VectorRecordId, TableKey)> = Vec::new();
-        let map_prefix = keys::spfresh_map_prefix(table_id, vidx_id)?;
-        scan_snapshot_prefix(snap, &map_prefix, None, true, |k, v| {
-            let key = keys::decode_spfresh_map_key(table_id, vidx_id, k)?;
-            let entry = SpfreshMapEntry::decode(v)?;
-            let pk_ord = key.pk.encode_order_key()?;
-            grouped
-                .entry(pk_ord)
-                .or_default()
-                .push((entry.record_id, entry.list_id));
-            if let Some(cursor) = doc_cursor.as_mut()
-                && let Some(comp_key) = k.strip_prefix(map_prefix.as_slice())
-                && let Some(doc_id) = cursor.lookup_advance(comp_key)?
-            {
-                doc_pairs.push((entry.record_id, doc_id));
-            }
-            key_pairs.push((entry.record_id, key));
-            Ok(true)
-        })?;
-
-        let mut pk_index = HashMap::with_capacity(grouped.len());
-        for (pk_ord, mut pairs) in grouped {
-            pairs.sort_unstable_by_key(|&(id, _)| id);
-            let vec_ids: Vec<VectorRecordId> = pairs.iter().map(|&(id, _)| id).collect();
-            let vec_lists: Vec<PostingListId> = pairs.iter().map(|&(_, lid)| lid).collect();
-            let mut lists = Vec::with_capacity(vec_lists.len());
-            lists.extend_from_slice(&vec_lists);
-            lists.sort_unstable();
-            lists.dedup();
-            pk_index.insert(
-                pk_ord,
-                PkPostingIndex {
-                    lists,
-                    vec_ids,
-                    vec_lists,
-                },
-            );
-        }
-
-        let record_to_doc = RecordToDocMap::from_pairs(&doc_pairs);
-        let record_to_key = RecordToKeyMap::from_pairs(key_pairs);
+        let maps = scan_spfresh_record_maps(snap, table_id, vidx_id)?;
+        let initial_cap = nlist_hint(&maps.pk_index);
 
         Ok(Some(Self {
             gen_state,
@@ -564,10 +101,10 @@ impl CachedSpfreshIndex {
             store_generation,
             directory: Arc::new(directory),
             cold_manifest,
-            lists: ShardedBoundedListMap::with_capacity(MAX_CACHED_LISTS, nlist_hint(&pk_index)),
-            pk_index,
-            record_to_doc,
-            record_to_key,
+            lists: ShardedBoundedListMap::with_capacity(MAX_CACHED_LISTS, initial_cap),
+            pk_index: maps.pk_index,
+            record_to_doc: maps.record_to_doc,
+            record_to_key: maps.record_to_key,
             microbatch: Arc::new(MicroBatchFusion::default()),
             vector_perf,
         }))
@@ -757,10 +294,19 @@ pub(crate) struct LoadedSearchList {
 mod tests {
     use super::*;
     use crate::{
-        engine::vector_tiering::ColdListExtent,
+        engine::{
+            codec::SpfreshMapEntry,
+            vector_search::{
+                list_cache::{BoundedListMap, LIST_CACHE_SHARDS},
+                record_maps::DENSE_RECORD_TO_DOC_LIMIT,
+            },
+            vector_tiering::ColdListExtent,
+        },
         test_support::{dummy_stripe_manifest, temp_store, tkey},
     };
     use contracts::replication::SegmentId;
+    use model::CachePadded;
+    use parking_lot::RwLock;
     use std::{collections::BTreeMap, time::Duration};
     use vector::{DistanceMetric, QuantizerKind, spfresh::SpfreshConfig};
 

@@ -1,11 +1,10 @@
-//! Zero-copy condition/filter evaluation, projection, and key-condition extraction.
+//! Zero-copy condition/filter evaluation and canonical attribute comparison.
 
-use super::ast::{
-    AttrPath, Comparator, ConditionNode, Operand, ParsedKeyCondition, PathSegment, SortKeyCondition,
-};
-use contracts::table::{
-    AttributeType, AttributeValue, Item, KeyAttribute, KeyScalar, KeySchema, cmp_number_str,
-};
+pub use super::key_condition::extract_key_condition;
+pub use super::projection::{apply_projection, apply_projection_refs};
+
+use super::ast::{AttrPath, Comparator, ConditionNode, Operand, PathSegment};
+use contracts::table::{AttributeValue, Item, cmp_number_str};
 use model::{Error, Result};
 use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
 
@@ -42,33 +41,8 @@ pub fn eval_condition(
         ConditionNode::Not(inner) => Ok(!eval_condition(inner, item, values)?),
         ConditionNode::AttrExists(path) => Ok(resolve_path(item, path).is_some()),
         ConditionNode::AttrNotExists(path) => Ok(resolve_path(item, path).is_none()),
-        ConditionNode::AttrType { path, kind } => {
-            let Some(val) = resolve_path(item, path) else {
-                return Ok(false);
-            };
-            let Some(expected) = resolve_operand(kind, item, values) else {
-                return Ok(false);
-            };
-            let AttributeValue::S(type_code) = expected.as_ref() else {
-                return Err(Error::InvalidArgument(
-                    "attribute_type second argument must be a string type code",
-                ));
-            };
-            Ok(matches_attr_type(val, type_code))
-        }
-        ConditionNode::BeginsWith { path, prefix } => {
-            let (Some(val), Some(pfx)) = (
-                resolve_path(item, path),
-                resolve_operand(prefix, item, values),
-            ) else {
-                return Ok(false);
-            };
-            Ok(match (val, pfx.as_ref()) {
-                (AttributeValue::S(s), AttributeValue::S(p)) => s.starts_with(p.as_str()),
-                (AttributeValue::B(b), AttributeValue::B(p)) => b.starts_with(p.as_slice()),
-                _ => false,
-            })
-        }
+        ConditionNode::AttrType { path, kind } => eval_attr_type(path, kind, item, values),
+        ConditionNode::BeginsWith { path, prefix } => eval_begins_with(path, prefix, item, values),
         ConditionNode::Contains { path, operand } => {
             let (Some(val), Some(target)) = (
                 resolve_path(item, path),
@@ -88,31 +62,87 @@ pub fn eval_condition(
             eval_compare(l.as_ref(), *op, r.as_ref())
         }
         ConditionNode::Between { operand, low, high } => {
-            let (Some(v), Some(lo), Some(hi)) = (
-                resolve_operand(operand, item, values),
-                resolve_operand(low, item, values),
-                resolve_operand(high, item, values),
-            ) else {
-                return Ok(false);
-            };
-            let ge_low = eval_compare(v.as_ref(), Comparator::Ge, lo.as_ref())?;
-            let le_high = eval_compare(v.as_ref(), Comparator::Le, hi.as_ref())?;
-            Ok(ge_low && le_high)
+            eval_between(operand, low, high, item, values)
         }
-        ConditionNode::In { operand, list } => {
-            let Some(lhs) = resolve_operand(operand, item, values) else {
-                return Ok(false);
-            };
-            for candidate in list {
-                if let Some(rhs) = resolve_operand(candidate, item, values)
-                    && attr_eq(lhs.as_ref(), rhs.as_ref())?
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+        ConditionNode::In { operand, list } => eval_in(operand, list, item, values),
+    }
+}
+
+fn eval_attr_type(
+    path: &AttrPath,
+    kind: &Operand,
+    item: &Item,
+    values: &BTreeMap<String, AttributeValue>,
+) -> Result<bool> {
+    let Some(val) = resolve_path(item, path) else {
+        return Ok(false);
+    };
+    let Some(expected) = resolve_operand(kind, item, values) else {
+        return Ok(false);
+    };
+    let AttributeValue::S(type_code) = expected.as_ref() else {
+        return Err(Error::InvalidArgument(
+            "attribute_type second argument must be a string type code",
+        ));
+    };
+    Ok(matches_attr_type(val, type_code))
+}
+
+fn eval_begins_with(
+    path: &AttrPath,
+    prefix: &Operand,
+    item: &Item,
+    values: &BTreeMap<String, AttributeValue>,
+) -> Result<bool> {
+    let (Some(val), Some(pfx)) = (
+        resolve_path(item, path),
+        resolve_operand(prefix, item, values),
+    ) else {
+        return Ok(false);
+    };
+    Ok(match (val, pfx.as_ref()) {
+        (AttributeValue::S(s), AttributeValue::S(p)) => s.starts_with(p.as_str()),
+        (AttributeValue::B(b), AttributeValue::B(p)) => b.starts_with(p.as_slice()),
+        _ => false,
+    })
+}
+
+fn eval_between(
+    operand: &Operand,
+    low: &Operand,
+    high: &Operand,
+    item: &Item,
+    values: &BTreeMap<String, AttributeValue>,
+) -> Result<bool> {
+    let (Some(v), Some(lo), Some(hi)) = (
+        resolve_operand(operand, item, values),
+        resolve_operand(low, item, values),
+        resolve_operand(high, item, values),
+    ) else {
+        return Ok(false);
+    };
+    let ge_low = eval_compare(v.as_ref(), Comparator::Ge, lo.as_ref())?;
+    let le_high = eval_compare(v.as_ref(), Comparator::Le, hi.as_ref())?;
+    Ok(ge_low && le_high)
+}
+
+fn eval_in(
+    operand: &Operand,
+    list: &[Operand],
+    item: &Item,
+    values: &BTreeMap<String, AttributeValue>,
+) -> Result<bool> {
+    let Some(lhs) = resolve_operand(operand, item, values) else {
+        return Ok(false);
+    };
+    for candidate in list {
+        if let Some(rhs) = resolve_operand(candidate, item, values)
+            && attr_eq(lhs.as_ref(), rhs.as_ref())?
+        {
+            return Ok(true);
         }
     }
+    Ok(false)
 }
 
 fn resolve_operand<'a>(
@@ -280,308 +310,5 @@ pub fn attr_eq(lhs: &AttributeValue, rhs: &AttributeValue) -> Result<bool> {
         }
         (AttributeValue::V(a), AttributeValue::V(b)) => Ok(a == b),
         _ => Ok(false),
-    }
-}
-
-/// Validates and extracts `(pk, optional sk)` conditions from a parsed `KeyCondition` AST.
-pub fn extract_key_condition(
-    node: &ConditionNode,
-    values: &BTreeMap<String, AttributeValue>,
-    schema: &KeySchema,
-) -> Result<ParsedKeyCondition> {
-    let mut clauses = Vec::new();
-    collect_and_clauses(node, &mut clauses)?;
-    if clauses.len() > 2 {
-        return Err(Error::InvalidArgument(
-            "key condition supports at most one partition key and one sort key predicate",
-        ));
-    }
-    let mut pk: Option<KeyScalar> = None;
-    let mut sk: Option<SortKeyCondition> = None;
-
-    for clause in clauses {
-        if let Some(pk_val) = try_extract_pk(clause, values, &schema.partition_key)? {
-            if pk.is_some() {
-                return Err(Error::InvalidArgument(
-                    "duplicate partition key condition in key condition expression",
-                ));
-            }
-            pk = Some(pk_val);
-            continue;
-        }
-        let sk_attr = schema.sort_key.as_ref().ok_or(Error::InvalidArgument(
-            "key condition references sort key on a table without a sort key",
-        ))?;
-        if sk.is_some() {
-            return Err(Error::InvalidArgument(
-                "duplicate sort key condition in key condition expression",
-            ));
-        }
-        sk = Some(extract_sk(clause, values, sk_attr)?);
-    }
-
-    let pk = pk.ok_or(Error::InvalidArgument(
-        "key condition must include partition key equality predicate",
-    ))?;
-    Ok(ParsedKeyCondition { pk, sk })
-}
-
-fn collect_and_clauses<'a>(
-    node: &'a ConditionNode,
-    out: &mut Vec<&'a ConditionNode>,
-) -> Result<()> {
-    match node {
-        ConditionNode::And(lhs, rhs) => {
-            collect_and_clauses(lhs, out)?;
-            collect_and_clauses(rhs, out)
-        }
-        ConditionNode::Or(_, _) | ConditionNode::Not(_) => Err(Error::InvalidArgument(
-            "OR and NOT are not allowed in key condition expression",
-        )),
-        other => {
-            out.push(other);
-            Ok(())
-        }
-    }
-}
-
-fn single_top_attr(path: &AttrPath) -> Option<&str> {
-    match path.0.as_slice() {
-        [PathSegment::Attr(name)] => Some(name.as_str()),
-        _ => None,
-    }
-}
-
-fn try_extract_pk(
-    node: &ConditionNode,
-    values: &BTreeMap<String, AttributeValue>,
-    pk_attr: &KeyAttribute,
-) -> Result<Option<KeyScalar>> {
-    let ConditionNode::Compare { lhs, op, rhs } = node else {
-        return Ok(None);
-    };
-    let val_name = match (lhs, rhs) {
-        (Operand::Path(p), Operand::Value(v)) if single_top_attr(p) == Some(&pk_attr.name) => v,
-        (Operand::Value(v), Operand::Path(p)) if single_top_attr(p) == Some(&pk_attr.name) => v,
-        _ => return Ok(None),
-    };
-    if *op != Comparator::Eq {
-        return Err(Error::InvalidArgument(
-            "partition key in key condition only supports '='",
-        ));
-    }
-    let attr_val = values.get(val_name).ok_or(Error::InvalidArgument(
-        "expression attribute value not found",
-    ))?;
-    Ok(Some(attr_val.as_key_scalar(pk_attr.kind)?))
-}
-
-fn extract_sk(
-    node: &ConditionNode,
-    values: &BTreeMap<String, AttributeValue>,
-    sk_attr: &KeyAttribute,
-) -> Result<SortKeyCondition> {
-    match node {
-        ConditionNode::Compare { lhs, op, rhs } => {
-            let (eff_op, val_name) = match (lhs, rhs) {
-                (Operand::Path(p), Operand::Value(v))
-                    if single_top_attr(p) == Some(&sk_attr.name) =>
-                {
-                    (*op, v)
-                }
-                (Operand::Value(v), Operand::Path(p))
-                    if single_top_attr(p) == Some(&sk_attr.name) =>
-                {
-                    (op.flip(), v)
-                }
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "key condition references non-key attribute",
-                    ));
-                }
-            };
-            let scalar = values
-                .get(val_name)
-                .ok_or(Error::InvalidArgument("missing expression attribute value"))?
-                .as_key_scalar(sk_attr.kind)?;
-            match eff_op {
-                Comparator::Eq => Ok(SortKeyCondition::Eq(scalar)),
-                Comparator::Lt => Ok(SortKeyCondition::Lt(scalar)),
-                Comparator::Le => Ok(SortKeyCondition::Le(scalar)),
-                Comparator::Gt => Ok(SortKeyCondition::Gt(scalar)),
-                Comparator::Ge => Ok(SortKeyCondition::Ge(scalar)),
-                Comparator::Ne => Err(Error::InvalidArgument(
-                    "'<>' is not supported in key condition expression",
-                )),
-            }
-        }
-        ConditionNode::Between { operand, low, high } => {
-            let Operand::Path(p) = operand else {
-                return Err(Error::InvalidArgument(
-                    "BETWEEN in key condition requires sort key",
-                ));
-            };
-            if single_top_attr(p) != Some(&sk_attr.name) {
-                return Err(Error::InvalidArgument(
-                    "BETWEEN in key condition must target sort key",
-                ));
-            }
-            let (Operand::Value(lo_name), Operand::Value(hi_name)) = (low, high) else {
-                return Err(Error::InvalidArgument(
-                    "BETWEEN bounds in key condition must be attribute values",
-                ));
-            };
-            let low = values
-                .get(lo_name)
-                .ok_or(Error::InvalidArgument("missing expression attribute value"))?
-                .as_key_scalar(sk_attr.kind)?;
-            let high = values
-                .get(hi_name)
-                .ok_or(Error::InvalidArgument("missing expression attribute value"))?
-                .as_key_scalar(sk_attr.kind)?;
-            if low.cmp_canonical(&high)? == Ordering::Greater {
-                return Err(Error::InvalidArgument(
-                    "BETWEEN lower bound exceeds upper bound",
-                ));
-            }
-            Ok(SortKeyCondition::Between { low, high })
-        }
-        ConditionNode::BeginsWith { path, prefix } => {
-            if single_top_attr(path) != Some(&sk_attr.name) {
-                return Err(Error::InvalidArgument(
-                    "begins_with in key condition must target sort key",
-                ));
-            }
-            if !matches!(sk_attr.kind, AttributeType::String | AttributeType::Binary) {
-                return Err(Error::InvalidArgument(
-                    "begins_with is only valid for String or Binary sort keys",
-                ));
-            }
-            let Operand::Value(v_name) = prefix else {
-                return Err(Error::InvalidArgument(
-                    "begins_with prefix must be an attribute value",
-                ));
-            };
-            let scalar = values
-                .get(v_name)
-                .ok_or(Error::InvalidArgument("missing expression attribute value"))?
-                .as_key_scalar(sk_attr.kind)?;
-            Ok(SortKeyCondition::BeginsWith(scalar))
-        }
-        _ => Err(Error::InvalidArgument(
-            "unsupported operator in key condition expression",
-        )),
-    }
-}
-
-/// Extracts only the projected paths from `item`, preserving map hierarchy and list order.
-pub fn apply_projection(item: &Item, paths: &[AttrPath]) -> Result<Item> {
-    apply_projection_iter(item, paths.iter())
-}
-
-/// Extracts only the projected path references from `item` without cloning `AttrPath` values.
-pub fn apply_projection_refs(item: &Item, paths: &[&AttrPath]) -> Result<Item> {
-    apply_projection_iter(item, paths.iter().copied())
-}
-
-fn apply_projection_iter<'a>(
-    item: &Item,
-    paths: impl IntoIterator<Item = &'a AttrPath>,
-) -> Result<Item> {
-    let mut root = BTreeMap::new();
-    for path in paths {
-        if let Some(val) = resolve_path(item, path) {
-            insert_projected_top(&mut root, &path.0, val)?;
-        }
-    }
-    Ok(root
-        .into_iter()
-        .map(|(k, node)| (k, node.into_attr()))
-        .collect())
-}
-
-enum ProjectedNode {
-    Map(BTreeMap<String, ProjectedNode>),
-    List(BTreeMap<usize, ProjectedNode>),
-    Leaf(AttributeValue),
-}
-
-impl ProjectedNode {
-    fn new_container(next: &PathSegment) -> Self {
-        match next {
-            PathSegment::Attr(_) => Self::Map(BTreeMap::new()),
-            PathSegment::Index(_) => Self::List(BTreeMap::new()),
-        }
-    }
-
-    fn into_attr(self) -> AttributeValue {
-        match self {
-            Self::Map(m) => {
-                AttributeValue::M(m.into_iter().map(|(k, v)| (k, v.into_attr())).collect())
-            }
-            Self::List(l) => AttributeValue::L(l.into_values().map(Self::into_attr).collect()),
-            Self::Leaf(v) => v,
-        }
-    }
-}
-
-fn insert_projected_top(
-    target: &mut BTreeMap<String, ProjectedNode>,
-    segments: &[PathSegment],
-    val: &AttributeValue,
-) -> Result<()> {
-    let Some((first, rest)) = segments.split_first() else {
-        return Ok(());
-    };
-    let PathSegment::Attr(name) = first else {
-        return Err(Error::InvalidArgument(
-            "projected path must begin with an attribute name",
-        ));
-    };
-    if rest.is_empty() {
-        target.insert(name.clone(), ProjectedNode::Leaf(val.clone()));
-        return Ok(());
-    }
-    let slot = target
-        .entry(name.clone())
-        .or_insert_with(|| ProjectedNode::new_container(&rest[0]));
-    insert_projected_node(slot, rest, val)
-}
-
-fn insert_projected_node(
-    target: &mut ProjectedNode,
-    segments: &[PathSegment],
-    val: &AttributeValue,
-) -> Result<()> {
-    let Some((first, rest)) = segments.split_first() else {
-        *target = ProjectedNode::Leaf(val.clone());
-        return Ok(());
-    };
-    match (target, first) {
-        (ProjectedNode::Map(map), PathSegment::Attr(name)) => {
-            if rest.is_empty() {
-                map.insert(name.clone(), ProjectedNode::Leaf(val.clone()));
-                Ok(())
-            } else {
-                let slot = map
-                    .entry(name.clone())
-                    .or_insert_with(|| ProjectedNode::new_container(&rest[0]));
-                insert_projected_node(slot, rest, val)
-            }
-        }
-        (ProjectedNode::List(list), PathSegment::Index(idx)) => {
-            if rest.is_empty() {
-                list.insert(*idx, ProjectedNode::Leaf(val.clone()));
-                Ok(())
-            } else {
-                let slot = list
-                    .entry(*idx)
-                    .or_insert_with(|| ProjectedNode::new_container(&rest[0]));
-                insert_projected_node(slot, rest, val)
-            }
-        }
-        _ => Err(Error::InvalidArgument(
-            "conflicting path types in projection expression",
-        )),
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     auto_rag::{
         chunker::{self, ContentFormat},
         diff::{self, FastCdcParams, SourceChunk},
-        schema::resolve_table_attrs,
+        schema::{ResolvedRagTableAttrs, resolve_table_attrs},
     },
     engine::TableEngine,
 };
@@ -129,27 +129,11 @@ impl<'a> AutoRagIndexer<'a> {
 
     /// Incrementally chunk, diff, optionally embed, and upsert object chunks into `target_table`.
     pub fn index_object(&self, req: IndexObjectRequest<'_>) -> Result<IndexedObjectOutcome> {
-        let policy = req.policy;
-        policy.validate()?;
-        let total_bytes = req
-            .exact_source_chunks
-            .map(|chunks| chunks.iter().map(|c| c.len() as u64).sum::<u64>())
-            .unwrap_or(req.payload.len() as u64);
-        if total_bytes > policy.max_object_bytes {
-            return Err(Error::InvalidArgument(
-                "object payload exceeds policy max_object_bytes",
-            ));
-        }
+        validate_object_request(&req)?;
 
-        let table_name = TableName::parse(&policy.target_table)?;
+        let table_name = TableName::parse(&req.policy.target_table)?;
         let schema = self.engine.get_table_schema_by_name(&table_name)?;
-        let attrs = resolve_table_attrs(&schema, policy)?;
-        let (pk_attr, sk_attr, body_attr, vec_attr_dim) = (
-            attrs.pk_attr,
-            attrs.sk_attr,
-            attrs.body_attr,
-            attrs.vec_attr_dim,
-        );
+        let attrs = resolve_table_attrs(&schema, req.policy)?;
 
         let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
@@ -164,168 +148,77 @@ impl<'a> AutoRagIndexer<'a> {
         let pk = object_partition_key(req.bucket, req.object_key);
         let existing_items = query_object_items(self.engine, &schema, &pk)?;
 
-        if diff_res.exact_match && all_items_satisfy_mode(&existing_items, vec_attr_dim.as_ref()) {
-            let skipped = existing_items.len() as u64;
-            let record = DocChunkIndexRecord {
-                policy_id: policy.policy_id.clone(),
-                bucket: req.bucket.to_owned(),
-                object_key: req.object_key.to_owned(),
-                source_etag: req.etag.map(str::to_owned),
-                source_chunk_hashes: diff_res.new_hashes,
-                chunk_item_keys: req
-                    .prev_record
-                    .map(|r| r.chunk_item_keys.clone())
-                    .unwrap_or_default(),
-                updated_at_ms: req.now_ms,
-            };
+        if diff_res.exact_match
+            && all_items_satisfy_mode(&existing_items, attrs.vec_attr_dim.as_ref())
+        {
+            let chunk_item_keys = req
+                .prev_record
+                .map(|r| r.chunk_item_keys.clone())
+                .unwrap_or_default();
             return Ok(IndexedObjectOutcome {
-                record,
+                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
                 indexed_chunks: 0,
-                skipped_unchanged_chunks: skipped,
+                skipped_unchanged_chunks: existing_items.len() as u64,
             });
         }
 
-        let (by_sk, by_source_hash, by_chunk_hash) =
-            index_existing_items(&existing_items, &sk_attr, &body_attr, vec_attr_dim.as_ref());
-
-        let format = ContentFormat::detect(req.content_type, req.object_key);
-        let mut planned: Vec<PlannedChunk> = Vec::new();
-        let mut skipped_unchanged_chunks = 0u64;
-
-        for (src, &is_unchanged) in source_chunks.iter().zip(diff_res.unchanged_flags.iter()) {
-            if is_unchanged && let Some(cached_list) = by_source_hash.get(&src.blake3_hex) {
-                for cached in cached_list {
-                    skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
-                    planned.push(PlannedChunk {
-                        text: cached.body.clone(),
-                        chunk_hash: cached.chunk_hash.clone(),
-                        source_chunk_hash: src.blake3_hex.clone(),
-                        cached_emb: cached.emb.clone(),
-                    });
-                }
-                continue;
-            }
-
-            if chunker::is_likely_binary(src.bytes) {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(src.bytes) else {
-                continue;
-            };
-            let chunks =
-                chunker::chunk_text(text, format, policy.chunk_tokens, policy.chunk_overlap);
-            for tc in chunks {
-                let ch_hash = diff::blake3_hex(tc.text.as_bytes());
-                let cached_emb = if let Some(cached) = by_chunk_hash.get(&ch_hash) {
-                    if vec_attr_dim.is_none() || cached.emb.is_some() {
-                        skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
-                    }
-                    cached.emb.clone()
-                } else {
-                    None
-                };
-                planned.push(PlannedChunk {
-                    text: tc.text,
-                    chunk_hash: ch_hash,
-                    source_chunk_hash: src.blake3_hex.clone(),
-                    cached_emb,
-                });
-            }
+        let (by_sk, by_source_hash, by_chunk_hash) = index_existing_items(
+            &existing_items,
+            &attrs.sk_attr,
+            &attrs.body_attr,
+            attrs.vec_attr_dim.as_ref(),
+        );
+        let (mut planned, skipped_unchanged_chunks) = plan_chunks(
+            &req,
+            &source_chunks,
+            &diff_res.unchanged_flags,
+            &by_source_hash,
+            &by_chunk_hash,
+            attrs.vec_attr_dim.is_some(),
+        );
+        if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
+            self.populate_missing_embeddings(&mut planned, *expected_dim)?;
         }
 
-        if let Some((_, expected_dim)) = &vec_attr_dim {
-            let missing_indices: Vec<usize> = planned
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| p.cached_emb.is_none().then_some(i))
-                .collect();
-            for batch in missing_indices.chunks(self.embed_batch_size) {
-                let texts: Vec<&str> = batch.iter().map(|&i| planned[i].text.as_str()).collect();
-                let vecs = self.embedder.embed_batch(&texts)?;
-                if vecs.len() != batch.len() {
-                    return Err(Error::Backend(
-                        "ChunkEmbedder returned mismatched embedding count".into(),
-                    ));
-                }
-                for (&idx, vec) in batch.iter().zip(vecs) {
-                    if vec.len() != *expected_dim || vec.iter().any(|x| !x.is_finite()) {
-                        return Err(Error::InvalidArgument(
-                            "ChunkEmbedder returned invalid dimension or non-finite vector",
-                        ));
-                    }
-                    planned[idx].cached_emb = Some(vec);
-                }
-            }
-        }
-
-        let mut ops: Vec<BatchWriteOp> = Vec::new();
-        let mut chunk_item_keys: Vec<(String, String)> = Vec::with_capacity(planned.len());
-        let mut indexed_chunks = 0u64;
-
-        for (idx, chunk) in planned.into_iter().enumerate() {
-            let sk = chunk_sort_key(idx);
-            let mut item = Item::new();
-            item.insert(pk_attr.clone(), AttributeValue::S(pk.clone()));
-            item.insert(sk_attr.clone(), AttributeValue::S(sk.clone()));
-            item.insert(
-                "bucket".to_owned(),
-                AttributeValue::S(req.bucket.to_owned()),
-            );
-            item.insert(
-                "object_key".to_owned(),
-                AttributeValue::S(req.object_key.to_owned()),
-            );
-            item.insert(
-                "policy_id".to_owned(),
-                AttributeValue::S(policy.policy_id.clone()),
-            );
-            item.insert("chunk_index".to_owned(), AttributeValue::N(idx.to_string()));
-            item.insert(
-                "chunk_hash".to_owned(),
-                AttributeValue::S(chunk.chunk_hash.clone()),
-            );
-            item.insert(
-                "source_chunk_hash".to_owned(),
-                AttributeValue::S(chunk.source_chunk_hash),
-            );
-            item.insert(body_attr.clone(), AttributeValue::S(chunk.text));
-            if let (Some((vec_attr, _)), Some(emb)) = (&vec_attr_dim, chunk.cached_emb) {
-                item.insert(vec_attr.clone(), AttributeValue::V(emb));
-            }
-
-            let unchanged_at_slot = by_sk.get(&sk).is_some_and(|old| old == &item);
-            chunk_item_keys.push((pk.clone(), sk));
-            if !unchanged_at_slot {
-                ops.push(BatchWriteOp::Put(item));
-                indexed_chunks = indexed_chunks.saturating_add(1);
-            }
-        }
-
-        for (old_sk, _) in by_sk {
-            if !chunk_item_keys.iter().any(|(_, k)| k == &old_sk) {
-                ops.push(BatchWriteOp::Delete(TableKey {
-                    pk: KeyScalar::String(pk.clone()),
-                    sk: Some(KeyScalar::String(old_sk)),
-                }));
-            }
-        }
-
+        let (ops, chunk_item_keys, indexed_chunks) =
+            build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
         apply_batch_ops(self.engine, schema.id, ops)?;
 
-        let record = DocChunkIndexRecord {
-            policy_id: policy.policy_id.clone(),
-            bucket: req.bucket.to_owned(),
-            object_key: req.object_key.to_owned(),
-            source_etag: req.etag.map(str::to_owned),
-            source_chunk_hashes: diff_res.new_hashes,
-            chunk_item_keys,
-            updated_at_ms: req.now_ms,
-        };
         Ok(IndexedObjectOutcome {
-            record,
+            record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
             indexed_chunks,
             skipped_unchanged_chunks,
         })
+    }
+
+    fn populate_missing_embeddings(
+        &self,
+        planned: &mut [PlannedChunk],
+        expected_dim: usize,
+    ) -> Result<()> {
+        let missing_indices: Vec<usize> = planned
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.cached_emb.is_none().then_some(i))
+            .collect();
+        for batch in missing_indices.chunks(self.embed_batch_size) {
+            let texts: Vec<&str> = batch.iter().map(|&i| planned[i].text.as_str()).collect();
+            let vecs = self.embedder.embed_batch(&texts)?;
+            if vecs.len() != batch.len() {
+                return Err(Error::Backend(
+                    "ChunkEmbedder returned mismatched embedding count".into(),
+                ));
+            }
+            for (&idx, vec) in batch.iter().zip(vecs) {
+                if vec.len() != expected_dim || vec.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::InvalidArgument(
+                        "ChunkEmbedder returned invalid dimension or non-finite vector",
+                    ));
+                }
+                planned[idx].cached_emb = Some(vec);
+            }
+        }
+        Ok(())
     }
 
     /// Atomically delete ALL derived chunk items for `(bucket, object_key)` from `target_table`.
@@ -397,6 +290,163 @@ impl<'a> AutoRagIndexer<'a> {
         }
         Ok(count)
     }
+}
+
+fn validate_object_request(req: &IndexObjectRequest<'_>) -> Result<()> {
+    req.policy.validate()?;
+    let total_bytes = req
+        .exact_source_chunks
+        .map(|chunks| chunks.iter().map(|c| c.len() as u64).sum::<u64>())
+        .unwrap_or(req.payload.len() as u64);
+    if total_bytes > req.policy.max_object_bytes {
+        return Err(Error::InvalidArgument(
+            "object payload exceeds policy max_object_bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn build_chunk_record(
+    req: &IndexObjectRequest<'_>,
+    source_chunk_hashes: Vec<String>,
+    chunk_item_keys: Vec<(String, String)>,
+) -> DocChunkIndexRecord {
+    DocChunkIndexRecord {
+        policy_id: req.policy.policy_id.clone(),
+        bucket: req.bucket.to_owned(),
+        object_key: req.object_key.to_owned(),
+        source_etag: req.etag.map(str::to_owned),
+        source_chunk_hashes,
+        chunk_item_keys,
+        updated_at_ms: req.now_ms,
+    }
+}
+
+fn plan_chunks(
+    req: &IndexObjectRequest<'_>,
+    source_chunks: &[SourceChunk<'_>],
+    unchanged_flags: &[bool],
+    by_source_hash: &HashMap<String, Vec<CachedChunk>>,
+    by_chunk_hash: &HashMap<String, CachedChunk>,
+    requires_dense_emb: bool,
+) -> (Vec<PlannedChunk>, u64) {
+    let format = ContentFormat::detect(req.content_type, req.object_key);
+    let mut planned: Vec<PlannedChunk> = Vec::new();
+    let mut skipped_unchanged_chunks = 0u64;
+
+    for (src, &is_unchanged) in source_chunks.iter().zip(unchanged_flags.iter()) {
+        if is_unchanged && let Some(cached_list) = by_source_hash.get(&src.blake3_hex) {
+            for cached in cached_list {
+                skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
+                planned.push(PlannedChunk {
+                    text: cached.body.clone(),
+                    chunk_hash: cached.chunk_hash.clone(),
+                    source_chunk_hash: src.blake3_hex.clone(),
+                    cached_emb: cached.emb.clone(),
+                });
+            }
+            continue;
+        }
+        if chunker::is_likely_binary(src.bytes) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(src.bytes) else {
+            continue;
+        };
+        let chunks = chunker::chunk_text(
+            text,
+            format,
+            req.policy.chunk_tokens,
+            req.policy.chunk_overlap,
+        );
+        for tc in chunks {
+            let ch_hash = diff::blake3_hex(tc.text.as_bytes());
+            let cached_emb = if let Some(cached) = by_chunk_hash.get(&ch_hash) {
+                if !requires_dense_emb || cached.emb.is_some() {
+                    skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
+                }
+                cached.emb.clone()
+            } else {
+                None
+            };
+            planned.push(PlannedChunk {
+                text: tc.text,
+                chunk_hash: ch_hash,
+                source_chunk_hash: src.blake3_hex.clone(),
+                cached_emb,
+            });
+        }
+    }
+    (planned, skipped_unchanged_chunks)
+}
+
+fn build_chunk_item(
+    req: &IndexObjectRequest<'_>,
+    attrs: &ResolvedRagTableAttrs,
+    pk: &str,
+    sk: &str,
+    idx: usize,
+    chunk: PlannedChunk,
+) -> Item {
+    let mut item = Item::new();
+    item.insert(attrs.pk_attr.clone(), AttributeValue::S(pk.to_owned()));
+    item.insert(attrs.sk_attr.clone(), AttributeValue::S(sk.to_owned()));
+    item.insert(
+        "bucket".to_owned(),
+        AttributeValue::S(req.bucket.to_owned()),
+    );
+    item.insert(
+        "object_key".to_owned(),
+        AttributeValue::S(req.object_key.to_owned()),
+    );
+    item.insert(
+        "policy_id".to_owned(),
+        AttributeValue::S(req.policy.policy_id.clone()),
+    );
+    item.insert("chunk_index".to_owned(), AttributeValue::N(idx.to_string()));
+    item.insert("chunk_hash".to_owned(), AttributeValue::S(chunk.chunk_hash));
+    item.insert(
+        "source_chunk_hash".to_owned(),
+        AttributeValue::S(chunk.source_chunk_hash),
+    );
+    item.insert(attrs.body_attr.clone(), AttributeValue::S(chunk.text));
+    if let (Some((vec_attr, _)), Some(emb)) = (&attrs.vec_attr_dim, chunk.cached_emb) {
+        item.insert(vec_attr.clone(), AttributeValue::V(emb));
+    }
+    item
+}
+
+fn build_chunk_write_ops(
+    req: &IndexObjectRequest<'_>,
+    attrs: &ResolvedRagTableAttrs,
+    pk: &str,
+    planned: Vec<PlannedChunk>,
+    by_sk: BTreeMap<String, Item>,
+) -> (Vec<BatchWriteOp>, Vec<(String, String)>, u64) {
+    let mut ops: Vec<BatchWriteOp> = Vec::new();
+    let mut chunk_item_keys: Vec<(String, String)> = Vec::with_capacity(planned.len());
+    let mut indexed_chunks = 0u64;
+
+    for (idx, chunk) in planned.into_iter().enumerate() {
+        let sk = chunk_sort_key(idx);
+        let item = build_chunk_item(req, attrs, pk, &sk, idx, chunk);
+        let unchanged_at_slot = by_sk.get(&sk).is_some_and(|old| old == &item);
+        chunk_item_keys.push((pk.to_owned(), sk));
+        if !unchanged_at_slot {
+            ops.push(BatchWriteOp::Put(item));
+            indexed_chunks = indexed_chunks.saturating_add(1);
+        }
+    }
+
+    for (old_sk, _) in by_sk {
+        if !chunk_item_keys.iter().any(|(_, k)| k == &old_sk) {
+            ops.push(BatchWriteOp::Delete(TableKey {
+                pk: KeyScalar::String(pk.to_owned()),
+                sk: Some(KeyScalar::String(old_sk)),
+            }));
+        }
+    }
+    (ops, chunk_item_keys, indexed_chunks)
 }
 
 fn query_object_items(engine: &TableEngine, schema: &TableSchema, pk: &str) -> Result<Vec<Item>> {
