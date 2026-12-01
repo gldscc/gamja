@@ -1,23 +1,23 @@
 [package]
 name = "streaming"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [features]
 default = []
 http = ["dep:http-body-util"]
 
 [dependencies]
-bytes = "1"
-http-body-util = { version = "0.1", optional = true }
+bytes.workspace = true
+http-body-util = { workspace = true, optional = true }
 model = { path = "../model" }
 contracts = { path = "../contracts" }
-tokio = { version = "1", features = ["sync", "net", "time"] }
+tokio = { workspace = true, features = ["sync", "net", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["sync", "rt", "macros"] }
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [lints]
 workspace = true

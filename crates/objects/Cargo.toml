@@ -1,9 +1,9 @@
 [package]
 name = "objects"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 contracts = { path = "../contracts" }
@@ -14,7 +14,7 @@ filesystem = { path = "../filesystem" }
 kv = { path = "../kv" }
 metadata = { path = "../metadata" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
-tempfile = "3"
+tempfile.workspace = true
 
 [lints]
 workspace = true

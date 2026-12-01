@@ -1,19 +1,19 @@
 [package]
 name = "filesystem"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 model = { path = "../model" }
 contracts = { path = "../contracts" }
 kv = { path="../kv" }
-getrandom = "0.4"
-blake3 = "1.8.7"
+getrandom.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 metadata = { path = "../metadata" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 

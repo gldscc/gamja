@@ -1,17 +1,17 @@
 [package]
 name = "blob"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 model = { path = "../model" }
 fastcdc = "5.0.0"
-zstd = { version = "0.14.4", default-features = false, features = ["rust-backend"] }
+zstd = { workspace = true, features = ["rust-backend"] }
 
 [dev-dependencies]
-blake3 = "1.8.7"
+blake3.workspace = true
 
 [lints]
 workspace = true

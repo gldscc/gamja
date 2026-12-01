@@ -1,16 +1,16 @@
 [package]
 name = "kv"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 model = { path = "../model" }
 volume = { path = "../volume" }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints]
