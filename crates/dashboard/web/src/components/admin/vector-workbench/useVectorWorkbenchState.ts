@@ -6,6 +6,7 @@ import {
   parseVectorInput,
   type PayloadOpKind,
 } from '@/components/shared/vectorQuery';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, hybridSearchTable, multiVecSearchTable } from '@/lib/api';
 import type {
   HybridSearchResponse,
@@ -82,8 +83,15 @@ export function useVectorWorkbenchState({
   const [payloadMax, setPayloadMax] = React.useState<string>('');
   const [topK, setTopK] = React.useState<string>('10');
   const [explain, setExplain] = React.useState<boolean>(true);
-  const [busy, setBusy] = React.useState<boolean>(false);
-  const [error, setError] = React.useState<string>('');
+  const queryAction = useAsyncAction({
+    mapError: (err) => {
+      if (err instanceof ApiError) return `Query failed (${err.status})`;
+      if (err instanceof Error) return err.message;
+      return 'Query failed';
+    },
+  });
+  const busy = queryAction.loading;
+  const error = queryAction.error ?? '';
   const [result, setResult] = React.useState<
     HybridSearchResponse | MultiVecSearchResponse | null
   >(null);
@@ -134,19 +142,17 @@ export function useVectorWorkbenchState({
   async function handleRun(event: React.FormEvent) {
     event.preventDefault();
     if (!activeTable) return;
-    setBusy(true);
-    setError('');
     setPage(1);
     const parsedTopK = clampTopK(topK);
     const filter = buildPayloadFilter(payloadAttr, payloadOp, payloadVal, payloadMax);
 
-    try {
+    const res = await queryAction.run(async () => {
       if (mode === 'colbert_maxsim') {
         const parsedMulti = parseMultiVectorInput(
           multiVecRaw,
           'Multi-vector query must be a non-empty JSON array of vectors',
         );
-        const resp = await multiVecSearchTable(
+        return multiVecSearchTable(
           activeTable.name,
           {
             index_name: multiVecIndex,
@@ -158,38 +164,28 @@ export function useVectorWorkbenchState({
           },
           csrfToken,
         );
-        setResult(resp);
-      } else {
-        const vec = parseVectorInput(denseVecRaw);
-        const useDense = mode !== 'bm25_rrf' || vec.length > 0;
-        const useSparse = mode === 'bm25_rrf';
-        const resp = await hybridSearchTable(
-          activeTable.name,
-          {
-            dense_index: useDense && denseIndex ? denseIndex : null,
-            dense_vector: useDense && vec.length > 0 ? vec : null,
-            sparse_index: useSparse && sparseIndex ? sparseIndex : null,
-            text_query: useSparse && textQuery.trim() ? textQuery.trim() : null,
-            fusion: useSparse ? { Rrf: { k: 60 } } : null,
-            payload_filter: filter,
-            top_k: parsedTopK,
-            explain,
-            include_item: true,
-          },
-          csrfToken,
-        );
-        setResult(resp);
       }
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setError(`Query failed (${err.status})`);
-      } else if (err instanceof Error) {
-        setError(err.message);
-      } else {
-        setError('Query failed');
-      }
-    } finally {
-      setBusy(false);
+      const vec = parseVectorInput(denseVecRaw);
+      const useDense = mode !== 'bm25_rrf' || vec.length > 0;
+      const useSparse = mode === 'bm25_rrf';
+      return hybridSearchTable(
+        activeTable.name,
+        {
+          dense_index: useDense && denseIndex ? denseIndex : null,
+          dense_vector: useDense && vec.length > 0 ? vec : null,
+          sparse_index: useSparse && sparseIndex ? sparseIndex : null,
+          text_query: useSparse && textQuery.trim() ? textQuery.trim() : null,
+          fusion: useSparse ? { Rrf: { k: 60 } } : null,
+          payload_filter: filter,
+          top_k: parsedTopK,
+          explain,
+          include_item: true,
+        },
+        csrfToken,
+      );
+    });
+    if (res.ok) {
+      setResult(res.value);
     }
   }
 

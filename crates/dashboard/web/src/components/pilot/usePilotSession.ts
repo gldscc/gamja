@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import {
   ApiError,
   askAutopilot,
@@ -109,8 +110,14 @@ export function usePilotSession({
   const [breakerStatus, setBreakerStatus] = React.useState<CircuitBreakerStatus | null>(
     () => autopilotStatus?.circuit_breaker ?? null,
   );
-  const [modeBusy, setModeBusy] = React.useState(false);
-  const [modeError, setModeError] = React.useState('');
+  const modeAction = useAsyncAction({
+    mapError: (err) =>
+      err instanceof ApiError
+        ? `${t('decision_ai.mode_update_failed', undefined, locale)} (${err.status})`
+        : t('decision_ai.mode_update_failed', undefined, locale),
+  });
+  const modeBusy = modeAction.loading;
+  const modeError = modeAction.error ?? '';
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [inspectedCard, setInspectedCard] = React.useState<AutopilotApprovalCard | null>(null);
   const [inspectedRx, setInspectedRx] = React.useState<DecisionPrescription | null>(null);
@@ -151,24 +158,15 @@ export function usePilotSession({
     if (modeBusy || nextMode === tier2Mode) return;
     const prevMode = tier2Mode;
     setTier2Mode(nextMode);
-    setModeBusy(true);
-    setModeError('');
-    try {
-      const updated = await setDecisionAiMode(nextMode, csrfToken);
-      setTier2Mode(normalizeTier2Mode(updated.tier2_approval_mode));
-      if (updated.circuit_breaker) {
-        setBreakerStatus(updated.circuit_breaker);
+    const res = await modeAction.run(() => setDecisionAiMode(nextMode, csrfToken));
+    if (res.ok) {
+      setTier2Mode(normalizeTier2Mode(res.value.tier2_approval_mode));
+      if (res.value.circuit_breaker) {
+        setBreakerStatus(res.value.circuit_breaker);
       }
       onAfterAction();
-    } catch (err) {
+    } else if (!res.aborted) {
       setTier2Mode(prevMode);
-      setModeError(
-        err instanceof ApiError
-          ? `${t('decision_ai.mode_update_failed', undefined, locale)} (${err.status})`
-          : t('decision_ai.mode_update_failed', undefined, locale),
-      );
-    } finally {
-      setModeBusy(false);
     }
   }
 

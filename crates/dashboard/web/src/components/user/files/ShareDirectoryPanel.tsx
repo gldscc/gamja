@@ -22,14 +22,9 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { byteText } from '@/lib/format';
+import { byteText, formatUnixUtc } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { FileEntry, FileListResponse, Locale, ShareInfo } from '@/lib/types';
-
-function formatUnixUtc(seconds: number | null | undefined): string {
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '-';
-  return new Date(seconds * 1000).toISOString().replace('T', ' ').slice(0, 19);
-}
 
 export interface ShareDirectoryPanelProps {
   share: ShareInfo;

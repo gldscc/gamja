@@ -11,6 +11,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Input } from '@/components/ui/input';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, executeAdminOp } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { AdminOpExecuteReply, AdminOpPreviewReply, ConsoleAdminOp } from '@/lib/types';
@@ -35,15 +36,19 @@ export function GuardedAdminDialog({
   onConfirmOverride,
 }: GuardedAdminDialogProps) {
   const [confirmText, setConfirmText] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState('');
+  const action = useAsyncAction({
+    mapError: (err) =>
+      err instanceof ApiError && (err.status === 401 || err.status === 403)
+        ? 'Permission denied or confirmation token expired.'
+        : 'Operation rejected. Verify the exact target ID.',
+  });
+  const { reset: resetAction } = action;
   const [remainingSecs, setRemainingSecs] = React.useState(0);
 
   React.useEffect(() => {
     if (!open || !preview) {
       setConfirmText('');
-      setError('');
-      setBusy(false);
+      resetAction();
       setRemainingSecs(0);
       return;
     }
@@ -65,43 +70,31 @@ export function GuardedAdminDialog({
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [open, preview]);
+  }, [open, preview, resetAction]);
 
   if (!preview || (!op && !onConfirmOverride)) return null;
 
   const expected = preview.expected_confirmation;
   const expired = remainingSecs <= 0;
   const matchesTarget = confirmText.trim() === expected && expected.length > 0;
+  const busy = action.loading;
+  const error = action.error;
   const canSubmit = !busy && !expired && matchesTarget;
 
   async function handleConfirm(event: React.MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     if (!preview || !canSubmit) return;
-    setBusy(true);
-    setError('');
-    try {
+    const res = await action.run(async () => {
       if (onConfirmOverride) {
         await onConfirmOverride();
-        onOpenChange(false);
-        return;
+        return null;
       }
-      if (!op) return;
-      const reply = await executeAdminOp(
-        op,
-        preview.confirmation_token,
-        confirmText.trim(),
-        csrfToken,
-      );
+      if (!op) return null;
+      return executeAdminOp(op, preview.confirmation_token, confirmText.trim(), csrfToken);
+    });
+    if (res.ok) {
       onOpenChange(false);
-      onExecuted?.(reply);
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        setError('Permission denied or confirmation token expired.');
-      } else {
-        setError('Operation rejected. Verify the exact target ID.');
-      }
-    } finally {
-      setBusy(false);
+      if (res.value) onExecuted?.(res.value);
     }
   }
 

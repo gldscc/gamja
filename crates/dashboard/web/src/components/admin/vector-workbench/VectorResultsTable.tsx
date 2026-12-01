@@ -1,6 +1,6 @@
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
-import { formatItemPreview, formatTableKey } from '@/components/shared/vectorQuery';
+import { formatItemPreview } from '@/components/shared/vectorQuery';
 import {
   Table,
   TableBody,
@@ -9,7 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { number } from '@/lib/format';
+import { formatTableKey, number } from '@/lib/format';
 import type { HybridScoredItem, ScoredTableItem } from '@/lib/types';
 
 export interface VectorResultsTableProps {

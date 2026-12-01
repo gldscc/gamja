@@ -1,32 +1,12 @@
+import { formatKeyScalar, formatTableKey, type FormatTableKeyOptions } from '@/lib/format';
 import type { PayloadFilter } from '@/lib/types';
+
+export { formatKeyScalar, formatTableKey, type FormatTableKeyOptions };
 
 export type PayloadOpKind = 'none' | 'eq' | 'range' | 'booleq' | 'tag';
 
 export function clampTopK(raw: string): number {
   return Math.min(1024, Math.max(1, Number(raw) || 10));
-}
-
-export function formatKeyScalar(scalar: unknown): string {
-  if (scalar == null || typeof scalar !== 'object') return scalar == null ? '' : String(scalar);
-  const obj = scalar as Record<string, unknown>;
-  if ('String' in obj) return String(obj.String);
-  if ('Number' in obj) return String(obj.Number);
-  if ('S' in obj) return String(obj.S);
-  if ('N' in obj) return String(obj.N);
-  if ('Binary' in obj) return `0x${Array.isArray(obj.Binary) ? obj.Binary.length : 0}B`;
-  return JSON.stringify(obj);
-}
-
-export function formatTableKey(
-  key: Record<string, unknown> | undefined,
-  separator = ' · ',
-  emptyFallback?: string,
-): string {
-  if (!key) return '-';
-  const pk = formatKeyScalar(key.pk ?? key.partition_key);
-  const sk = key.sk ?? key.sort_key;
-  if (sk != null) return `${pk}${separator}${formatKeyScalar(sk)}`;
-  return pk || (emptyFallback ?? '-');
 }
 
 export function formatAttrSummary(val: unknown): string {

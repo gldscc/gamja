@@ -63,9 +63,52 @@ export function timeLabel(value: number): string {
   }).format(new Date(value));
 }
 
+function formatIsoUtcDateTime(ms: number): string {
+  return new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+}
+
 export function utcTimestamp(ms: number | null | undefined): string {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return MISSING_VALUE;
-  return `${new Date(ms).toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+  return `${formatIsoUtcDateTime(ms)} UTC`;
+}
+
+export function formatUnixUtc(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return MISSING_VALUE;
+  }
+  return formatIsoUtcDateTime(seconds * 1000);
+}
+
+export interface FormatTableKeyOptions {
+  separator?: string;
+  emptyFallback?: string;
+  fallbackToJson?: boolean;
+}
+
+export function formatKeyScalar(scalar: unknown): string {
+  if (scalar == null || typeof scalar !== 'object') return scalar == null ? '' : String(scalar);
+  const obj = scalar as Record<string, unknown>;
+  if ('String' in obj) return String(obj.String);
+  if ('Number' in obj) return String(obj.Number);
+  if ('S' in obj) return String(obj.S);
+  if ('N' in obj) return String(obj.N);
+  if ('Binary' in obj) return `0x${Array.isArray(obj.Binary) ? obj.Binary.length : 0}B`;
+  return JSON.stringify(obj);
+}
+
+export function formatTableKey(
+  key: Record<string, unknown> | null | undefined,
+  options?: FormatTableKeyOptions,
+): string {
+  if (!key) return MISSING_VALUE;
+  const separator = options?.separator ?? ' · ';
+  const pk = formatKeyScalar(key.pk ?? key.partition_key);
+  const sk = key.sk ?? key.sort_key;
+  if (sk != null) return `${pk}${separator}${formatKeyScalar(sk)}`;
+  if (pk) return pk;
+  if (options?.emptyFallback !== undefined) return options.emptyFallback;
+  if (options?.fallbackToJson) return JSON.stringify(key);
+  return MISSING_VALUE;
 }
 
 export function duration(value: number): string {
