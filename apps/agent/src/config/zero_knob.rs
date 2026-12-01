@@ -60,19 +60,18 @@ pub fn resolve_zero_knob_limits_from(
         cgroup_ram_limit_bytes,
     );
 
-    let max_connections = config
-        .storage
+    let overrides = config.storage.zero_knob_overrides();
+
+    let max_connections = overrides
         .max_connections
         .unwrap_or_else(|| hw.io_queues.saturating_mul(16).clamp(64, 1024));
 
-    let memtable_budget_bytes = config
-        .storage
+    let memtable_budget_bytes = overrides
         .memtable_budget_bytes
         .or_else(|| config.limits.max_write_bytes.map(|b| b as u64))
         .unwrap_or_else(|| hw.write_buffer_bytes.max(limits.max_write_bytes as u64));
 
-    let wal_group_commit_max = config
-        .storage
+    let wal_group_commit_max = overrides
         .wal_group_commit_max
         .or(config.limits.max_write_operations)
         .unwrap_or_else(|| {
@@ -81,15 +80,13 @@ pub fn resolve_zero_knob_limits_from(
                 .clamp(64, limits.max_write_operations.max(64))
         });
 
-    let rebuild_iops_cap = config
-        .storage
+    let rebuild_iops_cap = overrides
         .rebuild_iops_cap
         .unwrap_or_else(|| hw.scrub_iops_limit.saturating_mul(2).clamp(200, 40_000));
 
-    let scrub_iops_cap = config.storage.scrub_iops_cap.unwrap_or(hw.scrub_iops_limit);
+    let scrub_iops_cap = overrides.scrub_iops_cap.unwrap_or(hw.scrub_iops_limit);
 
-    let background_worker_threads = config
-        .storage
+    let background_worker_threads = overrides
         .background_worker_threads
         .unwrap_or_else(|| hw.worker_threads.clamp(1, 32));
 

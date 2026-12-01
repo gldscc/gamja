@@ -2,13 +2,26 @@ use crate::rpc::frame::ALPN_GJRPC01;
 use model::{Error, Result};
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    client::danger::ServerCertVerifier,
+    crypto::{CryptoProvider, WebPkiSupportedAlgorithms},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
     server::WebPkiClientVerifier,
 };
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
+
+pub(crate) const ALPN_HTTP11: &[u8] = b"http/1.1";
 
 fn invalid() -> Error {
     Error::InvalidArgument("invalid peer TLS credentials")
+}
+
+/// Shared `ring`-backed `rustls` crypto provider.
+pub fn ring_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+pub(crate) fn ring_signature_algorithms() -> WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
 }
 
 /// Shared client mTLS configuration built once from CA + leaf cert + private key PEMs.
@@ -43,7 +56,7 @@ pub(crate) fn server_with_client_auth(
     allow_unauthenticated: bool,
 ) -> Result<tokio_rustls::TlsAcceptor> {
     let alpn = if allow_unauthenticated {
-        vec![b"http/1.1".to_vec()]
+        vec![ALPN_HTTP11.to_vec()]
     } else {
         vec![ALPN_GJRPC01.to_vec()]
     };
@@ -82,10 +95,10 @@ fn server_config(
     alpn: Vec<Vec<u8>>,
     tls13_only: bool,
 ) -> Result<Arc<ServerConfig>> {
-    let certificates = parse_certs(certificate)?;
+    let certificates = parse_cert_chain(certificate)?;
     let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| invalid())?;
-    let roots = parse_roots(client_ca)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let roots = parse_root_cert_store(client_ca)?;
+    let provider = ring_crypto_provider();
     let mut builder =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
     if allow_unauthenticated {
@@ -111,34 +124,88 @@ fn server_config(
 }
 
 pub(crate) fn client(server_ca: &[u8], certificate: &[u8], key: &[u8]) -> Result<ClientTlsConfig> {
-    let roots = Arc::new(parse_roots(server_ca)?);
-    let cert_chain = parse_certs(certificate)?;
+    let roots = Arc::new(parse_root_cert_store(server_ca)?);
+    let cert_chain = parse_cert_chain(certificate)?;
     let private_key = PrivateKeyDer::from_pem_slice(key).map_err(|_| invalid())?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_crypto_provider();
 
-    let mut rpc_cfg = ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| invalid())?
-        .with_root_certificates(roots.clone())
-        .with_client_auth_cert(cert_chain.clone(), private_key.clone_key())
-        .map_err(|_| invalid())?;
-    rpc_cfg.alpn_protocols = vec![ALPN_GJRPC01.to_vec()];
-
-    let mut http_cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| invalid())?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(cert_chain, private_key)
-        .map_err(|_| invalid())?;
-    http_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let rpc_config = mtls_client_config(
+        provider.clone(),
+        roots.clone(),
+        cert_chain.clone(),
+        private_key.clone_key(),
+        vec![ALPN_GJRPC01.to_vec()],
+        true,
+    )?;
+    let http_config = mtls_client_config(
+        provider,
+        roots,
+        cert_chain,
+        private_key,
+        vec![ALPN_HTTP11.to_vec()],
+        false,
+    )?;
 
     Ok(ClientTlsConfig {
-        rpc_config: Arc::new(rpc_cfg),
-        http_config: Arc::new(http_cfg),
+        rpc_config,
+        http_config,
     })
 }
 
-fn parse_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+fn mtls_client_config(
+    provider: Arc<CryptoProvider>,
+    roots: Arc<RootCertStore>,
+    cert_chain: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+    alpn: Vec<Vec<u8>>,
+    tls13_only: bool,
+) -> Result<Arc<ClientConfig>> {
+    let builder = ClientConfig::builder_with_provider(provider);
+    let builder = if tls13_only {
+        builder
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_| invalid())?
+    } else {
+        builder
+            .with_safe_default_protocol_versions()
+            .map_err(|_| invalid())?
+    };
+    let mut cfg = builder
+        .with_root_certificates(roots)
+        .with_client_auth_cert(cert_chain, private_key)
+        .map_err(|_| invalid())?;
+    cfg.alpn_protocols = alpn;
+    Ok(Arc::new(cfg))
+}
+
+/// Build an HTTP/1.1 `rustls::ClientConfig` trusting only the PEM CA bundle `ca_pem` (no client cert).
+pub fn https_client_config_with_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
+    let roots = parse_root_cert_store(ca_pem)?;
+    let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::InvalidArgument("failed to initialize HTTPS TLS client config"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// Build an HTTP/1.1 `rustls::ClientConfig` using a custom `ServerCertVerifier` (no client cert).
+pub fn https_client_config_with_verifier(
+    verifier: Arc<dyn ServerCertVerifier>,
+) -> Result<Arc<ClientConfig>> {
+    let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::InvalidArgument("failed to initialize custom TLS client config"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// Parse a non-empty PEM certificate chain into owned `CertificateDer` entries.
+pub fn parse_cert_chain(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
     let certs = CertificateDer::pem_slice_iter(pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| invalid())?;
@@ -148,7 +215,8 @@ fn parse_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-fn parse_roots(pem: &[u8]) -> Result<RootCertStore> {
+/// Parse a non-empty PEM CA bundle into a `rustls::RootCertStore`.
+pub fn parse_root_cert_store(pem: &[u8]) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     let mut count = 0usize;
     for ca in CertificateDer::pem_slice_iter(pem) {
@@ -163,6 +231,20 @@ fn parse_roots(pem: &[u8]) -> Result<RootCertStore> {
     Ok(roots)
 }
 
+/// Parse a DNS host or IP literal (including bracketed IPv6 `[::1]`) into a TLS [`ServerName`].
+pub fn parse_server_name(host: &str) -> Result<ServerName<'static>> {
+    let trimmed = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(trimmed.to_owned())
+        .map_err(|_| Error::InvalidArgument("invalid TLS server name"))
+}
+
 pub(crate) fn writer_id(certificate_der: &[u8]) -> [u8; 16] {
     let hash = blake3::hash(certificate_der);
     let mut out = [0u8; 16];
@@ -175,4 +257,50 @@ pub fn peer_writer_identity(client_certificate_pem: &[u8]) -> Result<[u8; 16]> {
     let certificate =
         CertificateDer::from_pem_slice(client_certificate_pem).map_err(|_| invalid())?;
     Ok(writer_id(certificate.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_server_name_handles_dns_ipv4_and_bracketed_ipv6() {
+        assert!(matches!(
+            parse_server_name("controller.gamja.local").unwrap(),
+            ServerName::DnsName(_)
+        ));
+        assert!(matches!(
+            parse_server_name("127.0.0.1").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            parse_server_name("[::1]").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            parse_server_name("::1").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            parse_server_name(""),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn root_cert_store_and_ca_https_client_reject_empty_and_malformed_pem() {
+        assert!(matches!(
+            parse_root_cert_store(b""),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            https_client_config_with_ca(b""),
+            Err(Error::InvalidArgument(_))
+        ));
+        let bad_pem = b"-----BEGIN CERTIFICATE-----\nnot-base64!!\n-----END CERTIFICATE-----\n";
+        assert!(matches!(
+            https_client_config_with_ca(bad_pem),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
 }

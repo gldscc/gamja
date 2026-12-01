@@ -1,6 +1,6 @@
 //! Downstream `auth::Config` and `transport::BootstrapConfig` builders for [`ConsoleConfig`].
 
-use super::{BootstrapSettings, ConsoleConfig};
+use super::{BASE_SPEC, ConsoleConfig};
 use model::Result;
 use transport::BootstrapConfig;
 
@@ -16,6 +16,6 @@ impl ConsoleConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        BootstrapSettings::resolve(self.bootstrap.as_ref(), "gamja-console")
+        self.base().build_bootstrap_config(BASE_SPEC.service_name)
     }
 }

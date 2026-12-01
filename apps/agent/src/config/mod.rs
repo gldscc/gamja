@@ -1,11 +1,16 @@
 //! `gamja-agent` configuration: TOML + typed environment overrides (zero implicit formatting).
 
+mod domains;
 mod env;
 mod helpers;
 mod replication;
 mod settings;
 mod zero_knob;
 
+pub use domains::{
+    AgentDatasetConfig, AgentIdentityConfig, AgentNetworkConfig, AgentSecurityConfig,
+    StoragePlacementSettings, StorageZeroKnobOverrides,
+};
 pub use helpers::{derive_replica_id, encode_hex, parse_hex16};
 pub use replication::{ReplicationConfig, ReplicationPeer, ReplicationRole};
 pub use settings::{
@@ -17,18 +22,22 @@ pub use zero_knob::{
 };
 
 use contracts::replication::ReplicaId;
-use helpers::{MAX_CONFIG_BYTES, read_pem_file, read_token_file, resolve, valid_domain_id};
+use domains::{
+    validate_agent_datasets, validate_agent_identity, validate_agent_network,
+    validate_agent_security,
+};
+use helpers::{MAX_CONFIG_BYTES, read_pem_file, read_token_file, resolve};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, SocketAddr},
+    collections::BTreeMap,
+    net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
 use transport::{
     BootstrapConfig, BootstrapMode, default_drain_secs, default_metrics_bind, default_true,
-    default_workers, loopback_addr, read_bounded_utf8_config, validate_distinct_metrics_port,
+    default_workers, loopback_addr, read_bounded_utf8_config,
 };
 use zeroize::Zeroizing;
 
@@ -214,111 +223,134 @@ impl AgentConfig {
         }))
     }
 
+    /// Snapshot the node identity, rack, replica ID, and expected pool settings.
+    pub fn identity(&self) -> AgentIdentityConfig {
+        AgentIdentityConfig {
+            node_id: self.node_id.clone(),
+            rack: self.rack.clone(),
+            replica_id: self.replica_id,
+            expected_pool_id: self.expected_pool_id.clone(),
+        }
+    }
+
+    /// Apply a cohesive [`AgentIdentityConfig`] block.
+    pub fn with_identity(mut self, identity: AgentIdentityConfig) -> Self {
+        self.node_id = identity.node_id;
+        self.rack = identity.rack;
+        self.replica_id = identity.replica_id;
+        self.expected_pool_id = identity.expected_pool_id;
+        self
+    }
+
+    /// Snapshot the RPC/metrics bind, heartbeat, and worker/drain runtime bounds.
+    pub fn network(&self) -> AgentNetworkConfig {
+        AgentNetworkConfig {
+            rpc_bind: self.rpc_bind,
+            advertise_addr: self.advertise_addr.clone(),
+            metrics_bind: self.metrics_bind,
+            heartbeat_interval_ms: self.heartbeat_interval_ms,
+            max_blocking_workers: self.max_blocking_workers,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+        }
+    }
+
+    /// Apply a cohesive [`AgentNetworkConfig`] block.
+    pub fn with_network(mut self, network: AgentNetworkConfig) -> Self {
+        self.rpc_bind = network.rpc_bind;
+        self.advertise_addr = network.advertise_addr;
+        self.metrics_bind = network.metrics_bind;
+        self.heartbeat_interval_ms = network.heartbeat_interval_ms;
+        self.max_blocking_workers = network.max_blocking_workers;
+        self.drain_timeout_seconds = network.drain_timeout_seconds;
+        self
+    }
+
+    /// Snapshot the standalone TLS/bearer-token and console admin settings.
+    pub fn security(&self) -> AgentSecurityConfig {
+        AgentSecurityConfig {
+            tls_dir: self.tls_dir.clone(),
+            token: self.token.clone(),
+            token_file: self.token_file.clone(),
+            allow_console_admin: self.allow_console_admin,
+        }
+    }
+
+    /// Apply a cohesive [`AgentSecurityConfig`] block.
+    pub fn with_security(mut self, security: AgentSecurityConfig) -> Self {
+        self.tls_dir = security.tls_dir;
+        self.token = security.token;
+        self.token_file = security.token_file;
+        self.allow_console_admin = security.allow_console_admin;
+        self
+    }
+
+    /// Snapshot the devices, approval directory, join candidates, and bucket/share settings.
+    pub fn datasets(&self) -> AgentDatasetConfig {
+        AgentDatasetConfig {
+            devices: self.devices.clone(),
+            approval_directory: self.approval_directory.clone(),
+            join_candidates: self.join_candidates.clone(),
+            buckets_enabled: self.buckets_enabled,
+            shares_enabled: self.shares_enabled,
+            buckets: self.buckets.clone(),
+        }
+    }
+
+    /// Apply a cohesive [`AgentDatasetConfig`] block.
+    pub fn with_datasets(mut self, datasets: AgentDatasetConfig) -> Self {
+        self.devices = datasets.devices;
+        self.approval_directory = datasets.approval_directory;
+        self.join_candidates = datasets.join_candidates;
+        self.buckets_enabled = datasets.buckets_enabled;
+        self.shares_enabled = datasets.shares_enabled;
+        self.buckets = datasets.buckets;
+        self
+    }
+
     pub fn validate(&self) -> Result<()> {
-        transport::pki::validate_node_id(&self.node_id)?;
-        if !self.rack.is_empty() && !valid_domain_id(&self.rack) {
-            return Err(Error::InvalidArgument("invalid rack identifier"));
-        }
-        if let Some(id) = self.replica_id {
-            id.validate()?;
-        }
-        self.expected_group()?;
+        validate_agent_identity(
+            &self.node_id,
+            &self.rack,
+            self.replica_id,
+            self.expected_pool_id.as_deref(),
+        )?;
         self.limits.build()?;
         self.gc.validate()?;
         self.ec.validate()?;
         self.storage.validate()?;
-        if self.devices.is_empty()
-            || self.devices.len() > 32
-            || self.devices.iter().collect::<BTreeSet<_>>().len() != self.devices.len()
-        {
-            return Err(Error::InvalidArgument(
-                "gamja-agent requires 1..=32 distinct device/image paths",
-            ));
-        }
-        if self.max_blocking_workers == 0
-            || self.max_blocking_workers > 16
-            || !(5..=600).contains(&self.drain_timeout_seconds)
-            || !(100..=60_000).contains(&self.heartbeat_interval_ms)
-            || self.storage.small_object_threshold_bytes > pool::blob::MAX_SMALL_BYTES
+        if self.storage.small_object_threshold_bytes > pool::blob::MAX_SMALL_BYTES
             || self.storage.journal_wait_ms > 2000
         {
             return Err(Error::InvalidArgument(
                 "invalid gamja-agent worker, drain, heartbeat, or storage settings",
             ));
         }
-        if self.cluster.is_some() && self.tls_dir.is_some() {
-            return Err(Error::InvalidArgument(
-                "cluster mode (GAMJA_CONTROLLER) and static tls_dir are mutually exclusive",
-            ));
-        }
-        if self.rpc_bind.ip().is_multicast() {
-            return Err(Error::InvalidArgument("rpc_bind cannot be multicast"));
-        }
-        if !self.has_tls() {
-            if !self.rpc_bind.ip().is_loopback() {
-                return Err(Error::InvalidArgument(
-                    "non-loopback gamja-agent rpc_bind requires mTLS (GAMJA_CONTROLLER or GAMJA_TLS_DIR)",
-                ));
-            }
-            if self.token.is_none() && self.token_file.is_none() {
-                return Err(Error::InvalidArgument(
-                    "loopback plaintext gamja-agent requires token or token_file (GAMJA_AGENT_TOKEN)",
-                ));
-            }
-        }
+        validate_agent_datasets(&self.devices, &self.join_candidates, &self.buckets)?;
+        validate_agent_network(
+            self.rpc_bind,
+            self.metrics_bind,
+            self.heartbeat_interval_ms,
+            self.max_blocking_workers,
+            self.drain_timeout_seconds,
+        )?;
+        validate_agent_security(
+            self.rpc_bind,
+            self.cluster.is_some(),
+            self.tls_dir.as_deref(),
+            self.token.is_some(),
+            self.token_file.is_some(),
+        )?;
         if let Some(cluster) = &self.cluster {
-            if cluster.controller_seeds.is_empty() {
-                return Err(Error::InvalidArgument(
-                    "cluster.controller_seeds must not be empty",
-                ));
-            }
-            if !cluster.pki_dir.is_absolute() {
-                return Err(Error::InvalidArgument(
-                    "cluster.pki_dir must be an absolute path",
-                ));
-            }
-            for ip in &cluster.ip_addrs {
-                ip.parse::<IpAddr>()
-                    .map_err(|_| Error::InvalidArgument("invalid IP in cluster.ip_addrs"))?;
-            }
+            cluster.validate()?;
         }
-        if let Some(dir) = &self.tls_dir
-            && !dir.is_absolute()
-        {
-            return Err(Error::InvalidArgument("tls_dir must be an absolute path"));
-        }
-        if self.buckets.len() > 128 || self.buckets.values().any(|&d| d == u64::MAX) {
-            return Err(Error::InvalidArgument("invalid seeded bucket table"));
-        }
-        if let Some(nfs) = &self.nfs_root
-            && (nfs.dataset == u64::MAX || nfs.root_mode.is_some_and(|m| m > 0o7777))
-        {
-            return Err(Error::InvalidArgument("invalid nfs_root settings"));
+        if let Some(nfs) = &self.nfs_root {
+            nfs.validate()?;
         }
         if let Some(block) = &self.block {
-            if let Some(writer) = &block.local_writer {
-                parse_hex16(writer)?;
-            }
-            if let Some(admin) = &block.admin_identity {
-                parse_hex16(admin)?;
-            }
-            if let Some(cold) = &block.cold {
-                cold.resolve()?;
-            }
+            block.validate()?;
         }
         if let Some(repl) = &self.replication {
             repl.validate(&self.node_id, &self.rack, self.has_tls(), &self.devices)?;
-        }
-        validate_distinct_metrics_port(
-            self.rpc_bind,
-            self.metrics_bind,
-            "rpc_bind and metrics_bind cannot share a port",
-        )?;
-        if self.join_candidates.len() > 32
-            || self.join_candidates.iter().collect::<BTreeSet<_>>().len()
-                != self.join_candidates.len()
-        {
-            return Err(Error::InvalidArgument("invalid join_candidates list"));
         }
         Ok(())
     }

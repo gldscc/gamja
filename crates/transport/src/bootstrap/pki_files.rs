@@ -1,6 +1,5 @@
-use crate::{control::read_file, pki::cert_not_after_unix_secs};
+use crate::{control::read_file, pki::cert_not_after_unix_secs, tls::parse_cert_chain};
 use model::{Error, Result};
-use rustls::pki_types::pem::PemObject;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -85,9 +84,9 @@ pub(super) fn load_existing_pki(pki_dir: &Path) -> Result<Option<PkiMaterial>> {
     let ca_pem = read_file(&ca_path, 128 * 1024)?.to_vec();
     let cert_pem = read_file(&cert_path, 128 * 1024)?.to_vec();
     let key_pem = read_file(&key_path, 128 * 1024)?;
-    let cert = rustls::pki_types::CertificateDer::from_pem_slice(&cert_pem)
+    let certs = parse_cert_chain(&cert_pem)
         .map_err(|_| Error::InvalidArgument("persisted tls.crt is invalid PEM"))?;
-    let expires_at_secs = cert_not_after_unix_secs(cert.as_ref())?;
+    let expires_at_secs = cert_not_after_unix_secs(certs[0].as_ref())?;
     Ok(Some(PkiMaterial {
         pki_dir: pki_dir.to_path_buf(),
         ca_pem,

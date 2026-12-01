@@ -107,6 +107,189 @@ pub type OidcSettings = auth::OidcVerifierSettings;
 
 pub type AuthSettings = auth::RegistryAuthFileSettings;
 
+/// Origin URL, loopback override, and reverse-proxy trust domain settings for `gamja-gw-registry`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistryOriginSecurityConfig {
+    pub public_origin: String,
+    pub allow_insecure_loopback: bool,
+    pub trusted_proxy_ips: Vec<IpAddr>,
+    pub trusted_proxy_cidrs: Vec<String>,
+}
+
+impl Default for RegistryOriginSecurityConfig {
+    fn default() -> Self {
+        Self {
+            public_origin: default_public_origin(),
+            allow_insecure_loopback: false,
+            trusted_proxy_ips: Vec::new(),
+            trusted_proxy_cidrs: Vec::new(),
+        }
+    }
+}
+
+impl RegistryOriginSecurityConfig {
+    pub fn origin(&self, bind: SocketAddr) -> Result<url::Url> {
+        parse_registry_origin(&self.public_origin, self.allow_insecure_loopback, bind)
+    }
+
+    pub fn validate_proxy_exposure(&self, bind: SocketAddr) -> Result<()> {
+        validate_registry_proxy_exposure(bind, &self.trusted_proxy_ips, &self.trusted_proxy_cidrs)
+    }
+
+    pub fn as_auth_context(&self) -> auth::AuthOriginContext<'_> {
+        auth::AuthOriginContext {
+            public_origin: &self.public_origin,
+            allow_insecure_loopback: self.allow_insecure_loopback,
+            trusted_proxy_ips: &self.trusted_proxy_ips,
+            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
+            s3_endpoint: None,
+        }
+    }
+}
+
+/// Connection, stream-buffer, manifest, blob, upload, and CDC storage limits for `gamja-gw-registry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistryStorageLimits {
+    pub max_connections: usize,
+    pub max_active_requests: usize,
+    pub storage_workers: usize,
+    pub stream_buffer_bytes: usize,
+    pub stream_buffer_count: usize,
+    pub request_timeout_seconds: u64,
+    pub max_blob_bytes: u64,
+    pub max_patch_bytes: u64,
+    pub max_manifest_bytes: usize,
+    pub manifest_memory_bytes: usize,
+    pub max_uploads: usize,
+    pub max_spool_bytes: u64,
+    pub upload_ttl_seconds: u64,
+    pub cdc_dedup_min_bytes: u64,
+}
+
+impl Default for RegistryStorageLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: default_connections(),
+            max_active_requests: default_active(),
+            storage_workers: default_workers(),
+            stream_buffer_bytes: default_stream_bytes(),
+            stream_buffer_count: default_stream_count(),
+            request_timeout_seconds: default_timeout_secs(),
+            max_blob_bytes: default_blob_bytes(),
+            max_patch_bytes: default_patch_bytes(),
+            max_manifest_bytes: default_manifest_bytes(),
+            manifest_memory_bytes: default_manifest_memory(),
+            max_uploads: default_uploads(),
+            max_spool_bytes: default_spool_bytes(),
+            upload_ttl_seconds: default_ttl_secs(),
+            cdc_dedup_min_bytes: default_cdc_dedup_min_bytes(),
+        }
+    }
+}
+
+impl RegistryStorageLimits {
+    pub fn build_registry_config(&self, public_origin: String) -> registry::Config {
+        let mut cfg = registry::Config::stateless(REGISTRY_SYSTEM_DATASET);
+        cfg.public_origin = Some(public_origin);
+        cfg.max_connections = self.max_connections;
+        cfg.max_active_requests = self.max_active_requests;
+        cfg.storage_workers = self.storage_workers;
+        cfg.stream_buffer_bytes = self.stream_buffer_bytes;
+        cfg.stream_buffer_count = self.stream_buffer_count;
+        cfg.request_timeout = Duration::from_secs(self.request_timeout_seconds);
+        cfg.max_blob_bytes = self.max_blob_bytes;
+        cfg.max_patch_bytes = self.max_patch_bytes;
+        cfg.max_manifest_bytes = self.max_manifest_bytes;
+        cfg.manifest_memory_bytes = self.manifest_memory_bytes;
+        cfg.max_uploads = self.max_uploads as u64;
+        cfg.max_spool_bytes = self.max_spool_bytes;
+        cfg.upload_ttl = Duration::from_secs(self.upload_ttl_seconds);
+        cfg.cdc_dedup_min_bytes = self.cdc_dedup_min_bytes;
+        cfg
+    }
+}
+
+fn parse_registry_origin(
+    public_origin: &str,
+    allow_insecure_loopback: bool,
+    bind: SocketAddr,
+) -> Result<url::Url> {
+    let origin = url::Url::parse(public_origin)
+        .map_err(|_| Error::InvalidArgument("invalid registry public origin"))?;
+    if origin.host_str().is_none()
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || origin.path() != "/"
+        || !matches!(origin.scheme(), "https" | "http")
+    {
+        return Err(Error::InvalidArgument(
+            "registry origin must be an HTTP(S) origin without path or credentials",
+        ));
+    }
+    let insecure = allow_insecure_loopback
+        && bind.ip().is_loopback()
+        && origin.host_str().is_some_and(|host| {
+            host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        });
+    if origin.scheme() != "https" && !insecure {
+        return Err(Error::InvalidArgument(
+            "registry requires HTTPS; HTTP is restricted to explicit loopback fixtures",
+        ));
+    }
+    Ok(origin)
+}
+
+fn validate_registry_proxy_exposure(
+    bind: SocketAddr,
+    trusted_proxy_ips: &[IpAddr],
+    trusted_proxy_cidrs: &[String],
+) -> Result<()> {
+    if !bind.ip().is_loopback() && trusted_proxy_ips.is_empty() && trusted_proxy_cidrs.is_empty() {
+        return Err(Error::InvalidArgument(
+            "non-loopback gamja-gw-registry requires trusted_proxy_ips or trusted_proxy_cidrs",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_registry_roles(roles: &[RegistryRole]) -> Result<()> {
+    let mut names = BTreeSet::new();
+    if roles.len() > 64 {
+        return Err(Error::InvalidArgument("too many registry roles"));
+    }
+    for role in roles {
+        if role.name.is_empty()
+            || role.name.len() > 128
+            || !role
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || !names.insert(&role.name)
+            || role.repositories.len() > 64
+        {
+            return Err(Error::InvalidArgument(
+                "invalid or duplicate registry role alias",
+            ));
+        }
+        for grant in &role.repositories {
+            if grant.repository.is_empty()
+                || grant.repository.len() > 255
+                || !grant
+                    .repository
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-*?".contains(&b))
+            {
+                return Err(Error::InvalidArgument(
+                    "invalid registry repository pattern",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Top-level configuration for `gamja-gw-registry`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -176,35 +359,37 @@ impl Default for RegistryGatewayConfig {
     fn default() -> Self {
         let base = GatewayBaseConfig::with_bind(default_bind());
         let runtime = GatewayRuntimeLimits::default();
+        let origin = RegistryOriginSecurityConfig::default();
+        let storage = RegistryStorageLimits::default();
         Self {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
-            public_origin: default_public_origin(),
+            public_origin: origin.public_origin,
             work_directory: None,
-            allow_insecure_loopback: false,
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
+            allow_insecure_loopback: origin.allow_insecure_loopback,
+            trusted_proxy_ips: origin.trusted_proxy_ips,
+            trusted_proxy_cidrs: origin.trusted_proxy_cidrs,
             roles: Vec::new(),
             auth: AuthSettings::default(),
             bootstrap: base.bootstrap,
-            max_connections: default_connections(),
-            max_active_requests: default_active(),
-            storage_workers: default_workers(),
+            max_connections: storage.max_connections,
+            max_active_requests: storage.max_active_requests,
+            storage_workers: storage.storage_workers,
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
-            stream_buffer_bytes: default_stream_bytes(),
-            stream_buffer_count: default_stream_count(),
-            request_timeout_seconds: default_timeout_secs(),
+            stream_buffer_bytes: storage.stream_buffer_bytes,
+            stream_buffer_count: storage.stream_buffer_count,
+            request_timeout_seconds: storage.request_timeout_seconds,
             drain_timeout_seconds: base.drain_timeout_seconds,
-            max_blob_bytes: default_blob_bytes(),
-            max_patch_bytes: default_patch_bytes(),
-            max_manifest_bytes: default_manifest_bytes(),
-            manifest_memory_bytes: default_manifest_memory(),
-            max_uploads: default_uploads(),
-            max_spool_bytes: default_spool_bytes(),
-            upload_ttl_seconds: default_ttl_secs(),
+            max_blob_bytes: storage.max_blob_bytes,
+            max_patch_bytes: storage.max_patch_bytes,
+            max_manifest_bytes: storage.max_manifest_bytes,
+            manifest_memory_bytes: storage.manifest_memory_bytes,
+            max_uploads: storage.max_uploads,
+            max_spool_bytes: storage.max_spool_bytes,
+            upload_ttl_seconds: storage.upload_ttl_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
-            cdc_dedup_min_bytes: default_cdc_dedup_min_bytes(),
+            cdc_dedup_min_bytes: storage.cdc_dedup_min_bytes,
         }
     }
 }
@@ -229,6 +414,64 @@ impl RegistryGatewayConfig {
     /// Return the shared async runtime worker limits.
     pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
         GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    }
+
+    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
+    pub fn origin_security(&self) -> RegistryOriginSecurityConfig {
+        RegistryOriginSecurityConfig {
+            public_origin: self.public_origin.clone(),
+            allow_insecure_loopback: self.allow_insecure_loopback,
+            trusted_proxy_ips: self.trusted_proxy_ips.clone(),
+            trusted_proxy_cidrs: self.trusted_proxy_cidrs.clone(),
+        }
+    }
+
+    /// Apply a cohesive [`RegistryOriginSecurityConfig`] block.
+    pub fn with_origin_security(mut self, origin: RegistryOriginSecurityConfig) -> Self {
+        self.public_origin = origin.public_origin;
+        self.allow_insecure_loopback = origin.allow_insecure_loopback;
+        self.trusted_proxy_ips = origin.trusted_proxy_ips;
+        self.trusted_proxy_cidrs = origin.trusted_proxy_cidrs;
+        self
+    }
+
+    /// Snapshot the registry storage, buffer, manifest, and upload limits.
+    pub const fn storage_limits(&self) -> RegistryStorageLimits {
+        RegistryStorageLimits {
+            max_connections: self.max_connections,
+            max_active_requests: self.max_active_requests,
+            storage_workers: self.storage_workers,
+            stream_buffer_bytes: self.stream_buffer_bytes,
+            stream_buffer_count: self.stream_buffer_count,
+            request_timeout_seconds: self.request_timeout_seconds,
+            max_blob_bytes: self.max_blob_bytes,
+            max_patch_bytes: self.max_patch_bytes,
+            max_manifest_bytes: self.max_manifest_bytes,
+            manifest_memory_bytes: self.manifest_memory_bytes,
+            max_uploads: self.max_uploads,
+            max_spool_bytes: self.max_spool_bytes,
+            upload_ttl_seconds: self.upload_ttl_seconds,
+            cdc_dedup_min_bytes: self.cdc_dedup_min_bytes,
+        }
+    }
+
+    /// Apply a cohesive [`RegistryStorageLimits`] block.
+    pub const fn with_storage_limits(mut self, limits: RegistryStorageLimits) -> Self {
+        self.max_connections = limits.max_connections;
+        self.max_active_requests = limits.max_active_requests;
+        self.storage_workers = limits.storage_workers;
+        self.stream_buffer_bytes = limits.stream_buffer_bytes;
+        self.stream_buffer_count = limits.stream_buffer_count;
+        self.request_timeout_seconds = limits.request_timeout_seconds;
+        self.max_blob_bytes = limits.max_blob_bytes;
+        self.max_patch_bytes = limits.max_patch_bytes;
+        self.max_manifest_bytes = limits.max_manifest_bytes;
+        self.manifest_memory_bytes = limits.manifest_memory_bytes;
+        self.max_uploads = limits.max_uploads;
+        self.max_spool_bytes = limits.max_spool_bytes;
+        self.upload_ttl_seconds = limits.upload_ttl_seconds;
+        self.cdc_dedup_min_bytes = limits.cdc_dedup_min_bytes;
+        self
     }
 
     fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
@@ -287,31 +530,7 @@ impl RegistryGatewayConfig {
     }
 
     pub fn origin(&self) -> Result<url::Url> {
-        let origin = url::Url::parse(&self.public_origin)
-            .map_err(|_| Error::InvalidArgument("invalid registry public origin"))?;
-        if origin.host_str().is_none()
-            || !origin.username().is_empty()
-            || origin.password().is_some()
-            || origin.query().is_some()
-            || origin.fragment().is_some()
-            || origin.path() != "/"
-            || !matches!(origin.scheme(), "https" | "http")
-        {
-            return Err(Error::InvalidArgument(
-                "registry origin must be an HTTP(S) origin without path or credentials",
-            ));
-        }
-        let insecure = self.allow_insecure_loopback
-            && self.bind.ip().is_loopback()
-            && origin.host_str().is_some_and(|host| {
-                host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-            });
-        if origin.scheme() != "https" && !insecure {
-            return Err(Error::InvalidArgument(
-                "registry requires HTTPS; HTTP is restricted to explicit loopback fixtures",
-            ));
-        }
-        Ok(origin)
+        parse_registry_origin(&self.public_origin, self.allow_insecure_loopback, self.bind)
     }
 
     pub fn build_auth_config(&self) -> Result<auth::Config> {
@@ -325,23 +544,8 @@ impl RegistryGatewayConfig {
     }
 
     pub fn build_registry_config(&self) -> registry::Config {
-        let mut cfg = registry::Config::stateless(REGISTRY_SYSTEM_DATASET);
-        cfg.public_origin = Some(self.public_origin.clone());
-        cfg.max_connections = self.max_connections;
-        cfg.max_active_requests = self.max_active_requests;
-        cfg.storage_workers = self.storage_workers;
-        cfg.stream_buffer_bytes = self.stream_buffer_bytes;
-        cfg.stream_buffer_count = self.stream_buffer_count;
-        cfg.request_timeout = Duration::from_secs(self.request_timeout_seconds);
-        cfg.max_blob_bytes = self.max_blob_bytes;
-        cfg.max_patch_bytes = self.max_patch_bytes;
-        cfg.max_manifest_bytes = self.max_manifest_bytes;
-        cfg.manifest_memory_bytes = self.manifest_memory_bytes;
-        cfg.max_uploads = self.max_uploads as u64;
-        cfg.max_spool_bytes = self.max_spool_bytes;
-        cfg.upload_ttl = Duration::from_secs(self.upload_ttl_seconds);
-        cfg.cdc_dedup_min_bytes = self.cdc_dedup_min_bytes;
-        cfg
+        self.storage_limits()
+            .build_registry_config(self.public_origin.clone())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
@@ -352,49 +556,16 @@ impl RegistryGatewayConfig {
         self.origin()?;
         self.build_auth_config()?;
         self.build_registry_config().validate()?;
-        if !self.bind.ip().is_loopback()
-            && self.trusted_proxy_ips.is_empty()
-            && self.trusted_proxy_cidrs.is_empty()
-        {
-            return Err(Error::InvalidArgument(
-                "non-loopback gamja-gw-registry requires trusted_proxy_ips or trusted_proxy_cidrs",
-            ));
-        }
+        validate_registry_proxy_exposure(
+            self.bind,
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
+        )?;
         self.runtime_limits()
             .validate(64, BASE_SPEC.invalid_limits_err)?;
         self.base()
             .validate_drain_timeout(BASE_SPEC.invalid_limits_err)?;
-        let mut names = BTreeSet::new();
-        if self.roles.len() > 64 {
-            return Err(Error::InvalidArgument("too many registry roles"));
-        }
-        for role in &self.roles {
-            if role.name.is_empty()
-                || role.name.len() > 128
-                || !role
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                || !names.insert(&role.name)
-                || role.repositories.len() > 64
-            {
-                return Err(Error::InvalidArgument(
-                    "invalid or duplicate registry role alias",
-                ));
-            }
-            for grant in &role.repositories {
-                if grant.repository.is_empty()
-                    || grant.repository.len() > 255
-                    || !grant.repository.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-*?".contains(&b)
-                    })
-                {
-                    return Err(Error::InvalidArgument(
-                        "invalid registry repository pattern",
-                    ));
-                }
-            }
-        }
+        validate_registry_roles(&self.roles)?;
         self.base().validate(&BASE_SPEC)
     }
 }
@@ -441,5 +612,25 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn registry_domain_sub_configs_round_trip_and_validate() {
+        let storage = RegistryStorageLimits {
+            max_connections: 16,
+            request_timeout_seconds: 90,
+            ..RegistryStorageLimits::default()
+        };
+        let origin = RegistryOriginSecurityConfig {
+            public_origin: "https://reg.example.com".to_owned(),
+            trusted_proxy_cidrs: vec!["10.0.0.0/8".to_owned()],
+            ..RegistryOriginSecurityConfig::default()
+        };
+        let cfg = RegistryGatewayConfig::default()
+            .with_origin_security(origin.clone())
+            .with_storage_limits(storage);
+        assert_eq!(cfg.origin_security(), origin);
+        assert_eq!(cfg.storage_limits(), storage);
+        cfg.validate().unwrap();
     }
 }

@@ -1,8 +1,12 @@
+use super::{
+    domains::{StoragePlacementSettings, StorageZeroKnobOverrides, validate_storage_placement},
+    helpers::parse_hex16,
+};
 use crate::block::ColdSettings;
 use model::{Error, Result};
 use placement::{MediaClass, TierRole};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, time::Duration};
 use transport::{default_true, pki::DEFAULT_RENEW_BEFORE_SECS};
 use zeroize::Zeroizing;
 
@@ -241,6 +245,50 @@ impl Default for StorageSettings {
 }
 
 impl StorageSettings {
+    /// Snapshot the placement metadata domain (`media_class`, `zone`, `tier_role`, `labels`, `primary_affinity`).
+    pub fn placement(&self) -> StoragePlacementSettings {
+        StoragePlacementSettings {
+            media_class: self.media_class,
+            zone: self.zone.clone(),
+            tier_role: self.tier_role,
+            labels: self.labels.clone(),
+            primary_affinity: self.primary_affinity,
+        }
+    }
+
+    /// Apply a cohesive [`StoragePlacementSettings`] block.
+    pub fn with_placement(mut self, placement: StoragePlacementSettings) -> Self {
+        self.media_class = placement.media_class;
+        self.zone = placement.zone;
+        self.tier_role = placement.tier_role;
+        self.labels = placement.labels;
+        self.primary_affinity = placement.primary_affinity;
+        self
+    }
+
+    /// Snapshot the optional explicit Zero-Knob runtime tuning overrides.
+    pub const fn zero_knob_overrides(&self) -> StorageZeroKnobOverrides {
+        StorageZeroKnobOverrides {
+            max_connections: self.max_connections,
+            memtable_budget_bytes: self.memtable_budget_bytes,
+            wal_group_commit_max: self.wal_group_commit_max,
+            rebuild_iops_cap: self.rebuild_iops_cap,
+            scrub_iops_cap: self.scrub_iops_cap,
+            background_worker_threads: self.background_worker_threads,
+        }
+    }
+
+    /// Apply a cohesive [`StorageZeroKnobOverrides`] block.
+    pub const fn with_zero_knob_overrides(mut self, overrides: StorageZeroKnobOverrides) -> Self {
+        self.max_connections = overrides.max_connections;
+        self.memtable_budget_bytes = overrides.memtable_budget_bytes;
+        self.wal_group_commit_max = overrides.wal_group_commit_max;
+        self.rebuild_iops_cap = overrides.rebuild_iops_cap;
+        self.scrub_iops_cap = overrides.scrub_iops_cap;
+        self.background_worker_threads = overrides.background_worker_threads;
+        self
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.nvme_shards_per_disk == 0
             || self.nvme_shards_per_disk > 64
@@ -251,32 +299,8 @@ impl StorageSettings {
                 "micro-store shards per disk must be within 1..=64",
             ));
         }
-        if let Some(affinity) = self.primary_affinity
-            && affinity > 100
-        {
-            return Err(Error::InvalidArgument(
-                "primary_affinity must be within 0..=100",
-            ));
-        }
-        if let Some(zone) = &self.zone
-            && (zone.is_empty() || zone.len() > 128)
-        {
-            return Err(Error::InvalidArgument("invalid node zone metadata"));
-        }
-        if self.max_connections.is_some_and(|v| v == 0 || v > 1024)
-            || self.memtable_budget_bytes.is_some_and(|v| v == 0)
-            || self.wal_group_commit_max.is_some_and(|v| v == 0)
-            || self.rebuild_iops_cap.is_some_and(|v| v == 0)
-            || self.scrub_iops_cap.is_some_and(|v| v == 0)
-            || self
-                .background_worker_threads
-                .is_some_and(|v| v == 0 || v > 128)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid explicit zero-knob storage tuning override",
-            ));
-        }
-        Ok(())
+        validate_storage_placement(self.zone.as_deref(), self.primary_affinity)?;
+        self.zero_knob_overrides().validate()
     }
 
     /// True when Micro-Store linear scaling beyond single-device `N=1` parity is enabled.
@@ -410,6 +434,26 @@ pub struct ClusterConfig {
     pub renew_before_secs: u64,
 }
 
+impl ClusterConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.controller_seeds.is_empty() {
+            return Err(Error::InvalidArgument(
+                "cluster.controller_seeds must not be empty",
+            ));
+        }
+        if !self.pki_dir.is_absolute() {
+            return Err(Error::InvalidArgument(
+                "cluster.pki_dir must be an absolute path",
+            ));
+        }
+        for ip in &self.ip_addrs {
+            ip.parse::<IpAddr>()
+                .map_err(|_| Error::InvalidArgument("invalid IP in cluster.ip_addrs"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Optional root NFS dataset seeded into the agent catalog.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -422,6 +466,15 @@ pub struct NfsRootConfig {
     pub root_mode: Option<u32>,
     pub root_uid: Option<u32>,
     pub root_gid: Option<u32>,
+}
+
+impl NfsRootConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.dataset == u64::MAX || self.root_mode.is_some_and(|m| m > 0o7777) {
+            return Err(Error::InvalidArgument("invalid nfs_root settings"));
+        }
+        Ok(())
+    }
 }
 
 /// Block owner shard settings mounted on `:7000` (`/v1/block*`).
@@ -438,6 +491,21 @@ pub struct BlockConfig {
     pub cold: Option<ColdSettings>,
     #[serde(default)]
     pub standalone_attachment_recovery: bool,
+}
+
+impl BlockConfig {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(writer) = &self.local_writer {
+            parse_hex16(writer)?;
+        }
+        if let Some(admin) = &self.admin_identity {
+            parse_hex16(admin)?;
+        }
+        if let Some(cold) = &self.cold {
+            cold.resolve()?;
+        }
+        Ok(())
+    }
 }
 
 pub struct StaticTlsPem {
