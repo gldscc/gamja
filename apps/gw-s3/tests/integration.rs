@@ -9,7 +9,7 @@ use gamja_gw_s3::{
     S3GatewayConfig, S3GatewayNode,
     config::{BootstrapSettings, StaticCredential},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
 use sha2::{Digest, Sha256};
 use std::{

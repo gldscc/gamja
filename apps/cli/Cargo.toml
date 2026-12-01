@@ -22,12 +22,12 @@ zstd = { version = "0.14.4", default-features = false, features = ["rust-backend
 [dev-dependencies]
 base64 = "0.22"
 ed25519-dalek = { version = "3", default-features = false, features = ["pem", "zeroize"] }
-hmac = "0.12"
+hmac = "0.13"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 nfs-v4 = "1.3.1"
 onc-xdr = "1.3.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }

@@ -14,8 +14,8 @@ model = { path = "../model" }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 argon2 = { version = "0.6", features = ["zeroize"] }
 zeroize = "1"
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 base64 = "0.22"
 getrandom = "0.4"
 ed25519-dalek = { version = "3", default-features = false }

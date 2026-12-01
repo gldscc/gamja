@@ -2,7 +2,7 @@
 //! Zeroized webhook secret wrapper and HMAC-SHA256 signing/verification (`X-Gamja-Signature-256`).
 
 use contracts::events::mask_secret;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::fmt;
 use zeroize::Zeroize;
