@@ -1,0 +1,1029 @@
+use super::{token_cache::MAX_TOKEN_CACHE, *};
+use crate::{
+    error::DynamoErrorCode,
+    test_support::{
+        ConcurrencyProbe, MapCluster, TestTablePort, impl_table_port, make_schema, pk_item,
+        split_dir,
+    },
+};
+use contracts::table::{
+    AbortTransactReq, AttributeValue, CommitTransactReq, ConditionExpr, Item, KeyScalar,
+    PrepareTransactReq, PrepareTransactResp, TableKey, TransactWriteAction,
+};
+use model::{Error as ModelError, Result};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Barrier, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[derive(Clone)]
+enum PrepareFault {
+    ReturnFalse,
+    Conflict(String),
+    Timeout(String),
+    Io(String),
+    InvalidArg(&'static str),
+    PartitionEpochMismatch,
+    Panic(&'static str),
+}
+
+#[derive(Clone)]
+enum PhaseFault {
+    Timeout(String),
+    Io(String),
+    NotFound,
+    Panic(&'static str),
+}
+
+struct Gate {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn arrive_and_wait(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = true;
+        self.cv.notify_all();
+        while !guard.1 {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn wait_arrived(&self) {
+        let mut guard = self.state.lock().unwrap();
+        while !guard.0 {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct Partition2pcState {
+    committed: BTreeMap<String, Item>,
+    prepared: BTreeMap<(TransactId, PartitionId), TransactWriteAction>,
+    row_locks: BTreeMap<String, TransactId>,
+    prepare_calls: usize,
+    commit_calls: usize,
+    abort_calls: usize,
+    prepare_faults: BTreeMap<String, VecDeque<PrepareFault>>,
+    commit_faults: VecDeque<PhaseFault>,
+    abort_faults: VecDeque<PhaseFault>,
+    prepare_barrier: Option<Arc<Barrier>>,
+    prepare_gate: Option<Arc<Gate>>,
+    commit_gate: Option<Arc<Gate>>,
+}
+
+struct Faultable2pcPort {
+    st: Mutex<Partition2pcState>,
+    prep_probe: Option<Arc<ConcurrencyProbe>>,
+    commit_probe: Option<Arc<ConcurrencyProbe>>,
+    abort_probe: Option<Arc<ConcurrencyProbe>>,
+}
+
+impl Faultable2pcPort {
+    fn new(
+        prep_probe: Option<Arc<ConcurrencyProbe>>,
+        commit_probe: Option<Arc<ConcurrencyProbe>>,
+        abort_probe: Option<Arc<ConcurrencyProbe>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            st: Mutex::default(),
+            prep_probe,
+            commit_probe,
+            abort_probe,
+        })
+    }
+
+    fn queue_prepare_fault(&self, pk: &str, fault: PrepareFault) {
+        self.st
+            .lock()
+            .unwrap()
+            .prepare_faults
+            .entry(pk.to_owned())
+            .or_default()
+            .push_back(fault);
+    }
+
+    fn queue_commit_fault(&self, fault: PhaseFault) {
+        self.st.lock().unwrap().commit_faults.push_back(fault);
+    }
+
+    fn queue_abort_fault(&self, fault: PhaseFault) {
+        self.st.lock().unwrap().abort_faults.push_back(fault);
+    }
+
+    fn set_prepare_barrier(&self, barrier: Arc<Barrier>) {
+        self.st.lock().unwrap().prepare_barrier = Some(barrier);
+    }
+
+    fn set_prepare_gate(&self, gate: Option<Arc<Gate>>) {
+        self.st.lock().unwrap().prepare_gate = gate;
+    }
+
+    fn set_commit_gate(&self, gate: Option<Arc<Gate>>) {
+        self.st.lock().unwrap().commit_gate = gate;
+    }
+
+    fn force_expire_prepared_locks(&self) {
+        let mut g = self.st.lock().unwrap();
+        g.prepared.clear();
+        g.row_locks.clear();
+    }
+
+    fn snapshot_counts(&self) -> (usize, usize, usize) {
+        let g = self.st.lock().unwrap();
+        (g.prepare_calls, g.commit_calls, g.abort_calls)
+    }
+}
+
+fn action_pk(action: &TransactWriteAction) -> String {
+    match action {
+        TransactWriteAction::Put { item, .. } => match item.get("pk") {
+            Some(AttributeValue::S(s)) => s.clone(),
+            _ => String::new(),
+        },
+        TransactWriteAction::ConditionCheck { key, .. }
+        | TransactWriteAction::Update { key, .. }
+        | TransactWriteAction::Delete { key, .. } => match &key.pk {
+            KeyScalar::String(s) => s.clone(),
+            _ => String::new(),
+        },
+    }
+}
+
+fn apply_action(committed: &mut BTreeMap<String, Item>, action: &TransactWriteAction) {
+    match action {
+        TransactWriteAction::Put { item, .. } => {
+            if let Some(AttributeValue::S(pk)) = item.get("pk") {
+                committed.insert(pk.clone(), item.clone());
+            }
+        }
+        TransactWriteAction::Delete { key, .. } => {
+            if let KeyScalar::String(pk) = &key.pk {
+                committed.remove(pk);
+            }
+        }
+        TransactWriteAction::ConditionCheck { .. } | TransactWriteAction::Update { .. } => {}
+    }
+}
+
+impl TestTablePort for Faultable2pcPort {
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        if let Some(probe) = &self.prep_probe {
+            probe.enter_and_wait();
+        }
+        let (barrier, gate) = {
+            let g = self.st.lock().unwrap();
+            (g.prepare_barrier.clone(), g.prepare_gate.clone())
+        };
+        if let Some(barrier) = barrier {
+            barrier.wait();
+        }
+
+        let pk = action_pk(&req.action);
+        let injected = {
+            let mut g = self.st.lock().unwrap();
+            g.prepare_calls += 1;
+            g.prepare_faults.get_mut(&pk).and_then(VecDeque::pop_front)
+        };
+        if let Some(fault) = injected {
+            match fault {
+                PrepareFault::ReturnFalse => return Ok(PrepareTransactResp { prepared: false }),
+                PrepareFault::Conflict(msg) => return Err(ModelError::Conflict(msg)),
+                PrepareFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg)),
+                PrepareFault::Io(msg) => return Err(ModelError::Io(std::io::Error::other(msg))),
+                PrepareFault::InvalidArg(msg) => return Err(ModelError::InvalidArgument(msg)),
+                PrepareFault::PartitionEpochMismatch => {
+                    return Err(ModelError::Conflict(
+                        "PartitionEpochMismatch: split range moved".into(),
+                    ));
+                }
+                PrepareFault::Panic(msg) => panic!("{msg}"),
+            }
+        }
+
+        {
+            let mut g = self.st.lock().unwrap();
+            if let Some(&holder) = g.row_locks.get(&pk)
+                && holder != req.tx_id
+            {
+                return Err(ModelError::Conflict(format!(
+                    "row locked by tx_id {holder:?}"
+                )));
+            }
+            g.row_locks.insert(pk, req.tx_id);
+            g.prepared
+                .insert((req.tx_id, req.partition_id), req.action.clone());
+        }
+
+        if let Some(gate) = gate {
+            gate.arrive_and_wait();
+        }
+        Ok(PrepareTransactResp { prepared: true })
+    }
+
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        if let Some(probe) = &self.commit_probe {
+            probe.enter_and_wait();
+        }
+        let gate = self.st.lock().unwrap().commit_gate.clone();
+        if let Some(gate) = gate {
+            gate.arrive_and_wait();
+        }
+
+        let injected = {
+            let mut g = self.st.lock().unwrap();
+            g.commit_calls += 1;
+            g.commit_faults.pop_front()
+        };
+        if let Some(fault) = injected {
+            match fault {
+                PhaseFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg)),
+                PhaseFault::Io(msg) => return Err(ModelError::Io(std::io::Error::other(msg))),
+                PhaseFault::NotFound => return Err(ModelError::NotFound),
+                PhaseFault::Panic(msg) => panic!("{msg}"),
+            }
+        }
+        let mut g = self.st.lock().unwrap();
+        let action = g
+            .prepared
+            .remove(&(req.tx_id, req.partition_id))
+            .ok_or(ModelError::NotFound)?;
+        let pk = action_pk(&action);
+        if g.row_locks.get(&pk) == Some(&req.tx_id) {
+            g.row_locks.remove(&pk);
+        }
+        apply_action(&mut g.committed, &action);
+        Ok(())
+    }
+
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        if let Some(probe) = &self.abort_probe {
+            probe.enter_and_wait();
+        }
+        let injected = {
+            let mut g = self.st.lock().unwrap();
+            g.abort_calls += 1;
+            g.abort_faults.pop_front()
+        };
+        if let Some(fault) = injected {
+            match fault {
+                PhaseFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg)),
+                PhaseFault::Io(msg) => return Err(ModelError::Io(std::io::Error::other(msg))),
+                PhaseFault::NotFound => return Err(ModelError::NotFound),
+                PhaseFault::Panic(msg) => panic!("{msg}"),
+            }
+        }
+        let mut g = self.st.lock().unwrap();
+        if let Some(action) = g.prepared.remove(&(req.tx_id, req.partition_id)) {
+            let pk = action_pk(&action);
+            if g.row_locks.get(&pk) == Some(&req.tx_id) {
+                g.row_locks.remove(&pk);
+            }
+        }
+        Ok(())
+    }
+}
+impl_table_port!(Faultable2pcPort);
+
+fn cluster_3p(
+    prep_probe: Option<Arc<ConcurrencyProbe>>,
+    commit_probe: Option<Arc<ConcurrencyProbe>>,
+    abort_probe: Option<Arc<ConcurrencyProbe>>,
+) -> Arc<MapCluster<Faultable2pcPort>> {
+    let schema = make_schema(77, "tx_tbl", false, 0, 0);
+    let dir = split_dir(schema.id, 1, &["g", "p"]);
+    let ports = [1, 2, 3]
+        .into_iter()
+        .map(|i| {
+            (
+                PartitionId(i),
+                Faultable2pcPort::new(
+                    prep_probe.clone(),
+                    commit_probe.clone(),
+                    abort_probe.clone(),
+                ),
+            )
+        })
+        .collect();
+    MapCluster::with_ports(Some(schema), Some(dir), ports)
+}
+
+fn put_action(pk: &str) -> TransactWriteAction {
+    TransactWriteAction::Put {
+        table_id: TableId(77),
+        item: pk_item(pk, None),
+        condition: None,
+    }
+}
+
+fn put_action_val(pk: &str, val: &str) -> TransactWriteAction {
+    let mut item = pk_item(pk, None);
+    item.insert("v".into(), AttributeValue::S(val.into()));
+    TransactWriteAction::Put {
+        table_id: TableId(77),
+        item,
+        condition: None,
+    }
+}
+
+fn condition_check_action(pk: &str) -> TransactWriteAction {
+    TransactWriteAction::ConditionCheck {
+        table_id: TableId(77),
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: None,
+        },
+        condition: ConditionExpr {
+            expression: "attribute_exists(pk)".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        },
+    }
+}
+
+fn assert_all_partitions_clean(cluster: &MapCluster<Faultable2pcPort>, expect_committed: usize) {
+    let mut total_committed = 0usize;
+    for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
+        let port = cluster.port(pid);
+        let st = port.st.lock().unwrap();
+        assert!(
+            st.prepared.is_empty(),
+            "partition {pid:?} leaked prepared entries: {}",
+            st.prepared.len()
+        );
+        assert!(
+            st.row_locks.is_empty(),
+            "partition {pid:?} leaked row locks: {:?}",
+            st.row_locks
+        );
+        total_committed += st.committed.len();
+    }
+    assert_eq!(total_committed, expect_committed);
+}
+
+#[test]
+fn multi_partition_2pc_parallel_commit_idempotency_abort_and_ordered_reasons() {
+    let (pp, cp) = (
+        Arc::new(ConcurrencyProbe::new(3)),
+        Arc::new(ConcurrencyProbe::new(3)),
+    );
+    let cluster = cluster_3p(Some(pp.clone()), Some(cp.clone()), None);
+    let coord = Arc::new(TransactCoordinator::new(cluster.clone()));
+    let req = TransactWriteReq {
+        client_request_token: Some("parallel-tok".into()),
+        items: ["alpha", "mike", "zeta"]
+            .into_iter()
+            .map(put_action)
+            .collect(),
+    };
+    let first = coord.execute(&req).unwrap();
+    assert_eq!(
+        (pp.peak(), cp.peak(), coord.token_cache.total_capacity()),
+        (3, 3, MAX_TOKEN_CACHE)
+    );
+    assert_all_partitions_clean(&cluster, 3);
+
+    let hits = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let (c, r, h) = (Arc::clone(&coord), &req, &hits);
+            s.spawn(move || {
+                assert_eq!(c.execute(r).unwrap().committed_at_ms, first.committed_at_ms);
+                h.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+    });
+    assert_eq!(hits.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        coord
+            .execute(&TransactWriteReq {
+                client_request_token: Some("parallel-tok".into()),
+                items: vec![put_action("alpha")],
+            })
+            .unwrap_err()
+            .code,
+        DynamoErrorCode::IdempotentParameterMismatchException
+    );
+
+    // Parallel abort + index-ordered cancellation reasons using deterministic barrier.
+    let ap = Arc::new(ConcurrencyProbe::new(2));
+    let cl = cluster_3p(None, None, Some(ap.clone()));
+    let prep_barrier = Arc::new(Barrier::new(3));
+    for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
+        cl.port(pid).set_prepare_barrier(Arc::clone(&prep_barrier));
+    }
+    cl.port(PartitionId(1))
+        .queue_prepare_fault("alpha", PrepareFault::Conflict("condition failed".into()));
+
+    let err = TransactCoordinator::new(cl.clone())
+        .execute(&TransactWriteReq {
+            client_request_token: None,
+            items: ["alpha", "mike", "zeta"]
+                .into_iter()
+                .map(put_action)
+                .collect(),
+        })
+        .unwrap_err();
+    assert_eq!(
+        (err.code, ap.peak()),
+        (DynamoErrorCode::TransactionCanceledException, 2)
+    );
+    assert_eq!(
+        err.cancellation_reasons
+            .iter()
+            .map(|r| r.code.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ConditionalCheckFailed", "None", "None"]
+    );
+    assert_all_partitions_clean(&cl, 0);
+    for pid in [PartitionId(2), PartitionId(3)] {
+        assert_eq!(cl.port(pid).snapshot_counts().2, 1);
+    }
+
+    let cl2 = cluster_3p(None, None, None);
+    cl2.port(PartitionId(1)).queue_prepare_fault(
+        "alpha",
+        PrepareFault::Conflict("row locked by tx_id".into()),
+    );
+    cl2.port(PartitionId(3)).queue_prepare_fault(
+        "zeta",
+        PrepareFault::Conflict("ConditionalCheckFailed".into()),
+    );
+    let err2 = TransactCoordinator::new(cl2.clone())
+        .execute(&TransactWriteReq {
+            client_request_token: None,
+            items: vec![
+                condition_check_action("alpha"),
+                put_action("mike"),
+                put_action("zeta"),
+            ],
+        })
+        .unwrap_err();
+    assert_eq!(
+        err2.cancellation_reasons
+            .iter()
+            .map(|r| r.code.as_str())
+            .collect::<Vec<_>>(),
+        vec!["TransactionConflict", "None", "ConditionalCheckFailed"]
+    );
+    assert_eq!(cl2.port(PartitionId(2)).snapshot_counts().2, 1);
+    assert_all_partitions_clean(&cl2, 0);
+}
+
+#[test]
+fn coordinator_crash_and_transport_failure_between_prepare_and_commit_never_caches_token() {
+    let cases = [
+        (
+            "timeout",
+            PhaseFault::Timeout("commit RPC timed out after prepare".into()),
+            DynamoErrorCode::InternalServerError,
+        ),
+        (
+            "io-reset",
+            PhaseFault::Io("connection reset before commit ack".into()),
+            DynamoErrorCode::InternalServerError,
+        ),
+        (
+            "participant-lost-prepared",
+            PhaseFault::NotFound,
+            DynamoErrorCode::ResourceNotFoundException,
+        ),
+        (
+            "commit-worker-panic",
+            PhaseFault::Panic("simulated coordinator commit worker crash"),
+            DynamoErrorCode::InternalServerError,
+        ),
+    ];
+
+    for (label, fault, expected_code) in cases {
+        let pp = Arc::new(ConcurrencyProbe::new(3));
+        let cluster = cluster_3p(Some(pp.clone()), None, None);
+        cluster.port(PartitionId(2)).queue_commit_fault(fault);
+
+        let coord = TransactCoordinator::new(cluster.clone());
+        let req = TransactWriteReq {
+            client_request_token: Some(format!("tok-crash-{label}")),
+            items: [
+                put_action_val("alpha", "v1"),
+                put_action_val("mike", "v1"),
+                put_action_val("zeta", "v1"),
+            ]
+            .into(),
+        };
+
+        let err = coord.execute(&req).unwrap_err();
+        assert_eq!(err.code, expected_code, "case={label}");
+        assert_eq!(pp.peak(), 3, "all 3 partitions must have prepared: {label}");
+        assert_eq!(
+            cluster
+                .port(PartitionId(2))
+                .st
+                .lock()
+                .unwrap()
+                .committed
+                .len(),
+            0,
+            "failed commit partition must not mark item committed: {label}"
+        );
+        // Partition 2 still holds its uncommitted prepared lock until participant recovery expires it.
+        assert_eq!(
+            cluster
+                .port(PartitionId(2))
+                .st
+                .lock()
+                .unwrap()
+                .row_locks
+                .len(),
+            1,
+            "uncommitted prepared lock remains until abort/expiry: {label}"
+        );
+
+        // Token MUST NOT have been cached on failed commit: a mismatched payload with the same
+        // token must NOT trigger IdempotentParameterMismatchException from a stale cache entry.
+        // Expire partition 2's stranded prepared lock (participant recovery) and retry original req.
+        cluster.port(PartitionId(2)).force_expire_prepared_locks();
+        let recovered = coord.execute(&req).unwrap();
+        assert_all_partitions_clean(&cluster, 3);
+        for (pid, pk) in [
+            (PartitionId(1), "alpha"),
+            (PartitionId(2), "mike"),
+            (PartitionId(3), "zeta"),
+        ] {
+            assert_eq!(
+                cluster.port(pid).st.lock().unwrap().committed[pk].get("v"),
+                Some(&AttributeValue::S("v1".into())),
+                "recovered value mismatch for {label}/{pk}"
+            );
+        }
+
+        // Now token IS cached: replay returns identical committed_at_ms with 0 extra RPCs.
+        let before = [1, 2, 3].map(|i| cluster.port(PartitionId(i)).snapshot_counts());
+        let replayed = coord.execute(&req).unwrap();
+        assert_eq!(replayed.committed_at_ms, recovered.committed_at_ms);
+        let after = [1, 2, 3].map(|i| cluster.port(PartitionId(i)).snapshot_counts());
+        assert_eq!(
+            before, after,
+            "cached replay must not re-invoke RPCs: {label}"
+        );
+    }
+}
+
+#[test]
+fn participant_prepare_failure_matrix_enforces_zero_partial_commit_and_full_rollback() {
+    let cases = [
+        (
+            "prepare-returned-false",
+            PrepareFault::ReturnFalse,
+            DynamoErrorCode::TransactionCanceledException,
+            Some("ConditionalCheckFailed"),
+        ),
+        (
+            "condition-conflict",
+            PrepareFault::Conflict("conditional expression evaluated false".into()),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("ConditionalCheckFailed"),
+        ),
+        (
+            "row-locked-conflict",
+            PrepareFault::Conflict("row already prepared by active tx_id".into()),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("TransactionConflict"),
+        ),
+        (
+            "prepare-timeout",
+            PrepareFault::Timeout("participant prepare RPC timeout".into()),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("TransactionConflict"),
+        ),
+        (
+            "prepare-io-error",
+            PrepareFault::Io("broken pipe during prepare".into()),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("TransactionConflict"),
+        ),
+        (
+            "prepare-validation",
+            PrepareFault::InvalidArg("malformed update expression"),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("ValidationError"),
+        ),
+        (
+            "prepare-worker-panic",
+            PrepareFault::Panic("simulated participant worker panic"),
+            DynamoErrorCode::InternalServerError,
+            None,
+        ),
+    ];
+
+    for (label, fault, expected_code, expected_reason) in cases {
+        let cluster = cluster_3p(None, None, None);
+        let barrier = Arc::new(Barrier::new(3));
+        for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
+            cluster.port(pid).set_prepare_barrier(Arc::clone(&barrier));
+        }
+        cluster
+            .port(PartitionId(2))
+            .queue_prepare_fault("mike", fault);
+
+        let coord = TransactCoordinator::new(cluster.clone());
+        let req = TransactWriteReq {
+            client_request_token: Some(format!("tok-prep-{label}")),
+            items: [
+                put_action_val("alpha", "atomic"),
+                put_action_val("mike", "atomic"),
+                put_action_val("zeta", "atomic"),
+            ]
+            .into(),
+        };
+
+        let err = coord.execute(&req).unwrap_err();
+        assert_eq!(err.code, expected_code, "case={label}");
+        if let Some(reason) = expected_reason {
+            assert_eq!(
+                err.cancellation_reasons
+                    .iter()
+                    .map(|r| r.code.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["None", reason, "None"],
+                "case={label}"
+            );
+        }
+
+        // Zero partial commits, zero commit calls, all prepared peers aborted, zero leaked locks.
+        assert_all_partitions_clean(&cluster, 0);
+        for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
+            let (prep, commit, abort) = cluster.port(pid).snapshot_counts();
+            assert_eq!(prep, 1, "case={label} pid={pid:?}");
+            assert_eq!(
+                commit, 0,
+                "commit must never run on prepare failure: {label}"
+            );
+            if pid == PartitionId(2) {
+                assert_eq!(abort, 0, "failed partition need not be aborted: {label}");
+            } else {
+                assert_eq!(
+                    abort, 1,
+                    "prepared peer must be aborted: {label} pid={pid:?}"
+                );
+            }
+        }
+
+        // Because the token was NOT cached on prepare failure, retrying the exact request now
+        // (with no queued faults) succeeds cleanly across all 3 partitions.
+        let ok = coord.execute(&req).unwrap();
+        assert!(ok.committed_at_ms > 0);
+        assert_all_partitions_clean(&cluster, 3);
+    }
+}
+
+#[test]
+fn abort_transport_failure_still_rolls_back_healthy_participants() {
+    let cluster = cluster_3p(None, None, None);
+    let barrier = Arc::new(Barrier::new(3));
+    for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
+        cluster.port(pid).set_prepare_barrier(Arc::clone(&barrier));
+    }
+    cluster.port(PartitionId(3)).queue_prepare_fault(
+        "zeta",
+        PrepareFault::Timeout("prepare timeout on p3".into()),
+    );
+    cluster
+        .port(PartitionId(1))
+        .queue_abort_fault(PhaseFault::Io("network drop during abort on p1".into()));
+
+    let coord = TransactCoordinator::new(cluster.clone());
+    let err = coord
+        .execute(&TransactWriteReq {
+            client_request_token: Some("tok-abort-fault".into()),
+            items: ["alpha", "mike", "zeta"]
+                .into_iter()
+                .map(put_action)
+                .collect(),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, DynamoErrorCode::TransactionCanceledException);
+
+    // Partition 2 is healthy and MUST still be aborted and have its lock released despite p1 abort I/O failure.
+    {
+        let p2 = cluster.port(PartitionId(2));
+        let st = p2.st.lock().unwrap();
+        assert_eq!((st.commit_calls, st.abort_calls), (0, 1));
+        assert!(st.prepared.is_empty() && st.row_locks.is_empty() && st.committed.is_empty());
+    }
+    // Zero commits across the entire cluster.
+    for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
+        let port = cluster.port(pid);
+        let st = port.st.lock().unwrap();
+        assert_eq!(st.commit_calls, 0);
+        assert!(st.committed.is_empty());
+    }
+}
+
+#[test]
+fn partition_moved_aborts_prepared_releases_locks_refreshes_and_retries() {
+    // 1. Single retry succeeds after directory refresh.
+    let cluster = cluster_3p(None, None, None);
+    let p4 = Faultable2pcPort::new(None, None, None);
+    cluster
+        .ports
+        .lock()
+        .unwrap()
+        .insert(PartitionId(4), p4.clone());
+    // Refreshed epoch 2 directory splits at ["g", "k", "p"] so "mike" routes to Partition 3 and "zeta" to Partition 4.
+    *cluster.refreshed_dir.lock().unwrap() =
+        Some(Arc::new(split_dir(TableId(77), 2, &["g", "k", "p"])));
+
+    cluster
+        .port(PartitionId(2))
+        .queue_prepare_fault("mike", PrepareFault::PartitionEpochMismatch);
+
+    let coord = TransactCoordinator::new(cluster.clone());
+    let req = TransactWriteReq {
+        client_request_token: Some("tok-split-retry".into()),
+        items: [
+            put_action_val("alpha", "after-split"),
+            put_action_val("mike", "after-split"),
+            put_action_val("zeta", "after-split"),
+        ]
+        .into(),
+    };
+    coord.execute(&req).unwrap();
+
+    // Directory must have advanced to epoch 2.
+    assert_eq!(cluster.directory(TableId(77)).unwrap().epoch, 2);
+    // Partition 1 & 3 prepared on attempt 1, were aborted on PartitionMoved, releasing all locks!
+    assert_eq!(cluster.port(PartitionId(1)).snapshot_counts().2, 1);
+    assert_eq!(cluster.port(PartitionId(3)).snapshot_counts().2, 1);
+    // All 4 partitions have zero leaked prepared entries or row locks; 3 total items committed.
+    let mut committed_keys = Vec::new();
+    for pid in [
+        PartitionId(1),
+        PartitionId(2),
+        PartitionId(3),
+        PartitionId(4),
+    ] {
+        let port = cluster.port(pid);
+        let st = port.st.lock().unwrap();
+        assert!(st.prepared.is_empty() && st.row_locks.is_empty());
+        committed_keys.extend(st.committed.keys().cloned());
+    }
+    committed_keys.sort();
+    assert_eq!(committed_keys, vec!["alpha", "mike", "zeta"]);
+
+    // 2. Persistent PartitionMoved across both attempts fails closed with zero commits and zero leaked locks.
+    let cl_double = cluster_3p(None, None, None);
+    cl_double
+        .port(PartitionId(2))
+        .queue_prepare_fault("mike", PrepareFault::PartitionEpochMismatch);
+    cl_double
+        .port(PartitionId(2))
+        .queue_prepare_fault("mike", PrepareFault::PartitionEpochMismatch);
+    let err = TransactCoordinator::new(cl_double.clone())
+        .execute(&req)
+        .unwrap_err();
+    assert_eq!(err.code, DynamoErrorCode::TransactionCanceledException);
+    assert_eq!(err.cancellation_reasons[0].code, "TransactionConflict");
+    assert_all_partitions_clean(&cl_double, 0);
+    // Both attempt 1 and attempt 2 aborted prepared peers (p1 and p3).
+    assert_eq!(cl_double.port(PartitionId(1)).snapshot_counts().2, 2);
+    assert_eq!(cl_double.port(PartitionId(3)).snapshot_counts().2, 2);
+}
+
+#[test]
+fn idempotency_key_replay_under_duplicate_and_out_of_order_retries() {
+    let cluster = cluster_3p(None, None, None);
+    let coord = Arc::new(TransactCoordinator::new(cluster.clone()));
+
+    let req_t1 = TransactWriteReq {
+        client_request_token: Some("idem-t1".into()),
+        items: [
+            put_action_val("alpha", "t1"),
+            put_action_val("mike", "t1"),
+            put_action_val("zeta", "t1"),
+        ]
+        .into(),
+    };
+    let req_t2 = TransactWriteReq {
+        client_request_token: Some("idem-t2".into()),
+        items: [
+            put_action_val("beta", "t2"),
+            put_action_val("november", "t2"),
+        ]
+        .into(),
+    };
+    let req_t3 = TransactWriteReq {
+        client_request_token: Some("idem-t3".into()),
+        items: [
+            put_action_val("charlie", "t3"),
+            put_action_val("oscar", "t3"),
+        ]
+        .into(),
+    };
+
+    // T1 commits first.
+    let r1 = coord.execute(&req_t1).unwrap();
+    // T3 fails on attempt 1 (transient prepare timeout), so T3 is NOT cached.
+    cluster
+        .port(PartitionId(2))
+        .queue_prepare_fault("oscar", PrepareFault::Timeout("transient timeout".into()));
+    assert_eq!(
+        coord.execute(&req_t3).unwrap_err().code,
+        DynamoErrorCode::TransactionCanceledException
+    );
+    // T2 commits out-of-order while T3 is still retrying.
+    let r2 = coord.execute(&req_t2).unwrap();
+    // Out-of-order replay of T1 returns original r1 without re-executing prepare/commit.
+    let counts_before = [1, 2, 3].map(|i| cluster.port(PartitionId(i)).snapshot_counts());
+    assert_eq!(
+        coord.execute(&req_t1).unwrap().committed_at_ms,
+        r1.committed_at_ms
+    );
+    assert_eq!(
+        coord.execute(&req_t2).unwrap().committed_at_ms,
+        r2.committed_at_ms
+    );
+    // Reordered items with same token T1 MUST reject as IdempotentParameterMismatchException!
+    let reordered_t1 = TransactWriteReq {
+        client_request_token: Some("idem-t1".into()),
+        items: [
+            put_action_val("zeta", "t1"),
+            put_action_val("mike", "t1"),
+            put_action_val("alpha", "t1"),
+        ]
+        .into(),
+    };
+    assert_eq!(
+        coord.execute(&reordered_t1).unwrap_err().code,
+        DynamoErrorCode::IdempotentParameterMismatchException
+    );
+    // Different value with token T2 MUST reject as IdempotentParameterMismatchException!
+    let mutated_t2 = TransactWriteReq {
+        client_request_token: Some("idem-t2".into()),
+        items: [
+            put_action_val("beta", "t2-tampered"),
+            put_action_val("november", "t2"),
+        ]
+        .into(),
+    };
+    assert_eq!(
+        coord.execute(&mutated_t2).unwrap_err().code,
+        DynamoErrorCode::IdempotentParameterMismatchException
+    );
+    let counts_after = [1, 2, 3].map(|i| cluster.port(PartitionId(i)).snapshot_counts());
+    assert_eq!(
+        counts_before, counts_after,
+        "idempotent replays and mismatches must execute zero participant RPCs"
+    );
+
+    // Now T3 retries cleanly and commits.
+    let r3 = coord.execute(&req_t3).unwrap();
+    // Concurrent out-of-order replays of T1, T2, T3 across threads all match deterministically.
+    std::thread::scope(|s| {
+        for (req, expected_ts) in [
+            (&req_t3, r3.committed_at_ms),
+            (&req_t1, r1.committed_at_ms),
+            (&req_t2, r2.committed_at_ms),
+            (&req_t3, r3.committed_at_ms),
+        ] {
+            let coord = Arc::clone(&coord);
+            s.spawn(move || {
+                assert_eq!(coord.execute(req).unwrap().committed_at_ms, expected_ts);
+            });
+        }
+    });
+    assert_all_partitions_clean(&cluster, 7);
+}
+
+#[test]
+fn lock_and_fence_release_guarantees_after_abort_and_concurrent_conflict() {
+    let cluster = cluster_3p(None, None, None);
+    let coord = Arc::new(TransactCoordinator::new(cluster.clone()));
+
+    // Pause Tx A deterministically after Partition 1 acquires the row lock on "alpha" (and before commit).
+    let tx_a_gate = Gate::new();
+    cluster
+        .port(PartitionId(1))
+        .set_prepare_gate(Some(Arc::clone(&tx_a_gate)));
+    // Tx A will fail prepare on Partition 3 so it must abort Partition 1 and release "alpha"'s lock.
+    cluster
+        .port(PartitionId(3))
+        .queue_prepare_fault("zeta", PrepareFault::Conflict("condition failed".into()));
+
+    let tx_a_req = TransactWriteReq {
+        client_request_token: Some("tx-a".into()),
+        items: [
+            put_action_val("alpha", "from-a"),
+            put_action_val("mike", "from-a"),
+            put_action_val("zeta", "from-a"),
+        ]
+        .into(),
+    };
+    let tx_b_req = TransactWriteReq {
+        client_request_token: Some("tx-b".into()),
+        items: [
+            put_action_val("alpha", "from-b"),
+            put_action_val("november", "from-b"),
+            put_action_val("yankee", "from-b"),
+        ]
+        .into(),
+    };
+
+    std::thread::scope(|s| {
+        let coord_a = Arc::clone(&coord);
+        let handle_a = s.spawn(move || coord_a.execute(&tx_a_req));
+
+        // Wait until Tx A deterministically holds the lock on "alpha" in Partition 1.
+        tx_a_gate.wait_arrived();
+        // Clear gate so Tx B does not block on it.
+        cluster.port(PartitionId(1)).set_prepare_gate(None);
+
+        // Concurrent Tx B collides with Tx A's active row lock on "alpha" -> TransactionConflict!
+        let err_b = coord.execute(&tx_b_req).unwrap_err();
+        assert_eq!(err_b.code, DynamoErrorCode::TransactionCanceledException);
+        assert_eq!(err_b.cancellation_reasons[0].code, "TransactionConflict");
+        // Tx B's prepared locks on "november" (p2) and "yankee" (p3) MUST already be released!
+        assert!(
+            !cluster
+                .port(PartitionId(2))
+                .st
+                .lock()
+                .unwrap()
+                .row_locks
+                .contains_key("november")
+        );
+        assert!(
+            !cluster
+                .port(PartitionId(3))
+                .st
+                .lock()
+                .unwrap()
+                .row_locks
+                .contains_key("yankee")
+        );
+
+        // Release Tx A; Tx A fails on Partition 3 and aborts Partition 1 & 2, releasing "alpha" & "mike".
+        tx_a_gate.release();
+        let err_a = handle_a.join().unwrap().unwrap_err();
+        assert_eq!(err_a.code, DynamoErrorCode::TransactionCanceledException);
+    });
+
+    // Zero locks remain anywhere, zero partial commits.
+    assert_all_partitions_clean(&cluster, 0);
+
+    // Immediately retrying Tx B on the exact same keys MUST now succeed with zero stale lock fences!
+    coord.execute(&tx_b_req).unwrap();
+    assert_all_partitions_clean(&cluster, 3);
+    assert_eq!(
+        cluster.port(PartitionId(1)).st.lock().unwrap().committed["alpha"].get("v"),
+        Some(&AttributeValue::S("from-b".into()))
+    );
+
+    // Also verify lock release after a commit-phase gate & clean completion allows immediate follow-up write.
+    let commit_gate = Gate::new();
+    cluster
+        .port(PartitionId(2))
+        .set_commit_gate(Some(Arc::clone(&commit_gate)));
+    let tx_c_req = TransactWriteReq {
+        client_request_token: Some("tx-c".into()),
+        items: [
+            put_action_val("alpha", "from-c"),
+            put_action_val("november", "from-c"),
+        ]
+        .into(),
+    };
+    std::thread::scope(|s| {
+        let coord_c = Arc::clone(&coord);
+        let handle_c = s.spawn(move || coord_c.execute(&tx_c_req));
+        commit_gate.wait_arrived();
+        cluster.port(PartitionId(2)).set_commit_gate(None);
+        commit_gate.release();
+        handle_c.join().unwrap().unwrap();
+    });
+    assert_all_partitions_clean(&cluster, 3);
+    assert_eq!(
+        cluster.port(PartitionId(1)).st.lock().unwrap().committed["alpha"].get("v"),
+        Some(&AttributeValue::S("from-c".into()))
+    );
+    assert_eq!(
+        cluster.port(PartitionId(2)).st.lock().unwrap().committed["november"].get("v"),
+        Some(&AttributeValue::S("from-c".into()))
+    );
+}

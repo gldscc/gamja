@@ -8,6 +8,7 @@ mod integration {
     mod catalog_ops;
     mod common;
     mod failover;
+    mod fault_skew;
     mod ops_audit;
     mod pki_quorum;
     mod scale_10k;
