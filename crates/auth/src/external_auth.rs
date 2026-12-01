@@ -226,114 +226,39 @@ pub(crate) fn matches_admin_claim(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, rbac};
-    use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
-    use model::{ChunkId, MutexExt};
-    use std::{
-        collections::BTreeMap,
-        sync::{
-            Mutex,
-            atomic::{AtomicBool, Ordering},
-        },
+    use crate::{
+        rbac,
+        test_support::{MemState, loopback_cfg},
     };
-
-    #[derive(Default)]
-    struct MemoryStore(Mutex<BTreeMap<String, Vec<u8>>>);
-
-    impl StateStore for MemoryStore {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            Ok(self.0.lock_or_recover().get(key).cloned().map(Into::into))
-        }
-
-        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-            self.0.lock_or_recover().insert(key.into(), value.into());
-            Ok(())
-        }
-
-        fn remove(&self, key: &str) -> Result<()> {
-            self.0.lock_or_recover().remove(key);
-            Ok(())
-        }
-
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            let data = self.0.lock_or_recover();
-            let mut keys: Vec<_> = data
-                .keys()
-                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-                .take(limit + 1)
-                .cloned()
-                .collect();
-            let next_cursor = if keys.len() > limit {
-                keys.pop();
-                keys.last().cloned()
-            } else {
-                None
-            };
-            Ok(StatePage { keys, next_cursor })
-        }
-
-        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-            let mut data = self.0.lock_or_recover();
-            for change in changes {
-                let current = data.get(&change.key);
-                let ok = match change.condition {
-                    StateCondition::Any => true,
-                    StateCondition::Missing => current.is_none(),
-                    StateCondition::Revision(rev) => {
-                        current.is_some_and(|val| ChunkId::from_bytes(val) == rev)
-                    }
-                };
-                if !ok {
-                    return Err(Error::Conflict("CAS".into()));
-                }
-            }
-            for change in changes {
-                match &change.value {
-                    Some(v) => {
-                        data.insert(change.key.clone(), v.clone());
-                    }
-                    None => {
-                        data.remove(&change.key);
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
     async fn waitfree_external_auth_and_rbac_concurrent_swap_consistency() -> Result<()> {
-        let mut cfg = Config::new("http://127.0.0.1:39001")?;
-        cfg.allow_insecure_loopback = true;
-        let authority = Authority::new(Arc::new(MemoryStore::default()), cfg).await?;
+        let authority = Authority::new(Arc::new(MemState::default()), loopback_cfg()).await?;
         assert!(!authority.has_rbac());
 
         let stop = Arc::new(AtomicBool::new(false));
-        let auth_ref = authority.clone();
-        let stop_ref = stop.clone();
-
+        let (auth_ref, stop_ref) = (authority.clone(), stop.clone());
         let readers = std::thread::spawn(move || {
-            std::thread::scope(|scope| {
+            std::thread::scope(|s| {
                 for _ in 0..4 {
-                    scope.spawn(|| {
-                        let mut seen_ext = 0usize;
-                        let mut seen_rbac = 0usize;
+                    s.spawn(|| {
+                        let mut seen = 0usize;
                         while !stop_ref.load(Ordering::Acquire) {
                             auth_ref.with_external_auth(|ext| {
-                                if let Some((claim, val)) = &ext.admin_claim {
-                                    assert_eq!(claim, "role");
-                                    assert!(val.starts_with("gen-"));
-                                    seen_ext += 1;
+                                if let Some((c, v)) = &ext.admin_claim {
+                                    assert!(c == "role" && v.starts_with("gen-"));
+                                    seen += 1;
                                 }
                             });
-                            auth_ref.with_rbac(|rbac| {
-                                if let Some(policy) = rbac {
-                                    assert!(!policy.revision().is_empty());
-                                    seen_rbac += 1;
+                            auth_ref.with_rbac(|r| {
+                                if let Some(p) = r {
+                                    assert!(!p.revision().is_empty());
+                                    seen += 1;
                                 }
                             });
                         }
-                        assert!(seen_ext > 0 || seen_rbac > 0);
+                        assert!(seen > 0);
                     });
                 }
             });
@@ -356,10 +281,9 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         let _ = readers.join();
-
         assert_eq!(
-            authority.with_external_auth(|ext| ext.admin_claim.clone()),
-            Some(("role".to_owned(), "gen-15".to_owned()))
+            authority.with_external_auth(|e| e.admin_claim.clone()),
+            Some(("role".into(), "gen-15".into()))
         );
         assert!(authority.has_rbac());
         Ok(())

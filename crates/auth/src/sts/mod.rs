@@ -791,136 +791,53 @@ impl Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, Mapping, OidcConfig, session::Principal};
-    use contracts::{
-        StateCondition, StateMutation, StatePage, StateStore, StateValue,
-        security_shield::QuarantinedPrincipal,
+    use crate::{
+        Config, Mapping, OidcConfig,
+        session::Principal,
+        test_support::{MemState, make_mapping},
     };
-    use model::{ChunkId, MutexExt};
-    use std::{collections::BTreeMap, sync::Mutex};
+    use contracts::{StateStore, security_shield::QuarantinedPrincipal};
 
-    #[derive(Default)]
-    struct CountingStore {
-        data: Mutex<BTreeMap<String, Vec<u8>>>,
-        read_inline_calls: AtomicU64,
-    }
+    const ISS: &str = "https://idp.example.test";
+    const ROLE: &str = "arn:aws:iam::123456789012:role/data-writer";
 
-    impl StateStore for CountingStore {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            Ok(self
-                .data
-                .lock_or_recover()
-                .get(key)
-                .cloned()
-                .map(Into::into))
-        }
-
-        fn read_inline(&self, visit: &mut contracts::state::RecordVisit<'_>) -> Result<()> {
-            self.read_inline_calls.fetch_add(1, Ordering::AcqRel);
-            visit(&|k| self.load(k))
-        }
-
-        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-            self.data
-                .lock_or_recover()
-                .insert(key.to_owned(), bytes.to_vec());
-            Ok(())
-        }
-
-        fn remove(&self, key: &str) -> Result<()> {
-            self.data.lock_or_recover().remove(key);
-            Ok(())
-        }
-
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            let data = self.data.lock_or_recover();
-            let mut keys: Vec<_> = data
-                .keys()
-                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-                .take(limit + 1)
-                .cloned()
-                .collect();
-            let next_cursor = if keys.len() > limit {
-                keys.pop();
-                keys.last().cloned()
-            } else {
-                None
-            };
-            Ok(StatePage { keys, next_cursor })
-        }
-
-        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-            let mut data = self.data.lock_or_recover();
-            for change in changes {
-                let current = data.get(&change.key);
-                let ok = match change.condition {
-                    StateCondition::Any => true,
-                    StateCondition::Missing => current.is_none(),
-                    StateCondition::Revision(rev) => {
-                        current.is_some_and(|val| ChunkId::from_bytes(val) == rev)
-                    }
-                };
-                if !ok {
-                    return Err(Error::Conflict("CAS".into()));
-                }
-            }
-            for change in changes {
-                match &change.value {
-                    Some(v) => {
-                        data.insert(change.key.clone(), v.clone());
-                    }
-                    None => {
-                        data.remove(&change.key);
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-
-    const TEST_ISSUER: &str = "https://idp.example.test";
-    const TEST_ROLE: &str = "arn:aws:iam::123456789012:role/data-writer";
-
-    fn test_mapping(allow_write: bool, enabled: bool) -> Mapping {
-        let policy_json = if allow_write {
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::finance/*"}]}"#
+    fn role_mapping(allow_write: bool) -> Mapping {
+        let act = if allow_write {
+            r#"["s3:GetObject","s3:PutObject"]"#
         } else {
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance/*"}]}"#
+            r#""s3:GetObject""#
         };
-        Mapping {
-            role_arn: TEST_ROLE.to_owned(),
-            issuer: TEST_ISSUER.to_owned(),
-            subjects_any: vec!["alice".to_owned()],
-            groups_any: Vec::new(),
-            roles_any: Vec::new(),
-            allow_any_authenticated: false,
-            console_admin: false,
-            enabled,
-            policy_json: policy_json.to_owned(),
-            trusted_principals: Vec::new(),
-            external_id: None,
-        }
+        let mut m = make_mapping(
+            ROLE,
+            &format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":{act},"Resource":"arn:aws:s3:::finance/*"}}]}}"#
+            ),
+        );
+        m.issuer = ISS.into();
+        m.subjects_any = vec!["alice".into()];
+        m.allow_any_authenticated = false;
+        m
     }
 
-    async fn test_authority(store: Arc<CountingStore>) -> Arc<Authority> {
-        let mut config = Config::new("https://auth.example.test").unwrap();
-        config.oidc = Some(OidcConfig::new(TEST_ISSUER, "console"));
-        config.bootstrap_admin_password =
-            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".to_owned()));
-        config.initial_mappings = vec![test_mapping(true, true)];
-        Authority::new(store, config).await.unwrap()
+    async fn test_auth(store: Arc<MemState>) -> Arc<Authority> {
+        let mut cfg = Config::new("https://auth.example.test").unwrap();
+        cfg.oidc = Some(OidcConfig::new(ISS, "console"));
+        cfg.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+        cfg.initial_mappings = vec![role_mapping(true)];
+        Authority::new(store, cfg).await.unwrap()
     }
 
-    fn seed_issued(store: &CountingStore, idx: u8, subject: &str, expires: u64) -> String {
-        let access = format!("GJAS{:032X}", idx);
+    fn seed_issued(store: &MemState, idx: u8, sub: &str, expires: u64) -> String {
+        let access = format!("GJAS{idx:032X}");
         let issued = Issued {
             identity: Identity {
-                issuer: TEST_ISSUER.to_owned(),
-                subject: subject.to_owned(),
-                ..Identity::default()
+                issuer: ISS.into(),
+                subject: sub.into(),
+                ..Default::default()
             },
-            role_arn: TEST_ROLE.to_owned(),
-            session_name: "sess-1".to_owned(),
+            role_arn: ROLE.into(),
+            session_name: "sess-1".into(),
             expires,
             revoked: false,
             session_policy_json: None,
@@ -928,75 +845,26 @@ mod tests {
             assumed_via_sts: false,
             caller_principals: Vec::new(),
         };
-        let encoded = records::encode(&issued).unwrap();
-        store.save(&key(&access).unwrap(), &encoded).unwrap();
+        store
+            .save(&key(&access).unwrap(), &records::encode(&issued).unwrap())
+            .unwrap();
         access
     }
 
     #[tokio::test]
-    async fn signing_session_cache_hits_and_ttl_expiry() -> Result<()> {
-        let store = Arc::new(CountingStore::default());
-        let auth = test_authority(Arc::clone(&store)).await;
-        let access = seed_issued(&store, 1, "alice", crate::now()? + 600);
+    async fn signing_session_cache_hits_invalidation_quarantine_and_expiry() -> Result<()> {
+        let store = Arc::new(MemState::default());
+        let auth = test_auth(Arc::clone(&store)).await;
+        let admin = auth.create_session(Principal::LocalAdmin).await?;
+        let ak = seed_issued(&store, 1, "alice", crate::now()? + 600);
 
-        let s1 = auth.signing_session(&access).await?.unwrap();
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
-        assert!(s1.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
-
-        // Second lookup hits the in-memory cache with zero StateStore read_inline RPCs.
-        let s2 = auth.signing_session(&access).await?.unwrap();
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
-        assert_eq!(s2.credential.secret_key, s1.credential.secret_key);
+        let s1 = auth.signing_session(&ak).await?.unwrap();
+        let s2 = auth.signing_session(&ak).await?.unwrap();
+        assert_eq!(store.inline_calls(), 1);
+        assert_eq!(s1.credential.secret_key, s2.credential.secret_key);
         assert!(s2.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
 
-        // Shorten TTL and wait for expiry -> next lookup re-reads from StateStore.
-        auth.sts_cache.set_ttl(Duration::from_millis(20));
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        let _s3 = auth.signing_session(&access).await?.unwrap();
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn signing_session_cache_invalidates_on_revoke_and_mapping_update() -> Result<()> {
-        let store = Arc::new(CountingStore::default());
-        let auth = test_authority(Arc::clone(&store)).await;
-        let admin = auth.create_session(Principal::LocalAdmin).await?;
-        let access = seed_issued(&store, 2, "alice", crate::now()? + 600);
-
-        // Populate cache.
-        let s1 = auth.signing_session(&access).await?.unwrap();
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
-        assert!(s1.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
-
-        // Updating mapping immediately invalidates cached policy even within 5s TTL.
-        auth.upsert_mapping(&admin.cookie, &admin.csrf_token, test_mapping(false, true))
-            .await?;
-        let s2 = auth.signing_session(&access).await?.unwrap();
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 2);
-        assert!(s2.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
-        assert!(!s2.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
-
-        // Revoking immediately invalidates cached credential even within 5s TTL.
-        auth.revoke(&admin.cookie, &admin.csrf_token, &access)
-            .await?;
-        assert!(auth.signing_session(&access).await?.is_none());
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 3);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn signing_session_cache_hit_enforces_live_quarantine_and_expiry() -> Result<()> {
-        let store = Arc::new(CountingStore::default());
-        let auth = test_authority(Arc::clone(&store)).await;
-        let access = seed_issued(&store, 3, "alice", crate::now()? + 600);
-
-        // Warm cache (1 read_inline).
-        let s1 = auth.signing_session(&access).await?.unwrap();
-        assert!(s1.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
-
-        // Quarantine subject while credential is still cached -> cache hit MUST enforce live quarantine.
+        // Live quarantine & block_reads enforced on cache hit without extra StateStore reads.
         auth.quarantine_principal(QuarantinedPrincipal {
             principal_id: "alice".into(),
             reason: "ransomware".into(),
@@ -1005,65 +873,60 @@ mod tests {
             quarantined_at_ms: 1_000,
             quarantined_by: "test".into(),
         })?;
-        let cached_quarantined = auth.signing_session(&access).await?.unwrap();
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
-        assert!(cached_quarantined.is_quarantined());
-        assert!(cached_quarantined.check_quarantine("s3:PutObject").is_err());
-        assert!(!cached_quarantined.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
-        assert!(cached_quarantined.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
-
-        // Toggling block_reads immediately rejects reads on subsequent cache hits too.
+        let q = auth.signing_session(&ak).await?.unwrap();
+        assert!(
+            store.inline_calls() == 1
+                && q.is_quarantined()
+                && q.check_quarantine("s3:PutObject").is_err()
+        );
+        assert!(!q.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+        assert!(q.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
         auth.set_quarantine_block_reads(true);
-        let cached_read_blocked = auth.signing_session(&access).await?.unwrap();
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
-        assert!(!cached_read_blocked.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
-
-        // Unquarantining restores access on subsequent cache hits.
+        assert!(
+            !auth
+                .signing_session(&ak)
+                .await?
+                .unwrap()
+                .allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?
+        );
         assert!(auth.unquarantine_principal("alice").is_some());
-        let cached_restored = auth.signing_session(&access).await?.unwrap();
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 1);
-        assert!(!cached_restored.is_quarantined());
-        assert!(cached_restored.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+        assert!(
+            auth.signing_session(&ak)
+                .await?
+                .unwrap()
+                .allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?
+        );
 
-        // Live credential expires_at MUST reject on cache hit even inside 5s cache TTL.
-        let short_access = seed_issued(&store, 4, "alice", crate::now()? + 1);
-        assert!(auth.signing_session(&short_access).await?.is_some());
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 2);
+        // Mapping update & revoke immediately invalidate cache; TTL expiry triggers refresh.
+        auth.upsert_mapping(&admin.cookie, &admin.csrf_token, role_mapping(false))
+            .await?;
+        let s3 = auth.signing_session(&ak).await?.unwrap();
+        assert!(
+            store.inline_calls() == 2
+                && s3.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?
+                && !s3.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?
+        );
+
+        auth.sts_cache.set_ttl(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(auth.signing_session(&ak).await?.is_some() && store.inline_calls() == 3);
+        auth.sts_cache.set_ttl(Duration::from_secs(5));
+
+        auth.revoke(&admin.cookie, &admin.csrf_token, &ak).await?;
+        assert!(auth.signing_session(&ak).await?.is_none() && store.inline_calls() == 4);
+
+        // Credential expiry rejects on cache hit even inside cache TTL.
+        let short = seed_issued(&store, 4, "alice", crate::now()? + 1);
+        assert!(auth.signing_session(&short).await?.is_some() && store.inline_calls() == 5);
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert!(auth.signing_session(&short_access).await?.is_none());
-        assert_eq!(store.read_inline_calls.load(Ordering::Acquire), 2);
+        assert!(auth.signing_session(&short).await?.is_none() && store.inline_calls() == 5);
 
-        // Bounded capacity check: cache never grows past configured bound.
         for i in 10..90u8 {
-            let ak = seed_issued(&store, i, "alice", crate::now()? + 600);
-            assert!(auth.signing_session(&ak).await?.is_some());
+            let a = seed_issued(&store, i, "alice", crate::now()? + 600);
+            assert!(auth.signing_session(&a).await?.is_some());
         }
         assert!(auth.sts_cache.len() <= MAX_STS_SESSION_CACHE_CAPACITY);
         Ok(())
-    }
-
-    fn dummy_cached_session(access: &str, role_arn: &str) -> Arc<CachedSigningSession> {
-        let policy = Arc::new(
-            Policy::parse(
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
-            )
-            .unwrap(),
-        );
-        Arc::new(CachedSigningSession {
-            secret_key: format!("secret-{access}"),
-            session_token: Some(format!("tok-{access}")),
-            expires_at: None,
-            principal: format!("p:{access}"),
-            policy,
-            session_policy: None,
-            identity: None,
-            chain_depth: 0,
-            role_arn: role_arn.to_owned(),
-            account_id: DEFAULT_ACCOUNT_ID.to_owned(),
-            user_id: access.to_owned(),
-            session_name: None,
-            cached_at: Instant::now(),
-        })
     }
 
     #[test]
@@ -1072,92 +935,82 @@ mod tests {
             std::mem::align_of::<CachePadded<RwLock<StsCacheShard>>>(),
             model::CACHE_LINE_ALIGN
         );
+        let min = StsSessionCache::new(1);
+        assert_eq!(min.capacity(), MIN_STS_SESSION_CACHE_CAPACITY);
         assert!(
-            std::mem::size_of::<CachePadded<RwLock<StsCacheShard>>>() >= model::CACHE_LINE_ALIGN
-        );
-
-        let min_cache = StsSessionCache::new(1);
-        assert_eq!(min_cache.capacity(), MIN_STS_SESSION_CACHE_CAPACITY);
-        assert!(
-            min_cache
-                .shards
+            min.shards
                 .iter()
                 .all(|s| s.read_or_recover().capacity >= MIN_STS_SHARD_CAPACITY)
         );
 
-        let cache = Arc::new(StsSessionCache::new(100));
-        assert_eq!(cache.capacity(), 100);
+        let pol = Arc::new(Policy::parse(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#).unwrap());
+        let mk = |ak: &str, role: &str| {
+            Arc::new(CachedSigningSession {
+                secret_key: format!("s-{ak}"),
+                session_token: Some(format!("t-{ak}")),
+                expires_at: None,
+                principal: format!("p:{ak}"),
+                policy: Arc::clone(&pol),
+                session_policy: None,
+                identity: None,
+                chain_depth: 0,
+                role_arn: role.into(),
+                account_id: DEFAULT_ACCOUNT_ID.into(),
+                user_id: ak.into(),
+                session_name: None,
+                cached_at: Instant::now(),
+            })
+        };
 
-        let role_a = "arn:aws:iam::123456789012:role/a";
-        let role_b = "arn:aws:iam::123456789012:role/b";
-        let mut keys_a = Vec::new();
-        let mut keys_b = Vec::new();
-        let mut shard_hits = [false; STS_SESSION_CACHE_SHARDS];
+        let cache = Arc::new(StsSessionCache::new(100));
+        let (role_a, role_b) = (
+            "arn:aws:iam::123456789012:role/a",
+            "arn:aws:iam::123456789012:role/b",
+        );
+        let (mut ka, mut kb, mut hits) =
+            (Vec::new(), Vec::new(), [false; STS_SESSION_CACHE_SHARDS]);
         for i in 0..32u8 {
             let ak = format!("GJAS{i:032X}");
-            shard_hits[sts_shard_index(&ak)] = true;
+            hits[sts_shard_index(&ak)] = true;
             let role = if i % 2 == 0 { role_a } else { role_b };
-            let epoch = cache.epoch();
-            cache.insert_if_epoch(&ak, dummy_cached_session(&ak, role), epoch);
+            cache.insert_if_epoch(&ak, mk(&ak, role), cache.epoch());
             if i % 2 == 0 {
-                keys_a.push(ak);
+                ka.push(ak);
             } else {
-                keys_b.push(ak);
+                kb.push(ak);
             }
         }
-        assert!(shard_hits.iter().filter(|&&hit| hit).count() >= 8);
-        assert_eq!(cache.len(), 32);
+        assert!(hits.iter().filter(|&&h| h).count() >= 8 && cache.len() == 32);
 
-        // Concurrent multi-thread hits across all 16 shards.
-        std::thread::scope(|scope| {
+        std::thread::scope(|s| {
             for t in 0..4 {
-                let cache_ref = &cache;
-                let ka = &keys_a;
-                let kb = &keys_b;
-                scope.spawn(move || {
+                let (c, a, b) = (&cache, &ka, &kb);
+                s.spawn(move || {
                     for iter in 0..64 {
                         let ak = if (t + iter) % 2 == 0 {
-                            &ka[iter % ka.len()]
+                            &a[iter % a.len()]
                         } else {
-                            &kb[iter % kb.len()]
+                            &b[iter % b.len()]
                         };
-                        let hit = cache_ref.get(ak).expect("cached STS session");
-                        assert_eq!(hit.user_id, *ak);
+                        assert_eq!(c.get(ak).unwrap().user_id, *ak);
                     }
                 });
             }
         });
 
-        // Epoch rollback guard: stale epoch insert after invalidate_access is ignored.
-        let stale_epoch = cache.epoch();
-        let target_ak = &keys_a[0];
-        cache.invalidate_access(target_ak);
-        assert!(cache.get(target_ak).is_none());
-        cache.insert_if_epoch(
-            target_ak,
-            dummy_cached_session(target_ak, role_a),
-            stale_epoch,
-        );
-        assert!(cache.get(target_ak).is_none());
-        assert_eq!(cache.len(), 31);
+        let stale = cache.epoch();
+        cache.invalidate_access(&ka[0]);
+        cache.insert_if_epoch(&ka[0], mk(&ka[0], role_a), stale);
+        assert!(cache.get(&ka[0]).is_none() && cache.len() == 31);
 
-        // Single-key invalidate_access leaves other entries untouched; invalidate_role clears only role_a.
-        let survivor_b = &keys_b[0];
-        assert!(cache.get(survivor_b).is_some());
         cache.invalidate_role(role_a);
-        for ak in &keys_a {
-            assert!(cache.get(ak).is_none());
-        }
-        for ak in &keys_b {
-            assert!(cache.get(ak).is_some());
-        }
-        assert_eq!(cache.len(), keys_b.len());
+        assert!(
+            ka.iter().all(|k| cache.get(k).is_none()) && kb.iter().all(|k| cache.get(k).is_some())
+        );
 
-        // Eviction respects per-shard and total capacity bounds.
         for i in 0..250u16 {
             let ak = format!("GJSA{i:032X}");
-            let epoch = cache.epoch();
-            cache.insert_if_epoch(&ak, dummy_cached_session(&ak, role_b), epoch);
+            cache.insert_if_epoch(&ak, mk(&ak, role_b), cache.epoch());
         }
         assert!(cache.len() <= cache.capacity());
     }

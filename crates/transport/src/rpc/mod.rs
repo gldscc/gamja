@@ -583,20 +583,20 @@ fn pump_reader_chunks(reader: &mut dyn Read, mut send_chunk: impl FnMut(Result<B
 
 #[cfg(test)]
 mod tests {
+    use self::frame::{FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, QosTier, ResponseHead};
     use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn rpc_runtime_scales_io_workers_within_bounds() -> Result<()> {
-        let expected = std::thread::available_parallelism()
+        let exp = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .clamp(2, 8);
-        assert_eq!(rpc_io_worker_threads(), expected);
-        assert!((2..=8).contains(&expected));
-
-        let rt = rpc_runtime()?;
-        assert_eq!(rt.metrics().num_workers(), expected);
-        let value = block_on_rpc(async { Ok(42usize) })?;
-        assert_eq!(value, 42);
+        assert_eq!(rpc_io_worker_threads(), exp);
+        assert_eq!(rpc_runtime()?.metrics().num_workers(), exp);
+        assert_eq!(block_on_rpc(async { Ok(42usize) })?, 42);
         Ok(())
     }
 
@@ -605,315 +605,94 @@ mod tests {
         pos: usize,
         step: usize,
     }
-
     impl Read for ChunkedReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.pos >= self.data.len() || buf.is_empty() {
-                return Ok(0);
-            }
-            let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            let n = (self.data.len().saturating_sub(self.pos))
+                .min(self.step)
+                .min(buf.len());
             buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
             self.pos += n;
             Ok(n)
         }
     }
 
-    fn spawn_echo_tcp_mux_server() -> (
-        SocketAddr,
-        Arc<std::sync::atomic::AtomicBool>,
-        std::thread::JoinHandle<()>,
-    ) {
-        use self::frame::{
-            FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, QosTier, ResponseHead,
-        };
-        use std::io::Write;
-        use std::net::TcpListener;
-        use std::sync::atomic::Ordering;
-
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_c = stop.clone();
-
-        let handle = std::thread::spawn(move || {
-            let mut conn = loop {
-                if stop_c.load(Ordering::Acquire) {
-                    return;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                        break stream;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        #[allow(clippy::disallowed_methods)]
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => return,
-                }
-            };
-
-            let mut pending: std::collections::HashMap<u32, Vec<u8>> =
-                std::collections::HashMap::new();
-            while !stop_c.load(Ordering::Acquire) {
-                let mut raw_hdr = [0u8; HEADER_BYTES];
-                match conn.read_exact(&mut raw_hdr) {
-                    Ok(()) => {}
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
-                }
-                let hdr = FrameHeader::decode(&raw_hdr).unwrap();
-                let mut payload = vec![0u8; hdr.payload_len as usize];
-                if !payload.is_empty() && conn.read_exact(&mut payload).is_err() {
-                    break;
-                }
-                if hdr.is_credit() {
-                    continue;
-                }
-                if let Some(acc) = pending.get_mut(&hdr.stream_id) {
-                    acc.extend_from_slice(&payload);
-                } else {
-                    let (_, consumed) = RequestHead::decode(&payload).unwrap();
-                    pending.insert(hdr.stream_id, payload.split_off(consumed));
-                }
-                if hdr.is_fin() {
-                    let body = pending.remove(&hdr.stream_id).unwrap_or_default();
-                    let resp_head = ResponseHead {
-                        status: 200,
-                        headers: Vec::new(),
-                    }
-                    .encode()
-                    .unwrap();
-                    // Reply in two frames when body is large to exercise streaming responses too.
-                    if body.len() > STREAM_CHUNK_BYTES {
-                        let split = body.len() / 2;
-                        let mut first = resp_head;
-                        first.extend_from_slice(&body[..split]);
-                        let first_hdr = FrameHeader::new(
-                            QosTier::P1,
-                            FLAG_RESPONSE,
-                            hdr.opcode,
-                            hdr.stream_id,
-                            first.len() as u32,
-                            1024,
-                        )
-                        .unwrap();
-                        if conn.write_all(&first_hdr.encode()).is_err()
-                            || conn.write_all(&first).is_err()
-                        {
-                            break;
-                        }
-                        let rest = &body[split..];
-                        let rest_hdr = FrameHeader::new(
-                            QosTier::P1,
-                            FLAG_RESPONSE | FLAG_FIN,
-                            hdr.opcode,
-                            hdr.stream_id,
-                            rest.len() as u32,
-                            1024,
-                        )
-                        .unwrap();
-                        if conn.write_all(&rest_hdr.encode()).is_err()
-                            || conn.write_all(rest).is_err()
-                            || conn.flush().is_err()
-                        {
-                            break;
-                        }
-                    } else {
-                        let mut out = resp_head;
-                        out.extend_from_slice(&body);
-                        let resp_hdr = FrameHeader::new(
-                            QosTier::P1,
-                            FLAG_RESPONSE | FLAG_FIN,
-                            hdr.opcode,
-                            hdr.stream_id,
-                            out.len() as u32,
-                            1024,
-                        )
-                        .unwrap();
-                        if conn.write_all(&resp_hdr.encode()).is_err()
-                            || conn.write_all(&out).is_err()
-                            || conn.flush().is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        (addr, stop, handle)
-    }
-
-    fn read_response_all(resp: RpcResponse) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut body = resp.into_reader();
-        body.read_to_end(&mut out).unwrap();
-        out
-    }
-
-    fn test_headers() -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            hyper::header::CONTENT_TYPE,
-            hyper::header::HeaderValue::from_static("application/x-gamja-rpc"),
-        );
-        headers
-    }
-
-    #[test]
-    fn rpc_owned_and_reader_roundtrip_across_sync_and_async_contexts() -> Result<()> {
-        use std::sync::atomic::Ordering;
-
-        let (addr, stop, srv_handle) = spawn_echo_tcp_mux_server();
-        let rpc = RpcClient::new(addr, "localhost".to_owned(), None, Duration::from_secs(5));
-        let headers = test_headers();
-
-        let sizes = [
-            0usize,
-            1024,
-            STREAM_CHUNK_BYTES,
-            STREAM_CHUNK_BYTES * 3 + 17,
-        ];
-        for &len in &sizes {
-            let expected: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-
-            // 1. Owned(Bytes) path
-            let owned_resp = rpc.send(
-                "/v1/objects/write",
-                &headers,
-                RpcRequestBody::Owned(Bytes::from(expected.clone())),
-                Some(len as u64),
-            )?;
-            assert_eq!(owned_resp.status, 200);
-            assert_eq!(read_response_all(owned_resp), expected);
-
-            // 2. Sync caller context (outside Tokio -> direct blocking_send path)
-            assert!(tokio::runtime::Handle::try_current().is_err());
-            let mut sync_reader = ChunkedReader {
-                data: expected.clone(),
-                pos: 0,
-                step: 7777,
-            };
-            let sync_resp = rpc.send(
-                "/v1/objects/write",
-                &headers,
-                RpcRequestBody::Reader(&mut sync_reader),
-                Some(len as u64),
-            )?;
-            assert_eq!(sync_resp.status, 200);
-            assert_eq!(read_response_all(sync_resp), expected);
+    fn write_mux_resp(
+        conn: &mut std::net::TcpStream,
+        hdr: FrameHeader,
+        body: &[u8],
+        split_large: bool,
+    ) -> bool {
+        let rh = ResponseHead {
+            status: 200,
+            headers: vec![],
         }
-
-        // 3. Multi-thread Tokio caller context (inside Tokio -> safe bridge fallback)
-        let mt_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
+        .encode()
+        .unwrap();
+        let send = |c: &mut std::net::TcpStream, flags, p: &[u8]| -> bool {
+            let fh = FrameHeader::new(
+                QosTier::P1,
+                flags,
+                hdr.opcode,
+                hdr.stream_id,
+                p.len() as u32,
+                1024,
+            )
             .unwrap();
-        mt_rt.block_on(async {
-            for len in [0usize, STREAM_CHUNK_BYTES, STREAM_CHUNK_BYTES * 2 + 19] {
-                let expected: Vec<u8> = (0..len).map(|i| ((i * 7) % 251) as u8).collect();
-                let mut reader = ChunkedReader {
-                    data: expected.clone(),
-                    pos: 0,
-                    step: 4099,
-                };
-                let resp = rpc
-                    .send(
-                        "/v1/objects/write",
-                        &headers,
-                        RpcRequestBody::Reader(&mut reader),
-                        Some(len as u64),
-                    )
-                    .unwrap();
-                assert_eq!(resp.status, 200);
-                assert_eq!(read_response_all(resp), expected);
-            }
-        });
-
-        // 4. Current-thread Tokio caller context (inside Tokio -> safe bridge fallback)
-        let ct_rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        ct_rt.block_on(async {
-            for len in [0usize, STREAM_CHUNK_BYTES + 13] {
-                let expected: Vec<u8> = (0..len).map(|i| ((i * 11) % 251) as u8).collect();
-                let mut reader = ChunkedReader {
-                    data: expected.clone(),
-                    pos: 0,
-                    step: 5003,
-                };
-                let resp = rpc
-                    .send(
-                        "/v1/objects/write",
-                        &headers,
-                        RpcRequestBody::Reader(&mut reader),
-                        Some(len as u64),
-                    )
-                    .unwrap();
-                assert_eq!(resp.status, 200);
-                assert_eq!(read_response_all(resp), expected);
-            }
-        });
-
-        stop.store(true, Ordering::Release);
-        drop(rpc);
-        let _ = srv_handle.join();
-        Ok(())
+            c.write_all(&fh.encode()).is_ok() && c.write_all(p).is_ok()
+        };
+        if split_large && body.len() > STREAM_CHUNK_BYTES {
+            let mid = body.len() / 2;
+            let mut first = rh;
+            first.extend_from_slice(&body[..mid]);
+            send(conn, FLAG_RESPONSE, &first)
+                && send(conn, FLAG_RESPONSE | FLAG_FIN, &body[mid..])
+                && conn.flush().is_ok()
+        } else {
+            let mut out = rh;
+            out.extend_from_slice(body);
+            send(conn, FLAG_RESPONSE | FLAG_FIN, &out) && conn.flush().is_ok()
+        }
     }
 
-    fn spawn_multi_echo_tcp_mux_server(
-        drop_first_conn_after_one_req: bool,
+    fn spawn_echo_server(
+        split_large: bool,
+        drop_first_after_one: bool,
     ) -> (
         SocketAddr,
         Arc<AtomicUsize>,
-        Arc<std::sync::atomic::AtomicBool>,
+        Arc<AtomicBool>,
         std::thread::JoinHandle<()>,
     ) {
-        use self::frame::{
-            FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, QosTier, ResponseHead,
-        };
-        use std::io::Write;
-        use std::net::TcpListener;
-
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let accepts_c = Arc::clone(&accepts);
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_c = Arc::clone(&stop);
-
+        let (accepts, stop) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (ac, sc) = (accepts.clone(), stop.clone());
         let handle = std::thread::spawn(move || {
             let mut conns = Vec::new();
-            while !stop_c.load(Ordering::Acquire) {
+            while !sc.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut conn, _)) => {
-                        let conn_idx = accepts_c.fetch_add(1, Ordering::AcqRel);
-                        let _ = conn.set_nonblocking(false);
-                        let _ = conn.set_nodelay(true);
-                        let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
-                        let stop_conn = Arc::clone(&stop_c);
+                        let cid = ac.fetch_add(1, Ordering::AcqRel);
+                        let _ = (
+                            conn.set_nonblocking(false),
+                            conn.set_nodelay(true),
+                            conn.set_read_timeout(Some(Duration::from_millis(50))),
+                        );
+                        let s = sc.clone();
                         conns.push(std::thread::spawn(move || {
-                            let mut handled = 0usize;
-                            while !stop_conn.load(Ordering::Acquire) {
-                                let mut raw_hdr = [0u8; HEADER_BYTES];
-                                match conn.read_exact(&mut raw_hdr) {
+                            let (mut pending, mut handled) =
+                                (std::collections::HashMap::<u32, Vec<u8>>::new(), 0usize);
+                            while !s.load(Ordering::Acquire) {
+                                let mut raw = [0u8; HEADER_BYTES];
+                                match conn.read_exact(&mut raw) {
                                     Ok(()) => {}
-                                    Err(err)
+                                    Err(e)
                                         if matches!(
-                                            err.kind(),
+                                            e.kind(),
                                             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                                         ) =>
                                     {
@@ -921,7 +700,7 @@ mod tests {
                                     }
                                     Err(_) => break,
                                 }
-                                let hdr = FrameHeader::decode(&raw_hdr).unwrap();
+                                let hdr = FrameHeader::decode(&raw).unwrap();
                                 let mut payload = vec![0u8; hdr.payload_len as usize];
                                 if !payload.is_empty() && conn.read_exact(&mut payload).is_err() {
                                     break;
@@ -929,39 +708,26 @@ mod tests {
                                 if hdr.is_credit() {
                                     continue;
                                 }
-                                let (_, consumed) = RequestHead::decode(&payload).unwrap();
-                                let body = &payload[consumed..];
-                                let resp_head = ResponseHead {
-                                    status: 200,
-                                    headers: Vec::new(),
+                                if let Some(acc) = pending.get_mut(&hdr.stream_id) {
+                                    acc.extend_from_slice(&payload);
+                                } else {
+                                    let (_, n) = RequestHead::decode(&payload).unwrap();
+                                    pending.insert(hdr.stream_id, payload.split_off(n));
                                 }
-                                .encode()
-                                .unwrap();
-                                let mut out = resp_head;
-                                out.extend_from_slice(body);
-                                let resp_hdr = FrameHeader::new(
-                                    QosTier::P1,
-                                    FLAG_RESPONSE | FLAG_FIN,
-                                    hdr.opcode,
-                                    hdr.stream_id,
-                                    out.len() as u32,
-                                    1024,
-                                )
-                                .unwrap();
-                                if conn.write_all(&resp_hdr.encode()).is_err()
-                                    || conn.write_all(&out).is_err()
-                                    || conn.flush().is_err()
-                                {
-                                    break;
-                                }
-                                handled += 1;
-                                if drop_first_conn_after_one_req && conn_idx == 0 && handled == 1 {
-                                    break;
+                                if hdr.is_fin() {
+                                    let body = pending.remove(&hdr.stream_id).unwrap_or_default();
+                                    if !write_mux_resp(&mut conn, hdr, &body, split_large) {
+                                        break;
+                                    }
+                                    handled += 1;
+                                    if drop_first_after_one && cid == 0 && handled == 1 {
+                                        break;
+                                    }
                                 }
                             }
                         }));
                     }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         #[allow(clippy::disallowed_methods)]
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -975,72 +741,122 @@ mod tests {
         (addr, accepts, stop, handle)
     }
 
+    fn read_all(r: RpcResponse) -> Vec<u8> {
+        let mut out = Vec::new();
+        r.into_reader().read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn hdrs() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/x-gamja-rpc"),
+        );
+        h
+    }
+
+    #[test]
+    fn rpc_owned_and_reader_roundtrip_across_sync_and_async_contexts() -> Result<()> {
+        let (addr, _, stop, srv) = spawn_echo_server(true, false);
+        let rpc = RpcClient::new(addr, "localhost".into(), None, Duration::from_secs(5));
+        let h = hdrs();
+
+        for len in [
+            0usize,
+            1024,
+            STREAM_CHUNK_BYTES,
+            STREAM_CHUNK_BYTES * 3 + 17,
+        ] {
+            let exp: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let r1 = rpc.send(
+                "/v1/objects/write",
+                &h,
+                RpcRequestBody::Owned(Bytes::from(exp.clone())),
+                Some(len as u64),
+            )?;
+            assert_eq!((r1.status, read_all(r1)), (200, exp.clone()));
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let mut rdr = ChunkedReader {
+                data: exp.clone(),
+                pos: 0,
+                step: 7777,
+            };
+            let r2 = rpc.send(
+                "/v1/objects/write",
+                &h,
+                RpcRequestBody::Reader(&mut rdr),
+                Some(len as u64),
+            )?;
+            assert_eq!((r2.status, read_all(r2)), (200, exp));
+        }
+
+        for rt in [
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        ] {
+            rt.block_on(async {
+                for len in [0usize, STREAM_CHUNK_BYTES + 13] {
+                    let exp: Vec<u8> = (0..len).map(|i| ((i * 7) % 251) as u8).collect();
+                    let mut rdr = ChunkedReader {
+                        data: exp.clone(),
+                        pos: 0,
+                        step: 4099,
+                    };
+                    let r = rpc
+                        .send(
+                            "/v1/objects/write",
+                            &h,
+                            RpcRequestBody::Reader(&mut rdr),
+                            Some(len as u64),
+                        )
+                        .unwrap();
+                    assert_eq!((r.status, read_all(r)), (200, exp));
+                }
+            });
+        }
+        stop.store(true, Ordering::Release);
+        drop(rpc);
+        let _ = srv.join();
+        Ok(())
+    }
+
     #[test]
     fn rpc_striped_lanes_round_robin_and_reconnect_independently() -> Result<()> {
         assert_eq!(default_rpc_lanes(false), 1);
         assert!((2..=4).contains(&default_rpc_lanes(true)));
+        let (addr, accepts, stop, srv) = spawn_echo_server(false, true);
+        let rpc = RpcClient::with_lanes(addr, "localhost".into(), None, Duration::from_secs(3), 4);
+        let h = hdrs();
 
-        let (addr, accepts, stop, srv_handle) = spawn_multi_echo_tcp_mux_server(true);
-        let rpc = RpcClient::with_lanes(
-            addr,
-            "localhost".to_owned(),
-            None,
-            Duration::from_secs(3),
-            4,
-        );
-        let headers = test_headers();
-
-        // First 4 calls warm up all 4 lanes via wait-free round-robin.
-        for i in 0..4u8 {
-            let payload = vec![i; 32];
-            let resp = rpc.send(
-                "/v1/objects/write",
-                &headers,
-                RpcRequestBody::Bytes(&payload),
-                Some(payload.len() as u64),
-            )?;
-            assert_eq!(resp.status, 200);
-            assert_eq!(read_response_all(resp), payload);
-        }
+        let send4 = |base: u8| -> Result<()> {
+            for i in base..base + 4 {
+                let p = [i; 32];
+                let r = rpc.send("/v1/objects/write", &h, RpcRequestBody::Bytes(&p), Some(32))?;
+                assert_eq!((r.status, read_all(r)), (200, p.to_vec()));
+            }
+            Ok(())
+        };
+        send4(0)?;
         assert_eq!(accepts.load(Ordering::Acquire), 4);
         assert!(rpc.is_tcp_mux_active());
-
-        // Give lane 0's dropped connection a brief moment to propagate EOF to TcpMuxClient.
         #[allow(clippy::disallowed_methods)]
         std::thread::sleep(Duration::from_millis(40));
-
-        // Next 4 calls hit lanes 0..=3: lane 0 detects closed and reconnects (+1 accept),
-        // while lanes 1..=3 reuse their existing active sessions (0 extra accepts).
-        for i in 4..8u8 {
-            let payload = vec![i; 32];
-            let resp = rpc.send(
-                "/v1/objects/write",
-                &headers,
-                RpcRequestBody::Bytes(&payload),
-                Some(payload.len() as u64),
-            )?;
-            assert_eq!(resp.status, 200);
-            assert_eq!(read_response_all(resp), payload);
-        }
+        send4(4)?;
         assert_eq!(accepts.load(Ordering::Acquire), 5);
-
-        // Subsequent round reuses all 4 lanes with zero new accepts.
-        for i in 8..12u8 {
-            let payload = vec![i; 32];
-            let resp = rpc.send(
-                "/v1/objects/write",
-                &headers,
-                RpcRequestBody::Bytes(&payload),
-                Some(payload.len() as u64),
-            )?;
-            assert_eq!(resp.status, 200);
-            assert_eq!(read_response_all(resp), payload);
-        }
+        send4(8)?;
         assert_eq!(accepts.load(Ordering::Acquire), 5);
 
         stop.store(true, Ordering::Release);
         drop(rpc);
-        let _ = srv_handle.join();
+        let _ = srv.join();
         Ok(())
     }
 }

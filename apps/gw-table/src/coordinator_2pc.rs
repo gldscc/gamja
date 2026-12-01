@@ -561,16 +561,11 @@ pub fn prepare_result_check(res: Result<()>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{
-        replication::ReplicaGroupId,
-        table::{
-            AttributeType, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
-            BatchWriteResp, ConditionExpr, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
-            Item, KeyAttribute, KeyScalar, KeySchema, PrepareTransactResp, ProvisionedThroughput,
-            PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableMetricsSnapshot,
-            UpdateItemReq, UpdateItemResp,
-        },
+    use crate::test_support::{
+        ConcurrencyProbe, MapCluster, TestTablePort, impl_table_port, make_schema, pk_item,
+        split_dir,
     };
+    use contracts::table::{AttributeValue, ConditionExpr, KeyScalar, PrepareTransactResp};
     use model::Error as ModelError;
     use std::{
         collections::BTreeMap,
@@ -582,82 +577,20 @@ mod tests {
     };
 
     #[derive(Default)]
-    struct InFlightTracker {
-        active: usize,
-        peak: usize,
-    }
-
-    struct ConcurrencyProbe {
-        state: Mutex<InFlightTracker>,
-        cv: Condvar,
-        expected: usize,
-    }
-
-    impl ConcurrencyProbe {
-        fn new(expected: usize) -> Self {
-            Self {
-                state: Mutex::new(InFlightTracker::default()),
-                cv: Condvar::new(),
-                expected,
-            }
-        }
-
-        fn enter_and_wait(&self) {
-            let mut g = self.state.lock().unwrap();
-            g.active += 1;
-            g.peak = g.peak.max(g.active);
-            self.cv.notify_all();
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while g.peak < self.expected {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (next, _) = self.cv.wait_timeout(g, remaining).unwrap();
-                g = next;
-            }
-            g.active -= 1;
-        }
-
-        fn peak(&self) -> usize {
-            self.state.lock().unwrap().peak
-        }
-    }
-
-    #[derive(Default)]
-    struct Mock2pcState {
+    struct State2pc {
         prepared: BTreeMap<(TransactId, PartitionId), TransactWriteAction>,
-        committed: Vec<(TransactId, PartitionId)>,
-        aborted: Vec<(TransactId, PartitionId)>,
-        fail_prepare_pks: BTreeMap<String, ModelError>,
+        aborted: usize,
+        fail_pks: BTreeMap<String, String>,
+        delay_ms: u64,
     }
-
-    struct Mock2pcPort {
-        state: Mutex<Mock2pcState>,
-        prepare_probe: Option<Arc<ConcurrencyProbe>>,
-        commit_probe: Option<Arc<ConcurrencyProbe>>,
-        abort_probe: Option<Arc<ConcurrencyProbe>>,
-        prepare_delay_ms: u64,
+    struct Mock2pc {
+        st: Mutex<State2pc>,
+        prep: Option<Arc<ConcurrencyProbe>>,
+        commit: Option<Arc<ConcurrencyProbe>>,
+        abort: Option<Arc<ConcurrencyProbe>>,
     }
-
-    impl Mock2pcPort {
-        fn new(
-            prepare_probe: Option<Arc<ConcurrencyProbe>>,
-            commit_probe: Option<Arc<ConcurrencyProbe>>,
-            abort_probe: Option<Arc<ConcurrencyProbe>>,
-        ) -> Self {
-            Self {
-                state: Mutex::new(Mock2pcState::default()),
-                prepare_probe,
-                commit_probe,
-                abort_probe,
-                prepare_delay_ms: 0,
-            }
-        }
-    }
-
-    fn action_pk(action: &TransactWriteAction) -> &str {
-        match action {
+    fn action_pk(a: &TransactWriteAction) -> &str {
+        match a {
             TransactWriteAction::Put { item, .. } => match item.get("pk") {
                 Some(AttributeValue::S(s)) => s.as_str(),
                 _ => "",
@@ -670,428 +603,195 @@ mod tests {
             },
         }
     }
-
-    impl TablePort for Mock2pcPort {
-        fn put_item(&self, _req: &PutItemReq) -> Result<PutItemResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn get_item(&self, _req: &GetItemReq) -> Result<GetItemResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn update_item(&self, _req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn delete_item(&self, _req: &DeleteItemReq) -> Result<DeleteItemResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn query(&self, _req: &QueryReq) -> Result<QueryResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn scan(&self, _req: &ScanReq) -> Result<ScanResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn batch_get(&self, _req: &BatchGetReq) -> Result<BatchGetResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn batch_write(&self, _req: &BatchWriteReq) -> Result<BatchWriteResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn transact_write(&self, _req: &TransactWriteReq) -> Result<TransactWriteResp> {
-            Err(ModelError::InvalidArgument("unused"))
-        }
-
-        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            if let Some(probe) = &self.prepare_probe {
-                probe.enter_and_wait();
+    impl TestTablePort for Mock2pc {
+        fn prepare_transact_item(&self, r: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            if let Some(p) = &self.prep {
+                p.enter_and_wait();
             }
-            if self.prepare_delay_ms > 0 {
-                let deadline =
-                    std::time::Instant::now() + Duration::from_millis(self.prepare_delay_ms);
-                let lock = Mutex::new(());
-                let cv = Condvar::new();
-                let mut g = lock.lock().unwrap();
-                while std::time::Instant::now() < deadline {
-                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                    let (next, _) = cv.wait_timeout(g, rem).unwrap();
-                    g = next;
-                }
+            let d = self.st.lock().unwrap().delay_ms;
+            if d > 0 {
+                let _ = Condvar::new()
+                    .wait_timeout(Mutex::new(()).lock().unwrap(), Duration::from_millis(d));
             }
-            let mut g = self.state.lock().unwrap();
-            let pk = action_pk(&req.action);
-            if let Some(err) = g.fail_prepare_pks.get(pk) {
-                return Err(match err {
-                    ModelError::Conflict(m) => ModelError::Conflict(m.clone()),
-                    ModelError::InvalidArgument(m) => ModelError::InvalidArgument(m),
-                    _ => ModelError::Conflict("prepare failed".into()),
-                });
+            let mut g = self.st.lock().unwrap();
+            if let Some(m) = g.fail_pks.get(action_pk(&r.action)) {
+                return Err(ModelError::Conflict(m.clone()));
             }
             g.prepared
-                .insert((req.tx_id, req.partition_id), req.action.clone());
+                .insert((r.tx_id, r.partition_id), r.action.clone());
             Ok(PrepareTransactResp { prepared: true })
         }
-
-        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-            if let Some(probe) = &self.commit_probe {
-                probe.enter_and_wait();
+        fn commit_transact(&self, r: &CommitTransactReq) -> Result<()> {
+            if let Some(p) = &self.commit {
+                p.enter_and_wait();
             }
-            let mut g = self.state.lock().unwrap();
-            g.prepared
-                .remove(&(req.tx_id, req.partition_id))
+            self.st
+                .lock()
+                .unwrap()
+                .prepared
+                .remove(&(r.tx_id, r.partition_id))
                 .ok_or(ModelError::NotFound)?;
-            g.committed.push((req.tx_id, req.partition_id));
             Ok(())
         }
-
-        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-            if let Some(probe) = &self.abort_probe {
-                probe.enter_and_wait();
+        fn abort_transact(&self, r: &AbortTransactReq) -> Result<()> {
+            if let Some(p) = &self.abort {
+                p.enter_and_wait();
             }
-            let mut g = self.state.lock().unwrap();
-            g.prepared.remove(&(req.tx_id, req.partition_id));
-            g.aborted.push((req.tx_id, req.partition_id));
+            let mut g = self.st.lock().unwrap();
+            g.prepared.remove(&(r.tx_id, r.partition_id));
+            g.aborted += 1;
             Ok(())
         }
+    }
+    impl_table_port!(Mock2pc);
 
-        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-            Ok(TableMetricsSnapshot {
-                table_id,
-                ..Default::default()
+    fn c2pc(
+        p: Option<Arc<ConcurrencyProbe>>,
+        c: Option<Arc<ConcurrencyProbe>>,
+        a: Option<Arc<ConcurrencyProbe>>,
+    ) -> Arc<MapCluster<Mock2pc>> {
+        let s = make_schema(77, "tx_tbl", false, 0, 0);
+        let d = split_dir(s.id, 1, &["g", "p"]);
+        let ports = [1, 2, 3]
+            .into_iter()
+            .map(|i| {
+                (
+                    PartitionId(i),
+                    Arc::new(Mock2pc {
+                        st: Mutex::default(),
+                        prep: p.clone(),
+                        commit: c.clone(),
+                        abort: a.clone(),
+                    }),
+                )
             })
-        }
+            .collect();
+        MapCluster::with_ports(Some(s), Some(d), ports)
     }
-
-    struct Mock2pcCluster {
-        schema: Arc<TableSchema>,
-        dir: Arc<PartitionDirectorySnapshot>,
-        ports: BTreeMap<PartitionId, Arc<Mock2pcPort>>,
-    }
-
-    impl Mock2pcCluster {
-        fn three_partition(
-            prepare_probe: Option<Arc<ConcurrencyProbe>>,
-            commit_probe: Option<Arc<ConcurrencyProbe>>,
-            abort_probe: Option<Arc<ConcurrencyProbe>>,
-        ) -> Self {
-            let schema = Arc::new(TableSchema {
-                id: TableId(77),
-                name: "tx_tbl".into(),
-                key_schema: KeySchema {
-                    partition_key: KeyAttribute {
-                        name: "pk".into(),
-                        kind: AttributeType::String,
-                    },
-                    sort_key: None,
-                },
-                lsis: Vec::new(),
-                gsis: Vec::new(),
-                vector_indexes: Vec::new(),
-                sparse_indexes: Vec::new(),
-                payload_indexes: Vec::new(),
-                multi_vector_indexes: Vec::new(),
-                ttl: None,
-                throughput: ProvisionedThroughput {
-                    read_capacity_units: 0,
-                    write_capacity_units: 0,
-                },
-                created_at_ms: 1_700_000_000_000,
-            });
-            let split_g = KeyScalar::String("g".into()).encode_order_key().unwrap();
-            let split_p = KeyScalar::String("p".into()).encode_order_key().unwrap();
-            let dir = Arc::new(PartitionDirectorySnapshot {
-                table_id: schema.id,
-                epoch: 1,
-                partitions: vec![
-                    PartitionRange {
-                        id: PartitionId(1),
-                        table_id: schema.id,
-                        start_key: Vec::new(),
-                        end_key: Some(split_g.clone()),
-                        group_id: ReplicaGroupId([1; 16]),
-                        epoch: 1,
-                    },
-                    PartitionRange {
-                        id: PartitionId(2),
-                        table_id: schema.id,
-                        start_key: split_g,
-                        end_key: Some(split_p.clone()),
-                        group_id: ReplicaGroupId([2; 16]),
-                        epoch: 1,
-                    },
-                    PartitionRange {
-                        id: PartitionId(3),
-                        table_id: schema.id,
-                        start_key: split_p,
-                        end_key: None,
-                        group_id: ReplicaGroupId([3; 16]),
-                        epoch: 1,
-                    },
-                ],
-            });
-            let mut ports = BTreeMap::new();
-            for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
-                ports.insert(
-                    pid,
-                    Arc::new(Mock2pcPort::new(
-                        prepare_probe.clone(),
-                        commit_probe.clone(),
-                        abort_probe.clone(),
-                    )),
-                );
-            }
-            Self { schema, dir, ports }
-        }
-    }
-
-    impl PartitionExecutor for Mock2pcCluster {
-        fn resolve_schema(
-            &self,
-            table_name: &str,
-        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-            if table_name == self.schema.name {
-                Ok(Arc::clone(&self.schema))
-            } else {
-                Err(DynamoError::not_found("table not found"))
-            }
-        }
-
-        fn resolve_schema_by_id(
-            &self,
-            table_id: TableId,
-        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-            if table_id == self.schema.id {
-                Ok(Arc::clone(&self.schema))
-            } else {
-                Err(DynamoError::not_found("table not found"))
-            }
-        }
-
-        fn directory(
-            &self,
-            _table_id: TableId,
-        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
-            Ok(Arc::clone(&self.dir))
-        }
-
-        fn refresh_directory(
-            &self,
-            _table_id: TableId,
-        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
-            Ok(Arc::clone(&self.dir))
-        }
-
-        fn route_key(
-            &self,
-            _table_id: TableId,
-            pk_bytes: &[u8],
-        ) -> std::result::Result<PartitionRange, DynamoError> {
-            self.dir
-                .locate(pk_bytes)
-                .cloned()
-                .map_err(|_| DynamoError::not_found("route missing"))
-        }
-
-        fn port_for_partition(
-            &self,
-            _table_id: TableId,
-            partition_id: PartitionId,
-        ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-            self.ports
-                .get(&partition_id)
-                .map(|p| Arc::clone(p) as Arc<dyn TablePort>)
-                .ok_or_else(|| DynamoError::not_found("port missing"))
-        }
-
-        fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-            self.port_for_partition(self.schema.id, PartitionId(1))
-        }
-    }
-
-    fn put_action(table_id: TableId, pk: &str) -> TransactWriteAction {
-        let mut item = Item::new();
-        item.insert("pk".into(), AttributeValue::S(pk.to_owned()));
+    fn put_a(pk: &str) -> TransactWriteAction {
         TransactWriteAction::Put {
-            table_id,
-            item,
+            table_id: TableId(77),
+            item: pk_item(pk, None),
             condition: None,
         }
     }
 
     #[test]
-    fn multi_partition_2pc_prepare_and_commit_run_in_parallel_with_clock_token_cache() {
-        let prep_probe = Arc::new(ConcurrencyProbe::new(3));
-        let commit_probe = Arc::new(ConcurrencyProbe::new(3));
-        let cluster = Arc::new(Mock2pcCluster::three_partition(
-            Some(Arc::clone(&prep_probe)),
-            Some(Arc::clone(&commit_probe)),
+    fn multi_partition_2pc_parallel_commit_idempotency_abort_and_ordered_reasons() {
+        let (pp, cp) = (
+            Arc::new(ConcurrencyProbe::new(3)),
+            Arc::new(ConcurrencyProbe::new(3)),
+        );
+        let coord = Arc::new(TransactCoordinator::new(c2pc(
+            Some(pp.clone()),
+            Some(cp.clone()),
             None,
-        ));
-        let coord = Arc::new(TransactCoordinator::new(cluster.clone()));
+        )));
         let req = TransactWriteReq {
             client_request_token: Some("parallel-tok".into()),
-            items: vec![
-                put_action(cluster.schema.id, "alpha"),
-                put_action(cluster.schema.id, "mike"),
-                put_action(cluster.schema.id, "zeta"),
-            ],
+            items: ["alpha", "mike", "zeta"].into_iter().map(put_a).collect(),
         };
-
         let first = coord.execute(&req).unwrap();
-        assert_eq!(prep_probe.peak(), 3);
-        assert_eq!(commit_probe.peak(), 3);
+        assert_eq!(
+            (pp.peak(), cp.peak(), coord.token_cache.total_capacity()),
+            (3, 3, MAX_TOKEN_CACHE)
+        );
 
-        // Concurrent parallel read hits against 16-shard CachePadded<RwLock<ClockCache>> return identical cached response.
         let hits = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
+        std::thread::scope(|s| {
             for _ in 0..4 {
-                let c = Arc::clone(&coord);
-                let r = &req;
-                let h = &hits;
-                scope.spawn(move || {
-                    let cached = c.execute(r).unwrap();
-                    assert_eq!(cached.committed_at_ms, first.committed_at_ms);
+                let (c, r, h) = (Arc::clone(&coord), &req, &hits);
+                s.spawn(move || {
+                    assert_eq!(c.execute(r).unwrap().committed_at_ms, first.committed_at_ms);
                     h.fetch_add(1, Ordering::Relaxed);
                 });
             }
         });
         assert_eq!(hits.load(Ordering::Relaxed), 4);
-        assert_eq!(coord.token_cache.total_capacity(), MAX_TOKEN_CACHE);
-    }
-
-    #[test]
-    fn multi_partition_2pc_aborts_all_prepared_items_and_preserves_index_ordered_reasons() {
-        // Test 1: index 0 fails after index 1 & 2 already prepared concurrently -> BOTH 1 & 2 MUST abort!
-        let abort_probe = Arc::new(ConcurrencyProbe::new(2));
-        let mut cluster =
-            Mock2pcCluster::three_partition(None, None, Some(Arc::clone(&abort_probe)));
-        // Delay partition 1 so partitions 2 and 3 finish prepare first, then partition 1 fails.
-        Arc::get_mut(cluster.ports.get_mut(&PartitionId(1)).unwrap())
-            .unwrap()
-            .prepare_delay_ms = 25;
-        cluster.ports[&PartitionId(1)]
-            .state
-            .lock()
-            .unwrap()
-            .fail_prepare_pks
-            .insert(
-                "alpha".into(),
-                ModelError::Conflict("condition failed".into()),
-            );
-        let cluster = Arc::new(cluster);
-        let coord = TransactCoordinator::new(cluster.clone());
-
-        let req = TransactWriteReq {
-            client_request_token: None,
-            items: vec![
-                put_action(cluster.schema.id, "alpha"),
-                put_action(cluster.schema.id, "mike"),
-                put_action(cluster.schema.id, "zeta"),
-            ],
-        };
-        let err = coord.execute(&req).unwrap_err();
-        assert_eq!(err.code, DynamoErrorCode::TransactionCanceledException);
-        assert_eq!(err.cancellation_reasons.len(), 3);
-        assert_eq!(err.cancellation_reasons[0].code, "ConditionalCheckFailed");
-        assert_eq!(err.cancellation_reasons[1].code, "None");
-        assert_eq!(err.cancellation_reasons[2].code, "None");
-        assert_eq!(abort_probe.peak(), 2);
         assert_eq!(
-            cluster.ports[&PartitionId(2)]
-                .state
-                .lock()
-                .unwrap()
-                .aborted
-                .len(),
-            1
+            coord
+                .execute(&TransactWriteReq {
+                    client_request_token: Some("parallel-tok".into()),
+                    items: vec![put_a("alpha")]
+                })
+                .unwrap_err()
+                .code,
+            DynamoErrorCode::IdempotentParameterMismatchException
+        );
+
+        // Parallel abort + index-ordered cancellation reasons.
+        let ap = Arc::new(ConcurrencyProbe::new(2));
+        let cl = c2pc(None, None, Some(ap.clone()));
+        {
+            let port1 = cl.port(PartitionId(1));
+            let mut g = port1.st.lock().unwrap();
+            g.delay_ms = 25;
+            g.fail_pks.insert("alpha".into(), "condition failed".into());
+        }
+        let err = TransactCoordinator::new(cl.clone())
+            .execute(&TransactWriteReq {
+                client_request_token: None,
+                items: ["alpha", "mike", "zeta"].into_iter().map(put_a).collect(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            (err.code, ap.peak()),
+            (DynamoErrorCode::TransactionCanceledException, 2)
         );
         assert_eq!(
-            cluster.ports[&PartitionId(3)]
-                .state
-                .lock()
-                .unwrap()
-                .aborted
-                .len(),
-            1
+            err.cancellation_reasons
+                .iter()
+                .map(|r| r.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ConditionalCheckFailed", "None", "None"]
         );
-        assert!(
-            cluster.ports[&PartitionId(2)]
-                .state
-                .lock()
-                .unwrap()
-                .prepared
-                .is_empty()
-        );
-        assert!(
-            cluster.ports[&PartitionId(3)]
-                .state
-                .lock()
-                .unwrap()
-                .prepared
-                .is_empty()
-        );
+        for pid in [PartitionId(2), PartitionId(3)] {
+            let port = cl.port(pid);
+            let st = port.st.lock().unwrap();
+            assert_eq!((st.aborted, st.prepared.is_empty()), (1, true));
+        }
 
-        // Test 2: simultaneous failures on index 0 (TransactionConflict) and index 2 (ConditionalCheckFailed)
-        // while index 1 succeeds -> index 1 aborted AND CancellationReasons strictly index-ordered!
-        let cluster2 = Arc::new(Mock2pcCluster::three_partition(None, None, None));
-        cluster2.ports[&PartitionId(1)]
-            .state
+        let cl2 = c2pc(None, None, None);
+        cl2.port(PartitionId(1))
+            .st
             .lock()
             .unwrap()
-            .fail_prepare_pks
-            .insert(
-                "alpha".into(),
-                ModelError::Conflict("row locked by tx_id".into()),
-            );
-        cluster2.ports[&PartitionId(3)]
-            .state
+            .fail_pks
+            .insert("alpha".into(), "row locked by tx_id".into());
+        cl2.port(PartitionId(3))
+            .st
             .lock()
             .unwrap()
-            .fail_prepare_pks
-            .insert(
-                "zeta".into(),
-                ModelError::Conflict("ConditionalCheckFailed".into()),
-            );
-        let coord2 = TransactCoordinator::new(cluster2.clone());
-        let req2 = TransactWriteReq {
-            client_request_token: None,
-            items: vec![
-                TransactWriteAction::ConditionCheck {
-                    table_id: cluster2.schema.id,
-                    key: TableKey {
-                        pk: KeyScalar::String("alpha".into()),
-                        sk: None,
+            .fail_pks
+            .insert("zeta".into(), "ConditionalCheckFailed".into());
+        let err2 = TransactCoordinator::new(cl2.clone())
+            .execute(&TransactWriteReq {
+                client_request_token: None,
+                items: vec![
+                    TransactWriteAction::ConditionCheck {
+                        table_id: TableId(77),
+                        key: TableKey {
+                            pk: KeyScalar::String("alpha".into()),
+                            sk: None,
+                        },
+                        condition: ConditionExpr {
+                            expression: "attribute_exists(pk)".into(),
+                            expr_attr_names: BTreeMap::new(),
+                            expr_attr_values: BTreeMap::new(),
+                        },
                     },
-                    condition: ConditionExpr {
-                        expression: "attribute_exists(pk)".into(),
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: BTreeMap::new(),
-                    },
-                },
-                put_action(cluster2.schema.id, "mike"),
-                put_action(cluster2.schema.id, "zeta"),
-            ],
-        };
-        let err2 = coord2.execute(&req2).unwrap_err();
-        assert_eq!(err2.code, DynamoErrorCode::TransactionCanceledException);
-        assert_eq!(err2.cancellation_reasons.len(), 3);
-        assert_eq!(err2.cancellation_reasons[0].code, "TransactionConflict");
-        assert_eq!(err2.cancellation_reasons[1].code, "None");
-        assert_eq!(err2.cancellation_reasons[2].code, "ConditionalCheckFailed");
+                    put_a("mike"),
+                    put_a("zeta"),
+                ],
+            })
+            .unwrap_err();
         assert_eq!(
-            cluster2.ports[&PartitionId(2)]
-                .state
-                .lock()
-                .unwrap()
-                .aborted
-                .len(),
-            1
+            err2.cancellation_reasons
+                .iter()
+                .map(|r| r.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TransactionConflict", "None", "ConditionalCheckFailed"]
         );
+        assert_eq!(cl2.port(PartitionId(2)).st.lock().unwrap().aborted, 1);
     }
 }

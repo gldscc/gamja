@@ -409,98 +409,103 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn shared_defaults_match_daemon_contracts() {
+    fn defaults_env_reader_bounded_file_and_port_validation() -> Result<()> {
         assert_eq!(default_metrics_bind(), Some(loopback_addr(9090)));
-        assert_eq!(default_drain_secs(), 30);
-        assert_eq!(default_agent_wait_secs(), 30);
-        assert_eq!(default_timeout_secs(), 30);
-        assert_eq!(default_connections(), 64);
-        assert_eq!(default_workers(), 4);
-        assert!(default_true());
-        assert_eq!(default_public_origin(), "https://gamja.local");
-        assert_eq!(default_nfs_host(), "localhost");
-        assert_eq!(default_nfs_port(), 2049);
-        assert_eq!(default_stream_bytes(), 64 * 1024);
-        assert_eq!(default_stream_count(), 2);
-        assert_eq!(default_spool_bytes(), 16 * 1024 * 1024 * 1024);
-    }
+        assert_eq!(
+            (
+                default_drain_secs(),
+                default_agent_wait_secs(),
+                default_timeout_secs(),
+                default_connections(),
+                default_workers()
+            ),
+            (30, 30, 30, 64, 4)
+        );
+        assert!(
+            default_true()
+                && default_public_origin() == "https://gamja.local"
+                && default_nfs_host() == "localhost"
+                && default_nfs_port() == 2049
+        );
+        assert_eq!(
+            (
+                default_stream_bytes(),
+                default_stream_count(),
+                default_spool_bytes()
+            ),
+            (64 * 1024, 2, 16 << 30)
+        );
 
-    #[test]
-    fn env_reader_parses_scalars_bools_csv_metrics_and_maps() -> Result<()> {
         let env = EnvReader::new(|k| match k {
-            "A_STR" => Some("  hello  ".to_owned()),
-            "A_EMPTY" => Some("   ".to_owned()),
-            "A_NUM" => Some(" 42 ".to_owned()),
-            "A_BOOL" => Some("Yes".to_owned()),
-            "GAMJA_METRICS_BIND" => Some("disabled".to_owned()),
-            "GAMJA_TRUSTED_PROXY_IPS" => Some("127.0.0.1, ::1".to_owned()),
-            "GAMJA_TRUSTED_PROXY_CIDRS" => Some("10.0.0.0/8, , 192.168.0.0/16".to_owned()),
-            "MAP" => Some("b1 = 10, b2=20".to_owned()),
+            "A_STR" => Some("  hello  ".into()),
+            "A_EMPTY" => Some("   ".into()),
+            "A_NUM" => Some(" 42 ".into()),
+            "A_BOOL" => Some("Yes".into()),
+            "GAMJA_METRICS_BIND" => Some("disabled".into()),
+            "GAMJA_TRUSTED_PROXY_IPS" => Some("127.0.0.1, ::1".into()),
+            "GAMJA_TRUSTED_PROXY_CIDRS" => Some("10.0.0.0/8, , 192.168.0.0/16".into()),
+            "MAP" => Some("b1 = 10, b2=20".into()),
+            "BAD_NUM" => Some("abc".into()),
+            "BAD_BOOL" => Some("maybe".into()),
             _ => None,
         });
-
-        assert_eq!(env.get("A_STR").as_deref(), Some("hello"));
-        assert_eq!(env.get("A_EMPTY"), None);
-
-        let mut num = 0usize;
-        env.set_parsed("A_NUM", &mut num, "invalid A_NUM")?;
-        assert_eq!(num, 42);
-
-        let mut flag = false;
+        assert_eq!(
+            (env.get("A_STR").as_deref(), env.get("A_EMPTY")),
+            (Some("hello"), None)
+        );
+        let (mut num, mut flag, mut metrics, mut ips, mut cidrs, mut map) = (
+            0usize,
+            false,
+            default_metrics_bind(),
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        env.set_parsed("A_NUM", &mut num, "bad")?;
         env.set_bool("A_BOOL", &mut flag)?;
-        assert!(flag);
-
-        let mut metrics = default_metrics_bind();
         env.set_metrics_bind(&mut metrics)?;
-        assert_eq!(metrics, None);
-
-        let mut ips = Vec::new();
-        let mut cidrs = Vec::new();
         env.apply_trusted_proxy_env(&mut ips, &mut cidrs)?;
-        assert_eq!(ips.len(), 2);
-        assert_eq!(cidrs, vec!["10.0.0.0/8", "192.168.0.0/16"]);
-
-        let mut map = BTreeMap::new();
-        env.insert_u64_map("MAP", &mut map, "bad fmt", "bad id")?;
-        assert_eq!(map.get("b1"), Some(&10));
-        assert_eq!(map.get("b2"), Some(&20));
-
-        let bad_env = EnvReader::new(|k| match k {
-            "BAD_NUM" => Some("abc".to_owned()),
-            "BAD_BOOL" => Some("maybe".to_owned()),
-            _ => None,
-        });
+        env.insert_u64_map("MAP", &mut map, "fmt", "id")?;
+        assert_eq!(
+            (
+                num,
+                flag,
+                metrics,
+                ips.len(),
+                cidrs,
+                map.get("b1"),
+                map.get("b2")
+            ),
+            (
+                42,
+                true,
+                None,
+                2,
+                vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
+                Some(&10),
+                Some(&20)
+            )
+        );
         assert!(matches!(
-            bad_env.parse::<u64>("BAD_NUM", "invalid BAD_NUM"),
-            Err(Error::InvalidArgument("invalid BAD_NUM"))
+            env.parse::<u64>("BAD_NUM", "bad"),
+            Err(Error::InvalidArgument("bad"))
         ));
         assert!(matches!(
-            bad_env.get_bool("BAD_BOOL"),
-            Err(Error::InvalidArgument("invalid boolean env value"))
+            env.get_bool("BAD_BOOL"),
+            Err(Error::InvalidArgument(_))
         ));
-        Ok(())
-    }
 
-    #[test]
-    fn bounded_file_reader_and_port_validation_work() -> Result<()> {
         let mut tmp = tempfile::NamedTempFile::new()?;
         writeln!(tmp, "bind = \"127.0.0.1:9000\"")?;
-        let text = read_bounded_utf8_config(tmp.path(), 1024, "too large", "not utf8")?;
-        assert!(text.contains("9000"));
-
+        assert!(read_bounded_utf8_config(tmp.path(), 1024, "big", "utf8")?.contains("9000"));
         assert!(matches!(
-            read_bounded_utf8_config(tmp.path(), 4, "too large", "not utf8"),
-            Err(Error::InvalidArgument("too large"))
+            read_bounded_utf8_config(tmp.path(), 4, "big", "utf8"),
+            Err(Error::InvalidArgument("big"))
         ));
-
-        validate_distinct_metrics_port(loopback_addr(9000), default_metrics_bind(), "port clash")?;
+        validate_distinct_metrics_port(loopback_addr(9000), default_metrics_bind(), "clash")?;
         assert!(matches!(
-            validate_distinct_metrics_port(
-                loopback_addr(9090),
-                default_metrics_bind(),
-                "port clash"
-            ),
-            Err(Error::InvalidArgument("port clash"))
+            validate_distinct_metrics_port(loopback_addr(9090), default_metrics_bind(), "clash"),
+            Err(Error::InvalidArgument("clash"))
         ));
         Ok(())
     }

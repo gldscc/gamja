@@ -17,6 +17,8 @@ pub mod service_account;
 pub mod session;
 pub mod sigv4;
 pub mod sts;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod user;
 pub mod webdav;
 

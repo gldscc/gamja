@@ -11,62 +11,38 @@ use std::{
     },
 };
 
-struct ConcurrentBlobPort {
-    target_parallel: usize,
+struct ConcurrentBlob {
+    target: usize,
     active: AtomicUsize,
     peak: AtomicUsize,
     arrived: Mutex<usize>,
     cv: Condvar,
 }
-
-impl ConcurrentBlobPort {
-    fn new(target_parallel: usize) -> Self {
-        Self {
-            target_parallel,
-            active: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-            arrived: Mutex::new(0),
-            cv: Condvar::new(),
-        }
-    }
-}
-
-impl BlobPort for ConcurrentBlobPort {
+impl BlobPort for ConcurrentBlob {
     fn prepare(
         &self,
-        dataset: DatasetId,
-        operation: OperationId,
+        ds: DatasetId,
+        op: OperationId,
         input: &mut dyn Read,
     ) -> Result<PreparedReceipt> {
-        let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(current, Ordering::SeqCst);
-
-        let mut guard = self
-            .arrived
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("test lock poisoned".into()))?;
-        *guard += 1;
-        if *guard >= self.target_parallel {
+        let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(cur, Ordering::SeqCst);
+        let mut g = self.arrived.lock().unwrap();
+        *g += 1;
+        if *g >= self.target {
             self.cv.notify_all();
         } else {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while *guard < self.target_parallel {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
+            let dl = std::time::Instant::now() + Duration::from_secs(5);
+            while *g < self.target {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
                     break;
                 }
-                let (next, _) = self
-                    .cv
-                    .wait_timeout(guard, remaining)
-                    .map_err(|_| Error::ResourceExhausted("test condvar poisoned".into()))?;
-                guard = next;
+                g = self.cv.wait_timeout(g, rem).unwrap().0;
             }
         }
-        drop(guard);
-
-        let mut hash = blake3::Hasher::new();
-        let mut buf = [0u8; 1024];
-        let mut len = 0u64;
+        drop(g);
+        let (mut hash, mut buf, mut len) = (blake3::Hasher::new(), [0u8; 1024], 0u64);
         loop {
             let n = input.read(&mut buf)?;
             if n == 0 {
@@ -77,24 +53,22 @@ impl BlobPort for ConcurrentBlobPort {
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
         Ok(PreparedReceipt {
-            dataset_id: dataset,
-            operation_id: operation,
+            dataset_id: ds,
+            operation_id: op,
             content_hash: ChunkId(*hash.finalize().as_bytes()),
             logical_bytes: len,
         })
     }
-
     fn read_range(&self, _: &PreparedReceipt, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
         Err(Error::NotFound)
     }
-
     fn apply_decision(&self, _: &OperationDecision) -> Result<()> {
         Ok(())
     }
 }
 
 #[test]
-fn resolve_server_io_workers_uses_default_or_override() {
+fn multithread_server_io_workers_and_concurrent_connections() -> Result<()> {
     let mut cfg = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 7000)));
     assert_eq!(
         resolve_server_io_workers(&cfg),
@@ -102,49 +76,45 @@ fn resolve_server_io_workers_uses_default_or_override() {
     );
     cfg.io_worker_threads = Some(5);
     assert_eq!(resolve_server_io_workers(&cfg), 5);
-}
 
-#[test]
-fn multithread_server_serves_concurrent_connections_simultaneously() -> Result<()> {
-    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-    const CONNS: usize = 4;
-
-    let mut cfg = ServerConfig::loopback(0, TOKEN);
-    cfg.max_connections = 16;
-    cfg.max_workers = 8;
-    cfg.request_timeout = Duration::from_secs(5);
-    assert!(cfg.io_worker_threads.is_none());
-
-    let backend = Arc::new(ConcurrentBlobPort::new(CONNS));
-    let server = start_blob(cfg, backend.clone())?;
-    let addr = server.address();
-
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(CONNS);
-        for idx in 0..CONNS {
-            handles.push(scope.spawn(move || -> Result<()> {
-                let client = BlobClient::new(addr, TOKEN)?;
-                let payload = format!("concurrent-blob-{idx}");
-                let receipt = client.prepare(
-                    DatasetId(7),
-                    OperationId((idx + 1) as u128),
-                    &mut payload.as_bytes(),
-                )?;
-                assert_eq!(receipt.logical_bytes, payload.len() as u64);
-                assert_eq!(
-                    receipt.content_hash,
-                    ChunkId(*blake3::hash(payload.as_bytes()).as_bytes())
-                );
-                Ok(())
-            }));
+    const TOK: &str = "0123456789abcdef0123456789abcdef";
+    let mut cfg = ServerConfig::loopback(0, TOK);
+    (cfg.max_connections, cfg.max_workers, cfg.request_timeout) = (16, 8, Duration::from_secs(5));
+    let be = Arc::new(ConcurrentBlob {
+        target: 4,
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        arrived: Mutex::new(0),
+        cv: Condvar::new(),
+    });
+    let srv = start_blob(cfg, be.clone())?;
+    let addr = srv.address();
+    thread::scope(|s| -> Result<()> {
+        let hs: Vec<_> = (0..4)
+            .map(|i| {
+                s.spawn(move || -> Result<()> {
+                    let p = format!("concurrent-blob-{i}");
+                    let r = BlobClient::new(addr, TOK)?.prepare(
+                        DatasetId(7),
+                        OperationId((i + 1) as u128),
+                        &mut p.as_bytes(),
+                    )?;
+                    assert_eq!(
+                        (r.logical_bytes, r.content_hash),
+                        (
+                            p.len() as u64,
+                            ChunkId(*blake3::hash(p.as_bytes()).as_bytes())
+                        )
+                    );
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap()?;
         }
-        for handle in handles {
-            handle.join().expect("client thread panicked")?;
-        }
-        Ok::<(), Error>(())
+        Ok(())
     })?;
-
-    assert_eq!(backend.peak.load(Ordering::SeqCst), CONNS);
-    server.shutdown()?;
-    Ok(())
+    assert_eq!(be.peak.load(Ordering::SeqCst), 4);
+    srv.shutdown()
 }

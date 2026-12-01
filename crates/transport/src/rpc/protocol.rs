@@ -424,111 +424,63 @@ mod tests {
 
     #[tokio::test]
     async fn read_frame_with_buf_reuses_and_shrinks_without_corrupting_pipelined_frames() {
-        let (mut client_w, mut server_r) = tokio::io::duplex(2 * 1024 * 1024);
-        let small_a = Bytes::from(vec![0x11u8; 128]);
-        let large = Bytes::from(
-            (0..(RETAINED_READ_BUF_CAP + 4096))
-                .map(|i| (i % 251) as u8)
-                .collect::<Vec<_>>(),
-        );
-        let small_b = Bytes::from(vec![0x33u8; 256]);
-
-        let frames = [
+        let (mut cw, mut sr) = tokio::io::duplex(2 * 1024 * 1024);
+        let items = [
+            (QosTier::P1, opcode::CONTROL, 1u32, Bytes::new()),
             (
-                FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::CONTROL, 1, 0, 64).unwrap(),
-                Bytes::new(),
+                QosTier::P1,
+                opcode::OBJECTS_READ,
+                2,
+                Bytes::from(vec![0x11; 128]),
             ),
             (
-                FrameHeader::new(
-                    QosTier::P1,
-                    FLAG_FIN,
-                    opcode::OBJECTS_READ,
-                    2,
-                    small_a.len() as u32,
-                    64,
-                )
-                .unwrap(),
-                small_a.clone(),
+                QosTier::P1,
+                opcode::OBJECTS_WRITE,
+                3,
+                Bytes::from(
+                    (0..(RETAINED_READ_BUF_CAP + 4096))
+                        .map(|i| (i % 251) as u8)
+                        .collect::<Vec<_>>(),
+                ),
             ),
             (
-                FrameHeader::new(
-                    QosTier::P1,
-                    FLAG_FIN,
-                    opcode::OBJECTS_WRITE,
-                    3,
-                    large.len() as u32,
-                    64,
-                )
-                .unwrap(),
-                large.clone(),
-            ),
-            (
-                FrameHeader::new(
-                    QosTier::P0,
-                    FLAG_FIN,
-                    opcode::AGENT_STATUS,
-                    4,
-                    small_b.len() as u32,
-                    64,
-                )
-                .unwrap(),
-                small_b.clone(),
+                QosTier::P0,
+                opcode::AGENT_STATUS,
+                4,
+                Bytes::from(vec![0x33; 256]),
             ),
         ];
-
-        let writer = tokio::spawn(async move {
-            for (hdr, body) in &frames {
-                client_w.write_all(&hdr.encode()).await.unwrap();
+        let to_send = items.clone();
+        let w = tokio::spawn(async move {
+            for (qos, op, sid, body) in &to_send {
+                let h = FrameHeader::new(*qos, FLAG_FIN, *op, *sid, body.len() as u32, 64).unwrap();
+                cw.write_all(&h.encode()).await.unwrap();
                 if !body.is_empty() {
-                    client_w.write_all(body).await.unwrap();
+                    cw.write_all(body).await.unwrap();
                 }
             }
-            client_w.flush().await.unwrap();
+            cw.flush().await.unwrap();
         });
-
         let msgs = FrameReadErrorMessages {
-            header_timeout: "hdr timeout",
-            header_eof: "hdr eof",
-            body_timeout: "body timeout",
-            body_eof: "body eof",
+            header_timeout: "ht",
+            header_eof: "he",
+            body_timeout: "bt",
+            body_eof: "be",
         };
         let mut buf = BytesMut::new();
-        let timeout = Duration::from_secs(5);
-
-        let (h0, p0) = read_frame_with_buf(&mut server_r, &mut buf, timeout, &msgs)
-            .await
-            .unwrap();
-        assert_eq!(h0.stream_id, 1);
-        assert!(p0.is_empty());
-
-        let (h1, p1) = read_frame_with_buf(&mut server_r, &mut buf, timeout, &msgs)
-            .await
-            .unwrap();
-        assert_eq!(h1.stream_id, 2);
-        assert_eq!(p1, small_a);
-
-        let (h2, p2) = read_frame_with_buf(&mut server_r, &mut buf, timeout, &msgs)
-            .await
-            .unwrap();
-        assert_eq!(h2.stream_id, 3);
-        assert_eq!(p2, large);
-        assert!(
-            buf.capacity() <= RETAINED_READ_BUF_CAP,
-            "oversized read buffer must shrink below RETAINED_READ_BUF_CAP"
-        );
-
-        let (h3, p3) = read_frame_with_buf(&mut server_r, &mut buf, timeout, &msgs)
-            .await
-            .unwrap();
-        assert_eq!(h3.stream_id, 4);
-        assert_eq!(p3, small_b);
-        assert!(buf.capacity() <= RETAINED_READ_BUF_CAP);
-
-        writer.await.unwrap();
+        for (_, _, sid, exp) in items {
+            let (h, p) = read_frame_with_buf(&mut sr, &mut buf, Duration::from_secs(5), &msgs)
+                .await
+                .unwrap();
+            assert_eq!((h.stream_id, p), (sid, exp));
+            if sid >= 3 {
+                assert!(buf.capacity() <= RETAINED_READ_BUF_CAP);
+            }
+        }
+        w.await.unwrap();
     }
 
     struct VecSink(Vec<FrameParts>);
-
     impl FrameEmit for VecSink {
         async fn emit(&mut self, parts: FrameParts) -> Result<()> {
             self.0.push(parts);
@@ -538,70 +490,40 @@ mod tests {
 
     #[tokio::test]
     async fn emit_inline_request_handles_empty_single_and_multi_frame() {
-        // 0-byte inline body
-        let mut sink = VecSink(Vec::new());
-        emit_inline_request(
-            &mut sink,
-            InlineRequest {
-                qos: QosTier::P1,
-                opcode: opcode::CONTROL,
-                stream_id: 10,
-                head_bytes: Bytes::from_static(b"head"),
-                body: Bytes::new(),
-            },
-            || 64,
-        )
-        .await
-        .unwrap();
-        assert_eq!(sink.0.len(), 1);
-        assert!(sink.0[0].header.is_fin());
-        assert_eq!(sink.0[0].head, Bytes::from_static(b"head"));
-        assert!(sink.0[0].body.is_empty());
-
-        // Single-frame inline body
-        let mut sink = VecSink(Vec::new());
-        let body = Bytes::from(vec![0x5Au8; 1024]);
-        emit_inline_request(
-            &mut sink,
-            InlineRequest {
+        for (sid, body, multi) in [
+            (10u32, Bytes::new(), false),
+            (11, Bytes::from(vec![0x5A; 1024]), false),
+            (12, Bytes::from(vec![0x7C; MAX_FRAME_BODY + 128]), true),
+        ] {
+            let mut sink = VecSink(vec![]);
+            let req = InlineRequest {
                 qos: QosTier::P1,
                 opcode: opcode::OBJECTS_WRITE,
-                stream_id: 11,
+                stream_id: sid,
                 head_bytes: Bytes::from_static(b"head"),
                 body: body.clone(),
-            },
-            || 64,
-        )
-        .await
-        .unwrap();
-        assert_eq!(sink.0.len(), 1);
-        assert!(sink.0[0].header.is_fin());
-        assert_eq!(sink.0[0].body, body);
-
-        // Multi-frame overflow (> MAX_FRAME_BODY)
-        let mut sink = VecSink(Vec::new());
-        let big = Bytes::from(vec![0x7Cu8; MAX_FRAME_BODY + 128]);
-        emit_inline_request(
-            &mut sink,
-            InlineRequest {
-                qos: QosTier::P1,
-                opcode: opcode::OBJECTS_WRITE,
-                stream_id: 12,
-                head_bytes: Bytes::from_static(b"head"),
-                body: big.clone(),
-            },
-            || 64,
-        )
-        .await
-        .unwrap();
-        assert!(sink.0.len() > 2);
-        assert!(!sink.0[0].header.is_fin());
-        assert!(sink.0.last().unwrap().header.is_fin());
-        let mut reassembled = Vec::new();
-        for part in &sink.0[1..] {
-            reassembled.extend_from_slice(&part.head);
-            reassembled.extend_from_slice(&part.body);
+            };
+            emit_inline_request(&mut sink, req, || 64).await.unwrap();
+            if !multi {
+                assert_eq!(sink.0.len(), 1);
+                assert!(
+                    sink.0[0].header.is_fin()
+                        && sink.0[0].head == b"head"[..]
+                        && sink.0[0].body == body
+                );
+            } else {
+                assert!(
+                    sink.0.len() > 2
+                        && !sink.0[0].header.is_fin()
+                        && sink.0.last().unwrap().header.is_fin()
+                );
+                let reassembled: Vec<u8> = sink.0[1..]
+                    .iter()
+                    .flat_map(|p| p.head.iter().chain(&p.body))
+                    .copied()
+                    .collect();
+                assert_eq!(reassembled, body.as_ref());
+            }
         }
-        assert_eq!(reassembled, big.as_ref());
     }
 }

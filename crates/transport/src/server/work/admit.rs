@@ -256,27 +256,28 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[tokio::test]
-    async fn read_body_bytes_preserves_zero_copy_single_frame_and_multi_chunk_integrity() {
-        // 0-byte Mux body
-        let (_tx0, rx0) = mpsc::channel(1);
-        let empty = read_body_bytes(
-            InboundBody::Mux {
-                declared_len: Some(0),
-                rx: rx0,
-                eof: true,
-            },
-            1024,
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-        assert!(empty.is_empty());
+    async fn read_body_bytes_inline_mux_zero_copy_and_limits() {
+        let t = Duration::from_secs(2);
+        let (_, rx0) = mpsc::channel(1);
+        assert!(
+            read_body_bytes(
+                InboundBody::Mux {
+                    declared_len: Some(0),
+                    rx: rx0,
+                    eof: true
+                },
+                1024,
+                t
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
 
-        // Single-frame Mux body: zero-copy pointer preservation (no Bytes -> Vec<u8> copy)
-        let original = Bytes::from(vec![0xABu8; 4096]);
-        let expected_ptr = original.as_ptr();
+        let orig = Bytes::from(vec![0xAB; 4096]);
+        let ptr = orig.as_ptr();
         let (tx1, rx1) = mpsc::channel(2);
-        tx1.send(Ok(original)).await.unwrap();
+        tx1.send(Ok(orig)).await.unwrap();
         drop(tx1);
         let single = read_body_bytes(
             InboundBody::Mux {
@@ -285,107 +286,82 @@ mod tests {
                 eof: false,
             },
             8192,
-            Duration::from_secs(2),
+            t,
         )
         .await
         .unwrap();
-        assert_eq!(single.len(), 4096);
-        assert_eq!(single.as_ptr(), expected_ptr);
+        assert_eq!((single.len(), single.as_ptr()), (4096, ptr));
 
-        // Multi-chunk Mux body concatenates cleanly and respects bounds
         let (tx2, rx2) = mpsc::channel(4);
-        tx2.send(Ok(Bytes::from_static(b""))).await.unwrap();
-        tx2.send(Ok(Bytes::from_static(b"hello "))).await.unwrap();
-        tx2.send(Ok(Bytes::from_static(b"world!"))).await.unwrap();
+        for s in [&b""[..], b"hello ", b"world!"] {
+            tx2.send(Ok(Bytes::from_static(s))).await.unwrap();
+        }
         drop(tx2);
-        let multi = read_body_bytes(
-            InboundBody::Mux {
-                declared_len: None,
-                rx: rx2,
-                eof: false,
-            },
-            64,
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-        assert_eq!(multi, Bytes::from_static(b"hello world!"));
-
-        // Exceeding limit fails with ResourceExhausted
-        let (tx3, rx3) = mpsc::channel(2);
-        tx3.send(Ok(Bytes::from(vec![1u8; 32]))).await.unwrap();
-        tx3.send(Ok(Bytes::from(vec![2u8; 33]))).await.unwrap();
-        drop(tx3);
-        let over = read_body_bytes(
-            InboundBody::Mux {
-                declared_len: None,
-                rx: rx3,
-                eof: false,
-            },
-            64,
-            Duration::from_secs(2),
-        )
-        .await;
-        assert!(matches!(over, Err(Error::ResourceExhausted(_))));
-    }
-
-    #[tokio::test]
-    async fn inbound_body_inline_avoids_channel_and_preserves_zero_copy() {
-        let empty_none = InboundBody::Inline(None);
-        assert!(empty_none.is_end_stream());
-        assert_eq!(empty_none.size_hint_upper(), Some(0));
-        assert!(
-            read_body_bytes(empty_none, 64, Duration::from_secs(1))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        let empty_some = InboundBody::Inline(Some(Bytes::new()));
-        assert!(empty_some.is_end_stream());
-        assert_eq!(empty_some.size_hint_upper(), Some(0));
-        assert!(
-            limits::body(empty_some, 64, Duration::from_secs(1))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        let original = Bytes::from(vec![0x5Au8; 2048]);
-        let expected_ptr = original.as_ptr();
-        let inline = InboundBody::Inline(Some(original));
-        assert!(!inline.is_end_stream());
-        assert_eq!(inline.size_hint_upper(), Some(2048));
-        let collected = read_body_bytes(inline, 4096, Duration::from_secs(1))
+        assert_eq!(
+            read_body_bytes(
+                InboundBody::Mux {
+                    declared_len: None,
+                    rx: rx2,
+                    eof: false
+                },
+                64,
+                t
+            )
             .await
-            .unwrap();
-        assert_eq!(collected.len(), 2048);
-        assert_eq!(collected.as_ptr(), expected_ptr);
+            .unwrap(),
+            b"hello world!"[..]
+        );
 
-        let over = read_body_bytes(
-            InboundBody::Inline(Some(Bytes::from(vec![1u8; 65]))),
-            64,
-            Duration::from_secs(1),
-        )
-        .await;
-        assert!(matches!(over, Err(Error::ResourceExhausted(_))));
+        let (tx3, rx3) = mpsc::channel(2);
+        tx3.send(Ok(Bytes::from(vec![1; 32]))).await.unwrap();
+        tx3.send(Ok(Bytes::from(vec![2; 33]))).await.unwrap();
+        drop(tx3);
+        assert!(matches!(
+            read_body_bytes(
+                InboundBody::Mux {
+                    declared_len: None,
+                    rx: rx3,
+                    eof: false
+                },
+                64,
+                t
+            )
+            .await,
+            Err(Error::ResourceExhausted(_))
+        ));
+
+        for empty in [
+            InboundBody::Inline(None),
+            InboundBody::Inline(Some(Bytes::new())),
+        ] {
+            assert!(empty.is_end_stream() && empty.size_hint_upper() == Some(0));
+            assert!(read_body_bytes(empty, 64, t).await.unwrap().is_empty());
+        }
+        let orig2 = Bytes::from(vec![0x5A; 2048]);
+        let ptr2 = orig2.as_ptr();
+        let inl = InboundBody::Inline(Some(orig2));
+        assert!(!inl.is_end_stream() && inl.size_hint_upper() == Some(2048));
+        let col = read_body_bytes(inl, 4096, t).await.unwrap();
+        assert_eq!((col.len(), col.as_ptr()), (2048, ptr2));
+        assert!(matches!(
+            read_body_bytes(InboundBody::Inline(Some(Bytes::from(vec![1; 65]))), 64, t).await,
+            Err(Error::ResourceExhausted(_))
+        ));
 
         let (tx, rx) = mpsc::channel(4);
-        let reader_task = tokio::task::spawn_blocking(move || {
-            let mut reader = limits::InputReader::new(rx);
-            let mut pumped = Vec::new();
-            std::io::Read::read_to_end(&mut reader, &mut pumped).unwrap();
-            pumped
+        let rdr = tokio::task::spawn_blocking(move || {
+            let (mut r, mut out) = (limits::InputReader::new(rx), Vec::new());
+            std::io::Read::read_to_end(&mut r, &mut out).unwrap();
+            out
         });
         limits::pump(
             InboundBody::Inline(Some(Bytes::from_static(b"inline-pump"))),
             tx,
             64,
-            Duration::from_secs(1),
+            t,
         )
         .await;
-        let pumped = reader_task.await.unwrap();
-        assert_eq!(pumped, b"inline-pump");
+        assert_eq!(rdr.await.unwrap(), b"inline-pump");
     }
 
     #[tokio::test]
@@ -396,35 +372,31 @@ mod tests {
             credits.stats().classes[Class::S3 as usize].admission_wait_ns,
             0
         );
-
-        let timed_out = credits
-            .acquire_async(
-                Class::S3,
-                512,
-                tokio::time::Instant::now() + Duration::from_millis(10),
-            )
-            .await;
-        assert!(matches!(timed_out, Err(Error::ResourceExhausted(_))));
-        let after_timeout = credits.stats().classes[Class::S3 as usize];
-        assert_eq!(after_timeout.denied, 1);
-        assert!(after_timeout.admission_wait_ns > 0);
-
-        let credits_w = credits.clone();
-        let waiter = tokio::spawn(async move {
-            credits_w
+        assert!(matches!(
+            credits
                 .acquire_async(
                     Class::S3,
                     512,
-                    tokio::time::Instant::now() + Duration::from_secs(2),
+                    tokio::time::Instant::now() + Duration::from_millis(10)
                 )
-                .await
+                .await,
+            Err(Error::ResourceExhausted(_))
+        ));
+        let after_to = credits.stats().classes[Class::S3 as usize];
+        assert!(after_to.denied == 1 && after_to.admission_wait_ns > 0);
+        let cw = credits.clone();
+        let w = tokio::spawn(async move {
+            cw.acquire_async(
+                Class::S3,
+                512,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         drop(held);
-        let granted = waiter.await.unwrap().unwrap();
-        let after_grant = credits.stats().classes[Class::S3 as usize];
-        assert_eq!(after_grant.accepted, 2);
-        assert!(after_grant.admission_wait_ns > after_timeout.admission_wait_ns);
-        drop(granted);
+        let _g = w.await.unwrap().unwrap();
+        let after = credits.stats().classes[Class::S3 as usize];
+        assert!(after.accepted == 2 && after.admission_wait_ns > after_to.admission_wait_ns);
     }
 }

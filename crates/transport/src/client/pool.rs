@@ -535,49 +535,45 @@ mod tests {
     };
 
     const TEST_TOKEN: &str = "agent-pool-arcswap-test-token-32b";
-
-    fn endpoint(name: &str, replica: u8, port: u16, is_primary: bool) -> AgentEndpoint {
+    fn ep(name: &str, r: u8, port: u16, pri: bool) -> AgentEndpoint {
         AgentEndpoint {
-            node_id: name.to_owned(),
-            replica_id: Some(ReplicaId([replica; 16])),
+            node_id: name.into(),
+            replica_id: Some(ReplicaId([r; 16])),
             address: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-            is_primary,
+            is_primary: pri,
             ready: true,
         }
     }
 
     #[test]
-    fn agent_pool_arcswap_waitfree_reads_observe_monotonic_topology_updates() -> Result<()> {
+    fn agent_pool_arcswap_topology_and_cached_client_convergence() -> Result<()> {
         let pool = AgentPool::direct(
-            endpoint("agent-0", 1, 17100, true),
+            ep("agent-0", 1, 17100, true),
             AgentPoolConfig::loopback(TEST_TOKEN),
         )?;
         let group = ReplicaGroupId([7; 16]);
-        let barrier = Arc::new(Barrier::new(5));
-
-        thread::scope(|scope| {
+        let bar = Arc::new(Barrier::new(5));
+        thread::scope(|s| {
             for _ in 0..4 {
-                let p = pool.clone();
-                let b = Arc::clone(&barrier);
-                scope.spawn(move || {
+                let (p, b) = (pool.clone(), bar.clone());
+                s.spawn(move || {
                     b.wait();
-                    let mut last_gen = 0u64;
+                    let mut last = 0;
                     for _ in 0..256 {
-                        let generation = p.generation();
-                        assert!(generation >= last_gen);
-                        last_gen = generation;
-                        let ep = p.group_endpoint(group).unwrap();
-                        assert!(ep.ready);
-                        assert!(!p.endpoints().is_empty());
+                        let g = p.generation();
+                        assert!(
+                            g >= last
+                                && p.group_endpoint(group).unwrap().ready
+                                && !p.endpoints().is_empty()
+                        );
+                        last = g;
                     }
                 });
             }
-            barrier.wait();
+            bar.wait();
             for rev in 1..=64u64 {
-                let port = 17100 + (rev as u16);
-                let ep_a = endpoint("agent-a", 1, port, true);
-                let ep_b = endpoint("agent-b", 2, port + 100, false);
-                let groups = [ReplicaGroupRecord {
+                let port = 17100 + rev as u16;
+                let gs = [ReplicaGroupRecord {
                     group_id: group,
                     leader_replica: ReplicaId([2; 16]),
                     term: contracts::replication::AuthorityTerm(rev),
@@ -586,86 +582,90 @@ mod tests {
                     last_promotion_ms: rev,
                     sub_quorum_fail_closed: false,
                 }];
-                pool.replace_topology(rev, vec![ep_a, ep_b], &groups)
-                    .unwrap();
+                pool.replace_topology(
+                    rev,
+                    vec![
+                        ep("agent-a", 1, port, true),
+                        ep("agent-b", 2, port + 100, false),
+                    ],
+                    &gs,
+                )
+                .unwrap();
             }
         });
+        assert_eq!(
+            (
+                pool.revision(),
+                pool.generation(),
+                pool.group_endpoint(group)?.node_id.as_str()
+            ),
+            (64, 65, "agent-b")
+        );
 
-        assert_eq!(pool.revision(), 64);
-        assert_eq!(pool.generation(), 65);
-        assert_eq!(pool.group_endpoint(group)?.node_id, "agent-b");
-        Ok(())
-    }
-
-    #[test]
-    fn pooled_wrappers_arcswap_option_converge_and_preserve_newer_generation() -> Result<()> {
-        let pool = AgentPool::direct(
-            endpoint("agent-1", 1, 17200, true),
+        let p2 = AgentPool::direct(
+            ep("agent-1", 1, 17200, true),
             AgentPoolConfig::loopback(TEST_TOKEN),
         )?;
+        assert!(
+            p2.pooled_objects(None, Some("user"))?
+                .cached
+                .load()
+                .is_none()
+        );
+        assert!(
+            p2.pooled_state("ns")?.cached.load().is_none()
+                && p2.pooled_files(Some(DatasetId(1))).cached.load().is_none()
+        );
+        assert!(
+            p2.pooled_catalog().cached.load().is_none()
+                && p2.pooled_agent().cached.load().is_none()
+        );
 
-        let obj = pool.pooled_objects(None, Some("user"))?;
-        let state = pool.pooled_state("ns")?;
-        let files = pool.pooled_files(Some(DatasetId(1)));
-        let catalog = pool.pooled_catalog();
-        let agent = pool.pooled_agent();
-        assert!(obj.cached.load().is_none());
-        assert!(state.cached.load().is_none());
-        assert!(files.cached.load().is_none());
-        assert!(catalog.cached.load().is_none());
-        assert!(agent.cached.load().is_none());
-
-        // Concurrent resolve_cached calls for the same generation converge to a single Arc.
-        let cache: CachedClient<usize> = Arc::new(ArcSwapOption::empty());
-        let builds = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(8));
-        let resolved: Vec<Arc<usize>> = thread::scope(|scope| {
-            let handles: Vec<_> = (0..8)
+        let (cache, builds, bar2): (CachedClient<usize>, _, _) = (
+            Arc::new(ArcSwapOption::empty()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Barrier::new(8)),
+        );
+        let res: Vec<Arc<usize>> = thread::scope(|s| {
+            (0..8)
                 .map(|_| {
-                    let p = pool.clone();
-                    let c = Arc::clone(&cache);
-                    let b = Arc::clone(&barrier);
-                    let count = Arc::clone(&builds);
-                    scope.spawn(move || {
+                    let (p, c, b, cnt) = (p2.clone(), cache.clone(), bar2.clone(), builds.clone());
+                    s.spawn(move || {
                         b.wait();
-                        resolve_cached(&p, &c, || Ok(count.fetch_add(1, Ordering::SeqCst) + 1))
+                        resolve_cached(&p, &c, || Ok(cnt.fetch_add(1, Ordering::SeqCst) + 1))
                             .unwrap()
                     })
                 })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
         });
-        for item in &resolved {
-            assert!(Arc::ptr_eq(&resolved[0], item));
-        }
+        assert!(res.iter().all(|x| Arc::ptr_eq(&res[0], x)));
 
-        // Slow builder from generation 1 must never overwrite generation 2 already stored in cache.
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (proceed_tx, proceed_rx) = mpsc::channel();
-        let cache_slow = Arc::clone(&cache);
-        let pool_slow = pool.clone();
-        // Reset cache to empty while generation is 1 so the slow builder enters build().
+        let ((etx, erx), (ptx, prx)) = (mpsc::channel(), mpsc::channel());
         cache.store(None);
+        let (cs, ps) = (cache.clone(), p2.clone());
         let slow = thread::spawn(move || {
-            resolve_cached(&pool_slow, &cache_slow, || {
-                entered_tx.send(()).unwrap();
-                proceed_rx.recv().unwrap();
+            resolve_cached(&ps, &cs, || {
+                etx.send(()).unwrap();
+                prx.recv().unwrap();
                 Ok(111)
             })
             .unwrap()
         });
-        entered_rx.recv().unwrap();
-
-        pool.replace_endpoints(1, vec![endpoint("agent-2", 2, 17201, true)])?;
-        assert_eq!(pool.generation(), 2);
-        let newer = resolve_cached(&pool, &cache, || Ok(222))?;
-        assert_eq!(*newer, 222);
-
-        proceed_tx.send(()).unwrap();
-        let slow_res = slow.join().unwrap();
-        assert_eq!(*slow_res, 222);
-        assert_eq!(cache.load().as_ref().unwrap().0, 2);
-        assert_eq!(*cache.load().as_ref().unwrap().1, 222);
+        erx.recv().unwrap();
+        p2.replace_endpoints(1, vec![ep("agent-2", 2, 17201, true)])?;
+        assert_eq!(*resolve_cached(&p2, &cache, || Ok(222))?, 222);
+        ptx.send(()).unwrap();
+        assert_eq!(
+            (
+                *slow.join().unwrap(),
+                cache.load().as_ref().unwrap().0,
+                *cache.load().as_ref().unwrap().1
+            ),
+            (222, 2, 222)
+        );
         Ok(())
     }
 }

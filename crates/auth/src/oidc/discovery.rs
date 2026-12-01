@@ -474,261 +474,170 @@ async fn bounded(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>>
 mod tests {
     use super::*;
     use crate::oidc::{KeyCache, MAX_CACHED_ISSUERS};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    #[test]
-    fn discovery_and_key_caches_evict_oldest_beyond_17_issuers() {
-        let now = Instant::now();
-        let future = now + Duration::from_secs(300);
-
-        let dcache = DiscoveryCache::default();
-        let epoch = dcache.epoch();
-        for idx in 0..20 {
-            let issuer = format!("https://issuer-{idx}.example.com");
-            dcache.insert_if_epoch(
-                epoch,
-                issuer.clone(),
-                Discovery {
-                    issuer: issuer.clone(),
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                    jwks_uri: format!("{issuer}/jwks"),
-                    code_challenge_methods_supported: None,
-                },
-                future,
-                now,
-            );
+    fn disc(issuer: &str, suffix: &str) -> Discovery {
+        Discovery {
+            issuer: issuer.into(),
+            authorization_endpoint: None,
+            token_endpoint: None,
+            jwks_uri: format!("{issuer}/jwks{suffix}"),
+            code_challenge_methods_supported: None,
         }
-        assert_eq!(dcache.len(), MAX_CACHED_ISSUERS);
-        assert!(!dcache.contains_key("https://issuer-0.example.com"));
-        assert!(!dcache.contains_key("https://issuer-1.example.com"));
-        assert!(!dcache.contains_key("https://issuer-2.example.com"));
-        assert!(dcache.contains_key("https://issuer-19.example.com"));
-        dcache.clear();
-        assert_eq!(dcache.len(), 0);
-        assert_ne!(dcache.epoch(), epoch);
-
-        let kcache = KeyCache::default();
-        for idx in 0..20 {
-            let issuer = format!("https://issuer-{idx}.example.com");
-            kcache.insert_success(
-                0,
-                &issuer,
-                IssuerKeys {
-                    jwks_uri: format!("{issuer}/jwks"),
-                    via_override: false,
-                    entries: Vec::new(),
-                    expires: future,
-                    last_refresh: Some(now),
-                    failed_at: None,
-                    bytes: 128,
-                    seq: 0,
-                },
-                now,
-            );
+    }
+    fn spec(issuer: &str) -> IssuerSpec<'_> {
+        IssuerSpec {
+            issuer,
+            approved_endpoint_origins: &[],
+            jwks_uri_override: None,
+            cache_ttl: Duration::from_secs(60),
+            refresh_cooldown: Duration::from_secs(30),
         }
-        assert_eq!(kcache.len(), MAX_CACHED_ISSUERS);
-        assert!(!kcache.contains_key("https://issuer-0.example.com"));
-        assert!(kcache.contains_key("https://issuer-19.example.com"));
-        kcache.clear();
-        assert_eq!(kcache.len(), 0);
+    }
+    fn ikeys(issuer: &str, key: Option<DecodingKey>, future: Instant, now: Instant) -> IssuerKeys {
+        IssuerKeys {
+            jwks_uri: format!("{issuer}/jwks"),
+            via_override: false,
+            entries: key
+                .map(|k| {
+                    crate::oidc::CachedKey::new(
+                        "kid-1".into(),
+                        crate::oidc::KeyKind::Rsa,
+                        Some(Algorithm::RS256),
+                        k,
+                    )
+                })
+                .into_iter()
+                .collect(),
+            expires: future,
+            last_refresh: Some(now),
+            failed_at: None,
+            bytes: 128,
+            seq: 0,
+        }
     }
 
     #[test]
-    fn oidc_arcswap_caches_waitfree_concurrent_reads_clear_and_epoch_guard() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        let dcache = Arc::new(DiscoveryCache::default());
-        let kcache = Arc::new(KeyCache::default());
+    fn oidc_caches_eviction_epoch_guard_and_waitfree_concurrent_reads() {
         let now = Instant::now();
         let future = now + Duration::from_secs(300);
-        let test_key = DecodingKey::from_secret(b"not-used-as-rsa-only-for-cache-slot").unwrap();
+        let dcache = Arc::new(DiscoveryCache::default());
+        let kcache = Arc::new(KeyCache::default());
+        let key = DecodingKey::from_secret(b"not-used-as-rsa-only-for-cache-slot").unwrap();
 
-        // Epoch rollback prevention across clear().
-        let stale_d_epoch = dcache.epoch();
-        let stale_k_epoch = match kcache
+        // Eviction beyond MAX_CACHED_ISSUERS (17) + clear epoch bump.
+        let epoch = dcache.epoch();
+        for i in 0..20 {
+            let iss = format!("https://issuer-{i}.example.com");
+            dcache.insert_if_epoch(epoch, iss.clone(), disc(&iss, ""), future, now);
+            kcache.insert_success(0, &iss, ikeys(&iss, None, future, now), now);
+        }
+        assert_eq!(
+            (dcache.len(), kcache.len()),
+            (MAX_CACHED_ISSUERS, MAX_CACHED_ISSUERS)
+        );
+        assert!(
+            !dcache.contains_key("https://issuer-0.example.com")
+                && dcache.contains_key("https://issuer-19.example.com")
+        );
+        assert!(
+            !kcache.contains_key("https://issuer-0.example.com")
+                && kcache.contains_key("https://issuer-19.example.com")
+        );
+        dcache.clear();
+        kcache.clear();
+        assert!(dcache.len() == 0 && kcache.len() == 0 && dcache.epoch() != epoch);
+
+        // Stale epoch inserts after clear() are dropped.
+        let stale_d = dcache.epoch();
+        let KeyLookup::Fetch { epoch: stale_k } = kcache
             .check_under_refresh_lock(
-                &IssuerSpec {
-                    issuer: "https://stale.example.com",
-                    approved_endpoint_origins: &[],
-                    jwks_uri_override: None,
-                    cache_ttl: Duration::from_secs(60),
-                    refresh_cooldown: Duration::from_secs(30),
-                },
+                &spec("https://stale.example.com"),
                 "kid-1",
                 Algorithm::RS256,
                 now,
             )
             .unwrap()
-        {
-            KeyLookup::Fetch { epoch } => epoch,
-            KeyLookup::Hit(_) => panic!("expected cache miss"),
+        else {
+            panic!("expected miss");
         };
-
         dcache.clear();
         kcache.clear();
-
         dcache.insert_if_epoch(
-            stale_d_epoch,
-            "https://stale.example.com".to_owned(),
-            Discovery {
-                issuer: "https://stale.example.com".to_owned(),
-                authorization_endpoint: None,
-                token_endpoint: None,
-                jwks_uri: "https://stale.example.com/jwks".to_owned(),
-                code_challenge_methods_supported: None,
-            },
+            stale_d,
+            "https://stale.example.com".into(),
+            disc("https://stale.example.com", ""),
             future,
             now,
         );
         kcache.insert_success(
-            stale_k_epoch,
+            stale_k,
             "https://stale.example.com",
-            IssuerKeys {
-                jwks_uri: "https://stale.example.com/jwks".to_owned(),
-                via_override: false,
-                entries: vec![crate::oidc::CachedKey::new(
-                    "kid-1".to_owned(),
-                    crate::oidc::KeyKind::Rsa,
-                    Some(Algorithm::RS256),
-                    test_key.clone(),
-                )],
-                expires: future,
-                last_refresh: Some(now),
-                failed_at: None,
-                bytes: 64,
-                seq: 0,
-            },
+            ikeys("https://stale.example.com", Some(key.clone()), future, now),
             now,
         );
-        assert_eq!(dcache.len(), 0);
-        assert_eq!(kcache.len(), 0);
+        assert_eq!((dcache.len(), kcache.len()), (0, 0));
 
-        // Concurrent wait-free reads across all 17 issuer slots while updates occur.
-        let stop = Arc::new(AtomicBool::new(false));
-        let readers_started = Arc::new(AtomicUsize::new(0));
+        // Concurrent wait-free reads across all 17 slots during updates.
         let issuers: Vec<String> = (0..MAX_CACHED_ISSUERS)
             .map(|i| format!("https://workload-{i}.example.com"))
             .collect();
-        let d_epoch = dcache.epoch();
-        for issuer in &issuers {
-            dcache.insert_if_epoch(
-                d_epoch,
-                issuer.clone(),
-                Discovery {
-                    issuer: issuer.clone(),
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                    jwks_uri: format!("{issuer}/jwks"),
-                    code_challenge_methods_supported: None,
-                },
-                future,
-                now,
-            );
-            let k_epoch = match kcache
-                .check_under_refresh_lock(
-                    &IssuerSpec {
-                        issuer,
-                        approved_endpoint_origins: &[],
-                        jwks_uri_override: None,
-                        cache_ttl: Duration::from_secs(60),
-                        refresh_cooldown: Duration::from_secs(30),
-                    },
-                    "kid-1",
-                    Algorithm::RS256,
-                    now,
-                )
+        let de = dcache.epoch();
+        for iss in &issuers {
+            dcache.insert_if_epoch(de, iss.clone(), disc(iss, ""), future, now);
+            let KeyLookup::Fetch { epoch: ke } = kcache
+                .check_under_refresh_lock(&spec(iss), "kid-1", Algorithm::RS256, now)
                 .unwrap()
-            {
-                KeyLookup::Fetch { epoch } => epoch,
-                KeyLookup::Hit(_) => panic!("unexpected hit"),
+            else {
+                panic!("unexpected hit");
             };
-            kcache.insert_success(
-                k_epoch,
-                issuer,
-                IssuerKeys {
-                    jwks_uri: format!("{issuer}/jwks"),
-                    via_override: false,
-                    entries: vec![crate::oidc::CachedKey::new(
-                        "kid-1".to_owned(),
-                        crate::oidc::KeyKind::Rsa,
-                        Some(Algorithm::RS256),
-                        test_key.clone(),
-                    )],
-                    expires: future,
-                    last_refresh: Some(now),
-                    failed_at: None,
-                    bytes: 128,
-                    seq: 0,
-                },
-                now,
-            );
+            kcache.insert_success(ke, iss, ikeys(iss, Some(key.clone()), future, now), now);
         }
-
-        std::thread::scope(|scope| {
+        let (stop, started) = (AtomicBool::new(false), AtomicUsize::new(0));
+        std::thread::scope(|s| {
             for _ in 0..4 {
-                let d_ref = &dcache;
-                let k_ref = &kcache;
-                let issuers_ref = &issuers;
-                let stop_ref = &stop;
-                let started_ref = &readers_started;
-                scope.spawn(move || {
-                    started_ref.fetch_add(1, Ordering::AcqRel);
+                s.spawn(|| {
+                    started.fetch_add(1, Ordering::AcqRel);
                     let mut reads = 0usize;
-                    while reads < 32 || !stop_ref.load(Ordering::Acquire) {
-                        let issuer = &issuers_ref[reads % issuers_ref.len()];
-                        let doc = d_ref
-                            .get(issuer, Instant::now(), false)
-                            .unwrap()
-                            .expect("cached discovery");
-                        assert_eq!(doc.issuer, *issuer);
-                        let hit = k_ref.get(
-                            &IssuerSpec {
-                                issuer,
-                                approved_endpoint_origins: &[],
-                                jwks_uri_override: None,
-                                cache_ttl: Duration::from_secs(60),
-                                refresh_cooldown: Duration::from_secs(30),
-                            },
-                            "kid-1",
-                            Algorithm::RS256,
-                            Instant::now(),
+                    while reads < 32 || !stop.load(Ordering::Acquire) {
+                        let iss = &issuers[reads % issuers.len()];
+                        assert_eq!(
+                            dcache
+                                .get(iss, Instant::now(), false)
+                                .unwrap()
+                                .unwrap()
+                                .issuer,
+                            *iss
                         );
-                        assert!(hit.is_some());
-                        assert_eq!(k_ref.stats().0, MAX_CACHED_ISSUERS);
+                        assert!(
+                            kcache
+                                .get(&spec(iss), "kid-1", Algorithm::RS256, Instant::now())
+                                .is_some()
+                        );
+                        assert_eq!(kcache.stats().0, MAX_CACHED_ISSUERS);
                         reads += 1;
                     }
                 });
             }
-            while readers_started.load(Ordering::Acquire) < 4 {
+            while started.load(Ordering::Acquire) < 4 {
                 std::thread::yield_now();
             }
-            for round in 0..8 {
-                let issuer = &issuers[round % issuers.len()];
-                let e = dcache.epoch();
+            for r in 0..8 {
+                let iss = &issuers[r % issuers.len()];
                 dcache.insert_if_epoch(
-                    e,
-                    issuer.clone(),
-                    Discovery {
-                        issuer: issuer.clone(),
-                        authorization_endpoint: None,
-                        token_endpoint: None,
-                        jwks_uri: format!("{issuer}/jwks?v={round}"),
-                        code_challenge_methods_supported: None,
-                    },
+                    dcache.epoch(),
+                    iss.clone(),
+                    disc(iss, &format!("?v={r}")),
                     Instant::now() + Duration::from_secs(300),
                     Instant::now(),
                 );
-                assert!(dcache.len() <= MAX_CACHED_ISSUERS);
-                assert!(kcache.len() <= MAX_CACHED_ISSUERS);
+                assert!(dcache.len() <= MAX_CACHED_ISSUERS && kcache.len() <= MAX_CACHED_ISSUERS);
             }
             stop.store(true, Ordering::Release);
         });
-
         dcache.clear();
         kcache.clear();
-        assert_eq!(dcache.len(), 0);
-        assert_eq!(kcache.len(), 0);
         assert_eq!(kcache.stats(), (0, 0));
     }
 }

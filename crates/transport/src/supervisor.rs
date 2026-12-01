@@ -493,123 +493,76 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn shutdown_wakes_sleeping_worker_immediately() {
-        let (started_tx, started_rx) = mpsc::channel();
-        let worker = SupervisedWorker::spawn("test-sleep-wake", move |signal| {
-            let _ = started_tx.send(());
-            while signal.wait_interval(Duration::from_secs(60)) {}
+    fn worker_wake_lifo_shutdown_idempotency_and_failure_observation() {
+        let (stx, srx) = mpsc::channel();
+        let w = SupervisedWorker::spawn("sleep", move |s| {
+            let _ = stx.send(());
+            while s.wait_interval(Duration::from_secs(60)) {}
             Ok(())
         })
-        .expect("spawn");
+        .unwrap();
+        srx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let t0 = Instant::now();
+        w.shutdown().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
 
-        started_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("started");
-        let start = Instant::now();
-        worker.shutdown().expect("clean shutdown");
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "shutdown took {:?}; expected immediate condvar wakeup",
-            start.elapsed()
-        );
-    }
-
-    #[test]
-    fn wake_triggers_early_woken_outcome_before_shutdown() {
         let (tx, rx) = mpsc::channel();
-        let worker = SupervisedWorker::spawn("test-wake", move |signal| {
-            let first = signal.wait_timeout(Duration::from_secs(30));
-            let _ = tx.send(first);
-            let second = signal.wait_timeout(Duration::from_secs(30));
-            let _ = tx.send(second);
+        let w2 = SupervisedWorker::spawn("wake", move |s| {
+            let _ = tx.send(s.wait_timeout(Duration::from_secs(30)));
+            let _ = tx.send(s.wait_timeout(Duration::from_secs(30)));
             Ok(())
         })
-        .expect("spawn");
-
+        .unwrap();
         thread::sleep(Duration::from_millis(20));
-        worker.wake();
+        w2.wake();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2))
-                .expect("wake outcome"),
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             WaitOutcome::Woken
         );
-        worker.shutdown().expect("shutdown");
+        w2.shutdown().unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2))
-                .expect("shutdown outcome"),
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             WaitOutcome::Shutdown
         );
-    }
 
-    #[test]
-    fn supervisor_tears_down_workers_in_lifo_order() {
         let order = Arc::new(Mutex::new(Vec::new()));
         let sup = TaskSupervisor::new();
-        for label in ["first", "second", "third"] {
-            let order_ref = order.clone();
-            sup.spawn(format!("worker-{label}"), move |signal| {
-                while !signal.is_stopped() {
-                    if !signal.wait_interval(Duration::from_secs(30)) {
-                        break;
-                    }
-                }
-                order_ref.lock().unwrap().push(label);
+        for lbl in ["first", "second", "third"] {
+            let o = order.clone();
+            sup.spawn(format!("w-{lbl}"), move |s| {
+                while !s.is_stopped() && s.wait_interval(Duration::from_secs(30)) {}
+                o.lock().unwrap().push(lbl);
                 Ok(())
             })
-            .expect("spawn");
+            .unwrap();
         }
-
         assert_eq!(sup.len(), 3);
-        sup.shutdown().expect("shutdown");
-        assert!(sup.is_empty());
-        assert_eq!(*order.lock().unwrap(), vec!["third", "second", "first"]);
-    }
+        sup.shutdown().unwrap();
+        sup.shutdown().unwrap();
+        assert!(sup.is_empty() && *order.lock().unwrap() == vec!["third", "second", "first"]);
 
-    #[test]
-    fn double_shutdown_and_drop_are_idempotent() {
-        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hook_ref = hook_calls.clone();
-        let worker = SupervisedWorker::spawn("test-idempotent", move |signal| {
-            while signal.wait_interval(Duration::from_secs(30)) {}
+        let hooks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hc = hooks.clone();
+        let w3 = SupervisedWorker::spawn("idem", |s| {
+            while s.wait_interval(Duration::from_secs(30)) {}
             Ok(())
         })
-        .expect("spawn")
+        .unwrap()
         .with_on_shutdown(move || {
-            hook_ref.fetch_add(1, Ordering::SeqCst);
+            hc.fetch_add(1, Ordering::SeqCst);
         });
+        w3.shutdown().unwrap();
+        w3.shutdown().unwrap();
+        drop(w3);
+        assert_eq!(hooks.load(Ordering::SeqCst), 1);
 
-        worker.shutdown().expect("first shutdown");
-        worker.shutdown().expect("second shutdown");
-        drop(worker);
-        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
-
-        let sup = TaskSupervisor::new();
-        sup.spawn("sup-worker", |signal| {
-            while signal.wait_interval(Duration::from_secs(30)) {}
-            Ok(())
-        })
-        .expect("spawn");
-        sup.shutdown().expect("first sup shutdown");
-        sup.shutdown().expect("second sup shutdown");
-    }
-
-    #[test]
-    fn observes_worker_panic_and_error() {
-        let panicking = SupervisedWorker::spawn("test-panic", |_signal| -> Result<()> {
-            panic!("boom");
-        })
-        .expect("spawn panic");
-        let err = panicking.shutdown().expect_err("panic must return error");
-        assert!(panicking.has_failed());
-        assert!(panicking.is_finished());
-        assert!(err.to_string().contains("panicked"));
-
-        let failing = SupervisedWorker::spawn("test-err", |_signal| {
-            Err(Error::InvalidArgument("bad worker input"))
-        })
-        .expect("spawn err");
-        let err = failing.shutdown().expect_err("err must propagate");
-        assert!(failing.has_failed());
-        assert!(matches!(err, Error::InvalidArgument(_)));
+        let pan = SupervisedWorker::spawn("panic", |_| -> Result<()> { panic!("boom") }).unwrap();
+        assert!(
+            pan.shutdown().unwrap_err().to_string().contains("panicked")
+                && pan.has_failed()
+                && pan.is_finished()
+        );
+        let fail = SupervisedWorker::spawn("err", |_| Err(Error::InvalidArgument("bad"))).unwrap();
+        assert!(matches!(fail.shutdown(), Err(Error::InvalidArgument(_))) && fail.has_failed());
     }
 }

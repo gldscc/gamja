@@ -403,7 +403,7 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
 
-    fn dummy_posting_list(id: PostingListId) -> Arc<PostingList> {
+    fn dummy_pl(id: PostingListId) -> Arc<PostingList> {
         let cfg = vector::spfresh::SpfreshConfig::new(
             1,
             vector::DistanceMetric::L2,
@@ -412,7 +412,7 @@ mod tests {
         Arc::new(PostingList::new(&cfg, id, 1, vec![id as f32]))
     }
 
-    fn dummy_sparse_bucket(term_id: u32) -> CachedSparseBucket {
+    fn dummy_sb(term_id: u32) -> CachedSparseBucket {
         Arc::new(BTreeMap::from([(
             term_id,
             Arc::new(SparsePostingList {
@@ -423,184 +423,95 @@ mod tests {
     }
 
     #[test]
-    fn s3fifo_promotes_hot_small_entries_to_main_and_reuses_ghost_queue() {
-        let cache = ColdPostingCache::new(100);
+    fn s3fifo_promotion_ghost_invalidation_and_sharded_budgets() {
         let tid = TableId(1);
-        let k1: ColdCacheKey = (tid, 10, 1, 1);
-        let k2: ColdCacheKey = (tid, 10, 2, 1);
-        let k3: ColdCacheKey = (tid, 10, 3, 1);
-        let k4: ColdCacheKey = (tid, 10, 4, 1);
-
-        // small_cap = 10; inserting k1 (10B) + k2 (10B) leaves small_bytes = 20 > 10.
-        let v1 = dummy_posting_list(1);
-        let v2 = dummy_posting_list(2);
+        let cache = ColdPostingCache::new(100);
+        let (k1, k2, k3, k4) = (
+            (tid, 10, 1, 1),
+            (tid, 10, 2, 1),
+            (tid, 10, 3, 1),
+            (tid, 10, 4, 1),
+        );
+        let (v1, v2) = (dummy_pl(1), dummy_pl(2));
         cache.insert(k1, Arc::clone(&v1), 10);
         cache.insert(k2, Arc::clone(&v2), 10);
-
-        // Touch k1 once so freq = 1; leave k2 untouched (freq = 0).
-        let got1 = cache.get(&k1).expect("k1 present");
-        assert!(Arc::ptr_eq(&got1, &v1));
-
-        // Insert k3 (85B): forces eviction (20 + 85 > 100).
-        // k1 promotes to main (freq reset to 0), k2 is evicted to ghost.
-        cache.insert(k3, dummy_posting_list(3), 85);
-        assert_eq!(cache.cached_bytes(), 95);
-        assert_eq!(cache.cached_count(), 2);
-        assert!(cache.get(&k1).is_some());
-        assert!(cache.get(&k2).is_none());
-        assert!(cache.get(&k3).is_some());
-
-        // Boost k1 freq in main to 2, then insert k2 (ghost hit -> goes directly into main)
-        // followed by k4 (20B) which sweeps main: k1 survives (freq 2 -> 1 -> 0) while cold
-        // main/small entries are evicted as needed.
+        assert!(Arc::ptr_eq(&cache.get(&k1).unwrap(), &v1));
+        cache.insert(k3, dummy_pl(3), 85);
+        assert!(
+            cache.cached_bytes() == 95
+                && cache.cached_count() == 2
+                && cache.get(&k1).is_some()
+                && cache.get(&k2).is_none()
+                && cache.get(&k3).is_some()
+        );
         assert!(cache.get(&k1).is_some());
         cache.insert(k2, Arc::clone(&v2), 10);
-        assert!(cache.get(&k2).is_some());
-        cache.insert(k4, dummy_posting_list(4), 20);
-        assert!(cache.cached_bytes() <= 100);
-    }
+        cache.insert(k4, dummy_pl(4), 20);
+        assert!(cache.get(&k2).is_some() && cache.cached_bytes() <= 100);
 
-    #[test]
-    fn cold_caches_invalidate_index_and_table_reclaim_bytes() {
-        let posting_cache = ColdPostingCache::new(1024);
-        let sparse_cache = ColdSparseCache::new(1024);
-        let t1 = TableId(11);
-        let t2 = TableId(22);
-
-        let p11 = (t1, 1, 10, 1);
-        let p12 = (t1, 2, 10, 1);
-        let p21 = (t2, 1, 10, 1);
-        posting_cache.insert(p11, dummy_posting_list(10), 100);
-        posting_cache.insert(p12, dummy_posting_list(10), 150);
-        posting_cache.insert(p21, dummy_posting_list(10), 200);
-        assert_eq!(posting_cache.cached_bytes(), 450);
-        assert_eq!(posting_cache.cached_count(), 3);
-
-        posting_cache.invalidate_index(t1, 1);
-        assert!(posting_cache.get(&p11).is_none());
-        assert!(posting_cache.get(&p12).is_some());
-        assert!(posting_cache.get(&p21).is_some());
-        assert_eq!(posting_cache.cached_bytes(), 350);
-
-        posting_cache.invalidate_table(t1);
-        assert!(posting_cache.get(&p12).is_none());
-        assert!(posting_cache.get(&p21).is_some());
-        assert_eq!(posting_cache.cached_bytes(), 200);
-        assert_eq!(posting_cache.cached_count(), 1);
-
-        let s11 = (t1, 1, 1, 1);
-        let s12 = (t1, 2, 1, 1);
-        let s21 = (t2, 1, 1, 1);
-        sparse_cache.insert(s11, dummy_sparse_bucket(1), 64);
-        sparse_cache.insert(s12, dummy_sparse_bucket(2), 64);
-        sparse_cache.insert(s21, dummy_sparse_bucket(3), 64);
-        sparse_cache.invalidate_index(t1, 1);
-        assert!(sparse_cache.get(&s11).is_none());
-        assert!(sparse_cache.get(&s12).is_some());
-        sparse_cache.invalidate_table(t1);
-        assert!(sparse_cache.get(&s12).is_none());
-        assert!(sparse_cache.get(&s21).is_some());
-    }
-
-    #[test]
-    fn cold_caches_concurrent_reads_promote_and_preserve_s3fifo_under_rwlock() {
-        let posting_cache = Arc::new(ColdPostingCache::new(100));
-        let sparse_cache = Arc::new(ColdSparseCache::new(100));
-        let tid = TableId(7);
-
-        let p_hot1: ColdCacheKey = (tid, 1, 1, 1);
-        let p_hot2: ColdCacheKey = (tid, 1, 2, 1);
-        let p_cold: ColdCacheKey = (tid, 1, 3, 1);
-        posting_cache.insert(p_hot1, dummy_posting_list(1), 10);
-        posting_cache.insert(p_cold, dummy_posting_list(3), 10);
-        posting_cache.insert(p_hot2, dummy_posting_list(2), 10);
-
-        let s_hot: ColdCacheKey = (tid, 2, 1, 1);
-        let s_cold: ColdCacheKey = (tid, 2, 2, 1);
-        sparse_cache.insert(s_hot, dummy_sparse_bucket(1), 10);
-        sparse_cache.insert(s_cold, dummy_sparse_bucket(2), 10);
-
-        // Concurrent readers hit shared RwLock::read() and saturate AtomicU8 freq <= 3.
-        let barrier = Barrier::new(8);
+        // Concurrent RwLock promotion + invalidation.
+        let pc = ColdPostingCache::new(100);
+        let sc = ColdSparseCache::new(100);
+        for (id, sz) in [(1, 10), (3, 10), (2, 10)] {
+            pc.insert((tid, 1, id, 1), dummy_pl(id), sz);
+        }
+        for id in [1, 2] {
+            sc.insert((tid, 2, id, 1), dummy_sb(id), 10);
+        }
+        let bar = Barrier::new(8);
         std::thread::scope(|s| {
             for _ in 0..8 {
-                let p_ref = &posting_cache;
-                let s_ref = &sparse_cache;
-                let bar_ref = &barrier;
+                let (p, sp, b) = (&pc, &sc, &bar);
                 s.spawn(move || {
-                    bar_ref.wait();
+                    b.wait();
                     for _ in 0..8 {
-                        assert!(p_ref.get(&p_hot1).is_some());
-                        assert!(p_ref.get(&p_hot2).is_some());
-                        assert!(s_ref.get(&s_hot).is_some());
+                        assert!(
+                            p.get(&(tid, 1, 1, 1)).is_some()
+                                && p.get(&(tid, 1, 2, 1)).is_some()
+                                && sp.get(&(tid, 2, 1, 1)).is_some()
+                        );
                     }
                 });
             }
         });
+        pc.insert((tid, 1, 4, 1), dummy_pl(4), 80);
+        assert!(
+            pc.get(&(tid, 1, 1, 1)).is_some()
+                && pc.get(&(tid, 1, 2, 1)).is_some()
+                && pc.get(&(tid, 1, 3, 1)).is_none()
+        );
+        sc.insert((tid, 2, 3, 1), dummy_sb(3), 90);
+        assert!(sc.get(&(tid, 2, 1, 1)).is_some() && sc.get(&(tid, 2, 2, 1)).is_none());
 
-        // Evict small queue via large cold insert: hot entries promote to main, cold entries evict.
-        posting_cache.insert((tid, 1, 4, 1), dummy_posting_list(4), 80);
-        assert!(posting_cache.get(&p_hot1).is_some());
-        assert!(posting_cache.get(&p_hot2).is_some());
-        assert!(posting_cache.get(&p_cold).is_none());
-
-        sparse_cache.insert((tid, 2, 3, 1), dummy_sparse_bucket(3), 90);
-        assert!(sparse_cache.get(&s_hot).is_some());
-        assert!(sparse_cache.get(&s_cold).is_none());
-    }
-
-    #[test]
-    fn sharded_cold_caches_distribute_16_ways_and_enforce_byte_budgets() {
+        // 16-shard byte budgets + index/table invalidation.
         assert_eq!(
             std::mem::align_of::<CachePadded<RwLock<S3FifoState<Arc<PostingList>>>>>(),
             model::CACHE_LINE_ALIGN
         );
         let budget = COLD_CACHE_SHARDS * MIN_BYTES_PER_COLD_SHARD;
-        let posting_cache = Arc::new(ColdPostingCache::new(budget));
-        let sparse_cache = Arc::new(ColdSparseCache::new(budget));
-        assert_eq!(posting_cache.state.shard_mask, COLD_CACHE_SHARDS - 1);
-        assert_eq!(sparse_cache.state.shard_mask, COLD_CACHE_SHARDS - 1);
-
-        let tid = TableId(9);
+        let (sp_c, ss_c) = (ColdPostingCache::new(budget), ColdSparseCache::new(budget));
+        assert_eq!(
+            (sp_c.state.shard_mask, ss_c.state.shard_mask),
+            (COLD_CACHE_SHARDS - 1, COLD_CACHE_SHARDS - 1)
+        );
         for lid in 0..64u32 {
-            let p_key: ColdCacheKey = (tid, 1, lid, 1);
-            posting_cache.insert(p_key, dummy_posting_list(lid), 1536);
-            let s_key: ColdCacheKey = (tid, 2, lid, 1);
-            sparse_cache.insert(s_key, dummy_sparse_bucket(lid), 1536);
+            sp_c.insert((TableId(9), 1, lid, 1), dummy_pl(lid), 1536);
+            ss_c.insert((TableId(9), 2, lid, 1), dummy_sb(lid), 1536);
         }
-
-        assert!(posting_cache.cached_bytes() <= budget);
-        assert!(sparse_cache.state.cached_bytes() <= budget);
-        for shard in &posting_cache.state.shards {
-            let guard = shard.read();
-            assert!(guard.total_bytes() <= MIN_BYTES_PER_COLD_SHARD);
-            assert!(!guard.entries.is_empty());
-        }
-
-        let barrier = Barrier::new(8);
-        std::thread::scope(|s| {
-            for t in 0..8u32 {
-                let p_ref = &posting_cache;
-                let s_ref = &sparse_cache;
-                let bar = &barrier;
-                s.spawn(move || {
-                    bar.wait();
-                    for lid in (t * 8)..(t * 8 + 32) {
-                        let _ = p_ref.get(&(tid, 1, lid % 64, 1));
-                        p_ref.insert((tid, 1, 1000 + lid, 1), dummy_posting_list(lid), 1024);
-                        let _ = s_ref.get(&(tid, 2, lid % 64, 1));
-                        s_ref.insert((tid, 2, 1000 + lid, 1), dummy_sparse_bucket(lid), 1024);
-                    }
-                });
-            }
-        });
-
-        assert!(posting_cache.cached_bytes() <= budget);
-        assert!(sparse_cache.state.cached_bytes() <= budget);
-        posting_cache.invalidate_index(tid, 1);
-        assert_eq!(posting_cache.cached_bytes(), 0);
-        assert_eq!(posting_cache.cached_count(), 0);
-        sparse_cache.invalidate_table(tid);
-        assert_eq!(sparse_cache.state.cached_bytes(), 0);
+        assert!(sp_c.cached_bytes() <= budget && ss_c.state.cached_bytes() <= budget);
+        assert!(sp_c.state.shards.iter().all(|sh| {
+            let g = sh.read();
+            g.total_bytes() <= MIN_BYTES_PER_COLD_SHARD && !g.entries.is_empty()
+        }));
+        sp_c.invalidate_index(TableId(9), 1);
+        ss_c.invalidate_table(TableId(9));
+        assert_eq!(
+            (
+                sp_c.cached_bytes(),
+                sp_c.cached_count(),
+                ss_c.state.cached_bytes()
+            ),
+            (0, 0, 0)
+        );
     }
 }

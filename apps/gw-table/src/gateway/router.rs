@@ -429,143 +429,29 @@ async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{admission::TableAdmissionController, auth_sigv4::SigV4Verifier};
-    use contracts::table::{
-        CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionId,
-        PartitionRange, TableId, TablePort, TableSchema, VectorSearchPort,
+    use crate::{
+        admission::TableAdmissionController,
+        test_support::{MapCluster, StubPort, make_verifier},
     };
-    use std::{collections::BTreeMap, time::Instant};
+    use std::time::Instant;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
-    use transport::{
-        CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply,
-        ListTablesReply, ListTablesRequest,
-    };
-
-    struct DummyBackend;
-
-    impl TableControlPlane for DummyBackend {
-        fn create_table(
-            &self,
-            _req: &CreateTableRequest,
-        ) -> std::result::Result<CreateTableReply, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn describe_table(
-            &self,
-            _table_name: &str,
-        ) -> std::result::Result<DescribeTableReply, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn list_tables(
-            &self,
-            _req: &ListTablesRequest,
-        ) -> std::result::Result<ListTablesReply, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn delete_table(
-            &self,
-            _table_name: &str,
-        ) -> std::result::Result<DeleteTableReply, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-    }
-
-    impl PartitionExecutor for DummyBackend {
-        fn resolve_schema(
-            &self,
-            _table_name: &str,
-        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn resolve_schema_by_id(
-            &self,
-            _table_id: TableId,
-        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn directory(
-            &self,
-            _table_id: TableId,
-        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn refresh_directory(
-            &self,
-            _table_id: TableId,
-        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn route_key(
-            &self,
-            _table_id: TableId,
-            _pk_bytes: &[u8],
-        ) -> std::result::Result<PartitionRange, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn port_for_partition(
-            &self,
-            _table_id: TableId,
-            _partition_id: PartitionId,
-        ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-    }
-
-    impl VectorGatewayBackend for DummyBackend {
-        fn vector_port_for_partition(
-            &self,
-            _table_id: TableId,
-            _partition_id: PartitionId,
-        ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn primary_vector_port(
-            &self,
-        ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-
-        fn compact_vectors_cluster(
-            &self,
-            _req: &CompactVectorsReq,
-        ) -> std::result::Result<CompactVectorsResp, DynamoError> {
-            Err(DynamoError::not_found("unused"))
-        }
-    }
 
     #[tokio::test]
     async fn serve_http_shutdown_bounds_stalled_keepalive_client() {
-        let backend = Arc::new(DummyBackend);
+        let backend = MapCluster::<StubPort>::empty();
         let adm = Arc::new(TableAdmissionController::new(16, 4 * 1024 * 1024, 0, 0, 5).unwrap());
-        let verifier = Arc::new(
-            SigV4Verifier::new("us-east-1", false, 300, &[], &BTreeMap::new(), None).unwrap(),
-        );
         let app = GatewayApp::new(
-            Arc::clone(&backend) as _,
-            Arc::clone(&backend) as _,
+            backend.clone(),
+            backend.clone(),
             backend,
             adm,
-            verifier,
+            make_verifier(false, None),
             4096,
             Duration::from_secs(30),
         );
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let drain_timeout = Duration::from_millis(150);
@@ -585,16 +471,8 @@ mod tests {
             .await
             .unwrap();
         let mut resp_buf = [0u8; 512];
-        let n = stalled.read(&mut resp_buf).await.unwrap();
-        assert!(n > 0);
-
-        // Leave an in-flight keep-alive request body incomplete and never close or read again.
-        stalled
-            .write_all(
-                b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1024\r\nConnection: keep-alive\r\n\r\n",
-            )
-            .await
-            .unwrap();
+        assert!(stalled.read(&mut resp_buf).await.unwrap() > 0);
+        stalled.write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1024\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
 
         let started = Instant::now();
         let _ = stop_tx.send(true);

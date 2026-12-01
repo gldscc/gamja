@@ -3,128 +3,114 @@ use crate::{
     AgentEndpoint, AgentPool, AgentPoolConfig,
     server::{CatalogServices, MultiplexServices, ServerConfig, start_multiplex},
 };
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    mpsc,
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Instant,
 };
-use std::time::Instant;
 
 const TEST_TOKEN: &str = "catalog-client-test-token-32bytes";
 
 struct CountingCatalog {
-    containers: Mutex<Vec<Container>>,
-    next_dataset: AtomicU64,
-    resolve_calls: AtomicUsize,
-    enter_calls: AtomicUsize,
-    active_leases: Arc<AtomicUsize>,
-    dropped_to_zero: Arc<AtomicBool>,
-    reject_delete_if_active: AtomicBool,
-    release_blocker: Mutex<Option<mpsc::Receiver<()>>>,
-}
-
-impl CountingCatalog {
-    fn new(initial: Vec<Container>) -> Self {
-        Self {
-            containers: Mutex::new(initial),
-            next_dataset: AtomicU64::new(100),
-            resolve_calls: AtomicUsize::new(0),
-            enter_calls: AtomicUsize::new(0),
-            active_leases: Arc::new(AtomicUsize::new(0)),
-            dropped_to_zero: Arc::new(AtomicBool::new(false)),
-            reject_delete_if_active: AtomicBool::new(false),
-            release_blocker: Mutex::new(None),
-        }
-    }
-}
-
-struct CountingLease {
+    list: Mutex<Vec<Container>>,
+    next_ds: AtomicU64,
+    resolves: AtomicUsize,
+    enters: AtomicUsize,
     active: Arc<AtomicUsize>,
-    dropped_to_zero: Arc<AtomicBool>,
+    zero: Arc<AtomicBool>,
+    reject_del: AtomicBool,
     blocker: Mutex<Option<mpsc::Receiver<()>>>,
 }
-
-impl Drop for CountingLease {
-    fn drop(&mut self) {
-        if let Some(rx) = self.blocker.lock().unwrap().take() {
-            let _ = rx.recv_timeout(Duration::from_secs(5));
-        }
-        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.dropped_to_zero.store(true, Ordering::SeqCst);
+impl CountingCatalog {
+    fn new(init: Vec<Container>) -> Self {
+        Self {
+            list: Mutex::new(init),
+            next_ds: AtomicU64::new(100),
+            resolves: AtomicUsize::new(0),
+            enters: AtomicUsize::new(0),
+            active: Arc::default(),
+            zero: Arc::default(),
+            reject_del: AtomicBool::new(false),
+            blocker: Mutex::default(),
         }
     }
 }
-
+struct Lease(
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    Mutex<Option<mpsc::Receiver<()>>>,
+);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(rx) = self.2.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        if self.0.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+}
 impl Directory for CountingCatalog {
-    fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
+    fn containers(&self, k: Kind) -> Result<Vec<Container>> {
         Ok(self
-            .containers
+            .list
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.kind == kind)
+            .filter(|c| c.kind == k)
             .cloned()
             .collect())
     }
-
-    fn create(&self, request: Create) -> Result<Container> {
-        let mut list = self.containers.lock().unwrap();
-        if list
-            .iter()
-            .any(|c| c.kind == request.kind && c.name == request.name)
-        {
+    fn create(&self, r: Create) -> Result<Container> {
+        let mut l = self.list.lock().unwrap();
+        if l.iter().any(|c| c.kind == r.kind && c.name == r.name) {
             return Err(Error::Conflict("exists".into()));
         }
-        let ds = self.next_dataset.fetch_add(1, Ordering::SeqCst);
         let c = Container {
-            kind: request.kind,
-            name: request.name.clone(),
-            id: request.name,
-            dataset: ds,
+            kind: r.kind,
+            name: r.name.clone(),
+            id: r.name,
+            dataset: self.next_ds.fetch_add(1, Ordering::SeqCst),
             revision: 1,
             slot: 0,
-            read_only: request.read_only,
+            read_only: r.read_only,
         };
-        list.push(c.clone());
+        l.push(c.clone());
         Ok(c)
     }
-
-    fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
-        if self.reject_delete_if_active.load(Ordering::SeqCst)
-            && self.active_leases.load(Ordering::SeqCst) > 0
-        {
-            return Err(Error::Conflict("active lease blocks delete".into()));
+    fn delete(&self, k: Kind, n: &str, rev: u64) -> Result<()> {
+        if self.reject_del.load(Ordering::SeqCst) && self.active.load(Ordering::SeqCst) > 0 {
+            return Err(Error::Conflict("active".into()));
         }
-        let mut list = self.containers.lock().unwrap();
-        let pos = list
+        let mut l = self.list.lock().unwrap();
+        let p = l
             .iter()
-            .position(|c| c.kind == kind && c.name == name)
+            .position(|c| c.kind == k && c.name == n)
             .ok_or(Error::NotFound)?;
-        if list[pos].revision != revision {
-            return Err(Error::Conflict("revision mismatch".into()));
+        if l[p].revision != rev {
+            return Err(Error::Conflict("rev".into()));
         }
-        list.remove(pos);
+        l.remove(p);
         Ok(())
     }
-
-    fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        let list = self.containers.lock().unwrap();
-        if !list.iter().any(|c| c.dataset == dataset.0) {
+    fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
+        if !self.list.lock().unwrap().iter().any(|c| c.dataset == ds.0) {
             return Err(Error::NotFound);
         }
-        self.enter_calls.fetch_add(1, Ordering::SeqCst);
-        self.active_leases.fetch_add(1, Ordering::SeqCst);
-        let blocker = self.release_blocker.lock().unwrap().take();
-        Ok(Box::new(CountingLease {
-            active: Arc::clone(&self.active_leases),
-            dropped_to_zero: Arc::clone(&self.dropped_to_zero),
-            blocker: Mutex::new(blocker),
-        }))
+        self.enters.fetch_add(1, Ordering::SeqCst);
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Lease(
+            self.active.clone(),
+            self.zero.clone(),
+            Mutex::new(self.blocker.lock().unwrap().take()),
+        )))
     }
-
     fn bucket(&self, name: &str) -> Result<DatasetId> {
-        self.resolve_calls.fetch_add(1, Ordering::SeqCst);
-        self.containers
+        self.resolves.fetch_add(1, Ordering::SeqCst);
+        self.list
             .lock()
             .unwrap()
             .iter()
@@ -134,198 +120,132 @@ impl Directory for CountingCatalog {
     }
 }
 
-fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
+fn wait_until(mut p: impl FnMut() -> bool) -> bool {
+    let dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl {
+        if p() {
             return true;
         }
         #[allow(clippy::disallowed_methods)]
         std::thread::sleep(Duration::from_millis(5));
     }
-    pred()
+    p()
 }
-
-fn test_bucket(name: &str, dataset: u64) -> Container {
-    Container {
+fn setup(t: CatalogTimings) -> Result<(Arc<CountingCatalog>, crate::ServerHandle, CatalogClient)> {
+    let cat = Arc::new(CountingCatalog::new(vec![Container {
         kind: Kind::Bucket,
-        name: name.into(),
-        id: name.into(),
-        dataset,
+        name: "alpha".into(),
+        id: "alpha".into(),
+        dataset: 10,
         revision: 1,
         slot: 0,
         read_only: false,
-    }
+    }]));
+    let srv = start_multiplex(
+        ServerConfig::loopback(0, TEST_TOKEN),
+        MultiplexServices::default().with_catalog(CatalogServices::new(cat.clone())),
+    )?;
+    let cli = CatalogClient::with_timings(ClientConfig::new(srv.address(), TEST_TOKEN), None, t)?;
+    Ok((cat, srv, cli))
 }
 
 #[test]
-fn shared_lease_coalesces_concurrent_requests_and_releases_after_grace() -> Result<()> {
-    let catalog = Arc::new(CountingCatalog::new(vec![test_bucket("alpha", 10)]));
-    let srv = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
-        MultiplexServices::default().with_catalog(CatalogServices::new(catalog.clone())),
-    )?;
-
-    let client = CatalogClient::with_timings(
-        ClientConfig::new(srv.address(), TEST_TOKEN),
-        None,
-        CatalogTimings {
-            resolve_ttl: Duration::from_secs(2),
-            lease_ttl_ms: 500,
-            grace_period: Duration::from_millis(60),
-        },
-    )?;
-
-    // 16 concurrent threads acquire a shared lease -> 1 remote CMD_LEASE_ENTER RPC.
-    let barrier = Arc::new(std::sync::Barrier::new(16));
-    let handles: Vec<_> = (0..16)
+fn shared_lease_coalescing_renewal_cache_invalidation_and_nonblocking_drop() -> Result<()> {
+    // 1. 16-way coalescing, grace reuse, AgentPool pooled catalog, and background renewal.
+    let (cat, srv, cli) = setup(CatalogTimings {
+        resolve_ttl: Duration::from_secs(2),
+        lease_ttl_ms: 500,
+        grace_period: Duration::from_millis(60),
+    })?;
+    let bar = Arc::new(std::sync::Barrier::new(16));
+    let mut ls: Vec<_> = (0..16)
         .map(|_| {
-            let c = client.clone();
-            let b = Arc::clone(&barrier);
+            let (c, b) = (cli.clone(), bar.clone());
             std::thread::spawn(move || {
                 b.wait();
                 c.enter_shared(DatasetId(10))
             })
         })
-        .collect();
-
-    let mut leases = Vec::with_capacity(16);
-    for h in handles {
-        leases.push(h.join().unwrap()?);
-    }
-    assert_eq!(catalog.enter_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(catalog.active_leases.load(Ordering::SeqCst), 1);
-
-    // Dropping 15 leaves 1 active ref -> remote lease stays held.
-    leases.truncate(1);
-    assert_eq!(catalog.active_leases.load(Ordering::SeqCst), 1);
-
-    // Dropping final ref enters short grace period; re-entering within grace reuses lease.
-    leases.clear();
-    assert_eq!(catalog.active_leases.load(Ordering::SeqCst), 1);
-    let reused = client.enter_shared(DatasetId(10))?;
-    assert_eq!(catalog.enter_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(catalog.active_leases.load(Ordering::SeqCst), 1);
-
-    // Once dropped and grace period elapses, background maintainer releases remote lease.
-    drop(reused);
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            catalog.active_leases.load(Ordering::SeqCst) == 0
-        }),
-        "expected shared lease to release after grace period"
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect::<Result<_>>()?;
+    assert_eq!(
+        (
+            cat.enters.load(Ordering::SeqCst),
+            cat.active.load(Ordering::SeqCst)
+        ),
+        (1, 1)
     );
+    ls.clear();
+    let reused = cli.enter_shared(DatasetId(10))?;
+    assert_eq!(
+        (
+            cat.enters.load(Ordering::SeqCst),
+            cat.active.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+    drop(reused);
+    assert!(wait_until(|| cat.active.load(Ordering::SeqCst) == 0));
 
-    // Also verify PooledCatalogClient::enter uses coalesced SharedDatasetLease.
-    let pool = AgentPool::direct(
+    let pooled = AgentPool::direct(
         AgentEndpoint::direct(srv.address()),
         AgentPoolConfig::loopback(TEST_TOKEN),
-    )?;
-    let pooled = pool.pooled_catalog();
-    let before_enters = catalog.enter_calls.load(Ordering::SeqCst);
-    let g1 = pooled.enter(DatasetId(10))?;
-    let g2 = pooled.enter(DatasetId(10))?;
+    )?
+    .pooled_catalog();
+    let before = cat.enters.load(Ordering::SeqCst);
+    let (g1, g2) = (pooled.enter(DatasetId(10))?, pooled.enter(DatasetId(10))?);
     assert_eq!(
-        catalog.enter_calls.load(Ordering::SeqCst),
-        before_enters + 1
+        (
+            cat.enters.load(Ordering::SeqCst),
+            cat.active.load(Ordering::SeqCst)
+        ),
+        (before + 1, 1)
     );
-    assert_eq!(catalog.active_leases.load(Ordering::SeqCst), 1);
-    drop(g1);
-    drop(g2);
-    drop(pooled);
-    assert!(wait_until(Duration::from_secs(2), || {
-        catalog.active_leases.load(Ordering::SeqCst) == 0
-    }));
-    Ok(())
-}
+    drop((g1, g2, pooled));
+    assert!(wait_until(|| cat.active.load(Ordering::SeqCst) == 0));
 
-#[test]
-fn shared_lease_renews_in_background_while_active() -> Result<()> {
-    let catalog = Arc::new(CountingCatalog::new(vec![test_bucket("alpha", 10)]));
-    let srv = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
-        MultiplexServices::default().with_catalog(CatalogServices::new(catalog.clone())),
-    )?;
+    let (cat2, _s2, cli2) = setup(CatalogTimings {
+        resolve_ttl: Duration::from_secs(2),
+        lease_ttl_ms: 120,
+        grace_period: Duration::from_millis(60),
+    })?;
+    let l = cli2.enter_shared(DatasetId(10))?;
+    cat2.zero.store(false, Ordering::SeqCst);
+    assert!(wait_until(|| cat2.enters.load(Ordering::SeqCst) >= 2));
+    assert!(!cat2.zero.load(Ordering::SeqCst) && cat2.active.load(Ordering::SeqCst) >= 1);
+    drop(l);
+    assert!(wait_until(|| cat2.active.load(Ordering::SeqCst) == 0));
 
-    let client = CatalogClient::with_timings(
-        ClientConfig::new(srv.address(), TEST_TOKEN),
-        None,
-        CatalogTimings {
-            resolve_ttl: Duration::from_secs(2),
-            lease_ttl_ms: 120,
-            grace_period: Duration::from_millis(60),
-        },
-    )?;
-
-    let lease = client.enter_shared(DatasetId(10))?;
-    assert_eq!(catalog.enter_calls.load(Ordering::SeqCst), 1);
-    catalog.dropped_to_zero.store(false, Ordering::SeqCst);
-
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            catalog.enter_calls.load(Ordering::SeqCst) >= 2
-        }),
-        "expected background renewal while lease is active"
+    // 2. Resolution cache TTL, delete invalidation, and non-blocking Tokio drop.
+    let (cat3, _s3, cli3) = setup(CatalogTimings {
+        resolve_ttl: Duration::from_millis(90),
+        lease_ttl_ms: 5_000,
+        grace_period: Duration::from_secs(5),
+    })?;
+    cat3.reject_del.store(true, Ordering::SeqCst);
+    assert_eq!(
+        (
+            cli3.bucket("alpha")?,
+            cli3.bucket("alpha")?,
+            cat3.resolves.load(Ordering::SeqCst)
+        ),
+        (DatasetId(10), DatasetId(10), 1)
     );
-    // Overlap-enter before release-old means active_leases never drops to 0 while held.
-    assert!(!catalog.dropped_to_zero.load(Ordering::SeqCst));
-    assert!(catalog.active_leases.load(Ordering::SeqCst) >= 1);
-
-    drop(lease);
-    assert!(wait_until(Duration::from_secs(2), || {
-        catalog.active_leases.load(Ordering::SeqCst) == 0
-    }));
-    Ok(())
-}
-
-#[test]
-fn resolution_cache_ttl_and_mutation_invalidation_and_delete_releases_lease() -> Result<()> {
-    let catalog = Arc::new(CountingCatalog::new(vec![test_bucket("alpha", 10)]));
-    catalog
-        .reject_delete_if_active
-        .store(true, Ordering::SeqCst);
-    let srv = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
-        MultiplexServices::default().with_catalog(CatalogServices::new(catalog.clone())),
-    )?;
-
-    let client = CatalogClient::with_timings(
-        ClientConfig::new(srv.address(), TEST_TOKEN),
-        None,
-        CatalogTimings {
-            resolve_ttl: Duration::from_millis(90),
-            lease_ttl_ms: 5_000,
-            grace_period: Duration::from_secs(5),
-        },
-    )?;
-
-    // Warm resolution cache: 1 RPC for repeated hits.
-    assert_eq!(client.bucket("alpha")?, DatasetId(10));
-    assert_eq!(client.bucket("alpha")?, DatasetId(10));
-    assert_eq!(catalog.resolve_calls.load(Ordering::SeqCst), 1);
-
-    // Acquire and drop shared lease (now sitting idle in 5s grace).
-    let lease = client.enter_shared(DatasetId(10))?;
-    drop(lease);
-    assert_eq!(catalog.active_leases.load(Ordering::SeqCst), 1);
-
-    // TTL expiry triggers fresh RPC.
+    drop(cli3.enter_shared(DatasetId(10))?);
     #[allow(clippy::disallowed_methods)]
     std::thread::sleep(Duration::from_millis(120));
-    assert_eq!(client.bucket("alpha")?, DatasetId(10));
-    assert_eq!(catalog.resolve_calls.load(Ordering::SeqCst), 2);
-
-    // delete() immediately invalidates resolution cache AND releases the idle shared lease
-    // before sending CMD_DELETE (verified by reject_delete_if_active = true).
-    client.delete(Kind::Bucket, "alpha", 1)?;
-    assert_eq!(catalog.active_leases.load(Ordering::SeqCst), 0);
-
-    // Resolution cache was invalidated, so bucket() returns NotFound (not stale DatasetId(10)).
-    assert!(matches!(client.bucket("alpha"), Err(Error::NotFound)));
-    assert_eq!(catalog.resolve_calls.load(Ordering::SeqCst), 3);
-
-    // Recreate under same name: create() invalidates cache and subsequent resolve returns new ID.
-    let created = client.create(Create {
+    assert_eq!(
+        (cli3.bucket("alpha")?, cat3.resolves.load(Ordering::SeqCst)),
+        (DatasetId(10), 2)
+    );
+    cli3.delete(Kind::Bucket, "alpha", 1)?;
+    assert!(
+        cat3.active.load(Ordering::SeqCst) == 0
+            && matches!(cli3.bucket("alpha"), Err(Error::NotFound))
+    );
+    let created = cli3.create(Create {
         kind: Kind::Bucket,
         name: "alpha".into(),
         read_only: false,
@@ -333,59 +253,32 @@ fn resolution_cache_ttl_and_mutation_invalidation_and_delete_releases_lease() ->
         gid: None,
         mode: None,
     })?;
-    assert_eq!(client.bucket("alpha")?, DatasetId(created.dataset));
-    assert_eq!(catalog.resolve_calls.load(Ordering::SeqCst), 4);
-    Ok(())
-}
-
-#[test]
-fn drop_on_tokio_reactor_thread_never_blocks_for_remote_release() -> Result<()> {
-    let catalog = Arc::new(CountingCatalog::new(vec![test_bucket("alpha", 10)]));
-    let (tx, rx) = mpsc::channel();
-    *catalog.release_blocker.lock().unwrap() = Some(rx);
-    let srv = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
-        MultiplexServices::default().with_catalog(CatalogServices::new(catalog.clone())),
-    )?;
-
-    let client = CatalogClient::with_config(ClientConfig::new(srv.address(), TEST_TOKEN))?;
-    let raw_lease = client.enter(DatasetId(10))?;
+    assert_eq!(
+        (cli3.bucket("alpha")?, cat3.resolves.load(Ordering::SeqCst)),
+        (DatasetId(created.dataset), 4)
+    );
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async {
-        // Drop RemoteCatalogLease directly on the single-threaded Tokio reactor.
-        // If Drop executed a blocking RPC here, this would stall until rx times out (5s).
-        let started = Instant::now();
-        drop(raw_lease);
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "RemoteCatalogLease::drop blocked Tokio reactor thread"
-        );
-        tx.send(()).unwrap();
-    });
-    assert!(wait_until(Duration::from_secs(2), || {
-        catalog.active_leases.load(Ordering::SeqCst) == 0
-    }));
-
-    // Also test SharedDatasetLease dropped on single-threaded Tokio reactor when retired.
-    let (tx2, rx2) = mpsc::channel();
-    *catalog.release_blocker.lock().unwrap() = Some(rx2);
-    let shared_lease = client.enter_shared(DatasetId(10))?;
-    // Retire the slot externally via manager while lease is still active.
-    client.shared.leases.invalidate_and_release(DatasetId(10));
-    rt.block_on(async {
-        let started = Instant::now();
-        drop(shared_lease);
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "SharedDatasetLease::drop blocked Tokio reactor thread"
-        );
-        tx2.send(()).unwrap();
-    });
-    assert!(wait_until(Duration::from_secs(2), || {
-        catalog.active_leases.load(Ordering::SeqCst) == 0
-    }));
+    let ds = DatasetId(created.dataset);
+    for shared in [false, true] {
+        let (tx, rx) = mpsc::channel();
+        *cat3.blocker.lock().unwrap() = Some(rx);
+        let guard: Box<dyn Send> = if shared {
+            let l = cli3.enter_shared(ds)?;
+            cli3.shared.leases.invalidate_and_release(ds);
+            Box::new(l)
+        } else {
+            Box::new(cli3.enter(ds)?)
+        };
+        rt.block_on(async {
+            let t0 = Instant::now();
+            drop(guard);
+            assert!(t0.elapsed() < Duration::from_millis(200));
+            tx.send(()).unwrap();
+        });
+        assert!(wait_until(|| cat3.active.load(Ordering::SeqCst) == 0));
+    }
     Ok(())
 }

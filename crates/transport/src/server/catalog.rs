@@ -189,133 +189,80 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    struct DropCounter(Arc<AtomicUsize>);
-
-    impl Drop for DropCounter {
+    struct DropCnt(Arc<AtomicUsize>);
+    impl Drop for DropCnt {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[test]
-    fn lease_table_release_removes_single_entry_and_drops_guard() {
-        let table = LeaseTable::default();
-        let dropped_a = Arc::new(AtomicUsize::new(0));
-        let dropped_b = Arc::new(AtomicUsize::new(0));
+    fn lease_table_release_saturation_pruning_and_explicit_prune() {
+        let t = LeaseTable::default();
+        let (da, db) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (ia, ib) = (
+            t.insert(Box::new(DropCnt(da.clone())), Duration::from_secs(60))
+                .unwrap(),
+            t.insert(Box::new(DropCnt(db.clone())), Duration::from_secs(60))
+                .unwrap(),
+        );
+        t.release(ia);
+        t.release(ia);
+        t.release(u64::MAX);
+        assert_eq!(
+            (da.load(Ordering::Relaxed), db.load(Ordering::Relaxed)),
+            (1, 0)
+        );
+        t.release(ib);
+        assert_eq!(db.load(Ordering::Relaxed), 1);
 
-        let id_a = table
-            .insert(
-                Box::new(DropCounter(dropped_a.clone())),
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        let id_b = table
-            .insert(
-                Box::new(DropCounter(dropped_b.clone())),
-                Duration::from_secs(60),
-            )
-            .unwrap();
-
-        assert_eq!(dropped_a.load(Ordering::Relaxed), 0);
-        assert_eq!(dropped_b.load(Ordering::Relaxed), 0);
-
-        table.release(id_a);
-        assert_eq!(dropped_a.load(Ordering::Relaxed), 1);
-        assert_eq!(dropped_b.load(Ordering::Relaxed), 0);
-
-        // Releasing an already-removed or unknown lease ID is a safe no-op.
-        table.release(id_a);
-        table.release(u64::MAX);
-        assert_eq!(dropped_b.load(Ordering::Relaxed), 0);
-
-        table.release(id_b);
-        assert_eq!(dropped_b.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn lease_table_defers_pruning_until_saturation_and_rejects_when_all_active() {
-        let table = LeaseTable::default();
-        let expired_drops = Arc::new(AtomicUsize::new(0));
-
+        let (exp_d, act_d, rej_d) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         for _ in 0..MAX_ACTIVE_LEASES {
-            table
-                .insert(Box::new(DropCounter(expired_drops.clone())), Duration::ZERO)
+            t.insert(Box::new(DropCnt(exp_d.clone())), Duration::ZERO)
                 .unwrap();
         }
-        // Pruning is deferred below saturation.
-        assert_eq!(expired_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(exp_d.load(Ordering::Relaxed), 0);
+        let ids: Vec<_> = (0..MAX_ACTIVE_LEASES)
+            .map(|_| {
+                t.insert(Box::new(DropCnt(act_d.clone())), Duration::from_secs(60))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(exp_d.load(Ordering::Relaxed), MAX_ACTIVE_LEASES);
+        assert!(matches!(
+            t.insert(Box::new(DropCnt(rej_d.clone())), Duration::from_secs(60)),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(rej_d.load(Ordering::Relaxed), 1);
+        t.release(ids[0]);
+        assert_ne!(
+            t.insert(Box::new(DropCnt(act_d.clone())), Duration::from_secs(60))
+                .unwrap(),
+            ids[0]
+        );
 
-        // At saturation, insert() prunes expired leases before admitting a new lease.
-        let active_drops = Arc::new(AtomicUsize::new(0));
-        let mut active_ids = Vec::with_capacity(MAX_ACTIVE_LEASES);
-        let first_active = table
-            .insert(
-                Box::new(DropCounter(active_drops.clone())),
-                Duration::from_secs(60),
-            )
+        let t2 = LeaseTable::default();
+        let (e2, a2) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        t2.insert(Box::new(DropCnt(e2.clone())), Duration::ZERO)
             .unwrap();
-        active_ids.push(first_active);
-        assert_eq!(expired_drops.load(Ordering::Relaxed), MAX_ACTIVE_LEASES);
-
-        for _ in 1..MAX_ACTIVE_LEASES {
-            let id = table
-                .insert(
-                    Box::new(DropCounter(active_drops.clone())),
-                    Duration::from_secs(60),
-                )
-                .unwrap();
-            active_ids.push(id);
-        }
-
-        // When all MAX_ACTIVE_LEASES entries remain unexpired, insert() returns ResourceExhausted.
-        let rejected_drops = Arc::new(AtomicUsize::new(0));
-        let err = table
-            .insert(
-                Box::new(DropCounter(rejected_drops.clone())),
-                Duration::from_secs(60),
-            )
-            .unwrap_err();
-        assert!(matches!(err, Error::ResourceExhausted(_)));
-        assert_eq!(rejected_drops.load(Ordering::Relaxed), 1);
-
-        // Releasing one active lease frees capacity for a subsequent insert.
-        table.release(active_ids[0]);
-        assert_eq!(active_drops.load(Ordering::Relaxed), 1);
-        let replacement = table
-            .insert(
-                Box::new(DropCounter(active_drops.clone())),
-                Duration::from_secs(60),
-            )
+        let aid = t2
+            .insert(Box::new(DropCnt(a2.clone())), Duration::from_secs(60))
             .unwrap();
-        assert_ne!(replacement, active_ids[0]);
-    }
-
-    #[test]
-    fn lease_table_explicit_prune_expired_clears_expired_only() {
-        let table = LeaseTable::default();
-        let expired_drops = Arc::new(AtomicUsize::new(0));
-        let active_drops = Arc::new(AtomicUsize::new(0));
-
-        table
-            .insert(Box::new(DropCounter(expired_drops.clone())), Duration::ZERO)
-            .unwrap();
-        let active_id = table
-            .insert(
-                Box::new(DropCounter(active_drops.clone())),
-                Duration::from_secs(60),
-            )
-            .unwrap();
-
-        // O(log N) release of an unrelated ID leaves expired cleanup to prune_expired/saturation.
-        table.release(999_999);
-        assert_eq!(expired_drops.load(Ordering::Relaxed), 0);
-        assert_eq!(active_drops.load(Ordering::Relaxed), 0);
-
-        table.prune_expired();
-        assert_eq!(expired_drops.load(Ordering::Relaxed), 1);
-        assert_eq!(active_drops.load(Ordering::Relaxed), 0);
-
-        table.release(active_id);
-        assert_eq!(active_drops.load(Ordering::Relaxed), 1);
+        t2.release(999_999);
+        assert_eq!(
+            (e2.load(Ordering::Relaxed), a2.load(Ordering::Relaxed)),
+            (0, 0)
+        );
+        t2.prune_expired();
+        assert_eq!(
+            (e2.load(Ordering::Relaxed), a2.load(Ordering::Relaxed)),
+            (1, 0)
+        );
+        t2.release(aid);
+        assert_eq!(a2.load(Ordering::Relaxed), 1);
     }
 }

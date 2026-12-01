@@ -427,134 +427,69 @@ fn execute_dense_and_sparse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workers::SpfreshMaintainer;
-    use contracts::table::{
-        AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
-        DistanceMetric, FusionStrategy, KeyAttribute, KeySchema, PayloadFieldType,
-        PayloadIndexSpec, PayloadPredicate, PayloadValue, ProvisionedThroughput, QuantizationKind,
-        SparseMetric, SparseTokenizerMode, TableId, TablePort,
+    use crate::{
+        test_support::{hybrid_req, hybrid_schema, make_hybrid_item, temp_engine},
+        workers::SpfreshMaintainer,
     };
-    use std::{collections::BTreeMap, sync::Arc};
-    use volume::{Limits, Store, device::Group};
+    use contracts::table::{
+        BatchWriteOp, BatchWriteReq, BatchWriteTableOps, FusionStrategy, PayloadPredicate,
+        PayloadValue, TableId, TablePort,
+    };
 
     #[test]
     fn parallel_dense_and_sparse_matches_sequential_output_exactly() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let group = Group::create_image(dir.path().join("hybrid-parity.img"), 32 << 20)?;
-        let store = Arc::new(Store::new(group, Limits::default())?);
-        let engine = TableEngine::new(store);
+        let (_dir, _store, engine) = temp_engine("hybrid-parity.img")?;
         let tid = TableId(901);
-        let schema = TableSchema {
-            id: tid,
-            name: "hybrid-parity".to_owned(),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".to_owned(),
-                    kind: AttributeType::String,
-                },
-                sort_key: Some(KeyAttribute {
-                    name: "sk".to_owned(),
-                    kind: AttributeType::Number,
-                }),
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: vec![VectorIndexSpec {
-                name: "dense_idx".to_owned(),
-                vector_attr: "emb".to_owned(),
-                dimension: 4,
-                metric: DistanceMetric::Cosine,
-                quantization: QuantizationKind::RaBitQ4,
-                nlist: 4,
-            }],
-            sparse_indexes: vec![
-                SparseIndexSpec {
-                    name: "bm25_idx".to_owned(),
-                    attribute: "body".to_owned(),
-                    metric: SparseMetric::Bm25 {
-                        k1_millis: 1200,
-                        b_millis: 750,
-                    },
-                    tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
-                },
-                SparseIndexSpec {
-                    name: "splade_idx".to_owned(),
-                    attribute: "sv".to_owned(),
-                    metric: SparseMetric::DotProduct,
-                    tokenizer: SparseTokenizerMode::PreTokenizedSparse,
-                },
-            ],
-            payload_indexes: vec![PayloadIndexSpec {
-                name: "p_cat".to_owned(),
-                attribute: "category".to_owned(),
-                field_type: PayloadFieldType::Keyword,
-            }],
-            multi_vector_indexes: Vec::new(),
-            throughput: ProvisionedThroughput::default(),
-            ttl: None,
-            created_at_ms: 1_700_000_000_000,
-        };
+        let mut schema = hybrid_schema(tid, "hybrid-parity");
+        schema.payload_indexes.truncate(1);
+        schema.multi_vector_indexes.clear();
         engine.create_table(&schema)?;
 
-        for batch_start in (0..220usize).step_by(20) {
-            let ops = (batch_start..batch_start + 20)
+        for start in (0..220usize).step_by(20) {
+            let ops = (start..start + 20)
                 .map(|i| {
-                    let is_needle = i < 3;
-                    let angle = (i as f32) * 0.025;
-                    let cat = if is_needle { "needle" } else { "haystack" };
-                    let body = if is_needle {
-                        "alpha rare needle signal"
+                    let (needle, a) = (i < 3, (i as f32) * 0.025);
+                    let (cat, body) = if needle {
+                        ("needle", "alpha rare needle signal")
                     } else if i % 2 == 0 {
-                        "alpha common haystack document"
+                        ("haystack", "alpha common haystack document")
                     } else {
-                        "beta common haystack archive"
+                        ("haystack", "beta common haystack archive")
                     };
-                    let mut item = BTreeMap::new();
-                    item.insert("pk".to_owned(), AttributeValue::S("p".to_owned()));
-                    item.insert("sk".to_owned(), AttributeValue::N(i.to_string()));
-                    item.insert(
-                        "emb".to_owned(),
-                        AttributeValue::V(vec![angle.cos(), angle.sin(), 0.1, 0.0]),
-                    );
-                    item.insert("body".to_owned(), AttributeValue::S(body.to_owned()));
-                    item.insert(
-                        "sv".to_owned(),
-                        AttributeValue::SparseVector(vec![(1, 1.0 + (i as f32) * 0.01), (7, 0.5)]),
-                    );
-                    item.insert("category".to_owned(), AttributeValue::S(cat.to_owned()));
-                    BatchWriteOp::Put(item)
+                    BatchWriteOp::Put(make_hybrid_item(
+                        "p",
+                        i as i64,
+                        [a.cos(), a.sin(), 0.1, 0.0],
+                        body,
+                        vec![(1, 1.0 + (i as f32) * 0.01), (7, 0.5)],
+                        cat,
+                        i as i64,
+                        true,
+                        &[cat],
+                    ))
                 })
                 .collect();
             engine.batch_write(&BatchWriteReq {
                 tables: vec![BatchWriteTableOps { table_id: tid, ops }],
             })?;
         }
-
-        // Compact first 220 docs into SPFresh, then add 2 uncompacted vec_delta docs.
         SpfreshMaintainer::new(&engine).maintain_once(tid, "dense_idx")?;
-        let mut extra_ops = Vec::new();
-        for i in 220..222usize {
-            let mut item = BTreeMap::new();
-            item.insert("pk".to_owned(), AttributeValue::S("p".to_owned()));
-            item.insert("sk".to_owned(), AttributeValue::N(i.to_string()));
-            item.insert(
-                "emb".to_owned(),
-                AttributeValue::V(vec![0.99, 0.01, 0.1, 0.0]),
-            );
-            item.insert(
-                "body".to_owned(),
-                AttributeValue::S("alpha delta needle signal".to_owned()),
-            );
-            item.insert(
-                "sv".to_owned(),
-                AttributeValue::SparseVector(vec![(1, 2.5), (7, 1.5)]),
-            );
-            item.insert(
-                "category".to_owned(),
-                AttributeValue::S("needle".to_owned()),
-            );
-            extra_ops.push(BatchWriteOp::Put(item));
-        }
+
+        let extra_ops = (220..222i64)
+            .map(|i| {
+                BatchWriteOp::Put(make_hybrid_item(
+                    "p",
+                    i,
+                    [0.99, 0.01, 0.1, 0.0],
+                    "alpha delta needle signal",
+                    vec![(1, 2.5), (7, 1.5)],
+                    "needle",
+                    i,
+                    true,
+                    &["needle"],
+                ))
+            })
+            .collect();
         engine.batch_write(&BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id: tid,
@@ -562,99 +497,80 @@ mod tests {
             }],
         })?;
 
-        let requests = [
-            // Unfiltered RRF (SPFresh + vec_delta + BM25)
-            HybridQueryReq {
-                table_id: tid,
-                dense_index: Some("dense_idx".into()),
-                dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
-                sparse_index: Some("bm25_idx".into()),
-                sparse_vector: None,
-                text_query: Some("alpha needle".into()),
-                fusion: FusionStrategy::Rrf { k: 60 },
-                payload_filter: None,
-                top_k: 10,
-                nprobe: Some(4),
-                ef_search: None,
-                consistent_read: false,
-                include_item: true,
-                explain: true,
-            },
-            // Unfiltered WeightedLinear (SPFresh + vec_delta + PreTokenizedSparse)
-            HybridQueryReq {
-                table_id: tid,
-                dense_index: Some("dense_idx".into()),
-                dense_vector: Some(vec![0.8, 0.6, 0.1, 0.0]),
-                sparse_index: Some("splade_idx".into()),
-                sparse_vector: Some(vec![(1, 1.0), (7, 0.5)]),
-                text_query: None,
-                fusion: FusionStrategy::WeightedLinear {
+        let mk = |dvec: Vec<f32>,
+                  sidx: &str,
+                  svec: Option<Vec<(u32, f32)>>,
+                  tq: Option<&str>,
+                  fus: FusionStrategy,
+                  cat: Option<&str>,
+                  k: usize,
+                  inc: bool| {
+            let mut r = hybrid_req(tid, k);
+            r.dense_index = Some("dense_idx".into());
+            r.dense_vector = Some(dvec);
+            r.sparse_index = Some(sidx.into());
+            r.sparse_vector = svec;
+            r.text_query = tq.map(str::to_owned);
+            r.fusion = fus;
+            r.payload_filter = cat.map(|c| PayloadPredicate::Eq {
+                attribute: "category".into(),
+                value: PayloadValue::Keyword(c.into()),
+            });
+            r.nprobe = Some(4);
+            r.include_item = inc;
+            r
+        };
+        let cases = [
+            mk(
+                vec![1.0, 0.0, 0.1, 0.0],
+                "bm25_idx",
+                None,
+                Some("alpha needle"),
+                FusionStrategy::Rrf { k: 60 },
+                None,
+                10,
+                true,
+            ),
+            mk(
+                vec![0.8, 0.6, 0.1, 0.0],
+                "splade_idx",
+                Some(vec![(1, 1.0), (7, 0.5)]),
+                None,
+                FusionStrategy::WeightedLinear {
                     dense_weight: 0.6,
                     sparse_weight: 0.4,
                 },
-                payload_filter: None,
-                top_k: 8,
-                nprobe: Some(4),
-                ef_search: None,
-                consistent_read: false,
-                include_item: false,
-                explain: true,
-            },
-            // PreFilterExact (exercises scratch.vec_buf in dense leg alongside scratch.wand in sparse leg)
-            HybridQueryReq {
-                table_id: tid,
-                dense_index: Some("dense_idx".into()),
-                dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
-                sparse_index: Some("bm25_idx".into()),
-                sparse_vector: None,
-                text_query: Some("needle".into()),
-                fusion: FusionStrategy::Rrf { k: 60 },
-                payload_filter: Some(PayloadPredicate::Eq {
-                    attribute: "category".into(),
-                    value: PayloadValue::Keyword("needle".into()),
-                }),
-                top_k: 5,
-                nprobe: Some(4),
-                ef_search: None,
-                consistent_read: false,
-                include_item: true,
-                explain: true,
-            },
-            // PostFilterIvfBitmap
-            HybridQueryReq {
-                table_id: tid,
-                dense_index: Some("dense_idx".into()),
-                dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
-                sparse_index: Some("bm25_idx".into()),
-                sparse_vector: None,
-                text_query: Some("alpha common".into()),
-                fusion: FusionStrategy::Rrf { k: 60 },
-                payload_filter: Some(PayloadPredicate::Eq {
-                    attribute: "category".into(),
-                    value: PayloadValue::Keyword("haystack".into()),
-                }),
-                top_k: 10,
-                nprobe: Some(4),
-                ef_search: None,
-                consistent_read: false,
-                include_item: true,
-                explain: true,
-            },
+                None,
+                8,
+                false,
+            ),
+            mk(
+                vec![1.0, 0.0, 0.1, 0.0],
+                "bm25_idx",
+                None,
+                Some("needle"),
+                FusionStrategy::Rrf { k: 60 },
+                Some("needle"),
+                5,
+                true,
+            ),
+            mk(
+                vec![1.0, 0.0, 0.1, 0.0],
+                "bm25_idx",
+                None,
+                Some("alpha common"),
+                FusionStrategy::Rrf { k: 60 },
+                Some("haystack"),
+                10,
+                true,
+            ),
         ];
-
-        for (idx, req) in requests.iter().enumerate() {
+        for (idx, req) in cases.iter().enumerate() {
             let seq = engine.hybrid_query_with_mode(req, false)?;
             let par = engine.hybrid_query_with_mode(req, true)?;
-            assert!(!seq.items.is_empty(), "case {idx} should return hits");
-            assert_eq!(
-                par, seq,
-                "parallel hybrid execution diverged from sequential on case {idx}"
-            );
+            assert!(!seq.items.is_empty() && par == seq, "case {idx}");
         }
-
-        // Confirm calling-thread scratch retained capacity for both WAND and dense prefilter.
-        let (wand_bytes, _) = hybrid_scratch_reserved_bytes();
-        assert!(wand_bytes > 0, "WandSearchScratch should retain capacity");
+        assert!(hybrid_scratch_reserved_bytes().0 > 0);
         Ok(())
     }
 }

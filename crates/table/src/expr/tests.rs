@@ -1,168 +1,146 @@
 use super::*;
-use crate::keys;
+use crate::{
+    keys,
+    test_support::{simple_schema, tkey},
+};
 use contracts::table::{
-    AttributeType, AttributeValue, ConditionExpr, FilterExpr, Item, KeyAttribute, KeyScalar,
-    KeySchema, ReturnValues, TableId, TableKey, UpdateExpr, cmp_number_str,
+    AttributeValue, ConditionExpr, FilterExpr, Item, KeyScalar, ReturnValues, TableId, TableKey,
+    UpdateExpr, cmp_number_str,
 };
 use std::{cmp::Ordering, collections::BTreeMap};
 
-fn sample_schema() -> KeySchema {
-    KeySchema {
-        partition_key: KeyAttribute {
-            name: "pk".to_owned(),
-            kind: AttributeType::String,
-        },
-        sort_key: Some(KeyAttribute {
-            name: "sk".to_owned(),
-            kind: AttributeType::Number,
-        }),
-    }
-}
-
 fn sample_item() -> Item {
-    let mut nested = BTreeMap::new();
-    nested.insert("score".to_owned(), AttributeValue::N("42.5".to_owned()));
-    nested.insert("active".to_owned(), AttributeValue::Bool(true));
-
-    let mut meta = BTreeMap::new();
-    meta.insert(
-        "items".to_owned(),
-        AttributeValue::L(vec![
-            AttributeValue::M(nested),
-            AttributeValue::S("second".to_owned()),
-            AttributeValue::S("third".to_owned()),
-        ]),
-    );
-    meta.insert(
-        "note".to_owned(),
-        AttributeValue::S("hello world".to_owned()),
-    );
-
-    let mut item = Item::new();
-    item.insert("pk".to_owned(), AttributeValue::S("user#1".to_owned()));
-    item.insert("sk".to_owned(), AttributeValue::N("100".to_owned()));
-    item.insert(
-        "status".to_owned(),
-        AttributeValue::S("active_v2".to_owned()),
-    );
-    item.insert("count".to_owned(), AttributeValue::N("10".to_owned()));
-    item.insert(
-        "tags".to_owned(),
-        AttributeValue::Ss(vec!["rust".to_owned(), "storage".to_owned()]),
-    );
-    item.insert(
-        "nums".to_owned(),
-        AttributeValue::Ns(vec!["1".to_owned(), "2.5".to_owned()]),
-    );
-    item.insert("raw".to_owned(), AttributeValue::B(vec![1, 2, 3, 4]));
-    item.insert("nil".to_owned(), AttributeValue::Null);
-    item.insert("vec".to_owned(), AttributeValue::V(vec![0.5, -0.25, 1.0]));
-    item.insert("meta".to_owned(), AttributeValue::M(meta));
-    item
+    let nested = BTreeMap::from([
+        ("score".into(), AttributeValue::N("42.5".into())),
+        ("active".into(), AttributeValue::Bool(true)),
+    ]);
+    let meta = BTreeMap::from([
+        (
+            "items".into(),
+            AttributeValue::L(vec![
+                AttributeValue::M(nested),
+                AttributeValue::S("second".into()),
+                AttributeValue::S("third".into()),
+            ]),
+        ),
+        ("note".into(), AttributeValue::S("hello world".into())),
+    ]);
+    BTreeMap::from([
+        ("pk".into(), AttributeValue::S("user#1".into())),
+        ("sk".into(), AttributeValue::N("100".into())),
+        ("status".into(), AttributeValue::S("active_v2".into())),
+        ("count".into(), AttributeValue::N("10".into())),
+        (
+            "tags".into(),
+            AttributeValue::Ss(vec!["rust".into(), "storage".into()]),
+        ),
+        (
+            "nums".into(),
+            AttributeValue::Ns(vec!["1".into(), "2.5".into()]),
+        ),
+        ("raw".into(), AttributeValue::B(vec![1, 2, 3, 4])),
+        ("nil".into(), AttributeValue::Null),
+        ("vec".into(), AttributeValue::V(vec![0.5, -0.25, 1.0])),
+        ("meta".into(), AttributeValue::M(meta)),
+    ])
 }
 
 #[test]
-fn composite_keys_preserve_order_and_never_collide_on_prefixes() {
+fn keys_ordering_prefix_isolation_and_index_codecs() {
     let tid = TableId(7);
-
-    // Variable-length string keys containing embedded NULs and prefix overlaps.
-    let pks = ["a", "a\0", "a\0b", "ab", "b"];
-    let sks = ["-100", "-2.5", "0", "1", "9.5", "10", "100.25"];
-
-    let mut encoded_rows = Vec::new();
-    for pk in &pks {
-        for sk in &sks {
+    let (pks, sks) = (
+        ["a", "a\0", "a\0b", "ab", "b"],
+        ["-100", "-2.5", "0", "1", "9.5", "10", "100.25"],
+    );
+    let mut rows = vec![];
+    for pk in pks {
+        for sk in sks {
             let tk = TableKey {
-                pk: KeyScalar::String((*pk).to_owned()),
-                sk: Some(KeyScalar::Number((*sk).to_owned())),
+                pk: KeyScalar::String(pk.into()),
+                sk: Some(KeyScalar::Number(sk.into())),
             };
             let k = keys::row_key(tid, &tk).unwrap();
-            let decoded = keys::decode_row_key(tid, &k).unwrap();
-            assert_eq!(decoded.pk, tk.pk);
-            assert_eq!(
-                decoded
-                    .sk
-                    .as_ref()
-                    .unwrap()
-                    .cmp_canonical(tk.sk.as_ref().unwrap())
-                    .unwrap(),
-                Ordering::Equal
+            let dec = keys::decode_row_key(tid, &k).unwrap();
+            assert!(
+                dec.pk == tk.pk
+                    && dec
+                        .sk
+                        .as_ref()
+                        .unwrap()
+                        .cmp_canonical(tk.sk.as_ref().unwrap())
+                        .unwrap()
+                        == Ordering::Equal
             );
-            encoded_rows.push((pk, sk, k));
+            rows.push((pk, k));
         }
     }
-    for pair in encoded_rows.windows(2) {
-        assert!(
-            pair[0].2 < pair[1].2,
-            "order broken between {:?} and {:?}",
-            pair[0],
-            pair[1]
-        );
-    }
-
-    // Prefix isolation: row_pk_prefix("a") only matches "a", never "a\0" or "ab".
-    let pfx_a = keys::row_pk_prefix(tid, &KeyScalar::String("a".to_owned())).unwrap();
-    let end_a = keys::prefix_end(&pfx_a).unwrap();
-    let matched: Vec<_> = encoded_rows
+    assert!(rows.windows(2).all(|w| w[0].1 < w[1].1));
+    let pfx = keys::row_pk_prefix(tid, &KeyScalar::String("a".into())).unwrap();
+    let end = keys::prefix_end(&pfx).unwrap();
+    let matched: Vec<_> = rows
         .iter()
-        .filter(|(_, _, k)| k.as_slice() >= pfx_a.as_slice() && k.as_slice() < end_a.as_slice())
-        .map(|(pk, _, _)| *pk)
+        .filter(|(_, k)| k.as_slice() >= pfx.as_slice() && k.as_slice() < end.as_slice())
+        .map(|(p, _)| *p)
         .collect();
-    assert_eq!(matched.len(), sks.len());
-    assert!(matched.iter().all(|&&pk| pk == "a"));
-}
+    assert!(matched.len() == sks.len() && matched.iter().all(|&p| p == "a"));
 
-#[test]
-fn lsi_vec_ttl_and_cdc_keys_roundtrip_and_order() {
-    let tid = TableId(42);
-    let lsi_id = keys::deterministic_index_id("by-score");
-    let pk = KeyScalar::String("p1".to_owned());
-
+    let (tid, lsi_id, pk) = (
+        TableId(42),
+        keys::deterministic_index_id("by-score"),
+        KeyScalar::String("p1".into()),
+    );
     let k1 = keys::lsi_key(
         tid,
         lsi_id,
         &pk,
-        &KeyScalar::Number("-5".to_owned()),
-        &KeyScalar::String("b".to_owned()),
+        &KeyScalar::Number("-5".into()),
+        &KeyScalar::String("b".into()),
     )
     .unwrap();
     let k2 = keys::lsi_key(
         tid,
         lsi_id,
         &pk,
-        &KeyScalar::Number("10".to_owned()),
-        &KeyScalar::String("a".to_owned()),
+        &KeyScalar::Number("10".into()),
+        &KeyScalar::String("a".into()),
     )
     .unwrap();
-    assert!(k1 < k2);
-    let (d_pk, d_lsi_sk, d_base_sk) = keys::decode_lsi_key(tid, lsi_id, &k1).unwrap();
-    assert_eq!(d_pk, pk);
-    assert_eq!(d_lsi_sk, KeyScalar::Number("-5".to_owned()));
-    assert_eq!(d_base_sk, KeyScalar::String("b".to_owned()));
+    assert!(
+        k1 < k2
+            && keys::decode_lsi_key(tid, lsi_id, &k1).unwrap()
+                == (
+                    pk,
+                    KeyScalar::Number("-5".into()),
+                    KeyScalar::String("b".into())
+                )
+    );
 
     let tk = TableKey {
         pk: KeyScalar::Binary(vec![0, 1, 0, 2]),
-        sk: Some(KeyScalar::String("s".to_owned())),
+        sk: Some(KeyScalar::String("s".into())),
     };
-    let vd = keys::vec_delta_key(tid, 3, &tk).unwrap();
-    assert_eq!(keys::decode_vec_delta_key(tid, 3, &vd).unwrap(), tk);
-
-    let ttl1 = keys::ttl_key(tid, 1000, &tk).unwrap();
-    let ttl2 = keys::ttl_key(tid, 1001, &tk).unwrap();
-    let upper = keys::ttl_upper_bound(tid, 1000).unwrap();
-    assert!(ttl1 < upper && ttl2 >= upper);
     assert_eq!(
-        keys::decode_ttl_key(tid, &ttl1).unwrap(),
-        (1000, tk.clone())
+        keys::decode_vec_delta_key(tid, 3, &keys::vec_delta_key(tid, 3, &tk).unwrap()).unwrap(),
+        tk
     );
-
-    let cdc1 = keys::cdc_key(tid, 9).unwrap();
-    let cdc2 = keys::cdc_key(tid, 10).unwrap();
-    assert!(cdc1 < cdc2);
-    assert_eq!(keys::decode_cdc_key(tid, &cdc2).unwrap(), 10);
-
-    // Table prefix boundaries do not overlap across table IDs or sections.
-    assert!(keys::meta_prefix(TableId(1)).unwrap() != keys::meta_prefix(TableId(2)).unwrap());
+    let (ttl1, ttl2, upper) = (
+        keys::ttl_key(tid, 1000, &tk).unwrap(),
+        keys::ttl_key(tid, 1001, &tk).unwrap(),
+        keys::ttl_upper_bound(tid, 1000).unwrap(),
+    );
+    assert!(
+        ttl1 < upper
+            && ttl2 >= upper
+            && keys::decode_ttl_key(tid, &ttl1).unwrap() == (1000, tk.clone())
+    );
+    assert!(
+        keys::cdc_key(tid, 9).unwrap() < keys::cdc_key(tid, 10).unwrap()
+            && keys::decode_cdc_key(tid, &keys::cdc_key(tid, 10).unwrap()).unwrap() == 10
+    );
+    assert_ne!(
+        keys::meta_prefix(TableId(1)).unwrap(),
+        keys::meta_prefix(TableId(2)).unwrap()
+    );
     assert!(
         keys::vec_list_extent_key(tid, 1, 0).unwrap()
             < keys::vec_list_extent_key(tid, 1, 99).unwrap()
@@ -171,283 +149,229 @@ fn lsi_vec_ttl_and_cdc_keys_roundtrip_and_order() {
         keys::vec_raw_extent_key(tid, 1, 0).unwrap()
             < keys::vec_raw_extent_key(tid, 1, 99).unwrap()
     );
-    let map_k = keys::spfresh_map_key(tid, 1, &tk.encode_composite_key().unwrap()).unwrap();
-    assert_eq!(keys::decode_spfresh_map_key(tid, 1, &map_k).unwrap(), tk);
-
-    // Scalar prefix for begins_with on String and Binary.
-    let s_pfx = keys::encode_scalar_prefix(&KeyScalar::String("pre\0".to_owned())).unwrap();
-    let s_full = KeyScalar::String("pre\0fix".to_owned())
-        .encode_order_key()
-        .unwrap();
-    let s_other = KeyScalar::String("preX".to_owned())
-        .encode_order_key()
-        .unwrap();
-    assert!(s_full.starts_with(&s_pfx));
-    assert!(!s_other.starts_with(&s_pfx));
-}
-
-#[test]
-fn condition_and_filter_comparators_functions_and_boolean_precedence() {
-    let item = sample_item();
-    let mut names = BTreeMap::new();
-    names.insert("#st".to_owned(), "status".to_owned());
-    names.insert("#m".to_owned(), "meta".to_owned());
-
-    let mut values = BTreeMap::new();
-    values.insert(":pfx".to_owned(), AttributeValue::S("active".to_owned()));
-    values.insert(":lo".to_owned(), AttributeValue::N("40".to_owned()));
-    values.insert(":hi".to_owned(), AttributeValue::N("50".to_owned()));
-    values.insert(":tag".to_owned(), AttributeValue::S("rust".to_owned()));
-    values.insert(":t_str".to_owned(), AttributeValue::S("S".to_owned()));
-    values.insert(":t_vec".to_owned(), AttributeValue::S("V".to_owned()));
-    values.insert(":ten".to_owned(), AttributeValue::N("10.00".to_owned()));
-    values.insert(":two".to_owned(), AttributeValue::N("2".to_owned()));
-    values.insert(":five".to_owned(), AttributeValue::N("5".to_owned()));
-    values.insert(":raw_pfx".to_owned(), AttributeValue::B(vec![1, 2]));
-    values.insert(":num_in".to_owned(), AttributeValue::N("2.50".to_owned()));
-    values.insert(
-        ":missing_val".to_owned(),
-        AttributeValue::S("nope".to_owned()),
-    );
-
-    let cond = ConditionExpr {
-        expression: "(begins_with(#st, :pfx) AND #m.items[0].score BETWEEN :lo AND :hi) \
-            AND attribute_exists(nil) AND attribute_not_exists(ghost) \
-            AND attribute_type(#st, :t_str) AND attribute_type(vec, :t_vec) \
-            AND contains(tags, :tag) AND contains(nums, :num_in) \
-            AND begins_with(raw, :raw_pfx) \
-            AND size(tags) = :two AND size(meta.note) > :five \
-            AND count = :ten AND sk IN (:lo, :ten, :hi) OR ghost = :missing_val"
-            .to_owned(),
-        expr_attr_names: names.clone(),
-        expr_attr_values: values.clone(),
-    };
-    let mut values_with_100 = values.clone();
-    values_with_100.insert(":hi".to_owned(), AttributeValue::N("100".to_owned()));
-    let cond = ConditionExpr {
-        expr_attr_values: values_with_100.clone(),
-        ..cond
-    };
-    let compiled = CompiledCondition::compile(&cond).unwrap();
-    assert!(compiled.eval(&item).unwrap());
-
-    // Missing attribute with `<>` must evaluate to false in DynamoDB, while `NOT (missing = :v)` is true.
-    let missing_ne = FilterExpr {
-        expression: "ghost <> :pfx".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values.clone(),
-    };
-    assert!(
-        !CompiledFilter::compile(&missing_ne)
-            .unwrap()
-            .eval(&item)
-            .unwrap()
-    );
-
-    let not_missing_eq = FilterExpr {
-        expression: "NOT (ghost = :pfx)".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values,
-    };
-    assert!(
-        CompiledFilter::compile(&not_missing_eq)
-            .unwrap()
-            .eval(&item)
-            .unwrap()
-    );
-}
-
-#[test]
-fn key_condition_extraction_and_validation() {
-    let schema = sample_schema();
-    let mut values = BTreeMap::new();
-    values.insert(":pk".to_owned(), AttributeValue::S("user#1".to_owned()));
-    values.insert(":lo".to_owned(), AttributeValue::N("10".to_owned()));
-    values.insert(":hi".to_owned(), AttributeValue::N("200".to_owned()));
-
-    let kc = KeyCondition {
-        expression: "pk = :pk AND sk BETWEEN :lo AND :hi".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values.clone(),
-    };
-    let parsed = CompiledKeyCondition::compile(&kc, &schema).unwrap();
-    assert_eq!(parsed.pk, KeyScalar::String("user#1".to_owned()));
     assert_eq!(
-        parsed.sk,
-        Some(SortKeyCondition::Between {
-            low: KeyScalar::Number("10".to_owned()),
-            high: KeyScalar::Number("200".to_owned()),
-        })
+        keys::decode_spfresh_map_key(
+            tid,
+            1,
+            &keys::spfresh_map_key(tid, 1, &tk.encode_composite_key().unwrap()).unwrap()
+        )
+        .unwrap(),
+        tk
     );
-
-    // Reversed BETWEEN bounds must fail.
-    let bad_between = KeyCondition {
-        expression: "pk = :pk AND sk BETWEEN :hi AND :lo".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values.clone(),
-    };
-    assert!(CompiledKeyCondition::compile(&bad_between, &schema).is_err());
-
-    // begins_with on Number sort key must fail.
-    let bad_begins = KeyCondition {
-        expression: "pk = :pk AND begins_with(sk, :lo)".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values.clone(),
-    };
-    assert!(CompiledKeyCondition::compile(&bad_begins, &schema).is_err());
-
-    // OR in KeyCondition must fail.
-    let bad_or = KeyCondition {
-        expression: "pk = :pk OR sk = :lo".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values,
-    };
-    assert!(CompiledKeyCondition::compile(&bad_or, &schema).is_err());
+    let sp = keys::encode_scalar_prefix(&KeyScalar::String("pre\0".into())).unwrap();
+    assert!(
+        KeyScalar::String("pre\0fix".into())
+            .encode_order_key()
+            .unwrap()
+            .starts_with(&sp)
+            && !KeyScalar::String("preX".into())
+                .encode_order_key()
+                .unwrap()
+                .starts_with(&sp)
+    );
 }
 
 #[test]
-fn projection_preserves_nested_maps_and_sparse_list_elements() {
-    let item = sample_item();
-    let mut names = BTreeMap::new();
-    names.insert("#m".to_owned(), "meta".to_owned());
-    let proj = CompiledProjection::compile(
+fn condition_filter_key_projection_and_update_expressions() {
+    let (schema, item) = (
+        simple_schema(TableId(1), "t", "pk", true).key_schema,
+        sample_item(),
+    );
+    let names = BTreeMap::from([
+        ("#st".into(), "status".into()),
+        ("#m".into(), "meta".into()),
+    ]);
+    let vals = BTreeMap::from([
+        (":pfx".into(), AttributeValue::S("active".into())),
+        (":lo".into(), AttributeValue::N("40".into())),
+        (":hi".into(), AttributeValue::N("100".into())),
+        (":tag".into(), AttributeValue::S("rust".into())),
+        (":t_str".into(), AttributeValue::S("S".into())),
+        (":t_vec".into(), AttributeValue::S("V".into())),
+        (":ten".into(), AttributeValue::N("10.00".into())),
+        (":two".into(), AttributeValue::N("2".into())),
+        (":five".into(), AttributeValue::N("5".into())),
+        (":raw_pfx".into(), AttributeValue::B(vec![1, 2])),
+        (":num_in".into(), AttributeValue::N("2.50".into())),
+        (":missing".into(), AttributeValue::S("nope".into())),
+    ]);
+    let cond = ConditionExpr {
+        expression: "(begins_with(#st, :pfx) AND #m.items[0].score BETWEEN :lo AND :hi) AND attribute_exists(nil) AND attribute_not_exists(ghost) AND attribute_type(#st, :t_str) AND attribute_type(vec, :t_vec) AND contains(tags, :tag) AND contains(nums, :num_in) AND begins_with(raw, :raw_pfx) AND size(tags) = :two AND size(meta.note) > :five AND count = :ten AND sk IN (:lo, :ten, :hi) OR ghost = :missing".into(),
+        expr_attr_names: names.clone(), expr_attr_values: vals.clone(),
+    };
+    assert!(
+        CompiledCondition::compile(&cond)
+            .unwrap()
+            .eval(&item)
+            .unwrap()
+    );
+    for (expr, exp) in [("ghost <> :pfx", false), ("NOT (ghost = :pfx)", true)] {
+        assert_eq!(
+            CompiledFilter::compile(&FilterExpr {
+                expression: expr.into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: vals.clone()
+            })
+            .unwrap()
+            .eval(&item)
+            .unwrap(),
+            exp
+        );
+    }
+
+    let kvals = BTreeMap::from([
+        (":pk".into(), AttributeValue::S("user#1".into())),
+        (":lo".into(), AttributeValue::N("10".into())),
+        (":hi".into(), AttributeValue::N("200".into())),
+    ]);
+    let kc = CompiledKeyCondition::compile(
+        &KeyCondition {
+            expression: "pk = :pk AND sk BETWEEN :lo AND :hi".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: kvals.clone(),
+        },
+        &schema,
+    )
+    .unwrap();
+    assert_eq!(
+        (kc.pk, kc.sk),
+        (
+            KeyScalar::String("user#1".into()),
+            Some(SortKeyCondition::Between {
+                low: KeyScalar::Number("10".into()),
+                high: KeyScalar::Number("200".into())
+            })
+        )
+    );
+    for bad in [
+        "pk = :pk AND sk BETWEEN :hi AND :lo",
+        "pk = :pk AND begins_with(sk, :lo)",
+        "pk = :pk OR sk = :lo",
+    ] {
+        assert!(
+            CompiledKeyCondition::compile(
+                &KeyCondition {
+                    expression: bad.into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: kvals.clone()
+                },
+                &schema
+            )
+            .is_err()
+        );
+    }
+
+    let out = CompiledProjection::compile(
         "pk, #m.items[2], #m.items[0].score, #m.items[0].active, nonexistent",
         &names,
     )
+    .unwrap()
+    .apply(&item)
     .unwrap();
-    let out = proj.apply(&item).unwrap();
-    assert_eq!(out.get("pk"), Some(&AttributeValue::S("user#1".to_owned())));
-    assert!(!out.contains_key("nonexistent"));
-    let Some(AttributeValue::M(meta)) = out.get("meta") else {
-        panic!("expected projected meta map");
+    assert!(
+        out.get("pk") == Some(&AttributeValue::S("user#1".into()))
+            && !out.contains_key("nonexistent")
+    );
+    let AttributeValue::M(meta) = &out["meta"] else {
+        panic!()
     };
-    let Some(AttributeValue::L(items)) = meta.get("items") else {
-        panic!("expected projected items list");
-    };
-    assert_eq!(items.len(), 2);
-    assert!(matches!(&items[0], AttributeValue::M(m) if m.len() == 2));
-    assert_eq!(items[1], AttributeValue::S("third".to_owned()));
-}
-
-#[test]
-fn update_set_remove_add_delete_decimal_math_and_return_values() {
-    let schema = sample_schema();
-    let key = TableKey {
-        pk: KeyScalar::String("user#1".to_owned()),
-        sk: Some(KeyScalar::Number("100".to_owned())),
-    };
-    let item = sample_item();
-
-    let mut names = BTreeMap::new();
-    names.insert("#st".to_owned(), "status".to_owned());
-    let mut values = BTreeMap::new();
-    values.insert(":inc".to_owned(), AttributeValue::N("0.2".to_owned()));
-    values.insert(":base".to_owned(), AttributeValue::N("0.1".to_owned()));
-    values.insert(
-        ":extra".to_owned(),
-        AttributeValue::L(vec![AttributeValue::S("fourth".to_owned())]),
-    );
-    values.insert(
-        ":add_tags".to_owned(),
-        AttributeValue::Ss(vec!["rust".to_owned(), "nvme".to_owned()]),
-    );
-    values.insert(
-        ":del_nums".to_owned(),
-        AttributeValue::Ns(vec!["1.0".to_owned(), "2.50".to_owned()]),
-    );
-    values.insert(":new_st".to_owned(), AttributeValue::S("ready".to_owned()));
-
-    let upd = UpdateExpr {
-        expression: "SET #st = :new_st, dec_sum = if_not_exists(missing_dec, :base) + :inc, \
-            meta.items = list_append(meta.items, :extra) \
-            REMOVE nil \
-            ADD count :inc, tags :add_tags \
-            DELETE nums :del_nums"
-            .to_owned(),
-        expr_attr_names: names.clone(),
-        expr_attr_values: values.clone(),
-    };
-    let compiled = CompiledUpdate::compile(&upd).unwrap();
-    let (updated, ret_updated_new) = compiled
-        .apply(Some(&item), &key, &schema, ReturnValues::UpdatedNew)
-        .unwrap();
-
-    // Exact decimal math: 0.1 + 0.2 == 0.3 (not 0.30000000000000004).
-    assert_eq!(
-        updated.get("dec_sum"),
-        Some(&AttributeValue::N("0.3".to_owned()))
-    );
-    assert_eq!(
-        updated.get("count"),
-        Some(&AttributeValue::N("10.2".to_owned()))
-    );
-    assert_eq!(
-        updated.get("status"),
-        Some(&AttributeValue::S("ready".to_owned()))
-    );
-    assert!(!updated.contains_key("nil"));
-    // Deleting all elements of `nums` removes the empty set attribute completely.
-    assert!(!updated.contains_key("nums"));
-    assert_eq!(
-        updated.get("tags"),
-        Some(&AttributeValue::Ss(vec![
-            "rust".to_owned(),
-            "storage".to_owned(),
-            "nvme".to_owned()
-        ]))
-    );
-    let ret = ret_updated_new.unwrap();
-    assert_eq!(
-        ret.get("status"),
-        Some(&AttributeValue::S("ready".to_owned()))
-    );
-    assert_eq!(
-        ret.get("dec_sum"),
-        Some(&AttributeValue::N("0.3".to_owned()))
-    );
-
-    // Upsert from None using if_not_exists + arithmetic.
-    let upsert = UpdateExpr {
-        expression: "SET hits = if_not_exists(hits, :base) + :inc".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values.clone(),
-    };
-    let (created, ret_old) = CompiledUpdate::compile(&upsert)
-        .unwrap()
-        .apply(None, &key, &schema, ReturnValues::UpdatedOld)
-        .unwrap();
-    assert!(ret_old.is_none());
-    assert_eq!(
-        created.get("pk"),
-        Some(&AttributeValue::S("user#1".to_owned()))
-    );
-    assert_eq!(
-        created.get("hits"),
-        Some(&AttributeValue::N("0.3".to_owned()))
-    );
-
-    // Overlapping update paths must be rejected.
-    let overlap = UpdateExpr {
-        expression: "SET meta.note = :new_st REMOVE meta".to_owned(),
-        expr_attr_names: names,
-        expr_attr_values: values.clone(),
-    };
-    assert!(CompiledUpdate::compile(&overlap).is_err());
-
-    // Mutating primary key attributes must be rejected.
-    let pk_mut = UpdateExpr {
-        expression: "SET pk = :new_st".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values,
+    let AttributeValue::L(items) = &meta["items"] else {
+        panic!()
     };
     assert!(
-        CompiledUpdate::compile(&pk_mut)
-            .unwrap()
-            .apply(Some(&item), &key, &schema, ReturnValues::None)
-            .is_err()
+        items.len() == 2
+            && matches!(&items[0], AttributeValue::M(m) if m.len() == 2)
+            && items[1] == AttributeValue::S("third".into())
     );
 
-    // Exact decimal subtraction checks.
+    let key = tkey("user#1", Some(100));
+    let uvals = BTreeMap::from([
+        (":inc".into(), AttributeValue::N("0.2".into())),
+        (":base".into(), AttributeValue::N("0.1".into())),
+        (
+            ":extra".into(),
+            AttributeValue::L(vec![AttributeValue::S("fourth".into())]),
+        ),
+        (
+            ":add_tags".into(),
+            AttributeValue::Ss(vec!["rust".into(), "nvme".into()]),
+        ),
+        (
+            ":del_nums".into(),
+            AttributeValue::Ns(vec!["1.0".into(), "2.50".into()]),
+        ),
+        (":new_st".into(), AttributeValue::S("ready".into())),
+    ]);
+    let upd = UpdateExpr {
+        expression: "SET #st = :new_st, dec_sum = if_not_exists(missing_dec, :base) + :inc, meta.items = list_append(meta.items, :extra) REMOVE nil ADD count :inc, tags :add_tags DELETE nums :del_nums".into(),
+        expr_attr_names: names.clone(), expr_attr_values: uvals.clone(),
+    };
+    let (updated, ret_new) = CompiledUpdate::compile(&upd)
+        .unwrap()
+        .apply(Some(&item), &key, &schema, ReturnValues::UpdatedNew)
+        .unwrap();
+    assert_eq!(
+        (
+            updated.get("dec_sum"),
+            updated.get("count"),
+            updated.get("status")
+        ),
+        (
+            Some(&AttributeValue::N("0.3".into())),
+            Some(&AttributeValue::N("10.2".into())),
+            Some(&AttributeValue::S("ready".into()))
+        )
+    );
+    assert!(
+        !updated.contains_key("nil")
+            && !updated.contains_key("nums")
+            && updated.get("tags")
+                == Some(&AttributeValue::Ss(vec![
+                    "rust".into(),
+                    "storage".into(),
+                    "nvme".into()
+                ]))
+    );
+    let ret = ret_new.unwrap();
+    assert_eq!(
+        (ret.get("status"), ret.get("dec_sum")),
+        (
+            Some(&AttributeValue::S("ready".into())),
+            Some(&AttributeValue::N("0.3".into()))
+        )
+    );
+
+    let (created, ret_old) = CompiledUpdate::compile(&UpdateExpr {
+        expression: "SET hits = if_not_exists(hits, :base) + :inc".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: uvals.clone(),
+    })
+    .unwrap()
+    .apply(None, &key, &schema, ReturnValues::UpdatedOld)
+    .unwrap();
+    assert!(
+        ret_old.is_none()
+            && created.get("pk") == Some(&AttributeValue::S("user#1".into()))
+            && created.get("hits") == Some(&AttributeValue::N("0.3".into()))
+    );
+    assert!(
+        CompiledUpdate::compile(&UpdateExpr {
+            expression: "SET meta.note = :new_st REMOVE meta".into(),
+            expr_attr_names: names,
+            expr_attr_values: uvals.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        CompiledUpdate::compile(&UpdateExpr {
+            expression: "SET pk = :new_st".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: uvals
+        })
+        .unwrap()
+        .apply(Some(&item), &key, &schema, ReturnValues::None)
+        .is_err()
+    );
     assert_eq!(
         cmp_number_str(
             &update::decimal_add("100.00", "99.95", true).unwrap(),

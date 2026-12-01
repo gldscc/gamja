@@ -9,161 +9,116 @@ use rustls::{
 };
 use std::net::{IpAddr, Ipv4Addr};
 
-#[test]
-fn bootstrap_config_enforces_mutual_exclusivity_and_bounds() -> Result<()> {
-    // Neither set -> fail closed.
-    assert!(BootstrapConfig::from_env_with(|_| None).is_err());
-
-    // Both set -> fail closed!
-    assert!(
-        BootstrapConfig::from_env_with(|k| match k {
-            "GAMJA_CONTROLLER" => Some("https://127.0.0.1:7443".into()),
-            "GAMJA_AGENT" => Some("127.0.0.1:7000".into()),
-            _ => None,
-        })
-        .is_err()
-    );
-
-    // Non-loopback GAMJA_AGENT without TLS -> fail closed!
-    assert!(
-        BootstrapConfig::from_env_with(|k| match k {
-            "GAMJA_AGENT" => Some("10.0.0.5:7000".into()),
-            _ => None,
-        })
-        .is_err()
-    );
-
-    // Plain http:// GAMJA_CONTROLLER -> fail closed!
-    assert!(
-        BootstrapConfig::from_env_with(|k| match k {
-            "GAMJA_CONTROLLER" => Some("http://127.0.0.1:7443".into()),
-            _ => None,
-        })
-        .is_err()
-    );
-
-    // Valid Mode A (Cluster).
-    let cluster = BootstrapConfig::from_env_with(|k| match k {
-        "GAMJA_CONTROLLER" => Some("https://127.0.0.1:7443,https://127.0.0.1:7444".into()),
-        "GAMJA_PKI_DIR" => Some("/tmp/gamja-test-pki".into()),
-        "GAMJA_NODE_ID" => Some("gw-s3-1".into()),
-        _ => None,
-    })?;
-    assert!(matches!(cluster.mode, BootstrapMode::Cluster { .. }));
-
-    // Valid Mode B (Direct Loopback Agent).
-    let direct = BootstrapConfig::from_env_with(|k| match k {
-        "GAMJA_AGENT" => Some("127.0.0.1:7000".into()),
-        "GAMJA_AGENT_TOKEN" => Some("direct-loopback-bearer-token-32bytes".into()),
-        _ => None,
-    })?;
-    assert!(matches!(direct.mode, BootstrapMode::DirectAgent { .. }));
-
-    // Valid Mode B (Direct DNS Agent with mTLS — validates offline without live DNS).
-    let direct_dns = BootstrapConfig::from_env_with(|k| match k {
-        "GAMJA_AGENT" => Some("gamja-agent:7000".into()),
-        "GAMJA_TLS_DIR" => Some("/etc/gamja/tls".into()),
-        _ => None,
-    })?;
-    assert!(matches!(direct_dns.mode, BootstrapMode::DirectAgent { .. }));
-
-    // Direct DNS Agent without GAMJA_TLS_DIR -> fail closed!
-    assert!(
-        BootstrapConfig::from_env_with(|k| match k {
-            "GAMJA_AGENT" => Some("gamja-agent:7000".into()),
-            _ => None,
-        })
-        .is_err()
-    );
-    Ok(())
+fn env_from(pairs: &[(&str, &str)]) -> Result<BootstrapConfig> {
+    BootstrapConfig::from_env_with(|k| {
+        pairs
+            .iter()
+            .find(|(ek, _)| *ek == k)
+            .map(|(_, v)| (*v).to_owned())
+    })
 }
 
 #[test]
-fn pinned_ca_verifier_accepts_pinned_chain_and_rejects_wrong_pin_and_role() -> Result<()> {
+fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
+    for bad in [
+        &[][..],
+        &[
+            ("GAMJA_CONTROLLER", "https://127.0.0.1:7443"),
+            ("GAMJA_AGENT", "127.0.0.1:7000"),
+        ],
+        &[("GAMJA_AGENT", "10.0.0.5:7000")],
+        &[("GAMJA_CONTROLLER", "http://127.0.0.1:7443")],
+        &[("GAMJA_AGENT", "gamja-agent:7000")],
+    ] {
+        assert!(env_from(bad).is_err());
+    }
+    assert!(matches!(
+        env_from(&[
+            (
+                "GAMJA_CONTROLLER",
+                "https://127.0.0.1:7443,https://127.0.0.1:7444"
+            ),
+            ("GAMJA_PKI_DIR", "/tmp/gamja-test-pki"),
+            ("GAMJA_NODE_ID", "gw-s3-1")
+        ])?
+        .mode,
+        BootstrapMode::Cluster { .. }
+    ));
+    assert!(matches!(
+        env_from(&[
+            ("GAMJA_AGENT", "127.0.0.1:7000"),
+            ("GAMJA_AGENT_TOKEN", "direct-loopback-bearer-token-32bytes")
+        ])?
+        .mode,
+        BootstrapMode::DirectAgent { .. }
+    ));
+    assert!(matches!(
+        env_from(&[
+            ("GAMJA_AGENT", "gamja-agent:7000"),
+            ("GAMJA_TLS_DIR", "/etc/gamja/tls")
+        ])?
+        .mode,
+        BootstrapMode::DirectAgent { .. }
+    ));
+
     let now = unix_now_secs();
-    let (_, real_ca) = CaAuthority::generate("prod-cluster", now)?;
-    let (_, rogue_ca) = CaAuthority::generate("rogue-cluster", now)?;
-
-    let kp_ctrl = generate_keypair_and_pop(|pk| pk.to_vec())?;
-    let ctrl_leaf = real_ca.sign_leaf(&LeafCertSpec {
-        serial: 2,
-        role: PeerRole::Controller,
-        node_id: "ctrl-1",
-        dns_names: &["ctrl-1.local".into()],
-        ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        pubkey_sec1: &kp_ctrl.pubkey_sec1,
-        ttl_secs: LEAF_CERT_TTL_SECS,
-        now_unix_secs: now,
-    })?;
-
-    let kp_agent = generate_keypair_and_pop(|pk| pk.to_vec())?;
-    let agent_leaf = real_ca.sign_leaf(&LeafCertSpec {
-        serial: 3,
-        role: PeerRole::Agent,
-        node_id: "agent-1",
-        dns_names: &[],
-        ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        pubkey_sec1: &kp_agent.pubkey_sec1,
-        ttl_secs: LEAF_CERT_TTL_SECS,
-        now_unix_secs: now,
-    })?;
-
-    let verifier = PinnedCaVerifier::new(real_ca.sha256_pin());
-    let check_time = UnixTime::since_unix_epoch(Duration::from_secs(now));
-    let server_name = ServerName::try_from("127.0.0.1").unwrap();
-    let ca_der = CertificateDer::from(real_ca.cert_der().to_vec());
-    let ctrl_der = CertificateDer::from(ctrl_leaf.cert_der.clone());
-    let agent_der = CertificateDer::from(agent_leaf.cert_der.clone());
-
-    // Valid controller cert + pinned CA -> accepted.
-    verifier
-        .verify_server_cert(
-            &ctrl_der,
-            std::slice::from_ref(&ca_der),
-            &server_name,
-            &[],
-            check_time,
-        )
-        .map_err(|e| Error::Corruption(format!("expected valid pin verify: {e}")))?;
-
-    // Wrong pin -> rejected (prevents TOFU MITM).
-    let wrong_pin_verifier = PinnedCaVerifier::new(rogue_ca.sha256_pin());
+    let ((_, real_ca), (_, rogue_ca)) = (
+        CaAuthority::generate("prod-cluster", now)?,
+        CaAuthority::generate("rogue-cluster", now)?,
+    );
+    let sign = |serial, role, id| -> Result<CertificateDer<'static>> {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        Ok(CertificateDer::from(
+            real_ca
+                .sign_leaf(&LeafCertSpec {
+                    serial,
+                    role,
+                    node_id: id,
+                    dns_names: &[],
+                    ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    pubkey_sec1: &kp.pubkey_sec1,
+                    ttl_secs: LEAF_CERT_TTL_SECS,
+                    now_unix_secs: now,
+                })?
+                .cert_der,
+        ))
+    };
+    let (ctrl, agent, ca_der) = (
+        sign(2, PeerRole::Controller, "ctrl-1")?,
+        sign(3, PeerRole::Agent, "agent-1")?,
+        CertificateDer::from(real_ca.cert_der().to_vec()),
+    );
+    let (ver, bad_ver) = (
+        PinnedCaVerifier::new(real_ca.sha256_pin()),
+        PinnedCaVerifier::new(rogue_ca.sha256_pin()),
+    );
+    let (t, sn) = (
+        UnixTime::since_unix_epoch(Duration::from_secs(now)),
+        ServerName::try_from("127.0.0.1").unwrap(),
+    );
+    ver.verify_server_cert(&ctrl, std::slice::from_ref(&ca_der), &sn, &[], t)
+        .map_err(|e| Error::Corruption(e.to_string()))?;
     assert!(
-        wrong_pin_verifier
-            .verify_server_cert(
-                &ctrl_der,
-                std::slice::from_ref(&ca_der),
-                &server_name,
-                &[],
-                check_time
-            )
+        bad_ver
+            .verify_server_cert(&ctrl, std::slice::from_ref(&ca_der), &sn, &[], t)
+            .is_err()
+    );
+    assert!(
+        ver.verify_server_cert(&agent, &[ca_der], &sn, &[], t)
             .is_err()
     );
 
-    // Valid CA pin but non-Controller role (Agent impersonating Controller) -> rejected.
-    assert!(
-        verifier
-            .verify_server_cert(&agent_der, &[ca_der], &server_name, &[], check_time)
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn agents_to_endpoints_with_groups_prioritizes_group_leader_and_handles_subquorum() {
     use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
-    let r1 = ReplicaId([1; 16]);
-    let r2 = ReplicaId([2; 16]);
-    let r3 = ReplicaId([3; 16]);
-    let mk_agent = |replica_id, node_id: &str, port: u16, role, node_state| AgentRecord {
+    let (r1, r2, r3) = (ReplicaId([1; 16]), ReplicaId([2; 16]), ReplicaId([3; 16]));
+    let mk = |replica_id, node_id: &str, port: u16, role| AgentRecord {
         replica_id,
         pool_id: "01".repeat(16),
-        node_id: node_id.to_owned(),
-        rack: "rack-1".to_owned(),
+        node_id: node_id.into(),
+        rack: "rack-1".into(),
         rpc_addr: format!("127.0.0.1:{port}"),
         metrics_addr: None,
         role,
-        node_state,
+        node_state: NodeState::Active,
         last_heartbeat_ms: 1000,
         last_status: None,
         zone: None,
@@ -173,24 +128,11 @@ fn agents_to_endpoints_with_groups_prioritizes_group_leader_and_handles_subquoru
         primary_affinity: None,
     };
     let agents = vec![
-        mk_agent(r1, "agent-1", 7001, ReplicaRole::Primary, NodeState::Active),
-        mk_agent(
-            r2,
-            "agent-2",
-            7002,
-            ReplicaRole::Follower,
-            NodeState::Active,
-        ),
-        mk_agent(
-            r3,
-            "agent-3",
-            7003,
-            ReplicaRole::Follower,
-            NodeState::Active,
-        ),
+        mk(r1, "agent-1", 7001, ReplicaRole::Primary),
+        mk(r2, "agent-2", 7002, ReplicaRole::Follower),
+        mk(r3, "agent-3", 7003, ReplicaRole::Follower),
     ];
-    // Controller promoted r2 at term 2 -> r2 must sort first even before r1's AgentRecord role flips.
-    let promoted_group = ReplicaGroupRecord {
+    let mut grp = ReplicaGroupRecord {
         group_id: ReplicaGroupId([9; 16]),
         leader_replica: r2,
         term: AuthorityTerm(2),
@@ -199,15 +141,14 @@ fn agents_to_endpoints_with_groups_prioritizes_group_leader_and_handles_subquoru
         last_promotion_ms: 2000,
         sub_quorum_fail_closed: false,
     };
-    let eps = agents_to_endpoints_with_groups(&agents, std::slice::from_ref(&promoted_group));
+    let eps = agents_to_endpoints_with_groups(&agents, std::slice::from_ref(&grp));
     assert_eq!(eps[0].node_id, "agent-2");
-    assert!(eps[0].is_primary && eps[0].ready);
-    assert!(!eps[1].is_primary);
-    assert!(!eps[2].is_primary);
-
-    // Under sub_quorum_fail_closed, no endpoint is advertised as Primary.
-    let mut subq = promoted_group;
-    subq.sub_quorum_fail_closed = true;
-    let eps_subq = agents_to_endpoints_with_groups(&agents, &[subq]);
-    assert!(eps_subq.iter().all(|ep| !ep.is_primary));
+    assert!(eps[0].is_primary && eps[0].ready && !eps[1].is_primary && !eps[2].is_primary);
+    grp.sub_quorum_fail_closed = true;
+    assert!(
+        agents_to_endpoints_with_groups(&agents, &[grp])
+            .iter()
+            .all(|ep| !ep.is_primary)
+    );
+    Ok(())
 }

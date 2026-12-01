@@ -444,31 +444,8 @@ impl VectorGatewayBackend for LiveTableBackend {
 #[cfg(test)]
 mod sharded_clock_tests {
     use super::*;
-    use contracts::table::{AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput};
+    use crate::test_support::make_schema;
     use std::sync::Barrier;
-
-    fn sample_schema(id: u64) -> TableSchema {
-        TableSchema {
-            id: TableId(id),
-            name: format!("tbl-{id}"),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            vector_indexes: Vec::new(),
-            sparse_indexes: Vec::new(),
-            payload_indexes: Vec::new(),
-            multi_vector_indexes: Vec::new(),
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1_700_000_000_000,
-        }
-    }
 
     #[test]
     fn sharded_clock_cache_distributes_across_16_padded_shards_and_bounds_capacity() {
@@ -478,22 +455,21 @@ mod sharded_clock_tests {
         );
         let by_name: ShardedClockCache<Arc<str>, Arc<TableSchema>> = ShardedClockCache::new(64);
         let by_id: ShardedClockCache<TableId, Arc<TableSchema>> = ShardedClockCache::new(64);
-        assert_eq!(by_name.shard_mask, CLOCK_CACHE_SHARDS - 1);
-        assert_eq!(by_id.shard_mask, CLOCK_CACHE_SHARDS - 1);
-        assert_eq!(by_name.total_capacity(), 64);
-        assert_eq!(by_id.total_capacity(), 64);
+        assert_eq!(
+            (by_name.shard_mask, by_id.shard_mask),
+            (CLOCK_CACHE_SHARDS - 1, CLOCK_CACHE_SHARDS - 1)
+        );
+        assert_eq!((by_name.total_capacity(), by_id.total_capacity()), (64, 64));
 
         let barrier = Barrier::new(8);
         std::thread::scope(|scope| {
             for t in 0..8u64 {
-                let n_ref = &by_name;
-                let i_ref = &by_id;
-                let bar = &barrier;
+                let (n_ref, i_ref, bar) = (&by_name, &by_id, &barrier);
                 scope.spawn(move || {
                     bar.wait();
                     for j in 0..128u64 {
                         let id = t * 128 + j;
-                        let schema = Arc::new(sample_schema(id));
+                        let schema = Arc::new(make_schema(id, &format!("tbl-{id}"), false, 0, 0));
                         n_ref.insert(Arc::from(schema.name.as_str()), Arc::clone(&schema));
                         i_ref.insert(schema.id, schema);
                         if let Some(got) = n_ref.get(format!("tbl-{id}").as_str()) {
@@ -507,8 +483,7 @@ mod sharded_clock_tests {
             }
         });
 
-        assert_eq!(by_name.len(), 64);
-        assert_eq!(by_id.len(), 64);
+        assert_eq!((by_name.len(), by_id.len()), (64, 64));
         for idx in 0..CLOCK_CACHE_SHARDS {
             assert_eq!(
                 by_name.shards[idx]
@@ -525,16 +500,12 @@ mod sharded_clock_tests {
                 4
             );
         }
-
-        // Removing all inserted entries drains every shard cleanly.
         for id in 0..1024u64 {
-            let name = format!("tbl-{id}");
-            if let Some(removed) = by_name.remove(name.as_str()) {
-                assert_eq!(removed.id, TableId(id));
+            if let Some(rem) = by_name.remove(format!("tbl-{id}").as_str()) {
+                assert_eq!(rem.id, TableId(id));
             }
             let _ = by_id.remove(&TableId(id));
         }
-        assert_eq!(by_name.len(), 0);
-        assert_eq!(by_id.len(), 0);
+        assert_eq!((by_name.len(), by_id.len()), (0, 0));
     }
 }

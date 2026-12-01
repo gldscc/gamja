@@ -13,13 +13,12 @@ struct WaitingForWriter {
     entered: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,
 }
-
 impl BlockOwner for WaitingForWriter {
     fn read(&self, _: Access, _: u64, _: &mut [u8]) -> Result<()> {
         unreachable!()
     }
     fn write(&self, _: Access, _: u64, _: &[u8]) -> Result<()> {
-        unreachable!("peer must join the waiting writer")
+        unreachable!()
     }
     fn discard(&self, _: Access, _: u64, _: usize) -> Result<()> {
         unreachable!()
@@ -30,7 +29,6 @@ impl BlockOwner for WaitingForWriter {
     fn ready_sector_pairing(&self) -> ReadySectorPairing {
         ReadySectorPairing::AtWriter
     }
-
     fn write_and_claim_ready_peer(
         &self,
         first: BufferedSectorWrite,
@@ -43,20 +41,20 @@ impl BlockOwner for WaitingForWriter {
             .unwrap()
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
-        let peer = take().expect("the offer remains open until writer acquisition");
-        assert_eq!(first.access, peer.access);
-        assert_eq!(peer.offset, SECTOR_BYTES as u64);
-        assert_eq!(peer.body.as_ref(), &[2; SECTOR_BYTES]);
+        let peer = take().unwrap();
+        assert_eq!(
+            (first.access, peer.offset, peer.body.as_ref()),
+            (peer.access, SECTOR_BYTES as u64, &[2; SECTOR_BYTES][..])
+        );
         (Ok(()), Some(Err(Error::Unauthorized)))
     }
 }
 
 #[tokio::test]
 async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Result<()> {
-    let (signal, entered) = mpsc::channel();
-    let (release, gate) = mpsc::channel();
+    let ((sig, entered), (rel, gate)) = (mpsc::channel(), mpsc::channel());
     let owner = Arc::new(WaitingForWriter {
-        entered: signal,
+        entered: sig,
         release: Mutex::new(gate),
     });
     let writer = [5; 16];
@@ -89,23 +87,24 @@ async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Resu
         },
     };
     let mut replies = Vec::new();
-    for index in 0..2 {
-        let permit = work::admit_class(&state, Class::Block, SECTOR_BYTES).await?;
-        let work = work::PreparedMessage::new(permit);
-        let (reply, response) = oneshot::channel();
-        replies.push(response);
+    for i in 0..2 {
+        let work = work::PreparedMessage::new(
+            work::admit_class(&state, Class::Block, SECTOR_BYTES).await?,
+        );
+        let (reply, resp) = oneshot::channel();
+        replies.push(resp);
         lane.schedule(
             Job {
                 access,
-                offset: (index * SECTOR_BYTES) as u64,
+                offset: (i * SECTOR_BYTES) as u64,
                 work,
-                bytes: vec![index as u8 + 1; SECTOR_BYTES],
+                bytes: vec![i as u8 + 1; SECTOR_BYTES],
                 reply,
             },
             owner.clone(),
             None,
         );
-        if index == 0 {
+        if i == 0 {
             entered.recv_timeout(Duration::from_secs(3)).unwrap();
         }
     }
@@ -119,7 +118,7 @@ async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Resu
             .second
             .is_some()
     );
-    release.send(()).unwrap();
+    rel.send(()).unwrap();
     let [first, second] = replies.try_into().ok().unwrap();
     tokio::time::timeout(Duration::from_secs(3), first)
         .await

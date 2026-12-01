@@ -253,41 +253,24 @@ mod tests {
             ..Default::default()
         };
         io.latency[10] = 3;
-
-        let table = TableTelemetryMetrics {
-            read_ops_total: 10,
-            write_ops_total: 5,
-            vector_recall_ratio: 0.95,
-            tables: vec![TableMetricsSnapshot {
-                table_id: TableId(42),
-                item_count: 77,
-                total_bytes: 0,
-                read_ops_total: 0,
-                write_ops_total: 0,
-                vector_queries_total: 0,
-                cdc_events_pending: 0,
-                captured_at_ms: 0,
-            }],
-            ..Default::default()
-        };
-
-        let replica_2 = ReplicaId([2; 16]);
-        let replica_3 = ReplicaId([3; 16]);
-        let group = ReplicaGroupId([9; 16]);
-
-        let snapshot = MetricsSnapshot {
+        let (r2, r3, grp) = (
+            ReplicaId([2; 16]),
+            ReplicaId([3; 16]),
+            ReplicaGroupId([9; 16]),
+        );
+        let snap = MetricsSnapshot {
             ready: true,
             fenced: false,
             node_state: contracts::agent::NodeState::Active,
             telemetry: Some(AgentTelemetry {
                 status: AgentStatus {
-                    replica_id: replica_2,
+                    replica_id: r2,
                     pool_id: "pool-1".into(),
                     node_id: "node\"a".into(),
                     rack: "rack-a".into(),
                     node_state: contracts::agent::NodeState::Active,
                     role: ReplicaRole::Primary,
-                    group_id: Some(group),
+                    group_id: Some(grp),
                     last_term: AuthorityTerm(3),
                     last_order: 100,
                     committed_order: 100,
@@ -302,15 +285,15 @@ mod tests {
                     },
                     replication: Some(ReplicationStatus {
                         role: ReplicaRole::Primary,
-                        group,
-                        replica: replica_2,
+                        group: grp,
+                        replica: r2,
                         term: AuthorityTerm(3),
                         committed_order: 100,
                         applied_order: 99,
                         fenced: false,
                         peers: vec![PeerStatus {
                             node: "peer-1".into(),
-                            replica: replica_3,
+                            replica: r3,
                             durable_order: 99,
                             reachable: true,
                         }],
@@ -331,10 +314,10 @@ mod tests {
                     },
                     rpc_addr: "127.0.0.1:7000".into(),
                     metrics_addr: None,
-                    in_flight_maintenance: Vec::new(),
+                    in_flight_maintenance: vec![],
                 },
                 io,
-                devices: Vec::new(),
+                devices: vec![],
             }),
             rpc: Some(RpcMetricsSnapshot {
                 routes: vec![RpcRouteSnapshot {
@@ -345,27 +328,43 @@ mod tests {
                     inflight: 2,
                 }],
             }),
-            table: Some(table),
+            table: Some(TableTelemetryMetrics {
+                read_ops_total: 10,
+                write_ops_total: 5,
+                vector_recall_ratio: 0.95,
+                tables: vec![TableMetricsSnapshot {
+                    table_id: TableId(42),
+                    item_count: 77,
+                    total_bytes: 0,
+                    read_ops_total: 0,
+                    write_ops_total: 0,
+                    vector_queries_total: 0,
+                    cdc_events_pending: 0,
+                    captured_at_ms: 0,
+                }],
+                ..Default::default()
+            }),
         };
-
-        let out = render_prometheus(&snapshot);
-        assert!(out.contains("gamja_node_ready 1\n"));
-        assert!(out.contains("gamja_node_state{state=\"active\"} 0\n"));
-        assert!(out.contains(&format!(
-            "gamja_agent_info{{node_id=\"node\\\"a\",pool_id=\"pool-1\",replica_id=\"{replica_2}\",role=\"primary\",version=\"1.0.0\"}} 1\n"
-        )));
-        assert!(out.contains("gamja_store_op_latency_seconds_bucket{le=\"0.000001\"} 3\n"));
-        assert!(out.contains("gamja_store_op_latency_seconds_count 3\n"));
-        assert!(out.contains("gamja_memory_bytes{kind=\"rss\"} 8192\n"));
-        assert!(out.contains(&format!(
-            "gamja_repl_peer_reachable{{peer_node=\"peer-1\",peer_replica=\"{replica_3}\"}} 1\n"
-        )));
-        assert!(out.contains("gamja_rpc_requests_total{route=\"block\",status=\"ok\"} 7\n"));
-        assert!(out.contains("gamja_rpc_inflight{route=\"block\"} 2\n"));
-        assert!(out.contains(&format!(
-            "gamja_table_partition_items{{table_id=\"{}\"}} 77\n",
-            TableId(42)
-        )));
-        assert!(out.contains("gamja_vector_recall_ratio 0.950000\n"));
+        let out = render_prometheus(&snap);
+        for needle in [
+            "gamja_node_ready 1\n".to_owned(),
+            "gamja_node_state{state=\"active\"} 0\n".into(),
+            format!(
+                "gamja_agent_info{{node_id=\"node\\\"a\",pool_id=\"pool-1\",replica_id=\"{r2}\",role=\"primary\",version=\"1.0.0\"}} 1\n"
+            ),
+            "gamja_store_op_latency_seconds_bucket{le=\"0.000001\"} 3\n".into(),
+            "gamja_store_op_latency_seconds_count 3\n".into(),
+            "gamja_memory_bytes{kind=\"rss\"} 8192\n".into(),
+            format!("gamja_repl_peer_reachable{{peer_node=\"peer-1\",peer_replica=\"{r3}\"}} 1\n"),
+            "gamja_rpc_requests_total{route=\"block\",status=\"ok\"} 7\n".into(),
+            "gamja_rpc_inflight{route=\"block\"} 2\n".into(),
+            format!(
+                "gamja_table_partition_items{{table_id=\"{}\"}} 77\n",
+                TableId(42)
+            ),
+            "gamja_vector_recall_ratio 0.950000\n".into(),
+        ] {
+            assert!(out.contains(&needle), "missing {needle}");
+        }
     }
 }

@@ -273,992 +273,469 @@ fn single_optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Opti
 mod tests {
     use super::*;
     use crate::{
-        Config, Mapping, OidcConfig,
-        oidc::JwtAlgorithm,
+        Mapping,
         rbac::{Policy as RbacPolicy, Settings as RbacSettings},
         records,
         session::Principal,
         sigv4::{SigV4Credentials, sha256_hex, sign_v4},
         sts::{CachedSigningSession, key as sts_key},
+        test_support::{
+            MemState, MockOidcIdp, loopback_cfg, make_mapping, signed_sts_headers, xml_tag,
+        },
     };
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use bytes::Bytes;
-    use contracts::{
-        StateCondition, StateMutation, StatePage, StateStore, StateValue,
-        security_shield::QuarantinedPrincipal,
-    };
-    use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-    use http_body_util::Full;
-    use hyper::{Request, Response, service::service_fn};
-    use hyper_util::rt::TokioIo;
-    use model::{ChunkId, MutexExt};
+    use contracts::{StateStore, security_shield::QuarantinedPrincipal};
     use serde_json::json;
-    use std::{
-        collections::BTreeMap,
-        net::SocketAddr,
-        sync::{Arc, Mutex},
-        time::Instant,
-    };
+    use std::{net::SocketAddr, sync::Arc, time::Instant};
 
-    #[derive(Default)]
-    struct MemoryStore(Mutex<BTreeMap<String, Vec<u8>>>);
+    const ENTRY: &str = "arn:aws:iam::123456789012:role/entry-app";
+    const HOP1: &str = "arn:aws:iam::123456789012:role/hop-one";
+    const HOP2: &str = "arn:aws:iam::123456789012:role/hop-two";
+    const HOP3: &str = "arn:aws:iam::123456789012:role/hop-three";
+    const DATA: &str = "arn:aws:iam::123456789012:role/multi-service";
 
-    impl StateStore for MemoryStore {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            Ok(self.0.lock_or_recover().get(key).cloned().map(Into::into))
-        }
+    fn rmap(
+        iss: &str,
+        role: &str,
+        subs: &[&str],
+        tr: &[&str],
+        ext: Option<&str>,
+        pol: &str,
+    ) -> Mapping {
+        let mut m = make_mapping(role, pol);
+        (m.issuer, m.allow_any_authenticated, m.external_id) =
+            (iss.into(), false, ext.map(Into::into));
+        m.subjects_any = subs.iter().map(|s| (*s).into()).collect();
+        m.trusted_principals = tr.iter().map(|s| (*s).into()).collect();
+        m
+    }
 
-        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-            self.0
-                .lock_or_recover()
-                .insert(key.to_owned(), bytes.to_vec());
-            Ok(())
-        }
-
-        fn remove(&self, key: &str) -> Result<()> {
-            self.0.lock_or_recover().remove(key);
-            Ok(())
-        }
-
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            let data = self.0.lock_or_recover();
-            let mut keys: Vec<_> = data
-                .keys()
-                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-                .take(limit + 1)
-                .cloned()
-                .collect();
-            let next_cursor = if keys.len() > limit {
-                keys.pop();
-                keys.last().cloned()
-            } else {
-                None
-            };
-            Ok(StatePage { keys, next_cursor })
-        }
-
-        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-            let mut data = self.0.lock_or_recover();
-            for change in changes {
-                let current = data.get(&change.key);
-                let ok = match change.condition {
-                    StateCondition::Any => true,
-                    StateCondition::Missing => current.is_none(),
-                    StateCondition::Revision(rev) => {
-                        current.is_some_and(|val| ChunkId::from_bytes(val) == rev)
-                    }
-                };
-                if !ok {
-                    return Err(Error::Conflict("CAS".into()));
-                }
+    struct Sts(reqwest::Client, SocketAddr);
+    type Creds<'a> = (&'a str, &'a str, Option<&'a str>);
+    impl Sts {
+        async fn post(
+            &self,
+            path: &str,
+            (ak, sk, tok): Creds<'_>,
+            params: &[(&str, &str)],
+        ) -> reqwest::Response {
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(params.iter().copied())
+                .finish();
+            let amz = crate::http::iso8601(crate::now().unwrap()).replace(['-', ':'], "");
+            let (hash, host) = (sha256_hex(body.as_bytes()), self.1.to_string());
+            let mut hdrs = vec![
+                ("host", host.as_str()),
+                ("x-amz-content-sha256", &hash),
+                ("x-amz-date", &amz),
+            ];
+            if let Some(t) = tok {
+                hdrs.push(("x-amz-security-token", t));
             }
-            for change in changes {
-                match &change.value {
-                    Some(v) => {
-                        data.insert(change.key.clone(), v.clone());
-                    }
-                    None => {
-                        data.remove(&change.key);
-                    }
-                }
+            let az = sign_v4(
+                SigV4Credentials {
+                    access_key: ak,
+                    secret_key: sk,
+                    region: "us-east-1",
+                    service: "sts",
+                },
+                "POST",
+                path,
+                "",
+                &hdrs,
+                &amz,
+                &hash,
+            );
+            let mut r = self
+                .0
+                .post(format!("http://{}{path}", self.1))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-amz-date", &amz)
+                .header("x-amz-content-sha256", &hash)
+                .header("authorization", az);
+            if let Some(t) = tok {
+                r = r.header("x-amz-security-token", t);
             }
-            Ok(())
+            r.body(body).send().await.unwrap()
         }
-    }
-
-    struct MockOidcIdp {
-        issuer: String,
-        key: SigningKey,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    impl Drop for MockOidcIdp {
-        fn drop(&mut self) {
-            self.task.abort();
+        async fn assume(
+            &self,
+            c: Creds<'_>,
+            role: &str,
+            sess: &str,
+            extra: &[(&str, &str)],
+        ) -> reqwest::Response {
+            let mut p = vec![
+                ("Action", "AssumeRole"),
+                ("Version", "2011-06-15"),
+                ("RoleArn", role),
+                ("RoleSessionName", sess),
+            ];
+            p.extend_from_slice(extra);
+            self.post("/sts", c, &p).await
         }
-    }
-
-    impl MockOidcIdp {
-        async fn start() -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let issuer = format!("http://{}", listener.local_addr().unwrap());
-            let key = SigningKey::from_bytes(&[31; 32]);
-            let jwks = json!({
-                "keys": [{
-                    "kty": "OKP",
-                    "crv": "Ed25519",
-                    "kid": "k1",
-                    "alg": "EdDSA",
-                    "use": "sig",
-                    "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
-                }]
-            });
-            let server_issuer = issuer.clone();
-            let task = tokio::spawn(async move {
-                loop {
-                    let (stream, _) = streaming::net::accept_resilient(&listener).await;
-                    let iss = server_issuer.clone();
-                    let jwks_doc = jwks.clone();
-                    tokio::spawn(async move {
-                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                            let iss = iss.clone();
-                            let jwks_doc = jwks_doc.clone();
-                            async move {
-                                let payload = match req.uri().path() {
-                                    "/.well-known/openid-configuration" => json!({
-                                        "issuer": iss,
-                                        "authorization_endpoint": format!("{iss}/authorize"),
-                                        "token_endpoint": format!("{iss}/token"),
-                                        "jwks_uri": format!("{iss}/jwks"),
-                                    }),
-                                    "/jwks" => jwks_doc,
-                                    _ => json!({}),
-                                };
-                                Ok::<_, std::convert::Infallible>(Response::new(Full::new(
-                                    Bytes::from(payload.to_string()),
-                                )))
-                            }
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), svc)
-                            .await;
-                    });
-                }
-            });
-            Self { issuer, key, task }
-        }
-
-        fn token(&self, sub: &str, groups: &[&str]) -> String {
-            let now = crate::now().unwrap();
-            let claims = json!({
-                "iss": self.issuer,
-                "sub": sub,
-                "aud": "console",
-                "iat": now.saturating_sub(1),
-                "exp": now + 3600,
-                "groups": groups,
-            });
-            let der = self.key.to_pkcs8_der().unwrap();
-            let mut header = jsonwebtoken::Header::new(JwtAlgorithm::EdDSA);
-            header.kid = Some("k1".into());
-            jsonwebtoken::encode(
-                &header,
-                &claims,
-                &jsonwebtoken::EncodingKey::from_ed_der(der.as_bytes()),
+        async fn gci(&self, path: &str, c: Creds<'_>) -> reqwest::Response {
+            self.post(
+                path,
+                c,
+                &[("Action", "GetCallerIdentity"), ("Version", "2011-06-15")],
             )
-            .unwrap()
+            .await
         }
     }
-
-    const ROLE_ENTRY: &str = "arn:aws:iam::123456789012:role/entry-app";
-    const ROLE_HOP1: &str = "arn:aws:iam::123456789012:role/hop-one";
-    const ROLE_HOP2: &str = "arn:aws:iam::123456789012:role/hop-two";
-    const ROLE_HOP3: &str = "arn:aws:iam::123456789012:role/hop-three";
-    const ROLE_DATA: &str = "arn:aws:iam::123456789012:role/multi-service";
-
-    fn mapping_entry(issuer: &str) -> Mapping {
-        Mapping {
-            role_arn: ROLE_ENTRY.to_owned(),
-            issuer: issuer.to_owned(),
-            subjects_any: vec!["alice".to_owned()],
-            groups_any: Vec::new(),
-            roles_any: Vec::new(),
-            allow_any_authenticated: false,
-            console_admin: false,
-            enabled: true,
-            policy_json: json!({
-                "Version": "2012-10-17",
-                "Statement": [
-                    {"Effect": "Allow", "Action": ["s3:*", "sts:AssumeRole"], "Resource": "*"}
-                ]
-            })
-            .to_string(),
-            trusted_principals: Vec::new(),
-            external_id: None,
-        }
-    }
-
-    fn mapping_hop1(issuer: &str) -> Mapping {
-        Mapping {
-            role_arn: ROLE_HOP1.to_owned(),
-            issuer: issuer.to_owned(),
-            subjects_any: Vec::new(),
-            groups_any: Vec::new(),
-            roles_any: Vec::new(),
-            allow_any_authenticated: false,
-            console_admin: false,
-            enabled: true,
-            policy_json: json!({
-                "Version": "2012-10-17",
-                "Statement": [
-                    {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "sts:AssumeRole"], "Resource": "*"}
-                ]
-            })
-            .to_string(),
-            trusted_principals: vec![ROLE_ENTRY.to_owned()],
-            external_id: Some("ext-secret-123".to_owned()),
-        }
-    }
-
-    fn mapping_hop2(issuer: &str) -> Mapping {
-        Mapping {
-            role_arn: ROLE_HOP2.to_owned(),
-            issuer: issuer.to_owned(),
-            subjects_any: Vec::new(),
-            groups_any: Vec::new(),
-            roles_any: Vec::new(),
-            allow_any_authenticated: false,
-            console_admin: false,
-            enabled: true,
-            policy_json: json!({
-                "Version": "2012-10-17",
-                "Statement": [
-                    {"Effect": "Allow", "Action": ["s3:GetObject", "sts:AssumeRole"], "Resource": "*"}
-                ]
-            })
-            .to_string(),
-            trusted_principals: vec!["arn:aws:sts::123456789012:assumed-role/hop-one/*".to_owned()],
-            external_id: None,
-        }
-    }
-
-    fn mapping_hop3(issuer: &str) -> Mapping {
-        Mapping {
-            role_arn: ROLE_HOP3.to_owned(),
-            issuer: issuer.to_owned(),
-            subjects_any: Vec::new(),
-            groups_any: Vec::new(),
-            roles_any: Vec::new(),
-            allow_any_authenticated: false,
-            console_admin: false,
-            enabled: true,
-            policy_json: json!({
-                "Version": "2012-10-17",
-                "Statement": [
-                    {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}
-                ]
-            })
-            .to_string(),
-            trusted_principals: Vec::new(),
-            external_id: None,
-        }
-    }
-
-    fn mapping_multi_service(issuer: &str) -> Mapping {
-        Mapping {
-            role_arn: ROLE_DATA.to_owned(),
-            issuer: issuer.to_owned(),
-            subjects_any: vec!["alice".to_owned()],
-            groups_any: Vec::new(),
-            roles_any: Vec::new(),
-            allow_any_authenticated: false,
-            console_admin: false,
-            enabled: true,
-            policy_json: json!({
-                "Version": "2012-10-17",
-                "Statement": [
-                    {
-                        "Effect": "Allow",
-                        "Action": ["dynamodb:*", "gamjavector:*", "s3:GetObject"],
-                        "Resource": "*"
-                    },
-                    {
-                        "Effect": "Deny",
-                        "Action": "dynamodb:DeleteTable",
-                        "Resource": "arn:aws:dynamodb:*:*:table/locked"
-                    }
-                ]
-            })
-            .to_string(),
-            trusted_principals: vec![ROLE_ENTRY.to_owned()],
-            external_id: None,
-        }
-    }
-
-    fn amz_date_now() -> String {
-        crate::http::iso8601(crate::now().unwrap()).replace(['-', ':'], "")
-    }
-
-    fn xml_tag<'a>(xml: &'a str, tag: &str) -> &'a str {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
-        let start = xml.find(&open).unwrap() + open.len();
-        let end = xml[start..].find(&close).unwrap() + start;
-        &xml[start..end]
-    }
-
-    async fn signed_sts_post(
-        client: &reqwest::Client,
-        addr: SocketAddr,
-        path: &str,
-        access_key: &str,
-        secret_key: &str,
-        session_token: Option<&str>,
-        params: &[(&str, &str)],
-    ) -> reqwest::Response {
-        let form_body = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(params.iter().copied())
-            .finish();
-        let host = addr.to_string();
-        let amz_date = amz_date_now();
-        let payload_hash = sha256_hex(form_body.as_bytes());
-        let mut headers = vec![
-            ("host", host.as_str()),
-            ("x-amz-content-sha256", payload_hash.as_str()),
-            ("x-amz-date", amz_date.as_str()),
-        ];
-        if let Some(tok) = session_token {
-            headers.push(("x-amz-security-token", tok));
-        }
-        let authz = sign_v4(
-            SigV4Credentials {
-                access_key,
-                secret_key,
-                region: "us-east-1",
-                service: "sts",
-            },
-            "POST",
-            path,
-            "",
-            &headers,
-            &amz_date,
-            &payload_hash,
-        );
-        let mut req = client
-            .post(format!("http://{addr}{path}"))
-            .header("host", &host)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .header("x-amz-date", &amz_date)
-            .header("x-amz-content-sha256", &payload_hash)
-            .header("authorization", authz)
-            .body(form_body);
-        if let Some(tok) = session_token {
-            req = req.header("x-amz-security-token", tok);
-        }
-        req.send().await.unwrap()
+    fn parse_creds(xml: &str) -> (String, String, String) {
+        (
+            xml_tag(xml, "AccessKeyId").unwrap(),
+            xml_tag(xml, "SecretAccessKey").unwrap(),
+            xml_tag(xml, "SessionToken").unwrap(),
+        )
     }
 
     #[tokio::test]
     async fn http_sts_assumerole_chaining_session_policy_external_id_quarantine_and_caller_id() {
         let idp = MockOidcIdp::start().await;
-        let mut config = Config::new("http://127.0.0.1:33333").unwrap();
-        config.allow_insecure_loopback = true;
-        config.bootstrap_admin_password =
-            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".to_owned()));
-        let mut oidc = OidcConfig::new(&idp.issuer, "console");
-        oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-        config.oidc = Some(oidc);
-        config.initial_mappings = vec![
-            mapping_entry(&idp.issuer),
-            mapping_hop1(&idp.issuer),
-            mapping_hop2(&idp.issuer),
-            mapping_hop3(&idp.issuer),
+        let hop1 = rmap(
+            &idp.issuer,
+            HOP1,
+            &[],
+            &[ENTRY],
+            Some("ext-123"),
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","sts:AssumeRole"],"Resource":"*"}]}"#,
+        );
+        let mut cfg = loopback_cfg();
+        cfg.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+        cfg.oidc = Some(idp.oidc_config());
+        cfg.initial_mappings = vec![
+            rmap(
+                &idp.issuer,
+                ENTRY,
+                &["alice"],
+                &[],
+                None,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
+            ),
+            hop1.clone(),
+            rmap(
+                &idp.issuer,
+                HOP2,
+                &[],
+                &["arn:aws:sts::123456789012:assumed-role/hop-one/*"],
+                None,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}"#,
+            ),
+            rmap(
+                &idp.issuer,
+                HOP3,
+                &[],
+                &[],
+                None,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
+            ),
         ];
-
-        let store = Arc::new(MemoryStore::default());
-        let auth = Authority::new(store.clone(), config).await.unwrap();
-        let server = auth
+        let store = Arc::new(MemState::default());
+        let auth = Authority::new(store.clone(), cfg).await.unwrap();
+        let srv = auth
             .clone()
             .serve("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
-        let addr = server.local_addr();
-        let client = reqwest::Client::new();
+        let sts = Sts(reqwest::Client::new(), srv.local_addr());
 
-        // 1. AssumeRoleWithWebIdentity with narrowing inline Policy over HTTP /sts.
-        let entry_session_policy = json!({
-            "Version": "2012-10-17",
-            "Statement": [
-                {"Effect": "Allow", "Action": ["s3:GetObject", "sts:AssumeRole"], "Resource": "*"}
-            ]
-        })
-        .to_string();
-        let web_resp = client
-            .post(format!("http://{addr}/sts"))
+        // 1. AssumeRoleWithWebIdentity + narrowing Policy.
+        let epol = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}).to_string();
+        let web = sts
+            .0
+            .post(format!("http://{}/sts", sts.1))
             .form(&[
                 ("Action", "AssumeRoleWithWebIdentity"),
                 ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_ENTRY),
+                ("RoleArn", ENTRY),
                 ("RoleSessionName", "web-entry"),
-                ("WebIdentityToken", &idp.token("alice", &["devs"])),
+                ("WebIdentityToken", &idp.sign_jwt("alice", &["devs"])),
                 ("DurationSeconds", "1800"),
-                ("Policy", &entry_session_policy),
+                ("Policy", &epol),
             ])
             .send()
             .await
             .unwrap();
-        assert_eq!(web_resp.status(), 200);
-        let web_xml = web_resp.text().await.unwrap();
-        let ak0 = xml_tag(&web_xml, "AccessKeyId").to_owned();
-        let sk0 = xml_tag(&web_xml, "SecretAccessKey").to_owned();
-        let tok0 = xml_tag(&web_xml, "SessionToken").to_owned();
-
-        // Session policy narrowed s3:* -> s3:GetObject only (PutObject denied despite mapping).
+        assert_eq!(web.status(), 200);
+        let (ak0, sk0, tok0) = parse_creds(&web.text().await.unwrap());
+        let c0 = (ak0.as_str(), sk0.as_str(), Some(tok0.as_str()));
         let s0 = auth.signing_session(&ak0).await.unwrap().unwrap();
-        assert_eq!(s0.chain_depth(), 0);
         assert!(
-            s0.allows("s3:GetObject", "arn:aws:s3:::finance/r.csv")
-                .unwrap()
+            s0.chain_depth() == 0
+                && s0.allows("s3:GetObject", "arn:aws:s3:::f/r").unwrap()
+                && !s0.allows("s3:PutObject", "arn:aws:s3:::f/r").unwrap()
         );
         assert!(
-            !s0.allows("s3:PutObject", "arn:aws:s3:::finance/r.csv")
-                .unwrap()
-        );
-        assert!(
-            auth.authorize(
-                &ak0,
-                Some(&tok0),
-                "s3:GetObject",
-                "arn:aws:s3:::finance/r.csv"
-            )
-            .await
-            .unwrap()
-        );
-        assert!(
-            !auth
-                .authorize(
-                    &ak0,
-                    Some(&tok0),
-                    "s3:PutObject",
-                    "arn:aws:s3:::finance/r.csv"
-                )
+            auth.authorize(&ak0, Some(&tok0), "s3:GetObject", "arn:aws:s3:::f/r")
                 .await
                 .unwrap()
+                && !auth
+                    .authorize(&ak0, Some(&tok0), "s3:PutObject", "arn:aws:s3:::f/r")
+                    .await
+                    .unwrap()
         );
 
-        // 2. GetCallerIdentity via SigV4 POST / (standard AWS STS endpoint).
-        let caller_resp = signed_sts_post(
-            &client,
-            addr,
-            "/",
-            &ak0,
-            &sk0,
-            Some(&tok0),
-            &[("Action", "GetCallerIdentity"), ("Version", "2011-06-15")],
-        )
-        .await;
-        assert_eq!(caller_resp.status(), 200);
-        let caller_xml = caller_resp.text().await.unwrap();
-        assert!(caller_xml.contains("<GetCallerIdentityResponse"));
-        assert_eq!(xml_tag(&caller_xml, "Account"), "123456789012");
+        // 2. GetCallerIdentity via SigV4 POST /.
+        let gci = sts.gci("/", c0).await;
+        assert_eq!(gci.status(), 200);
+        let gxml = gci.text().await.unwrap();
         assert_eq!(
-            xml_tag(&caller_xml, "Arn"),
-            "arn:aws:sts::123456789012:assumed-role/entry-app/web-entry"
+            (
+                xml_tag(&gxml, "Account").as_deref(),
+                xml_tag(&gxml, "Arn").as_deref(),
+                xml_tag(&gxml, "UserId").as_deref()
+            ),
+            (
+                Some("123456789012"),
+                Some("arn:aws:sts::123456789012:assumed-role/entry-app/web-entry"),
+                Some(format!("{ak0}:web-entry").as_str())
+            )
         );
-        assert_eq!(xml_tag(&caller_xml, "UserId"), format!("{ak0}:web-entry"));
 
-        // 3. ExternalId missing or wrong -> 403 AccessDenied.
-        let missing_ext = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak0,
-            &sk0,
-            Some(&tok0),
-            &[
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_HOP1),
-                ("RoleSessionName", "hop1-sess"),
-            ],
-        )
-        .await;
-        assert_eq!(missing_ext.status(), 403);
+        // 3. ExternalId missing/wrong (403), bad TTL (400), untrusted caller (403).
+        for (role, extra, code) in [
+            (HOP1, &[][..], 403),
+            (HOP1, &[("ExternalId", "wrong")][..], 403),
+            (
+                HOP1,
+                &[("ExternalId", "ext-123"), ("DurationSeconds", "3601")][..],
+                400,
+            ),
+            (HOP2, &[][..], 403),
+        ] {
+            assert_eq!(sts.assume(c0, role, "h1", extra).await.status(), code);
+        }
 
-        let wrong_ext = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak0,
-            &sk0,
-            Some(&tok0),
-            &[
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_HOP1),
-                ("RoleSessionName", "hop1-sess"),
-                ("ExternalId", "ext-secret-124"),
-            ],
-        )
-        .await;
-        assert_eq!(wrong_ext.status(), 403);
-
-        // Chaining TTL > 3600 -> 400 ValidationError.
-        let bad_ttl = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak0,
-            &sk0,
-            Some(&tok0),
-            &[
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_HOP1),
-                ("RoleSessionName", "hop1-sess"),
-                ("ExternalId", "ext-secret-123"),
-                ("DurationSeconds", "3601"),
-            ],
-        )
-        .await;
-        assert_eq!(bad_ttl.status(), 400);
-
-        // 4. Valid SigV4 AssumeRole hop 0 -> 1 with narrowing + escalation attempt in Policy.
-        // Note: ROLE_HOP1 allows s3:GetObject, s3:PutObject, sts:AssumeRole;
-        // session policy tries to grant s3:DeleteObject (escalation!) + s3:GetObject + sts:AssumeRole.
-        let hop1_policy = json!({
-            "Version": "2012-10-17",
-            "Statement": [
-                {"Effect": "Allow", "Action": ["s3:GetObject", "s3:DeleteObject", "sts:AssumeRole"], "Resource": "*"}
-            ]
-        })
-        .to_string();
-        let hop1_resp = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak0,
-            &sk0,
-            Some(&tok0),
-            &[
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_HOP1),
-                ("RoleSessionName", "hop1-sess"),
-                ("ExternalId", "ext-secret-123"),
-                ("DurationSeconds", "3600"),
-                ("Policy", &hop1_policy),
-            ],
-        )
-        .await;
-        assert_eq!(hop1_resp.status(), 200);
-        let hop1_xml = hop1_resp.text().await.unwrap();
-        assert!(hop1_xml.contains("<AssumeRoleResponse"));
+        // 4. Hop 0->1 narrowing + non-escalation, hop 1->2, hop 2->3 denied (depth >= 2).
+        let h1_pol = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:DeleteObject","sts:AssumeRole"],"Resource":"*"}]}).to_string();
+        let h1 = sts
+            .assume(
+                c0,
+                HOP1,
+                "hop1-sess",
+                &[
+                    ("ExternalId", "ext-123"),
+                    ("DurationSeconds", "3600"),
+                    ("Policy", &h1_pol),
+                ],
+            )
+            .await;
+        assert_eq!(h1.status(), 200);
+        let h1x = h1.text().await.unwrap();
         assert_eq!(
-            xml_tag(&hop1_xml, "Arn"),
-            "arn:aws:sts::123456789012:assumed-role/hop-one/hop1-sess"
+            xml_tag(&h1x, "Arn").as_deref(),
+            Some("arn:aws:sts::123456789012:assumed-role/hop-one/hop1-sess")
         );
-        let ak1 = xml_tag(&hop1_xml, "AccessKeyId").to_owned();
-        let sk1 = xml_tag(&hop1_xml, "SecretAccessKey").to_owned();
-        let tok1 = xml_tag(&hop1_xml, "SessionToken").to_owned();
-
+        let (ak1, sk1, tok1) = parse_creds(&h1x);
+        let c1 = (ak1.as_str(), sk1.as_str(), Some(tok1.as_str()));
         let s1 = auth.signing_session(&ak1).await.unwrap().unwrap();
-        assert_eq!(s1.chain_depth(), 1);
-        assert!(s1.allows("s3:GetObject", "arn:aws:s3:::finance/a").unwrap());
-        // PutObject narrowed out by session policy; DeleteObject denied by mapping policy (no escalation!).
-        assert!(!s1.allows("s3:PutObject", "arn:aws:s3:::finance/a").unwrap());
         assert!(
-            !s1.allows("s3:DeleteObject", "arn:aws:s3:::finance/a")
-                .unwrap()
+            s1.chain_depth() == 1
+                && s1.allows("s3:GetObject", "arn:aws:s3:::f/a").unwrap()
+                && !s1.allows("s3:PutObject", "arn:aws:s3:::f/a").unwrap()
+                && !s1.allows("s3:DeleteObject", "arn:aws:s3:::f/a").unwrap()
         );
 
-        // Attempting to assume hop2 from untrusted ak0 fails trusted_principals check.
-        let untrusted = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak0,
-            &sk0,
-            Some(&tok0),
-            &[
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_HOP2),
-                ("RoleSessionName", "untrusted"),
-            ],
-        )
-        .await;
-        assert_eq!(untrusted.status(), 403);
+        let h2 = sts
+            .assume(c1, HOP2, "hop2-sess", &[("DurationSeconds", "900")])
+            .await;
+        assert_eq!(h2.status(), 200);
+        let (ak2, sk2, tok2) = parse_creds(&h2.text().await.unwrap());
+        let c2 = (ak2.as_str(), sk2.as_str(), Some(tok2.as_str()));
+        assert_eq!(
+            auth.signing_session(&ak2)
+                .await
+                .unwrap()
+                .unwrap()
+                .chain_depth(),
+            2
+        );
+        assert_eq!(sts.assume(c2, HOP3, "h3", &[]).await.status(), 403);
 
-        // 5. Valid chained AssumeRole hop 1 -> 2.
-        let hop2_resp = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak1,
-            &sk1,
-            Some(&tok1),
-            &[
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_HOP2),
-                ("RoleSessionName", "hop2-sess"),
-                ("DurationSeconds", "900"),
-            ],
-        )
-        .await;
-        assert_eq!(hop2_resp.status(), 200);
-        let hop2_xml = hop2_resp.text().await.unwrap();
-        let ak2 = xml_tag(&hop2_xml, "AccessKeyId").to_owned();
-        let sk2 = xml_tag(&hop2_xml, "SecretAccessKey").to_owned();
-        let tok2 = xml_tag(&hop2_xml, "SessionToken").to_owned();
-        let s2 = auth.signing_session(&ak2).await.unwrap().unwrap();
-        assert_eq!(s2.chain_depth(), 2);
-
-        // 6. Chaining depth >= 2 MUST be denied even when mapping & caller allow sts:AssumeRole.
-        let hop3_resp = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak2,
-            &sk2,
-            Some(&tok2),
-            &[
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_HOP3),
-                ("RoleSessionName", "hop3-denied"),
-            ],
-        )
-        .await;
-        assert_eq!(hop3_resp.status(), 403);
-
-        // 7. QuarantineSet immediately blocks both AssumeRole and GetCallerIdentity.
+        // 5. Quarantine blocks GetCallerIdentity & AssumeRole, unquarantine restores.
         auth.quarantine_principal(QuarantinedPrincipal {
             principal_id: "alice".into(),
-            reason: "compromised".into(),
-            incident_id: "inc-42".into(),
+            reason: "c".into(),
+            incident_id: "i".into(),
             worm_lock_id: None,
             quarantined_at_ms: 1000,
-            quarantined_by: "test".into(),
+            quarantined_by: "t".into(),
         })
         .unwrap();
-        let q_caller = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak1,
-            &sk1,
-            Some(&tok1),
-            &[("Action", "GetCallerIdentity"), ("Version", "2011-06-15")],
-        )
-        .await;
-        assert_eq!(q_caller.status(), 403);
-        let q_caller_xml = q_caller.text().await.unwrap();
-        assert!(q_caller_xml.contains(contracts::QUARANTINED_PRINCIPAL_MESSAGE));
-
-        let q_assume = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak1,
-            &sk1,
-            Some(&tok1),
-            &[
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ROLE_HOP2),
-                ("RoleSessionName", "blocked"),
-            ],
-        )
-        .await;
-        assert_eq!(q_assume.status(), 403);
+        for r in [
+            sts.gci("/sts", c1).await,
+            sts.assume(c1, HOP2, "blk", &[]).await,
+        ] {
+            assert!(
+                r.status() == 403
+                    && r.text()
+                        .await
+                        .unwrap()
+                        .contains(contracts::QUARANTINED_PRINCIPAL_MESSAGE)
+            );
+        }
         assert!(
-            q_assume
-                .text()
-                .await
-                .unwrap()
-                .contains(contracts::QUARANTINED_PRINCIPAL_MESSAGE)
+            auth.unquarantine_principal("alice").is_some()
+                && sts.gci("/sts", c1).await.status() == 200
         );
 
-        assert!(auth.unquarantine_principal("alice").is_some());
-        let restored_caller = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak1,
-            &sk1,
-            Some(&tok1),
-            &[("Action", "GetCallerIdentity"), ("Version", "2011-06-15")],
-        )
-        .await;
-        assert_eq!(restored_caller.status(), 200);
-
-        // 8. Live expiration rejects GetCallerIdentity even while cached.
-        let key_ak2 = sts_key(&ak2).unwrap();
-        let mut issued2: Issued = records::decode(&store.load(&key_ak2).unwrap().unwrap()).unwrap();
+        // 6. Expiry rejects GetCallerIdentity; removing trusted_principals revokes hop1.
+        let k2 = sts_key(&ak2).unwrap();
+        let mut issued2: Issued = records::decode(&store.load(&k2).unwrap().unwrap()).unwrap();
         issued2.expires = crate::now().unwrap().saturating_sub(1);
         store
-            .save(&key_ak2, &records::encode(&issued2).unwrap())
+            .save(&k2, &records::encode(&issued2).unwrap())
             .unwrap();
         auth.sts_cache.invalidate_access(&ak2);
-        let exp_caller = signed_sts_post(
-            &client,
-            addr,
-            "/sts",
-            &ak2,
-            &sk2,
-            Some(&tok2),
-            &[("Action", "GetCallerIdentity"), ("Version", "2011-06-15")],
-        )
-        .await;
-        assert_eq!(exp_caller.status(), 403);
+        assert_eq!(sts.gci("/sts", c2).await.status(), 403);
 
-        // 9. Mapping update removing trusted_principals immediately revokes issued hop1 session.
         let admin = auth.create_session(Principal::LocalAdmin).await.unwrap();
-        let mut updated_hop1 = mapping_hop1(&idp.issuer);
-        updated_hop1.trusted_principals =
-            vec!["arn:aws:iam::123456789012:role/someone-else".into()];
-        auth.upsert_mapping(&admin.cookie, &admin.csrf_token, updated_hop1)
+        let mut upd = hop1;
+        upd.trusted_principals = vec!["arn:aws:iam::123456789012:role/other".into()];
+        auth.upsert_mapping(&admin.cookie, &admin.csrf_token, upd)
             .await
             .unwrap();
         assert!(auth.signing_session(&ak1).await.unwrap().is_none());
-
-        server.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn dynamodb_and_vector_sts_sessions_enforce_intersection_and_rbac() {
+    async fn dynamodb_vector_rbac_intersection_and_static_session_caller_id() {
         let idp = MockOidcIdp::start().await;
-        let mut config = Config::new("http://127.0.0.1:33333").unwrap();
-        config.allow_insecure_loopback = true;
-        config.bootstrap_admin_password =
-            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".to_owned()));
-        let mut oidc = OidcConfig::new(&idp.issuer, "console");
-        oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-        config.oidc = Some(oidc);
-        config.rbac = Some(Arc::new(
-            RbacPolicy::new(RbacSettings {
-                scopes: vec!["groups".into()],
-                default_role: None,
-                policy_csv: "g, groups:devs, role:data\n\
-                             p, role:data, tables, get, orders_*, allow\n\
-                             p, role:data, tables, put, orders_pub, allow\n\
-                             p, role:data, tables, get, orders_secret, deny\n\
-                             p, role:data, vectors, get, docs_*, allow\n\
-                             p, role:data, credentials, create, arn:aws:iam::123456789012:role/multi-service, allow"
-                    .into(),
-            })
-            .unwrap(),
-        ));
-        config.initial_mappings = vec![
-            mapping_entry(&idp.issuer),
-            mapping_multi_service(&idp.issuer),
+        let mut cfg = loopback_cfg();
+        cfg.oidc = Some(idp.oidc_config());
+        cfg.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
+            scopes: vec!["groups".into()], default_role: None,
+            policy_csv: "g, groups:devs, role:data\np, role:data, tables, get, orders_*, allow\np, role:data, tables, put, orders_pub, allow\np, role:data, tables, get, orders_secret, deny\np, role:data, vectors, get, docs_*, allow\np, role:data, credentials, create, arn:aws:iam::123456789012:role/multi-service, allow".into(),
+        }).unwrap()));
+        cfg.initial_mappings = vec![
+            rmap(
+                &idp.issuer,
+                ENTRY,
+                &["alice"],
+                &[],
+                None,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
+            ),
+            rmap(
+                &idp.issuer,
+                DATA,
+                &["alice"],
+                &[ENTRY],
+                None,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*","s3:GetObject"],"Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteTable","Resource":"arn:aws:dynamodb:*:*:table/locked"}]}"#,
+            ),
         ];
-
-        let auth = Authority::new(Arc::new(MemoryStore::default()), config)
+        let auth = Authority::new(Arc::new(MemState::default()), cfg)
             .await
             .unwrap();
-
-        let entry_creds = auth
-            .assume_role_with_web_identity(&idp.token("alice", &["devs"]), ROLE_ENTRY, "e1", 900)
+        let entry = auth
+            .assume_role_with_web_identity(&idp.sign_jwt("alice", &["devs"]), ENTRY, "e1", 900)
             .await
             .unwrap();
-
-        let form_body = b"Action=AssumeRole&Version=2011-06-15";
-        let amz_date = amz_date_now();
-        let payload_hash = sha256_hex(form_body);
-        let authz = sign_v4(
-            SigV4Credentials {
-                access_key: &entry_creds.access_key_id,
-                secret_key: &entry_creds.secret_access_key,
-                region: "us-east-1",
-                service: "sts",
-            },
-            "POST",
-            "/sts",
-            "",
-            &[
-                ("host", "127.0.0.1"),
-                ("x-amz-content-sha256", &payload_hash),
-                ("x-amz-date", &amz_date),
-                ("x-amz-security-token", &entry_creds.session_token),
-            ],
-            &amz_date,
-            &payload_hash,
+        let body = b"Action=AssumeRole&Version=2011-06-15";
+        let headers = signed_sts_headers(
+            &entry.access_key_id,
+            &entry.secret_access_key,
+            Some(&entry.session_token),
+            body,
         );
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "127.0.0.1".parse().unwrap());
-        headers.insert("x-amz-date", amz_date.parse().unwrap());
-        headers.insert("x-amz-content-sha256", payload_hash.parse().unwrap());
-        headers.insert(
-            "x-amz-security-token",
-            entry_creds.session_token.parse().unwrap(),
-        );
-        headers.insert("authorization", authz.parse().unwrap());
-
-        let narrowing = json!({
-            "Version": "2012-10-17",
-            "Statement": [
-                {
-                    "Effect": "Allow",
-                    "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "gamjavector:QueryVectors", "gamjavector:CompactVectors"],
-                    "Resource": "*"
-                }
-            ]
-        })
-        .to_string();
-        let data_creds = auth
+        let narrow = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem","gamjavector:QueryVectors","gamjavector:CompactVectors"],"Resource":"*"}]}"#;
+        let data = auth
             .assume_role_sigv4(
                 SigV4Request {
                     method: "POST",
                     path: "/sts",
                     query: "",
                     headers: &headers,
-                    body: form_body,
+                    body,
                 },
                 AssumeRoleRequest {
-                    role_arn: ROLE_DATA,
-                    role_session_name: "data-worker",
+                    role_arn: DATA,
+                    role_session_name: "w1",
                     duration_seconds: Some(900),
-                    policy_json: Some(&narrowing),
+                    policy_json: Some(narrow),
                     external_id: None,
                 },
             )
             .await
             .unwrap();
-
-        let session = auth
-            .signing_session(&data_creds.credentials.access_key_id)
+        let sess = auth
+            .signing_session(&data.credentials.access_key_id)
             .await
             .unwrap()
             .unwrap();
+        for (act, res, ok) in [
+            (
+                "dynamodb:GetItem",
+                "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
+                true,
+            ),
+            (
+                "dynamodb:PutItem",
+                "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
+                true,
+            ),
+            (
+                "gamjavector:QueryVectors",
+                "arn:aws:gamjavector:us-east-1:0:index/docs_main",
+                true,
+            ),
+            (
+                "gamjavector:QueryVectors",
+                "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
+                true,
+            ),
+            (
+                "dynamodb:GetItem",
+                "arn:aws:dynamodb:us-east-1:0:table/orders_secret",
+                false,
+            ),
+            (
+                "gamjavector:CompactVectors",
+                "arn:aws:gamjavector:us-east-1:0:index/docs_main",
+                false,
+            ),
+            ("s3:GetObject", "arn:aws:s3:::bucket/obj", false),
+        ] {
+            assert_eq!(sess.allows(act, res).unwrap(), ok, "{act} {res}");
+        }
 
-        // Allowed by Mapping AND Session Policy AND RBAC:
-        assert!(
-            session
-                .allows(
-                    "dynamodb:GetItem",
-                    "arn:aws:dynamodb:us-east-1:000000000000:table/orders_pub"
-                )
-                .unwrap()
+        let (sak, ssk) = (
+            "GJSA00000000000000000000000000000001",
+            "static-secret-key-for-sts-caller-id-test",
         );
-        assert!(
-            session
-                .allows(
-                    "dynamodb:PutItem",
-                    "arn:aws:dynamodb:us-east-1:000000000000:table/orders_pub"
-                )
-                .unwrap()
-        );
-        assert!(
-            session
-                .allows(
-                    "gamjavector:QueryVectors",
-                    "arn:aws:gamjavector:us-east-1:0:index/docs_main"
-                )
-                .unwrap()
-        );
-        assert!(
-            session
-                .allows(
-                    "gamjavector:QueryVectors",
-                    "arn:aws:dynamodb:us-east-1:000000000000:table/orders_pub"
-                )
-                .unwrap()
-        );
-
-        // Denied by RBAC explicit deny:
-        assert!(
-            !session
-                .allows(
-                    "dynamodb:GetItem",
-                    "arn:aws:dynamodb:us-east-1:000000000000:table/orders_secret"
-                )
-                .unwrap()
-        );
-        // Denied by RBAC (CompactVectors -> put, and docs_* only has get):
-        assert!(
-            !session
-                .allows(
-                    "gamjavector:CompactVectors",
-                    "arn:aws:gamjavector:us-east-1:0:index/docs_main"
-                )
-                .unwrap()
-        );
-        // Denied by Session Policy narrowing (s3:GetObject omitted from session policy):
-        assert!(
-            !session
-                .allows("s3:GetObject", "arn:aws:s3:::bucket/obj")
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn cached_static_style_session_without_token_authenticates_sts_sigv4() {
-        let idp = MockOidcIdp::start().await;
-        let mut config = Config::new("http://127.0.0.1:33333").unwrap();
-        config.allow_insecure_loopback = true;
-        config.bootstrap_admin_password =
-            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".to_owned()));
-        let mut oidc = OidcConfig::new(&idp.issuer, "console");
-        oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-        config.oidc = Some(oidc);
-        config.initial_mappings = vec![mapping_entry(&idp.issuer)];
-        let auth = Authority::new(Arc::new(MemoryStore::default()), config)
-            .await
-            .unwrap();
-
-        let static_ak = "GJSA00000000000000000000000000000001";
-        let static_sk = "static-secret-key-for-sts-caller-id-test";
-        let epoch = auth.sts_cache.epoch();
-        auth.sts_cache.insert_if_epoch(
-            static_ak,
-            Arc::new(CachedSigningSession {
-                secret_key: static_sk.to_owned(),
-                session_token: None,
-                expires_at: None,
-                principal: format!("sa:{static_ak}"),
-                policy: Arc::new(
-                    Policy::parse(
-                        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#,
-                    )
-                    .unwrap(),
-                ),
-                session_policy: None,
-                identity: None,
-                chain_depth: 0,
-                role_arn: String::new(),
-                account_id: DEFAULT_ACCOUNT_ID.to_owned(),
-                user_id: static_ak.to_owned(),
-                session_name: None,
-                cached_at: Instant::now(),
-            }),
-            epoch,
-        );
-
-        let body = b"Action=GetCallerIdentity&Version=2011-06-15";
-        let amz_date = amz_date_now();
-        let payload_hash = sha256_hex(body);
-        let authz = sign_v4(
-            SigV4Credentials {
-                access_key: static_ak,
-                secret_key: static_sk,
-                region: "us-east-1",
-                service: "sts",
-            },
-            "POST",
-            "/sts",
-            "",
-            &[
-                ("host", "127.0.0.1"),
-                ("x-amz-content-sha256", &payload_hash),
-                ("x-amz-date", &amz_date),
-            ],
-            &amz_date,
-            &payload_hash,
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "127.0.0.1".parse().unwrap());
-        headers.insert("x-amz-date", amz_date.parse().unwrap());
-        headers.insert("x-amz-content-sha256", payload_hash.parse().unwrap());
-        headers.insert("authorization", authz.parse().unwrap());
-
+        auth.sts_cache.insert_if_epoch(sak, Arc::new(CachedSigningSession {
+            secret_key: ssk.into(), session_token: None, expires_at: None, principal: format!("sa:{sak}"),
+            policy: Arc::new(Policy::parse(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#).unwrap()),
+            session_policy: None, identity: None, chain_depth: 0, role_arn: String::new(),
+            account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, cached_at: Instant::now(),
+        }), auth.sts_cache.epoch());
+        let gbody = b"Action=GetCallerIdentity&Version=2011-06-15";
+        let gh = signed_sts_headers(sak, ssk, None, gbody);
         let caller = auth
             .get_caller_identity_sigv4(SigV4Request {
                 method: "POST",
                 path: "/sts",
                 query: "",
-                headers: &headers,
-                body,
+                headers: &gh,
+                body: gbody,
             })
             .await
             .unwrap();
-        assert_eq!(caller.account_id, DEFAULT_ACCOUNT_ID);
-        assert_eq!(caller.user_id, static_ak);
         assert_eq!(
-            caller.arn,
-            format!("arn:aws:iam::{DEFAULT_ACCOUNT_ID}:user/{static_ak}")
+            (
+                caller.account_id.as_str(),
+                caller.user_id.as_str(),
+                caller.arn.as_str()
+            ),
+            (
+                DEFAULT_ACCOUNT_ID,
+                sak,
+                format!("arn:aws:iam::{DEFAULT_ACCOUNT_ID}:user/{sak}").as_str()
+            )
         );
     }
 }

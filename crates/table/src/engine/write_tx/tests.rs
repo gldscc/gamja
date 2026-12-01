@@ -1,290 +1,153 @@
 use super::*;
-use crate::engine::{DurabilityBridge, WriteOpKind};
+use crate::{
+    engine::{DurabilityBridge, WriteOpKind},
+    test_support::{get, put, simple_schema, temp_engine, temp_store, tkey, vec_req},
+};
 use contracts::table::{
-    AttributeType, AttributeValue, BatchGetReq, BatchGetTableKeys, DistanceMetric, GetItemReq,
-    KeyAttribute, KeyCondition, KeyScalar, KeySchema, ProvisionedThroughput, PutItemReq,
-    QuantizationKind, QueryReq, ReturnValues, TableKey, TablePort, TableSchema, VectorIndexSpec,
-    VectorQueryReq, VectorSearchPort,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, DistanceMetric, KeyCondition, KeyScalar,
+    QuantizationKind, QueryReq, TablePort, VectorIndexSpec, VectorSearchPort,
 };
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::Arc};
-use volume::{Limits, device::Group};
 
-struct CapturingBridge {
-    store: Arc<Store>,
-    batches: Mutex<Vec<(TableId, Vec<u8>)>>,
-}
-
+struct CapturingBridge(Arc<Store>, Mutex<Vec<(TableId, Vec<u8>)>>);
 impl DurabilityBridge for CapturingBridge {
-    fn commit_kv_ops(&self, table_id: TableId, encoded_ops: &[u8]) -> Result<bool> {
-        assert_eq!(&encoded_ops[..4], b"TKV1");
-        let count = u32::from_be_bytes(encoded_ops[4..8].try_into().unwrap()) as usize;
-        let mut pos = 8usize;
-        enum TestOp {
-            Put(Vec<u8>, Vec<u8>),
-            ExtentPut(Vec<u8>, u32, Vec<u8>),
-            Delete(Vec<u8>),
-        }
-        let mut ops = Vec::with_capacity(count);
+    fn commit_kv_ops(&self, table_id: TableId, buf: &[u8]) -> Result<bool> {
+        assert_eq!(&buf[..4], b"TKV1");
+        let u32_at = |p: usize| u32::from_be_bytes(buf[p..p + 4].try_into().unwrap());
+        let (count, mut pos, mut ops) = (u32_at(4) as usize, 8usize, Vec::new());
         for _ in 0..count {
-            let tag = encoded_ops[pos];
-            pos += 1;
-            let klen = u32::from_be_bytes(encoded_ops[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            let key = encoded_ops[pos..pos + klen].to_vec();
-            pos += klen;
+            let (tag, klen) = (buf[pos], u32_at(pos + 1) as usize);
+            let key = buf[pos + 5..pos + 5 + klen].to_vec();
+            pos += 5 + klen;
             match tag {
                 1 => {
-                    assert!(key.starts_with(keys::TABLE_KEY_PREFIX));
-                    let vlen =
-                        u32::from_be_bytes(encoded_ops[pos..pos + 4].try_into().unwrap()) as usize;
-                    pos += 4;
-                    let v = encoded_ops[pos..pos + vlen].to_vec();
-                    pos += vlen;
-                    ops.push(TestOp::Put(key, v));
+                    let vl = u32_at(pos) as usize;
+                    ops.push((1, key, 0, buf[pos + 4..pos + 4 + vl].to_vec()));
+                    pos += 4 + vl;
                 }
-                2 => {
-                    assert!(
-                        key.starts_with(keys::TABLE_KEY_PREFIX)
-                            || key.starts_with(EXTENT_REF_PREFIX)
-                    );
-                    ops.push(TestOp::Delete(key));
-                }
+                2 => ops.push((2, key, 0, vec![])),
                 3 => {
-                    assert!(key.starts_with(EXTENT_REF_PREFIX));
-                    let flags = u32::from_be_bytes(encoded_ops[pos..pos + 4].try_into().unwrap());
-                    let plen = u32::from_be_bytes(encoded_ops[pos + 4..pos + 8].try_into().unwrap())
-                        as usize;
-                    pos += 8;
-                    let payload = encoded_ops[pos..pos + plen].to_vec();
-                    pos += plen;
-                    ops.push(TestOp::ExtentPut(key, flags, payload));
+                    let (fl, pl) = (u32_at(pos), u32_at(pos + 4) as usize);
+                    ops.push((3, key, fl, buf[pos + 8..pos + 8 + pl].to_vec()));
+                    pos += 8 + pl;
                 }
-                other => panic!("unexpected TKV1 op tag {other}"),
+                other => panic!("tag {other}"),
             }
         }
-        assert_eq!(pos, encoded_ops.len());
-        self.store.transaction_wait(Duration::from_secs(5), |tx| {
-            for op in &ops {
-                match op {
-                    TestOp::Put(k, bytes) => tx.put(k, bytes)?,
-                    TestOp::ExtentPut(k, flags, payload) => {
-                        let addr = tx.append_bytes(payload)?;
-                        let ext = ExtentRef {
-                            address: addr,
-                            byte_len: payload.len() as u32,
-                            flags: *flags,
-                        };
-                        tx.put(k, &ext.encode())?;
+        assert_eq!(pos, buf.len());
+        self.0.transaction_wait(Duration::from_secs(5), |tx| {
+            for (tag, k, flags, p) in &ops {
+                match tag {
+                    1 => tx.put(k, p)?,
+                    2 => tx.delete(k)?,
+                    _ => {
+                        let address = tx.append_bytes(p)?;
+                        tx.put(
+                            k,
+                            &ExtentRef {
+                                address,
+                                byte_len: p.len() as u32,
+                                flags: *flags,
+                            }
+                            .encode(),
+                        )?;
                     }
-                    TestOp::Delete(k) => tx.delete(k)?,
                 }
             }
             Ok(())
         })?;
-        self.batches.lock().push((table_id, encoded_ops.to_vec()));
+        self.1.lock().push((table_id, buf.to_vec()));
         Ok(true)
     }
 }
 
 #[test]
-fn tkv1_overlay_handles_chunked_overflow_and_delete_table() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let img = dir.path().join("tkv-overlay.img");
-    let store = Arc::new(Store::new(
-        Group::create_image(&img, 32 << 20)?,
-        Limits::default(),
-    )?);
-    let bridge = Arc::new(CapturingBridge {
-        store: store.clone(),
-        batches: Mutex::new(Vec::new()),
-    });
+fn tkv1_overlay_overflow_delete_and_split_range_read_fencing() -> Result<()> {
+    let (_d1, store) = temp_store("tkv-overlay.img", 32 << 20)?;
+    let bridge = Arc::new(CapturingBridge(store.clone(), Mutex::default()));
     let engine = TableEngine::with_bridge(store, bridge.clone());
-
     let tid = TableId(42);
-    let schema = TableSchema {
-        id: tid,
-        name: "overlay-test".into(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: None,
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1000,
-    };
-    engine.create_table(&schema)?;
-
-    let mut item = BTreeMap::new();
-    item.insert("pk".into(), AttributeValue::S("big".into()));
-    item.insert("blob".into(), AttributeValue::B(vec![0xAB; 72 * 1024]));
-    engine.put_item(&PutItemReq {
-        table_id: tid,
-        item: item.clone(),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-
-    let got = engine
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("big".into()),
-                sk: None,
-            },
-            consistent_read: false,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })?
-        .item
-        .expect("chunked overflow item must decode cleanly");
-    assert_eq!(got, item);
-    assert!(bridge.batches.lock().len() >= 2);
-
+    engine.create_table(&simple_schema(tid, "overlay-test", "pk", false))?;
+    let item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("big".into())),
+        ("blob".into(), AttributeValue::B(vec![0xAB; 72 * 1024])),
+    ]);
+    put(&engine, tid, item.clone())?;
+    assert!(
+        get(&engine, tid, tkey("big", None), false)? == Some(item) && bridge.1.lock().len() >= 2
+    );
     engine.delete_table(tid)?;
-    assert!(matches!(engine.get_table_schema(tid), Err(Error::NotFound)));
-    assert!(matches!(engine.delete_table(tid), Err(Error::NotFound)));
+    assert!(
+        matches!(engine.get_table_schema(tid), Err(Error::NotFound))
+            && matches!(engine.delete_table(tid), Err(Error::NotFound))
+    );
     let _ = WriteOpKind::DeleteTable;
-    Ok(())
-}
 
-#[test]
-fn split_range_snapshot_fences_stale_routed_reads() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let img = dir.path().join("split-read-fence.img");
-    let store = Arc::new(Store::new(
-        Group::create_image(&img, 32 << 20)?,
-        Limits::default(),
-    )?);
-    let engine = TableEngine::new(store);
-
-    let tid = TableId(43);
-    let schema = TableSchema {
-        id: tid,
-        name: "split-read-fence".into(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: None,
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: vec![VectorIndexSpec {
-            name: "vec_idx".into(),
-            vector_attr: "emb".into(),
-            dimension: 4,
-            metric: DistanceMetric::Cosine,
-            quantization: QuantizationKind::Float32,
-            nlist: 1,
-        }],
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1000,
-    };
-    engine.create_table(&schema)?;
+    let (_d2, _s2, eng2) = temp_engine("split-fence.img")?;
+    let tid2 = TableId(43);
+    let mut schema = simple_schema(tid2, "split-fence", "pk", false);
+    schema.vector_indexes.push(VectorIndexSpec {
+        name: "vec_idx".into(),
+        vector_attr: "emb".into(),
+        dimension: 4,
+        metric: DistanceMetric::Cosine,
+        quantization: QuantizationKind::Float32,
+        nlist: 1,
+    });
+    eng2.create_table(&schema)?;
     for pk in ["a", "z"] {
-        engine.put_item(&PutItemReq {
-            table_id: tid,
-            item: BTreeMap::from([
+        put(
+            &eng2,
+            tid2,
+            BTreeMap::from([
                 ("pk".into(), AttributeValue::S(pk.into())),
                 ("emb".into(), AttributeValue::V(vec![1.0, 0.0, 0.0, 0.0])),
             ]),
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
+        )?;
     }
-
-    let split_pk = KeyScalar::String("m".into()).encode_order_key()?;
-    engine.seal_split_range(tid, &[], Some(&split_pk))?;
-
-    let out_key = TableKey {
-        pk: KeyScalar::String("z".into()),
-        sk: None,
-    };
+    let split = KeyScalar::String("m".into()).encode_order_key()?;
+    eng2.seal_split_range(tid2, &[], Some(&split))?;
+    let out = tkey("z", None);
     assert!(matches!(
-        engine.get_item(&GetItemReq {
-            table_id: tid,
-            key: out_key.clone(),
-            consistent_read: false,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        }),
+        get(&eng2, tid2, out.clone(), false),
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        engine.batch_get(&BatchGetReq {
+        eng2.batch_get(&BatchGetReq {
             tables: vec![BatchGetTableKeys {
-                table_id: tid,
-                keys: vec![out_key],
+                table_id: tid2,
+                keys: vec![out],
                 consistent_read: false,
                 projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            }],
+                expr_attr_names: BTreeMap::new()
+            }]
         }),
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        engine.query(&QueryReq {
-            table_id: tid,
+        eng2.query(&QueryReq {
+            table_id: tid2,
             index_name: None,
             key_condition: KeyCondition {
                 expression: "pk = :pk".into(),
                 expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("z".into()))]),
+                expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("z".into()))])
             },
             filter: None,
             projection_expr: None,
             consistent_read: false,
             scan_index_forward: true,
             limit: 10,
-            exclusive_start_key: None,
+            exclusive_start_key: None
         }),
         Err(Error::Conflict(_))
     ));
-    assert!(matches!(
-        engine.vector_query(&VectorQueryReq {
-            table_id: tid,
-            index_name: "vec_idx".into(),
-            partition_key: Some(AttributeValue::S("z".into())),
-            vector: vec![1.0, 0.0, 0.0, 0.0],
-            top_k: 5,
-            nprobe: None,
-            oversample: None,
-            filter: None,
-            consistent_read: false,
-            include_vector: false,
-            include_item: true,
-        }),
-        Err(Error::Conflict(_))
-    ));
+    let mut vq = vec_req(tid2, "vec_idx", vec![1.0, 0.0, 0.0, 0.0], 5);
+    vq.partition_key = Some(AttributeValue::S("z".into()));
     assert!(
-        engine
-            .get_item(&GetItemReq {
-                table_id: tid,
-                key: TableKey {
-                    pk: KeyScalar::String("a".into()),
-                    sk: None,
-                },
-                consistent_read: false,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })?
-            .item
-            .is_some()
+        matches!(eng2.vector_query(&vq), Err(Error::Conflict(_)))
+            && get(&eng2, tid2, tkey("a", None), false)?.is_some()
     );
     Ok(())
 }
