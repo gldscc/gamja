@@ -1,6 +1,5 @@
 //! Replacement records occupy reserved control pages; pending/retired headers reject old readers.
 use super::*;
-use std::path::Path;
 pub const INTENT_OFFSET: u64 = 6 * PAGE_BYTES as u64;
 pub const TARGET_OFFSET: u64 = 7 * PAGE_BYTES as u64;
 const MAGIC: &[u8; 8] = b"GAMJAM01";
@@ -149,13 +148,6 @@ impl Record {
     pub(crate) fn original_path_hash(&self) -> [u8; 32] {
         self.original_path_hash
             .unwrap_or_else(|| path_hash(&self.source))
-    }
-
-    pub fn matches_original_path(&self, path: &Path) -> bool {
-        self.original_path_hash.is_some_and(|expected| {
-            path.to_str()
-                .is_some_and(|name| path_hash(name) == expected)
-        })
     }
 }
 

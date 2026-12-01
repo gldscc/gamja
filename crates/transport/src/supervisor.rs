@@ -77,11 +77,6 @@ impl ShutdownSignal {
         self.inner.stop.load(Ordering::Acquire)
     }
 
-    /// Returns the shared cooperative shutdown `Arc<AtomicBool>`.
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.inner.stop.clone()
-    }
-
     /// Signal cooperative shutdown and wake all waiting threads and async tasks immediately.
     pub fn notify_shutdown(&self) {
         self.inner.stop.store(true, Ordering::Release);

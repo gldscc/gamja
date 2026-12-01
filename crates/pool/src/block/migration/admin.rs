@@ -3,15 +3,10 @@ use super::*;
 use contracts::block::{
     BlockImport, Relocation, RelocationAction, RelocationRequest, RelocationState,
 };
-use std::{
-    sync::{
-        Mutex, TryLockError,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+use std::sync::{
+    Mutex, TryLockError,
+    atomic::{AtomicBool, Ordering},
 };
-
-const PREPARED_IDLE: Duration = Duration::from_secs(600);
 
 pub struct RelocationAdmin {
     owner: Arc<crate::approval::Block>,
@@ -24,7 +19,6 @@ enum Session {
     Prepared {
         request: RelocationRequest,
         copy: Box<CowRelocation<'static>>,
-        since: Instant,
     },
     Published(RelocationRequest, OwnerEpoch),
 }
@@ -42,14 +36,6 @@ impl RelocationAdmin {
             active: Mutex::new(None),
             draining: AtomicBool::new(false),
         })
-    }
-
-    pub fn expire_idle(&self) {
-        if let Ok(mut active) = self.active.try_lock()
-            && matches!(&*active, Some(Session::Prepared { since, .. }) if since.elapsed() >= PREPARED_IDLE)
-        {
-            *active = None;
-        }
     }
 
     pub fn begin_drain(&self) {
@@ -137,7 +123,6 @@ impl RelocationAdmin {
                 *active = Some(Session::Prepared {
                     request,
                     copy: Box::new(copy),
-                    since: Instant::now(),
                 });
                 Ok(RelocationState::Prepared)
             }
@@ -161,7 +146,6 @@ impl RelocationAdmin {
                         *active = Some(Session::Prepared {
                             request,
                             copy: Box::new(copy),
-                            since: Instant::now(),
                         });
                         Ok(RelocationState::Prepared)
                     }

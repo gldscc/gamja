@@ -195,10 +195,6 @@ impl AgentNode {
         self.data.shield.subscribe_events()
     }
 
-    pub fn shield_events(&self) -> Vec<contracts::events::CloudEvent> {
-        self.data.shield.recent_events()
-    }
-
     pub fn attach_shield_event_sink(&self, sink: Arc<dyn super::shield::ShieldEventSink>) {
         self.data.shield.attach_event_sink(sink);
     }
@@ -290,10 +286,6 @@ impl AgentNode {
         self.runtime.telemetry_engine.as_ref().map(|t| t.ring())
     }
 
-    pub fn telemetry_rollups(&self) -> Option<&Arc<pool::TelemetryRollupStore>> {
-        self.runtime.telemetry_engine.as_ref().map(|t| t.rollups())
-    }
-
     pub fn sample_telemetry_once(&self) -> Result<pool::DownsampleReport> {
         let engine = self
             .runtime
@@ -313,17 +305,6 @@ impl AgentNode {
             .load()
             .as_ref()
             .map(|r| r.shard_for_key(key))
-    }
-
-    pub fn microstore_shard_for_dataset(
-        &self,
-        id: model::DatasetId,
-    ) -> Option<Arc<MicroStoreShard>> {
-        self.data
-            .microstore
-            .load()
-            .as_ref()
-            .map(|r| r.shard_for_dataset(id))
     }
 
     /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.

@@ -29,16 +29,6 @@ pub struct SystemMemory {
 
 #[forbid(unsafe_code)]
 impl SystemMemory {
-    /// Tighter effective ceiling between cgroup limit and host memory.
-    pub fn effective_limit_bytes(&self) -> Option<u64> {
-        match (self.cgroup_limit_bytes, self.host_memory_bytes) {
-            (Some(cg), Some(host)) => Some(cg.min(host)),
-            (Some(cg), None) => Some(cg),
-            (None, Some(host)) => Some(host),
-            (None, None) => None,
-        }
-    }
-
     /// Compute the automatic `Limits::memory_bytes` budget from detected system memory:
     /// - Cgroup-constrained container: 65% of effective limit (`O_DIRECT` avoids hidden OS page cache).
     /// - Uncapped host: 25% of available/physical RAM, soft-capped at 2 GiB.

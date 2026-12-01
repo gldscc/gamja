@@ -91,11 +91,6 @@ impl AgentAdminService {
         }
     }
 
-    pub fn scrub_iops_limit_override(&self) -> Option<u32> {
-        let val = self.scrub_iops_limit.load(Ordering::Acquire);
-        (val > 0).then_some(val)
-    }
-
     pub(super) fn set_scrub_iops_limit(&self, limit: Option<u32>) {
         self.scrub_iops_limit
             .store(limit.unwrap_or(0), Ordering::Release);

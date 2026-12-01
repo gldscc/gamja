@@ -24,8 +24,7 @@ use crate::agent::ActiveMaintenanceTracker;
 use crate::catalog::Catalog;
 use contracts::{
     ObjectService,
-    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply},
-    events::CloudEvent,
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply},
     replication::ReplicaGroupId,
     table::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
@@ -168,20 +167,12 @@ impl TableRuntime {
         Ok(schema)
     }
 
-    pub fn get_auto_rag_policy(&self, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
-        self.auto_rag.get_policy(policy_id)
-    }
-
     pub fn list_auto_rag_policies(&self) -> Result<Vec<AutoRagPolicy>> {
         self.auto_rag.list_policies_masked()
     }
 
     pub fn delete_auto_rag_policy(&self, policy_id: &str) -> Result<()> {
         self.auto_rag.delete_policy(policy_id)
-    }
-
-    pub fn auto_rag_stats(&self, policy_id: &str) -> Result<AutoRagStats> {
-        self.auto_rag.stats(policy_id)
     }
 
     pub fn list_auto_rag_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
@@ -200,26 +191,6 @@ impl TableRuntime {
         let report = self.auto_rag.replay_dlq(policy_id, limit)?;
         self.metrics.refresh_inventory(&self.engine);
         Ok(report)
-    }
-
-    pub fn enqueue_auto_rag_cloud_event(
-        &self,
-        event: CloudEvent,
-        payload: Option<Vec<u8>>,
-    ) -> Result<bool> {
-        self.auto_rag.enqueue_cloud_event(event, payload)
-    }
-
-    pub fn drain_auto_rag_once(&self) -> Result<usize> {
-        let n = self.auto_rag.drain_pending()?;
-        if n > 0 {
-            self.metrics.refresh_inventory(&self.engine);
-        }
-        Ok(n)
-    }
-
-    pub fn auto_rag_queue_stats(&self) -> AutoRagQueueStats {
-        self.auto_rag.queue_stats()
     }
 
     pub fn engine(&self) -> &TableEngine {
@@ -547,9 +518,4 @@ impl TableSplitPort for TableRuntime {
             Err(err) => Err(err),
         }
     }
-}
-
-/// Maps split-range `Error::Conflict` into an explicit error check helper for callers.
-pub fn is_split_range_conflict(err: &Error) -> bool {
-    matches!(err, Error::Conflict(msg) if msg.contains("split range"))
 }

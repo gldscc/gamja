@@ -116,14 +116,6 @@ pub fn spfresh_map_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
     meta_key(table_id, &suffix)
 }
 
-/// Returns `\x82tbl/<table_id_be>/meta/spfresh_map/<vidx_id_be>/<pk_ord>`.
-pub fn spfresh_map_pk_prefix(table_id: TableId, vidx_id: u32, pk: &KeyScalar) -> Result<Vec<u8>> {
-    let pk_ord = pk.encode_order_key()?;
-    let mut out = spfresh_map_prefix(table_id, vidx_id)?;
-    out.extend_from_slice(&pk_ord);
-    check_key_len(out)
-}
-
 /// Returns `\x82tbl/<table_id_be>/meta/spfresh_map/<vidx_id_be>/<comp_key>`.
 pub fn spfresh_map_key(table_id: TableId, vidx_id: u32, comp_key: &[u8]) -> Result<Vec<u8>> {
     let mut out = spfresh_map_prefix(table_id, vidx_id)?;

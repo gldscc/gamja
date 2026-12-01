@@ -3,7 +3,7 @@ use super::{
     commands::{StoredExternalAuthConfig, StoredHookConfig},
 };
 use contracts::{
-    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply},
+    auto_rag::{AutoRagDlqEntry, AutoRagStats, AutoRagStatusReply},
     branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus},
     events::{HookConfig, HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, ExternalAuthConfig, IlmPolicy, SnapshotSchedule, TenantQuota},
@@ -240,41 +240,6 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn list_autorag_policies(&self) -> Result<Vec<AutoRagPolicy>> {
-        Ok(self
-            .snapshot
-            .load()
-            .ops
-            .autorag_policies
-            .values()
-            .map(|p| p.masked())
-            .collect())
-    }
-
-    pub fn get_autorag_policy(&self, policy_id: &str) -> Result<AutoRagPolicy> {
-        self.snapshot
-            .load()
-            .ops
-            .autorag_policies
-            .get(policy_id)
-            .map(|p| p.masked())
-            .ok_or(Error::NotFound)
-    }
-
-    pub fn get_autorag_stats(&self, policy_id: &str) -> Result<AutoRagStats> {
-        Ok(self
-            .snapshot
-            .load()
-            .ops
-            .autorag_stats
-            .get(policy_id)
-            .map(|s| (**s).clone())
-            .unwrap_or_else(|| AutoRagStats {
-                policy_id: policy_id.to_owned(),
-                ..AutoRagStats::default()
-            }))
-    }
-
     pub fn list_autorag_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
         Ok(self
             .snapshot
@@ -381,16 +346,6 @@ impl ControllerStore {
             .quarantined_principals
             .get(principal_id)
             .cloned()
-    }
-
-    pub fn list_quarantined_principals(&self) -> Vec<Arc<QuarantinedPrincipal>> {
-        self.snapshot
-            .load()
-            .security
-            .quarantined_principals
-            .values()
-            .cloned()
-            .collect()
     }
 
     pub fn shield_status(&self) -> ShieldStatusReply {

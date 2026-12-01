@@ -20,11 +20,6 @@ pub enum AuthMode {
 }
 
 impl AuthMode {
-    pub const fn requires_tls(self) -> bool {
-        let _ = self;
-        true
-    }
-
     pub const fn requires_bearer(self) -> bool {
         matches!(self, Self::MtlsAndBearer)
     }

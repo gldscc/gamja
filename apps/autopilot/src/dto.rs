@@ -47,19 +47,6 @@ impl AutopilotMetrics {
         self.ready.store(ready, Ordering::Release);
     }
 
-    /// Render OpenMetrics / Prometheus 0.0.4 exposition text.
-    pub fn render_openmetrics(&self) -> String {
-        let mut enc = PrometheusEncoder::with_capacity(1024);
-        let ready = u8::from(self.is_ready());
-        enc.gauge(
-            "gamja_node_ready",
-            "Whether gamja-autopilot is ready to serve requests (1=ready, 0=not ready).",
-        )
-        .value(ready);
-        self.append_autopilot_series(&mut enc);
-        enc.into_string()
-    }
-
     fn append_autopilot_series(&self, enc: &mut PrometheusEncoder) {
         let llm_enabled = u8::from(self.llm_enabled.load(Ordering::Acquire));
         let tickets = self.tickets_total.load(Ordering::Relaxed);

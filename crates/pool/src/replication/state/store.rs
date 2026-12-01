@@ -248,11 +248,6 @@ impl ReplState {
     }
 
     /// Durably enqueue one obsolete shard for grace-windowed deletion.
-    /// Idempotent: preserves the later `grace_until_ms` if already queued.
-    pub fn enqueue_pending_shard_delete(&self, entry: &PendingShardDelete) -> Result<()> {
-        self.enqueue_pending_shard_delete_with_bytes(entry, 0)
-    }
-
     /// Durably enqueue one obsolete shard with its known payload byte size for telemetry.
     pub fn enqueue_pending_shard_delete_with_bytes(
         &self,
