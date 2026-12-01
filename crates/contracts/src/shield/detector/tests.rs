@@ -46,3 +46,108 @@ fn concurrent_policy_updates_and_waitfree_exempt_reads_stay_consistent() {
         }
     });
 }
+
+#[test]
+fn slot_write_event_lookup_mode_and_counter_updates() {
+    let create_ext = SlotWriteEvent {
+        raw_bytes: 4096,
+        clamped_compressed_bytes: 4000,
+        mutation: WriteMutation::Create,
+        extension: ExtensionMutation::RansomwareSuffix,
+        ransom_note: RansomNoteMatch::None,
+    };
+    assert_eq!(
+        create_ext.lookup_mode(),
+        SlotLookupMode::RequirePriorDestructiveActivity
+    );
+
+    let overwrite = SlotWriteEvent {
+        raw_bytes: 2048,
+        clamped_compressed_bytes: 2048,
+        mutation: WriteMutation::OverwriteOrDelete,
+        extension: ExtensionMutation::None,
+        ransom_note: RansomNoteMatch::None,
+    };
+    assert_eq!(overwrite.lookup_mode(), SlotLookupMode::LocateOrClaim);
+
+    let ransom_note = SlotWriteEvent {
+        raw_bytes: 512,
+        clamped_compressed_bytes: 256,
+        mutation: WriteMutation::Create,
+        extension: ExtensionMutation::RansomwareSuffix,
+        ransom_note: RansomNoteMatch::Detected,
+    };
+    assert_eq!(ransom_note.lookup_mode(), SlotLookupMode::LocateOrClaim);
+
+    let slot = AtomicSlot::new();
+    let t1 = record_slot_write(&slot, overwrite);
+    assert_eq!(
+        t1,
+        SlotWriteTotals {
+            ops: 1,
+            total_raw_bytes: 2048,
+            total_compressed_bytes: 2048,
+        }
+    );
+    assert_eq!(
+        read_slot_signals(&slot).alert_severity(),
+        AlertSeverity::Suspected
+    );
+
+    let t2 = record_slot_write(&slot, create_ext);
+    assert_eq!(
+        t2,
+        SlotWriteTotals {
+            ops: 2,
+            total_raw_bytes: 6144,
+            total_compressed_bytes: 6048,
+        }
+    );
+    let signals = read_slot_signals(&slot);
+    assert_eq!(signals.overwrite_ops, 1);
+    assert_eq!(signals.extension_mutated_ops, 1);
+    assert!(!signals.ransom_note_detected);
+    assert_eq!(signals.alert_severity(), AlertSeverity::Definite);
+
+    let _ = record_slot_write(&slot, ransom_note);
+    let final_signals = read_slot_signals(&slot);
+    assert!(final_signals.ransom_note_detected);
+    assert_eq!(final_signals.extension_mutated_ops, 2);
+}
+
+#[test]
+fn alert_claim_allows_in_window_escalation_from_suspected_to_definite() {
+    let slot = AtomicSlot::new();
+    assert!(try_claim_alert_window(
+        &slot,
+        AlertClaimRequest {
+            now_ms: 1_000,
+            window_ms: 10_000,
+            severity: AlertSeverity::Suspected,
+        }
+    ));
+    assert!(!try_claim_alert_window(
+        &slot,
+        AlertClaimRequest {
+            now_ms: 2_000,
+            window_ms: 10_000,
+            severity: AlertSeverity::Suspected,
+        }
+    ));
+    assert!(try_claim_alert_window(
+        &slot,
+        AlertClaimRequest {
+            now_ms: 3_000,
+            window_ms: 10_000,
+            severity: AlertSeverity::Definite,
+        }
+    ));
+    assert!(!try_claim_alert_window(
+        &slot,
+        AlertClaimRequest {
+            now_ms: 4_000,
+            window_ms: 10_000,
+            severity: AlertSeverity::Definite,
+        }
+    ));
+}

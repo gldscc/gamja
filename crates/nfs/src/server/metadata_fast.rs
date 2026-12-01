@@ -38,8 +38,60 @@ pub(super) fn try_serve(
         return Ok(None);
     };
     let principal = call.principal(shared.config.root_squash);
-    let reply = execute_compound(call.body, tag, count, &principal, shared, trace);
+    let reply = execute_compound(
+        CompoundRequest {
+            body: call.body,
+            tag,
+            count,
+            principal: &principal,
+        },
+        shared,
+        trace,
+    );
     Ok(Some(rpc::accepted(call.xid, 0, &reply)))
+}
+
+struct CompoundRequest<'a> {
+    body: &'a [u8],
+    tag: &'a [u8],
+    count: u32,
+    principal: &'a Principal,
+}
+
+#[derive(Default)]
+struct CompoundHandles {
+    current: Option<Handle>,
+    saved: Option<Handle>,
+}
+
+struct MetadataContext<'a> {
+    principal: &'a Principal,
+    fs: &'a dyn FileSystem,
+    config: &'a Config,
+    secret: &'a [u8; 32],
+    lease_secs: u32,
+    handles: CompoundHandles,
+}
+
+impl<'a> MetadataContext<'a> {
+    fn new(principal: &'a Principal, shared: &'a Shared) -> Self {
+        Self {
+            principal,
+            fs: shared.fs.as_ref(),
+            config: &shared.config,
+            secret: &shared.handle_secret,
+            lease_secs: shared.config.lease.as_secs().max(1) as u32,
+            handles: CompoundHandles::default(),
+        }
+    }
+
+    fn sign_handle(&self, handle: Handle) -> [u8; 32] {
+        sign_handle(handle, self.secret, self.fs.export_id())
+    }
+
+    fn verify_handle(&self, bytes: &[u8]) -> Result<Handle> {
+        verify_handle(bytes, self.secret, self.fs.export_id())
+    }
 }
 
 fn validate_compound(body: &[u8]) -> Option<(&[u8], u32)> {
@@ -83,34 +135,23 @@ fn skip_eligible_op(opcode: u32, d: &mut Decoder<'_>) -> bool {
     }
 }
 
-fn execute_compound(
-    body: &[u8],
-    tag: &[u8],
-    count: u32,
-    principal: &Principal,
-    shared: &Shared,
-    trace: Option<&Trace>,
-) -> Vec<u8> {
-    let mut d = Decoder::new(body);
+fn execute_compound(req: CompoundRequest<'_>, shared: &Shared, trace: Option<&Trace>) -> Vec<u8> {
+    let mut d = Decoder::new(req.body);
     if d.opaque(1024).is_err() || d.u32().is_err() || d.u32().is_err() {
-        return compound::response(BADXDR, tag, 0, &[]);
+        return compound::response(BADXDR, req.tag, 0, &[]);
     }
-    let fs = shared.fs.as_ref();
-    let config = &shared.config;
-    let lease_secs = config.lease.as_secs().max(1) as u32;
     let storage_trace = super::request_trace::enabled()
         .then(super::request_trace::current)
         .flatten();
     let _storage = storage_trace
         .as_ref()
         .map(|trace| trace.span(Stage::Storage));
-    let mut current = None;
-    let mut saved = None;
+    let mut ctx = MetadataContext::new(req.principal, shared);
     let mut results = Encoder::default();
     let mut status = OK;
     let mut completed = 0;
 
-    for _ in 0..count {
+    for _ in 0..req.count {
         let opcode = match d.u32() {
             Ok(n) => n,
             Err(_) => {
@@ -119,38 +160,29 @@ fn execute_compound(
             }
         };
         let reserve = if opcode == 26 {
-            config.max_io_bytes as usize + 32
+            ctx.config.max_io_bytes as usize + 32
         } else {
             2048
         };
-        if results.bytes.len() + reserve + tag.len() + 64 > config.max_reply_bytes {
+        if results.bytes.len() + reserve + req.tag.len() + 64 > ctx.config.max_reply_bytes {
             results.u32(opcode);
             results.u32(RESOURCE);
             completed += 1;
             status = RESOURCE;
             break;
         }
-        let result = execute_op(
-            opcode,
-            &mut d,
-            &mut current,
-            &mut saved,
-            principal,
-            fs,
-            config,
-            &shared.handle_secret,
-            lease_secs,
-        );
+        let result = execute_op(opcode, &mut d, &mut ctx);
         let (opstatus, op_body) = match result {
             Ok(out) => (OK, out.bytes),
             Err(error) => (error.status, error.body),
         };
-        let opstatus =
-            if results.bytes.len() + op_body.len() + 8 + tag.len() + 64 > config.max_reply_bytes {
-                RESOURCE
-            } else {
-                opstatus
-            };
+        let opstatus = if results.bytes.len() + op_body.len() + 8 + req.tag.len() + 64
+            > ctx.config.max_reply_bytes
+        {
+            RESOURCE
+        } else {
+            opstatus
+        };
         results.u32(opcode);
         results.u32(opstatus);
         if opstatus != RESOURCE {
@@ -168,91 +200,68 @@ fn execute_compound(
     if let Some(trace) = trace {
         trace.set_status(status);
     }
-    compound::response(status, tag, completed, &results.bytes)
+    compound::response(status, req.tag, completed, &results.bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_op(
-    opcode: u32,
-    input: &mut Decoder<'_>,
-    current: &mut Option<Handle>,
-    saved: &mut Option<Handle>,
-    principal: &Principal,
-    fs: &dyn FileSystem,
-    config: &Config,
-    secret: &[u8; 32],
-    lease_secs: u32,
-) -> OpResult {
+fn execute_op(opcode: u32, input: &mut Decoder<'_>, ctx: &mut MetadataContext<'_>) -> OpResult {
     match opcode {
-        3 => op_access(input, *current, principal, fs, config),
+        3 => op_access(input, ctx),
         9 => {
             let requested = input.bitmap()?;
-            let attrs = operations::attrs(*current, fs)?;
-            Ok(encode_attrs(
-                requested, &attrs, fs, config, secret, lease_secs,
-            )?)
+            let attrs = operations::attrs(ctx.handles.current, ctx.fs)?;
+            Ok(encode_attrs(requested, &attrs, ctx)?)
         }
         10 => {
-            let attrs = operations::attrs(*current, fs)?;
+            let attrs = operations::attrs(ctx.handles.current, ctx.fs)?;
             let mut out = Encoder::default();
-            out.opaque(&sign_handle(
-                (attrs.inode, attrs.generation),
-                secret,
-                fs.export_id(),
-            ));
+            out.opaque(&ctx.sign_handle((attrs.inode, attrs.generation)));
             Ok(out)
         }
-        15 => op_lookup(input, current, principal, fs),
-        16 => op_lookupp(current, principal, fs),
+        15 => op_lookup(input, ctx),
+        16 => op_lookupp(ctx),
         22 => {
             let bytes = input.opaque(128)?;
-            let handle = verify_handle(bytes, secret, fs.export_id())?;
-            operations::attrs(Some(handle), fs)?;
-            *current = Some(handle);
+            let handle = ctx.verify_handle(bytes)?;
+            operations::attrs(Some(handle), ctx.fs)?;
+            ctx.handles.current = Some(handle);
             Ok(Encoder::default())
         }
         23 | 24 => {
-            let root = fs.getattr(fs.root())?;
-            *current = Some((root.inode, root.generation));
+            let root = ctx.fs.getattr(ctx.fs.root())?;
+            ctx.handles.current = Some((root.inode, root.generation));
             Ok(Encoder::default())
         }
-        26 => op_readdir(input, *current, principal, fs, config, secret, lease_secs),
-        27 => op_readlink(*current, fs),
+        26 => op_readdir(input, ctx),
+        27 => op_readlink(ctx),
         31 => {
-            if saved.is_none() {
+            if ctx.handles.saved.is_none() {
                 return Err(RESTOREFH_NO_SAVED_FH.into());
             }
-            operations::attrs(*saved, fs)?;
-            *current = *saved;
+            operations::attrs(ctx.handles.saved, ctx.fs)?;
+            ctx.handles.current = ctx.handles.saved;
             Ok(Encoder::default())
         }
         32 => {
-            operations::attrs(*current, fs)?;
-            *saved = *current;
+            operations::attrs(ctx.handles.current, ctx.fs)?;
+            ctx.handles.saved = ctx.handles.current;
             Ok(Encoder::default())
         }
         _ => Err(OP_ILLEGAL.into()),
     }
 }
 
-fn op_access(
-    input: &mut Decoder<'_>,
-    current: Option<Handle>,
-    principal: &Principal,
-    fs: &dyn FileSystem,
-    config: &Config,
-) -> OpResult {
+fn op_access(input: &mut Decoder<'_>, ctx: &MetadataContext<'_>) -> OpResult {
     let requested = input.u32()?;
-    let attrs = operations::attrs(current, fs)?;
+    let attrs = operations::attrs(ctx.handles.current, ctx.fs)?;
     let supported = requested & 0x2f;
     let mut granted = 0;
-    if operations::access(&attrs, principal, 4).is_ok() {
+    if operations::access(&attrs, ctx.principal, 4).is_ok() {
         granted |= 1;
     }
-    if operations::access(&attrs, principal, 1).is_ok() {
+    if operations::access(&attrs, ctx.principal, 1).is_ok() {
         granted |= 2 | 32;
     }
-    if !config.read_only && operations::access(&attrs, principal, 2).is_ok() {
+    if !ctx.config.read_only && operations::access(&attrs, ctx.principal, 2).is_ok() {
         granted |= 4 | 8;
     }
     let mut out = Encoder::default();
@@ -261,51 +270,34 @@ fn op_access(
     Ok(out)
 }
 
-fn op_lookup(
-    input: &mut Decoder<'_>,
-    current: &mut Option<Handle>,
-    principal: &Principal,
-    fs: &dyn FileSystem,
-) -> OpResult {
+fn op_lookup(input: &mut Decoder<'_>, ctx: &mut MetadataContext<'_>) -> OpResult {
     let name = input.string(255)?;
     component(&name)?;
-    let parent = operations::directory(*current, fs, principal, 1)?;
-    let inode = fs.lookup(parent.inode, &name)?;
-    let child = fs.getattr(inode)?;
-    *current = Some((inode, child.generation));
+    let parent = operations::directory(ctx.handles.current, ctx.fs, ctx.principal, 1)?;
+    let inode = ctx.fs.lookup(parent.inode, &name)?;
+    let child = ctx.fs.getattr(inode)?;
+    ctx.handles.current = Some((inode, child.generation));
     Ok(Encoder::default())
 }
 
-fn op_lookupp(
-    current: &mut Option<Handle>,
-    principal: &Principal,
-    fs: &dyn FileSystem,
-) -> OpResult {
-    let parent = operations::directory(*current, fs, principal, 1)?;
-    if parent.inode == fs.root() {
+fn op_lookupp(ctx: &mut MetadataContext<'_>) -> OpResult {
+    let parent = operations::directory(ctx.handles.current, ctx.fs, ctx.principal, 1)?;
+    if parent.inode == ctx.fs.root() {
         return Err(NOENT.into());
     }
-    let inode = fs.parent(parent.inode)?;
-    let child = fs.getattr(inode)?;
-    *current = Some((inode, child.generation));
+    let inode = ctx.fs.parent(parent.inode)?;
+    let child = ctx.fs.getattr(inode)?;
+    ctx.handles.current = Some((inode, child.generation));
     Ok(Encoder::default())
 }
 
-fn op_readdir(
-    input: &mut Decoder<'_>,
-    current: Option<Handle>,
-    principal: &Principal,
-    fs: &dyn FileSystem,
-    config: &Config,
-    secret: &[u8; 32],
-    lease_secs: u32,
-) -> OpResult {
+fn op_readdir(input: &mut Decoder<'_>, ctx: &MetadataContext<'_>) -> OpResult {
     let cookie = input.u64()?;
     let verifier: [u8; 8] = input.array()?;
     let _dircount = input.u32()?;
-    let maxcount = (input.u32()? as usize).min(config.max_io_bytes as usize);
+    let maxcount = (input.u32()? as usize).min(ctx.config.max_io_bytes as usize);
     let requested = input.bitmap()?;
-    let parent = operations::directory(current, fs, principal, 5)?;
+    let parent = operations::directory(ctx.handles.current, ctx.fs, ctx.principal, 5)?;
     let expected = parent.change.to_be_bytes();
     if cookie != 0 && verifier != expected {
         return Err(BAD_COOKIE.into());
@@ -313,7 +305,7 @@ fn op_readdir(
     if maxcount < 32 {
         return Err(TOOSMALL.into());
     }
-    let page = fs.readdir(parent.inode, cookie, 128)?;
+    let page = ctx.fs.readdir(parent.inode, cookie, 128)?;
     if page.entries.len() > 128 {
         return Err(SERVERFAULT.into());
     }
@@ -327,8 +319,8 @@ fn op_readdir(
         }
         component(&entry.name)?;
         previous = entry.cookie;
-        let attrs = fs.getattr(entry.inode)?;
-        let encoded = encode_attrs(requested, &attrs, fs, config, secret, lease_secs)?;
+        let attrs = ctx.fs.getattr(entry.inode)?;
+        let encoded = encode_attrs(requested, &attrs, ctx)?;
         let mut item = Encoder::default();
         item.bool(true);
         item.u64(entry.cookie);
@@ -348,12 +340,12 @@ fn op_readdir(
     Ok(out)
 }
 
-fn op_readlink(current: Option<Handle>, fs: &dyn FileSystem) -> OpResult {
-    let attrs = operations::attrs(current, fs)?;
+fn op_readlink(ctx: &MetadataContext<'_>) -> OpResult {
+    let attrs = operations::attrs(ctx.handles.current, ctx.fs)?;
     if attrs.kind != Kind::Symlink {
         return Err(INVAL.into());
     }
-    let target = fs.readlink(attrs.inode)?;
+    let target = ctx.fs.readlink(attrs.inode)?;
     if target.len() > 4096 {
         return Err(SERVERFAULT.into());
     }
@@ -362,25 +354,14 @@ fn op_readlink(current: Option<Handle>, fs: &dyn FileSystem) -> OpResult {
     Ok(out)
 }
 
-fn encode_attrs(
-    requested: u64,
-    attrs: &Attributes,
-    fs: &dyn FileSystem,
-    config: &Config,
-    secret: &[u8; 32],
-    lease_secs: u32,
-) -> Result<Encoder> {
+fn encode_attrs(requested: u64, attrs: &Attributes, ctx: &MetadataContext<'_>) -> Result<Encoder> {
     let signed = if requested & FILEHANDLE_ATTR != 0 {
-        Some(sign_handle(
-            (attrs.inode, attrs.generation),
-            secret,
-            fs.export_id(),
-        ))
+        Some(ctx.sign_handle((attrs.inode, attrs.generation)))
     } else {
         None
     };
     let fsid = if requested & FSID_ATTR != 0 {
-        fs.fsid(attrs.inode)?
+        ctx.fs.fsid(attrs.inode)?
     } else {
         [0; 16]
     };
@@ -389,8 +370,8 @@ fn encode_attrs(
         attrs,
         signed.as_ref().map_or(&[][..], |handle| handle.as_slice()),
         fsid,
-        lease_secs,
-        config.max_io_bytes,
+        ctx.lease_secs,
+        ctx.config.max_io_bytes,
     )
 }
 

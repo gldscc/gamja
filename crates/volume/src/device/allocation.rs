@@ -51,43 +51,60 @@ impl Group {
                 "append must fit in one segment payload",
             ));
         }
-        let separated_metadata = metadata && !self.maintenance && self.separate_classes();
-        let class = metadata && (separated_metadata || self.maintenance);
-        let revoking = metadata && self.writer_revocation;
-        if separated_metadata && !revoking && !self.has_metadata_headroom()? {
+        let kind = AllocationKind::from_metadata_flag(metadata);
+        let plan = AllocationPlan::resolve(AllocationContext {
+            kind,
+            maintenance: self.maintenance,
+            separate_classes: self.separate_classes(),
+            writer_revocation: self.writer_revocation,
+        });
+        if plan.requires_metadata_headroom && !self.has_metadata_headroom()? {
             return Err(Error::segment_reserve_exhausted());
         }
         // Complete the old buffered page before switching segment/class, so cursor bounds are stable.
-        if metadata {
+        if plan.kind == AllocationKind::Metadata {
             self.flush_pending()?;
         }
-        if let Some(found) = self.try_allocate_from_active_cursor(length, metadata, class)? {
+        if let Some(found) = self.try_allocate_from_active_cursor(ActiveCursorRequest {
+            length,
+            kind: plan.kind,
+            class: plan.class,
+        })? {
             return Ok(found);
         }
         self.flush_pending()?;
         self.flush_metadata_pair()?;
-        let preserve_last_full_extent =
-            self.check_segment_reserve(length, metadata, separated_metadata, revoking)?;
-        let (order, len) = self.ordered_device_indices(metadata);
+        let full_extent_policy = self.check_segment_reserve(ReservationCheckRequest {
+            length,
+            policy: plan.reserve_policy,
+        })?;
+        let (order, len) = self.ordered_device_indices(plan.kind);
         for &i in &order[..len] {
             let d = &self.devices[i];
             if Some(d.header.id) == self.excluded {
                 continue;
             }
             let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
-            let free = match find_reusable_free_segment(d, high, length, preserve_last_full_extent)?
-            {
+            let free = match find_reusable_free_segment(d, high, length, full_extent_policy)? {
                 FreeSearch::Found(seg) => Some(seg),
                 FreeSearch::None => None,
                 FreeSearch::SkipMember => continue,
             };
-            let candidate = free.unwrap_or(high);
-            if !segment_fits_device(d, candidate, length, preserve_last_full_extent) {
+            let (candidate, source) = match free {
+                Some(seg) => (seg, SegmentSource::ReusableFree),
+                None => (high, SegmentSource::FreshHigh { high }),
+            };
+            if !segment_fits_device(d, candidate, length, full_extent_policy) {
                 continue;
             }
-            return self.open_segment_cursor(i, candidate, free.is_some(), high, class);
+            return self.open_segment_cursor(OpenSegmentRequest {
+                device_index: i,
+                candidate,
+                source,
+                class: plan.class,
+            });
         }
-        if preserve_last_full_extent {
+        if full_extent_policy == FullExtentPolicy::PreserveLastFullExtent {
             return Err(Error::segment_reserve_exhausted());
         }
         Err(std::io::Error::new(
@@ -99,30 +116,26 @@ impl Group {
 
     fn try_allocate_from_active_cursor(
         &self,
-        length: usize,
-        metadata: bool,
-        class: bool,
+        req: ActiveCursorRequest,
     ) -> Result<Option<(usize, u64)>> {
         for (i, d) in self.devices.iter().enumerate() {
             if Some(d.header.id) == self.excluded {
                 continue;
             }
-            let active = if class {
-                d.metadata.as_ref()
-            } else {
-                d.data.as_ref()
+            let active = match req.class {
+                SegmentClass::Metadata => d.metadata.as_ref(),
+                SegmentClass::Data => d.data.as_ref(),
             };
             let Some(c) = active else {
                 continue;
             };
             let base = format::DATA_START + c.segment * SEGMENT_BYTES;
-            let offset = if metadata {
-                align(base + c.used as u64)?
-            } else {
-                base + c.used as u64
+            let offset = match req.kind {
+                AllocationKind::Metadata => align(base + c.used as u64)?,
+                AllocationKind::Data => base + c.used as u64,
             };
             if offset
-                .checked_add(length as u64)
+                .checked_add(req.length as u64)
                 .is_some_and(|end| end <= base.saturating_add(SEGMENT_BYTES).min(d.capacity))
             {
                 return Ok(Some((i, offset)));
@@ -131,31 +144,31 @@ impl Group {
         Ok(None)
     }
 
-    fn check_segment_reserve(
-        &self,
-        length: usize,
-        metadata: bool,
-        separated_metadata: bool,
-        revoking: bool,
-    ) -> Result<bool> {
-        if self.maintenance || !(separated_metadata || (!metadata && self.separate_classes())) {
-            return Ok(false);
-        }
-        let reserve = if revoking { 1 } else { 2 };
-        if self.count_empty_extents(length, reserve + 1)? <= reserve {
+    fn check_segment_reserve(&self, req: ReservationCheckRequest) -> Result<FullExtentPolicy> {
+        let reserve = match req.policy {
+            ReservePolicy::Unrestricted => return Ok(FullExtentPolicy::AllowFullExtent),
+            ReservePolicy::Standard => 2,
+            ReservePolicy::WriterRevocation => 1,
+        };
+        if self.count_empty_extents(req.length, reserve + 1)? <= reserve {
             return Err(Error::segment_reserve_exhausted());
         }
-        if revoking {
-            Ok(self.count_empty_extents(SEGMENT_BYTES as usize - PAGE_BYTES, 2)? == 1)
+        if req.policy == ReservePolicy::WriterRevocation
+            && self.count_empty_extents(SEGMENT_BYTES as usize - PAGE_BYTES, 2)? == 1
+        {
+            Ok(FullExtentPolicy::PreserveLastFullExtent)
         } else {
-            Ok(false)
+            Ok(FullExtentPolicy::AllowFullExtent)
         }
     }
 
-    fn ordered_device_indices(&self, metadata: bool) -> ([usize; format::MAX_DEVICES], usize) {
+    fn ordered_device_indices(
+        &self,
+        kind: AllocationKind,
+    ) -> ([usize; format::MAX_DEVICES], usize) {
         let mut order: [usize; format::MAX_DEVICES] = std::array::from_fn(|i| i);
         let len = self.devices.len();
-        if !metadata && !self.maintenance && len > 1 {
+        if kind == AllocationKind::Data && !self.maintenance && len > 1 {
             // Balance newly opened payload segments by the initialized fraction of each member.
             // Existing payload and the metadata placement order stay stable.
             order[..len].sort_unstable_by(|&left, &right| {
@@ -173,44 +186,39 @@ impl Group {
         (order, len)
     }
 
-    fn open_segment_cursor(
-        &mut self,
-        index: usize,
-        candidate: u64,
-        from_free: bool,
-        high: u64,
-        class: bool,
-    ) -> Result<(usize, u64)> {
-        let base = format::DATA_START + candidate * SEGMENT_BYTES;
+    fn open_segment_cursor(&mut self, req: OpenSegmentRequest) -> Result<(usize, u64)> {
+        let base = format::DATA_START + req.candidate * SEGMENT_BYTES;
         let generation = self
             .generation()
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("segment generations exhausted".into()))?;
-        let p = format::segment(&self.devices[index].header, candidate, generation);
-        self.write_page(index, base, &p)?;
-        let d = &mut self.devices[index];
-        d.free_cursor = if from_free {
-            candidate + 1
-        } else {
-            d.free_cursor.max(high)
+        let p = format::segment(
+            &self.devices[req.device_index].header,
+            req.candidate,
+            generation,
+        );
+        self.write_page(req.device_index, base, &p)?;
+        let d = &mut self.devices[req.device_index];
+        d.free_cursor = match req.source {
+            SegmentSource::ReusableFree => req.candidate + 1,
+            SegmentSource::FreshHigh { high } => d.free_cursor.max(high),
         };
         let cursor = Some(Cursor {
-            segment: candidate,
+            segment: req.candidate,
             used: PAGE_BYTES as u32,
             generation,
         });
-        if class {
-            d.metadata = cursor;
-        } else {
-            d.data = cursor;
+        match req.class {
+            SegmentClass::Metadata => d.metadata = cursor,
+            SegmentClass::Data => d.data = cursor,
         }
         d.tail = d.tail.max(base + PAGE_BYTES as u64);
         d.cache
             .lock()
             .map_err(|_| Error::Corruption("segment cache poisoned".into()))?
-            .insert((candidate, generation));
+            .insert((req.candidate, generation));
         self.metadata_headroom = None;
-        Ok((index, base + PAGE_BYTES as u64))
+        Ok((req.device_index, base + PAGE_BYTES as u64))
     }
     pub(super) fn start_allocation(
         &mut self,
@@ -412,6 +420,107 @@ impl Group {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocationKind {
+    Data,
+    Metadata,
+}
+
+impl AllocationKind {
+    fn from_metadata_flag(metadata: bool) -> Self {
+        if metadata { Self::Metadata } else { Self::Data }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentClass {
+    Data,
+    Metadata,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReservePolicy {
+    Unrestricted,
+    Standard,
+    WriterRevocation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullExtentPolicy {
+    AllowFullExtent,
+    PreserveLastFullExtent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocationContext {
+    kind: AllocationKind,
+    maintenance: bool,
+    separate_classes: bool,
+    writer_revocation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocationPlan {
+    kind: AllocationKind,
+    class: SegmentClass,
+    reserve_policy: ReservePolicy,
+    requires_metadata_headroom: bool,
+}
+
+impl AllocationPlan {
+    fn resolve(ctx: AllocationContext) -> Self {
+        let separated_metadata =
+            ctx.kind == AllocationKind::Metadata && !ctx.maintenance && ctx.separate_classes;
+        let class =
+            if ctx.kind == AllocationKind::Metadata && (separated_metadata || ctx.maintenance) {
+                SegmentClass::Metadata
+            } else {
+                SegmentClass::Data
+            };
+        let revoking = ctx.kind == AllocationKind::Metadata && ctx.writer_revocation;
+        let reserve_policy = if ctx.maintenance || !ctx.separate_classes {
+            ReservePolicy::Unrestricted
+        } else if revoking {
+            ReservePolicy::WriterRevocation
+        } else {
+            ReservePolicy::Standard
+        };
+        Self {
+            kind: ctx.kind,
+            class,
+            reserve_policy,
+            requires_metadata_headroom: separated_metadata && !revoking,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveCursorRequest {
+    length: usize,
+    kind: AllocationKind,
+    class: SegmentClass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReservationCheckRequest {
+    length: usize,
+    policy: ReservePolicy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentSource {
+    ReusableFree,
+    FreshHigh { high: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenSegmentRequest {
+    device_index: usize,
+    candidate: u64,
+    source: SegmentSource,
+    class: SegmentClass,
+}
+
 enum FreeSearch {
     Found(u64),
     None,
@@ -429,8 +538,9 @@ fn find_reusable_free_segment(
     d: &Device,
     high: u64,
     length: usize,
-    preserve_last_full_extent: bool,
+    full_extent_policy: FullExtentPolicy,
 ) -> Result<FreeSearch> {
+    let preserve_last_full = full_extent_policy == FullExtentPolicy::PreserveLastFullExtent;
     let mut segment = d.free_cursor;
     while segment < high {
         let page = (segment / space::BITS_PER_PAGE) as usize;
@@ -443,7 +553,7 @@ fn find_reusable_free_segment(
                 {
                     // Advancing free_cursor past a skipped free extent loses it
                     // from the durable free inventory, even if it was never used.
-                    if preserve_last_full_extent && base + SEGMENT_BYTES <= d.capacity {
+                    if preserve_last_full && base + SEGMENT_BYTES <= d.capacity {
                         return Ok(FreeSearch::SkipMember);
                     }
                     return Ok(FreeSearch::Found(segment));
@@ -459,11 +569,12 @@ fn segment_fits_device(
     d: &Device,
     candidate: u64,
     length: usize,
-    preserve_last_full_extent: bool,
+    full_extent_policy: FullExtentPolicy,
 ) -> bool {
+    let preserve_last_full = full_extent_policy == FullExtentPolicy::PreserveLastFullExtent;
     let base = format::DATA_START + candidate * SEGMENT_BYTES;
     candidate < format::MAX_SEGMENTS
-        && !(preserve_last_full_extent && base + SEGMENT_BYTES <= d.capacity)
+        && !(preserve_last_full && base + SEGMENT_BYTES <= d.capacity)
         && base
             .checked_add(PAGE_BYTES as u64 + length as u64)
             .is_some_and(|end| end <= d.capacity && end <= base + SEGMENT_BYTES)
@@ -562,5 +673,79 @@ mod tests {
                 .is_segment_reserve_exhausted()
         );
         Ok(())
+    }
+
+    #[test]
+    fn allocation_plan_resolves_class_and_reserve_policy_matrix() {
+        assert_eq!(
+            AllocationPlan::resolve(AllocationContext {
+                kind: AllocationKind::Data,
+                maintenance: false,
+                separate_classes: true,
+                writer_revocation: true,
+            }),
+            AllocationPlan {
+                kind: AllocationKind::Data,
+                class: SegmentClass::Data,
+                reserve_policy: ReservePolicy::Standard,
+                requires_metadata_headroom: false,
+            }
+        );
+        assert_eq!(
+            AllocationPlan::resolve(AllocationContext {
+                kind: AllocationKind::Metadata,
+                maintenance: false,
+                separate_classes: true,
+                writer_revocation: false,
+            }),
+            AllocationPlan {
+                kind: AllocationKind::Metadata,
+                class: SegmentClass::Metadata,
+                reserve_policy: ReservePolicy::Standard,
+                requires_metadata_headroom: true,
+            }
+        );
+        assert_eq!(
+            AllocationPlan::resolve(AllocationContext {
+                kind: AllocationKind::Metadata,
+                maintenance: false,
+                separate_classes: true,
+                writer_revocation: true,
+            }),
+            AllocationPlan {
+                kind: AllocationKind::Metadata,
+                class: SegmentClass::Metadata,
+                reserve_policy: ReservePolicy::WriterRevocation,
+                requires_metadata_headroom: false,
+            }
+        );
+        assert_eq!(
+            AllocationPlan::resolve(AllocationContext {
+                kind: AllocationKind::Metadata,
+                maintenance: true,
+                separate_classes: true,
+                writer_revocation: true,
+            }),
+            AllocationPlan {
+                kind: AllocationKind::Metadata,
+                class: SegmentClass::Metadata,
+                reserve_policy: ReservePolicy::Unrestricted,
+                requires_metadata_headroom: false,
+            }
+        );
+        assert_eq!(
+            AllocationPlan::resolve(AllocationContext {
+                kind: AllocationKind::Metadata,
+                maintenance: false,
+                separate_classes: false,
+                writer_revocation: false,
+            }),
+            AllocationPlan {
+                kind: AllocationKind::Metadata,
+                class: SegmentClass::Data,
+                reserve_policy: ReservePolicy::Unrestricted,
+                requires_metadata_headroom: false,
+            }
+        );
     }
 }
