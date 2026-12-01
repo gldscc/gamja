@@ -1,3 +1,5 @@
+//! Bounded async preparation pipeline for streaming `PreparingPut` ingestion.
+
 use bytes::Bytes;
 use contracts::puts::PreparingPut;
 use s3s::{S3Result, s3_error};

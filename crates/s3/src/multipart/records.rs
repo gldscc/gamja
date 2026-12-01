@@ -85,7 +85,7 @@ pub(crate) fn initialize(persistent: &crate::PersistentState) -> model::Result<u
 }
 
 pub(super) fn encode(value: &impl Serialize) -> S3Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(value).map_err(crate::server::spool::internal)?;
+    let bytes = serde_json::to_vec(value).map_err(crate::server::internal)?;
     if bytes.len() > 48 * 1024 {
         return Err(s3s::s3_error!(
             InvalidRequest,
@@ -113,7 +113,7 @@ pub(super) fn load<T: DeserializeOwned>(
             "Oversized native multipart record"
         ));
     }
-    let value = serde_json::from_slice(&bytes).map_err(crate::server::spool::internal)?;
+    let value = serde_json::from_slice(&bytes).map_err(crate::server::internal)?;
     Ok(Some(Loaded { value, bytes }))
 }
 pub(super) fn replacement(key: String, old: &[u8], value: Option<Vec<u8>>) -> StateMutation {
@@ -168,7 +168,7 @@ pub(super) fn load_upload(
     key: &str,
     owner: &str,
 ) -> S3Result<Loaded<Upload>> {
-    crate::server::spool::safe_id(id)?;
+    crate::server::safe_id(id)?;
     let upload =
         load::<Upload>(state, &upload_key(id))?.ok_or_else(|| s3s::s3_error!(NoSuchUpload))?;
     if upload.value.id != id
@@ -206,8 +206,7 @@ pub(super) fn save_upload(
     upload: &mut Loaded<Upload>,
     extra: &[StateMutation],
 ) -> S3Result<()> {
-    let old: Upload =
-        serde_json::from_slice(&upload.bytes).map_err(crate::server::spool::internal)?;
+    let old: Upload = serde_json::from_slice(&upload.bytes).map_err(crate::server::internal)?;
     upload.value.sequence = old
         .sequence
         .checked_add(1)
@@ -248,6 +247,6 @@ pub(super) fn load_part(
     {
         return Err(s3s::s3_error!(InternalError));
     }
-    crate::server::spool::safe_id(&part.value.part.data)?;
+    crate::server::safe_id(&part.value.part.data)?;
     Ok(Some(part))
 }

@@ -261,7 +261,7 @@ impl Uploads {
                         .map_err(error)?
                         .ok_or_else(|| s3s::s3_error!(InternalError))?;
                     std::str::from_utf8(&raw)
-                        .map_err(crate::server::spool::internal)?
+                        .map_err(crate::server::internal)?
                         .to_owned()
                 };
                 let Some(upload) = load::<Upload>(&state, &upload_key(&id))? else {

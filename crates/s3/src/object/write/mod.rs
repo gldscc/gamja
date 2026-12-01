@@ -32,7 +32,7 @@ pub(crate) async fn put(
         .await?;
     let receiving = super::put_trace().then(std::time::Instant::now);
     let trace = crate::server::request_trace();
-    let spool = gateway
+    let staged = gateway
         .receive_put(
             req.input.body,
             &req.headers,
@@ -44,11 +44,11 @@ pub(crate) async fn put(
     if req
         .input
         .content_length
-        .is_some_and(|length| length < 0 || length as u64 != spool.bytes)
+        .is_some_and(|length| length < 0 || length as u64 != staged.bytes)
     {
         return Err(s3s::s3_error!(IncompleteBody));
     }
-    validate_body(&spool, &req.headers, req.trailing_headers)?;
+    validate_body(&staged, &req.headers, req.trailing_headers)?;
     if let Some(trace) = &trace {
         trace.mark(model::io::trace::Stage::BodyReady);
     }
@@ -56,17 +56,17 @@ pub(crate) async fn put(
         eprintln!(
             "s3_wire receive request={} bytes={} receive_body_us={}",
             trace.as_ref().map_or(0, |trace| trace.id()),
-            spool.bytes,
+            staged.bytes,
             receiving.elapsed().as_micros()
         );
     }
-    let etag = hex::encode(spool.md5);
+    let etag = hex::encode(staged.md5);
     let checksum_crc32 =
-        base64::engine::general_purpose::STANDARD.encode(spool.crc32.to_be_bytes());
-    let checksum_md5 = base64::engine::general_purpose::STANDARD.encode(spool.md5);
-    let checksum_sha256 = base64::engine::general_purpose::STANDARD.encode(spool.sha256);
-    let checksum_crc32c = spool.crc32c.clone();
-    let checksum_crc64nvme = spool.crc64nvme.clone();
+        base64::engine::general_purpose::STANDARD.encode(staged.crc32.to_be_bytes());
+    let checksum_md5 = base64::engine::general_purpose::STANDARD.encode(staged.md5);
+    let checksum_sha256 = base64::engine::general_purpose::STANDARD.encode(staged.sha256);
+    let checksum_crc32c = staged.crc32c.clone();
+    let checksum_crc64nvme = staged.crc64nvme.clone();
     let extra = usize::from(checksum_crc32c.is_some()) + usize::from(checksum_crc64nvme.is_some());
     let mut checksums = HashMap::with_capacity(3 + extra);
     checksums.insert("crc32".to_owned(), checksum_crc32.clone());
@@ -79,10 +79,10 @@ pub(crate) async fn put(
         checksums.insert("crc64nvme".to_owned(), value.clone());
     }
     gateway
-        .put_spool(
+        .put_staged(
             dataset,
             req.input.key,
-            spool,
+            staged,
             ObjectMeta {
                 version: contracts::object_meta::S3_METADATA_VERSION,
                 etag: etag.clone(),

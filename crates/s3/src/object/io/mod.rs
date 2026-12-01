@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     Gateway,
-    server::{Spool, spool::internal},
+    server::{StagedBody, internal, staging::reserve_buffered},
 };
 use model::io::trace::read_failure;
 use model::{DatasetId, ObjectCondition, ObjectInfo};
@@ -105,20 +105,20 @@ impl Gateway {
         .await
     }
 
-    pub(crate) async fn put_spool(
+    pub(crate) async fn put_staged(
         &self,
         dataset: DatasetId,
         key: String,
-        mut spool: Spool,
+        mut staged: StagedBody,
         mut metadata: ObjectMeta,
         expected: ObjectCondition,
     ) -> S3Result<ObjectInfo> {
-        if let Some(session) = spool.take_prepared() {
+        if let Some(session) = staged.take_prepared() {
             metadata.modified = now();
             let input = contracts::puts::VerifiedPut {
                 condition: expected,
                 metadata: encode_meta(&metadata)?,
-                hold: Box::new((spool, crate::server::hold_request())),
+                hold: Box::new((staged, crate::server::hold_request())),
             };
             return session.publish(input, self).await.map_err(storage_error);
         }
@@ -128,11 +128,11 @@ impl Gateway {
             if let Some(waiting) = waiting {
                 eprintln!(
                     "s3_wire worker bytes={} wait_us={}",
-                    spool.bytes,
+                    staged.bytes,
                     waiting.elapsed().as_micros()
                 );
             }
-            if let Some(bytes) = spool.take_buffered() {
+            if let Some(bytes) = staged.take_buffered() {
                 metadata.modified = now();
                 return bytes
                     .publish(
@@ -144,29 +144,59 @@ impl Gateway {
                     )
                     .map_err(storage_error);
             }
-            let mut reader = spool.reader()?;
+            let mut reader = staged.reader()?;
             publish_object(&state, dataset, &key, &mut reader, &mut metadata, expected)
         })
         .await
     }
 
-    pub(crate) async fn download_spool(
+    pub(crate) async fn download_staged(
         &self,
         object: ObjectInfo,
         offset: u64,
         length: u64,
-    ) -> S3Result<Spool> {
+    ) -> S3Result<StagedBody> {
         let state = self.state.clone();
         self.blocking(move || {
-            let mut spool = Spool::new(
+            if length == 0 {
+                state
+                    .storage
+                    .get_range(&object, offset, 0, &mut std::io::sink())
+                    .map_err(storage_error)?;
+                return Ok(StagedBody::empty(state.quota.clone()));
+            }
+            if let Some(mut buffer) = usize::try_from(length)
+                .ok()
+                .and_then(|size| reserve_buffered(&state.config, size, true))
+            {
+                let mut staged = StagedBody::empty(state.quota.clone());
+                staged.reserve_output(length)?;
+                let mut writer = LimitedWriter {
+                    inner: &mut buffer.data,
+                    remaining: length,
+                };
+                state
+                    .storage
+                    .get_range(&object, offset, length, &mut writer)
+                    .map_err(storage_error)?;
+                if writer.remaining != 0 {
+                    return Err(s3s::s3_error!(
+                        InternalError,
+                        "Storage returned truncated data"
+                    ));
+                }
+                staged.set_buffered(buffer);
+                return Ok(staged);
+            }
+            let mut staged = StagedBody::new_spill(
                 &state.config.multipart_dir.join("temporary"),
                 state.quota.clone(),
             )?;
-            spool.reserve_output(length)?;
+            staged.reserve_output(length)?;
             let mut writer = LimitedWriter {
-                inner: spool
-                    .file_mut()
-                    .ok_or_else(|| s3s::s3_error!(InternalError, "Missing download spool"))?,
+                inner: staged
+                    .spill_file_mut()
+                    .ok_or_else(|| s3s::s3_error!(InternalError, "Missing download spill file"))?,
                 remaining: length,
             };
             state
@@ -180,7 +210,7 @@ impl Gateway {
                 ));
             }
             writer.inner.flush().map_err(internal)?;
-            Ok(spool)
+            Ok(staged)
         })
         .await
     }
@@ -217,12 +247,12 @@ impl Gateway {
     }
 }
 
-struct LimitedWriter<'a> {
-    inner: &'a mut std::fs::File,
+struct LimitedWriter<'a, W: Write> {
+    inner: &'a mut W,
     remaining: u64,
 }
 
-impl Write for LimitedWriter<'_> {
+impl<W: Write> Write for LimitedWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
             return Err(std::io::Error::other("storage exceeded requested range"));

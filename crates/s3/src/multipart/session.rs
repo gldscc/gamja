@@ -3,7 +3,7 @@ use s3s::{S3Request, S3Response, S3Result, dto::*};
 
 use super::common::{NewSessionParams, create_output, new_session, validate_create_request};
 use super::{records::*, *};
-use crate::{Gateway, authentication::authorize, object::now, server::spool::random_id};
+use crate::{Gateway, authentication::authorize, object::now, server::random_id};
 
 pub(crate) async fn create(
     gateway: &Gateway,
@@ -75,7 +75,7 @@ pub(crate) async fn abort(
 ) -> S3Result<S3Response<AbortMultipartUploadOutput>> {
     let principal = crate::authentication::owner(&gateway.state, &req)?;
     authorize(&gateway.state, &req, &req.input.bucket, true)?;
-    crate::server::spool::safe_id(&req.input.upload_id)?;
+    crate::server::safe_id(&req.input.upload_id)?;
     let lock = gateway.state.upload_locks[stripe(&req.input.upload_id)]
         .clone()
         .lock_owned()
@@ -196,7 +196,7 @@ fn reap_gc_jobs(
         let id = key
             .strip_prefix("g/")
             .ok_or_else(|| s3s::s3_error!(InternalError))?;
-        crate::server::spool::safe_id(id)?;
+        crate::server::safe_id(id)?;
         let Ok(_lock) = state.upload_locks[stripe(id)].try_lock() else {
             continue;
         };
@@ -275,6 +275,6 @@ fn parse_ttl_key(key: &str) -> S3Result<(u64, &str)> {
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| s3s::s3_error!(InternalError))?;
     let id = fields.next().ok_or_else(|| s3s::s3_error!(InternalError))?;
-    crate::server::spool::safe_id(id)?;
+    crate::server::safe_id(id)?;
     Ok((touched, id))
 }

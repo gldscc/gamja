@@ -1,22 +1,27 @@
+//! Bounded request-body staging: streaming `PreparingPut`, reserved `PutBuffer`, and bounded spill fallback.
+
 use std::{fs, io::Read, path::Path, sync::Arc};
 
+use crate::server::{Config, internal};
+
+mod hashes;
 mod preparation;
 mod quota;
+mod receive;
 #[cfg(test)]
 mod tests;
-mod write;
 
 pub(crate) use quota::Quota;
 
-pub(crate) enum SpoolBacking {
+pub(crate) enum StagedBacking {
     Empty,
-    File(tempfile::NamedTempFile),
     Buffered(PutBuffer),
     Prepared(Box<dyn contracts::puts::PreparingPut>),
+    Spill(tempfile::NamedTempFile),
 }
 
-pub(crate) struct Spool {
-    pub(super) backing: SpoolBacking,
+pub(crate) struct StagedBody {
+    pub(super) backing: StagedBacking,
     pub bytes: u64,
     pub md5: [u8; 16],
     pub sha256: [u8; 32],
@@ -33,7 +38,7 @@ pub(super) enum PutMemory {
 }
 
 pub(crate) struct PutBuffer {
-    pub(super) data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
     pub(super) expected: u64,
     memory: PutMemory,
 }
@@ -50,6 +55,10 @@ impl PutBuffer {
             expected: length as u64,
             memory,
         })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.data
     }
 
     pub(crate) fn publish(
@@ -80,22 +89,41 @@ impl PutBuffer {
     }
 }
 
-pub(crate) enum SpoolReader {
-    Empty,
-    File(fs::File),
+pub(crate) fn reserve_buffered(
+    config: &Config,
+    length: usize,
+    allow_native: bool,
+) -> Option<PutBuffer> {
+    if length == 0
+        || length > contracts::MAX_BUFFERED_PUT_BYTES
+        || length as u64 > config.max_object_bytes
+    {
+        return None;
+    }
+    let memory = if allow_native && let Some(reserve) = &config.put_memory_reserve {
+        PutMemory::Native(reserve(length).ok()?)
+    } else {
+        PutMemory::Generic(config.memory_reserve.as_ref()?(length).ok()?)
+    };
+    PutBuffer::with_capacity(length, memory)
 }
 
-impl Read for SpoolReader {
+pub(crate) enum StagedReader {
+    Empty,
+    Spill(fs::File),
+}
+
+impl Read for StagedReader {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Empty => Ok(0),
-            Self::File(file) => file.read(output),
+            Self::Spill(file) => file.read(output),
         }
     }
 }
 
-impl Spool {
-    fn with_backing(quota: Arc<Quota>, backing: SpoolBacking) -> Self {
+impl StagedBody {
+    fn with_backing(quota: Arc<Quota>, backing: StagedBacking) -> Self {
         Self {
             backing,
             bytes: 0,
@@ -108,33 +136,40 @@ impl Spool {
         }
     }
 
-    pub(super) fn empty(quota: Arc<Quota>) -> Self {
-        Self::with_backing(quota, SpoolBacking::Empty)
+    pub(crate) fn empty(quota: Arc<Quota>) -> Self {
+        Self::with_backing(quota, StagedBacking::Empty)
     }
 
-    pub fn new(path: &Path, quota: Arc<Quota>) -> s3s::S3Result<Self> {
+    pub(crate) fn new_spill(path: &Path, quota: Arc<Quota>) -> s3s::S3Result<Self> {
         let file = tempfile::NamedTempFile::new_in(path).map_err(internal)?;
-        Ok(Self::with_backing(quota, SpoolBacking::File(file)))
+        Ok(Self::with_backing(quota, StagedBacking::Spill(file)))
     }
 
-    pub fn reader(&self) -> s3s::S3Result<SpoolReader> {
+    pub(crate) fn reader(&self) -> s3s::S3Result<StagedReader> {
         match &self.backing {
-            SpoolBacking::File(file) => file.reopen().map(SpoolReader::File).map_err(internal),
-            SpoolBacking::Empty if self.bytes == 0 => Ok(SpoolReader::Empty),
-            _ => Err(s3s::s3_error!(InternalError, "Missing nonempty spool")),
+            StagedBacking::Spill(file) => file.reopen().map(StagedReader::Spill).map_err(internal),
+            StagedBacking::Empty if self.bytes == 0 => Ok(StagedReader::Empty),
+            _ => Err(s3s::s3_error!(
+                InternalError,
+                "Missing nonempty staged body"
+            )),
         }
     }
 
-    pub(crate) fn file_mut(&mut self) -> Option<&mut fs::File> {
+    pub(crate) fn spill_file_mut(&mut self) -> Option<&mut fs::File> {
         match &mut self.backing {
-            SpoolBacking::File(file) => Some(file.as_file_mut()),
+            StagedBacking::Spill(file) => Some(file.as_file_mut()),
             _ => None,
         }
     }
 
+    pub(crate) fn set_buffered(&mut self, buffer: PutBuffer) {
+        self.backing = StagedBacking::Buffered(buffer);
+    }
+
     pub(crate) fn take_buffered(&mut self) -> Option<PutBuffer> {
-        match std::mem::replace(&mut self.backing, SpoolBacking::Empty) {
-            SpoolBacking::Buffered(buffer) => Some(buffer),
+        match std::mem::replace(&mut self.backing, StagedBacking::Empty) {
+            StagedBacking::Buffered(buffer) => Some(buffer),
             other => {
                 self.backing = other;
                 None
@@ -143,8 +178,8 @@ impl Spool {
     }
 
     pub(crate) fn take_prepared(&mut self) -> Option<Box<dyn contracts::puts::PreparingPut>> {
-        match std::mem::replace(&mut self.backing, SpoolBacking::Empty) {
-            SpoolBacking::Prepared(put) => Some(put),
+        match std::mem::replace(&mut self.backing, StagedBacking::Empty) {
+            StagedBacking::Prepared(put) => Some(put),
             other => {
                 self.backing = other;
                 None
@@ -152,38 +187,21 @@ impl Spool {
         }
     }
 
-    pub fn reserve_output(&mut self, length: u64) -> s3s::S3Result<()> {
+    pub(crate) fn reserve_output(&mut self, length: u64) -> s3s::S3Result<()> {
         self.quota.reserve(length)?;
         self.bytes = length;
         Ok(())
     }
 
-    /// Transfer the existing local charge to a durable multipart reservation; the transient file still drops.
-    pub fn handoff(&mut self) {
+    /// Transfer the existing local charge to a durable multipart reservation; any transient backing still drops.
+    pub(crate) fn handoff(&mut self) {
         self.bytes = 0;
     }
 }
 
-impl Drop for Spool {
+impl Drop for StagedBody {
     fn drop(&mut self) {
-        self.backing = SpoolBacking::Empty;
+        self.backing = StagedBacking::Empty;
         self.quota.release(self.bytes);
     }
-}
-
-pub(crate) fn internal(_error: impl std::fmt::Display) -> s3s::S3Error {
-    s3s::s3_error!(InternalError)
-}
-
-pub(crate) fn random_id() -> s3s::S3Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(internal)?;
-    Ok(hex::encode(bytes))
-}
-
-pub(crate) fn safe_id(id: &str) -> s3s::S3Result<()> {
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(s3s::s3_error!(NoSuchUpload));
-    }
-    Ok(())
 }
