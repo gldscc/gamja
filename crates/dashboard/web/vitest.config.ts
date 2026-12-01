@@ -16,7 +16,7 @@ export default defineConfig({
     setupFiles: ['./src/__tests__/setup.ts'],
     deps: {
       optimizer: {
-        web: {
+        client: {
           enabled: true,
           include: ['@radix-ui/react-select', 'react-remove-scroll', 'react-remove-scroll-bar'],
         },

@@ -30,6 +30,12 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
+function nonEmptyHeadStyles(): HTMLStyleElement[] {
+  return Array.from(document.head.querySelectorAll('style')).filter(
+    (el) => (el.textContent ?? '').trim().length > 0 || (el.sheet?.cssRules?.length ?? 0) > 0,
+  );
+}
+
 describe('Hash routing (#/user/*, #/account) & PilotWidget unmounting', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -113,7 +119,9 @@ describe('Hash routing (#/user/*, #/account) & PilotWidget unmounting', () => {
 
     const workspaceSelect = screen.getByRole('combobox', { name: 'Workspace' });
     await user.click(workspaceSelect);
-    expect(document.head.querySelectorAll('style')).toHaveLength(0);
+    // Vitest 5 / jsdom 31 may insert an empty <style type="text/css"></style> harness element;
+    // strict CSP prohibits runtime CSS rule/style text injection (e.g. react-style-singleton).
+    expect(nonEmptyHeadStyles()).toHaveLength(0);
 
     await user.click(screen.getByRole('option', { name: 'User' }));
 
@@ -122,6 +130,6 @@ describe('Hash routing (#/user/*, #/account) & PilotWidget unmounting', () => {
     });
     expect(await screen.findByText('ml-data')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Open Pilot' })).toBeNull();
-    expect(document.head.querySelectorAll('style')).toHaveLength(0);
+    expect(nonEmptyHeadStyles()).toHaveLength(0);
   });
 });
