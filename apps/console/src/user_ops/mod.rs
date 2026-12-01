@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! RBAC- and tenant-scoped User Space backend operations for `gamja-console` (Wave 2.5).
 
+mod backend;
 mod sts;
 mod tables;
 
@@ -10,6 +11,7 @@ pub use crate::user_storage_ops::{
     BucketIlmRuleSummary, BucketQuotaIlmSummary, CopyObjectRequest, CreateRepositoryRequest,
     PresignObjectRequest, PresignObjectResponse, RenameFileRequest,
 };
+pub(crate) use backend::{InMemoryUserStateBackend, StateStoreUserStateBackend, UserStateBackend};
 pub use sts::{StsCredentialsRequest, StsCredentialsResponse};
 
 use crate::{
@@ -19,7 +21,6 @@ use crate::{
     projection_ops::ProjectionCatalogService,
     shared::{error_mapper::ConsoleErrorMapper, proxy_transport::ProxyTransport},
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
-    user_volumes_hooks::{StoredVolumeRecord, VolumeSnapshot},
 };
 use auth::Authority;
 use bytes::Bytes;
@@ -31,12 +32,7 @@ use model::{Error, Result};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::Sha256;
-use std::{
-    collections::BTreeMap,
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 const MAX_AUTHORITY_REPLY_BYTES: usize = 512 * 1024;
@@ -52,25 +48,16 @@ pub struct UserEndpointsResponse {
     pub nfs: Option<String>,
 }
 
-#[derive(Default)]
-pub(crate) struct UserFallbackState {
-    pub table_owners: BTreeMap<String, String>,
-    pub volumes: BTreeMap<String, StoredVolumeRecord>,
-    pub snapshots: BTreeMap<String, BTreeMap<String, VolumeSnapshot>>,
-    pub next_snap_seq: u64,
-}
-
 pub struct UserOpsService {
     pub(crate) authority: Arc<Authority>,
     pub(crate) authority_addr: SocketAddr,
     pub(crate) ops: Arc<OpsProxyService>,
     pub(crate) bucket_storage: Arc<RemoteBucketStorage>,
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
-    pub(crate) state: Option<Arc<dyn StateStore>>,
+    pub(crate) user_state: Arc<dyn UserStateBackend>,
     pub(crate) branches: BranchCatalogService,
     pub(crate) projections: ProjectionCatalogService,
     pub(crate) autorag: AutoRagCatalogService,
-    pub(crate) fallback: Mutex<UserFallbackState>,
     hmac_key: Zeroizing<[u8; 32]>,
     pub(crate) endpoints: UserEndpointsResponse,
     pub(crate) public_origin: String,
@@ -100,10 +87,12 @@ impl UserOpsService {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|e| Error::Backend(Box::new(e)))?;
         let pool = ops.provider().agent_pool();
-        let state = pool
-            .pooled_state("web-multipart")
-            .ok()
-            .map(|s| Arc::new(s) as Arc<dyn StateStore>);
+        let user_state: Arc<dyn UserStateBackend> = match pool.pooled_state("web-multipart").ok() {
+            Some(store) => Arc::new(StateStoreUserStateBackend::new(
+                Arc::new(store) as Arc<dyn StateStore>
+            )),
+            None => Arc::new(InMemoryUserStateBackend::default()),
+        };
         let branch_state = pool.pooled_state("branches").ok();
         let proj_state = pool.pooled_state("projections").ok();
         let autorag_state = pool.pooled_state("autorag").ok();
@@ -113,11 +102,10 @@ impl UserOpsService {
             ops,
             bucket_storage,
             file_share_storage,
-            state,
+            user_state,
             branches: BranchCatalogService::new(branch_state),
             projections: ProjectionCatalogService::new(proj_state),
             autorag: AutoRagCatalogService::new(autorag_state),
-            fallback: Mutex::new(UserFallbackState::default()),
             hmac_key: Zeroizing::new(key),
             endpoints,
             public_origin,
@@ -126,7 +114,10 @@ impl UserOpsService {
 
     #[cfg(test)]
     pub(crate) fn with_state_store(mut self, state: Option<Arc<dyn StateStore>>) -> Self {
-        self.state = state;
+        self.user_state = match state {
+            Some(store) => Arc::new(StateStoreUserStateBackend::new(store)),
+            None => Arc::new(InMemoryUserStateBackend::default()),
+        };
         self
     }
 
@@ -194,13 +185,16 @@ impl UserOpsService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{provider::ClusterProvider, shared::tests::TestStateStore};
+    use crate::{
+        provider::ClusterProvider,
+        shared::tests::TestStateStore,
+        user_volumes_hooks::{StoredVolumeRecord, VolumeSnapshot},
+    };
     use http::StatusCode;
     use std::net::Ipv4Addr;
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
-    #[tokio::test]
-    async fn state_save_failures_propagate_without_mutating_user_fallback() {
+    async fn test_user_ops(state: Option<Arc<dyn StateStore>>) -> UserOpsService {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
         cfg.allow_insecure_loopback = true;
         let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg)
@@ -211,7 +205,7 @@ mod tests {
             AgentPool::direct(AgentEndpoint::direct(lo), AgentPoolConfig::loopback("tok")).unwrap();
         let cat = Arc::new(pool.pooled_catalog());
         let p2 = pool.clone();
-        let svc = UserOpsService::new(UserOpsParams {
+        UserOpsService::new(UserOpsParams {
             authority,
             authority_addr: lo,
             ops: Arc::new(
@@ -242,29 +236,42 @@ mod tests {
             },
         })
         .unwrap()
-        .with_state_store(Some(Arc::new(TestStateStore::failing())));
+        .with_state_store(state)
+    }
 
+    #[tokio::test]
+    async fn state_save_failures_propagate_and_backends_roundtrip_cleanly() -> Result<()> {
+        let failing = test_user_ops(Some(Arc::new(TestStateStore::failing()))).await;
         let is_503 =
             |e: Error| ConsoleErrorMapper::status_code(&e) == StatusCode::SERVICE_UNAVAILABLE;
-        svc.fallback
-            .lock()
-            .unwrap()
-            .table_owners
-            .insert("seeded".into(), "alice".into());
-        let vol = serde_json::from_str(r#"{"id":"vol-fail-1","namespace":"alice","capacity_bytes":1024,"used_bytes":0,"tier":"nvme","mount_state":"Detached","owner":"alice","generation":1}"#).unwrap();
-        let snap = serde_json::from_str(r#"{"snap_id":"snap-fail-1","volume_id":"vol-fail-1","name":"s1","size_bytes":1024,"state":"ready","created_at_ms":2}"#).unwrap();
+        let vol: StoredVolumeRecord = serde_json::from_str(r#"{"id":"vol-fail-1","namespace":"alice","capacity_bytes":1024,"used_bytes":0,"tier":"nvme","mount_state":"Detached","owner":"alice","generation":1}"#).unwrap();
+        let snap: VolumeSnapshot = serde_json::from_str(r#"{"snap_id":"snap-fail-1","volume_id":"vol-fail-1","name":"s1","size_bytes":1024,"state":"ready","created_at_ms":2}"#).unwrap();
         assert!(
-            is_503(svc.save_table_owner("orders", "alice").unwrap_err())
-                && is_503(svc.remove_table_owner("seeded").unwrap_err())
-                && is_503(svc.save_volume(&vol).unwrap_err())
-                && is_503(svc.save_snapshot(&snap).unwrap_err())
+            is_503(failing.save_table_owner("orders", "alice").unwrap_err())
+                && is_503(failing.remove_table_owner("seeded").unwrap_err())
+                && is_503(failing.save_volume(&vol).unwrap_err())
+                && is_503(failing.save_snapshot(&snap).unwrap_err())
+                && failing.load_table_owners()?.is_empty()
+                && failing.find_volume("vol-fail-1")?.is_none()
         );
-        let fb = svc.fallback.lock().unwrap();
-        assert!(
-            !fb.table_owners.contains_key("orders")
-                && fb.table_owners.get("seeded").map(String::as_str) == Some("alice")
-                && fb.volumes.is_empty()
-                && fb.snapshots.is_empty()
-        );
+
+        for svc in [
+            test_user_ops(Some(Arc::new(TestStateStore::mem()))).await,
+            test_user_ops(None).await,
+        ] {
+            svc.save_table_owner("orders", "alice")?;
+            assert_eq!(
+                svc.load_table_owners()?.get("orders").map(String::as_str),
+                Some("alice")
+            );
+            svc.remove_table_owner("orders")?;
+            assert!(svc.load_table_owners()?.is_empty());
+
+            svc.save_volume(&vol)?;
+            assert!(svc.find_volume("vol-fail-1")?.is_some());
+            svc.save_snapshot(&snap)?;
+            assert_eq!(svc.user_state.load_snapshots("vol-fail-1")?.len(), 1);
+        }
+        Ok(())
     }
 }

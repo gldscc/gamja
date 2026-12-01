@@ -490,15 +490,52 @@ GET /console/api/user/volumes | 200 | - | {{"volumes":[{{"id":"vol-a"}}]}}
 GET /console/api/user/volumes/vol-b/snapshots | 403
 "#, mk_h("bad", "cluster.degraded"), mk_h("u.0000000000000000.x", "object.created"), mk_h("hook-a", "object.created"))).await;
 
-    assert!(
-        a.post_j(
+    let s3_sts = a
+        .post_j(
             "/console/api/user/sts/credentials",
-            r#"{"duration_secs":3600,"scope":"s3","role_session_name":"ci"}"#
+            r#"{"duration_secs":3600,"scope":"s3","role_session_name":"ci"}"#,
         )
-        .await["access_key_id"]
-            .as_str()
-            .unwrap()
-            .starts_with("GJAS")
+        .await;
+    let s3_ak = s3_sts["access_key_id"].as_str().unwrap().to_owned();
+    let s3_sk = s3_sts["secret_access_key"].as_str().unwrap().to_owned();
+    let s3_tok = s3_sts["session_token"].as_str().unwrap().to_owned();
+    let ddb_sts = a
+        .post_j(
+            "/console/api/user/sts/credentials",
+            r#"{"duration_secs":1800,"scope":"dynamodb","role_session_name":"ci-ddb"}"#,
+        )
+        .await;
+    let ddb_ak = ddb_sts["access_key_id"].as_str().unwrap().to_owned();
+
+    // Console-issued User STS credentials validate in Authority::signing_session() and enforce scoped + RBAC permissions.
+    let authority = h.node.authority().unwrap();
+    let s3_sess = authority
+        .signing_session(&s3_ak)
+        .await?
+        .expect("Console S3 STS key must validate in Authority::signing_session");
+    let ddb_sess = authority
+        .signing_session(&ddb_ak)
+        .await?
+        .expect("Console DynamoDB STS key must validate in Authority::signing_session");
+    assert!(
+        s3_ak.starts_with("GJAS")
+            && s3_sess.credential.secret_key == s3_sk
+            && s3_sess.credential.session_token.as_deref() == Some(s3_tok.as_str())
+            && s3_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-a/hello.txt")?
+            && !s3_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-b/hello.txt")?
+            && !s3_sess.allows(
+                "dynamodb:GetItem",
+                "arn:aws:dynamodb:us-east-1:0:table/team_a_docs"
+            )?
+            && ddb_sess.allows(
+                "dynamodb:GetItem",
+                "arn:aws:dynamodb:us-east-1:0:table/team_a_docs"
+            )?
+            && !ddb_sess.allows(
+                "dynamodb:GetItem",
+                "arn:aws:dynamodb:us-east-1:0:table/team_b_docs"
+            )?
+            && !ddb_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-a/hello.txt")?
             && a.post_j(
                 "/console/api/user/objects/presign",
                 r#"{"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#
@@ -649,12 +686,30 @@ POST /console/api/admin/shield/quarantine | 401|403 | {{"principal_id":"{}","rea
                 .await
                 .unwrap()
                 .contains(contracts::QUARANTINED_PRINCIPAL_MESSAGE)
+            && authority
+                .signing_session(&s3_ak)
+                .await?
+                .is_some_and(|s| s.is_quarantined()
+                    && !s
+                        .allows("s3:PutObject", "arn:aws:s3:::bucket-a/hello.txt")
+                        .unwrap())
     );
     adm.run_cases(&format!(
         r#"POST /console/api/admin/shield/unquarantine | 200 | {{"principal_id":"{}"}}"#,
         a.principal
     ))
     .await;
+    assert!(authority.signing_session(&s3_ak).await?.is_some_and(|s| {
+        !s.is_quarantined()
+            && s.allows("s3:PutObject", "arn:aws:s3:::bucket-a/hello.txt")
+                .unwrap()
+    }));
+    // Revoking Console-issued STS credentials through Authority::revoke immediately invalidates them.
+    adm.run_cases(&format!(
+        r#"POST /auth/revoke | 204 | {{"access_key_id":"{s3_ak}"}}"#
+    ))
+    .await;
+    assert!(authority.signing_session(&s3_ak).await?.is_none());
     a.run_cases(
         r#"POST /console/api/user/sts/credentials | 200 | {"duration_secs":900,"scope":"s3"}"#,
     )

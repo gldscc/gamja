@@ -3,7 +3,7 @@
 use super::{ApiResult, UserOpsService};
 use crate::{
     http_router::user_routes::UserHttpAuth,
-    shared::{proxy_transport::ProxyTransport, state_store::load_state_entries},
+    shared::proxy_transport::ProxyTransport,
     user_tables_ops::{
         CreateUserTableRequest, TableItemsQueryRequest, TableItemsResponse, UserTablesResponse,
         authorize_table_access, create_user_table, delete_table_item, delete_user_table,
@@ -159,45 +159,14 @@ impl UserOpsService {
     }
 
     pub(crate) fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
-        let mut map = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("table owner lock poisoned".into()))?
-            .table_owners
-            .clone();
-        load_state_entries(self.state.as_deref(), "cu/table-owner/", 8, |key, raw| {
-            if let Some(name) = key.strip_prefix("cu/table-owner/")
-                && let Ok(owner) = std::str::from_utf8(raw)
-            {
-                map.insert(name.to_owned(), owner.to_owned());
-            }
-        });
-        Ok(map)
+        self.user_state.load_table_owners()
     }
 
     pub(crate) fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
-        if let Some(state) = &self.state {
-            state.save(&format!("cu/table-owner/{table}"), owner.as_bytes())?;
-        }
-        let mut guard = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("table owner lock poisoned".into()))?;
-        guard
-            .table_owners
-            .insert(table.to_owned(), owner.to_owned());
-        Ok(())
+        self.user_state.save_table_owner(table, owner)
     }
 
     pub(crate) fn remove_table_owner(&self, table: &str) -> Result<()> {
-        if let Some(state) = &self.state {
-            state.remove(&format!("cu/table-owner/{table}"))?;
-        }
-        let mut guard = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("table owner lock poisoned".into()))?;
-        guard.table_owners.remove(table);
-        Ok(())
+        self.user_state.remove_table_owner(table)
     }
 }

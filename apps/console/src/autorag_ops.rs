@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Admin & tenant-scoped Auto-RAG policy catalog, stats, and DLQ service for `gamja-console`.
 //!
-//! Persists Auto-RAG policies durably via `PooledStateClient` (`StateStore`) when connected
-//! to an agent/cluster, with an in-memory fallback for standalone/test runs.
+//! Delegates persistence through [`AutoRagBackend`] (`StateStoreAutoRagBackend` for cluster
+//! durable storage vs `InMemoryAutoRagBackend` for standalone/test runs).
 //! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
 
 use crate::{
@@ -101,14 +101,91 @@ pub(crate) fn validate_policy_id(policy_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Persistence port for [`AutoRagCatalogService`].
+pub(crate) trait AutoRagBackend: Send + Sync {
+    fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleAutoRag>>;
+    fn persist_record(&self, rec: &StoredConsoleAutoRag) -> Result<()>;
+    fn remove_record(&self, policy_id: &str) -> Result<()>;
+}
+
+/// Durable `StateStore`-backed Auto-RAG policy catalog backend.
+pub(crate) struct StateStoreAutoRagBackend {
+    state: Arc<dyn StateStore>,
+}
+
+impl StateStoreAutoRagBackend {
+    pub(crate) fn new(state: Arc<dyn StateStore>) -> Self {
+        Self { state }
+    }
+
+    fn meta_key(policy_id: &str) -> String {
+        format!("{STATE_META_PREFIX}{}", encode_hex(policy_id.as_bytes()))
+    }
+}
+
+impl AutoRagBackend for StateStoreAutoRagBackend {
+    fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleAutoRag>> {
+        let mut out = BTreeMap::new();
+        load_state_entries(
+            Some(self.state.as_ref()),
+            STATE_META_PREFIX,
+            32,
+            |_, raw| {
+                if let Ok(rec) = serde_json::from_slice::<StoredConsoleAutoRag>(raw) {
+                    out.insert(rec.policy.policy_id.clone(), rec);
+                }
+            },
+        );
+        Ok(out)
+    }
+
+    fn persist_record(&self, rec: &StoredConsoleAutoRag) -> Result<()> {
+        let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
+        self.state
+            .save(&Self::meta_key(&rec.policy.policy_id), &encoded)
+    }
+
+    fn remove_record(&self, policy_id: &str) -> Result<()> {
+        self.state.remove(&Self::meta_key(policy_id))
+    }
+}
+
+/// Standalone / test in-memory Auto-RAG policy catalog backend.
 #[derive(Default)]
-struct AutoRagFallbackState {
-    policies: BTreeMap<String, StoredConsoleAutoRag>,
+pub(crate) struct InMemoryAutoRagBackend {
+    policies: Mutex<BTreeMap<String, StoredConsoleAutoRag>>,
+}
+
+impl AutoRagBackend for InMemoryAutoRagBackend {
+    fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleAutoRag>> {
+        Ok(self
+            .policies
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?
+            .clone())
+    }
+
+    fn persist_record(&self, rec: &StoredConsoleAutoRag) -> Result<()> {
+        let mut guard = self
+            .policies
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?;
+        guard.insert(rec.policy.policy_id.clone(), rec.clone());
+        Ok(())
+    }
+
+    fn remove_record(&self, policy_id: &str) -> Result<()> {
+        let mut guard = self
+            .policies
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?;
+        guard.remove(policy_id);
+        Ok(())
+    }
 }
 
 pub struct AutoRagCatalogService {
-    state: Option<Arc<dyn StateStore>>,
-    fallback: Mutex<AutoRagFallbackState>,
+    backend: Arc<dyn AutoRagBackend>,
 }
 
 impl AutoRagCatalogService {
@@ -117,57 +194,19 @@ impl AutoRagCatalogService {
     }
 
     pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
-        Self {
-            state,
-            fallback: Mutex::new(AutoRagFallbackState::default()),
-        }
+        let backend: Arc<dyn AutoRagBackend> = match state {
+            Some(store) => Arc::new(StateStoreAutoRagBackend::new(store)),
+            None => Arc::new(InMemoryAutoRagBackend::default()),
+        };
+        Self::with_backend(backend)
     }
 
-    fn meta_key(policy_id: &str) -> String {
-        format!("{STATE_META_PREFIX}{}", encode_hex(policy_id.as_bytes()))
+    pub(crate) fn with_backend(backend: Arc<dyn AutoRagBackend>) -> Self {
+        Self { backend }
     }
 
     pub(crate) fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleAutoRag>> {
-        let mut out = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?
-            .policies
-            .clone();
-
-        load_state_entries(self.state.as_deref(), STATE_META_PREFIX, 32, |_, raw| {
-            if let Ok(rec) = serde_json::from_slice::<StoredConsoleAutoRag>(raw) {
-                out.insert(rec.policy.policy_id.clone(), rec);
-            }
-        });
-        Ok(out)
-    }
-
-    fn persist_record(&self, rec: &StoredConsoleAutoRag) -> Result<()> {
-        let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
-        if let Some(state) = &self.state {
-            state.save(&Self::meta_key(&rec.policy.policy_id), &encoded)?;
-        }
-        let mut guard = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?;
-        guard
-            .policies
-            .insert(rec.policy.policy_id.clone(), rec.clone());
-        Ok(())
-    }
-
-    fn remove_record(&self, policy_id: &str) -> Result<()> {
-        if let Some(state) = &self.state {
-            state.remove(&Self::meta_key(policy_id))?;
-        }
-        let mut guard = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?;
-        guard.policies.remove(policy_id);
-        Ok(())
+        self.backend.load_all()
     }
 
     pub(crate) fn list_records(&self) -> Result<Vec<StoredConsoleAutoRag>> {
@@ -265,7 +304,7 @@ impl AutoRagCatalogService {
             dlq_entries,
             owner: effective_owner,
         };
-        self.persist_record(&rec)?;
+        self.backend.persist_record(&rec)?;
         Ok(rec.to_masked_reply())
     }
 
@@ -275,7 +314,7 @@ impl AutoRagCatalogService {
         if !records.contains_key(policy_id) {
             return Err(Error::NotFound);
         }
-        self.remove_record(policy_id)
+        self.backend.remove_record(policy_id)
     }
 
     pub fn record_status(
@@ -292,7 +331,7 @@ impl AutoRagCatalogService {
             rec.stats.dlq_count = dlq.len() as u64;
             rec.dlq_entries = dlq;
         }
-        self.persist_record(&rec)?;
+        self.backend.persist_record(&rec)?;
         Ok(rec.to_masked_reply())
     }
 
@@ -324,7 +363,7 @@ impl AutoRagCatalogService {
         if rec.dlq_entries.is_empty() {
             rec.stats.last_error = None;
         }
-        self.persist_record(&rec)?;
+        self.backend.persist_record(&rec)?;
         Ok(AutoRagReplayReply {
             policy_id: policy_id.to_owned(),
             attempted: count,
@@ -342,7 +381,7 @@ mod tests {
     use crate::shared::tests::TestStateStore;
 
     #[test]
-    fn persist_and_remove_autorag_propagate_state_errors_without_fallback_mutation() {
+    fn persist_and_remove_autorag_propagate_state_errors_and_roundtrip_backends() -> Result<()> {
         let svc = AutoRagCatalogService::with_store(Some(Arc::new(TestStateStore::failing())));
         let rec = StoredConsoleAutoRag {
             policy: serde_json::from_str(r#"{"policy_id":"rag-fail-1","source_bucket":"bucket-a","prefix_filter":"","target_table":"docs_tbl","chunk_tokens":256,"chunk_overlap":32,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true,"created_at_ms":1,"updated_at_ms":1}"#).unwrap(),
@@ -350,22 +389,18 @@ mod tests {
             dlq_entries: vec![],
             owner: "alice".into(),
         };
-        assert!(
-            svc.persist_record(&rec).is_err() && svc.fallback.lock().unwrap().policies.is_empty()
-        );
-        svc.fallback
-            .lock()
-            .unwrap()
-            .policies
-            .insert("rag-fail-1".into(), rec);
-        assert!(
-            svc.remove_record("rag-fail-1").is_err()
-                && svc
-                    .fallback
-                    .lock()
-                    .unwrap()
-                    .policies
-                    .contains_key("rag-fail-1")
-        );
+        assert!(svc.backend.persist_record(&rec).is_err() && svc.load_all()?.is_empty());
+        assert!(svc.backend.remove_record("rag-fail-1").is_err());
+
+        for svc in [
+            AutoRagCatalogService::with_store(Some(Arc::new(TestStateStore::mem()))),
+            AutoRagCatalogService::new(None),
+        ] {
+            svc.backend.persist_record(&rec)?;
+            assert_eq!(svc.list_statuses(Some("bucket-a"), None)?.len(), 1);
+            svc.delete_policy("rag-fail-1")?;
+            assert!(svc.load_all()?.is_empty());
+        }
+        Ok(())
     }
 }

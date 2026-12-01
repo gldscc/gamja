@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
-use transport::ControllerClient;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -173,22 +172,6 @@ impl ProxyTransport {
         tokio::task::spawn_blocking(f)
             .await
             .map_err(|_| Error::ResourceExhausted(label.into()))?
-    }
-
-    pub(crate) async fn run_with_ctrl<T, F>(
-        controller: Option<&ControllerClient>,
-        label: &'static str,
-        task: F,
-    ) -> Result<Option<T>>
-    where
-        T: Send + 'static,
-        F: FnOnce(ControllerClient) -> Result<T> + Send + 'static,
-    {
-        let Some(ctrl) = controller.cloned() else {
-            return Ok(None);
-        };
-        let res = Self::run_blocking(label, move || task(ctrl)).await?;
-        Ok(Some(res))
     }
 
     /// Forward an incoming HTTP/1.1 request stream directly to a loopback listener.

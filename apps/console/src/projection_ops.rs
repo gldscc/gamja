@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Admin & tenant-scoped unified projection catalog service for `gamja-console`.
 //!
-//! Persists projection metadata durably via `PooledStateClient` (`StateStore`) when connected
-//! to an agent/cluster, with an in-memory fallback for standalone/test runs.
+//! Delegates persistence through [`ProjectionBackend`] (`StateStoreProjectionBackend`
+//! for cluster durable storage vs `InMemoryProjectionBackend` for standalone/test runs).
 
 use crate::{
     encode_hex,
@@ -88,14 +88,94 @@ pub(crate) fn parse_create_projection_payload(
     }
 }
 
+/// Persistence port for [`ProjectionCatalogService`].
+pub(crate) trait ProjectionBackend: Send + Sync {
+    fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleProjection>>;
+    fn persist_projection(&self, rec: &StoredConsoleProjection) -> Result<()>;
+    fn remove_projection(&self, id: &ProjectionId) -> Result<()>;
+}
+
+/// Durable `StateStore`-backed unified projection catalog backend.
+pub(crate) struct StateStoreProjectionBackend {
+    state: Arc<dyn StateStore>,
+}
+
+impl StateStoreProjectionBackend {
+    pub(crate) fn new(state: Arc<dyn StateStore>) -> Self {
+        Self { state }
+    }
+
+    fn meta_key(id: &ProjectionId) -> String {
+        format!("{STATE_META_PREFIX}{}", encode_hex(id.as_bytes()))
+    }
+}
+
+impl ProjectionBackend for StateStoreProjectionBackend {
+    fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleProjection>> {
+        let mut out = BTreeMap::new();
+        load_state_entries(
+            Some(self.state.as_ref()),
+            STATE_META_PREFIX,
+            32,
+            |_, raw| {
+                if let Ok(rec) = serde_json::from_slice::<StoredConsoleProjection>(raw) {
+                    out.insert(rec.projection.projection_id.as_str().to_owned(), rec);
+                }
+            },
+        );
+        Ok(out)
+    }
+
+    fn persist_projection(&self, rec: &StoredConsoleProjection) -> Result<()> {
+        let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
+        self.state
+            .save(&Self::meta_key(&rec.projection.projection_id), &encoded)
+    }
+
+    fn remove_projection(&self, id: &ProjectionId) -> Result<()> {
+        self.state.remove(&Self::meta_key(id))
+    }
+}
+
+/// Standalone / test in-memory unified projection catalog backend.
 #[derive(Default)]
-struct ProjectionFallbackState {
-    projections: BTreeMap<String, StoredConsoleProjection>,
+pub(crate) struct InMemoryProjectionBackend {
+    projections: Mutex<BTreeMap<String, StoredConsoleProjection>>,
+}
+
+impl ProjectionBackend for InMemoryProjectionBackend {
+    fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleProjection>> {
+        Ok(self
+            .projections
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?
+            .clone())
+    }
+
+    fn persist_projection(&self, rec: &StoredConsoleProjection) -> Result<()> {
+        let mut guard = self
+            .projections
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?;
+        guard.insert(
+            rec.projection.projection_id.as_str().to_owned(),
+            rec.clone(),
+        );
+        Ok(())
+    }
+
+    fn remove_projection(&self, id: &ProjectionId) -> Result<()> {
+        let mut guard = self
+            .projections
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?;
+        guard.remove(id.as_str());
+        Ok(())
+    }
 }
 
 pub struct ProjectionCatalogService {
-    state: Option<Arc<dyn StateStore>>,
-    fallback: Mutex<ProjectionFallbackState>,
+    backend: Arc<dyn ProjectionBackend>,
 }
 
 impl ProjectionCatalogService {
@@ -104,58 +184,19 @@ impl ProjectionCatalogService {
     }
 
     pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
-        Self {
-            state,
-            fallback: Mutex::new(ProjectionFallbackState::default()),
-        }
+        let backend: Arc<dyn ProjectionBackend> = match state {
+            Some(store) => Arc::new(StateStoreProjectionBackend::new(store)),
+            None => Arc::new(InMemoryProjectionBackend::default()),
+        };
+        Self::with_backend(backend)
     }
 
-    fn meta_key(id: &ProjectionId) -> String {
-        format!("{STATE_META_PREFIX}{}", encode_hex(id.as_bytes()))
+    pub(crate) fn with_backend(backend: Arc<dyn ProjectionBackend>) -> Self {
+        Self { backend }
     }
 
     pub(crate) fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleProjection>> {
-        let mut out = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?
-            .projections
-            .clone();
-
-        load_state_entries(self.state.as_deref(), STATE_META_PREFIX, 32, |_, raw| {
-            if let Ok(rec) = serde_json::from_slice::<StoredConsoleProjection>(raw) {
-                out.insert(rec.projection.projection_id.as_str().to_owned(), rec);
-            }
-        });
-        Ok(out)
-    }
-
-    fn persist_projection(&self, rec: &StoredConsoleProjection) -> Result<()> {
-        let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
-        if let Some(state) = &self.state {
-            state.save(&Self::meta_key(&rec.projection.projection_id), &encoded)?;
-        }
-        let mut guard = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?;
-        guard.projections.insert(
-            rec.projection.projection_id.as_str().to_owned(),
-            rec.clone(),
-        );
-        Ok(())
-    }
-
-    fn remove_projection(&self, id: &ProjectionId) -> Result<()> {
-        if let Some(state) = &self.state {
-            state.remove(&Self::meta_key(id))?;
-        }
-        let mut guard = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?;
-        guard.projections.remove(id.as_str());
-        Ok(())
+        self.backend.load_all()
     }
 
     pub(crate) fn list_records(&self) -> Result<Vec<StoredConsoleProjection>> {
@@ -212,7 +253,7 @@ impl ProjectionCatalogService {
             projection: projection.clone(),
             owner: owner.to_owned(),
         };
-        self.persist_projection(&rec)?;
+        self.backend.persist_projection(&rec)?;
         Ok(projection)
     }
 
@@ -222,7 +263,7 @@ impl ProjectionCatalogService {
         if !records.contains_key(req.projection_id.as_str()) {
             return Err(Error::NotFound);
         }
-        self.remove_projection(&req.projection_id)
+        self.backend.remove_projection(&req.projection_id)
     }
 }
 
@@ -256,29 +297,24 @@ mod tests {
     use crate::shared::tests::TestStateStore;
 
     #[test]
-    fn persist_and_remove_projection_propagate_state_errors_without_fallback_mutation() -> Result<()>
-    {
+    fn persist_and_remove_projection_propagate_state_errors_and_roundtrip_backends() -> Result<()> {
         let svc = ProjectionCatalogService::with_store(Some(Arc::new(TestStateStore::failing())));
         let id = ProjectionId::parse("proj-fail-1")?;
         let rec: StoredConsoleProjection = serde_json::from_str(r#"{"projection":{"projection_id":"proj-fail-1","export_path":"/proj-fail-1","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":""},"mode":{"kind":"read_only"},"rbac":{"owner_principal":"alice","allowed_principals":[],"allow_read_roles":[],"allow_write_roles":[],"read_only_for_non_owners":true},"file_count":0,"dir_count":1,"total_bytes":0,"copied_bytes":0,"created_at_ms":1},"owner":"alice"}"#).unwrap();
-        assert!(
-            svc.persist_projection(&rec).is_err()
-                && svc.fallback.lock().unwrap().projections.is_empty()
-        );
-        svc.fallback
-            .lock()
-            .unwrap()
-            .projections
-            .insert(id.as_str().into(), rec);
-        assert!(
-            svc.remove_projection(&id).is_err()
-                && svc
-                    .fallback
-                    .lock()
-                    .unwrap()
-                    .projections
-                    .contains_key(id.as_str())
-        );
+        assert!(svc.backend.persist_projection(&rec).is_err() && svc.load_all()?.is_empty());
+        assert!(svc.backend.remove_projection(&id).is_err());
+
+        for svc in [
+            ProjectionCatalogService::with_store(Some(Arc::new(TestStateStore::mem()))),
+            ProjectionCatalogService::new(None),
+        ] {
+            svc.backend.persist_projection(&rec)?;
+            assert_eq!(svc.list_projections(Some("s3_bucket"))?.len(), 1);
+            svc.delete_projection(&DeleteProjectionReq {
+                projection_id: id.clone(),
+            })?;
+            assert!(svc.load_all()?.is_empty());
+        }
         Ok(())
     }
 }

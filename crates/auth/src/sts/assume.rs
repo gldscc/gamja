@@ -143,6 +143,7 @@ impl Authority {
                 session_name: params.role_session_name.to_owned(),
                 expires,
                 revoked: false,
+                inline_policy_json: None,
                 session_policy_json: params.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
                 assumed_via_sts: true,

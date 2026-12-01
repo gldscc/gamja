@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 //! Live External Auth (`OIDC / SAML 2.0 / SCIM 2.0`) Console admin service.
 //!
-//! Coordinates Controller Raft persistence (`/v1/ctrl/ops/auth/*`), safe OIDC discovery
-//! probing, bounded SAML metadata parsing, SCIM token rotation, and live `Authority` reload.
+//! Delegates external-auth persistence through [`AuthConfigBackend`]
+//! (`ControllerAuthConfigBackend` for Controller Raft persistence vs
+//! `InMemoryAuthConfigBackend` for standalone/test runs), while handling safe OIDC
+//! discovery probing, bounded SAML metadata parsing, SCIM token rotation, and live
+//! `Authority` reload.
 
 use crate::shared::{now_ms, proxy_transport::ProxyTransport};
 use auth::{
@@ -20,14 +23,165 @@ use contracts::{
 use model::{Error, Result};
 use std::{
     fmt::Write as _,
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 use transport::ControllerClient;
 use zeroize::Zeroizing;
 
+pub type AuthConfigFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// Domain port abstracting Controller Raft persistence vs standalone in-memory auth config state.
+pub trait AuthConfigBackend: Send + Sync {
+    fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig>;
+    fn upsert_config(
+        &self,
+        req: ExternalAuthUpsertReq,
+        effective_secret: Option<Zeroizing<String>>,
+    ) -> AuthConfigFuture<'_, ExternalAuthConfig>;
+    fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp>;
+}
+
+/// Controller-backed External Auth persistence strategy.
+pub struct ControllerAuthConfigBackend {
+    controller: ControllerClient,
+}
+
+impl ControllerAuthConfigBackend {
+    pub fn new(controller: ControllerClient) -> Self {
+        Self { controller }
+    }
+}
+
+impl AuthConfigBackend for ControllerAuthConfigBackend {
+    fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig> {
+        let ctrl = self.controller.clone();
+        Box::pin(async move {
+            ProxyTransport::run_blocking("auth config worker failed", move || {
+                ctrl.get_external_auth()
+            })
+            .await
+        })
+    }
+
+    fn upsert_config(
+        &self,
+        req: ExternalAuthUpsertReq,
+        _effective_secret: Option<Zeroizing<String>>,
+    ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
+        let ctrl = self.controller.clone();
+        Box::pin(async move {
+            ProxyTransport::run_blocking("auth upsert worker failed", move || {
+                ctrl.upsert_external_auth(&req)
+            })
+            .await
+        })
+    }
+
+    fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
+        let ctrl = self.controller.clone();
+        Box::pin(async move {
+            ProxyTransport::run_blocking("scim rotate worker failed", move || {
+                ctrl.rotate_scim_token()
+            })
+            .await
+        })
+    }
+}
+
+/// Standalone / test in-memory External Auth persistence strategy.
+pub struct InMemoryAuthConfigBackend {
+    state: Mutex<ExternalAuthConfig>,
+}
+
+impl InMemoryAuthConfigBackend {
+    pub fn new(initial: ExternalAuthConfig) -> Self {
+        Self {
+            state: Mutex::new(initial),
+        }
+    }
+
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, ExternalAuthConfig>> {
+        self.state
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("auth config lock poisoned".into()))
+    }
+}
+
+impl AuthConfigBackend for InMemoryAuthConfigBackend {
+    fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig> {
+        let res = self.lock_state().map(|g| g.clone());
+        Box::pin(async move { res })
+    }
+
+    fn upsert_config(
+        &self,
+        req: ExternalAuthUpsertReq,
+        effective_secret: Option<Zeroizing<String>>,
+    ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
+        let res = (|| {
+            let mut guard = self.lock_state()?;
+            let masked_secret = effective_secret.as_deref().map(|s| mask_secret(s));
+            let cfg = ExternalAuthConfig {
+                oidc: OidcExternalAuthConfig {
+                    enabled: req.oidc.enabled,
+                    preset: req.oidc.preset,
+                    issuer_url: req.oidc.issuer_url.trim().to_owned(),
+                    client_id: req.oidc.client_id.trim().to_owned(),
+                    client_secret_masked: masked_secret,
+                    admin_claim: req.oidc.admin_claim.trim().to_owned(),
+                    admin_value: req.oidc.admin_value.trim().to_owned(),
+                },
+                saml: SamlExternalAuthConfig {
+                    enabled: req.saml.enabled,
+                    idp_metadata_url: trim_opt(req.saml.idp_metadata_url.as_deref()),
+                    idp_metadata_xml: trim_opt(req.saml.idp_metadata_xml.as_deref()),
+                    sp_entity_id: trim_opt(req.saml.sp_entity_id.as_deref()),
+                    acs_url: None,
+                },
+                scim: ScimExternalAuthConfig {
+                    enabled: req.scim.enabled,
+                    token_masked: guard.scim.token_masked.clone(),
+                    scim_endpoint: None,
+                },
+                workload_oidc_issuers: req
+                    .workload_oidc_issuers
+                    .iter()
+                    .map(WorkloadOidcIssuerConfig::normalized)
+                    .collect(),
+                updated_at_ms: now_ms(),
+            };
+            *guard = cfg.clone();
+            Ok(cfg)
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
+        let res = (|| {
+            let mut raw = Zeroizing::new([0u8; 32]);
+            getrandom::fill(raw.as_mut()).map_err(|e| Error::Backend(Box::new(e)))?;
+            let mut tok = Zeroizing::new(String::with_capacity(69));
+            tok.push_str("scim_");
+            for b in raw.iter() {
+                let _ = write!(&mut *tok, "{b:02x}");
+            }
+            let masked = mask_secret(&tok);
+            let mut guard = self.lock_state()?;
+            guard.scim.token_masked = Some(masked.clone());
+            guard.updated_at_ms = now_ms();
+            Ok(ScimRotateTokenResp {
+                token: tok.as_str().to_owned(),
+                token_masked: masked,
+            })
+        })();
+        Box::pin(async move { res })
+    }
+}
+
 #[derive(Default)]
-struct AuthRuntimeCache {
-    fallback: ExternalAuthConfig,
+struct AuthSecretCache {
     oidc_secret: Option<Zeroizing<String>>,
     scim_token: Option<Zeroizing<String>>,
 }
@@ -35,10 +189,10 @@ struct AuthRuntimeCache {
 /// Admin-only Console service managing live OIDC / SAML 2.0 / SCIM 2.0 settings.
 pub struct ConsoleAuthService {
     authority: Arc<Authority>,
-    controller: Option<ControllerClient>,
+    backend: Arc<dyn AuthConfigBackend>,
     public_origin: String,
     allow_insecure_loopback: bool,
-    cache: Mutex<AuthRuntimeCache>,
+    secrets: Mutex<AuthSecretCache>,
 }
 
 impl ConsoleAuthService {
@@ -49,16 +203,31 @@ impl ConsoleAuthService {
         allow_insecure_loopback: bool,
     ) -> Self {
         let active = authority.active_external_auth();
+        let backend: Arc<dyn AuthConfigBackend> = match controller {
+            Some(ctrl) => Arc::new(ControllerAuthConfigBackend::new(ctrl)),
+            None => Arc::new(InMemoryAuthConfigBackend::new(build_config_from_authority(
+                &active,
+                &public_origin,
+            ))),
+        };
+        Self::with_backend(authority, backend, public_origin, allow_insecure_loopback)
+    }
+
+    pub fn with_backend(
+        authority: Arc<Authority>,
+        backend: Arc<dyn AuthConfigBackend>,
+        public_origin: String,
+        allow_insecure_loopback: bool,
+    ) -> Self {
+        let active = authority.active_external_auth();
         let oidc_secret = active.oidc.as_ref().and_then(|o| o.client_secret.clone());
         let scim_token = active.scim.static_bearer_token.clone();
-        let fallback = build_config_from_authority(&active, &public_origin);
         Self {
             authority,
-            controller,
+            backend,
             public_origin,
             allow_insecure_loopback,
-            cache: Mutex::new(AuthRuntimeCache {
-                fallback,
+            secrets: Mutex::new(AuthSecretCache {
                 oidc_secret,
                 scim_token,
             }),
@@ -66,22 +235,7 @@ impl ConsoleAuthService {
     }
 
     pub async fn get_config(&self) -> Result<ExternalAuthConfig> {
-        let mut cfg = if let Some(ctrl_cfg) = ProxyTransport::run_with_ctrl(
-            self.controller.as_ref(),
-            "auth config worker failed",
-            |ctrl| ctrl.get_external_auth(),
-        )
-        .await?
-        {
-            ctrl_cfg
-        } else {
-            self.cache
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?
-                .fallback
-                .clone()
-        };
-
+        let mut cfg = self.backend.get_config().await?;
         if cfg.updated_at_ms == 0
             && !cfg.oidc.enabled
             && !cfg.saml.enabled
@@ -115,9 +269,9 @@ impl ConsoleAuthService {
 
         let (effective_secret, current_scim_token) = {
             let guard = self
-                .cache
+                .secrets
                 .lock()
-                .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?;
+                .map_err(|_| Error::ResourceExhausted("auth secret cache lock poisoned".into()))?;
             (
                 incoming_secret
                     .clone()
@@ -200,78 +354,21 @@ impl ConsoleAuthService {
         };
         next_state.validate(self.allow_insecure_loopback)?;
 
-        // Restore incoming secret into request when forwarding to controller.
-        let ctrl_req = ExternalAuthUpsertReq {
-            oidc: contracts::ops::OidcExternalAuthUpsertReq {
-                enabled: req.oidc.enabled,
-                preset: req.oidc.preset,
-                issuer_url: req.oidc.issuer_url.clone(),
-                client_id: req.oidc.client_id.clone(),
-                client_secret: incoming_secret.as_ref().map(|s| s.as_str().to_owned()),
-                admin_claim: req.oidc.admin_claim.clone(),
-                admin_value: req.oidc.admin_value.clone(),
-            },
-            saml: req.saml.clone(),
-            scim: req.scim,
-            workload_oidc_issuers: req.workload_oidc_issuers.clone(),
-        };
+        // Restore incoming secret into request for backend persistence.
+        req.oidc.client_secret = incoming_secret.as_ref().map(|s| s.as_str().to_owned());
 
-        let (mut saved, fallback_update) = if let Some(ctrl_saved) = ProxyTransport::run_with_ctrl(
-            self.controller.as_ref(),
-            "auth upsert worker failed",
-            move |ctrl| ctrl.upsert_external_auth(&ctrl_req),
-        )
-        .await?
-        {
-            (ctrl_saved, None)
-        } else {
-            let guard = self
-                .cache
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?;
-            let masked_secret = effective_secret.as_deref().map(|s| mask_secret(s));
-            let cfg = ExternalAuthConfig {
-                oidc: OidcExternalAuthConfig {
-                    enabled: req.oidc.enabled,
-                    preset: req.oidc.preset,
-                    issuer_url: req.oidc.issuer_url.trim().to_owned(),
-                    client_id: req.oidc.client_id.trim().to_owned(),
-                    client_secret_masked: masked_secret,
-                    admin_claim: req.oidc.admin_claim.trim().to_owned(),
-                    admin_value: req.oidc.admin_value.trim().to_owned(),
-                },
-                saml: SamlExternalAuthConfig {
-                    enabled: req.saml.enabled,
-                    idp_metadata_url: trim_opt(req.saml.idp_metadata_url.as_deref()),
-                    idp_metadata_xml: trim_opt(req.saml.idp_metadata_xml.as_deref()),
-                    sp_entity_id: trim_opt(req.saml.sp_entity_id.as_deref()),
-                    acs_url: None,
-                },
-                scim: ScimExternalAuthConfig {
-                    enabled: req.scim.enabled,
-                    token_masked: guard.fallback.scim.token_masked.clone(),
-                    scim_endpoint: None,
-                },
-                workload_oidc_issuers: req
-                    .workload_oidc_issuers
-                    .iter()
-                    .map(WorkloadOidcIssuerConfig::normalized)
-                    .collect(),
-                updated_at_ms: now_ms(),
-            };
-            (cfg.clone(), Some(cfg))
-        };
+        let mut saved = self
+            .backend
+            .upsert_config(req, effective_secret.clone())
+            .await?;
 
         self.authority.reload_external_auth(next_state).await?;
         {
             let mut guard = self
-                .cache
+                .secrets
                 .lock()
-                .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?;
+                .map_err(|_| Error::ResourceExhausted("auth secret cache lock poisoned".into()))?;
             guard.oidc_secret = effective_secret;
-            if let Some(next_fallback) = fallback_update {
-                guard.fallback = next_fallback;
-            }
         }
         self.apply_endpoints(&mut saved);
         Ok(saved)
@@ -286,28 +383,7 @@ impl ConsoleAuthService {
     }
 
     pub async fn rotate_scim_token(&self) -> Result<ScimRotateTokenResp> {
-        let resp = if let Some(ctrl_resp) = ProxyTransport::run_with_ctrl(
-            self.controller.as_ref(),
-            "scim rotate worker failed",
-            |ctrl| ctrl.rotate_scim_token(),
-        )
-        .await?
-        {
-            ctrl_resp
-        } else {
-            let mut raw = Zeroizing::new([0u8; 32]);
-            getrandom::fill(raw.as_mut()).map_err(|e| Error::Backend(Box::new(e)))?;
-            let mut tok = Zeroizing::new(String::with_capacity(69));
-            tok.push_str("scim_");
-            for b in raw.iter() {
-                let _ = write!(&mut *tok, "{b:02x}");
-            }
-            let masked = mask_secret(&tok);
-            ScimRotateTokenResp {
-                token: tok.as_str().to_owned(),
-                token_masked: masked,
-            }
-        };
+        let resp = self.backend.rotate_scim_token().await?;
 
         let new_token = Zeroizing::new(resp.token.clone());
         let mut next = (*self.authority.active_external_auth()).clone();
@@ -315,12 +391,10 @@ impl ConsoleAuthService {
         self.authority.reload_external_auth(next).await?;
 
         let mut guard = self
-            .cache
+            .secrets
             .lock()
-            .map_err(|_| Error::ResourceExhausted("auth cache lock poisoned".into()))?;
+            .map_err(|_| Error::ResourceExhausted("auth secret cache lock poisoned".into()))?;
         guard.scim_token = Some(new_token);
-        guard.fallback.scim.token_masked = Some(resp.token_masked.clone());
-        guard.fallback.updated_at_ms = now_ms();
         Ok(resp)
     }
 
