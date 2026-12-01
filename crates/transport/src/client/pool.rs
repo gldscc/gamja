@@ -17,8 +17,10 @@ use super::{
 use crate::{control::ControllerClient, server::rbac};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
+    QuarantineSet, StateStore,
     controller::ReplicaGroupRecord,
     replication::{ReplicaGroupId, ReplicaId},
+    security_shield::{QUARANTINE_LIST_KEY, QuarantinedPrincipal, SHIELD_STATE_NS},
 };
 use model::{DatasetId, Error, MutexExt, Result};
 use std::{
@@ -433,6 +435,34 @@ impl AgentPool {
     /// Build a partition-routed [`PooledTableClient`] backed by [`ControllerClient`] directory refreshes.
     pub fn pooled_table_with_controller(&self, controller: ControllerClient) -> PooledTableClient {
         PooledTableClient::new(self.clone(), Some(controller))
+    }
+
+    /// Load the current quarantined principal list from the agent's `__gamja_shield` state namespace.
+    ///
+    /// Returns `Ok(None)` if the agent has not published a `quarantine_list` key yet.
+    pub fn load_quarantine_list(&self) -> Result<Option<Vec<QuarantinedPrincipal>>> {
+        let store = self.pooled_state(SHIELD_STATE_NS)?;
+        let Some(bytes) = store.load(QUARANTINE_LIST_KEY)? else {
+            return Ok(None);
+        };
+        let records: Vec<QuarantinedPrincipal> = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::InvalidArgument("invalid quarantine_list JSON from agent"))?;
+        Ok(Some(records))
+    }
+
+    /// Fetch the quarantined principal list from the agent and atomically replace `quarantine`.
+    ///
+    /// Returns `Ok(Some(records))` when the agent returned a list and `quarantine` was updated,
+    /// or `Ok(None)` when the `quarantine_list` key was absent.
+    pub fn sync_quarantine_set(
+        &self,
+        quarantine: &QuarantineSet,
+    ) -> Result<Option<Vec<QuarantinedPrincipal>>> {
+        let Some(records) = self.load_quarantine_list()? else {
+            return Ok(None);
+        };
+        quarantine.replace_list(records.clone())?;
+        Ok(Some(records))
     }
 
     fn primary_target(&self) -> Result<(SocketAddr, AgentPoolConfig)> {

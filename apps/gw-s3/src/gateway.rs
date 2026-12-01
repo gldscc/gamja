@@ -7,7 +7,7 @@ use crate::{
         S3OutboxEmitter, S3OutboxStatsSnapshot, StateStoreOutboxSink,
     },
     shield::{GatewayShieldDetector, RecentWriterTracker},
-    shield_auth::{GatewayCredentialProvider, sync_quarantine_from_agent},
+    shield_auth::GatewayCredentialProvider,
 };
 use contracts::{ObjectService, events::CloudEvent, security_shield::QuarantinedPrincipal};
 use model::{DatasetId, Error, Result};
@@ -180,7 +180,7 @@ impl S3GatewayNode {
                 let q = Arc::clone(&sync_quarantine);
                 let a = sync_auth.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = sync_quarantine_from_agent(&p, &q, a.as_deref());
+                    let _ = sync_gateway_quarantine(&p, &q, a.as_deref());
                 })
                 .await;
                 tokio::select! {
@@ -301,7 +301,7 @@ impl S3GatewayNode {
         let Some(boot) = &self.bootstrap else {
             return Ok(());
         };
-        sync_quarantine_from_agent(
+        sync_gateway_quarantine(
             boot.agent_pool(),
             &self.quarantine,
             self.authority.as_deref(),
@@ -379,4 +379,17 @@ impl S3GatewayNode {
         .await;
         failure.map_or(Ok(()), Err)
     }
+}
+
+fn sync_gateway_quarantine(
+    pool: &transport::AgentPool,
+    quarantine: &contracts::QuarantineSet,
+    authority: Option<&auth::Authority>,
+) -> Result<()> {
+    if let Some(records) = pool.sync_quarantine_set(quarantine)?
+        && let Some(auth) = authority
+    {
+        auth.replace_quarantine_list(records)?;
+    }
+    Ok(())
 }

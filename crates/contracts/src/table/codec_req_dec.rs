@@ -151,7 +151,19 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read_rpc_req(&mut self) -> Result<TableRpcRequest> {
-        let req = match self.u8()? {
+        match self.u8()? {
+            tag @ 0..=5 => self.read_crud_req(tag),
+            tag @ 6..=7 => self.read_batch_req(tag),
+            tag @ 8..=11 => self.read_transact_req(tag),
+            tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
+            tag @ (14..=17 | 20) => self.read_directory_metrics_req(tag),
+            tag @ 18..=19 => self.read_cdc_req(tag),
+            _ => Err(corrupt("unknown table RPC request tag")),
+        }
+    }
+
+    fn read_crud_req(&mut self, tag: u8) -> Result<TableRpcRequest> {
+        match tag {
             0 => {
                 let r = PutItemReq {
                     table_id: TableId(self.u64()?),
@@ -160,7 +172,7 @@ impl<'a> Reader<'a> {
                     return_values: self.read_rv()?,
                 };
                 r.validate()?;
-                TableRpcRequest::PutItem(r)
+                Ok(TableRpcRequest::PutItem(r))
             }
             1 => {
                 let r = GetItemReq {
@@ -171,7 +183,7 @@ impl<'a> Reader<'a> {
                     expr_attr_names: self.read_names_map()?,
                 };
                 r.validate()?;
-                TableRpcRequest::GetItem(r)
+                Ok(TableRpcRequest::GetItem(r))
             }
             2 => {
                 let r = UpdateItemReq {
@@ -182,7 +194,7 @@ impl<'a> Reader<'a> {
                     return_values: self.read_rv()?,
                 };
                 r.validate()?;
-                TableRpcRequest::UpdateItem(r)
+                Ok(TableRpcRequest::UpdateItem(r))
             }
             3 => {
                 let r = DeleteItemReq {
@@ -192,7 +204,7 @@ impl<'a> Reader<'a> {
                     return_values: self.read_rv()?,
                 };
                 r.validate()?;
-                TableRpcRequest::DeleteItem(r)
+                Ok(TableRpcRequest::DeleteItem(r))
             }
             4 => {
                 let table_id = TableId(self.u64()?);
@@ -214,7 +226,7 @@ impl<'a> Reader<'a> {
                     exclusive_start_key: self.opt(Self::read_key)?,
                 };
                 r.validate()?;
-                TableRpcRequest::Query(r)
+                Ok(TableRpcRequest::Query(r))
             }
             5 => {
                 let r = ScanReq {
@@ -229,8 +241,14 @@ impl<'a> Reader<'a> {
                     exclusive_start_key: self.opt(Self::read_key)?,
                 };
                 r.validate()?;
-                TableRpcRequest::Scan(r)
+                Ok(TableRpcRequest::Scan(r))
             }
+            _ => Err(corrupt("unknown table RPC request tag")),
+        }
+    }
+
+    fn read_batch_req(&mut self, tag: u8) -> Result<TableRpcRequest> {
+        match tag {
             6 => {
                 let r = BatchGetReq {
                     tables: self.vec(MAX_BATCH_GET_ITEMS, |r| {
@@ -244,22 +262,28 @@ impl<'a> Reader<'a> {
                     })?,
                 };
                 r.validate()?;
-                TableRpcRequest::BatchGet(r)
+                Ok(TableRpcRequest::BatchGet(r))
             }
             7 => {
                 let r = BatchWriteReq {
                     tables: self.read_batch_write_tables()?,
                 };
                 r.validate()?;
-                TableRpcRequest::BatchWrite(r)
+                Ok(TableRpcRequest::BatchWrite(r))
             }
+            _ => Err(corrupt("unknown table RPC request tag")),
+        }
+    }
+
+    fn read_transact_req(&mut self, tag: u8) -> Result<TableRpcRequest> {
+        match tag {
             8 => {
                 let r = TransactWriteReq {
                     client_request_token: self.opt(|r| r.str(64))?,
                     items: self.vec(MAX_TRANSACT_WRITE_ITEMS, Self::read_tx_action)?,
                 };
                 r.validate()?;
-                TableRpcRequest::TransactWrite(r)
+                Ok(TableRpcRequest::TransactWrite(r))
             }
             9 => {
                 let r = PrepareTransactReq {
@@ -268,7 +292,7 @@ impl<'a> Reader<'a> {
                     action: self.read_tx_action()?,
                 };
                 r.validate()?;
-                TableRpcRequest::PrepareTransact(r)
+                Ok(TableRpcRequest::PrepareTransact(r))
             }
             10 => {
                 let r = CommitTransactReq {
@@ -277,7 +301,7 @@ impl<'a> Reader<'a> {
                 };
                 r.tx_id.validate()?;
                 r.partition_id.validate()?;
-                TableRpcRequest::CommitTransact(r)
+                Ok(TableRpcRequest::CommitTransact(r))
             }
             11 => {
                 let r = AbortTransactReq {
@@ -286,8 +310,14 @@ impl<'a> Reader<'a> {
                 };
                 r.tx_id.validate()?;
                 r.partition_id.validate()?;
-                TableRpcRequest::AbortTransact(r)
+                Ok(TableRpcRequest::AbortTransact(r))
             }
+            _ => Err(corrupt("unknown table RPC request tag")),
+        }
+    }
+
+    fn read_vector_req(&mut self, tag: u8) -> Result<TableRpcRequest> {
+        match tag {
             12 => {
                 let r = VectorQueryReq {
                     table_id: TableId(self.u64()?),
@@ -303,7 +333,7 @@ impl<'a> Reader<'a> {
                     include_item: self.bool()?,
                 };
                 r.validate()?;
-                TableRpcRequest::VectorQuery(r)
+                Ok(TableRpcRequest::VectorQuery(r))
             }
             13 => {
                 let r = CompactVectorsReq {
@@ -312,27 +342,50 @@ impl<'a> Reader<'a> {
                     partition_id: self.opt(|r| Ok(PartitionId(r.u64()?)))?,
                 };
                 r.validate()?;
-                TableRpcRequest::CompactVectors(r)
+                Ok(TableRpcRequest::CompactVectors(r))
             }
+            21 => Ok(TableRpcRequest::HybridQuery(self.read_hybrid_query_req()?)),
+            22 => Ok(TableRpcRequest::MultiVectorQuery(
+                self.read_multi_vector_query_req()?,
+            )),
+            _ => Err(corrupt("unknown table RPC request tag")),
+        }
+    }
+
+    fn read_directory_metrics_req(&mut self, tag: u8) -> Result<TableRpcRequest> {
+        match tag {
             14 => {
                 let id = TableId(self.u64()?);
                 id.validate()?;
-                TableRpcRequest::GetTableSchema(id)
+                Ok(TableRpcRequest::GetTableSchema(id))
             }
-            15 => TableRpcRequest::GetTableSchemaByName(TableName::parse(&self.str(255)?)?),
+            15 => Ok(TableRpcRequest::GetTableSchemaByName(TableName::parse(
+                &self.str(255)?,
+            )?)),
             16 => {
                 let id = TableId(self.u64()?);
                 id.validate()?;
-                TableRpcRequest::GetDirectory(id)
+                Ok(TableRpcRequest::GetDirectory(id))
             }
             17 => {
                 let table_id = TableId(self.u64()?);
                 table_id.validate()?;
-                TableRpcRequest::RouteKey {
+                Ok(TableRpcRequest::RouteKey {
                     table_id,
                     pk_bytes: self.bytes(MAX_PARTITION_BOUNDARY_BYTES)?,
-                }
+                })
             }
+            20 => {
+                let id = TableId(self.u64()?);
+                id.validate()?;
+                Ok(TableRpcRequest::GetMetrics(id))
+            }
+            _ => Err(corrupt("unknown table RPC request tag")),
+        }
+    }
+
+    fn read_cdc_req(&mut self, tag: u8) -> Result<TableRpcRequest> {
+        match tag {
             18 => {
                 let r = PollCdcReq {
                     table_id: TableId(self.u64()?),
@@ -341,7 +394,7 @@ impl<'a> Reader<'a> {
                     limit: self.u32()? as usize,
                 };
                 r.validate()?;
-                TableRpcRequest::PollCdc(r)
+                Ok(TableRpcRequest::PollCdc(r))
             }
             19 => {
                 let r = AckCdcReq {
@@ -350,17 +403,9 @@ impl<'a> Reader<'a> {
                     up_to_sequence: self.u64()?,
                 };
                 r.validate()?;
-                TableRpcRequest::AckCdc(r)
+                Ok(TableRpcRequest::AckCdc(r))
             }
-            20 => {
-                let id = TableId(self.u64()?);
-                id.validate()?;
-                TableRpcRequest::GetMetrics(id)
-            }
-            21 => TableRpcRequest::HybridQuery(self.read_hybrid_query_req()?),
-            22 => TableRpcRequest::MultiVectorQuery(self.read_multi_vector_query_req()?),
-            _ => return Err(corrupt("unknown table RPC request tag")),
-        };
-        Ok(req)
+            _ => Err(corrupt("unknown table RPC request tag")),
+        }
     }
 }

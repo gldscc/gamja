@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
-//! SigV4 `CredentialProvider` with fail-closed `QuarantineSet` enforcement and agent sync.
+//! SigV4 `CredentialProvider` with fail-closed `QuarantineSet` enforcement.
 
 use crate::shield::{GatewayShieldDetector, RecentWriterTracker};
-use contracts::{StateStore, security_shield::QuarantinedPrincipal};
 use model::{Error, Result};
 use std::sync::Arc;
-
-const SHIELD_STATE_NS: &str = "__gamja_shield";
 
 pub(crate) struct GatewayCredentialProvider {
     pub authority: Option<Arc<auth::Authority>>,
@@ -246,22 +243,4 @@ pub(crate) fn parse_s3_resource(resource: &str) -> (Option<&str>, Option<&str>) 
         Some((bucket, key)) => (Some(bucket), (!key.is_empty()).then_some(key)),
         None => (Some(rest), None),
     }
-}
-
-pub(crate) fn sync_quarantine_from_agent(
-    pool: &transport::AgentPool,
-    quarantine: &auth::QuarantineSet,
-    authority: Option<&auth::Authority>,
-) -> Result<()> {
-    let store = pool.pooled_state(SHIELD_STATE_NS)?;
-    let Some(bytes) = store.load("quarantine_list")? else {
-        return Ok(());
-    };
-    let records: Vec<QuarantinedPrincipal> = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::InvalidArgument("invalid quarantine_list JSON from agent"))?;
-    quarantine.replace_list(records.clone())?;
-    if let Some(auth) = authority {
-        auth.replace_quarantine_list(records)?;
-    }
-    Ok(())
 }

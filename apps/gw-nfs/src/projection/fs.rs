@@ -4,8 +4,7 @@ use super::{
     PROJ_FIRST_SHARD, PROJ_ROOT_COOKIE, PROJ_ROOT_SHARD,
     state::{ProjectionExportsState, ProjectionMountContext},
 };
-use crate::shield::QuarantineSet;
-use contracts::routing::ShardId;
+use contracts::{QuarantineSet, routing::ShardId};
 use model::{Error, Result as ModelResult};
 use nfs::{
     Attributes, DirectoryEntry, DirectoryPage, FileSystem, Kind, PreparedWriteBatch, SetAttributes,
