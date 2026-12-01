@@ -115,50 +115,40 @@ impl AgentAdminService {
         }
     }
 
+    fn resolve_replication_view(&self, repl_status: Option<&ReplicationStatus>) -> ReplicationView {
+        if let Some(r) = repl_status {
+            ReplicationView {
+                role: r.role,
+                group_id: Some(r.group),
+                last_term: r.term,
+                last_order: r.committed_order.max(r.applied_order),
+                committed_order: r.committed_order,
+                applied_order: r.applied_order,
+            }
+        } else {
+            let runtime = self.pool.runtime();
+            let last_order = runtime.last_order();
+            ReplicationView {
+                role: ReplicaRole::Standalone,
+                group_id: None,
+                last_term: AuthorityTerm(runtime.last_term()),
+                last_order,
+                committed_order: last_order,
+                applied_order: last_order,
+            }
+        }
+    }
+
     fn build_telemetry(&self) -> Result<AgentTelemetry> {
         let stats = self.store.probe_stats()?;
         let mem = self.store.memory_telemetry();
         let activity = self.store.activity();
         let io_raw = self.store.telemetry();
         let gc_snap = self.online_gc.snapshot();
-        let oldest_pinned = gc_snap.oldest_pinned_snapshot_age_secs;
-        let pending_free = gc_snap.pending_free_segments;
         let reusable_free = self.store.reusable_free_segments();
         let repl_status = self.replication.as_ref().map(|r| r.status()).transpose()?;
 
-        let mut capacity_bytes = 0u64;
-        let mut committed_bytes = 0u64;
-        let mut devices = Vec::with_capacity(stats.devices.len());
-        for d in stats.devices {
-            capacity_bytes = capacity_bytes.saturating_add(d.capacity);
-            committed_bytes = committed_bytes.saturating_add(d.committed_tail.min(d.capacity));
-            devices.push(DeviceTelemetry {
-                id: d.id,
-                uuid: encode_hex(&d.uuid),
-                path: Some(d.path.to_string_lossy().into_owned()),
-                error: d.probe_error,
-                kind: if d.image { "image" } else { "block" }.into(),
-                state: if d.observed_capacity == 0 {
-                    "unreachable"
-                } else if d.observed_capacity < d.capacity {
-                    "shrunk"
-                } else if d.observed_capacity > d.capacity {
-                    "growth_detected"
-                } else {
-                    "ready"
-                }
-                .into(),
-                capacity_bytes: d.capacity,
-                observed_capacity_bytes: d.observed_capacity,
-                committed_bytes: d.committed_tail,
-                pending_bytes: d.append_tail.saturating_sub(d.committed_tail),
-                logical_sector_bytes: d.logical_sector,
-                physical_sector_bytes: d.physical_sector,
-            });
-        }
-        let reusable_bytes = reusable_free.saturating_mul(volume::SEGMENT_BYTES);
-        let unallocated_bytes = capacity_bytes.saturating_sub(committed_bytes);
-
+        let (devices, capacity_bytes, committed_bytes) = collect_device_telemetry(stats.devices);
         let is_fenced = self.store.is_fenced()
             || stats.fenced
             || repl_status.as_ref().is_some_and(|r| r.fenced);
@@ -167,28 +157,7 @@ impl AgentAdminService {
         } else {
             self.current_node_state()
         };
-
-        let (role, group_id, last_term, last_order, committed_order, applied_order) =
-            if let Some(ref r) = repl_status {
-                (
-                    r.role,
-                    Some(r.group),
-                    r.term,
-                    r.committed_order.max(r.applied_order),
-                    r.committed_order,
-                    r.applied_order,
-                )
-            } else {
-                let runtime = self.pool.runtime();
-                (
-                    ReplicaRole::Standalone,
-                    None,
-                    AuthorityTerm(runtime.last_term()),
-                    runtime.last_order(),
-                    runtime.last_order(),
-                    runtime.last_order(),
-                )
-            };
+        let repl_view = self.resolve_replication_view(repl_status.as_ref());
 
         let status = AgentStatus {
             replica_id: self.replica_id,
@@ -196,45 +165,23 @@ impl AgentAdminService {
             node_id: self.node_id.clone(),
             rack: self.rack.clone(),
             node_state,
-            role,
-            group_id,
-            last_term,
-            last_order,
-            committed_order,
-            applied_order,
+            role: repl_view.role,
+            group_id: repl_view.group_id,
+            last_term: repl_view.last_term,
+            last_order: repl_view.last_order,
+            committed_order: repl_view.committed_order,
+            applied_order: repl_view.applied_order,
             generation: stats.generation,
             uptime_secs: self.started.elapsed().as_secs(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            disk: DiskGcStats {
+            disk: build_disk_gc_stats(
                 capacity_bytes,
                 committed_bytes,
-                reusable_bytes,
-                unallocated_bytes,
-                append_only: stats.append_only,
-                oldest_pinned_snapshot_age_secs: oldest_pinned,
-                pending_free_segments: pending_free,
-                gc_runs_total: gc_snap.runs_total,
-                gc_reclaimed_bytes_total: gc_snap.reclaimed_bytes_total,
-                gc_adaptive_threshold_percent: gc_snap
-                    .adaptive_threshold_tier
-                    .live_ratio_threshold_pct(),
-            },
-            memory: ElasticMemoryStats {
-                budget_bytes: mem.budget.budget_bytes,
-                used_bytes: mem.budget.used_bytes,
-                peak_bytes: mem.budget.peak_bytes,
-                cache_bytes: mem.budget.cache_bytes,
-                rss_bytes: process_rss_bytes(),
-                s3_fifo_small_entries: mem.cache.small_entries,
-                s3_fifo_main_entries: mem.cache.main_entries,
-                s3_fifo_ghost_entries: mem.cache.ghost_entries,
-                s3_fifo_hits_total: mem.cache.hits_total,
-                s3_fifo_misses_total: mem.cache.misses_total,
-                s3_fifo_promotions_total: mem.cache.promotions_total,
-                elastic_reclaims_total: mem.budget.elastic_reclaims_total,
-                elastic_reclaimed_bytes_total: mem.budget.elastic_reclaimed_bytes_total,
-                memory_denials_total: mem.budget.memory_denials_total,
-            },
+                reusable_free,
+                stats.append_only,
+                &gc_snap,
+            ),
+            memory: build_elastic_memory_stats(&mem),
             replication: repl_status,
             activity: StoreActivity {
                 transactions: activity.transactions,
@@ -261,6 +208,94 @@ impl AgentAdminService {
             io,
             devices,
         })
+    }
+}
+
+struct ReplicationView {
+    role: ReplicaRole,
+    group_id: Option<contracts::replication::ReplicaGroupId>,
+    last_term: AuthorityTerm,
+    last_order: u64,
+    committed_order: u64,
+    applied_order: u64,
+}
+
+fn device_state_label(observed_capacity: u64, capacity: u64) -> &'static str {
+    if observed_capacity == 0 {
+        "unreachable"
+    } else if observed_capacity < capacity {
+        "shrunk"
+    } else if observed_capacity > capacity {
+        "growth_detected"
+    } else {
+        "ready"
+    }
+}
+
+fn collect_device_telemetry(
+    raw_devices: Vec<volume::device::DeviceStats>,
+) -> (Vec<DeviceTelemetry>, u64, u64) {
+    let mut capacity_bytes = 0u64;
+    let mut committed_bytes = 0u64;
+    let mut devices = Vec::with_capacity(raw_devices.len());
+    for d in raw_devices {
+        capacity_bytes = capacity_bytes.saturating_add(d.capacity);
+        committed_bytes = committed_bytes.saturating_add(d.committed_tail.min(d.capacity));
+        devices.push(DeviceTelemetry {
+            id: d.id,
+            uuid: encode_hex(&d.uuid),
+            path: Some(d.path.to_string_lossy().into_owned()),
+            error: d.probe_error,
+            kind: if d.image { "image" } else { "block" }.into(),
+            state: device_state_label(d.observed_capacity, d.capacity).into(),
+            capacity_bytes: d.capacity,
+            observed_capacity_bytes: d.observed_capacity,
+            committed_bytes: d.committed_tail,
+            pending_bytes: d.append_tail.saturating_sub(d.committed_tail),
+            logical_sector_bytes: d.logical_sector,
+            physical_sector_bytes: d.physical_sector,
+        });
+    }
+    (devices, capacity_bytes, committed_bytes)
+}
+
+fn build_disk_gc_stats(
+    capacity_bytes: u64,
+    committed_bytes: u64,
+    reusable_free: u64,
+    append_only: bool,
+    gc_snap: &pool::gc::OnlineGcSnapshot,
+) -> DiskGcStats {
+    DiskGcStats {
+        capacity_bytes,
+        committed_bytes,
+        reusable_bytes: reusable_free.saturating_mul(volume::SEGMENT_BYTES),
+        unallocated_bytes: capacity_bytes.saturating_sub(committed_bytes),
+        append_only,
+        oldest_pinned_snapshot_age_secs: gc_snap.oldest_pinned_snapshot_age_secs,
+        pending_free_segments: gc_snap.pending_free_segments,
+        gc_runs_total: gc_snap.runs_total,
+        gc_reclaimed_bytes_total: gc_snap.reclaimed_bytes_total,
+        gc_adaptive_threshold_percent: gc_snap.adaptive_threshold_tier.live_ratio_threshold_pct(),
+    }
+}
+
+fn build_elastic_memory_stats(mem: &volume::MemoryTelemetry) -> ElasticMemoryStats {
+    ElasticMemoryStats {
+        budget_bytes: mem.budget.budget_bytes,
+        used_bytes: mem.budget.used_bytes,
+        peak_bytes: mem.budget.peak_bytes,
+        cache_bytes: mem.budget.cache_bytes,
+        rss_bytes: process_rss_bytes(),
+        s3_fifo_small_entries: mem.cache.small_entries,
+        s3_fifo_main_entries: mem.cache.main_entries,
+        s3_fifo_ghost_entries: mem.cache.ghost_entries,
+        s3_fifo_hits_total: mem.cache.hits_total,
+        s3_fifo_misses_total: mem.cache.misses_total,
+        s3_fifo_promotions_total: mem.cache.promotions_total,
+        elastic_reclaims_total: mem.budget.elastic_reclaims_total,
+        elastic_reclaimed_bytes_total: mem.budget.elastic_reclaimed_bytes_total,
+        memory_denials_total: mem.budget.memory_denials_total,
     }
 }
 

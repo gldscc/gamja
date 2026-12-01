@@ -13,6 +13,140 @@ use contracts::{
 use model::{DatasetId, Error, MutexExt, Result};
 use std::sync::atomic::Ordering;
 
+impl Catalog {
+    fn ensure_active_capacity_and_unique(&self, r: &Create) -> Result<()> {
+        let cap = if r.kind == Kind::Share {
+            MAX_ACTIVE - 2
+        } else {
+            MAX_ACTIVE
+        };
+        let active = self.active.load();
+        if active.count(r.kind) >= cap {
+            return Err(Error::ResourceExhausted(
+                "active container limit reached".into(),
+            ));
+        }
+        if active.get(r.kind, &r.name).is_some() {
+            return Err(Error::Conflict("container already exists".into()));
+        }
+        Ok(())
+    }
+
+    fn close_root_nfs_gate(&self, kind: Kind) -> Result<Option<super::state::ClosedGate>> {
+        if kind == Kind::Share {
+            self.root_nfs_dataset
+                .map(|d| self.gates[d as usize % 64].close())
+                .transpose()
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn load_or_init_control(&self) -> Result<ControlRecord> {
+        match self.records.load("control")? {
+            Some(raw) => decode(&raw),
+            None => Ok(ControlRecord {
+                root_dataset: self.root_nfs_dataset,
+                next: 1 << 63,
+                slot: 1,
+                epoch: 0,
+            }),
+        }
+    }
+
+    fn resume_pending_create(
+        &self,
+        k: &str,
+        r: &Create,
+        mut pending: ContainerRecord,
+    ) -> Result<Container> {
+        if pending.container.read_only != r.read_only
+            || pending.uid != r.uid.unwrap_or(0)
+            || pending.gid != r.gid.unwrap_or(0)
+            || pending.mode != r.mode.unwrap_or(0o755)
+        {
+            return Err(Error::Conflict(
+                "pending creation has different settings".into(),
+            ));
+        }
+        let _root_gate = self.close_root_nfs_gate(r.kind)?;
+        self.active.load().validate_insert(&pending.container)?;
+        self.initialize(&pending)?;
+        pending.phase = "active".into();
+        self.records.save(k, &encode(&pending)?)?;
+        let mut control: ControlRecord =
+            decode(&self.records.load("control")?.ok_or(Error::NotFound)?)?;
+        control.epoch = control
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
+        self.records.save("control", &encode(&control)?)?;
+        let route = self.cached_route(&pending.container)?;
+        self.update_active(|active| active.insert(pending.container.clone(), route))?;
+        self.epoch.store(control.epoch, Ordering::Release);
+        Ok(pending.container)
+    }
+
+    fn ensure_no_root_nfs_conflict(&self, kind: Kind, name: &str) -> Result<()> {
+        if kind != Kind::Share {
+            return Ok(());
+        }
+        if let Some(d) = self.root_nfs_dataset {
+            let f = self.cached_files(d).ok_or(Error::NotFound)?;
+            match f.lookup(f.root(), name) {
+                Err(FilesError::NotFound) => {}
+                Ok(_) => {
+                    return Err(Error::Conflict(
+                        "share name conflicts with a root NFS export entry".into(),
+                    ));
+                }
+                Err(e) => return Err(map_port(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn allocate_dataset_id(&self, control: &mut ControlRecord) -> Result<u64> {
+        loop {
+            let d = control.next;
+            control.next = d
+                .checked_add(1)
+                .filter(|n| *n < u64::MAX)
+                .ok_or_else(|| Error::ResourceExhausted("dataset identifiers exhausted".into()))?;
+            if self.active.load().datasets.contains_key(&d) {
+                continue;
+            }
+            if !self
+                .objects
+                .list_objects(DatasetId(d), "", None, 1)?
+                .objects
+                .is_empty()
+            {
+                continue;
+            }
+            match self.pool.filesystem(DatasetId(d), false) {
+                Ok(_) => continue,
+                Err(Error::NotFound) => return Ok(d),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn allocate_export_slot(kind: Kind, control: &mut ControlRecord) -> Result<u32> {
+        if kind != Kind::Share {
+            return Ok(0);
+        }
+        let s = control.slot;
+        if s > 0xff_ffff {
+            return Err(Error::ResourceExhausted(
+                "export identifiers exhausted".into(),
+            ));
+        }
+        control.slot += 1;
+        Ok(s)
+    }
+}
+
 impl Directory for Catalog {
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
         Ok(self.active.load().list(kind))
@@ -43,126 +177,27 @@ impl Directory for Catalog {
             return Err(Error::InvalidArgument("container kind is not enabled"));
         }
         let _mutation = self.mutation.lock_or_recover();
-        let cap = if r.kind == Kind::Share {
-            MAX_ACTIVE - 2
-        } else {
-            MAX_ACTIVE
-        };
-        {
-            let active = self.active.load();
-            if active.count(r.kind) >= cap {
-                return Err(Error::ResourceExhausted(
-                    "active container limit reached".into(),
-                ));
-            }
-            if active.get(r.kind, &r.name).is_some() {
-                return Err(Error::Conflict("container already exists".into()));
-            }
-        }
+        self.ensure_active_capacity_and_unique(&r)?;
+
         let k = container_key(r.kind, &r.name);
         if let Some(bytes) = self.records.load(&k)? {
-            let mut pending: ContainerRecord = decode(&bytes)?;
+            let pending: ContainerRecord = decode(&bytes)?;
             if pending.phase == "creating" {
-                if pending.container.read_only != r.read_only
-                    || pending.uid != r.uid.unwrap_or(0)
-                    || pending.gid != r.gid.unwrap_or(0)
-                    || pending.mode != r.mode.unwrap_or(0o755)
-                {
-                    return Err(Error::Conflict(
-                        "pending creation has different settings".into(),
-                    ));
-                }
-                let _root_gate = if r.kind == Kind::Share {
-                    self.root_nfs_dataset
-                        .map(|d| self.gates[d as usize % 64].close())
-                        .transpose()?
-                } else {
-                    None
-                };
-                self.active.load().validate_insert(&pending.container)?;
-                self.initialize(&pending)?;
-                pending.phase = "active".into();
-                self.records.save(&k, &encode(&pending)?)?;
-                let mut control: ControlRecord =
-                    decode(&self.records.load("control")?.ok_or(Error::NotFound)?)?;
-                control.epoch = control.epoch.checked_add(1).ok_or_else(|| {
-                    Error::ResourceExhausted("catalog revisions exhausted".into())
-                })?;
-                self.records.save("control", &encode(&control)?)?;
-                let route = self.cached_route(&pending.container)?;
-                self.update_active(|active| active.insert(pending.container.clone(), route))?;
-                self.epoch.store(control.epoch, Ordering::Release);
-                return Ok(pending.container);
+                return self.resume_pending_create(&k, &r, pending);
             }
         }
 
-        let _root_gate = if r.kind == Kind::Share {
-            self.root_nfs_dataset
-                .map(|d| self.gates[d as usize % 64].close())
-                .transpose()?
-        } else {
-            None
-        };
-        if r.kind == Kind::Share
-            && let Some(d) = self.root_nfs_dataset
-        {
-            let f = self.cached_files(d).ok_or(Error::NotFound)?;
-            match f.lookup(f.root(), &r.name) {
-                Err(FilesError::NotFound) => {}
-                Ok(_) => {
-                    return Err(Error::Conflict(
-                        "share name conflicts with a root NFS export entry".into(),
-                    ));
-                }
-                Err(e) => return Err(map_port(e)),
-            }
-        }
-        let mut control: ControlRecord = match self.records.load("control")? {
-            Some(raw) => decode(&raw)?,
-            None => ControlRecord {
-                root_dataset: self.root_nfs_dataset,
-                next: 1 << 63,
-                slot: 1,
-                epoch: 0,
-            },
-        };
-        let dataset = loop {
-            let d = control.next;
-            control.next = d
-                .checked_add(1)
-                .filter(|n| *n < u64::MAX)
-                .ok_or_else(|| Error::ResourceExhausted("dataset identifiers exhausted".into()))?;
-            if self.active.load().datasets.contains_key(&d) {
-                continue;
-            }
-            if !self
-                .objects
-                .list_objects(DatasetId(d), "", None, 1)?
-                .objects
-                .is_empty()
-            {
-                continue;
-            }
-            match self.pool.filesystem(DatasetId(d), false) {
-                Ok(_) => continue,
-                Err(Error::NotFound) => {}
-                Err(e) => return Err(e),
-            }
-            break d;
-        };
-        let slot = if r.kind == Kind::Share {
-            let s = control.slot;
-            if s > 0xff_ffff {
-                return Err(Error::ResourceExhausted(
-                    "export identifiers exhausted".into(),
-                ));
-            }
-            control.slot += 1;
-            s
-        } else {
-            0
-        };
+        let _root_gate = self.close_root_nfs_gate(r.kind)?;
+        self.ensure_no_root_nfs_conflict(r.kind, &r.name)?;
+
+        let mut control = self.load_or_init_control()?;
+        let dataset = self.allocate_dataset_id(&mut control)?;
+        let slot = Self::allocate_export_slot(r.kind, &mut control)?;
         control.epoch = control
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
+        let revision = control
             .epoch
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
@@ -171,10 +206,7 @@ impl Directory for Catalog {
             name: r.name.clone(),
             id: r.name,
             dataset,
-            revision: control
-                .epoch
-                .checked_add(1)
-                .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?,
+            revision,
             slot,
             read_only: r.read_only,
         };
@@ -265,15 +297,7 @@ impl Directory for Catalog {
         let bytes = self.records.load(&k)?.ok_or(Error::NotFound)?;
         let mut r: ContainerRecord = decode(&bytes)?;
         r.phase = "deleted".into();
-        let mut control: ControlRecord = match self.records.load("control")? {
-            Some(raw) => decode(&raw)?,
-            None => ControlRecord {
-                root_dataset: self.root_nfs_dataset,
-                next: 1 << 63,
-                slot: 1,
-                epoch: 0,
-            },
-        };
+        let mut control = self.load_or_init_control()?;
         control.epoch = control
             .epoch
             .checked_add(1)
