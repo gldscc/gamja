@@ -92,6 +92,8 @@ impl S3GatewayNode {
         let objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
             node::Owner::new(outbox_objects),
         )));
+        let objects: Arc<dyn ObjectService> =
+            Arc::new(crate::branch::BranchingObjectService::new(objects));
 
         let authority = if config.use_identity_authority && config.static_credentials.is_empty() {
             let identity_state = Arc::new(pool.pooled_state("identity")?);
@@ -160,39 +162,14 @@ impl S3GatewayNode {
         s3_cfg.request_timeout = Duration::from_secs(config.request_timeout_seconds);
         s3_cfg.multipart_ttl = Duration::from_secs(config.multipart_ttl_seconds);
 
-        let proxy_objects = Arc::clone(&objects);
-        let static_creds_clone = s3_cfg.credentials.clone();
-        let buckets_clone = s3_cfg.buckets.clone();
         let gateway = s3::Gateway::new(objects, s3_cfg)?;
-        let inner_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
-        let inner_s3_addr = inner_listener.local_addr()?;
         let listener = TcpListener::bind(config.bind).await?;
         let s3_addr = listener.local_addr()?;
 
         let (stop, mut stopping) = watch::channel(false);
-        let proxy_stopping = stopping.clone();
         let (exited_tx, exited) = oneshot::channel();
         let gw_clone = gateway.clone();
-        let inner_task = tokio::spawn(async move {
-            gw_clone
-                .serve(inner_listener, async move {
-                    if !*stopping.borrow() {
-                        let _ = stopping.changed().await;
-                    }
-                })
-                .await
-        });
-        let proxy_state = Arc::new(crate::branch::BranchProxyState {
-            objects: proxy_objects,
-            catalog,
-            buckets: buckets_clone,
-            static_credentials: static_creds_clone,
-            authority: authority.clone(),
-            quarantine: Arc::clone(&quarantine),
-            writers,
-            shield: Arc::clone(&shield),
-            inner_s3_addr,
-        });
+        let middleware: Arc<dyn s3::HttpMiddleware> = Arc::new(crate::branch::BranchMiddleware);
         let mut sync_stopping = stop.subscribe();
         let sync_pool = pool.clone();
         let sync_quarantine = Arc::clone(&quarantine);
@@ -217,9 +194,17 @@ impl S3GatewayNode {
             }
         });
         let task = tokio::spawn(async move {
-            let res =
-                crate::branch::serve_branch_proxy(listener, proxy_state, proxy_stopping).await;
-            let _ = inner_task.await;
+            let res = gw_clone
+                .serve_with_middleware(
+                    listener,
+                    async move {
+                        if !*stopping.borrow() {
+                            let _ = stopping.changed().await;
+                        }
+                    },
+                    Some(middleware),
+                )
+                .await;
             let _ = exited_tx.send(());
             res
         });

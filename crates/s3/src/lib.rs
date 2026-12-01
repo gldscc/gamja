@@ -9,4 +9,8 @@ pub mod server;
 
 pub use authentication::policy::Policy;
 pub use authentication::provider::{CredentialProvider, RequestCredential, SigningCredential};
-pub use server::{Config, Credential, Gateway, MemoryReserve, PersistentState};
+pub use server::{
+    Config, Credential, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision,
+    MiddlewareError, PersistentState, RequestMeta, RequestScope, current_request_scope,
+    with_request_scope_async, with_request_scope_sync,
+};

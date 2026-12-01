@@ -1,9 +1,15 @@
 mod deadline;
 mod lifecycle;
 mod md5_batch;
+mod middleware;
 mod request;
 mod router;
 pub(crate) mod spool;
+
+pub use middleware::{
+    HttpMiddleware, MiddlewareDecision, MiddlewareError, RequestMeta, RequestScope,
+    current_request_scope, with_request_scope_async, with_request_scope_sync,
+};
 
 use std::{collections::BTreeMap, future::Future, path::PathBuf, sync::Arc, time::Duration};
 
@@ -33,6 +39,7 @@ pub(crate) fn storage_task<T: Send + 'static>(
 ) -> tokio::task::JoinHandle<T> {
     let request = hold_request();
     let trace = request.as_ref().and_then(|io| io.trace.clone());
+    let scope = middleware::capture_request_scope();
     let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
     tokio::task::spawn_blocking(move || {
         drop(queue);
@@ -41,7 +48,9 @@ pub(crate) fn storage_task<T: Send + 'static>(
             trace.mark(Stage::WorkerStart);
         }
         let storage = trace.as_ref().map(|trace| trace.span(Stage::Storage));
-        let result = with_trace(trace.clone(), || model::io::with_class(Class::S3, work));
+        let result = middleware::with_request_scope_sync(scope, || {
+            with_trace(trace.clone(), || model::io::with_class(Class::S3, work))
+        });
         drop(storage);
         if let Some(trace) = &trace {
             trace.mark(Stage::WorkerDone);
@@ -323,6 +332,15 @@ impl Gateway {
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<()> {
+        self.serve_with_middleware(listener, shutdown, None).await
+    }
+
+    pub async fn serve_with_middleware(
+        &self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send,
+        middleware: Option<Arc<dyn HttpMiddleware>>,
+    ) -> Result<()> {
         if self.state.internal {
             return Err(Error::InvalidArgument(
                 "internal upload engine has no HTTP listener",
@@ -419,6 +437,7 @@ impl Gateway {
                     let mut stopping = stopping.subscribe();
                     let credits = self.state.config.node_credits.clone();
                     let ingress = ingress.clone();
+                    let middleware = middleware.clone();
                     let window = self.state.config.stream_buffer_bytes * self.state.config.stream_buffer_count;
                     tasks.spawn(async move {
                         let _connection = connection;
@@ -441,7 +460,25 @@ impl Gateway {
                             let request_deadlines=request_deadlines.clone();
                             let credits = credits.clone();
                             let ingress = ingress.clone();
+                            let middleware = middleware.clone();
                             async move {
+                                let decision = if let Some(mw) = &middleware {
+                                    match mw.on_request(&RequestMeta::new(&request)) {
+                                        Ok(decision) => decision,
+                                        Err(err) => {
+                                            return Ok::<_, s3s::HttpError>(
+                                                deadline::ResponseBody::wrap(
+                                                    err.into_http_response(),
+                                                    token,
+                                                    None,
+                                                    None,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    MiddlewareDecision::passthrough()
+                                };
                                 let single_put = request.method() == http::Method::PUT && request.uri().query().is_none();
                                 let queued = (single_put && crate::object::put_trace()).then(tokio::time::Instant::now);
                                 let permit=match tokio::time::timeout_at(token.at,requests.acquire_owned()).await {
@@ -468,14 +505,16 @@ impl Gateway {
                                     (admitted, admitted - queued)
                                 });
                                 let call = service.call(request.map(Body::from));
-                                let work = async {
+                                let scope = decision.scope;
+                                let response_headers = decision.response_headers;
+                                let work = middleware::with_request_scope_async(scope, async {
                                     if single_put {
                                         crate::authentication::provider::PUT_SIGNING
                                             .scope(std::cell::RefCell::new(None), call).await
                                     } else {
                                         call.await
                                     }
-                                };
+                                });
                                 let response=match tokio::time::timeout_at(token.at, async {
                                     if let Some(io) = request_io { request::IO.scope(io, work).await } else { work.await }
                                 }).await {
@@ -486,6 +525,18 @@ impl Gateway {
                                     let timing = timing.map(|(admitted, queued)| deadline::SlotTiming {
                                         admitted, queued, handler: admitted.elapsed(), status: response.status().as_u16(),
                                     });
+                                    if !response_headers.is_empty()
+                                        && (response.status().is_success() || response.status().is_redirection())
+                                    {
+                                        for (name, value) in response_headers {
+                                            if let (Ok(hn), Ok(hv)) = (
+                                                http::header::HeaderName::from_bytes(name.as_bytes()),
+                                                http::HeaderValue::from_str(&value),
+                                            ) {
+                                                response.headers_mut().insert(hn, hv);
+                                            }
+                                        }
+                                    }
                                     if request_deadlines.is_retiring(){response.headers_mut().insert(http::header::CONNECTION,http::HeaderValue::from_static("close"));}
                                     deadline::ResponseBody::wrap(response,token,Some(permit),timing)
                                 })
