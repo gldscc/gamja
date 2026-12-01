@@ -21,13 +21,17 @@ fn limit() -> usize {
     20
 }
 impl Authority {
-    pub(super) async fn file_response(
+    pub(super) async fn file_response<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         cookie: &str,
         csrf: &str,
         path: &str,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         if self.config.console.is_none() {
             return Err(Error::NotFound);
         }
@@ -73,7 +77,7 @@ impl Authority {
         if path.ends_with("/upload") {
             return self.file_upload(request, cookie, csrf).await;
         }
-        let mut q = body_json::<Query>(request).await?;
+        let mut q: Query = body_json(request).await?;
         if Space::from_path(path) == Space::Objects && path.ends_with("/mkdir") {
             q.path = format!("{}/", q.path.trim_end_matches('/'));
         }

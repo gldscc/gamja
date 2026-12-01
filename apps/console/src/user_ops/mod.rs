@@ -19,7 +19,7 @@ use crate::{
     branch_ops::BranchCatalogService,
     ops_proxy::OpsProxyService,
     projection_ops::ProjectionCatalogService,
-    shared::{error_mapper::ConsoleErrorMapper, proxy_transport::ProxyTransport},
+    shared::error_mapper::ConsoleErrorMapper,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
 };
 use auth::Authority;
@@ -30,7 +30,11 @@ use http_body_util::Full;
 use model::{Error, Result};
 use serde::Serialize;
 use serde_json::Value;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+    time::Duration,
+};
 
 const MAX_AUTHORITY_REPLY_BYTES: usize = 512 * 1024;
 const AUTHORITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,7 +51,6 @@ pub struct UserEndpointsResponse {
 
 pub struct UserOpsService {
     pub(crate) authority: Arc<Authority>,
-    pub(crate) authority_addr: SocketAddr,
     pub(crate) ops: Arc<OpsProxyService>,
     pub(crate) bucket_storage: Arc<RemoteBucketStorage>,
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
@@ -61,7 +64,6 @@ pub struct UserOpsService {
 
 pub struct UserOpsParams {
     pub authority: Arc<Authority>,
-    pub authority_addr: SocketAddr,
     pub ops: Arc<OpsProxyService>,
     pub bucket_storage: Arc<RemoteBucketStorage>,
     pub file_share_storage: Arc<RemoteFileShareStorage>,
@@ -73,7 +75,6 @@ impl UserOpsService {
     pub fn new(params: UserOpsParams) -> Result<Self> {
         let UserOpsParams {
             authority,
-            authority_addr,
             ops,
             bucket_storage,
             file_share_storage,
@@ -92,7 +93,6 @@ impl UserOpsService {
         let autorag_state = pool.pooled_state("autorag").ok();
         Ok(Self {
             authority,
-            authority_addr,
             ops,
             bucket_storage,
             file_share_storage,
@@ -143,16 +143,25 @@ impl UserOpsService {
             .map_err(|e| Error::Backend(Box::new(e)))?;
         req.headers_mut()
             .insert(http::header::HOST, HeaderValue::from_static("127.0.0.1"));
+        if self.public_origin.starts_with("https://") {
+            req.headers_mut()
+                .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        }
 
-        let (status, _, bytes) = ProxyTransport::send_buffered_tcp(
-            self.authority_addr,
-            None,
+        let resp = tokio::time::timeout(
             AUTHORITY_REQUEST_TIMEOUT,
-            req,
-            MAX_AUTHORITY_REPLY_BYTES,
+            self.authority
+                .handle_buffered_http_request(req, IpAddr::V4(Ipv4Addr::LOCALHOST)),
         )
         .await
-        .map_err(|e| e.into_core_error())?;
+        .map_err(|_| Error::ResourceExhausted("authority request timed out".into()))?;
+        let status = resp.status();
+        let bytes =
+            streaming::http::collect_limited_body(resp.into_body(), MAX_AUTHORITY_REPLY_BYTES)
+                .await
+                .map_err(|_| {
+                    Error::ResourceExhausted("authority reply exceeds size limit".into())
+                })?;
 
         ConsoleErrorMapper::map_authority_status(status)?;
         if bytes.is_empty() {
@@ -175,7 +184,7 @@ mod tests {
         user_volumes_hooks::{StoredVolumeRecord, VolumeSnapshot},
     };
     use http::StatusCode;
-    use std::net::Ipv4Addr;
+    use std::net::SocketAddr;
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
     async fn test_user_ops(state: Option<Arc<dyn StateStore>>) -> UserOpsService {
@@ -191,7 +200,6 @@ mod tests {
         let p2 = pool.clone();
         UserOpsService::new(UserOpsParams {
             authority,
-            authority_addr: lo,
             ops: Arc::new(
                 OpsProxyService::new(
                     Arc::new(ClusterProvider::new(pool.clone(), None, false)),

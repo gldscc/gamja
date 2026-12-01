@@ -1,10 +1,10 @@
 use super::console;
 use bytes::Bytes;
-use http_body_util::Full;
-use hyper::{Request, Response, body::Incoming};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, Response};
 use model::{Error, Result};
 
-pub(super) fn request_cookie(request: &Request<Incoming>, name: &str) -> Option<String> {
+pub(super) fn request_cookie<B>(request: &Request<B>, name: &str) -> Option<String> {
     let value = request.headers().get("cookie")?.to_str().ok()?;
     if value.len() > 2048 {
         return None;
@@ -22,14 +22,20 @@ pub(super) fn request_cookie(request: &Request<Incoming>, name: &str) -> Option<
     }
     found
 }
-pub(super) async fn body(request: Request<Incoming>) -> Result<Bytes> {
+pub(super) async fn body<B>(request: Request<B>) -> Result<Bytes>
+where
+    B: BodyExt<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     streaming::http::collect_limited_body(request.into_body(), 64 * 1024)
         .await
         .map_err(|_| Error::InvalidArgument("body exceeds64KiB or incomplete"))
 }
-pub(super) async fn body_json<T: serde::de::DeserializeOwned>(
-    request: Request<Incoming>,
-) -> Result<T> {
+pub(super) async fn body_json<T: serde::de::DeserializeOwned, B>(request: Request<B>) -> Result<T>
+where
+    B: BodyExt<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     serde_json::from_slice(&body(request).await?)
         .map_err(|_| Error::InvalidArgument("invalid JSON body"))
 }

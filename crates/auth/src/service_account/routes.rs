@@ -1,22 +1,26 @@
 use super::{CreateServiceAccountRequest, UpdateServiceAccountRequest};
 use crate::Authority;
 use bytes::Bytes;
-use http_body_util::Full;
-use hyper::{Request, Response, StatusCode, body::Incoming};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, Response, StatusCode};
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
 impl Authority {
-    pub(crate) async fn handle_service_account_route(
+    pub(crate) async fn handle_service_account_route<B>(
         &self,
         method: &http::Method,
         path: &str,
         cookie: &str,
         csrf: &str,
-        request: Request<Incoming>,
-    ) -> Result<Response<Full<Bytes>>> {
+        request: Request<B>,
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         if path == "/auth/service-accounts" {
             return match *method {
                 http::Method::POST => {
@@ -70,7 +74,11 @@ impl Authority {
     }
 }
 
-async fn read_json_body<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
+async fn read_json_body<T: DeserializeOwned, B>(request: Request<B>) -> Result<T>
+where
+    B: BodyExt<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let body = streaming::http::collect_limited_body(request.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| Error::InvalidArgument("body exceeds64KiB or incomplete"))?;

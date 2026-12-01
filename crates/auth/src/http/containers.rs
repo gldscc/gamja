@@ -15,12 +15,16 @@ struct Command {
     mode: Option<u32>,
 }
 impl Authority {
-    pub(super) async fn containers_response(
+    pub(super) async fn containers_response<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         cookie: &str,
         csrf: &str,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         if self.config.console.is_none() {
             return Err(Error::NotFound);
         }

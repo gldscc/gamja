@@ -170,9 +170,9 @@ impl Authority {
 }
 
 impl Authority {
-    pub(super) async fn dav_credentials_response(
+    pub(super) async fn dav_credentials_response<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         cookie: &str,
         csrf: &str,
     ) -> Result<Response<Full<Bytes>>> {

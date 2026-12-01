@@ -1,4 +1,12 @@
-use crate::Config;
+use crate::{Authority, Config};
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+};
+
 #[test]
 fn proxy_networks_are_explicit_and_still_require_forwarded_https() {
     let mut config = Config::new("https://storage.example.com").unwrap();
@@ -22,4 +30,56 @@ fn proxy_networks_are_explicit_and_still_require_forwarded_https() {
     assert!(config.accepts_transport(local, Some("https")));
     config.trusted_proxy_cidrs = vec!["10.244.4.0/24".parse().unwrap(); 17];
     assert!(config.validate().is_err());
+}
+
+#[tokio::test]
+async fn in_process_buffered_http_request_preserves_transport_origin_and_status() {
+    let mut cfg = Config::new("http://127.0.0.1:8080").unwrap();
+    cfg.allow_insecure_loopback = true;
+    let authority = Authority::new(Arc::new(crate::test_support::MemState::default()), cfg)
+        .await
+        .unwrap();
+
+    // Untrusted non-loopback peer is rejected with 403.
+    let untrusted = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/status")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = authority
+        .handle_buffered_http_request(untrusted, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Loopback GET /auth/status succeeds in-process with security headers intact.
+    let ok_req = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/status")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = authority
+        .handle_buffered_http_request(ok_req, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(http::header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["rbac_configured"], serde_json::json!(false));
+
+    // POST to /auth/logout without matching Origin header is rejected with 401.
+    let bad_origin = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/logout")
+        .header("origin", "http://evil.example")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = authority
+        .handle_buffered_http_request(bad_origin, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }

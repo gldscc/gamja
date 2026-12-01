@@ -2,12 +2,16 @@ use super::*;
 use crate::user::uploads::{Body, Command};
 use futures_util::StreamExt;
 impl Authority {
-    pub(in crate::http) async fn upload_response(
+    pub(in crate::http) async fn upload_response<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         cookie: &str,
         csrf: &str,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes> + Send + Sync + 'static,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         let _request = self.enter()?;
         let port = self.config.uploads.clone().ok_or(Error::NotFound)?;
         let part = request.uri().path().ends_with("/part");
@@ -31,7 +35,7 @@ impl Authority {
             }
         } else {
             let (parts, body) = request.into_parts();
-            let q = body_json::<Command>(Request::from_parts(parts, body)).await?;
+            let q: Command = body_json(Request::from_parts(parts, body)).await?;
             return self.upload_command(q, cookie, csrf).await;
         };
         let owner = self.upload_access(&q, cookie, csrf).await?;

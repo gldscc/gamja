@@ -16,13 +16,17 @@ fn page_limit() -> usize {
     64
 }
 impl Authority {
-    pub(super) async fn user_catalog(
+    pub(super) async fn user_catalog<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         cookie: &str,
         csrf: &str,
         query: &str,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         if self.config.console.is_none() {
             return Err(Error::NotFound);
         }
@@ -33,7 +37,7 @@ impl Authority {
             .await?;
         self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
         let q = if post {
-            body_json::<Query>(request).await?
+            body_json::<Query, _>(request).await?
         } else {
             let fields = form(query.as_bytes())?;
             let prefix = fields.get("prefix").cloned().unwrap_or_default();
