@@ -10,7 +10,7 @@ use model::{
     Error, Result,
     encoding::{uri_encode, uri_encode_bytes},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 /// Maximum AWS SigV4 presigned URL lifetime (`X-Amz-Expires`), 7 days in seconds.
 pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
@@ -26,7 +26,7 @@ const RESERVED_PRESIGN_PARAMS: &[&str] = &[
 ];
 
 /// Inputs for signing a standard AWS SigV4 query-string presigned URL.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct SigV4PresignRequest<'a> {
     /// Access key, secret key, region, and service scope.
     pub credentials: SigV4Credentials<'a>,
@@ -49,6 +49,25 @@ pub struct SigV4PresignRequest<'a> {
     pub amz_date: &'a str,
     /// URL validity duration in seconds (`1..=604_800`).
     pub expires_secs: u64,
+}
+
+impl fmt::Debug for SigV4PresignRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigV4PresignRequest")
+            .field("credentials", &self.credentials)
+            .field(
+                "session_token",
+                &self.session_token.map(|_| contracts::secret::REDACTED),
+            )
+            .field("method", &self.method)
+            .field("endpoint", &self.endpoint)
+            .field("path", &self.path)
+            .field("extra_query", &self.extra_query)
+            .field("extra_headers", &self.extra_headers)
+            .field("amz_date", &self.amz_date)
+            .field("expires_secs", &self.expires_secs)
+            .finish()
+    }
 }
 
 /// Format Unix epoch seconds as an AWS SigV4 timestamp (`YYYYMMDDTHHMMSSZ`).

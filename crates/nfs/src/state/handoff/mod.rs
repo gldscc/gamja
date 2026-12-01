@@ -9,15 +9,29 @@ use crate::{
     server::Config,
     wire::*,
 };
+use contracts::secret::{REDACTED, ct_eq};
 use decode::decode;
 use encode::{Writer, serialize};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    fmt,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HandoffToken {
     pub export: [u8; 16],
     pub id: [u8; 16],
     pub digest: [u8; 32],
+}
+
+impl fmt::Debug for HandoffToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandoffToken")
+            .field("export", &self.export)
+            .field("id", &REDACTED)
+            .field("digest", &REDACTED)
+            .finish()
+    }
 }
 impl HandoffToken {
     pub fn encode(&self) -> [u8; 64] {
@@ -138,7 +152,7 @@ impl State {
         let control = Control::decode(&current, self.export)?;
         if control.owner != self.owner_instance
             || control.epoch != self.epoch
-            || control.secret != self.secret
+            || !ct_eq(&control.secret, &self.secret)
         {
             return Err(NfsError(STALE_CLIENTID));
         }
@@ -270,4 +284,22 @@ pub(super) fn wall() -> Result<u64> {
             .as_millis(),
     )
     .map_err(|_| NfsError(RESOURCE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_token_debug_redacts_id_and_digest() {
+        let token = HandoffToken {
+            export: [0x11; 16],
+            id: [0xAA; 16],
+            digest: [0xCC; 32],
+        };
+        let dbg = format!("{token:?}");
+        assert!(dbg.contains(REDACTED));
+        assert!(!dbg.contains("170, 170"));
+        assert!(!dbg.contains("204, 204"));
+    }
 }

@@ -30,6 +30,7 @@ pub mod quarantine;
 pub mod registry;
 pub mod replication;
 pub mod routing;
+pub mod secret;
 pub mod shard;
 pub mod shield;
 pub use shield::types as security_shield;
@@ -53,6 +54,7 @@ pub use branch::{
     MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
 pub use quarantine::QuarantineSet;
+pub use secret::{REDACTED, SecretString, ct_eq};
 pub use security_shield::{
     QUARANTINED_PRINCIPAL_MESSAGE, QuarantinedPrincipal, RANSOMWARE_SUSPECTED_EVENT_TYPE,
     RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply, WORM_LOCK_PREFIX, WormLockRecord,

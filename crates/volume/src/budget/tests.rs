@@ -167,7 +167,7 @@ fn atomic_budget_high_concurrency_stress_and_reclaim_recovery() {
                         }
                         held.push(lease);
                         if held.len() > 8 {
-                            held.remove(0);
+                            drop(held.remove(0));
                         }
                     }
                     if iter % 20 == 0 {

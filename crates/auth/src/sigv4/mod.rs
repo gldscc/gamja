@@ -69,7 +69,7 @@ impl From<SigV4Error> for model::Error {
 }
 
 /// Borrowed HTTP request inputs for SigV4 canonicalization and verification.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct SigV4Request<'a> {
     pub method: &'a str,
     pub path: &'a str,
@@ -78,13 +78,36 @@ pub struct SigV4Request<'a> {
     pub body: &'a [u8],
 }
 
+impl fmt::Debug for SigV4Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigV4Request")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("query", &self.query)
+            .field("header_count", &self.headers.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
 /// Access credentials and signing scope for [`sign_v4`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct SigV4Credentials<'a> {
     pub access_key: &'a str,
     pub secret_key: &'a str,
     pub region: &'a str,
     pub service: &'a str,
+}
+
+impl fmt::Debug for SigV4Credentials<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigV4Credentials")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &contracts::secret::REDACTED)
+            .field("region", &self.region)
+            .field("service", &self.service)
+            .finish()
+    }
 }
 
 /// Service-parameterized AWS SigV4 (`AWS4-HMAC-SHA256`) request verifier.

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SamlConfig {
     pub entity_id: String,
     pub sso_url: String,
@@ -534,4 +535,27 @@ pub(crate) fn parse_saml_iso8601(raw: &str) -> Result<u64> {
     let days = era * 146097 + doe - 719468;
     let total = days * 86400 + hour * 3600 + min * 60 + sec;
     u64::try_from(total).map_err(|_| Error::Unauthorized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saml_config_denies_unknown_fields() {
+        let valid = r#"{
+            "entity_id": "https://idp.example.test",
+            "sso_url": "https://idp.example.test/sso",
+            "idp_certificate_pem": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+        }"#;
+        assert!(serde_json::from_str::<SamlConfig>(valid).is_ok());
+
+        let unknown = r#"{
+            "entity_id": "https://idp.example.test",
+            "sso_url": "https://idp.example.test/sso",
+            "idp_certificate_pem": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+            "unexpected_field": true
+        }"#;
+        assert!(serde_json::from_str::<SamlConfig>(unknown).is_err());
+    }
 }

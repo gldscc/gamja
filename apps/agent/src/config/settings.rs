@@ -3,10 +3,11 @@ use super::{
     helpers::parse_hex16,
 };
 use crate::block::ColdSettings;
+use contracts::secret::REDACTED;
 use model::{Error, Result};
 use placement::{MediaClass, TierRole};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fmt, net::IpAddr, path::PathBuf, time::Duration};
 use transport::{default_true, pki::DEFAULT_RENEW_BEFORE_SECS};
 use zeroize::Zeroizing;
 
@@ -419,7 +420,7 @@ impl MemoryLimits {
 }
 
 /// Cluster-mode enrollment and discovery settings (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     pub controller_seeds: Vec<String>,
@@ -432,6 +433,19 @@ pub struct ClusterConfig {
     pub ip_addrs: Vec<String>,
     #[serde(default = "default_renew_before")]
     pub renew_before_secs: u64,
+}
+
+impl fmt::Debug for ClusterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterConfig")
+            .field("controller_seeds", &self.controller_seeds)
+            .field("join_token", &self.join_token.as_ref().map(|_| REDACTED))
+            .field("pki_dir", &self.pki_dir)
+            .field("dns_names", &self.dns_names)
+            .field("ip_addrs", &self.ip_addrs)
+            .field("renew_before_secs", &self.renew_before_secs)
+            .finish()
+    }
 }
 
 impl ClusterConfig {
@@ -512,4 +526,43 @@ pub struct StaticTlsPem {
     pub ca: Zeroizing<Vec<u8>>,
     pub cert: Zeroizing<Vec<u8>>,
     pub key: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for StaticTlsPem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticTlsPem")
+            .field("ca_len", &self.ca.len())
+            .field("cert_len", &self.cert.len())
+            .field("key", &REDACTED)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_config_and_static_tls_pem_debug_redact_secrets() {
+        let cluster = ClusterConfig {
+            controller_seeds: vec!["https://127.0.0.1:7443".into()],
+            join_token: Some("gjt1.cluster.secret.token".into()),
+            pki_dir: PathBuf::from("/var/lib/gamja/pki"),
+            dns_names: vec!["agent-1".into()],
+            ip_addrs: vec!["127.0.0.1".into()],
+            renew_before_secs: 600,
+        };
+        let cluster_dbg = format!("{cluster:?}");
+        assert!(cluster_dbg.contains(REDACTED));
+        assert!(!cluster_dbg.contains("gjt1.cluster.secret.token"));
+
+        let tls = StaticTlsPem {
+            ca: Zeroizing::new(b"CA-CERT".to_vec()),
+            cert: Zeroizing::new(b"NODE-CERT".to_vec()),
+            key: Zeroizing::new(b"BEGIN PRIVATE KEY SUPER SECRET".to_vec()),
+        };
+        let tls_dbg = format!("{tls:?}");
+        assert!(tls_dbg.contains(REDACTED));
+        assert!(!tls_dbg.contains("SUPER SECRET"));
+    }
 }

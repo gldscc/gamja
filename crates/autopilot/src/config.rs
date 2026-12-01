@@ -1,9 +1,9 @@
 //! Configuration and zeroized credential handling for Gamja Autopilot.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+pub use contracts::secret::SecretString;
+use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 use url::Url;
-use zeroize::{Zeroize, Zeroizing};
 
 /// Default fast triage model for OpenRouter / OpenAI-compatible routing.
 pub const DEFAULT_FAST_MODEL: &str = "google/gemini-2.5-flash";
@@ -110,61 +110,6 @@ pub enum AutopilotExecutionMode {
     Disabled,
     /// Outbound LLM calls are enabled against the configured provider endpoint.
     Enabled,
-}
-
-/// Heap-backed secret string that zeroizes its contents on drop and redacts `Debug`/`Display`.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SecretString(Zeroizing<String>);
-
-impl SecretString {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(Zeroizing::new(value.into()))
-    }
-
-    pub fn expose_secret(&self) -> &str {
-        self.0.as_str()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.trim().is_empty()
-    }
-}
-
-impl Zeroize for SecretString {
-    fn zeroize(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-impl fmt::Debug for SecretString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
-impl fmt::Display for SecretString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
-impl<'de> Deserialize<'de> for SecretString {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Ok(Self::new(raw))
-    }
-}
-
-impl Serialize for SecretString {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str("[REDACTED]")
-    }
 }
 
 const fn default_max_steps() -> usize {
@@ -398,6 +343,14 @@ mod tests {
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
         assert_eq!(format!("{secret}"), "[REDACTED]");
         assert_eq!(serde_json::to_string(&secret).unwrap(), "\"[REDACTED]\"");
+
+        let cfg_with_key = AutopilotConfig {
+            api_key: Some(secret),
+            ..AutopilotConfig::default()
+        };
+        let cfg_dbg = format!("{cfg_with_key:?}");
+        assert!(cfg_dbg.contains("[REDACTED]"));
+        assert!(!cfg_dbg.contains("sk-or-v1-secret-value"));
     }
 
     #[test]

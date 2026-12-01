@@ -2,9 +2,10 @@ use super::{
     MAX_CERT_DNS_SANS, MAX_CERT_IP_SANS, MAX_ECDSA_P256_SIG_LEN, MAX_JOIN_TOKEN_TTL_SECS,
     MAX_JOIN_TOKEN_USES, P256_UNCOMPRESSED_PUBKEY_LEN, PeerRole, hex16_serde, validate_node_id,
 };
+use crate::secret::REDACTED;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::{fmt, net::IpAddr};
 
 fn validate_sans(dns_names: &[String], ip_addrs: &[String]) -> Result<()> {
     if dns_names.len() > MAX_CERT_DNS_SANS || ip_addrs.len() > MAX_CERT_IP_SANS {
@@ -49,7 +50,7 @@ fn validate_pubkey_and_pop(pubkey_sec1: &[u8], pop_signature: &[u8]) -> Result<(
 ///
 /// The private key never leaves the enrolling node; only the 65-byte uncompressed P-256
 /// public key and a proof-of-possession ECDSA signature are transmitted.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollRequest {
     #[serde(with = "hex16_serde")]
@@ -63,6 +64,20 @@ pub struct EnrollRequest {
     pub ip_addrs: Vec<String>,
     pub pubkey_sec1: Vec<u8>,
     pub pop_signature: Vec<u8>,
+}
+
+impl fmt::Debug for EnrollRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollRequest")
+            .field("token_id", &self.token_id)
+            .field("secret", &REDACTED)
+            .field("node_id", &self.node_id)
+            .field("dns_names", &self.dns_names)
+            .field("ip_addrs", &self.ip_addrs)
+            .field("pubkey_sec1", &self.pubkey_sec1)
+            .field("pop_signature", &self.pop_signature)
+            .finish()
+    }
 }
 
 impl EnrollRequest {
@@ -188,11 +203,20 @@ pub struct JoinTokenSummary {
 }
 
 /// Newly issued join token containing the one-time secret string (`gjt1.<id>.<secret>.<pin>`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IssuedJoinToken {
     pub token: String,
     pub summary: JoinTokenSummary,
+}
+
+impl fmt::Debug for IssuedJoinToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedJoinToken")
+            .field("token", &REDACTED)
+            .field("summary", &self.summary)
+            .finish()
+    }
 }
 
 /// Request to revoke an existing join token by ID (`POST /v1/ctrl/tokens/revoke`).
@@ -209,5 +233,46 @@ impl RevokeJoinTokenRequest {
             return Err(Error::InvalidArgument("join token ID must be nonzero"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pki_debug_redacts_enroll_secret_and_issued_join_token() {
+        let req = EnrollRequest {
+            token_id: [0x11; 16],
+            secret: [0xAB; 16],
+            node_id: "node-01".into(),
+            dns_names: vec!["node-01.local".into()],
+            ip_addrs: vec!["127.0.0.1".into()],
+            pubkey_sec1: vec![0x04; 65],
+            pop_signature: vec![0x30, 0x06],
+        };
+        let req_dbg = format!("{req:?}");
+        assert!(req_dbg.contains(REDACTED));
+        assert!(!req_dbg.contains("171, 171"));
+
+        let secret_tok = "gjt1.1111111111111111.secretpayload9999.pin0000";
+        let issued = IssuedJoinToken {
+            token: secret_tok.into(),
+            summary: JoinTokenSummary {
+                token_id: [0x11; 16],
+                role: PeerRole::Agent,
+                node_hint: Some("node-01".into()),
+                created_by: "admin".into(),
+                created_at_ms: 1,
+                expires_at_ms: 2,
+                max_uses: 1,
+                used_count: 0,
+                revoked: false,
+            },
+        };
+        let issued_dbg = format!("{issued:?}");
+        assert!(issued_dbg.contains(REDACTED));
+        assert!(!issued_dbg.contains("secretpayload9999"));
+        assert!(!issued_dbg.contains(secret_tok));
     }
 }

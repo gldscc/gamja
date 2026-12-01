@@ -13,6 +13,7 @@ use volume::Limits;
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct OfflineConfig {
     #[serde(default)]
     pub(super) devices: Vec<PathBuf>,
@@ -33,12 +34,14 @@ pub(super) struct OfflineConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OfflineConsoleSection {
     #[serde(default)]
     join_candidates: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OfflineLimits {
     memory_bytes: Option<usize>,
     max_transfer_bytes: Option<usize>,
@@ -47,6 +50,7 @@ struct OfflineLimits {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct OfflineReplication {
     #[serde(default)]
     pub(super) shard_directory: Option<PathBuf>,
@@ -175,4 +179,30 @@ pub(super) fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
         return Err(Error::InvalidArgument("file exceeds maximum size"));
     }
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_config_denies_unknown_fields() {
+        let valid: OfflineConfig = toml::from_str(
+            r#"
+devices = ["disk0.img"]
+[limits]
+memory_bytes = 67108864
+"#,
+        )
+        .unwrap();
+        assert_eq!(valid.devices, vec![PathBuf::from("disk0.img")]);
+
+        assert!(toml::from_str::<OfflineConfig>("devices = [\"disk0.img\"]\nextra = 1\n").is_err());
+        assert!(
+            toml::from_str::<OfflineConfig>(
+                "devices = [\"disk0.img\"]\n[limits]\nbogus_limit = 1\n"
+            )
+            .is_err()
+        );
+    }
 }

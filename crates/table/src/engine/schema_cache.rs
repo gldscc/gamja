@@ -83,7 +83,7 @@ impl SchemaCatalog {
         self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
         self.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.schemas.remove(&table_id);
-        self.names.remove(&table_name.to_owned());
+        self.names.remove_if(table_name, |_| true);
     }
 
     pub(super) fn note_non_ddl_commit(&self, pre_gen: Option<u64>, post_gen: u64) {

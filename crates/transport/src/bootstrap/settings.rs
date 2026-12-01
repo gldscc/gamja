@@ -1,12 +1,13 @@
 use super::{BootstrapConfig, BootstrapMode, DEFAULT_PKI_DIR, parse_direct_agent_endpoint};
 use crate::{control::read_token, pki::DEFAULT_RENEW_BEFORE_SECS};
+use contracts::secret::REDACTED;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{fmt, path::PathBuf, time::Duration};
 use zeroize::Zeroizing;
 
 /// Optional file-based bootstrap settings (`GAMJA_CONTROLLER` / `GAMJA_AGENT` env takes precedence).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootstrapSettings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -25,6 +26,21 @@ pub struct BootstrapSettings {
     pub agent_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_token_file: Option<PathBuf>,
+}
+
+impl fmt::Debug for BootstrapSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapSettings")
+            .field("controller_seeds", &self.controller_seeds)
+            .field("join_token", &self.join_token.as_ref().map(|_| REDACTED))
+            .field("pki_dir", &self.pki_dir)
+            .field("node_id", &self.node_id)
+            .field("agent_addr", &self.agent_addr)
+            .field("tls_dir", &self.tls_dir)
+            .field("agent_token", &self.agent_token.as_ref().map(|_| REDACTED))
+            .field("agent_token_file", &self.agent_token_file)
+            .finish()
+    }
 }
 
 impl BootstrapSettings {
@@ -203,5 +219,19 @@ mod tests {
         assert_eq!(roundtrip.agent_token.as_deref(), Some("secret"));
 
         Ok(())
+    }
+
+    #[test]
+    fn debug_redacts_join_token_and_agent_token() {
+        let settings = BootstrapSettings {
+            controller_seeds: vec!["https://127.0.0.1:7443".into()],
+            join_token: Some("gjt1.secret.join.token.value".into()),
+            agent_token: Some("agent-bearer-secret-9999".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{settings:?}");
+        assert!(dbg.contains(REDACTED));
+        assert!(!dbg.contains("gjt1.secret.join.token.value"));
+        assert!(!dbg.contains("agent-bearer-secret-9999"));
     }
 }

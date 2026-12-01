@@ -206,6 +206,7 @@ impl EpochSlot {
     }
 }
 
+#[must_use = "dropping a SnapshotPin releases snapshot generation protection"]
 pub(crate) struct SnapshotPin {
     pub view_id: u64,
     pub generation: u64,
@@ -230,12 +231,14 @@ impl SnapshotPin {
 
 /// Lightweight handle identifying either a wait-free `EpochSlot` or an overflow shard `SnapshotPin`.
 #[derive(Clone)]
+#[must_use = "dropping a PinHandle without tracking it leaves the snapshot pin unguarded"]
 pub(crate) enum PinHandle {
     EpochSlot { idx: u16, seq: u64 },
     Overflow(Arc<SnapshotPin>),
 }
 
 /// Snapshot-owned pin view providing wait-free revocation checks without exposing registry lookup.
+#[must_use = "holding SnapshotPinRef keeps the snapshot pin view active"]
 pub(crate) struct SnapshotPinRef {
     pub(crate) handle: PinHandle,
     read_views: Arc<ReadViewRegistry>,

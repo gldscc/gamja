@@ -1,9 +1,11 @@
 //! Configuration for stateless `gamja-gw-table` (TOML + environment overrides).
 
+use contracts::secret::REDACTED;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -60,7 +62,7 @@ const fn default_directory_cache_capacity() -> usize {
 }
 
 /// Optional static SigV4 credential for direct/dev setups (in addition to `auth::Authority`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticTableCredential {
     pub access_key: String,
@@ -73,6 +75,19 @@ pub struct StaticTableCredential {
     pub write: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_json: Option<String>,
+}
+
+impl fmt::Debug for StaticTableCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticTableCredential")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &REDACTED)
+            .field("tables", &self.tables)
+            .field("read", &self.read)
+            .field("write", &self.write)
+            .field("policy_json", &self.policy_json)
+            .finish()
+    }
 }
 
 /// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
@@ -497,5 +512,29 @@ mod tests {
             ..TableAuthConfig::default()
         };
         assert!(bad_auth.validate().is_err());
+    }
+
+    #[test]
+    fn static_table_credential_debug_redacts_secret_key() {
+        let cred = StaticTableCredential {
+            access_key: "AKIATABLEEXAMPLE".into(),
+            secret_key: "super-secret-dynamodb-key-9999".into(),
+            tables: vec!["orders".into()],
+            read: true,
+            write: true,
+            policy_json: None,
+        };
+        let cred_dbg = format!("{cred:?}");
+        assert!(cred_dbg.contains("AKIATABLEEXAMPLE"));
+        assert!(cred_dbg.contains(REDACTED));
+        assert!(!cred_dbg.contains("super-secret-dynamodb-key-9999"));
+
+        let cfg = TableGatewayConfig {
+            static_credentials: vec![cred],
+            ..TableGatewayConfig::default()
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(cfg_dbg.contains(REDACTED));
+        assert!(!cfg_dbg.contains("super-secret-dynamodb-key-9999"));
     }
 }

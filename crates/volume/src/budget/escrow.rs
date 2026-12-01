@@ -198,7 +198,7 @@ mod tests {
                         }
                         held.push(lease);
                         if held.len() > 6 {
-                            held.remove(0);
+                            drop(held.remove(0));
                         }
                     }
                     let global_used = budget.state.used_bytes.load(Ordering::Acquire);
