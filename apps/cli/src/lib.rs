@@ -16,6 +16,7 @@
 
 pub mod branch_cmd;
 mod branch_http;
+pub mod command_spec;
 pub mod completions;
 pub mod context;
 pub mod diag;
@@ -31,6 +32,7 @@ pub mod shield_cmd;
 pub mod storage;
 pub mod table_cmd;
 
+use command_spec::{CommandDispatch, LocalCommand};
 use model::{Error, Result};
 use output::{OutputFormat, extract_global_flags};
 use std::{
@@ -42,47 +44,6 @@ use std::{
 };
 
 pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-console`, `gamja-autopilot`, and `gamja-csi` binaries instead";
-
-const USAGE: &str = "Usage:
-  gamja [--output table|json|yaml] [--context <name>] <command> [args...]
-
-Cluster & Node Administration:
-  gamja status [--controller <url> --pki-dir <dir> | --agent <host:port>]
-  gamja nodes [--controller <url> --pki-dir <dir> | --agent <host:port>]
-  gamja join-token issue <role> [--node-id <id>] [--ttl <secs>] [--max-uses <n>]
-  gamja join-token list | revoke <token-32hex>
-  gamja audit [--after-seq <n>] [--limit <n>]
-  gamja node <cordon|uncordon|drain|maintenance> <node-id> [reason]
-  gamja repl <status|step-down|promote|reconcile|force-recover> ...
-  gamja gc <node-id> [--dry-run] [--timeout-ms <ms>]
-  gamja placement policy [policy-id]
-  gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]
-  gamja table <list|describe|split-partition|compact-vectors|vector> ...
-  gamja probe <http://127.0.0.1:9090/readyz|livez>
-
-Operability, Observability & Lifecycle:
-  gamja context <list|use|set|delete> ...
-  gamja completions <bash|zsh|fish>
-  gamja preflight [--state-dir <dir>]
-  gamja doctor [--state-dir <dir>]
-  gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]
-  gamja top [--window 1m|5m|1h] [--once]
-  gamja events watch [--since-seq <n>] [--severity info|warning|critical] [--type <prefix>] [--once] [--sse <url>]
-  gamja hook <list|add|delete|test|dlq|replay> ...
-  gamja backup <run|verify|restore|schedule> ...
-  gamja quota <list|set> ...
-  gamja ilm <list|set> ...
-  gamja branch <create|list|diff|merge|delete> ...
-  gamja mount <create|list|delete> ...
-  gamja rag <create|list|status|delete> ...
-  gamja shield <status|quarantine|unquarantine|worm-list|worm-seal|worm-restore> ...
-  gamja upgrade <plan|verify> --target-version <ver>
-  gamja ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>]
-  gamja storage <subcommand> [args...]
-
-Note: `gamja native serve` and `gamja native check-config` have been hard-cut removed;
-deploy standalone MSA binaries (`gamja-controller`, `gamja-agent`, `gamja-gw-*`,
-`gamja-console`, `gamja-autopilot`, `gamja-csi`) and validate configs with each binary's `check-config`.";
 
 pub fn cli_main() -> ExitCode {
     match run_args(&env::args_os().skip(1).collect::<Vec<_>>()) {
@@ -166,69 +127,47 @@ pub(crate) fn read_tls_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
 
 pub(crate) use model::hex::{decode_array as decode_hex, encode as encode_hex};
 
+pub(crate) fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 pub fn run_args(args: &[OsString]) -> Result<()> {
     let (global, positional) = extract_global_flags(args)?;
     let ctx_output = resolve_context_output(global.context.as_deref())?;
-    let output_format = global.output.or(ctx_output).unwrap_or(OutputFormat::Json);
-    let dx_format = global.output.or(ctx_output).unwrap_or(OutputFormat::Table);
 
-    match positional.as_slice() {
-        [] => {
-            println!("{USAGE}");
-            Ok(())
+    let [cmd_os, rest @ ..] = positional.as_slice() else {
+        println!("{}", command_spec::usage_text());
+        return Ok(());
+    };
+    let cmd = text(cmd_os)?;
+    if matches!(cmd, "--help" | "-h" | "help") && rest.is_empty() {
+        println!("{}", command_spec::usage_text());
+        return Ok(());
+    }
+
+    let Some(spec) = command_spec::find_command(cmd) else {
+        return Err(Error::InvalidArgument(command_spec::usage_text()));
+    };
+    let format = global.output.or(ctx_output).unwrap_or(spec.default_output);
+
+    match spec.dispatch {
+        CommandDispatch::Local(LocalCommand::Completions) => match rest {
+            [shell] => completions::run(text(shell)?),
+            _ => Err(Error::InvalidArgument(command_spec::usage_text())),
+        },
+        CommandDispatch::Local(LocalCommand::Context) => context::run(rest, format),
+        CommandDispatch::Local(LocalCommand::Storage) => storage::run(rest),
+        CommandDispatch::Local(LocalCommand::Probe) => match rest {
+            [url] => probe::run(text(url)?),
+            _ => Err(Error::InvalidArgument(command_spec::usage_text())),
+        },
+        CommandDispatch::Remote(remote_cmd) => {
+            remote::run_command(remote_cmd, rest, global.context.as_deref(), format)
         }
-        [cmd] if cmd == "--help" || cmd == "-h" || cmd == "help" => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        [cmd, shell] if cmd == "completions" => completions::run(text(shell)?),
-        [cmd, rest @ ..] if cmd == "context" => context::run(rest, dx_format),
-        [cmd, rest @ ..] if cmd == "storage" => storage::run(rest),
-        [cmd, url] if cmd == "probe" => probe::run(text(url)?),
-        [cmd, rest @ ..]
-            if matches!(
-                cmd.to_str(),
-                Some(
-                    "status"
-                        | "nodes"
-                        | "join-token"
-                        | "audit"
-                        | "node"
-                        | "repl"
-                        | "gc"
-                        | "topology"
-                        | "table"
-                )
-            ) =>
-        {
-            remote::run_with_options(text(cmd)?, rest, global.context.as_deref(), output_format)
-        }
-        [cmd, rest @ ..]
-            if matches!(
-                cmd.to_str(),
-                Some(
-                    "preflight"
-                        | "doctor"
-                        | "diag"
-                        | "top"
-                        | "events"
-                        | "hook"
-                        | "placement"
-                        | "backup"
-                        | "quota"
-                        | "ilm"
-                        | "branch"
-                        | "mount"
-                        | "rag"
-                        | "shield"
-                        | "upgrade"
-                        | "ask"
-                )
-            ) =>
-        {
-            remote::run_with_options(text(cmd)?, rest, global.context.as_deref(), dx_format)
-        }
-        _ => Err(Error::InvalidArgument(USAGE)),
     }
 }
 
