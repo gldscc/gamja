@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 //! Admin & tenant-scoped COW branch catalog service for `gamja-console`.
 //!
-//! Persists branch metadata durably via `PooledStateClient` (`StateStore`) when connected
-//! to an agent/cluster, with an in-memory fallback for standalone/test runs.
+//! Delegates persistence cleanly through [`BranchBackend`] (`StateStoreBranchBackend`
+//! for cluster/agent durable storage vs `InMemoryBranchBackend` for standalone/test runs).
 
 use crate::{
     encode_hex,
     shared::{now_ms, state_store::load_state_entries},
 };
 use contracts::{
-    StateStore,
+    StateCondition, StateMutation, StateStore,
     branch::{
         AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, BranchStatus,
         CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
@@ -40,33 +40,24 @@ pub(crate) struct StoredConsoleBranch {
     pub owner: String,
 }
 
-#[derive(Default)]
-struct BranchFallbackState {
-    next_gen: u64,
-    branches: BTreeMap<String, StoredConsoleBranch>,
-    timestamps: BTreeMap<u64, u64>,
+/// Persistence port for [`BranchCatalogService`].
+pub(crate) trait BranchBackend: Send + Sync {
+    fn load_all(&self) -> Result<LoadedCatalog>;
+    fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()>;
+    fn remove_branch(&self, branch_id: &BranchId) -> Result<()>;
 }
 
-pub struct BranchCatalogService {
-    state: Option<Arc<dyn StateStore>>,
-    fallback: Mutex<BranchFallbackState>,
+/// Durable `StateStore`-backed branch catalog backend.
+pub(crate) struct StateStoreBranchBackend {
+    state: Arc<dyn StateStore>,
+    initial_ts_ms: u64,
 }
 
-impl BranchCatalogService {
-    pub fn new(state: Option<PooledStateClient>) -> Self {
-        Self::with_store(state.map(|s| Arc::new(s) as Arc<dyn StateStore>))
-    }
-
-    pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
-        let mut init = BranchFallbackState {
-            next_gen: 1,
-            branches: BTreeMap::new(),
-            timestamps: BTreeMap::new(),
-        };
-        init.timestamps.insert(now_ms(), 1);
+impl StateStoreBranchBackend {
+    pub(crate) fn new(state: Arc<dyn StateStore>) -> Self {
         Self {
             state,
-            fallback: Mutex::new(init),
+            initial_ts_ms: now_ms(),
         }
     }
 
@@ -83,30 +74,35 @@ impl BranchCatalogService {
         let (ts_hex, _) = rest.split_once(':')?;
         u64::from_str_radix(ts_hex, 16).ok()
     }
+}
 
-    pub(crate) fn load_all(&self) -> Result<LoadedCatalog> {
-        let guard = self
-            .fallback
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("branch state lock poisoned".into()))?;
-        let mut next_gen = guard.next_gen.max(1);
-        let mut branches = guard.branches.clone();
-        let mut timestamps = guard.timestamps.clone();
-        drop(guard);
+impl BranchBackend for StateStoreBranchBackend {
+    fn load_all(&self) -> Result<LoadedCatalog> {
+        let mut next_gen = 1u64;
+        let mut branches = BTreeMap::new();
+        let mut timestamps = BTreeMap::from([(self.initial_ts_ms, 1u64)]);
 
-        if let Some(state) = &self.state {
-            if let Ok(Some(raw)) = state.load(STATE_GEN_KEY)
-                && raw.len() == 8
-                && let Ok(g) = model::binary::read_u64_be(&raw)
-            {
-                next_gen = next_gen.max(g);
-            }
-            load_state_entries(Some(state.as_ref()), STATE_META_PREFIX, 32, |_, raw| {
+        if let Ok(Some(raw)) = self.state.load(STATE_GEN_KEY)
+            && raw.len() == 8
+            && let Ok(g) = model::binary::read_u64_be(&raw)
+        {
+            next_gen = next_gen.max(g);
+        }
+        load_state_entries(
+            Some(self.state.as_ref()),
+            STATE_META_PREFIX,
+            32,
+            |_, raw| {
                 if let Ok(rec) = serde_json::from_slice::<StoredConsoleBranch>(raw) {
                     branches.insert(rec.branch.branch_id.as_str().to_owned(), rec);
                 }
-            });
-            load_state_entries(Some(state.as_ref()), STATE_TS_PREFIX, 32, |key, raw| {
+            },
+        );
+        load_state_entries(
+            Some(self.state.as_ref()),
+            STATE_TS_PREFIX,
+            32,
+            |key, raw| {
                 if let Some(ts) = Self::parse_ts_key(key)
                     && raw.len() == 8
                     && let Ok(g) = model::binary::read_u64_be(raw)
@@ -116,20 +112,79 @@ impl BranchCatalogService {
                         .and_modify(|cur| *cur = (*cur).max(g))
                         .or_insert(g);
                 }
-            });
-        }
+            },
+        );
         Ok((next_gen, branches, timestamps))
     }
 
     fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()> {
         let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
-        if let Some(state) = &self.state {
-            state.save(&Self::meta_key(&rec.branch.branch_id), &encoded)?;
-            state.save(STATE_GEN_KEY, &next_gen.to_be_bytes())?;
-            state.save(&Self::ts_key(ts_ms, next_gen), &next_gen.to_be_bytes())?;
+        let gen_bytes = next_gen.to_be_bytes().to_vec();
+        self.state.apply(&[
+            StateMutation {
+                key: Self::meta_key(&rec.branch.branch_id),
+                condition: StateCondition::Any,
+                value: Some(encoded),
+            },
+            StateMutation {
+                key: STATE_GEN_KEY.to_owned(),
+                condition: StateCondition::Any,
+                value: Some(gen_bytes.clone()),
+            },
+            StateMutation {
+                key: Self::ts_key(ts_ms, next_gen),
+                condition: StateCondition::Any,
+                value: Some(gen_bytes),
+            },
+        ])
+    }
+
+    fn remove_branch(&self, branch_id: &BranchId) -> Result<()> {
+        self.state.remove(&Self::meta_key(branch_id))
+    }
+}
+
+struct InMemoryBranchState {
+    next_gen: u64,
+    branches: BTreeMap<String, StoredConsoleBranch>,
+    timestamps: BTreeMap<u64, u64>,
+}
+
+/// Standalone / test in-memory branch catalog backend.
+pub(crate) struct InMemoryBranchBackend {
+    state: Mutex<InMemoryBranchState>,
+}
+
+impl Default for InMemoryBranchBackend {
+    fn default() -> Self {
+        let mut timestamps = BTreeMap::new();
+        timestamps.insert(now_ms(), 1);
+        Self {
+            state: Mutex::new(InMemoryBranchState {
+                next_gen: 1,
+                branches: BTreeMap::new(),
+                timestamps,
+            }),
         }
+    }
+}
+
+impl BranchBackend for InMemoryBranchBackend {
+    fn load_all(&self) -> Result<LoadedCatalog> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("branch state lock poisoned".into()))?;
+        Ok((
+            guard.next_gen.max(1),
+            guard.branches.clone(),
+            guard.timestamps.clone(),
+        ))
+    }
+
+    fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()> {
         let mut guard = self
-            .fallback
+            .state
             .lock()
             .map_err(|_| Error::ResourceExhausted("branch state lock poisoned".into()))?;
         guard.next_gen = guard.next_gen.max(next_gen);
@@ -145,15 +200,38 @@ impl BranchCatalogService {
     }
 
     fn remove_branch(&self, branch_id: &BranchId) -> Result<()> {
-        if let Some(state) = &self.state {
-            state.remove(&Self::meta_key(branch_id))?;
-        }
         let mut guard = self
-            .fallback
+            .state
             .lock()
             .map_err(|_| Error::ResourceExhausted("branch state lock poisoned".into()))?;
         guard.branches.remove(branch_id.as_str());
         Ok(())
+    }
+}
+
+pub struct BranchCatalogService {
+    backend: Arc<dyn BranchBackend>,
+}
+
+impl BranchCatalogService {
+    pub fn new(state: Option<PooledStateClient>) -> Self {
+        Self::with_store(state.map(|s| Arc::new(s) as Arc<dyn StateStore>))
+    }
+
+    pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
+        let backend: Arc<dyn BranchBackend> = match state {
+            Some(store) => Arc::new(StateStoreBranchBackend::new(store)),
+            None => Arc::new(InMemoryBranchBackend::default()),
+        };
+        Self::with_backend(backend)
+    }
+
+    pub(crate) fn with_backend(backend: Arc<dyn BranchBackend>) -> Self {
+        Self { backend }
+    }
+
+    pub(crate) fn load_all(&self) -> Result<LoadedCatalog> {
+        self.backend.load_all()
     }
 
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
@@ -275,7 +353,7 @@ impl BranchCatalogService {
             branch: branch.clone(),
             owner: owner.to_owned(),
         };
-        self.persist_branch(&rec, next_gen, now)?;
+        self.backend.persist_branch(&rec, next_gen, now)?;
         Ok(branch)
     }
 
@@ -313,7 +391,7 @@ impl BranchCatalogService {
         let now = now_ms();
         let next_gen = current_gen.saturating_add(1);
         src.branch.status = BranchStatus::Merged;
-        self.persist_branch(&src, next_gen, now)?;
+        self.backend.persist_branch(&src, next_gen, now)?;
         Ok(MergeReport {
             source_branch: req.source_branch.clone(),
             target_branch: req.target_branch.clone(),
@@ -344,7 +422,7 @@ impl BranchCatalogService {
                 )));
             }
         }
-        self.remove_branch(&req.branch_id)
+        self.backend.remove_branch(&req.branch_id)
     }
 }
 
@@ -394,27 +472,37 @@ mod tests {
             let svc = BranchCatalogService::with_store(Some(Arc::new(
                 TestStateStore::fail_after_saves(n),
             )));
-            assert!(svc.persist_branch(&mk("exp/fail-1"), 2, 100).is_err());
-            let g = svc.fallback.lock().unwrap();
-            assert!(g.branches.is_empty() && g.next_gen == 1 && !g.timestamps.contains_key(&100));
+            assert!(
+                svc.backend
+                    .persist_branch(&mk("exp/fail-1"), 2, 100)
+                    .is_err()
+            );
+            let (cur_gen, branches, timestamps) = svc.load_all()?;
+            assert!(branches.is_empty() && cur_gen == 1 && !timestamps.contains_key(&100));
         }
-        let svc = BranchCatalogService::with_store(Some(Arc::new(TestStateStore::failing())));
-        let id = BranchId::parse("exp/seeded")?;
-        svc.fallback
-            .lock()
-            .unwrap()
-            .branches
-            .insert(id.as_str().into(), mk("exp/seeded"));
-        assert!(
-            svc.remove_branch(&id).is_err()
-                && svc
-                    .fallback
-                    .lock()
-                    .unwrap()
-                    .branches
-                    .contains_key(id.as_str())
-        );
 
+        let failing_store = Arc::new(TestStateStore::failing());
+        let id = BranchId::parse("exp/seeded")?;
+        let svc = BranchCatalogService::with_store(Some(failing_store));
+        assert!(svc.backend.remove_branch(&id).is_err());
+
+        // Durable StateStore backend round-trips cleanly.
+        let durable_svc = BranchCatalogService::with_store(Some(Arc::new(TestStateStore::mem())));
+        let created = durable_svc.create_branch(
+            &serde_json::from_str(
+                r#"{"branch_id":"exp/durable","scope":{"kind":"table","target":"orders"}}"#,
+            )
+            .unwrap(),
+            "alice",
+        )?;
+        assert_eq!(created.status, BranchStatus::Active);
+        assert_eq!(durable_svc.list_branches(None)?.len(), 1);
+        durable_svc.delete_branch(&DeleteBranchReq {
+            branch_id: BranchId::parse("exp/durable")?,
+        })?;
+        assert!(durable_svc.list_branches(None)?.is_empty());
+
+        // In-memory standalone backend lifecycle.
         let svc = BranchCatalogService::new(None);
         let c1 = svc.create_branch(
             &serde_json::from_str(

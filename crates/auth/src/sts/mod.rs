@@ -1,5 +1,8 @@
 //! Local temporary credentials issued after external JWT or SigV4 STS verification.
 pub mod assume;
+pub mod user_sts;
+
+pub use user_sts::{IssueUserStsRequest, UserStsCredentials, UserStsScope};
 
 use crate::{
     Authority,
@@ -383,6 +386,8 @@ pub(super) struct Issued {
     pub(super) expires: u64,
     pub(super) revoked: bool,
     #[serde(default)]
+    pub(super) inline_policy_json: Option<String>,
+    #[serde(default)]
     pub(super) session_policy_json: Option<String>,
     #[serde(default)]
     pub(super) chain_depth: u8,
@@ -487,6 +492,7 @@ impl Authority {
             session_name: session_name.into(),
             expires,
             revoked: false,
+            inline_policy_json: None,
             session_policy_json: session_policy_json.map(str::to_owned),
             chain_depth: 0,
             assumed_via_sts: false,
@@ -551,6 +557,19 @@ impl Authority {
             .map_err(|_| Error::Corruption("invalid stored STS identity".into()))?;
         if issued.revoked || issued.expires <= crate::now()? {
             return Ok(None);
+        }
+        if let Some(inline_json) = issued.inline_policy_json.as_deref() {
+            if issued.identity.provider == crate::identity::IdentityProvider::Local
+                && self
+                    .admin_record()
+                    .await?
+                    .is_none_or(|admin| admin.disabled)
+            {
+                return Ok(None);
+            }
+            Policy::parse(inline_json)
+                .map_err(|_| Error::Corruption("invalid stored STS inline policy".into()))?;
+            return Ok(Some(issued));
         }
         if self
             .mapping(&issued.role_arn)
@@ -642,27 +661,41 @@ impl Authority {
                 if !crate::policy::valid_role(&issued.role_arn) {
                     return Err(Error::Unauthorized);
                 }
-                let Some(raw) = lookup(&crate::session::mapping_key(&issued.role_arn))? else {
-                    return Ok(());
+                let policy = if let Some(inline_json) = issued.inline_policy_json.as_deref() {
+                    if issued.identity.provider == crate::identity::IdentityProvider::Local {
+                        let Some(admin_raw) = lookup("auth/v1/admin")? else {
+                            return Ok(());
+                        };
+                        let admin: crate::local::Admin = records::decode(&admin_raw)?;
+                        if admin.disabled {
+                            return Ok(());
+                        }
+                    }
+                    Policy::parse(inline_json)
+                        .map_err(|_| Error::Corruption("invalid stored STS inline policy".into()))?
+                } else {
+                    let Some(raw) = lookup(&crate::session::mapping_key(&issued.role_arn))? else {
+                        return Ok(());
+                    };
+                    let mapping: Mapping = records::decode(&raw)?;
+                    let policy = mapping.validated_policy().map_err(|_| {
+                        Error::Corruption("invalid stored permission mapping".into())
+                    })?;
+                    if mapping.role_arn != issued.role_arn {
+                        return Err(Error::Corruption("permission mapping key mismatch".into()));
+                    }
+                    if !issued.authorized_by_mapping(&mapping) {
+                        return Ok(());
+                    }
+                    policy
                 };
-                let mapping: Mapping = records::decode(&raw)?;
-                let policy = mapping
-                    .validated_policy()
-                    .map_err(|_| Error::Corruption("invalid stored permission mapping".into()))?;
-                if mapping.role_arn != issued.role_arn {
-                    return Err(Error::Corruption("permission mapping key mismatch".into()));
-                }
-                if issued.authorized_by_mapping(&mapping) {
-                    let session_policy = issued
-                        .session_policy_json
-                        .as_deref()
-                        .map(Policy::parse_session_policy)
-                        .transpose()
-                        .map_err(|_| {
-                            Error::Corruption("invalid stored STS session policy".into())
-                        })?;
-                    session = Some((issued, policy, session_policy));
-                }
+                let session_policy = issued
+                    .session_policy_json
+                    .as_deref()
+                    .map(Policy::parse_session_policy)
+                    .transpose()
+                    .map_err(|_| Error::Corruption("invalid stored STS session policy".into()))?;
+                session = Some((issued, policy, session_policy));
                 Ok(())
             })?;
             Ok::<_, Error>(session)
@@ -746,24 +779,32 @@ impl Authority {
         {
             return Ok(false);
         }
-        let mapping = self
-            .mapping(&issued.role_arn)
-            .await?
-            .ok_or(Error::Unauthorized)?;
+        let base_policy = if let Some(inline_json) = issued.inline_policy_json.as_deref() {
+            Policy::parse(inline_json)?
+        } else {
+            let mapping = self
+                .mapping(&issued.role_arn)
+                .await?
+                .ok_or(Error::Unauthorized)?;
+            if !issued.authorized_by_mapping(&mapping) {
+                return Ok(false);
+            }
+            Policy::parse(&mapping.policy_json)?
+        };
         let session_policy = issued
             .session_policy_json
             .as_deref()
             .map(Policy::parse_session_policy)
             .transpose()?;
-        Ok(issued.authorized_by_mapping(&mapping)
-            && Policy::parse(&mapping.policy_json)?.allows(action, resource)
+        Ok(base_policy.allows(action, resource)
             && session_policy
                 .as_ref()
                 .is_none_or(|sp| sp.allows(action, resource))
             && self.with_rbac(|rbac| {
                 rbac.is_none_or(|p| {
-                    p.bind(&issued.identity)
-                        .service_action(action, resource, true)
+                    issued.identity.provider == crate::identity::IdentityProvider::Local
+                        || p.bind(&issued.identity)
+                            .service_action(action, resource, true)
                 })
             }))
     }
@@ -840,6 +881,7 @@ mod tests {
             session_name: "sess-1".into(),
             expires,
             revoked: false,
+            inline_policy_json: None,
             session_policy_json: None,
             chain_depth: 0,
             assumed_via_sts: false,

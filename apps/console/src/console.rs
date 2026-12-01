@@ -368,6 +368,10 @@ impl ConsoleNode {
         self.metrics_addr
     }
 
+    pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
+        self.authority.as_ref()
+    }
+
     pub async fn shutdown(mut self) -> Result<()> {
         let deadline = Instant::now() + self.drain_timeout;
         let mut failure = None;
