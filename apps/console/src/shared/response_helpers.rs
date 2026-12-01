@@ -6,17 +6,13 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, convert::Infallible};
+use std::collections::BTreeMap;
 use transport::http_json;
 
 pub(crate) type BoxBody = http_json::BoxHttpBody;
 
 const MAX_JSON_BODY: usize = 64 * 1024;
 const CSP_HEADER: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
-
-pub(crate) fn unreachable_infallible() -> Infallible {
-    unreachable!()
-}
 
 pub(crate) async fn read_json_body(req: Request<Incoming>) -> Result<Bytes> {
     http_json::read_bounded_body(req.into_body(), MAX_JSON_BODY).await

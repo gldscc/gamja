@@ -1,8 +1,8 @@
 use super::wire::{body, body_json, escape, field, form, iso8601, json, set_cookie, text};
 use crate::{Authority, sigv4::SigV4Request, sts::assume::AssumeRoleRequest};
 use bytes::Bytes;
-use http_body_util::Full;
-use hyper::{Request, Response, body::Incoming};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, Response};
 use model::{Error, Result};
 use serde::Deserialize;
 use std::net::IpAddr;
@@ -20,11 +20,15 @@ pub(super) struct AuthRouteContext<'a> {
 }
 
 impl Authority {
-    pub(super) async fn handle_auth_or_sts(
+    pub(super) async fn handle_auth_or_sts<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         ctx: AuthRouteContext<'_>,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         match (ctx.method.as_str(), ctx.path) {
             ("GET", "/auth/rbac")
             | ("POST", "/auth/rbac")
@@ -52,11 +56,15 @@ impl Authority {
         }
     }
 
-    async fn handle_rbac_route(
+    async fn handle_rbac_route<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         ctx: &AuthRouteContext<'_>,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         match (ctx.method.as_str(), ctx.path) {
             ("GET", "/auth/rbac") => {
                 self.require_resource(ctx.cookie, None, "rbac", "get", "policy")
@@ -86,11 +94,15 @@ impl Authority {
         }
     }
 
-    async fn handle_scim_route(
+    async fn handle_scim_route<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         ctx: &AuthRouteContext<'_>,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         match (ctx.method.as_str(), ctx.path) {
             ("POST", "/auth/scim/tokens") => {
                 #[derive(Deserialize)]
@@ -132,11 +144,15 @@ impl Authority {
         }
     }
 
-    async fn handle_saml_route(
+    async fn handle_saml_route<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         ctx: &AuthRouteContext<'_>,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         match (ctx.method.as_str(), ctx.path) {
             ("GET", "/auth/saml/metadata") => {
                 let xml = self.saml_metadata()?;
@@ -264,11 +280,15 @@ impl Authority {
         Ok(response)
     }
 
-    async fn handle_session_route(
+    async fn handle_session_route<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         ctx: &AuthRouteContext<'_>,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         match (ctx.method.as_str(), ctx.path) {
             ("GET", "/auth/status") => json(&self.status().await?),
             ("GET", "/auth/session") => json(&self.user_session(ctx.cookie).await?),
@@ -342,7 +362,11 @@ impl Authority {
         }
     }
 
-    async fn handle_sts_route(&self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>> {
+    async fn handle_sts_route<B>(&self, request: Request<B>) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let (parts, incoming) = request.into_parts();
         let raw_body = streaming::http::collect_limited_body(incoming, 64 * 1024)
             .await

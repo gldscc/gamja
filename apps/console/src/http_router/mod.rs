@@ -3,8 +3,8 @@
 //!
 //! Serves `/console/api/autopilot/*`, `/console/api/events/*`, `/console/api/hooks*`,
 //! `/console/api/ops/*`, and `/console/api/tables/*` with identical transport, Origin,
-//! admin session, and CSRF checks as `auth::Authority`, while forwarding all other routes
-//! cleanly to the internal `Authority` loopback listener.
+//! admin session, and CSRF checks as `auth::Authority`, while delegating all other routes
+//! directly in-process to [`auth::Authority::handle_http_request`] without a loopback TCP hop.
 
 mod autorag_routes;
 mod branch_routes;
@@ -21,12 +21,12 @@ use crate::{
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
     ops_proxy::OpsProxyService,
-    shared::proxy_transport::ProxyTransport,
     user_ops::UserOpsService,
 };
-use auth::Authority;
+use auth::{Authority, http::HttpReply};
 use bytes::Bytes;
 use http::{Method, Request, Response};
+use http_body_util::BodyExt;
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
@@ -95,7 +95,6 @@ impl ConsoleHttpServer {
 
 pub struct ConsoleRouterParams {
     pub bind: SocketAddr,
-    pub authority_addr: SocketAddr,
     pub authority: Arc<Authority>,
     pub auth_ops: Arc<ConsoleAuthService>,
     pub autopilot: Arc<AutopilotProxy>,
@@ -109,7 +108,6 @@ pub struct ConsoleRouterParams {
 pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServer> {
     let ConsoleRouterParams {
         bind,
-        authority_addr,
         authority,
         auth_ops,
         autopilot,
@@ -128,7 +126,6 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
     let (stop, mut stopping) = watch::channel(false);
     let slots = Arc::new(Semaphore::new(64));
     let ctx = Arc::new(RouterState {
-        authority_addr,
         authority,
         auth_ops,
         autopilot,
@@ -189,7 +186,6 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
 }
 
 pub(super) struct RouterState {
-    pub(super) authority_addr: SocketAddr,
     pub(super) authority: Arc<Authority>,
     pub(super) auth_ops: Arc<ConsoleAuthService>,
     pub(super) autopilot: Arc<AutopilotProxy>,
@@ -227,25 +223,29 @@ pub(super) struct AdminRouteCtx<'a> {
     pub(super) principal: &'a str,
 }
 
+fn into_http_reply(resp: Response<BoxBody>) -> HttpReply {
+    resp.map(|b| b.map_err(|never| match never {}).boxed_unsync())
+}
+
 impl RouterState {
-    async fn handle(&self, req: Request<Incoming>, peer: IpAddr) -> Response<BoxBody> {
+    async fn handle(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
         let forwarded_proto = req
             .headers()
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok());
         if !self.cfg.accepts_transport(peer, forwarded_proto) {
-            return boxed_text(403, "untrusted transport");
+            return into_http_reply(boxed_text(403, "untrusted transport"));
         }
         if is_wave2_route(req.uri().path()) {
-            match self.handle_wave2(req).await {
+            into_http_reply(match self.handle_wave2(req).await {
                 Ok(resp) => resp,
                 Err(err) => map_error_response(&err),
-            }
+            })
         } else if user_routes::is_user_wave25_route(req.uri().path()) {
-            match self.handle_user_wave25(req).await {
+            into_http_reply(match self.handle_user_wave25(req).await {
                 Ok(resp) => resp,
                 Err(err) => user_routes::map_user_error_response(&err),
-            }
+            })
         } else {
             if let Some(branch_hdr) = req
                 .headers()
@@ -267,13 +267,13 @@ impl RouterState {
                             .validate_user_branch_selector(&auth, Some(branch_hdr))
                             .await
                         {
-                            return user_routes::map_user_error_response(&err);
+                            return into_http_reply(user_routes::map_user_error_response(&err));
                         }
                     }
-                    Err(err) => return map_error_response(&err),
+                    Err(err) => return into_http_reply(map_error_response(&err)),
                 }
             }
-            self.proxy_to_authority(req).await
+            self.authority.handle_http_request(req, peer).await
         }
     }
 
@@ -391,10 +391,6 @@ impl RouterState {
         };
 
         json_response(&val)
-    }
-
-    async fn proxy_to_authority(&self, req: Request<Incoming>) -> Response<BoxBody> {
-        ProxyTransport::forward_incoming(self.authority_addr, req).await
     }
 }
 

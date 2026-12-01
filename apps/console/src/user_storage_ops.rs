@@ -714,7 +714,6 @@ mod tests {
         let dir: Arc<dyn Directory> = Arc::new(StaticBuckets);
         let svc = UserOpsService::new(UserOpsParams {
             authority: Arc::clone(&authority),
-            authority_addr: lo,
             ops: Arc::new(
                 OpsProxyService::new(
                     Arc::new(ClusterProvider::new(pool.clone(), None, false)),

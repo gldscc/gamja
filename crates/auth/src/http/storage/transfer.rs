@@ -158,12 +158,15 @@ impl Authority {
         *response.body_mut() = StreamBody::new(stream).boxed_unsync();
         Ok(response)
     }
-    pub(super) async fn file_upload(
+    pub(super) async fn file_upload<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         cookie: &str,
         csrf: &str,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes> + Unpin,
+    {
         let fields = form(request.uri().query().unwrap_or("").as_bytes())?;
         let share = field(&fields, "share")?.to_owned();
         let path = field(&fields, "path")?.to_owned();

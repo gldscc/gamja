@@ -1,5 +1,6 @@
 //! User-scoped metadata catalog. Storage adapters never receive identity claims or choose policy.
 pub mod registry;
+pub mod remote_buckets;
 pub mod remote_files;
 pub mod storage;
 pub mod uploads;

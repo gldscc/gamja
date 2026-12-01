@@ -13,6 +13,9 @@ mod wire;
 
 pub(crate) use wire::{form, iso8601};
 
+/// Boxed streaming HTTP response body returned by [`Authority::handle_http_request`].
+pub type HttpReply = storage::transfer::Reply;
+
 use crate::Authority;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -90,9 +93,9 @@ impl Authority {
                             let service = service_fn(move |request| {
                                 let authority = authority.clone();
                                 async move {
-                                    let timeout=if request.uri().path().ends_with("/upload")||request.uri().path().ends_with("/command")||request.uri().path().starts_with("/console/api/user/uploads/")||request.uri().path().starts_with("/dav") {600}else{10};
-                                    let reply=tokio::time::timeout(Duration::from_secs(timeout),authority.handle(request,peer.ip())).await.unwrap_or_else(|_|storage::transfer::boxed(text(503,"request deadline exceeded")));
-                                    Ok::<_,Infallible>(reply)
+                                    Ok::<_, Infallible>(
+                                        authority.handle_http_request(request, peer.ip()).await,
+                                    )
                                 }
                             });
                             let mut builder = hyper::server::conn::http1::Builder::new();
@@ -117,7 +120,41 @@ impl Authority {
             task,
         })
     }
-    async fn handle(&self, request: Request<Incoming>, peer: IpAddr) -> storage::transfer::Reply {
+    fn request_timeout(path: &str) -> Duration {
+        if path.ends_with("/upload")
+            || path.ends_with("/command")
+            || path.starts_with("/console/api/user/uploads/")
+            || path.starts_with("/dav")
+        {
+            Duration::from_secs(600)
+        } else {
+            Duration::from_secs(10)
+        }
+    }
+
+    /// Dispatch a single HTTP/1.1 request in-process with identical transport, admission,
+    /// per-route deadline, CSRF, Origin, RBAC, and security-header semantics as [`Self::serve`].
+    pub async fn handle_http_request(&self, request: Request<Incoming>, peer: IpAddr) -> HttpReply {
+        let timeout = Self::request_timeout(request.uri().path());
+        tokio::time::timeout(timeout, self.handle(request, peer))
+            .await
+            .unwrap_or_else(|_| storage::transfer::boxed(text(503, "request deadline exceeded")))
+    }
+
+    /// Dispatch a buffered in-process HTTP request (e.g. console command delegation) directly
+    /// through [`Authority`] without a loopback TCP listener or socket hop.
+    pub async fn handle_buffered_http_request(
+        &self,
+        request: Request<Full<Bytes>>,
+        peer: IpAddr,
+    ) -> Response<Full<Bytes>> {
+        let timeout = Self::request_timeout(request.uri().path());
+        tokio::time::timeout(timeout, self.handle_buffered(request, peer))
+            .await
+            .unwrap_or_else(|_| text(503, "request deadline exceeded"))
+    }
+
+    async fn handle(&self, request: Request<Incoming>, peer: IpAddr) -> HttpReply {
         if request.uri().path() == "/dav" || request.uri().path().starts_with("/dav/") {
             return self.dav_response(request, peer).await;
         }
@@ -131,11 +168,11 @@ impl Authority {
         }
         storage::transfer::boxed(self.handle_buffered(request, peer).await)
     }
-    async fn handle_buffered(
-        &self,
-        request: Request<Incoming>,
-        peer: IpAddr,
-    ) -> Response<Full<Bytes>> {
+    async fn handle_buffered<B>(&self, request: Request<B>, peer: IpAddr) -> Response<Full<Bytes>>
+    where
+        B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         let Ok(_permit) = self.http_slots.clone().try_acquire_owned() else {
             return text(503, "busy");
         };
@@ -171,11 +208,11 @@ impl Authority {
             }
         }
     }
-    async fn route(
-        &self,
-        request: Request<Incoming>,
-        peer: IpAddr,
-    ) -> Result<Response<Full<Bytes>>> {
+    async fn route<B>(&self, request: Request<B>, peer: IpAddr) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
         if path.starts_with("/scim/v2/") {

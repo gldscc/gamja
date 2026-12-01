@@ -30,7 +30,6 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::Notify,
 };
 
 pub(crate) struct TestStateStore {
@@ -245,23 +244,17 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
 }
 
 #[tokio::test]
-async fn proxy_transport_pools_reuses_retries_stale_and_times_out_504() {
-    let (l, acc, stop) = (
+async fn proxy_transport_pools_reuses_and_retries_stale_connections() {
+    let (l, acc) = (
         TcpListener::bind("127.0.0.1:0").await.unwrap(),
         Arc::new(AtomicUsize::new(0)),
-        Arc::new(Notify::new()),
     );
-    let (addr, acc_s, sw) = (l.local_addr().unwrap(), Arc::clone(&acc), Arc::clone(&stop));
+    let (addr, acc_s) = (l.local_addr().unwrap(), Arc::clone(&acc));
     let srv = tokio::spawn(async move {
         while let Ok((stream, _)) = l.accept().await {
             acc_s.fetch_add(1, Ordering::SeqCst);
-            let sw = Arc::clone(&sw);
-            let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                let sw = Arc::clone(&sw);
-                async move {
-                    if req.uri().path() == "/stalled" {
-                        sw.notified().await;
-                    }
+            let svc =
+                hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
                     let close = req.uri().path() == "/close";
                     let mut resp = Response::new(Full::new(
                         req.into_body().collect().await.unwrap().to_bytes(),
@@ -275,8 +268,7 @@ async fn proxy_transport_pools_reuses_retries_stale_and_times_out_504() {
                             .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
                     }
                     Ok::<_, std::convert::Infallible>(resp)
-                }
-            });
+                });
             tokio::spawn(async move {
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
@@ -299,29 +291,6 @@ async fn proxy_transport_pools_reuses_retries_stale_and_times_out_504() {
             && send_buf(addr, Method::POST, "/echo", b"4").await.2.as_ref() == b"4"
             && acc.load(Ordering::SeqCst) == 2
     );
-
-    // Forwarded request to stalled upstream returns 504.
-    let px = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let px_addr = px.local_addr().unwrap();
-    let px_task = tokio::spawn(async move {
-        let (stream, _) = px.accept().await.unwrap();
-        let svc =
-            hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
-                let d = Duration::from_millis(150);
-                Ok::<_, std::convert::Infallible>(
-                    ProxyTransport::forward_incoming_with_timeouts(addr, req, d, d, d).await,
-                )
-            });
-        let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-            .await;
-    });
-    assert_eq!(
-        send_buf(px_addr, Method::GET, "/stalled", b"").await.0,
-        S::GATEWAY_TIMEOUT
-    );
-    stop.notify_waiters();
-    px_task.abort();
     srv.abort();
 
     // Retry once on stale pooled connection.

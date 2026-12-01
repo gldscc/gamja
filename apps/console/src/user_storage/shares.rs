@@ -1,9 +1,8 @@
 //! Thin console policy wrapper around [`auth::user::remote_files::RemoteFilesStorage`].
 
 pub use auth::user::remote_files::FilesPortFactory;
-pub(super) use auth::user::remote_files::{
-    ContainerListCache, SHARE_CACHE_TTL as CONTAINER_CACHE_TTL,
-};
+#[cfg(test)]
+pub(super) use auth::user::remote_files::SHARE_CACHE_TTL as CONTAINER_CACHE_TTL;
 
 use auth::user::remote_files::{RemoteFilesPolicy, RemoteFilesStorage};
 use contracts::containers::Directory as ContainerDirectory;

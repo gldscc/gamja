@@ -22,7 +22,7 @@ use model::{DatasetId, Error, Result};
 use serde::Serialize;
 use std::{
     future::Future,
-    net::{Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc,
@@ -140,7 +140,6 @@ pub struct ConsoleNode {
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
     router: Option<ConsoleHttpServer>,
-    server: Option<auth::http::RunningServer>,
     authority: Option<Arc<auth::Authority>>,
     uploads_engine: Option<s3::Gateway>,
     metrics: Option<MetricsServerHandle>,
@@ -308,7 +307,7 @@ fn wire_auth_config(
     }
 }
 
-async fn start_console_http_servers(
+async fn start_console_http_server(
     config: &ConsoleConfig,
     router_cfg: RouterConfig,
     authority: Arc<auth::Authority>,
@@ -316,7 +315,7 @@ async fn start_console_http_servers(
     services: ControlServices,
     backends: &StorageBackends,
     drain_timeout: Duration,
-) -> Result<(auth::http::RunningServer, ConsoleHttpServer)> {
+) -> Result<ConsoleHttpServer> {
     let auth_ops = Arc::new(ConsoleAuthService::new(
         Arc::clone(&authority),
         controller.clone(),
@@ -329,10 +328,6 @@ async fn start_console_http_servers(
     ));
     let _ = shield.status().await;
 
-    let internal_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let server = Arc::clone(&authority)
-        .serve_with_shutdown_timeout(internal_bind, drain_timeout)
-        .await?;
     let endpoints = UserEndpointsResponse {
         s3: config.s3_endpoint.clone(),
         table: config.table_endpoint.clone(),
@@ -346,16 +341,14 @@ async fn start_console_http_servers(
     };
     let user_ops = Arc::new(UserOpsService::new(crate::user_ops::UserOpsParams {
         authority: Arc::clone(&authority),
-        authority_addr: server.local_addr(),
         ops: Arc::clone(&services.ops_proxy),
         bucket_storage: Arc::clone(&backends.bucket_storage),
         file_share_storage: Arc::clone(&backends.file_share_storage),
         public_origin: router_cfg.public_origin.clone(),
         endpoints,
     })?);
-    let router = start_router(crate::http_router::ConsoleRouterParams {
+    start_router(crate::http_router::ConsoleRouterParams {
         bind: config.bind,
-        authority_addr: server.local_addr(),
         authority,
         auth_ops,
         autopilot: services.autopilot,
@@ -365,8 +358,7 @@ async fn start_console_http_servers(
         cfg: router_cfg,
         drain_timeout,
     })
-    .await?;
-    Ok((server, router))
+    .await
 }
 
 impl ConsoleNode {
@@ -405,7 +397,7 @@ impl ConsoleNode {
         let authority =
             auth::Authority::new(Arc::clone(&backends.identity_state), auth_cfg).await?;
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
-        let (server, router) = start_console_http_servers(
+        let router = start_console_http_server(
             &config,
             router_cfg,
             Arc::clone(&authority),
@@ -427,7 +419,6 @@ impl ConsoleNode {
             drain_timeout,
             ready,
             router: Some(router),
-            server: Some(server),
             authority: Some(authority),
             uploads_engine: Some(uploads_engine),
             metrics,
@@ -457,9 +448,6 @@ impl ConsoleNode {
         }
         if let Some(router) = self.router.take() {
             capture_error(&mut failure, router.shutdown().await);
-        }
-        if let Some(server) = self.server.take() {
-            capture_error(&mut failure, server.shutdown().await);
         }
         if let Some(authority) = self.authority.take() {
             capture_error(

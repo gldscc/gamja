@@ -17,14 +17,18 @@ struct Command {
     target_share: Option<String>,
 }
 impl Authority {
-    pub(super) async fn storage_command(
+    pub(super) async fn storage_command<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         cookie: &str,
         csrf: &str,
         space: Space,
-    ) -> Result<Response<Full<Bytes>>> {
-        let q = body_json::<Command>(request).await?;
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let q: Command = body_json(request).await?;
         if q.version.is_empty() || q.version.len() > 128 {
             return Err(Error::InvalidArgument("source version required"));
         }

@@ -71,12 +71,16 @@ impl Authority {
         .await
         .map_err(|_| Error::ResourceExhausted("registry metadata worker failed".into()))?
     }
-    pub(super) async fn registry_response(
+    pub(super) async fn registry_response<B>(
         &self,
-        request: Request<Incoming>,
+        request: Request<B>,
         cookie: &str,
         csrf: &str,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         if self.config.console.is_none() {
             return Err(Error::NotFound);
         }
@@ -93,7 +97,7 @@ impl Authority {
         };
         if request.uri().path() == "/console/api/user/registry/command" {
             self.check_write_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
-            let c = body_json::<Command>(request).await?;
+            let c: Command = body_json(request).await?;
             if c.repository.len() > 255 {
                 return Err(Error::InvalidArgument("repository too long"));
             }
@@ -129,7 +133,7 @@ impl Authority {
             return json(&serde_json::json!({"ok":true}));
         }
         self.check_read_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
-        let q = body_json::<Query>(request).await?;
+        let q: Query = body_json(request).await?;
         if q.prefix.len() > 255
             || q.repository.as_ref().is_some_and(|s| s.len() > 255)
             || q.reference.as_ref().is_some_and(|s| s.len() > 128)
