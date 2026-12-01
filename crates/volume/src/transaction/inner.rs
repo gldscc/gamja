@@ -1,0 +1,295 @@
+//! `Store::Inner`, verified lock-order hierarchy, admission state, and RAII permits.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Condvar, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use arc_swap::ArcSwapOption;
+use model::{OrderedMutex, OrderedMutexGuard};
+
+use crate::{
+    Error, Result,
+    budget::{Budget, Class},
+    device::{Group, SegmentRef, SnapshotReader},
+};
+
+use super::{
+    cache, delta_overlay,
+    epoch::{EPOCH_SHARDS, PaddedEpochShard, ReadViewRegistry},
+    journal_admission::{self, NodeJournalAdmission},
+    pins::{PinHandle, SnapshotPinPolicy},
+    queue,
+};
+
+/// Verified strictly-ascending lock-order hierarchy for `Store::Inner`.
+pub(crate) const LOCK_LEVEL_DELTA_OVERLAY: u8 = 5;
+pub(crate) const LOCK_LEVEL_GROUP: u8 = 10;
+pub(crate) const LOCK_LEVEL_ADMISSION: u8 = 20;
+pub(crate) const LOCK_LEVEL_PENDING_FREE: u8 = 30;
+pub(crate) const LOCK_LEVEL_PIN_POLICY: u8 = 40;
+
+pub(crate) struct PublishedView {
+    pub(crate) reader: SnapshotReader,
+    pub(crate) filter: Arc<crate::tree::filter::PrefixFilter>,
+}
+
+pub(crate) struct Inner {
+    pub journal_segments: [OnceLock<Arc<crate::journal::Segments>>; crate::journal::DEVICES],
+    pub(crate) approved_backings: OnceLock<BTreeSet<String>>,
+    pub(super) node_journal_admission: OnceLock<Arc<NodeJournalAdmission>>,
+    pub metrics: crate::telemetry::Metrics,
+    pub(crate) delta_overlay: delta_overlay::DeltaOverlayManager,
+    pub group: OrderedMutex<LOCK_LEVEL_GROUP, Group>,
+    pub(crate) published: ArcSwapOption<PublishedView>,
+    pub(crate) filter_state: parking_lot::Mutex<Arc<crate::tree::filter::PrefixFilter>>,
+    pub budget: Budget,
+    pub cache: Arc<cache::Cache>,
+    pub(crate) read_views: Arc<ReadViewRegistry>,
+    pub admission: OrderedMutex<LOCK_LEVEL_ADMISSION, Admission>,
+    /// Sharded EBR epoch read-guard: physical snapshot reads hold their thread's shard read lock
+    /// while checking `SnapshotPin::revoked`; pin revocation acquires and releases write locks
+    /// across all 64 shards so no revoked snapshot can have an in-flight physical read when
+    /// segments are reclaimed.
+    pub(crate) read_epoch: [PaddedEpochShard; EPOCH_SHARDS],
+    pub(crate) pin_policy: OrderedMutex<LOCK_LEVEL_PIN_POLICY, SnapshotPinPolicy>,
+    /// Closed segments verified unreachable at `retired_at` generation, awaiting epoch advancement.
+    pub(crate) pending_free: OrderedMutex<LOCK_LEVEL_PENDING_FREE, BTreeMap<SegmentRef, u64>>,
+    pub(crate) pending_free_count: AtomicU64,
+    pub changed: Condvar,
+    pub fenced: AtomicBool,
+    pub last_pending_free_segments: AtomicU64,
+    pub id: [u8; 16],
+    pub(super) _metadata_pair_lease: Option<crate::budget::Lease>,
+}
+
+impl Inner {
+    pub fn reserve(&self, bytes: usize, class: Class) -> Result<crate::budget::Lease> {
+        self.budget.reserve(bytes, class)
+    }
+
+    pub(crate) fn lock_group(&self) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_GROUP, Group>> {
+        self.group.lock().map_err(|_| {
+            self.fenced.store(true, Ordering::Release);
+            lock_error()
+        })
+    }
+
+    pub(crate) fn lock_admission(
+        &self,
+    ) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_ADMISSION, Admission>> {
+        self.admission.lock().map_err(|_| {
+            self.fenced.store(true, Ordering::Release);
+            lock_error()
+        })
+    }
+
+    pub(crate) fn lock_pending_free(
+        &self,
+    ) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_PENDING_FREE, BTreeMap<SegmentRef, u64>>> {
+        self.pending_free.lock().map_err(|_| {
+            self.fenced.store(true, Ordering::Release);
+            lock_error()
+        })
+    }
+
+    pub(crate) fn lock_pin_policy(
+        &self,
+    ) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_PIN_POLICY, SnapshotPinPolicy>> {
+        self.pin_policy.lock().map_err(|_| {
+            self.fenced.store(true, Ordering::Release);
+            lock_error()
+        })
+    }
+}
+
+pub(crate) struct Admission {
+    pub draining: bool,
+    pub(super) collecting: bool,
+    pub(super) last_capacity_sweep: Option<u64>,
+    pub writers: usize,
+    pub overlay_writers: usize,
+    pub journal_appends: usize,
+    pub(super) journal_slots: Option<usize>,
+    read_views: Arc<ReadViewRegistry>,
+    pub waiters: usize,
+    pub(super) queue: Option<Box<queue::CommitQueue>>,
+    pub(super) journal_waiters: usize,
+}
+
+impl Admission {
+    pub(super) fn new(read_views: Arc<ReadViewRegistry>) -> Self {
+        Self {
+            draining: false,
+            collecting: false,
+            last_capacity_sweep: None,
+            writers: 0,
+            overlay_writers: 0,
+            journal_appends: 0,
+            journal_slots: None,
+            read_views,
+            waiters: 0,
+            queue: None,
+            journal_waiters: 0,
+        }
+    }
+
+    pub(crate) fn set_draining(&mut self) {
+        self.draining = true;
+        self.read_views.set_draining();
+    }
+
+    pub(crate) fn try_start_collection(&mut self) -> bool {
+        if self.is_closed() || !self.is_idle_non_view() {
+            return false;
+        }
+        if !self.read_views.try_start_collecting() {
+            return false;
+        }
+        self.collecting = true;
+        self.writers = 1;
+        true
+    }
+
+    fn finish_collection(&mut self) {
+        self.collecting = false;
+        self.writers -= 1;
+        self.read_views.finish_collecting();
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.draining || self.collecting
+    }
+
+    fn is_idle_non_view(&self) -> bool {
+        self.writers == 0
+            && self.overlay_writers == 0
+            && self.journal_appends == 0
+            && self.waiters == 0
+            && self.journal_waiters == 0
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        self.is_idle_non_view() && self.read_views.active_views() == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Writer,
+    Journal,
+    View,
+    Collection,
+}
+
+pub(crate) struct Permit {
+    // Return the local slot before waking the next user of the node slot.
+    pub(super) _local: AdmissionLease,
+    pub(super) shared: Option<journal_admission::NodeJournalPermit>,
+}
+
+impl Permit {
+    pub(super) fn new(inner: Arc<Inner>, kind: Kind) -> Self {
+        Self {
+            _local: AdmissionLease {
+                inner,
+                kind,
+                view_pin: None,
+                writer: matches!(kind, Kind::Writer)
+                    .then(queue::probe::WriterProbe::admitted)
+                    .flatten(),
+            },
+            shared: None,
+        }
+    }
+
+    pub(crate) fn new_view(inner: Arc<Inner>, pin: PinHandle) -> Self {
+        Self {
+            _local: AdmissionLease {
+                inner,
+                kind: Kind::View,
+                view_pin: Some(pin),
+                writer: None,
+            },
+            shared: None,
+        }
+    }
+}
+
+pub(super) struct AdmissionLease {
+    inner: Arc<Inner>,
+    kind: Kind,
+    view_pin: Option<PinHandle>,
+    pub(super) writer: Option<Box<queue::probe::WriterProbe>>,
+}
+
+impl Drop for AdmissionLease {
+    fn drop(&mut self) {
+        if matches!(self.kind, Kind::View) {
+            if let Some(pin) = self.view_pin.take()
+                && self.inner.read_views.release_view(&pin)
+            {
+                // Drain waits on `changed` while holding the admission mutex; acquire it before notifying.
+                let _admission = self.inner.lock_admission();
+                self.inner.changed.notify_all();
+            }
+            return;
+        }
+        let Ok(mut admission) = self.inner.lock_admission() else {
+            self.inner.changed.notify_all();
+            if matches!(self.kind, Kind::Collection)
+                && let Some(node) = self.inner.node_journal_admission.get()
+            {
+                node.notify_waiters();
+            }
+            return;
+        };
+        match self.kind {
+            Kind::Writer => admission.writers -= 1,
+            Kind::Journal => admission.journal_appends -= 1,
+            Kind::View => unreachable!("handled by lock-free ReadViewRegistry fast path"),
+            Kind::Collection => admission.finish_collection(),
+        };
+        let released = self
+            .writer
+            .as_ref()
+            .map(|_| model::io::trace::monotonic_ns());
+        // Writers do not wait for views. Drain does, and registers under this same mutex.
+        if admission.draining
+            || matches!(self.kind, Kind::Collection)
+            || (matches!(self.kind, Kind::Writer) && admission.waiters != 0)
+            || (matches!(self.kind, Kind::Journal)
+                && admission.journal_waiters != 0
+                && self.inner.node_journal_admission.get().is_none())
+        {
+            self.inner.changed.notify_all();
+        }
+        drop(admission);
+        if matches!(self.kind, Kind::Collection)
+            && let Some(node) = self.inner.node_journal_admission.get()
+        {
+            node.notify_waiters();
+        }
+        if let Some((writer, released)) = self.writer.as_ref().zip(released) {
+            writer.released(self.inner.id, released);
+        }
+    }
+}
+
+pub(crate) fn fenced() -> Error {
+    Error::OutcomeUnknown("raw store is fenced; reopen the Group before writing".to_owned())
+}
+
+pub(crate) fn lock_error() -> Error {
+    Error::ResourceExhausted("raw store lock is poisoned".to_owned())
+}
+
+pub(crate) fn reserve_working(inner: &Inner) -> Result<crate::budget::Lease> {
+    inner.reserve(
+        crate::tree::WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
+        Class::General,
+    )
+}

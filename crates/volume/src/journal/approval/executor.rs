@@ -1,151 +1,29 @@
 //! Bounded batched dispatch from admission through durable group commit and projection.
+
+mod barrier;
+mod dispatch;
+mod publication;
+#[cfg(test)]
+mod tests;
+
+pub use barrier::BarrierGuard;
+pub use publication::{BatchOutcomes, BatchPublication, Work};
+
 use super::{
-    Access, ApprovalJournal, BatchItems, BatchRecord, Checkpoint, Decision, MAX_BATCH, Payload,
-    PendingStatus, Receipt, ReplicatedRecord, Schedule, check_footprint, replay::Lane,
+    Access, ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus, Receipt,
+    ReplicatedRecord, Schedule, check_footprint,
 };
+#[cfg(test)]
+use super::{BatchRecord, MAX_BATCH};
 use crate::{
     Error, Result, Transaction,
     budget::MemoryLease,
     journal::{BarrierCounts, PublishedRecord, Record},
 };
 use std::{
-    cell::Cell,
     sync::{Condvar, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
-
-const BARRIER_POLL: Duration = Duration::from_millis(50);
-
-/// Per-item results returned by one batched dispatch cycle.
-pub type BatchOutcomes<T> = BatchItems<(Receipt, Result<T>)>;
-
-/// One worker owns either a single barrier or a batch of 1..=MAX_BATCH mutually
-/// non-conflicting mutations on one physical lane until all outcomes settle.
-pub enum Work<'a, D> {
-    Barrier(Receipt, D),
-    Mutations(BatchItems<(Receipt, D)>, BatchPublication<'a>),
-}
-
-/// Single-use reservation for one physical approval lane committing a batch of 1..=MAX_BATCH items.
-pub struct BatchPublication<'a> {
-    lane: &'a Lane<'a>,
-    batch_len: usize,
-    published_mask: &'a Cell<u8>,
-    attempted_mask: &'a Cell<u8>,
-    journal: &'a ApprovalJournal,
-}
-
-impl BatchPublication<'_> {
-    pub fn belongs_to(&self, store: &crate::Store) -> bool {
-        std::ptr::eq(self.journal.store(), store)
-    }
-
-    pub fn healthy(&self) -> Result<()> {
-        self.journal.healthy()
-    }
-
-    pub fn fence(&self) {
-        self.journal.fence();
-    }
-
-    /// Derive the deterministic operation identity for survivor `survivor_offset` (0..K)
-    /// while this lane is exclusively reserved.
-    pub fn operation_id(&self, survivor_offset: usize, part: u8) -> Result<u128> {
-        self.lane.operation_id_at(survivor_offset, part)
-    }
-
-    /// Persist all surviving mutations in one contiguous group-commit batch (one proof barrier)
-    /// and project every durable record into the caller's read views before advancing visibility.
-    pub fn commit_batch(
-        self,
-        records: &mut [BatchRecord<'_>],
-        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
-    ) -> Result<(usize, Vec<PublishedRecord>)> {
-        let mask = self.validate_records(records)?;
-        self.attempted_mask.set(mask);
-        let result = self.lane.approve_batch(records, project);
-        if result.is_ok() {
-            self.published_mask.set(mask);
-        } else if matches!(result, Err(Error::OutcomeUnknown(_))) {
-            self.journal.fence();
-        }
-        result
-    }
-
-    /// Persist surviving mutations with `GJA2` replicated headers, invoke `after_local_durable`
-    /// BEFORE projecting into read views or advancing `visible[lane]`, and fence with
-    /// `OutcomeUnknown` if replication fails.
-    pub fn commit_batch_replicated(
-        self,
-        term: u64,
-        records: &mut [BatchRecord<'_>],
-        after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
-        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
-    ) -> Result<(usize, Vec<PublishedRecord>)> {
-        let mask = self.validate_records(records)?;
-        self.attempted_mask.set(mask);
-        let result =
-            self.lane
-                .approve_batch_replicated(term, records, after_local_durable, project);
-        if result.is_ok() {
-            self.published_mask.set(mask);
-        } else if matches!(result, Err(Error::OutcomeUnknown(_))) {
-            self.journal.fence();
-        }
-        result
-    }
-
-    fn validate_records(&self, records: &[BatchRecord<'_>]) -> Result<u8> {
-        if records.is_empty() || records.len() > self.batch_len {
-            return Err(Error::InvalidArgument(
-                "approval batch publication exceeds reserved work",
-            ));
-        }
-        let mut mask = 0u8;
-        for record in records.iter() {
-            if record.batch_index >= self.batch_len {
-                return Err(Error::InvalidArgument(
-                    "approval batch item index out of bounds",
-                ));
-            }
-            let bit = 1u8 << record.batch_index;
-            if mask & bit != 0 {
-                return Err(Error::InvalidArgument(
-                    "duplicate approval batch item index",
-                ));
-            }
-            mask |= bit;
-        }
-        Ok(mask)
-    }
-}
-
-/// An inline barrier that holds its registered footprint until dropped without
-/// occupying a physical approval lane or dispatch worker.
-pub struct BarrierGuard<'a, F, D, const SLOTS: usize> {
-    executor: &'a Executor<F, D, SLOTS>,
-    receipt: Receipt,
-}
-
-impl<F, D, const SLOTS: usize> BarrierGuard<'_, F, D, SLOTS> {
-    pub fn receipt(&self) -> Receipt {
-        self.receipt
-    }
-}
-
-impl<F, D, const SLOTS: usize> Drop for BarrierGuard<'_, F, D, SLOTS> {
-    fn drop(&mut self) {
-        let Ok(mut schedule) = self.executor.schedule.lock() else {
-            self.executor.journal.fence();
-            self.executor.notify_all();
-            return;
-        };
-        let footprint = schedule.finish(self.receipt);
-        self.executor.notify_all();
-        drop(schedule);
-        drop(footprint);
-    }
-}
 
 /// Fixed worker storage is charged to the Store. Deep footprint and payload
 /// storage remains covered by the ingress request credits carried by F and D.
@@ -185,43 +63,6 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             ));
         }
         schedule.register_canonical(footprint)
-    }
-
-    /// Register a canonical footprint and wait inline until all conflicting
-    /// predecessors settle, then hold the footprint until the guard drops.
-    pub fn enter_barrier<R: Ord>(&self, footprint: F) -> Result<BarrierGuard<'_, F, D, SLOTS>>
-    where
-        F: AsRef<[Access<R>]>,
-    {
-        check_footprint(footprint.as_ref())?;
-        let mut schedule = self.lock()?;
-        self.journal.healthy()?;
-        if schedule.closed || self.journal.store().is_draining() {
-            return Err(Error::ResourceExhausted(
-                "approval Store admission is closed".into(),
-            ));
-        }
-        let receipt = schedule.register_barrier_waiting(footprint)?;
-        loop {
-            if let Err(error) = self.journal.healthy() {
-                let canceled = schedule.cancel(receipt);
-                self.notify_all();
-                drop(schedule);
-                drop(canceled);
-                return Err(error);
-            }
-            if schedule.try_activate_barrier(receipt)? {
-                return Ok(BarrierGuard {
-                    executor: self,
-                    receipt,
-                });
-            }
-            schedule = self
-                .barrier_changed
-                .wait_timeout(schedule, BARRIER_POLL)
-                .map_err(|_| self.poisoned())?
-                .0;
-        }
     }
 
     pub fn prepared(&self, receipt: Receipt, decision: D) -> Result<()> {
@@ -343,181 +184,6 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         }
     }
 
-    /// Called by a bounded background worker. Dispatches either 1 barrier or
-    /// 1..=MAX_BATCH mutually non-conflicting mutations on one physical lane.
-    /// Deliver returned outcomes to requesters after this function returns, once
-    /// all footprints and the lane have been released.
-    pub fn dispatch_batch<T>(
-        &self,
-        wait: Duration,
-        run: impl FnOnce(Work<'_, D>) -> BatchOutcomes<T>,
-    ) -> Result<Option<BatchOutcomes<T>>> {
-        enum DispatchPlan<D> {
-            Barrier(Receipt, D),
-            Mutations(BatchItems<(Receipt, D)>),
-        }
-
-        let started = Instant::now();
-        let (plan, lane) = {
-            let mut schedule = self.lock()?;
-            loop {
-                self.journal.healthy()?;
-                if schedule.closed && schedule.active == 0 {
-                    return Ok(None);
-                }
-                if let Some(next_is_barrier) = schedule.next_is_barrier() {
-                    if next_is_barrier {
-                        if let Some((receipt, decision)) = schedule.take_barrier() {
-                            break (DispatchPlan::Barrier(receipt, decision), None);
-                        }
-                    } else {
-                        match self.journal.claim_lane() {
-                            Ok((lane, free_slots)) => {
-                                let mutations = schedule.take_mutation_batch(free_slots);
-                                if !mutations.is_empty() {
-                                    break (DispatchPlan::Mutations(mutations), Some(lane));
-                                }
-                                drop(lane);
-                            }
-                            Err(Error::ResourceExhausted(_)) => {
-                                if let Some((receipt, decision)) = schedule.take_barrier() {
-                                    break (DispatchPlan::Barrier(receipt, decision), None);
-                                }
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                }
-                let remaining = wait.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Ok(None);
-                }
-                schedule = self
-                    .changed
-                    .wait_timeout(schedule, remaining)
-                    .map_err(|_| self.poisoned())?
-                    .0;
-            }
-        };
-
-        let mut receipts = [None; MAX_BATCH];
-        let count = match &plan {
-            DispatchPlan::Barrier(receipt, _) => {
-                receipts[0] = Some(*receipt);
-                1
-            }
-            DispatchPlan::Mutations(batch) => {
-                for (idx, (receipt, _)) in batch.iter().enumerate() {
-                    receipts[idx] = Some(*receipt);
-                }
-                batch.len()
-            }
-        };
-        let mut unsettled = UnsettledBatch {
-            executor: self,
-            receipts,
-            len: count,
-            armed: true,
-        };
-
-        let is_mutation = lane.is_some();
-        let published_mask = Cell::new(0u8);
-        let attempted_mask = Cell::new(0u8);
-        let work = match (plan, lane.as_ref()) {
-            (DispatchPlan::Mutations(batch), Some(lane)) => Work::Mutations(
-                batch,
-                BatchPublication {
-                    lane,
-                    batch_len: count,
-                    published_mask: &published_mask,
-                    attempted_mask: &attempted_mask,
-                    journal: &self.journal,
-                },
-            ),
-            (DispatchPlan::Barrier(receipt, decision), None) => Work::Barrier(receipt, decision),
-            _ => {
-                return Err(Error::OutcomeUnknown(
-                    "invalid approval dispatch state".into(),
-                ));
-            }
-        };
-
-        let mut outcomes = run(work);
-        let valid_shape = outcomes.len() == count
-            && outcomes
-                .iter()
-                .enumerate()
-                .all(|(idx, (receipt, _))| Some(*receipt) == receipts[idx]);
-        if !valid_shape {
-            self.journal.fence();
-            let mut failed = BatchOutcomes::new();
-            for receipt in receipts[..count].iter().flatten() {
-                failed.push((
-                    *receipt,
-                    Err(Error::OutcomeUnknown(
-                        "approval worker returned mismatched batch outcomes".into(),
-                    )),
-                ));
-            }
-            return Ok(Some(failed));
-        }
-
-        let published = published_mask.get();
-        let attempted = attempted_mask.get();
-        if is_mutation {
-            for idx in 0..count {
-                let bit = 1u8 << idx;
-                let was_published = published & bit != 0;
-                match (&outcomes[idx].1, was_published) {
-                    (Ok(_), false) => {
-                        outcomes[idx].1 = Err(Error::Conflict(
-                            "approval worker returned without publishing".into(),
-                        ));
-                    }
-                    (Err(error), true) => {
-                        let message = format!("worker failed after approval: {error}");
-                        outcomes[idx].1 = Err(Error::OutcomeUnknown(message));
-                        self.journal.fence();
-                    }
-                    (Err(Error::OutcomeUnknown(_)), false) => {
-                        self.journal.fence();
-                    }
-                    _ => {}
-                }
-            }
-        } else if matches!(outcomes[0].1, Err(Error::OutcomeUnknown(_))) {
-            self.journal.fence();
-        }
-
-        if let Err(fence_error) = self.journal.healthy() {
-            for idx in 0..count {
-                let bit = 1u8 << idx;
-                let uncertain_item =
-                    !is_mutation || (attempted & bit != 0) || outcomes[idx].1.is_ok();
-                if uncertain_item && !matches!(outcomes[idx].1, Err(Error::OutcomeUnknown(_))) {
-                    outcomes[idx].1 = Err(Error::OutcomeUnknown(fence_error.to_string()));
-                }
-            }
-            // Drop `unsettled` armed to fence queued successors and release all batch footprints.
-            return Ok(Some(outcomes));
-        }
-
-        let mut footprints: [Option<F>; MAX_BATCH] = std::array::from_fn(|_| None);
-        let mut schedule = self.lock()?;
-        for (idx, receipt) in receipts[..count].iter().enumerate() {
-            let receipt = receipt
-                .ok_or_else(|| Error::OutcomeUnknown("missing approval batch receipt".into()))?;
-            footprints[idx] = Some(schedule.finish(receipt)?);
-        }
-        // Release the lane and signal waiters under the same schedule lock.
-        drop(lane);
-        unsettled.armed = false;
-        self.notify_all();
-        drop(schedule);
-        drop(footprints);
-        Ok(Some(outcomes))
-    }
-
     pub fn checkpoint<'store>(
         &'store self,
         maximum: usize,
@@ -603,35 +269,3 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         Error::OutcomeUnknown("approval executor lost its schedule; reopen the Store".into())
     }
 }
-
-struct UnsettledBatch<'a, F, D, const SLOTS: usize> {
-    executor: &'a Executor<F, D, SLOTS>,
-    receipts: [Option<Receipt>; MAX_BATCH],
-    len: usize,
-    armed: bool,
-}
-
-impl<F, D, const SLOTS: usize> Drop for UnsettledBatch<'_, F, D, SLOTS> {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut footprints: [Option<Result<F>>; MAX_BATCH] = std::array::from_fn(|_| None);
-            self.executor.journal.fence();
-            let Ok(mut schedule) = self.executor.schedule.lock() else {
-                self.executor.notify_all();
-                return;
-            };
-            schedule.closed = true;
-            for (idx, receipt) in self.receipts[..self.len].iter().enumerate() {
-                if let Some(receipt) = receipt {
-                    footprints[idx] = Some(schedule.finish(*receipt));
-                }
-            }
-            self.executor.notify_all();
-            drop(schedule);
-            drop(footprints);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests;

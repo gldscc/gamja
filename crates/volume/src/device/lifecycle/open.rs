@@ -158,86 +158,28 @@ impl Group {
 
     fn open_with_repair(paths: &[PathBuf], repair: Repair) -> Result<Self> {
         direct_io::verify_io_backend()?;
-        if paths.is_empty() || paths.len() > format::MAX_DEVICES {
-            return Err(Error::InvalidArgument("open requires 1..=32 local devices"));
-        }
-        let mut devices = Vec::with_capacity(paths.len());
-        let inventory = Arc::new(crate::space::BankCache::default());
-        for path in paths {
-            let physical = if repair == Repair::Inspect {
-                Physical::open_image_for_inspection(path)?
-            } else {
-                Physical::open(path)?
-            };
-            let mut bytes = AlignedPage::zeroed();
-            io::read(&physical.file, 0, bytes.as_mut_slice())?;
-            let header = DeviceHeader::decode(&bytes)?;
-            if physical.capacity < header.initial_capacity {
-                return Err(Error::Corruption(
-                    "device shrank below formatted capacity".into(),
-                ));
-            }
-            if devices
-                .iter()
-                .any(|d: &Device| d.header.uuid == header.uuid || d.header.id == header.id)
-            {
-                return Err(Error::Conflict("duplicate device UUID or ID".into()));
-            }
-            devices.push(Device {
-                capacity: physical.capacity,
-                tail: format::DATA_START,
-                needs_flush: false,
-                physical,
-                header,
-                cache: Mutex::new(HeaderEntries::default()),
-                bank: 0,
-                bank_digest: [0; 32],
-                free_cursor: 0,
-                data: None,
-                metadata: None,
-                inventory: inventory.clone(),
-            });
-        }
-        devices.sort_by_key(|d| d.header.id);
-        if !devices[0].header.control
-            || devices[0].header.id != 0
-            || devices.iter().skip(1).any(|d| d.header.control)
-        {
-            return Err(Error::Corruption(
-                "exactly one control device is required".into(),
-            ));
-        }
-        let group = devices[0].header.group;
-        if devices.iter().any(|d| d.header.group != group) {
-            return Err(Error::Conflict("devices belong to different groups".into()));
-        }
-        let header = &devices[0].header;
+        let mut devices = open_member_devices(paths, repair)?;
         let RootSelection {
             root_slot,
             committed,
             witness,
             offsets,
-            valid_witnesses: [a, b],
-        } = RootSelection::read(&devices[0].physical.file, header)?;
-        if committed.members.len() != devices.len() {
-            return Err(Error::Conflict(
-                "device set does not match authoritative membership; no implicit join".into(),
-            ));
+            valid_witnesses,
+        } = RootSelection::read(&devices[0].physical.file, &devices[0].header)?;
+        bind_committed_members(&mut devices, &committed)?;
+
+        let mut result = Self::from_recovered(devices, committed, root_slot);
+        for i in 0..result.devices.len() {
+            result.verify_bank(i)?;
         }
-        for (device, member) in devices.iter_mut().zip(&committed.members) {
-            if device.header.id != member.id
-                || device.header.uuid != member.uuid
-                || device.physical.capacity < member.capacity
-                || member.capacity < device.header.initial_capacity
-            {
-                return Err(Error::Corruption(
-                    "member missing, shrunk, or identity mismatch".into(),
-                ));
-            }
-            device.restore_committed(member);
-        }
+        result.repair_witness_pair(&witness, offsets, valid_witnesses, repair)?;
+        result.verify_and_repair_device_transitions(repair)?;
+        Ok(result)
+    }
+
+    fn from_recovered(devices: Vec<Device>, committed: Root, root_slot: usize) -> Self {
         let initial_gen = committed.generation;
-        let mut result = Self {
+        Self {
             commit_metrics: None,
             devices,
             committed,
@@ -257,67 +199,165 @@ impl Group {
             prev_root_slot_gen: 0,
             prev_root_slot_bank_differs: true,
             last_bank_swap_gen: initial_gen,
-        };
-        for i in 0..result.devices.len() {
-            result.verify_bank(i)?;
         }
-        if !a || !b {
-            debug_assert!(a || b, "selected root must have at least one valid witness");
+    }
+
+    fn repair_witness_pair(
+        &mut self,
+        witness: &Witness,
+        offsets: [u64; 2],
+        valid_witnesses: [bool; 2],
+        repair: Repair,
+    ) -> Result<()> {
+        let [a, b] = valid_witnesses;
+        if a && b {
+            return Ok(());
+        }
+        debug_assert!(a || b, "selected root must have at least one valid witness");
+        repair.apply_required(|| {
+            // Leave the sole valid witness intact if repair is interrupted.
+            let page = witness.encode();
+            self.write_page(0, if a { offsets[1] } else { offsets[0] }, &page)?;
+            self.flush(0)
+        })
+    }
+
+    fn verify_and_repair_device_transitions(&mut self, repair: Repair) -> Result<()> {
+        for i in 0..self.devices.len() {
+            self.verify_replacement_transition(i, repair)?;
+            self.verify_device_activation(i, repair)?;
+        }
+        Ok(())
+    }
+
+    fn verify_replacement_transition(&mut self, index: usize, repair: Repair) -> Result<()> {
+        let mut transition = [0; PAGE_BYTES];
+        io::read(
+            &self.devices[index].physical.file,
+            format::transition::TARGET_OFFSET,
+            &mut transition,
+        )?;
+        let Ok(mut record) = format::transition::Record::decode(&transition) else {
+            return Ok(());
+        };
+        if !self.devices[index].header.replacement
+            || !matches!(
+                record.phase,
+                format::transition::Phase::PendingTarget
+                    | format::transition::Phase::ActivatedTarget
+            )
+        {
+            return Ok(());
+        }
+        if !record.matches_target(&self.devices[index].header, self.generation()) {
+            return Err(Error::Corruption(
+                "replacement activation identity mismatch".into(),
+            ));
+        }
+        if record.phase == format::transition::Phase::PendingTarget {
             repair.apply_required(|| {
-                // Leave the sole valid witness intact if repair is interrupted.
-                let page = witness.encode();
-                result.write_page(0, if a { offsets[1] } else { offsets[0] }, &page)?;
-                result.flush(0)
+                record.phase = format::transition::Phase::ActivatedTarget;
+                self.write_page(index, format::transition::TARGET_OFFSET, &record.encode())?;
+                self.flush(index)
             })?;
         }
-        for i in 0..result.devices.len() {
-            let mut transition = [0; PAGE_BYTES];
-            io::read(
-                &result.devices[i].physical.file,
-                format::transition::TARGET_OFFSET,
-                &mut transition,
-            )?;
-            if let Ok(mut record) = format::transition::Record::decode(&transition)
-                && result.devices[i].header.replacement
-                && matches!(
-                    record.phase,
-                    format::transition::Phase::PendingTarget
-                        | format::transition::Phase::ActivatedTarget
-                )
-            {
-                if !record.matches_target(&result.devices[i].header, result.generation()) {
-                    return Err(Error::Corruption(
-                        "replacement activation identity mismatch".into(),
-                    ));
-                }
-                if record.phase == format::transition::Phase::PendingTarget {
-                    repair.apply_required(|| {
-                        record.phase = format::transition::Phase::ActivatedTarget;
-                        result.write_page(
-                            i,
-                            format::transition::TARGET_OFFSET,
-                            &record.encode(),
-                        )?;
-                        result.flush(i)
-                    })?;
-                }
-            }
-            let mut activation = [0; PAGE_BYTES];
-            io::read(
-                &result.devices[i].physical.file,
-                format::ACTIVATION_OFFSET,
-                &mut activation,
-            )?;
-            if !format::activated(&activation, &result.devices[i].header) {
-                repair.apply_required(|| {
-                    let encoded = format::activation(&result.devices[i].header);
-                    result.write_page(i, format::ACTIVATION_OFFSET, &encoded)?;
-                    result.flush(i)
-                })?;
-            }
-        }
-        Ok(result)
+        Ok(())
     }
+
+    fn verify_device_activation(&mut self, index: usize, repair: Repair) -> Result<()> {
+        let mut activation = [0; PAGE_BYTES];
+        io::read(
+            &self.devices[index].physical.file,
+            format::ACTIVATION_OFFSET,
+            &mut activation,
+        )?;
+        if !format::activated(&activation, &self.devices[index].header) {
+            repair.apply_required(|| {
+                let encoded = format::activation(&self.devices[index].header);
+                self.write_page(index, format::ACTIVATION_OFFSET, &encoded)?;
+                self.flush(index)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn open_member_devices(paths: &[PathBuf], repair: Repair) -> Result<Vec<Device>> {
+    if paths.is_empty() || paths.len() > format::MAX_DEVICES {
+        return Err(Error::InvalidArgument("open requires 1..=32 local devices"));
+    }
+    let mut devices = Vec::with_capacity(paths.len());
+    let inventory = Arc::new(crate::space::BankCache::default());
+    for path in paths {
+        let physical = if repair == Repair::Inspect {
+            Physical::open_image_for_inspection(path)?
+        } else {
+            Physical::open(path)?
+        };
+        let mut bytes = AlignedPage::zeroed();
+        io::read(&physical.file, 0, bytes.as_mut_slice())?;
+        let header = DeviceHeader::decode(&bytes)?;
+        if physical.capacity < header.initial_capacity {
+            return Err(Error::Corruption(
+                "device shrank below formatted capacity".into(),
+            ));
+        }
+        if devices
+            .iter()
+            .any(|d: &Device| d.header.uuid == header.uuid || d.header.id == header.id)
+        {
+            return Err(Error::Conflict("duplicate device UUID or ID".into()));
+        }
+        devices.push(Device {
+            capacity: physical.capacity,
+            tail: format::DATA_START,
+            needs_flush: false,
+            physical,
+            header,
+            cache: Mutex::new(HeaderEntries::default()),
+            bank: 0,
+            bank_digest: [0; 32],
+            free_cursor: 0,
+            data: None,
+            metadata: None,
+            inventory: inventory.clone(),
+        });
+    }
+    devices.sort_by_key(|d| d.header.id);
+    if !devices[0].header.control
+        || devices[0].header.id != 0
+        || devices.iter().skip(1).any(|d| d.header.control)
+    {
+        return Err(Error::Corruption(
+            "exactly one control device is required".into(),
+        ));
+    }
+    let group = devices[0].header.group;
+    if devices.iter().any(|d| d.header.group != group) {
+        return Err(Error::Conflict("devices belong to different groups".into()));
+    }
+    Ok(devices)
+}
+
+fn bind_committed_members(devices: &mut [Device], committed: &Root) -> Result<()> {
+    if committed.members.len() != devices.len() {
+        return Err(Error::Conflict(
+            "device set does not match authoritative membership; no implicit join".into(),
+        ));
+    }
+    for (device, member) in devices.iter_mut().zip(&committed.members) {
+        if device.header.id != member.id
+            || device.header.uuid != member.uuid
+            || device.physical.capacity < member.capacity
+            || member.capacity < device.header.initial_capacity
+        {
+            return Err(Error::Corruption(
+                "member missing, shrunk, or identity mismatch".into(),
+            ));
+        }
+        device.restore_committed(member);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
