@@ -7,13 +7,17 @@ pub mod http_json;
 pub mod protocol;
 pub mod qos;
 pub mod quic;
+mod runtime;
 pub mod tcp_mux;
 
+pub(crate) use runtime::{RpcRequestBody, RpcResponse, RpcResponseBody, block_on_rpc, rpc_runtime};
+
 use self::{
-    frame::{QosTier, RequestHead, STREAM_CHUNK_BYTES},
+    frame::{QosTier, RequestHead},
     protocol::alloc_stream_id,
     qos::{opcode_for_route, tier_for_request},
     quic::QuicConnectFailure,
+    runtime::pump_reader_chunks,
     tcp_mux::TcpMuxClient,
 };
 use crate::tls::ClientTlsConfig;
@@ -22,197 +26,14 @@ use bytes::Bytes;
 use hyper::HeaderMap;
 use model::{Error, MutexExt, Result};
 use std::{
-    future::Future,
-    io::{self, Read},
+    io::Read,
     net::SocketAddr,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-
-static RPC_RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
-    OnceLock::new();
-
-pub(crate) fn rpc_io_worker_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(2, |n| n.get())
-        .clamp(2, 8)
-}
-
-pub(crate) fn rpc_runtime() -> Result<&'static tokio::runtime::Runtime> {
-    let entry = RPC_RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(rpc_io_worker_threads())
-            .thread_name("gamja-rpc-client")
-            .enable_all()
-            .build()
-            .map_err(|err| format!("failed to initialize GJRPC01 client Tokio runtime: {err}"))
-    });
-    entry
-        .as_ref()
-        .map_err(|msg| Error::OutcomeUnknown(msg.clone()))
-}
-
-/// Execute an async RPC future safely from either a sync thread or inside an existing Tokio runtime.
-pub(crate) fn block_on_rpc<F, T>(fut: F) -> Result<T>
-where
-    F: Future<Output = Result<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    let rt = rpc_runtime()?;
-    if tokio::runtime::Handle::try_current().is_ok() {
-        // Sync-to-async bridge onto dedicated RPC_RUNTIME when invoked from sync traits.
-        #[allow(clippy::disallowed_methods)]
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rt.spawn(async move {
-            let _ = tx.send(fut.await);
-        });
-        rx.recv()
-            .map_err(|_| Error::OutcomeUnknown("GJRPC01 runtime task dropped".into()))?
-    } else {
-        rt.block_on(fut)
-    }
-}
-
-pub(crate) enum RpcRequestBody<'a> {
-    Bytes(&'a [u8]),
-    #[cfg_attr(not(test), allow(dead_code))]
-    Owned(Bytes),
-    Reader(&'a mut dyn Read),
-}
-
-pub(crate) struct RpcResponse {
-    pub status: u16,
-    pub headers: HeaderMap,
-    pub body: RpcResponseBody,
-}
-
-impl RpcResponse {
-    pub(crate) fn buffered(status: u16, headers: HeaderMap, bytes: Bytes) -> Self {
-        Self {
-            status,
-            headers,
-            body: RpcResponseBody::Buffered { bytes, pos: 0 },
-        }
-    }
-
-    pub(crate) fn is_success(&self) -> bool {
-        (200..300).contains(&self.status)
-    }
-
-    pub(crate) fn headers(&self) -> &HeaderMap {
-        &self.headers
-    }
-
-    pub(crate) fn into_reader(self) -> RpcResponseBody {
-        self.body
-    }
-}
-
-pub(crate) enum RpcResponseBody {
-    Buffered {
-        bytes: Bytes,
-        pos: usize,
-    },
-    Stream {
-        rx: tokio::sync::mpsc::Receiver<Result<Bytes>>,
-        current: Bytes,
-        pos: usize,
-        ended: bool,
-    },
-}
-
-impl RpcResponseBody {
-    pub(crate) fn stream(rx: tokio::sync::mpsc::Receiver<Result<Bytes>>) -> Self {
-        Self::Stream {
-            rx,
-            current: Bytes::new(),
-            pos: 0,
-            ended: false,
-        }
-    }
-}
-
-fn recv_stream_chunk(
-    rx: &mut tokio::sync::mpsc::Receiver<Result<Bytes>>,
-) -> io::Result<Option<Result<Bytes>>> {
-    match tokio::runtime::Handle::try_current() {
-        Err(_) => Ok(rx.blocking_recv()),
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            Ok(tokio::task::block_in_place(|| rx.blocking_recv()))
-        }
-        Ok(_) => {
-            // `blocking_recv` and `block_in_place` panic inside a `CurrentThread` runtime.
-            // Poll briefly when the producer runs on `RPC_RUNTIME`, otherwise return a clean I/O error.
-            for _ in 0..100 {
-                match rx.try_recv() {
-                    Ok(item) => return Ok(Some(item)),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(None),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                        // Brief OS-thread poll when CurrentThread runtime cannot block_in_place.
-                        #[allow(clippy::disallowed_methods)]
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
-            }
-            Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "cannot block on streaming RPC response from a current-thread Tokio runtime",
-            ))
-        }
-    }
-}
-
-impl Read for RpcResponseBody {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        match self {
-            Self::Buffered { bytes, pos } => {
-                if *pos >= bytes.len() {
-                    return Ok(0);
-                }
-                let n = buf.len().min(bytes.len() - *pos);
-                buf[..n].copy_from_slice(&bytes[*pos..*pos + n]);
-                *pos += n;
-                Ok(n)
-            }
-            Self::Stream {
-                rx,
-                current,
-                pos,
-                ended,
-            } => {
-                while *pos >= current.len() && !*ended {
-                    match recv_stream_chunk(rx)? {
-                        Some(Ok(next)) => {
-                            *current = next;
-                            *pos = 0;
-                        }
-                        Some(Err(err)) => {
-                            *ended = true;
-                            return Err(io::Error::other(err.to_string()));
-                        }
-                        None => {
-                            *ended = true;
-                            return Ok(0);
-                        }
-                    }
-                }
-                if *pos >= current.len() {
-                    return Ok(0);
-                }
-                let n = buf.len().min(current.len() - *pos);
-                buf[..n].copy_from_slice(&current[*pos..*pos + n]);
-                *pos += n;
-                Ok(n)
-            }
-        }
-    }
-}
 
 enum ActiveSession {
     Quic {
@@ -563,30 +384,17 @@ impl RpcClient {
     }
 }
 
-fn pump_reader_chunks(reader: &mut dyn Read, mut send_chunk: impl FnMut(Result<Bytes>) -> bool) {
-    // Feed 64 KiB chunks synchronously without buffering the whole upload in memory.
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if !send_chunk(Ok(Bytes::copy_from_slice(&buf[..n]))) {
-                    break;
-                }
-            }
-            Err(err) => {
-                let _ = send_chunk(Err(Error::Io(err)));
-                break;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use self::frame::{FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, QosTier, ResponseHead};
+    use self::{
+        frame::{
+            FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, QosTier, ResponseHead,
+            STREAM_CHUNK_BYTES,
+        },
+        runtime::rpc_io_worker_threads,
+    };
     use super::*;
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
 
