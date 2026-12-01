@@ -1,13 +1,9 @@
+use model::MutexExt;
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
+use super::super::common::{NewSessionParams, create_output, new_session, validate_create_request};
 use super::{records::*, *};
-use crate::{
-    Gateway,
-    authentication::authorize,
-    object::{ObjectMeta, now, reject_unsupported_headers, validate_metadata},
-    server::spool::random_id,
-};
-use model::MutexExt;
+use crate::{Gateway, authentication::authorize, object::now, server::spool::random_id};
 
 pub(crate) async fn create(
     gateway: &Gateway,
@@ -20,56 +16,39 @@ pub(crate) async fn create(
         .and_then(|i| i.metadata.clone());
     let principal = crate::authentication::owner(&gateway.state, &req)?;
     let dataset = authorize(&gateway.state, &req, &req.input.bucket, true)?;
-    reject_unsupported_headers(&req.headers)?;
-    let content_encoding = crate::object::encoding::request(
-        req.input.content_encoding.as_deref(),
-        &req.headers,
-        false,
-    )?;
-    if req.input.key.is_empty() || req.input.key.len() > 4096 {
-        return Err(s3s::s3_error!(InvalidArgument));
-    }
     let metadata = req.input.metadata.unwrap_or_default();
-    validate_metadata(&metadata)?;
+    let content_encoding = validate_create_request(
+        &req.headers,
+        &req.input.key,
+        req.input.content_encoding.as_deref(),
+        &metadata,
+    )?;
     let _lock = gateway.state.create_lock.lock().await;
     let state = gateway.state.clone();
+    let bucket = req.input.bucket;
+    let key = req.input.key;
+    let content_type = req.input.content_type;
+    let checksum_algorithm = req.input.checksum_algorithm;
     let (bucket, key, id) = gateway
         .blocking(move || {
             let _request_lease = request_lease;
             let id = random_id()?;
-            let created = now();
-            let bucket = req.input.bucket;
-            let key = req.input.key;
+            let session = new_session(NewSessionParams {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                owner: principal,
+                created: now(),
+                content_type,
+                content_encoding,
+                metadata,
+                checksum_algorithm,
+            });
             let upload = Upload {
                 id: id.clone(),
                 web,
                 dataset: dataset.0,
                 sequence: 0,
-                session: Session {
-                    version: 1,
-                    bucket: bucket.clone(),
-                    key: key.clone(),
-                    owner: principal.clone(),
-                    created,
-                    touched: created,
-                    metadata: ObjectMeta {
-                        version: contracts::object_meta::S3_METADATA_VERSION,
-                        etag: String::new(),
-                        content_type: req
-                            .input
-                            .content_type
-                            .unwrap_or_else(|| "application/octet-stream".to_owned()),
-                        content_encoding,
-                        metadata,
-                        modified: created,
-                        checksums: Default::default(),
-                    },
-                    completed: None,
-                    checksum_algorithm: req
-                        .input
-                        .checksum_algorithm
-                        .map(|algorithm| algorithm.as_str().to_owned()),
-                },
+                session,
                 phase: Phase::Open,
                 inflight: None,
             };
@@ -87,12 +66,7 @@ pub(crate) async fn create(
             Ok((bucket, key, id))
         })
         .await?;
-    Ok(S3Response::new(CreateMultipartUploadOutput {
-        bucket: Some(bucket),
-        key: Some(key),
-        upload_id: Some(id),
-        ..Default::default()
-    }))
+    Ok(create_output(bucket, key, id))
 }
 
 pub(crate) async fn abort(
@@ -120,21 +94,7 @@ pub(crate) async fn abort(
             if matches!(upload.value.phase, Phase::Done) {
                 return Err(s3s::s3_error!(NoSuchUpload));
             }
-            if !matches!(upload.value.phase, Phase::Aborting) {
-                upload.value.phase = Phase::Aborting;
-                let index = index_key(&upload.value);
-                let dataset_index = dataset_key(&upload.value);
-                let work = contracts::StateMutation {
-                    key: format!("g/{}", upload.value.id),
-                    condition: contracts::StateCondition::Any,
-                    value: Some(upload.value.id.as_bytes().to_vec()),
-                };
-                save_upload(
-                    &state,
-                    &mut upload,
-                    &[remove(index), remove(dataset_index), work],
-                )?;
-            }
+            mark_aborting(&state, &mut upload)?;
             // A durable abort is visible immediately; bounded reclamation may continue in maintenance.
             let _ = quota::reap_upload(&state, &req.input.upload_id, &mut 32);
             Ok(())
@@ -147,15 +107,47 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
     let mut remaining = limit.clamp(1, 128);
     let mut removed = 0;
     let (pending_after, gc_after, ttl_after) = state.native_cursors.lock_or_recover().clone();
+    recover_pending_intents(state, pending_after.as_deref(), &mut remaining)?;
+    if remaining == 0 {
+        return Ok(removed);
+    }
+    removed += reap_gc_jobs(state, gc_after.as_deref(), &mut remaining)?;
+    if remaining == 0 {
+        return Ok(removed);
+    }
+    removed += expire_stale_uploads(state, ttl_after.as_deref(), &mut remaining)?;
+    Ok(removed)
+}
+
+fn mark_aborting(state: &crate::server::State, upload: &mut Loaded<Upload>) -> S3Result<()> {
+    if matches!(upload.value.phase, Phase::Aborting) {
+        return Ok(());
+    }
+    upload.value.phase = Phase::Aborting;
+    let index = index_key(&upload.value);
+    let dataset_index = dataset_key(&upload.value);
+    let work = contracts::StateMutation {
+        key: format!("g/{}", upload.value.id),
+        condition: contracts::StateCondition::Any,
+        value: Some(upload.value.id.as_bytes().to_vec()),
+    };
+    save_upload(state, upload, &[remove(index), remove(dataset_index), work])
+}
+
+fn recover_pending_intents(
+    state: &crate::server::State,
+    after: Option<&str>,
+    remaining: &mut usize,
+) -> S3Result<()> {
     let pending = native(state)?
         .records
-        .list("q/", pending_after.as_deref(), remaining.min(64))
+        .list("q/", after, (*remaining).min(64))
         .map_err(error)?;
     for key in &pending.keys {
-        if remaining == 0 {
+        if *remaining == 0 {
             break;
         }
-        remaining -= 1;
+        *remaining -= 1;
         let Some(intent) = load::<Intent>(state, key)? else {
             continue;
         };
@@ -167,18 +159,24 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
         quota::recover_intent(state, key)?;
     }
     state.native_cursors.lock_or_recover().0 = pending.next_cursor;
-    if remaining == 0 {
-        return Ok(removed);
-    }
+    Ok(())
+}
+
+fn reap_gc_jobs(
+    state: &crate::server::State,
+    after: Option<&str>,
+    remaining: &mut usize,
+) -> S3Result<usize> {
     let jobs = native(state)?
         .records
-        .list("g/", gc_after.as_deref(), remaining.min(32))
+        .list("g/", after, (*remaining).min(32))
         .map_err(error)?;
+    let mut removed = 0;
     for key in &jobs.keys {
-        if remaining == 0 {
+        if *remaining == 0 {
             break;
         }
-        remaining -= 1;
+        *remaining -= 1;
         let id = key
             .strip_prefix("g/")
             .ok_or_else(|| s3s::s3_error!(InternalError))?;
@@ -186,41 +184,38 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
         let Ok(_lock) = state.upload_locks[super::super::session::stripe(id)].try_lock() else {
             continue;
         };
-        if quota::reap_upload(state, id, &mut remaining)? {
+        if quota::reap_upload(state, id, remaining)? {
             removed += 1;
         }
     }
     state.native_cursors.lock_or_recover().1 = jobs.next_cursor;
-    if remaining == 0 {
-        return Ok(removed);
-    }
+    Ok(removed)
+}
+
+fn expire_stale_uploads(
+    state: &crate::server::State,
+    after: Option<&str>,
+    remaining: &mut usize,
+) -> S3Result<usize> {
     let expired = native(state)?
         .records
-        .list("t/", ttl_after.as_deref(), remaining.min(64))
+        .list("t/", after, (*remaining).min(64))
         .map_err(error)?;
     let cutoff = now().saturating_sub(state.config.multipart_ttl.as_secs());
+    let mut removed = 0;
     let mut last = None;
     let mut future = false;
     for key in &expired.keys {
-        if remaining == 0 {
+        if *remaining == 0 {
             break;
         }
-        remaining -= 1;
+        *remaining -= 1;
         last = Some(key.clone());
-        let mut fields = key.split('/');
-        if fields.next() != Some("t") {
-            return Err(s3s::s3_error!(InternalError));
-        }
-        let touched = fields
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| s3s::s3_error!(InternalError))?;
+        let (touched, id) = parse_ttl_key(key)?;
         if touched > cutoff {
             future = true;
             break;
         }
-        let id = fields.next().ok_or_else(|| s3s::s3_error!(InternalError))?;
-        crate::server::spool::safe_id(id)?;
         let Ok(_lock) = state.upload_locks[super::super::session::stripe(id)].try_lock() else {
             continue;
         };
@@ -239,22 +234,8 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
         if ttl_key(&upload.value) != *key {
             continue;
         }
-        if !matches!(upload.value.phase, Phase::Aborting) {
-            upload.value.phase = Phase::Aborting;
-            let index = index_key(&upload.value);
-            let dataset_index = dataset_key(&upload.value);
-            let work = contracts::StateMutation {
-                key: format!("g/{}", upload.value.id),
-                condition: contracts::StateCondition::Any,
-                value: Some(upload.value.id.as_bytes().to_vec()),
-            };
-            save_upload(
-                state,
-                &mut upload,
-                &[remove(index), remove(dataset_index), work],
-            )?;
-        }
-        if quota::reap_upload(state, id, &mut remaining)? {
+        mark_aborting(state, &mut upload)?;
+        if quota::reap_upload(state, id, remaining)? {
             removed += 1;
         }
     }
@@ -264,4 +245,18 @@ pub(crate) fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<us
         last
     };
     Ok(removed)
+}
+
+fn parse_ttl_key(key: &str) -> S3Result<(u64, &str)> {
+    let mut fields = key.split('/');
+    if fields.next() != Some("t") {
+        return Err(s3s::s3_error!(InternalError));
+    }
+    let touched = fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| s3s::s3_error!(InternalError))?;
+    let id = fields.next().ok_or_else(|| s3s::s3_error!(InternalError))?;
+    crate::server::spool::safe_id(id)?;
+    Ok((touched, id))
 }

@@ -1,8 +1,12 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use md5::{Digest, Md5};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
+use sha2::Digest;
 
+use super::super::common::{
+    CompositeEtag, RequestChecksums, complete_output, extract_completed_parts,
+    native_completion_signature, needs_full_checksums,
+};
 use super::{reader::PartsReader, records::*, *};
 use crate::{
     Gateway,
@@ -12,34 +16,32 @@ use crate::{
     },
 };
 
+struct NativeCompleteContext {
+    dataset: model::DatasetId,
+    id: String,
+    bucket: String,
+    key: String,
+    principal: String,
+    parts: Arc<Vec<CompletedPart>>,
+    signature: String,
+    request_checksums: RequestChecksums,
+    mpu_object_size: Option<i64>,
+    if_match: Option<ETagCondition>,
+    if_none_match: Option<ETagCondition>,
+}
+
 pub(crate) async fn complete(
     gateway: &Gateway,
-    req: S3Request<CompleteMultipartUploadInput>,
+    mut req: S3Request<CompleteMultipartUploadInput>,
 ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
     let web_memory = req.extensions.get::<super::web::Memory>().cloned();
     let request_lease = crate::authentication::lease(&req);
     let principal = crate::authentication::owner(&gateway.state, &req)?;
     let dataset = authorize(&gateway.state, &req, &req.input.bucket, true)?;
     reject_unsupported_headers(&req.headers)?;
-    let parts = Arc::new(
-        req.input
-            .multipart_upload
-            .and_then(|upload| upload.parts)
-            .ok_or_else(|| s3s::s3_error!(InvalidPart))?,
-    );
-    if parts.is_empty() || parts.len() > 10000 {
-        return Err(s3s::s3_error!(InvalidPart));
-    }
-    let signature = signature(
-        &parts,
-        &[
-            &req.input.checksum_crc32,
-            &req.input.checksum_crc32c,
-            &req.input.checksum_crc64nvme,
-            &req.input.checksum_md5,
-            &req.input.checksum_sha256,
-        ],
-    )?;
+    let parts = Arc::new(extract_completed_parts(req.input.multipart_upload.take())?);
+    let request_checksums = RequestChecksums::take_from_complete(&mut req.input);
+    let signature = native_completion_signature(&parts, &request_checksums)?;
     let id = req.input.upload_id;
     crate::server::spool::safe_id(&id)?;
     let lock = gateway.state.upload_locks[super::super::session::stripe(&id)]
@@ -50,210 +52,249 @@ pub(crate) async fn complete(
     let bucket = req.input.bucket;
     let key = req.input.key;
     let response = (bucket.clone(), key.clone());
+    let ctx = NativeCompleteContext {
+        dataset,
+        id,
+        bucket,
+        key,
+        principal,
+        parts,
+        signature,
+        request_checksums,
+        mpu_object_size: req.input.mpu_object_size,
+        if_match: req.input.if_match,
+        if_none_match: req.input.if_none_match,
+    };
     let (etag, checksums) = gateway
         .blocking(move || {
             let _lock = lock;
             let _web_memory = web_memory;
             let _request_lease = request_lease;
-            let mut upload = load_upload(&state, &id, &bucket, &key, &principal)?;
-            if matches!(upload.value.phase, Phase::Aborting) {
-                return Err(s3s::s3_error!(NoSuchUpload));
-            }
-            if let Some(completed) = &upload.value.session.completed {
-                if completed.signature != signature {
-                    return Err(s3s::s3_error!(InvalidPart));
-                }
-                return Ok((
-                    completed.etag.clone(),
-                    upload.value.session.metadata.checksums,
-                ));
-            }
-            if let Phase::Completing {
-                signature: previous,
-                condition,
-                publication_signature,
-            } = &upload.value.phase
-            {
-                if previous != &signature {
-                    return Err(s3s::s3_error!(InvalidPart));
-                }
-                let request =
-                    publication_request(&upload.value, *publication_signature, condition)?;
-                let receiver = state.storage.publication().ok_or_else(|| {
-                    s3s::s3_error!(NotImplemented, "Durable publication receiver required")
-                })?;
-                // Query before constructing/reading parts: acknowledged results outlive part cleanup and current namespace contents.
-                let object = match receiver.lookup_publication(&request).map_err(error)? {
-                    Some(object) => object,
-                    None => receiver
-                        .put_object_once(
-                            &request,
-                            &mut PartsReader::new(
-                                state.clone(),
-                                id.clone(),
-                                upload.value.dataset,
-                                parts.clone(),
-                            ),
-                        )
-                        .map_err(error)?,
-                };
-                upload.value.session.metadata = read_meta(&object)?;
-                finish(&state, &mut upload, signature, object.generation)?;
-                return Ok((
-                    upload.value.session.metadata.etag,
-                    upload.value.session.metadata.checksums,
-                ));
-            }
-            if upload.value.inflight.is_some() {
-                quota::recover_inflight(&state, &upload)?;
-                upload = load_upload(&state, &id, &bucket, &key, &upload.value.session.owner)?;
-            }
-            let mut total = 0u64;
-            let mut composite = Md5::new();
-            let mut publication_hash = sha2::Sha256::new();
-            publication_hash.update(b"gamja/s3/multipart/immutable-input/v1\0");
-            publication_hash.update(signature.as_bytes());
-            for (index, selected) in parts.iter().enumerate() {
-                let number = selected
-                    .part_number
-                    .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
-                let record = load_part(&state, &upload.value, number)?
-                    .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
-                let part = record.value.part;
-                publication_hash.update(number.to_be_bytes());
-                publication_hash.update((part.data.len() as u32).to_be_bytes());
-                publication_hash.update(part.data.as_bytes());
-                publication_hash.update(part.bytes.to_be_bytes());
-                if selected.e_tag.as_ref().and_then(ETag::as_strong) != Some(part.etag.as_str()) {
-                    return Err(s3s::s3_error!(InvalidPart));
-                }
-                for (name, expected) in [
-                    ("crc32", selected.checksum_crc32.as_ref()),
-                    ("crc32c", selected.checksum_crc32c.as_ref()),
-                    ("crc64nvme", selected.checksum_crc64nvme.as_ref()),
-                    ("md5", selected.checksum_md5.as_ref()),
-                    ("sha256", selected.checksum_sha256.as_ref()),
-                ] {
-                    if let Some(expected) = expected
-                        && part.checksums.get(name) != Some(expected)
-                    {
-                        return Err(s3s::s3_error!(InvalidPart));
-                    }
-                }
-                if selected.checksum_sha1.is_some()
-                    || selected.checksum_sha512.is_some()
-                    || selected.checksum_xxhash64.is_some()
-                    || selected.checksum_xxhash3.is_some()
-                    || selected.checksum_xxhash128.is_some()
-                {
-                    return Err(s3s::s3_error!(NotImplemented));
-                }
-                if index + 1 < parts.len() && part.bytes < 5 * 1024 * 1024 {
-                    return Err(s3s::s3_error!(EntityTooSmall));
-                }
-                total = total
-                    .checked_add(part.bytes)
-                    .filter(|bytes| *bytes <= state.config.max_object_bytes)
-                    .ok_or_else(|| s3s::s3_error!(EntityTooLarge))?;
-                composite.update(hex::decode(part.etag).map_err(crate::server::spool::internal)?);
-            }
-            if req
-                .input
-                .mpu_object_size
-                .is_some_and(|bytes| bytes < 0 || bytes as u64 != total)
-            {
-                return Err(s3s::s3_error!(InvalidRequest));
-            }
-            if upload.value.session.checksum_algorithm.is_some()
-                || req.input.checksum_crc32.is_some()
-                || req.input.checksum_crc32c.is_some()
-                || req.input.checksum_crc64nvme.is_some()
-                || req.input.checksum_md5.is_some()
-                || req.input.checksum_sha256.is_some()
-            {
-                upload.value.session.metadata.checksums = full_checksums(&mut PartsReader::new(
-                    state.clone(),
-                    id.clone(),
-                    upload.value.dataset,
-                    parts.clone(),
-                ))?;
-                for (name, expected) in [
-                    ("crc32", req.input.checksum_crc32.as_ref()),
-                    ("crc32c", req.input.checksum_crc32c.as_ref()),
-                    ("crc64nvme", req.input.checksum_crc64nvme.as_ref()),
-                    ("md5", req.input.checksum_md5.as_ref()),
-                    ("sha256", req.input.checksum_sha256.as_ref()),
-                ] {
-                    if let Some(expected) = expected
-                        && upload.value.session.metadata.checksums.get(name) != Some(expected)
-                    {
-                        return Err(s3s::s3_error!(BadDigest));
-                    }
-                }
-            }
-            let condition = if let Some(web) = &upload.value.web {
-                match web.expected {
-                    Some(version) => Frozen::Version(version),
-                    None => Frozen::Missing,
-                }
-            } else {
-                freeze(
-                    &state,
-                    dataset,
-                    &key,
-                    req.input.if_match.as_ref(),
-                    req.input.if_none_match.as_ref(),
-                )?
-            };
-            upload.value.session.metadata.etag =
-                format!("{}-{}", hex::encode(composite.finalize()), parts.len());
-            upload.value.session.metadata.modified = now();
-            let publication_signature: [u8; 32] = publication_hash.finalize().into();
-            if state.storage.publication().is_none() {
-                return Err(s3s::s3_error!(
-                    NotImplemented,
-                    "Durable publication receiver required"
-                ));
-            }
-            upload.value.phase = Phase::Completing {
-                signature: signature.clone(),
-                condition: condition.clone(),
-                publication_signature,
-            };
-            upload.value.session.touched = now();
-            save_upload(&state, &mut upload, &[])?;
-            let request = publication_request(&upload.value, publication_signature, &condition)?;
-            let receiver = state
-                .storage
-                .publication()
-                .ok_or_else(|| s3s::s3_error!(NotImplemented))?;
-            let object = receiver
-                .put_object_once(
-                    &request,
-                    &mut PartsReader::new(state.clone(), id.clone(), upload.value.dataset, parts),
-                )
-                .map_err(error)?;
-            upload.value.session.metadata = read_meta(&object)?;
-            finish(&state, &mut upload, signature, object.generation)?;
-            Ok((
-                upload.value.session.metadata.etag,
-                upload.value.session.metadata.checksums,
-            ))
+            complete_blocking(&state, ctx)
         })
         .await?;
-    Ok(S3Response::new(CompleteMultipartUploadOutput {
-        bucket: Some(response.0),
-        key: Some(response.1),
-        e_tag: Some(ETag::Strong(etag)),
-        checksum_crc32: checksums.get("crc32").cloned(),
-        checksum_crc32c: checksums.get("crc32c").cloned(),
-        checksum_crc64nvme: checksums.get("crc64nvme").cloned(),
-        checksum_md5: checksums.get("md5").cloned(),
-        checksum_sha256: checksums.get("sha256").cloned(),
-        checksum_type: (!checksums.is_empty())
-            .then(|| ChecksumType::from("FULL_OBJECT".to_owned())),
-        ..Default::default()
-    }))
+    Ok(complete_output(response.0, response.1, etag, &checksums))
+}
+
+fn complete_blocking(
+    state: &Arc<crate::server::State>,
+    ctx: NativeCompleteContext,
+) -> S3Result<(String, HashMap<String, String>)> {
+    let mut upload = load_upload(state, &ctx.id, &ctx.bucket, &ctx.key, &ctx.principal)?;
+    if matches!(upload.value.phase, Phase::Aborting) {
+        return Err(s3s::s3_error!(NoSuchUpload));
+    }
+    if let Some(completed) = &upload.value.session.completed {
+        if completed.signature != ctx.signature {
+            return Err(s3s::s3_error!(InvalidPart));
+        }
+        return Ok((
+            completed.etag.clone(),
+            upload.value.session.metadata.checksums,
+        ));
+    }
+    if let Phase::Completing {
+        signature: previous,
+        condition,
+        publication_signature,
+    } = &upload.value.phase
+    {
+        if previous != &ctx.signature {
+            return Err(s3s::s3_error!(InvalidPart));
+        }
+        let condition = condition.clone();
+        let publication_signature = *publication_signature;
+        return resume_completing(
+            state,
+            &mut upload,
+            &ctx.id,
+            ctx.parts,
+            ctx.signature,
+            &condition,
+            publication_signature,
+        );
+    }
+    if upload.value.inflight.is_some() {
+        quota::recover_inflight(state, &upload)?;
+        upload = load_upload(
+            state,
+            &ctx.id,
+            &ctx.bucket,
+            &ctx.key,
+            &upload.value.session.owner,
+        )?;
+    }
+    let (etag, publication_signature) = validate_parts_and_hash(
+        state,
+        &upload.value,
+        &ctx.parts,
+        &ctx.signature,
+        ctx.mpu_object_size,
+    )?;
+    verify_full_checksums(
+        state,
+        &mut upload.value,
+        &ctx.id,
+        &ctx.parts,
+        &ctx.request_checksums,
+    )?;
+    let condition = resolve_condition(
+        state,
+        &upload.value,
+        ctx.dataset,
+        &ctx.key,
+        ctx.if_match.as_ref(),
+        ctx.if_none_match.as_ref(),
+    )?;
+    commit_and_publish(
+        state,
+        &mut upload,
+        ctx,
+        etag,
+        publication_signature,
+        condition,
+    )
+}
+
+fn resume_completing(
+    state: &Arc<crate::server::State>,
+    upload: &mut Loaded<Upload>,
+    id: &str,
+    parts: Arc<Vec<CompletedPart>>,
+    signature: String,
+    condition: &Frozen,
+    publication_signature: [u8; 32],
+) -> S3Result<(String, HashMap<String, String>)> {
+    let request = publication_request(&upload.value, publication_signature, condition)?;
+    let receiver = state
+        .storage
+        .publication()
+        .ok_or_else(|| s3s::s3_error!(NotImplemented, "Durable publication receiver required"))?;
+    // Query before constructing/reading parts: acknowledged results outlive part cleanup and current namespace contents.
+    let object = match receiver.lookup_publication(&request).map_err(error)? {
+        Some(object) => object,
+        None => receiver
+            .put_object_once(
+                &request,
+                &mut PartsReader::new(state.clone(), id.to_owned(), upload.value.dataset, parts),
+            )
+            .map_err(error)?,
+    };
+    upload.value.session.metadata = read_meta(&object)?;
+    finish(state, upload, signature, object.generation)?;
+    Ok((
+        upload.value.session.metadata.etag.clone(),
+        std::mem::take(&mut upload.value.session.metadata.checksums),
+    ))
+}
+
+fn validate_parts_and_hash(
+    state: &crate::server::State,
+    upload: &Upload,
+    parts: &[CompletedPart],
+    signature: &str,
+    mpu_object_size: Option<i64>,
+) -> S3Result<(String, [u8; 32])> {
+    let mut composite = CompositeEtag::new(state.config.max_object_bytes);
+    let mut publication_hash = sha2::Sha256::new();
+    publication_hash.update(b"gamja/s3/multipart/immutable-input/v1\0");
+    publication_hash.update(signature.as_bytes());
+    for (index, selected) in parts.iter().enumerate() {
+        let number = selected
+            .part_number
+            .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
+        let record =
+            load_part(state, upload, number)?.ok_or_else(|| s3s::s3_error!(InvalidPart))?;
+        let part = record.value.part;
+        publication_hash.update(number.to_be_bytes());
+        publication_hash.update((part.data.len() as u32).to_be_bytes());
+        publication_hash.update(part.data.as_bytes());
+        publication_hash.update(part.bytes.to_be_bytes());
+        composite.validate_and_push(selected, &part, number, index + 1 == parts.len())?;
+    }
+    let etag = composite.finish(mpu_object_size)?;
+    Ok((etag, publication_hash.finalize().into()))
+}
+
+fn verify_full_checksums(
+    state: &Arc<crate::server::State>,
+    upload: &mut Upload,
+    id: &str,
+    parts: &Arc<Vec<CompletedPart>>,
+    request_checksums: &RequestChecksums,
+) -> S3Result<()> {
+    if !needs_full_checksums(
+        upload.session.checksum_algorithm.as_deref(),
+        request_checksums,
+    ) {
+        return Ok(());
+    }
+    upload.session.metadata.checksums = full_checksums(&mut PartsReader::new(
+        state.clone(),
+        id.to_owned(),
+        upload.dataset,
+        parts.clone(),
+    ))?;
+    request_checksums.verify_full(&upload.session.metadata.checksums)
+}
+
+fn resolve_condition(
+    state: &crate::server::State,
+    upload: &Upload,
+    dataset: model::DatasetId,
+    key: &str,
+    if_match: Option<&ETagCondition>,
+    if_none_match: Option<&ETagCondition>,
+) -> S3Result<Frozen> {
+    if let Some(web) = &upload.web {
+        return Ok(match web.expected {
+            Some(version) => Frozen::Version(version),
+            None => Frozen::Missing,
+        });
+    }
+    freeze(state, dataset, key, if_match, if_none_match)
+}
+
+fn commit_and_publish(
+    state: &Arc<crate::server::State>,
+    upload: &mut Loaded<Upload>,
+    ctx: NativeCompleteContext,
+    etag: String,
+    publication_signature: [u8; 32],
+    condition: Frozen,
+) -> S3Result<(String, HashMap<String, String>)> {
+    if state.storage.publication().is_none() {
+        return Err(s3s::s3_error!(
+            NotImplemented,
+            "Durable publication receiver required"
+        ));
+    }
+    upload.value.session.metadata.etag = etag;
+    upload.value.session.metadata.modified = now();
+    upload.value.phase = Phase::Completing {
+        signature: ctx.signature.clone(),
+        condition: condition.clone(),
+        publication_signature,
+    };
+    upload.value.session.touched = now();
+    save_upload(state, upload, &[])?;
+    let request = publication_request(&upload.value, publication_signature, &condition)?;
+    let receiver = state
+        .storage
+        .publication()
+        .ok_or_else(|| s3s::s3_error!(NotImplemented))?;
+    let object = receiver
+        .put_object_once(
+            &request,
+            &mut PartsReader::new(state.clone(), ctx.id, upload.value.dataset, ctx.parts),
+        )
+        .map_err(error)?;
+    upload.value.session.metadata = read_meta(&object)?;
+    finish(state, upload, ctx.signature, object.generation)?;
+    Ok((
+        upload.value.session.metadata.etag.clone(),
+        std::mem::take(&mut upload.value.session.metadata.checksums),
+    ))
 }
 
 fn finish(
@@ -280,6 +321,7 @@ fn finish(
     let _ = quota::reap_upload(state, &upload.value.id, &mut 32);
     Ok(())
 }
+
 fn freeze(
     state: &crate::server::State,
     dataset: model::DatasetId,
@@ -306,41 +348,6 @@ fn freeze(
         }
         Err(failure) => Err(error(failure)),
     }
-}
-fn signature(parts: &[CompletedPart], checksums: &[&Option<String>]) -> S3Result<String> {
-    let mut hash = sha2::Sha256::new();
-    let mut previous = 0;
-    for part in parts {
-        let number = part
-            .part_number
-            .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
-        if number <= previous || number > 10000 {
-            return Err(s3s::s3_error!(InvalidPartOrder));
-        }
-        previous = number;
-        let etag = part
-            .e_tag
-            .as_ref()
-            .and_then(ETag::as_strong)
-            .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
-        hash.update(number.to_be_bytes());
-        hash.update(etag.as_bytes());
-        for value in [
-            &part.checksum_crc32,
-            &part.checksum_crc32c,
-            &part.checksum_crc64nvme,
-            &part.checksum_md5,
-            &part.checksum_sha256,
-        ] {
-            hash.update(value.as_deref().unwrap_or("").as_bytes());
-            hash.update([0]);
-        }
-    }
-    for value in checksums {
-        hash.update(value.as_deref().unwrap_or("").as_bytes());
-        hash.update([0]);
-    }
-    Ok(hex::encode(hash.finalize()))
 }
 
 fn publication_request(

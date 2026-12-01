@@ -1,7 +1,11 @@
-use super::complete::Completion;
-use crate::{Gateway, authentication::authorize};
+use super::{
+    common::{NewSessionParams, create_output, new_session, validate_create_request},
+    complete::Completion,
+};
 use crate::{
-    object::{ObjectMeta, now, reject_unsupported_headers, validate_metadata},
+    Gateway,
+    authentication::authorize,
+    object::{ObjectMeta, now},
     server::{
         State,
         spool::{internal, load_json, random_id, safe_id, sync_dir},
@@ -13,6 +17,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Session {
     pub(super) version: u8,
@@ -26,15 +31,18 @@ pub(super) struct Session {
     #[serde(default)]
     pub(super) checksum_algorithm: Option<String>,
 }
+
 pub(super) fn directory(state: &State, id: &str) -> S3Result<PathBuf> {
     safe_id(id)?;
     Ok(state.config.multipart_dir.join("uploads").join(id))
 }
+
 pub(super) fn stripe(id: &str) -> usize {
     id.bytes().fold(0usize, |value, byte| {
         value.wrapping_mul(31).wrapping_add(byte as usize)
     }) % 64
 }
+
 pub(super) fn load_session(
     state: &State,
     id: &str,
@@ -53,6 +61,7 @@ pub(super) fn load_session(
     }
     Ok((dir, session))
 }
+
 pub(super) fn remove_upload(state: &State, dir: &Path) -> S3Result<()> {
     for entry in fs::read_dir(dir).map_err(internal)? {
         let entry = entry.map_err(internal)?;
@@ -65,6 +74,7 @@ pub(super) fn remove_upload(state: &State, dir: &Path) -> S3Result<()> {
     let parent = dir.parent().ok_or_else(|| s3s::s3_error!(InternalError))?;
     sync_dir(parent)
 }
+
 pub(crate) async fn create(
     gateway: &Gateway,
     req: S3Request<CreateMultipartUploadInput>,
@@ -74,22 +84,19 @@ pub(crate) async fn create(
         return super::native::create(gateway, req).await;
     }
     authorize(&gateway.state, &req, &req.input.bucket, true)?;
-    reject_unsupported_headers(&req.headers)?;
-    let content_encoding = crate::object::encoding::request(
-        req.input.content_encoding.as_deref(),
-        &req.headers,
-        false,
-    )?;
-    let owner = principal.clone();
     let metadata = req.input.metadata.unwrap_or_default();
-    validate_metadata(&metadata)?;
-    if req.input.key.len() > 4096 || req.input.key.is_empty() {
-        return Err(s3s::s3_error!(InvalidArgument));
-    }
+    let content_encoding = validate_create_request(
+        &req.headers,
+        &req.input.key,
+        req.input.content_encoding.as_deref(),
+        &metadata,
+    )?;
     let _lock = gateway.state.create_lock.lock().await;
     let state = gateway.state.clone();
     let bucket = req.input.bucket;
     let key = req.input.key;
+    let content_type = req.input.content_type;
+    let checksum_algorithm = req.input.checksum_algorithm;
     let (bucket, key, id) = gateway
         .blocking(move || {
             let count = fs::read_dir(state.config.multipart_dir.join("uploads"))
@@ -102,32 +109,16 @@ pub(crate) async fn create(
             let id = random_id()?;
             let dir = directory(&state, &id)?;
             fs::create_dir(&dir).map_err(internal)?;
-            let created = now();
-            let session = Session {
-                version: 1,
+            let session = new_session(NewSessionParams {
                 bucket: bucket.clone(),
                 key: key.clone(),
-                owner,
-                created,
-                touched: created,
-                metadata: ObjectMeta {
-                    version: contracts::object_meta::S3_METADATA_VERSION,
-                    etag: String::new(),
-                    content_type: req
-                        .input
-                        .content_type
-                        .unwrap_or_else(|| "application/octet-stream".to_owned()),
-                    content_encoding,
-                    metadata,
-                    modified: created,
-                    checksums: Default::default(),
-                },
-                completed: None,
-                checksum_algorithm: req
-                    .input
-                    .checksum_algorithm
-                    .map(|algorithm| algorithm.as_str().to_owned()),
-            };
+                owner: principal,
+                created: now(),
+                content_type,
+                content_encoding,
+                metadata,
+                checksum_algorithm,
+            });
             if let Err(error) = state.quota.save_json(&dir.join("state.json"), &session) {
                 let _ = remove_upload(&state, &dir);
                 return Err(error);
@@ -137,13 +128,9 @@ pub(crate) async fn create(
             Ok((bucket, key, id))
         })
         .await?;
-    Ok(S3Response::new(CreateMultipartUploadOutput {
-        bucket: Some(bucket),
-        key: Some(key),
-        upload_id: Some(id),
-        ..Default::default()
-    }))
+    Ok(create_output(bucket, key, id))
 }
+
 pub(crate) async fn abort(
     gateway: &Gateway,
     req: S3Request<AbortMultipartUploadInput>,
@@ -173,6 +160,7 @@ pub(crate) async fn abort(
         .await?;
     Ok(S3Response::new(AbortMultipartUploadOutput::default()))
 }
+
 impl Gateway {
     pub async fn cleanup_multipart(&self) -> model::Result<usize> {
         let state = self.state.clone();
