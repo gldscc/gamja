@@ -12,20 +12,18 @@ mod sts_service_account;
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use bytes::Bytes;
 use contracts::{
-    ObjectPublication, ObjectService, StateCondition, StateMutation, StatePage, StateStore,
-    StateValue,
+    StateCondition, StateMutation, StatePage, StateStore, StateValue,
     containers::{Container, Create, Directory, Kind as ContainerKind},
     events::CloudEvent,
     state::RecordVisit,
+    test_support::MemObjects,
 };
 use gamja_gw_s3::{
     S3GatewayConfig, S3GatewayNode,
     config::{BootstrapSettings, StaticCredential},
     outbox::AUTO_RAG_STATE_NS,
 };
-use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
-};
+use model::{DatasetId, Error, Result};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -41,153 +39,6 @@ use transport::{
 const AGENT_TOKEN: &str = "gamja-gw-s3-integration-token-32bytes";
 const AK: &str = "AKTEST0001";
 const SK: &str = "SKTESTSECRET0001";
-
-type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
-
-#[derive(Default)]
-struct MemObjects {
-    data: Mutex<ObjectMap>,
-    branch: Mutex<ObjectMap>,
-}
-
-impl MemObjects {
-    fn resolve<'a>(&'a self, key: &'a str) -> (&'a Mutex<ObjectMap>, String) {
-        if let Some(rest) = key.strip_prefix("\x1ebr\x1e")
-            && let Some((br, tail)) = rest.split_once('\x1e')
-            && let Some((as_of, inner)) = tail.split_once('\x1e')
-        {
-            if br == "main" && as_of.is_empty() {
-                return (&self.data, inner.to_owned());
-            }
-            return (&self.branch, format!("{br}\x1e{as_of}\x1e{inner}"));
-        }
-        (&self.data, key.to_owned())
-    }
-}
-
-impl ObjectService for MemObjects {
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        Some(self)
-    }
-    fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
-        let (map, k) = self.resolve(key);
-        if let Some((i, _)) = map.lock().unwrap().get(&(ds.0, k)) {
-            return Ok(i.clone());
-        }
-        if key.starts_with("\x1ebr\x1e") {
-            let inner = key.rsplit('\x1e').next().unwrap_or(key).to_owned();
-            if let Some((i, _)) = self.data.lock().unwrap().get(&(ds.0, inner)) {
-                let mut info = i.clone();
-                info.key = key.to_owned();
-                return Ok(info);
-            }
-        }
-        Err(Error::NotFound)
-    }
-    fn put_object(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        r: &mut dyn Read,
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        let mut buf = Vec::new();
-        r.read_to_end(&mut buf)?;
-        self.put_object_bytes(ds, k, &buf, c, m)
-    }
-    fn put_object_bytes(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        b: &[u8],
-        _: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        let (map, rk) = self.resolve(k);
-        let mut g = map.lock().unwrap();
-        let n = g.len() as u64 + 1;
-        let f = model::FileReference {
-            export_id: [1; 16],
-            inode: n,
-            generation: n,
-            change: n,
-        };
-        let info = ObjectInfo::from_file(
-            ds,
-            k.into(),
-            f,
-            b.len() as u64,
-            Some(model::ChunkId::from_bytes(b)),
-            m.to_vec(),
-            Some(1_700_000_000),
-        )?;
-        g.insert((ds.0, rk), (info.clone(), b.to_vec()));
-        Ok(info)
-    }
-    fn get_range(&self, obj: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
-        let (_, k) = self.resolve(&obj.key);
-        let (s, e) = (off as usize, (off + len) as usize);
-        if let Some((_, b)) = self.branch.lock().unwrap().get(&(obj.dataset_id.0, k)) {
-            out.write_all(&b[s..e])?;
-            return Ok(());
-        }
-        let d = self.data.lock().unwrap();
-        let (_, b) = d
-            .get(&(obj.dataset_id.0, obj.key.clone()))
-            .ok_or(Error::NotFound)?;
-        out.write_all(&b[s..e])?;
-        Ok(())
-    }
-    fn delete_object(&self, ds: DatasetId, key: &str, _: ObjectCondition) -> Result<()> {
-        let (map, k) = self.resolve(key);
-        map.lock().unwrap().remove(&(ds.0, k));
-        Ok(())
-    }
-    fn list_objects(
-        &self,
-        ds: DatasetId,
-        pfx: &str,
-        after: Option<&str>,
-        lim: usize,
-    ) -> Result<ObjectPage> {
-        let m = self.data.lock().unwrap();
-        let objects = m
-            .iter()
-            .filter(|((d, k), _)| {
-                *d == ds.0 && k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a)
-            })
-            .take(lim)
-            .map(|(_, (i, _))| i.clone())
-            .collect();
-        Ok(ObjectPage {
-            objects,
-            next_cursor: None,
-        })
-    }
-    fn rename_object(&self, ds: DatasetId, src: &str, dst: &str) -> Result<()> {
-        let mut m = self.data.lock().unwrap();
-        let (mut i, b) = m.remove(&(ds.0, src.into())).ok_or(Error::NotFound)?;
-        i.key = dst.into();
-        m.insert((ds.0, dst.into()), (i, b));
-        Ok(())
-    }
-}
-
-impl ObjectPublication for MemObjects {
-    fn lookup_publication(&self, _: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        Ok(None)
-    }
-    fn put_object_once(&self, r: &PublicationRequest, input: &mut dyn Read) -> Result<ObjectInfo> {
-        self.put_object(
-            r.dataset_id,
-            &r.key,
-            input,
-            r.condition,
-            &r.application_metadata,
-        )
-    }
-}
 
 #[derive(Default)]
 struct MemState {
@@ -421,7 +272,10 @@ fn start_agent(
     shield: Arc<MemState>,
 ) -> Result<ServerHandle> {
     let objs = ObjectServices::scoped()
-        .with_scope("user", Arc::new(MemObjects::default()))
+        .with_scope(
+            "user",
+            Arc::new(MemObjects::new().with_branch_envelopes(true)),
+        )
         .with_scope("tenant:s3-parts", Arc::new(MemObjects::default()));
     let state = StateServices::new()
         .with_namespace("s3-state", Arc::new(MemState::default()))

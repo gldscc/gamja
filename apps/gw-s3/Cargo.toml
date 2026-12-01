@@ -24,6 +24,7 @@ zeroize = "1"
 
 [dev-dependencies]
 bytes = "1"
+contracts = { path = "../../crates/contracts", features = ["test-support"] }
 hmac = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 sha2 = "0.11"
