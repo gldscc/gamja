@@ -100,9 +100,9 @@ impl Authority {
             }
             Space::Objects => {
                 let action = match action {
-                    "get" => "s3:GetObject",
-                    "put" | "mkdir" => "s3:PutObject",
-                    "delete" => "s3:DeleteObject",
+                    "get" => contracts::iam_actions::s3::GET_OBJECT,
+                    "put" | "mkdir" => contracts::iam_actions::s3::PUT_OBJECT,
+                    "delete" => contracts::iam_actions::s3::DELETE_OBJECT,
                     _ => return Err(Error::InvalidArgument("unknown object action")),
                 };
                 access.allows(action, &format!("arn:aws:s3:::{share}/{path}"))

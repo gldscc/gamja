@@ -45,7 +45,7 @@ pub struct Attributes {
     pub exclusive_verifier: Option<[u8; 8]>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SetAttributes {
     pub size: Option<u64>,
     pub mode: Option<u32>,
@@ -58,14 +58,14 @@ pub struct SetAttributes {
     pub symlink_target: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntry {
     pub cookie: u64,
     pub name: String,
     pub inode: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryPage {
     pub entries: Vec<DirectoryEntry>,
     pub eof: bool,
@@ -138,7 +138,7 @@ impl Node {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryCondition {
     Any,
     Missing,
@@ -161,4 +161,318 @@ pub struct TreeEdit<'a> {
     pub target: TreeEntry<'a>,
     pub epoch: u64,
     pub recursive: bool,
+}
+
+impl From<contracts::files::FileKind> for Kind {
+    fn from(kind: contracts::files::FileKind) -> Self {
+        match kind {
+            contracts::files::FileKind::File => Self::File,
+            contracts::files::FileKind::Directory => Self::Directory,
+            contracts::files::FileKind::Symlink => Self::Symlink,
+        }
+    }
+}
+
+impl From<Kind> for contracts::files::FileKind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::File => Self::File,
+            Kind::Directory => Self::Directory,
+            Kind::Symlink => Self::Symlink,
+        }
+    }
+}
+
+impl From<contracts::files::FileTime> for Time {
+    fn from(time: contracts::files::FileTime) -> Self {
+        Self {
+            seconds: time.seconds,
+            nanos: time.nanos,
+        }
+    }
+}
+
+impl From<Time> for contracts::files::FileTime {
+    fn from(time: Time) -> Self {
+        Self {
+            seconds: time.seconds,
+            nanos: time.nanos,
+        }
+    }
+}
+
+impl From<contracts::files::FileAttributes> for Attributes {
+    fn from(attrs: contracts::files::FileAttributes) -> Self {
+        Self {
+            inode: attrs.inode,
+            generation: attrs.generation,
+            kind: attrs.kind.into(),
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            nlink: attrs.nlink,
+            change: attrs.change,
+            atime: attrs.atime.into(),
+            mtime: attrs.mtime.into(),
+            ctime: attrs.ctime.into(),
+            exclusive_verifier: attrs.exclusive_verifier,
+        }
+    }
+}
+
+impl From<Attributes> for contracts::files::FileAttributes {
+    fn from(attrs: Attributes) -> Self {
+        Self {
+            inode: attrs.inode,
+            generation: attrs.generation,
+            kind: attrs.kind.into(),
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            nlink: attrs.nlink,
+            change: attrs.change,
+            atime: attrs.atime.into(),
+            mtime: attrs.mtime.into(),
+            ctime: attrs.ctime.into(),
+            exclusive_verifier: attrs.exclusive_verifier,
+        }
+    }
+}
+
+impl From<contracts::files::FileSetAttributes> for SetAttributes {
+    fn from(attrs: contracts::files::FileSetAttributes) -> Self {
+        Self {
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            atime: attrs.atime.map(Into::into),
+            mtime: attrs.mtime.map(Into::into),
+            atime_now: attrs.atime_now,
+            mtime_now: attrs.mtime_now,
+            symlink_target: attrs.symlink_target,
+        }
+    }
+}
+
+impl From<&contracts::files::FileSetAttributes> for SetAttributes {
+    fn from(attrs: &contracts::files::FileSetAttributes) -> Self {
+        Self {
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            atime: attrs.atime.map(Into::into),
+            mtime: attrs.mtime.map(Into::into),
+            atime_now: attrs.atime_now,
+            mtime_now: attrs.mtime_now,
+            symlink_target: attrs.symlink_target.clone(),
+        }
+    }
+}
+
+impl From<SetAttributes> for contracts::files::FileSetAttributes {
+    fn from(attrs: SetAttributes) -> Self {
+        Self {
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            atime: attrs.atime.map(Into::into),
+            mtime: attrs.mtime.map(Into::into),
+            atime_now: attrs.atime_now,
+            mtime_now: attrs.mtime_now,
+            symlink_target: attrs.symlink_target,
+        }
+    }
+}
+
+impl From<&SetAttributes> for contracts::files::FileSetAttributes {
+    fn from(attrs: &SetAttributes) -> Self {
+        Self {
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            atime: attrs.atime.map(Into::into),
+            mtime: attrs.mtime.map(Into::into),
+            atime_now: attrs.atime_now,
+            mtime_now: attrs.mtime_now,
+            symlink_target: attrs.symlink_target.clone(),
+        }
+    }
+}
+
+impl From<contracts::files::DirEntry> for DirectoryEntry {
+    fn from(entry: contracts::files::DirEntry) -> Self {
+        Self {
+            cookie: entry.cookie,
+            name: entry.name,
+            inode: entry.inode,
+        }
+    }
+}
+
+impl From<DirectoryEntry> for contracts::files::DirEntry {
+    fn from(entry: DirectoryEntry) -> Self {
+        Self {
+            cookie: entry.cookie,
+            name: entry.name,
+            inode: entry.inode,
+        }
+    }
+}
+
+impl From<contracts::files::DirPage> for DirectoryPage {
+    fn from(page: contracts::files::DirPage) -> Self {
+        Self {
+            entries: page.entries.into_iter().map(Into::into).collect(),
+            eof: page.eof,
+        }
+    }
+}
+
+impl From<DirectoryPage> for contracts::files::DirPage {
+    fn from(page: DirectoryPage) -> Self {
+        Self {
+            entries: page.entries.into_iter().map(Into::into).collect(),
+            eof: page.eof,
+        }
+    }
+}
+
+impl From<contracts::files::EntryCondition> for EntryCondition {
+    fn from(condition: contracts::files::EntryCondition) -> Self {
+        match condition {
+            contracts::files::EntryCondition::Any => Self::Any,
+            contracts::files::EntryCondition::Missing => Self::Missing,
+            contracts::files::EntryCondition::Version {
+                inode,
+                generation,
+                change,
+            } => Self::Version {
+                inode,
+                generation,
+                change,
+            },
+        }
+    }
+}
+
+impl From<EntryCondition> for contracts::files::EntryCondition {
+    fn from(condition: EntryCondition) -> Self {
+        match condition {
+            EntryCondition::Any => Self::Any,
+            EntryCondition::Missing => Self::Missing,
+            EntryCondition::Version {
+                inode,
+                generation,
+                change,
+            } => Self::Version {
+                inode,
+                generation,
+                change,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::files::{
+        DirPage, EntryCondition as ContractCondition, FileAttributes, FileKind, FileSetAttributes,
+        FileTime,
+    };
+
+    #[test]
+    fn set_attributes_and_model_types_roundtrip_with_contracts() {
+        let full = SetAttributes {
+            size: Some(4096),
+            mode: Some(0o600),
+            uid: Some(500),
+            gid: Some(501),
+            atime: Some(Time {
+                seconds: 10,
+                nanos: 20,
+            }),
+            mtime: Some(Time {
+                seconds: 30,
+                nanos: 40,
+            }),
+            atime_now: false,
+            mtime_now: true,
+            symlink_target: Some("/var/data".to_owned()),
+        };
+        let via_ref = FileSetAttributes::from(&full);
+        let via_owned = FileSetAttributes::from(full.clone());
+        assert_eq!(via_ref, via_owned);
+        assert_eq!(SetAttributes::from(&via_ref), full);
+        assert_eq!(SetAttributes::from(via_owned), full);
+        assert_eq!(
+            SetAttributes::from(FileSetAttributes::default()),
+            SetAttributes::default()
+        );
+
+        let attrs = Attributes {
+            inode: 99,
+            generation: 4,
+            kind: Kind::Directory,
+            size: 0,
+            mode: 0o755,
+            uid: 1000,
+            gid: 1000,
+            nlink: 2,
+            change: 11,
+            atime: Time {
+                seconds: 1,
+                nanos: 10,
+            },
+            mtime: Time {
+                seconds: 2,
+                nanos: 20,
+            },
+            ctime: Time {
+                seconds: 3,
+                nanos: 30,
+            },
+            exclusive_verifier: None,
+        };
+        let contract_attrs = FileAttributes::from(attrs.clone());
+        assert_eq!(contract_attrs.kind, FileKind::Directory);
+        assert_eq!(
+            contract_attrs.mtime,
+            FileTime {
+                seconds: 2,
+                nanos: 20
+            }
+        );
+        assert_eq!(Attributes::from(contract_attrs), attrs);
+
+        let page = DirectoryPage {
+            entries: vec![DirectoryEntry {
+                cookie: 7,
+                name: "sub".to_owned(),
+                inode: 99,
+            }],
+            eof: false,
+        };
+        let contract_page = DirPage::from(page.clone());
+        assert_eq!(DirectoryPage::from(contract_page), page);
+
+        for cond in [
+            EntryCondition::Any,
+            EntryCondition::Missing,
+            EntryCondition::Version {
+                inode: 1,
+                generation: 2,
+                change: 3,
+            },
+        ] {
+            let contract_cond = ContractCondition::from(cond);
+            assert_eq!(EntryCondition::from(contract_cond), cond);
+        }
+    }
 }

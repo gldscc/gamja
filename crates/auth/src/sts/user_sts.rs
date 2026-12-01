@@ -10,15 +10,36 @@ use crate::{
     policy::Policy,
     session::Principal,
 };
+use contracts::iam_actions::{
+    dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions,
+};
 use model::{Error, Result};
+use std::sync::LazyLock;
 
 const USER_STS_MIN_DURATION_SECS: u64 = 900;
 const USER_STS_MAX_DURATION_SECS: u64 = 3_600;
 
-const POLICY_ALL_JSON: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#;
-const POLICY_S3_JSON: &str =
-    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#;
-const POLICY_DYNAMODB_JSON: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#;
+static POLICY_ALL_JSON: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{}","{}","{}"],"Resource":"*"}}]}}"#,
+        s3_actions::ALL,
+        ddb_actions::ALL,
+        vec_actions::ALL
+    )
+});
+static POLICY_S3_JSON: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{}","Resource":"*"}}]}}"#,
+        s3_actions::ALL
+    )
+});
+static POLICY_DYNAMODB_JSON: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{}","{}"],"Resource":"*"}}]}}"#,
+        ddb_actions::ALL,
+        vec_actions::ALL
+    )
+});
 const POLICY_DENY_ALL_JSON: &str =
     r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
 
@@ -61,9 +82,9 @@ impl UserStsScope {
     /// Multi-service IAM policy JSON (`PolicyScope::MultiService`) enforcing this scope.
     pub fn policy_json(self) -> &'static str {
         match self {
-            Self::All => POLICY_ALL_JSON,
-            Self::S3 => POLICY_S3_JSON,
-            Self::DynamoDb => POLICY_DYNAMODB_JSON,
+            Self::All => POLICY_ALL_JSON.as_str(),
+            Self::S3 => POLICY_S3_JSON.as_str(),
+            Self::DynamoDb => POLICY_DYNAMODB_JSON.as_str(),
         }
     }
 }
@@ -281,17 +302,17 @@ mod tests {
             s3_signing.credential.session_token.as_deref(),
             Some(s3_creds.credentials.session_token.as_str())
         );
-        assert!(s3_signing.allows("s3:PutObject", "arn:aws:s3:::team-a/data.txt")?);
-        assert!(!s3_signing.allows("s3:PutObject", "arn:aws:s3:::team-b/data.txt")?);
+        assert!(s3_signing.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::team-a/data.txt")?);
+        assert!(!s3_signing.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::team-b/data.txt")?);
         assert!(!s3_signing.allows(
-            "dynamodb:GetItem",
+            ddb_actions::GET_ITEM,
             "arn:aws:dynamodb:us-east-1:0:table/team_a_orders"
         )?);
         assert!(
             auth.authorize(
                 &s3_creds.credentials.access_key_id,
                 Some(&s3_creds.credentials.session_token),
-                "s3:GetObject",
+                s3_actions::GET_OBJECT,
                 "arn:aws:s3:::team-a/data.txt",
             )
             .await?
@@ -301,7 +322,7 @@ mod tests {
                 .authorize(
                     &s3_creds.credentials.access_key_id,
                     Some(&s3_creds.credentials.session_token),
-                    "dynamodb:GetItem",
+                    ddb_actions::GET_ITEM,
                     "arn:aws:dynamodb:us-east-1:0:table/team_a_orders",
                 )
                 .await?
@@ -341,14 +362,14 @@ mod tests {
             .await?
             .expect("DynamoDB user STS must resolve in signing_session");
         assert!(ddb_signing.allows(
-            "dynamodb:PutItem",
+            ddb_actions::PUT_ITEM,
             "arn:aws:dynamodb:us-east-1:0:table/team_a_orders"
         )?);
         assert!(!ddb_signing.allows(
-            "dynamodb:PutItem",
+            ddb_actions::PUT_ITEM,
             "arn:aws:dynamodb:us-east-1:0:table/team_b_orders"
         )?);
-        assert!(!ddb_signing.allows("s3:GetObject", "arn:aws:s3:::team-a/data.txt")?);
+        assert!(!ddb_signing.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::team-a/data.txt")?);
 
         // QuarantineSet immediately blocks write actions on cached session AND blocks new issuance.
         auth.quarantine_principal(QuarantinedPrincipal {
@@ -364,7 +385,9 @@ mod tests {
             .await?
             .expect("quarantined session still resolves for check");
         assert!(quarantined_session.is_quarantined());
-        assert!(!quarantined_session.allows("s3:PutObject", "arn:aws:s3:::team-a/data.txt")?);
+        assert!(
+            !quarantined_session.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::team-a/data.txt")?
+        );
         assert!(
             auth.issue_user_sts(IssueUserStsRequest {
                 cookie: &user_sess.cookie,
@@ -395,7 +418,7 @@ mod tests {
                 .authorize(
                     &s3_creds.credentials.access_key_id,
                     Some(&s3_creds.credentials.session_token),
-                    "s3:GetObject",
+                    s3_actions::GET_OBJECT,
                     "arn:aws:s3:::team-a/data.txt",
                 )
                 .await?
@@ -415,12 +438,15 @@ mod tests {
             .signing_session(&admin_creds.credentials.access_key_id)
             .await?
             .expect("admin user STS must resolve");
-        assert!(admin_signing.allows("s3:PutObject", "arn:aws:s3:::any/obj")?);
+        assert!(admin_signing.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::any/obj")?);
         assert!(admin_signing.allows(
-            "dynamodb:PutItem",
+            ddb_actions::PUT_ITEM,
             "arn:aws:dynamodb:us-east-1:0:table/any_tbl"
         )?);
-        assert!(!admin_signing.allows("sts:AssumeRole", "arn:aws:iam::123456789012:role/any")?);
+        assert!(!admin_signing.allows(
+            contracts::iam_actions::sts::ASSUME_ROLE,
+            "arn:aws:iam::123456789012:role/any"
+        )?);
 
         Ok(())
     }
@@ -468,10 +494,10 @@ mod tests {
             .signing_session(&creds.credentials.access_key_id)
             .await?
             .expect("mapped user STS must resolve");
-        assert!(session.allows("s3:GetObject", "arn:aws:s3:::docs/readme.md")?);
-        assert!(!session.allows("s3:PutObject", "arn:aws:s3:::docs/readme.md")?);
+        assert!(session.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::docs/readme.md")?);
+        assert!(!session.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::docs/readme.md")?);
         assert!(!session.allows(
-            "dynamodb:GetItem",
+            ddb_actions::GET_ITEM,
             "arn:aws:dynamodb:us-east-1:0:table/orders"
         )?);
         Ok(())

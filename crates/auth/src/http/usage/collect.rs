@@ -109,10 +109,10 @@ fn filter_provider_spaces(
 
 fn filter_bucket_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<'_>) -> bool {
     let bucket_name = non_empty_name_or_id(space).to_owned();
-    if !ctx
-        .access
-        .allows("s3:ListBucket", &format!("arn:aws:s3:::{bucket_name}"))
-    {
+    if !ctx.access.allows(
+        contracts::iam_actions::s3::LIST_BUCKET,
+        &format!("arn:aws:s3:::{bucket_name}"),
+    ) {
         return false;
     }
     space.read_only = ctx
@@ -121,7 +121,11 @@ fn filter_bucket_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<
         .copied()
         .unwrap_or_else(|| {
             let arn = format!("arn:aws:s3:::{bucket_name}/*");
-            !ctx.access.allows("s3:PutObject", &arn) && !ctx.access.allows("s3:DeleteObject", &arn)
+            !ctx.access
+                .allows(contracts::iam_actions::s3::PUT_OBJECT, &arn)
+                && !ctx
+                    .access
+                    .allows(contracts::iam_actions::s3::DELETE_OBJECT, &arn)
         });
     if !has_full_bucket_read(ctx.access, &bucket_name) {
         // Caller only has partial prefix access inside this bucket. Never

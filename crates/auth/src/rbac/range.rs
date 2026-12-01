@@ -155,7 +155,10 @@ impl Authority {
         let mut can_delete = false;
         if let Some(catalog) = &self.config.user_catalog {
             for bucket in catalog.buckets() {
-                if !access.allows("s3:ListBucket", &format!("arn:aws:s3:::{bucket}")) {
+                if !access.allows(
+                    contracts::iam_actions::s3::LIST_BUCKET,
+                    &format!("arn:aws:s3:::{bucket}"),
+                ) {
                     continue;
                 }
                 let (allow_patterns, deny_patterns) =
@@ -506,9 +509,9 @@ fn can_target_action(
     }
     if resource == "objects" {
         let s3_action = if action == "delete" {
-            "s3:DeleteObject"
+            contracts::iam_actions::s3::DELETE_OBJECT
         } else {
-            "s3:PutObject"
+            contracts::iam_actions::s3::PUT_OBJECT
         };
         access.allows(s3_action, fallback_obj)
     } else {

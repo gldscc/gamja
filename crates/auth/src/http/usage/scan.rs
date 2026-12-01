@@ -28,7 +28,7 @@ pub(super) fn scan_bucket_filtered(
             scanned += 1;
             let visible = access.visible(bucket, &entry.key)
                 && access.allows(
-                    "s3:GetObject",
+                    contracts::iam_actions::s3::GET_OBJECT,
                     &format!("arn:aws:s3:::{bucket}/{}", entry.key),
                 );
             if visible {

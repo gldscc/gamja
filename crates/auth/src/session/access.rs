@@ -187,9 +187,10 @@ impl Authority {
                         principal: effective.subject.clone(),
                         upload_owner: effective.principal("web-upload"),
                         role: Some("Registry".into()),
-                        policy: Some(crate::policy::Policy::parse(
-                            r#"{"Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}"#,
-                        )?),
+                        policy: Some(crate::policy::Policy::parse(&format!(
+                            r#"{{"Statement":[{{"Effect":"Deny","Action":"{}","Resource":"*"}}]}}"#,
+                            contracts::iam_actions::s3::ALL
+                        ))?),
                         rbac: None,
                         revision: Some(port.policy_revision().into()),
                     };

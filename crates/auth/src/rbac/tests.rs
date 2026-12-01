@@ -43,17 +43,22 @@ fn rbac_inheritance_s3_provisioning_subtree_claims_glob_and_ops() {
     );
 
     // S3 bucket listing, provisioning & subtree coverage.
+    use contracts::iam_actions::s3 as s3_actions;
     let a = pol("g, groups:developers, role:viewer\np, role:viewer, buckets, get, data, allow\np, role:viewer, objects, get, data/team/*, allow").bind(&id());
     assert!(
-        a.s3("s3:ListBucket", "arn:aws:s3:::data", false)
-            && !a.s3("s3:ListBucket", "arn:aws:s3:::data", true)
-            && a.s3("s3:GetObject", "arn:aws:s3:::data/team/file", true)
-            && !a.s3("s3:DeleteObject", "arn:aws:s3:::data/team/file", true)
+        a.s3(s3_actions::LIST_BUCKET, "arn:aws:s3:::data", false)
+            && !a.s3(s3_actions::LIST_BUCKET, "arn:aws:s3:::data", true)
+            && a.s3(s3_actions::GET_OBJECT, "arn:aws:s3:::data/team/file", true)
+            && !a.s3(
+                s3_actions::DELETE_OBJECT,
+                "arn:aws:s3:::data/team/file",
+                true
+            )
     );
     let all = pol("g, developers, role:all\np, role:all, buckets, get, *, allow\np, role:all, objects, get, data/*, allow\np, role:all, objects, get, other/private/*, deny").bind(&id());
     assert!(
-        all.s3("s3:ListBucket", "arn:aws:s3:::data", true)
-            && all.s3("s3:ListAllMyBuckets", "*", true)
+        all.s3(s3_actions::LIST_BUCKET, "arn:aws:s3:::data", true)
+            && all.s3(s3_actions::LIST_ALL_MY_BUCKETS, "*", true)
     );
     let team = pol("g, groups:developers, role:team\np, role:team, buckets, create, team-*, allow\np, role:team, buckets, create, team-private, deny\np, role:team, shares, create, team-*, allow").bind(&id());
     assert!(
@@ -62,9 +67,9 @@ fn rbac_inheritance_s3_provisioning_subtree_claims_glob_and_ops() {
             && !team.can_attempt("buckets", "delete")
     );
     assert!(
-        team.s3("s3:CreateBucket", "arn:aws:s3:::team-data", true)
-            && !team.s3("s3:CreateBucket", "arn:aws:s3:::other-data", true)
-            && !team.s3("s3:CreateBucket", "arn:aws:s3:::team-private", true)
+        team.s3(s3_actions::CREATE_BUCKET, "arn:aws:s3:::team-data", true)
+            && !team.s3(s3_actions::CREATE_BUCKET, "arn:aws:s3:::other-data", true)
+            && !team.s3(s3_actions::CREATE_BUCKET, "arn:aws:s3:::team-private", true)
     );
 
     for (pat, pfx, ok) in [

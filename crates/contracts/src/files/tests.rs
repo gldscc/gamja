@@ -26,6 +26,43 @@ fn sample_attrs(mode: u32) -> FileAttributes {
 }
 
 #[test]
+fn file_set_attributes_preserves_serde_wire_compatibility() {
+    let empty = FileSetAttributes::default();
+    assert!(empty.is_empty());
+    let empty_json = serde_json::to_string(&empty).unwrap();
+    assert_eq!(empty_json, r#"{"atime_now":false,"mtime_now":false}"#);
+    assert_eq!(
+        serde_json::from_str::<FileSetAttributes>("{}").unwrap(),
+        empty
+    );
+
+    let full = FileSetAttributes {
+        size: Some(4096),
+        mode: Some(0o750),
+        uid: Some(1000),
+        gid: Some(2000),
+        atime: Some(FileTime {
+            seconds: 1_700_000_000,
+            nanos: 123_456_789,
+        }),
+        mtime: Some(FileTime {
+            seconds: 1_700_000_100,
+            nanos: 987_654_321,
+        }),
+        atime_now: true,
+        mtime_now: true,
+        symlink_target: Some("/target/path".to_owned()),
+    };
+    assert!(!full.is_empty());
+    let encoded = serde_json::to_string(&full).unwrap();
+    assert_eq!(
+        serde_json::from_str::<FileSetAttributes>(&encoded).unwrap(),
+        full
+    );
+    assert!(serde_json::from_str::<FileSetAttributes>(r#"{"unknown":true}"#).is_err());
+}
+
+#[test]
 fn write_precondition_checks_generation_kind_and_posix_bits() {
     let attrs = sample_attrs(0o640);
     let pre = |generation, uid, gids: &[u32]| WritePrecondition {

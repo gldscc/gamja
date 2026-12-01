@@ -173,6 +173,8 @@ mod tests {
 
     #[test]
     fn multi_service_session_policy_and_mapping_trust_helpers() {
+        use contracts::iam_actions::{dynamodb, gamjavector, sts};
+
         let mapping_policy = Policy::parse(
             r#"{"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":["s3:GetObject","dynamodb:PutItem","gamjavector:QueryVectors","sts:AssumeRole"],"Resource":"*"}
@@ -180,14 +182,14 @@ mod tests {
         )
         .unwrap();
         assert!(mapping_policy.allows(
-            "dynamodb:PutItem",
+            dynamodb::PUT_ITEM,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders"
         ));
         assert!(mapping_policy.allows(
-            "gamjavector:QueryVectors",
+            gamjavector::QUERY_VECTORS,
             "arn:aws:gamjavector:us-east-1:0:index/docs"
         ));
-        assert!(mapping_policy.allows("sts:AssumeRole", "arn:aws:iam::123456789012:role/next"));
+        assert!(mapping_policy.allows(sts::ASSUME_ROLE, "arn:aws:iam::123456789012:role/next"));
 
         let session = Policy::parse_session_policy(
             r#"{"Version":"2012-10-17","Statement":[
@@ -196,11 +198,11 @@ mod tests {
         )
         .unwrap();
         assert!(session.allows(
-            "dynamodb:GetItem",
+            dynamodb::GET_ITEM,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders"
         ));
         assert!(!session.allows(
-            "dynamodb:PutItem",
+            dynamodb::PUT_ITEM,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders"
         ));
 
