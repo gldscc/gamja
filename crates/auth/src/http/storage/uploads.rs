@@ -91,7 +91,10 @@ impl Authority {
         if q.operation == "list" {
             let a = self.session_access(cookie, Some(csrf)).await?;
             let allowed = if q.kind == contracts::containers::Kind::Bucket {
-                a.allows("s3:ListBucket", &format!("arn:aws:s3:::{}", q.share))
+                a.allows(
+                    contracts::iam_actions::s3::LIST_BUCKET,
+                    &format!("arn:aws:s3:::{}", q.share),
+                )
             } else {
                 a.resource("shares", "get", &q.share)
             };
@@ -145,7 +148,10 @@ impl Authority {
                 sessions.retain(|s| {
                     s.get("path").and_then(|p| p.as_str()).is_some_and(|path| {
                         if kind == contracts::containers::Kind::Bucket {
-                            a.allows("s3:PutObject", &format!("arn:aws:s3:::{share}/{path}"))
+                            a.allows(
+                                contracts::iam_actions::s3::PUT_OBJECT,
+                                &format!("arn:aws:s3:::{share}/{path}"),
+                            )
                         } else {
                             a.resource("files", "put", &format!("{share}/{path}"))
                         }

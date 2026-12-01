@@ -62,7 +62,7 @@ impl Authority {
         now_secs: u64,
     ) -> Result<AssumedRoleCredentials> {
         let (caller_access_key, caller) = self
-            .authenticate_sts_caller_at(request, "sts:AssumeRole", now_secs)
+            .authenticate_sts_caller_at(request, contracts::iam_actions::sts::ASSUME_ROLE, now_secs)
             .await?;
 
         if !valid_role(params.role_arn) {
@@ -91,7 +91,7 @@ impl Authority {
         }
         let next_depth = caller.chain_depth + 1;
 
-        if !caller.allows("sts:AssumeRole", params.role_arn)? {
+        if !caller.allows(contracts::iam_actions::sts::ASSUME_ROLE, params.role_arn)? {
             return Err(Error::Unauthorized);
         }
 
@@ -176,7 +176,11 @@ impl Authority {
         now_secs: u64,
     ) -> Result<CallerIdentity> {
         let (_, session) = self
-            .authenticate_sts_caller_at(request, "sts:GetCallerIdentity", now_secs)
+            .authenticate_sts_caller_at(
+                request,
+                contracts::iam_actions::sts::GET_CALLER_IDENTITY,
+                now_secs,
+            )
             .await?;
         Ok(CallerIdentity {
             account_id: session.account_id.clone(),
@@ -463,17 +467,32 @@ mod tests {
         let (ak0, sk0, tok0) = parse_creds(&web.text().await.unwrap());
         let c0 = (ak0.as_str(), sk0.as_str(), Some(tok0.as_str()));
         let s0 = auth.signing_session(&ak0).await.unwrap().unwrap();
+        use contracts::iam_actions::s3 as s3_actions;
         assert!(
             s0.chain_depth() == 0
-                && s0.allows("s3:GetObject", "arn:aws:s3:::f/r").unwrap()
-                && !s0.allows("s3:PutObject", "arn:aws:s3:::f/r").unwrap()
+                && s0
+                    .allows(s3_actions::GET_OBJECT, "arn:aws:s3:::f/r")
+                    .unwrap()
+                && !s0
+                    .allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::f/r")
+                    .unwrap()
         );
         assert!(
-            auth.authorize(&ak0, Some(&tok0), "s3:GetObject", "arn:aws:s3:::f/r")
-                .await
-                .unwrap()
+            auth.authorize(
+                &ak0,
+                Some(&tok0),
+                s3_actions::GET_OBJECT,
+                "arn:aws:s3:::f/r"
+            )
+            .await
+            .unwrap()
                 && !auth
-                    .authorize(&ak0, Some(&tok0), "s3:PutObject", "arn:aws:s3:::f/r")
+                    .authorize(
+                        &ak0,
+                        Some(&tok0),
+                        s3_actions::PUT_OBJECT,
+                        "arn:aws:s3:::f/r"
+                    )
                     .await
                     .unwrap()
         );
@@ -534,9 +553,15 @@ mod tests {
         let s1 = auth.signing_session(&ak1).await.unwrap().unwrap();
         assert!(
             s1.chain_depth() == 1
-                && s1.allows("s3:GetObject", "arn:aws:s3:::f/a").unwrap()
-                && !s1.allows("s3:PutObject", "arn:aws:s3:::f/a").unwrap()
-                && !s1.allows("s3:DeleteObject", "arn:aws:s3:::f/a").unwrap()
+                && s1
+                    .allows(s3_actions::GET_OBJECT, "arn:aws:s3:::f/a")
+                    .unwrap()
+                && !s1
+                    .allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::f/a")
+                    .unwrap()
+                && !s1
+                    .allows(s3_actions::DELETE_OBJECT, "arn:aws:s3:::f/a")
+                    .unwrap()
         );
 
         let h2 = sts
@@ -668,38 +693,41 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        use contracts::iam_actions::{
+            dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions,
+        };
         for (act, res, ok) in [
             (
-                "dynamodb:GetItem",
+                ddb_actions::GET_ITEM,
                 "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
                 true,
             ),
             (
-                "dynamodb:PutItem",
+                ddb_actions::PUT_ITEM,
                 "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
                 true,
             ),
             (
-                "gamjavector:QueryVectors",
+                vec_actions::QUERY_VECTORS,
                 "arn:aws:gamjavector:us-east-1:0:index/docs_main",
                 true,
             ),
             (
-                "gamjavector:QueryVectors",
+                vec_actions::QUERY_VECTORS,
                 "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
                 true,
             ),
             (
-                "dynamodb:GetItem",
+                ddb_actions::GET_ITEM,
                 "arn:aws:dynamodb:us-east-1:0:table/orders_secret",
                 false,
             ),
             (
-                "gamjavector:CompactVectors",
+                vec_actions::COMPACT_VECTORS,
                 "arn:aws:gamjavector:us-east-1:0:index/docs_main",
                 false,
             ),
-            ("s3:GetObject", "arn:aws:s3:::bucket/obj", false),
+            (s3_actions::GET_OBJECT, "arn:aws:s3:::bucket/obj", false),
         ] {
             assert_eq!(sess.allows(act, res).unwrap(), ok, "{act} {res}");
         }

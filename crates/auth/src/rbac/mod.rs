@@ -5,6 +5,9 @@ pub mod range;
 #[cfg(test)]
 mod tests;
 use crate::identity::Identity;
+use contracts::iam_actions::{
+    IamService, canonical_s3_rbac_action, s3 as s3_actions, split_action,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -268,7 +271,7 @@ impl Access {
         allow
     }
     pub fn s3(&self, action: &str, resource: &str, protocol_list: bool) -> bool {
-        if action == "s3:ListAllMyBuckets" {
+        if action == s3_actions::LIST_ALL_MY_BUCKETS {
             let mut allow = false;
             for rule in &self.policy.rules {
                 if self.subject(&rule.subject)
@@ -289,20 +292,24 @@ impl Access {
             return false;
         };
         match action {
-            "s3:ListBucket" => {
+            s3_actions::LIST_BUCKET => {
                 self.allows("buckets", "get", object)
                     && (!protocol_list || self.whole_bucket(object))
             }
-            "s3:CreateBucket" => self.allows("buckets", "create", object),
-            "s3:DeleteBucket" => self.allows("buckets", "delete", object),
-            "s3:GetBucketLocation" => self.allows("buckets", "get", object),
-            "s3:ListBucketMultipartUploads" => {
+            s3_actions::CREATE_BUCKET => self.allows("buckets", "create", object),
+            s3_actions::DELETE_BUCKET => self.allows("buckets", "delete", object),
+            s3_actions::GET_BUCKET_LOCATION => self.allows("buckets", "get", object),
+            s3_actions::LIST_BUCKET_MULTIPART_UPLOADS => {
                 self.allows("buckets", "get", object) && self.whole_bucket(object)
             }
-            "s3:ListMultipartUploadParts" => self.allows("objects", "put", object),
-            "s3:GetObject" | "s3:HeadObject" => self.allows("objects", "get", object),
-            "s3:PutObject" | "s3:AbortMultipartUpload" => self.allows("objects", "put", object),
-            "s3:DeleteObject" => self.allows("objects", "delete", object),
+            s3_actions::LIST_MULTIPART_UPLOAD_PARTS => self.allows("objects", "put", object),
+            s3_actions::GET_OBJECT | s3_actions::HEAD_OBJECT => {
+                self.allows("objects", "get", object)
+            }
+            s3_actions::PUT_OBJECT | s3_actions::ABORT_MULTIPART_UPLOAD => {
+                self.allows("objects", "put", object)
+            }
+            s3_actions::DELETE_OBJECT => self.allows("objects", "delete", object),
             _ => false,
         }
     }
@@ -312,87 +319,58 @@ impl Access {
         if action.len() > 128 || resource.len() > 4096 {
             return false;
         }
-        let Some((service, op)) = action.split_once(':') else {
+        let Some((service, op)) = split_action(action) else {
             return false;
         };
-        if service.eq_ignore_ascii_case("s3") {
-            let s3_action = if action.starts_with("s3:") {
-                action
-            } else {
-                let Some(canonical) = canonical_s3_action(op) else {
+        match service {
+            IamService::S3 => {
+                let s3_action = if action.starts_with("s3:") {
+                    action
+                } else {
+                    let Some(canonical) = canonical_s3_rbac_action(op) else {
+                        return false;
+                    };
+                    canonical
+                };
+                self.s3(s3_action, resource, protocol_list)
+            }
+            IamService::DynamoDb => {
+                let Some(rbac_action) = dynamodb_rbac_action(op) else {
                     return false;
                 };
-                canonical
-            };
-            return self.s3(s3_action, resource, protocol_list);
-        }
-        if service.eq_ignore_ascii_case("dynamodb") {
-            let Some(rbac_action) = dynamodb_rbac_action(op) else {
-                return false;
-            };
-            let Some(object) = extract_table_object(resource, false) else {
-                return false;
-            };
-            return self.allows("tables", rbac_action, object);
-        }
-        if service.eq_ignore_ascii_case("gamjavector") {
-            let Some(rbac_action) = gamjavector_rbac_action(op) else {
-                return false;
-            };
-            let Some(object) = extract_table_object(resource, true) else {
-                return false;
-            };
-            if self.has_explicit_deny("vectors", rbac_action, object)
-                || self.has_explicit_deny("tables", rbac_action, object)
-            {
-                return false;
+                let Some(object) = extract_table_object(resource, false) else {
+                    return false;
+                };
+                self.allows("tables", rbac_action, object)
             }
-            return self.allows("vectors", rbac_action, object)
-                || self.allows("tables", rbac_action, object);
-        }
-        if service.eq_ignore_ascii_case("sts") {
-            if op.eq_ignore_ascii_case("AssumeRole") {
-                return !resource.is_empty() && self.allows("credentials", "create", resource);
+            IamService::GamjaVector => {
+                let Some(rbac_action) = gamjavector_rbac_action(op) else {
+                    return false;
+                };
+                let Some(object) = extract_table_object(resource, true) else {
+                    return false;
+                };
+                if self.has_explicit_deny("vectors", rbac_action, object)
+                    || self.has_explicit_deny("tables", rbac_action, object)
+                {
+                    return false;
+                }
+                self.allows("vectors", rbac_action, object)
+                    || self.allows("tables", rbac_action, object)
             }
-            if op.eq_ignore_ascii_case("GetCallerIdentity") {
-                return true;
+            IamService::Sts => {
+                if op.eq_ignore_ascii_case("AssumeRole") {
+                    return !resource.is_empty() && self.allows("credentials", "create", resource);
+                }
+                if op.eq_ignore_ascii_case("GetCallerIdentity") {
+                    return true;
+                }
+                false
             }
-            return false;
         }
-        false
     }
 }
 use model::pattern::glob_star_match as glob;
-
-fn canonical_s3_action(op: &str) -> Option<&'static str> {
-    if op.eq_ignore_ascii_case("ListAllMyBuckets") {
-        Some("s3:ListAllMyBuckets")
-    } else if op.eq_ignore_ascii_case("ListBucket") {
-        Some("s3:ListBucket")
-    } else if op.eq_ignore_ascii_case("CreateBucket") {
-        Some("s3:CreateBucket")
-    } else if op.eq_ignore_ascii_case("DeleteBucket") {
-        Some("s3:DeleteBucket")
-    } else if op.eq_ignore_ascii_case("GetBucketLocation") {
-        Some("s3:GetBucketLocation")
-    } else if op.eq_ignore_ascii_case("ListBucketMultipartUploads") {
-        Some("s3:ListBucketMultipartUploads")
-    } else if op.eq_ignore_ascii_case("ListMultipartUploadParts") {
-        Some("s3:ListMultipartUploadParts")
-    } else if op.eq_ignore_ascii_case("GetObject") {
-        Some("s3:GetObject")
-    } else if op.eq_ignore_ascii_case("HeadObject") {
-        Some("s3:HeadObject")
-    } else if op.eq_ignore_ascii_case("PutObject") {
-        Some("s3:PutObject")
-    } else if op.eq_ignore_ascii_case("AbortMultipartUpload") {
-        Some("s3:AbortMultipartUpload")
-    } else if op.eq_ignore_ascii_case("DeleteObject") {
-        Some("s3:DeleteObject")
-    } else {
-        None
-    }
-}
 
 fn dynamodb_rbac_action(op: &str) -> Option<&'static str> {
     if op.eq_ignore_ascii_case("CreateTable") {
@@ -540,6 +518,7 @@ fn covers_prefix(pattern: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod service_action_tests {
     use super::*;
+    use contracts::iam_actions;
 
     fn bound_access(csv: &str) -> Access {
         let policy = Arc::new(
@@ -575,12 +554,12 @@ mod service_action_tests {
              p, role:app, credentials, create, arn:aws:iam::123456789012:role/target-*, allow",
         );
 
-        assert!(access.service_action("s3:GetObject", "arn:aws:s3:::data/x", true));
+        assert!(access.service_action(iam_actions::s3::GET_OBJECT, "arn:aws:s3:::data/x", true));
         assert!(access.service_action("S3:GetObject", "arn:aws:s3:::data/x", true));
-        assert!(!access.service_action("s3:PutObject", "arn:aws:s3:::data/x", true));
+        assert!(!access.service_action(iam_actions::s3::PUT_OBJECT, "arn:aws:s3:::data/x", true));
 
         assert!(access.service_action(
-            "dynamodb:GetItem",
+            iam_actions::dynamodb::GET_ITEM,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders_pub",
             true
         ));
@@ -590,55 +569,55 @@ mod service_action_tests {
             true
         ));
         assert!(access.service_action(
-            "dynamodb:CreateTable",
+            iam_actions::dynamodb::CREATE_TABLE,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders_new",
             true
         ));
         assert!(access.service_action(
-            "dynamodb:DeleteItem",
+            iam_actions::dynamodb::DELETE_ITEM,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders_tmp",
             true
         ));
         assert!(!access.service_action(
-            "dynamodb:GetItem",
+            iam_actions::dynamodb::GET_ITEM,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders_secret",
             true
         ));
-        assert!(!access.service_action("dynamodb:ListTables", "*", true));
+        assert!(!access.service_action(iam_actions::dynamodb::LIST_TABLES, "*", true));
 
         assert!(access.service_action(
-            "gamjavector:QueryVectors",
+            iam_actions::gamjavector::QUERY_VECTORS,
             "arn:aws:gamjavector:us-east-1:0:index/docs",
             true
         ));
         assert!(access.service_action(
-            "gamjavector:HybridSearch",
+            iam_actions::gamjavector::HYBRID_SEARCH,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders_pub",
             true
         ));
         // Explicit deny on vectors beats allow on tables, and explicit deny on tables beats vectors.
         assert!(!access.service_action(
-            "gamjavector:QueryVectors",
+            iam_actions::gamjavector::QUERY_VECTORS,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders_priv",
             true
         ));
         assert!(!access.service_action(
-            "gamjavector:QueryVectors",
+            iam_actions::gamjavector::QUERY_VECTORS,
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders_secret",
             true
         ));
 
         assert!(access.service_action(
-            "sts:AssumeRole",
+            iam_actions::sts::ASSUME_ROLE,
             "arn:aws:iam::123456789012:role/target-a",
             true
         ));
         assert!(!access.service_action(
-            "sts:AssumeRole",
+            iam_actions::sts::ASSUME_ROLE,
             "arn:aws:iam::123456789012:role/forbidden",
             true
         ));
-        assert!(access.service_action("sts:GetCallerIdentity", "*", true));
+        assert!(access.service_action(iam_actions::sts::GET_CALLER_IDENTITY, "*", true));
         assert!(!access.service_action("ec2:RunInstances", "*", true));
     }
 }

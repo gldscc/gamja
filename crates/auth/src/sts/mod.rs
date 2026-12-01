@@ -405,7 +405,8 @@ mod tests {
         let s2 = auth.signing_session(&ak).await?.unwrap();
         assert_eq!(store.inline_calls(), 1);
         assert_eq!(s1.credential.secret_key, s2.credential.secret_key);
-        assert!(s2.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
+        use contracts::iam_actions::s3 as s3_actions;
+        assert!(s2.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?);
 
         // Live quarantine & block_reads enforced on cache hit without extra StateStore reads.
         auth.quarantine_principal(QuarantinedPrincipal {
@@ -420,24 +421,24 @@ mod tests {
         assert!(
             store.inline_calls() == 1
                 && q.is_quarantined()
-                && q.check_quarantine("s3:PutObject").is_err()
+                && q.check_quarantine(s3_actions::PUT_OBJECT).is_err()
         );
-        assert!(!q.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
-        assert!(q.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
+        assert!(!q.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?);
+        assert!(q.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/doc.csv")?);
         auth.set_quarantine_block_reads(true);
         assert!(
             !auth
                 .signing_session(&ak)
                 .await?
                 .unwrap()
-                .allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?
+                .allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/doc.csv")?
         );
         assert!(auth.unquarantine_principal("alice").is_some());
         assert!(
             auth.signing_session(&ak)
                 .await?
                 .unwrap()
-                .allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?
+                .allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?
         );
 
         // Mapping update & revoke immediately invalidate cache; TTL expiry triggers refresh.
@@ -446,8 +447,8 @@ mod tests {
         let s3 = auth.signing_session(&ak).await?.unwrap();
         assert!(
             store.inline_calls() == 2
-                && s3.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?
-                && !s3.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?
+                && s3.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/doc.csv")?
+                && !s3.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?
         );
 
         auth.sts_cache.set_ttl(Duration::from_millis(20));

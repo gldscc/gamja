@@ -485,15 +485,18 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
                 && v.verify_signature("wrong").is_err()
         );
     }
+    use contracts::iam_actions::{
+        dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions,
+    };
     assert!(
-        ms.allows("s3:GetObject", "arn:aws:s3:::data/p")?
-            && !ms.allows("s3:GetObject", "arn:aws:s3:::data/secret/k")?
+        ms.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::data/p")?
+            && !ms.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::data/secret/k")?
             && ms.allows(
-                "dynamodb:GetItem",
+                ddb_actions::GET_ITEM,
                 "arn:aws:dynamodb:us-east-1:0:table/orders"
             )?
             && ms.allows(
-                "gamjavector:Query",
+                vec_actions::QUERY,
                 "arn:aws:gamjavector:us-east-1:0:index/docs"
             )?
     );
@@ -502,14 +505,14 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
     let narrow = auth.create_service_account(&alice.cookie, &alice.csrf_token, req_sa("n", Some(ROLE), Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance/r/*"}]}"#), None)).await?;
     let ns = auth.signing_session(&narrow.access_key).await?.unwrap();
     assert!(
-        ns.allows("s3:GetObject", "arn:aws:s3:::finance/r/q")?
-            && !ns.allows("s3:PutObject", "arn:aws:s3:::finance/r/q")?
+        ns.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/r/q")?
+            && !ns.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/r/q")?
     );
     let broad = auth.create_service_account(&alice.cookie, &alice.csrf_token, req_sa("b", Some(ROLE), Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#), None)).await?;
     for (tok, act, ok) in [
-        (None, "s3:PutObject", true),
-        (Some("bad"), "s3:PutObject", false),
-        (None, "s3:DeleteObject", false),
+        (None, s3_actions::PUT_OBJECT, true),
+        (Some("bad"), s3_actions::PUT_OBJECT, false),
+        (None, s3_actions::DELETE_OBJECT, false),
     ] {
         assert_eq!(
             auth.authorize(&broad.access_key, tok, act, "arn:aws:s3:::finance/ok")
@@ -560,7 +563,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
         auth.signing_session(&eph.access_key)
             .await?
             .unwrap()
-            .allows("s3:PutObject", "arn:aws:s3:::finance/f")?
+            .allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/f")?
     );
     let r1 = store.inline_calls();
     for pid in [eph.access_key.clone(), "alice".into()] {
@@ -575,8 +578,8 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
         let q = auth.signing_session(&eph.access_key).await?.unwrap();
         assert!(
             store.inline_calls() == r1
-                && !q.allows("s3:PutObject", "arn:aws:s3:::finance/f")?
-                && q.allows("s3:GetObject", "arn:aws:s3:::finance/f")?
+                && !q.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/f")?
+                && q.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/f")?
         );
         auth.set_quarantine_block_reads(true);
         assert!(
@@ -584,7 +587,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
                 .signing_session(&eph.access_key)
                 .await?
                 .unwrap()
-                .allows("s3:GetObject", "arn:aws:s3:::finance/f")?
+                .allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/f")?
         );
         auth.set_quarantine_block_reads(false);
         auth.unquarantine_principal(&pid);
@@ -624,11 +627,11 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
         ak.starts_with("GJAS")
             && asess.chain_depth() == 1
             && asess.allows(
-                "dynamodb:GetItem",
+                ddb_actions::GET_ITEM,
                 "arn:aws:dynamodb:us-east-1:0:table/orders"
             )?
             && !asess.allows(
-                "dynamodb:PutItem",
+                ddb_actions::PUT_ITEM,
                 "arn:aws:dynamodb:us-east-1:0:table/orders"
             )?
     );

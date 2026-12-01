@@ -80,7 +80,12 @@ impl Authority {
         }
         let visible: Vec<_> = names
             .into_iter()
-            .filter(|name| access.allows("s3:ListBucket", &format!("arn:aws:s3:::{name}")))
+            .filter(|name| {
+                access.allows(
+                    contracts::iam_actions::s3::LIST_BUCKET,
+                    &format!("arn:aws:s3:::{name}"),
+                )
+            })
             .collect();
         let Some(bucket) = q.bucket else {
             return json(
@@ -133,7 +138,8 @@ impl Authority {
             .transpose()?;
         let enabled = self.config.user_objects.is_some();
         let directory = format!("arn:aws:s3:::{}/{}", bucket, q.prefix);
-        let can_upload = enabled && access.allows("s3:PutObject", &directory);
+        let can_upload =
+            enabled && access.allows(contracts::iam_actions::s3::PUT_OBJECT, &directory);
         let objects = page
             .objects
             .into_iter()
@@ -142,9 +148,11 @@ impl Authority {
                 let available = enabled && entry.version.is_some();
                 let mut value =
                     serde_json::to_value(&entry).map_err(|e| Error::Backend(Box::new(e)))?;
-                let delete = available && access.allows("s3:DeleteObject", &resource);
-                value["can_replace"] =
-                    (available && access.allows("s3:PutObject", &resource)).into();
+                let delete = available
+                    && access.allows(contracts::iam_actions::s3::DELETE_OBJECT, &resource);
+                value["can_replace"] = (available
+                    && access.allows(contracts::iam_actions::s3::PUT_OBJECT, &resource))
+                .into();
                 value["can_delete"] = delete.into();
                 value["can_copy"] = available.into();
                 value["can_move"] = delete.into();

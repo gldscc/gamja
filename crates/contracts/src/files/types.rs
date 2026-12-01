@@ -72,6 +72,21 @@ pub struct FileSetAttributes {
     pub symlink_target: Option<String>,
 }
 
+impl FileSetAttributes {
+    /// Returns `true` when no attribute mutation or symlink target is specified.
+    pub fn is_empty(&self) -> bool {
+        self.size.is_none()
+            && self.mode.is_none()
+            && self.uid.is_none()
+            && self.gid.is_none()
+            && self.atime.is_none()
+            && self.mtime.is_none()
+            && !self.atime_now
+            && !self.mtime_now
+            && self.symlink_target.is_none()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirEntry {

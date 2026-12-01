@@ -2,6 +2,7 @@
 //! SigV4 `CredentialProvider` with fail-closed `QuarantineSet` enforcement.
 
 use crate::shield::{GatewayShieldDetector, RecentWriterTracker};
+use contracts::iam_actions::is_read_only_s3_action;
 use model::{Error, Result};
 use std::sync::Arc;
 
@@ -212,24 +213,6 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
         }
         Ok(allowed)
     }
-}
-
-pub(crate) fn is_read_only_s3_action(action: &str) -> bool {
-    matches!(
-        action,
-        "s3:GetObject"
-            | "s3:GetObjectVersion"
-            | "s3:GetObjectAttributes"
-            | "s3:GetObjectTagging"
-            | "s3:GetBucketLocation"
-            | "s3:ListBucket"
-            | "s3:ListBucketVersions"
-            | "s3:ListBucketMultipartUploads"
-            | "s3:ListMultipartUploadParts"
-            | "s3:ListAllMyBuckets"
-            | "s3:HeadObject"
-            | "s3:HeadBucket"
-    )
 }
 
 pub(crate) fn parse_s3_resource(resource: &str) -> (Option<&str>, Option<&str>) {

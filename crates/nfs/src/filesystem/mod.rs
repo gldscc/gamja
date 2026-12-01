@@ -50,17 +50,197 @@ pub struct SetAttributes {
     pub symlink_target: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntry {
     pub cookie: u64,
     pub name: String,
     pub inode: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryPage {
     pub entries: Vec<DirectoryEntry>,
     pub eof: bool,
+}
+
+impl From<contracts::files::FileKind> for Kind {
+    fn from(kind: contracts::files::FileKind) -> Self {
+        match kind {
+            contracts::files::FileKind::File => Self::File,
+            contracts::files::FileKind::Directory => Self::Directory,
+            contracts::files::FileKind::Symlink => Self::Symlink,
+        }
+    }
+}
+
+impl From<Kind> for contracts::files::FileKind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::File => Self::File,
+            Kind::Directory => Self::Directory,
+            Kind::Symlink => Self::Symlink,
+        }
+    }
+}
+
+impl From<contracts::files::FileTime> for Time {
+    fn from(time: contracts::files::FileTime) -> Self {
+        Self {
+            seconds: time.seconds,
+            nanos: time.nanos,
+        }
+    }
+}
+
+impl From<Time> for contracts::files::FileTime {
+    fn from(time: Time) -> Self {
+        Self {
+            seconds: time.seconds,
+            nanos: time.nanos,
+        }
+    }
+}
+
+impl From<contracts::files::FileAttributes> for Attributes {
+    fn from(attrs: contracts::files::FileAttributes) -> Self {
+        Self {
+            inode: attrs.inode,
+            generation: attrs.generation,
+            kind: attrs.kind.into(),
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            nlink: attrs.nlink,
+            change: attrs.change,
+            atime: attrs.atime.into(),
+            mtime: attrs.mtime.into(),
+            ctime: attrs.ctime.into(),
+            exclusive_verifier: attrs.exclusive_verifier,
+        }
+    }
+}
+
+impl From<Attributes> for contracts::files::FileAttributes {
+    fn from(attrs: Attributes) -> Self {
+        Self {
+            inode: attrs.inode,
+            generation: attrs.generation,
+            kind: attrs.kind.into(),
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            nlink: attrs.nlink,
+            change: attrs.change,
+            atime: attrs.atime.into(),
+            mtime: attrs.mtime.into(),
+            ctime: attrs.ctime.into(),
+            exclusive_verifier: attrs.exclusive_verifier,
+        }
+    }
+}
+
+impl From<contracts::files::FileSetAttributes> for SetAttributes {
+    fn from(attrs: contracts::files::FileSetAttributes) -> Self {
+        Self {
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            atime: attrs.atime.map(Into::into),
+            mtime: attrs.mtime.map(Into::into),
+            atime_now: attrs.atime_now,
+            mtime_now: attrs.mtime_now,
+            symlink_target: attrs.symlink_target,
+        }
+    }
+}
+
+impl From<&contracts::files::FileSetAttributes> for SetAttributes {
+    fn from(attrs: &contracts::files::FileSetAttributes) -> Self {
+        Self {
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            atime: attrs.atime.map(Into::into),
+            mtime: attrs.mtime.map(Into::into),
+            atime_now: attrs.atime_now,
+            mtime_now: attrs.mtime_now,
+            symlink_target: attrs.symlink_target.clone(),
+        }
+    }
+}
+
+impl From<SetAttributes> for contracts::files::FileSetAttributes {
+    fn from(attrs: SetAttributes) -> Self {
+        Self {
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            atime: attrs.atime.map(Into::into),
+            mtime: attrs.mtime.map(Into::into),
+            atime_now: attrs.atime_now,
+            mtime_now: attrs.mtime_now,
+            symlink_target: attrs.symlink_target,
+        }
+    }
+}
+
+impl From<&SetAttributes> for contracts::files::FileSetAttributes {
+    fn from(attrs: &SetAttributes) -> Self {
+        Self {
+            size: attrs.size,
+            mode: attrs.mode,
+            uid: attrs.uid,
+            gid: attrs.gid,
+            atime: attrs.atime.map(Into::into),
+            mtime: attrs.mtime.map(Into::into),
+            atime_now: attrs.atime_now,
+            mtime_now: attrs.mtime_now,
+            symlink_target: attrs.symlink_target.clone(),
+        }
+    }
+}
+
+impl From<contracts::files::DirEntry> for DirectoryEntry {
+    fn from(entry: contracts::files::DirEntry) -> Self {
+        Self {
+            cookie: entry.cookie,
+            name: entry.name,
+            inode: entry.inode,
+        }
+    }
+}
+
+impl From<DirectoryEntry> for contracts::files::DirEntry {
+    fn from(entry: DirectoryEntry) -> Self {
+        Self {
+            cookie: entry.cookie,
+            name: entry.name,
+            inode: entry.inode,
+        }
+    }
+}
+
+impl From<contracts::files::DirPage> for DirectoryPage {
+    fn from(page: contracts::files::DirPage) -> Self {
+        Self {
+            entries: page.entries.into_iter().map(Into::into).collect(),
+            eof: page.eof,
+        }
+    }
+}
+
+impl From<DirectoryPage> for contracts::files::DirPage {
+    fn from(page: DirectoryPage) -> Self {
+        Self {
+            entries: page.entries.into_iter().map(Into::into).collect(),
+            eof: page.eof,
+        }
+    }
 }
 
 /// All modifying operations must be persistent before returning success.
@@ -206,4 +386,86 @@ pub trait FileSystem: Send + Sync + 'static {
     /// Backend may defer unlink reclamation while these references are held.
     fn open(&self, inode: u64) -> Result<()>;
     fn close(&self, inode: u64) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime};
+
+    #[test]
+    fn set_attributes_and_file_metadata_roundtrip_with_contracts() {
+        let full = SetAttributes {
+            size: Some(8192),
+            mode: Some(0o640),
+            uid: Some(1001),
+            gid: Some(2002),
+            atime: Some(Time {
+                seconds: 100,
+                nanos: 200,
+            }),
+            mtime: Some(Time {
+                seconds: 300,
+                nanos: 400,
+            }),
+            atime_now: true,
+            mtime_now: false,
+            symlink_target: Some("../target".to_owned()),
+        };
+        let via_ref = FileSetAttributes::from(&full);
+        let via_owned = FileSetAttributes::from(full.clone());
+        assert_eq!(via_ref, via_owned);
+        assert_eq!(SetAttributes::from(&via_ref), full);
+        assert_eq!(SetAttributes::from(via_owned), full);
+        assert_eq!(
+            SetAttributes::from(FileSetAttributes::default()),
+            SetAttributes::default()
+        );
+
+        let attrs = Attributes {
+            inode: 42,
+            generation: 7,
+            kind: Kind::Symlink,
+            size: 16,
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            change: 9,
+            atime: Time {
+                seconds: 1,
+                nanos: 2,
+            },
+            mtime: Time {
+                seconds: 3,
+                nanos: 4,
+            },
+            ctime: Time {
+                seconds: 5,
+                nanos: 6,
+            },
+            exclusive_verifier: Some([0xab; 8]),
+        };
+        let contract_attrs = FileAttributes::from(attrs.clone());
+        assert_eq!(contract_attrs.kind, FileKind::Symlink);
+        assert_eq!(
+            contract_attrs.atime,
+            FileTime {
+                seconds: 1,
+                nanos: 2
+            }
+        );
+        assert_eq!(Attributes::from(contract_attrs), attrs);
+
+        let page = DirectoryPage {
+            entries: vec![DirectoryEntry {
+                cookie: 1,
+                name: "entry.txt".to_owned(),
+                inode: 42,
+            }],
+            eof: true,
+        };
+        let contract_page = DirPage::from(page.clone());
+        assert_eq!(DirectoryPage::from(contract_page), page);
+    }
 }
