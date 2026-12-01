@@ -4,7 +4,6 @@ import type {
   ClusterSnapshot,
   ClusterTelemetrySummary,
   ConsoleAdminOp,
-  ElasticMemorySummary,
   MicroStoreCell,
   OidcDiscoveryTestResp,
   OidcPreset,
@@ -18,11 +17,9 @@ import type {
 
 export type {
   CapacityWaterfall,
-  ElasticMemorySummary,
   MicroStoreCell,
   OidcDiscoveryTestResp,
   OidcPreset,
-  OverviewTelemetryBands,
   QosPipeStats,
   ReadWritePoint,
   ReadWriteSeries,

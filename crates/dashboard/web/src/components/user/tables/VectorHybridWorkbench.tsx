@@ -1,6 +1,8 @@
 import * as React from 'react';
 import { Copy, Play } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { QueryPlanBanner } from '@/components/shared/QueryPlanBanner';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { useToast } from '@/components/shared/ToastProvider';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -22,17 +24,17 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { ApiError, userHybridSearchTable, userMultiVecSearchTable } from '@/lib/api';
-import { number } from '@/lib/format';
 import type {
   BranchRequestOptions,
   HybridSearchResponse,
   MultiVecSearchResponse,
-  QueryPlanInfo,
   TableOverviewView,
 } from '@/lib/types';
 import {
   buildPayloadFilter,
+  clampTopK,
   formatTableKey,
+  parseMultiVectorInput,
   parseVectorInput,
   type PayloadOpKind,
   type VectorMode,
@@ -43,33 +45,6 @@ export interface VectorHybridWorkbenchProps {
   tableEndpoint: string;
   csrfToken: string;
   branchRequestOptions?: BranchRequestOptions;
-}
-
-function PlanBanner({ plan }: { plan: QueryPlanInfo }) {
-  const bps = Number(plan.selectivity_bps);
-  const selPct = Number.isFinite(bps) ? `${(bps / 100).toFixed(2)}% (${number(bps)} bps)` : '-';
-  return (
-    <div className="grid grid-cols-1 gap-2 rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-3 text-xs sm:grid-cols-3">
-      <div>
-        <div className="text-[#595959]">Execution Plan</div>
-        <div className="mt-0.5 font-mono-gamja font-semibold text-[#161616]">
-          {plan.execution_path}
-        </div>
-      </div>
-      <div>
-        <div className="text-[#595959]">Estimated Candidates</div>
-        <div className="mt-0.5 font-mono-gamja font-semibold tabular-nums text-[#161616]">
-          {number(plan.estimated_candidates)}
-        </div>
-      </div>
-      <div>
-        <div className="text-[#595959]">Selectivity</div>
-        <div className="mt-0.5 font-mono-gamja font-semibold tabular-nums text-[#161616]">
-          {selPct}
-        </div>
-      </div>
-    </div>
-  );
 }
 
 export function VectorHybridWorkbench({
@@ -116,15 +91,15 @@ export function VectorHybridWorkbench({
     setVecBusy(true);
     setVecError('');
     setVecPage(1);
-    const parsedTopK = Math.min(1024, Math.max(1, Number(topK) || 10));
+    const parsedTopK = clampTopK(topK);
     const filterObj = buildPayloadFilter(payloadAttr, payloadOp, payloadVal, payloadMax);
 
     try {
       if (vecMode === 'colbert_maxsim') {
-        const parsedMulti = JSON.parse(mvRaw) as number[][];
-        if (!Array.isArray(parsedMulti) || parsedMulti.length === 0) {
-          throw new Error('Multi-vector query must be a non-empty JSON array.');
-        }
+        const parsedMulti = parseMultiVectorInput(
+          mvRaw,
+          'Multi-vector query must be a non-empty JSON array.',
+        );
         const resp = await userMultiVecSearchTable(
           activeTable.name,
           {
@@ -365,7 +340,7 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
             </div>
           )}
 
-          {vecResult?.plan && <PlanBanner plan={vecResult.plan} />}
+          {vecResult?.plan && <QueryPlanBanner plan={vecResult.plan} />}
 
           <div className="overflow-hidden rounded-lg border border-[#e7e7e7]">
             <Table>
@@ -380,11 +355,13 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
               </TableHeader>
               <TableBody>
                 {pagedVecHits.rows.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={5} className="py-6 text-center text-xs text-[#595959]">
-                      {vecResult ? 'No hits.' : 'Run a vector or hybrid query to inspect results.'}
-                    </TableCell>
-                  </TableRow>
+                  <TableEmptyRow
+                    colSpan={5}
+                    className="text-[#595959]"
+                    message={
+                      vecResult ? 'No hits.' : 'Run a vector or hybrid query to inspect results.'
+                    }
+                  />
                 ) : (
                   pagedVecHits.rows.map((hit, idx) => (
                     <TableRow key={`${pagedVecHits.window.start + idx}`}>
