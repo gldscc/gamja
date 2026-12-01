@@ -1,0 +1,311 @@
+//! Public `Store` facade: construction, telemetry, admission, and snapshot-backed reads.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Condvar, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use arc_swap::ArcSwapOption;
+use model::{LockDomain, OrderedMutex};
+
+use crate::{
+    Address, Error, Result,
+    budget::{Budget, BudgetTelemetry, Class, Limits, Stats},
+    device::Group,
+};
+
+use super::{
+    Admission, CacheTelemetry, Export, Inner, Kind, PaddedEpochShard, Permit, PublishedView,
+    ReadViewRegistry, Scan, SnapshotPinPolicy, Value, cache, delta_overlay, fenced, read,
+    reserve_working,
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryTelemetry {
+    pub budget: BudgetTelemetry,
+    pub cache: CacheTelemetry,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pub(crate) inner: Arc<Inner>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activity {
+    pub transactions: usize,
+    pub journal_appends: usize,
+    pub journal_waiters: usize,
+    pub read_views: usize,
+    pub write_waiters: usize,
+    pub draining: bool,
+}
+
+impl Store {
+    pub fn telemetry(&self) -> crate::telemetry::Counters {
+        self.inner.metrics.counters()
+    }
+
+    pub fn activity(&self) -> Activity {
+        let Ok(state) = self.inner.lock_admission() else {
+            return Activity {
+                transactions: 0,
+                journal_appends: 0,
+                journal_waiters: 0,
+                read_views: 0,
+                write_waiters: 0,
+                draining: true,
+            };
+        };
+        Activity {
+            transactions: state.writers,
+            journal_appends: state.journal_appends,
+            journal_waiters: state.journal_waiters,
+            read_views: self.inner.read_views.active_views(),
+            write_waiters: state.waiters,
+            draining: state.draining,
+        }
+    }
+
+    /// Reserve caller-managed codec/batch memory. Keep the lease alive until all buffers are freed.
+    pub fn reserve_memory(&self, bytes: usize) -> Result<crate::budget::MemoryLease> {
+        self.memory_admission()?;
+        self.inner.reserve(bytes, Class::General)
+    }
+
+    pub fn owns_memory_lease(&self, lease: &crate::budget::MemoryLease) -> bool {
+        self.inner.budget.owns(lease)
+    }
+
+    pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {
+        self.memory_admission()?;
+        read::retain_value(&self.inner, bytes)
+    }
+
+    fn memory_admission(&self) -> Result<()> {
+        let admission = self.inner.lock_admission()?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if admission.is_closed() {
+            return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn new(mut group: Group, limits: Limits) -> Result<Self> {
+        if group.is_fenced() {
+            return Err(fenced());
+        }
+        let id = group.id();
+        let budget = Budget::new(limits)?;
+        let cache = cache::Cache::new(&budget)?;
+        let metadata_pair_lease = Self::try_enable_metadata_pair(&mut group, &budget)?;
+        let commit_metrics = Arc::new(crate::telemetry::CommitMetrics::default());
+        group.commit_metrics = Some(commit_metrics.clone());
+        let lock_domain = LockDomain::fresh();
+        let delta_overlay = delta_overlay::DeltaOverlayManager::open(
+            &mut group,
+            budget.limits(),
+            &budget,
+            lock_domain,
+        )?;
+        let published = group.snapshot_reader()?;
+        let max_filter_bytes = crate::tree::filter::max_filter_bytes_for_limits(budget.limits());
+        let initial_filter = Arc::new(crate::tree::filter::PrefixFilter::empty(max_filter_bytes));
+        let read_views = Arc::new(ReadViewRegistry::default());
+        let store = Self {
+            inner: Arc::new(Inner {
+                journal_segments: std::array::from_fn(|_| OnceLock::new()),
+                node_journal_admission: OnceLock::new(),
+                approved_backings: OnceLock::new(),
+                metrics: crate::telemetry::Metrics::with_commit(commit_metrics),
+                delta_overlay,
+                group: OrderedMutex::new_in(lock_domain, group),
+                published: ArcSwapOption::from_pointee(PublishedView {
+                    reader: published,
+                    filter: initial_filter.clone(),
+                }),
+                filter_state: parking_lot::Mutex::new(initial_filter),
+                budget,
+                cache,
+                read_views: Arc::clone(&read_views),
+                admission: OrderedMutex::new_in(lock_domain, Admission::new(read_views)),
+                read_epoch: std::array::from_fn(|_| PaddedEpochShard::default()),
+                pin_policy: OrderedMutex::new_in(lock_domain, SnapshotPinPolicy::default()),
+                pending_free: OrderedMutex::new_in(lock_domain, BTreeMap::new()),
+                pending_free_count: AtomicU64::new(0),
+                changed: Condvar::new(),
+                fenced: AtomicBool::new(false),
+                last_pending_free_segments: AtomicU64::new(0),
+                id,
+                _metadata_pair_lease: metadata_pair_lease,
+            }),
+        };
+        store.verify_root_and_build_filter(max_filter_bytes)?;
+        Ok(store)
+    }
+
+    fn try_enable_metadata_pair(
+        group: &mut Group,
+        budget: &Budget,
+    ) -> Result<Option<crate::budget::Lease>> {
+        // Optional optimization: leave the original mandatory working/result headroom intact.
+        let mandatory = Limits::min_memory_bytes();
+        let pair_bytes = 2 * crate::PAGE_BYTES;
+        if budget
+            .limits()
+            .memory_bytes
+            .saturating_sub(budget.stats().used_bytes)
+            >= mandatory + pair_bytes
+        {
+            let lease = budget.reserve(pair_bytes, Class::General)?;
+            group.enable_metadata_pair();
+            Ok(Some(lease))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn verify_root_and_build_filter(&self, max_filter_bytes: usize) -> Result<()> {
+        let snapshot = self.snapshot()?;
+        if snapshot.root().is_some() {
+            let _working = reserve_working(&self.inner)?;
+            let _result = self
+                .inner
+                .reserve(crate::tree::MAX_VALUE_BYTES + 128, Class::General)?;
+            // Group validates root/witness records; Tree validates the chosen root payload.
+            // Corruption is returned, never hidden by falling back to an older root slot.
+            drop(snapshot.tree.get(&snapshot, &[])?);
+            let built = Arc::new(crate::tree::filter::PrefixFilter::build_from_tree(
+                &snapshot,
+                &snapshot.tree,
+                max_filter_bytes,
+            )?);
+            *self.inner.filter_state.lock() = built.clone();
+            self.inner.published.store(Some(Arc::new(PublishedView {
+                reader: snapshot.reader.clone(),
+                filter: built,
+            })));
+        }
+        Ok(())
+    }
+
+    pub fn limits(&self) -> &Limits {
+        self.inner.budget.limits()
+    }
+
+    pub fn id(&self) -> [u8; 16] {
+        self.inner.id
+    }
+
+    pub fn generation(&self) -> Result<u64> {
+        Ok(self.inner.lock_group()?.generation())
+    }
+
+    pub fn root(&self) -> Result<Option<Address>> {
+        Ok(self.inner.lock_group()?.root())
+    }
+
+    pub fn stats(&self) -> Result<crate::device::Stats> {
+        Ok(self.inner.lock_group()?.stats())
+    }
+
+    pub fn probe_stats(&self) -> Result<crate::device::Stats> {
+        Ok(self.inner.lock_group()?.probe_stats())
+    }
+
+    pub fn budget_stats(&self) -> Stats {
+        self.inner.budget.stats()
+    }
+
+    /// Snapshot of elastic memory budget and S3-FIFO page cache telemetry (never takes writer lock).
+    pub fn memory_telemetry(&self) -> MemoryTelemetry {
+        MemoryTelemetry {
+            budget: self.inner.budget.telemetry(),
+            cache: self.inner.cache.telemetry(),
+        }
+    }
+
+    pub fn is_fenced(&self) -> bool {
+        self.inner.fenced.load(Ordering::Acquire)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.inner.read_views.is_draining() || self.inner.admission.is_poisoned()
+    }
+
+    pub(crate) fn admit(&self, kind: Kind) -> Result<Permit> {
+        if matches!(kind, Kind::Journal) {
+            return self.admit_journal();
+        }
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let mut admission = self.inner.lock_admission()?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if admission.is_closed() {
+            return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+        }
+        match kind {
+            Kind::Writer => {
+                // A nonblocking writer must not take a released slot ahead of queued writers.
+                let blocked = admission.writers != 0
+                    || (admission.waiters != 0
+                        && (admission.queue.is_some()
+                            || model::io::current() == model::io::Class::Background));
+                if let Some(queue) = &mut admission.queue {
+                    let class = model::io::current();
+                    if blocked {
+                        queue.deny(class);
+                    } else {
+                        queue.start(class);
+                    }
+                }
+                if blocked {
+                    return Err(Error::ResourceExhausted("raw writer is busy".to_owned()));
+                }
+                admission.writers = 1;
+            }
+            Kind::Journal | Kind::Collection | Kind::View => unreachable!("separate admission"),
+        }
+        Ok(Permit::new(self.inner.clone(), kind))
+    }
+
+    pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {
+        self.snapshot()?.get(key)
+    }
+
+    pub fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.snapshot()?.scan(after, limit)
+    }
+
+    pub fn scan_prefix(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.snapshot()?.scan_prefix(prefix, after, limit)
+    }
+
+    pub fn scan_reverse(&self, before: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.snapshot()?.scan_reverse(before, limit)
+    }
+
+    pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
+        self.snapshot()?.read_bytes(address, output)
+    }
+
+    pub fn read_bytes_batch(&self, requests: &mut [(Address, &mut [u8])]) -> Result<()> {
+        self.snapshot()?.read_bytes_batch(requests)
+    }
+
+    pub fn read_physical_ranges_batch(&self, ranges: &[(Address, u32)]) -> Result<Vec<Vec<u8>>> {
+        self.snapshot()?.read_physical_ranges_batch(ranges)
+    }
+
+    pub fn export(&self, after: Option<&[u8]>) -> Result<Export> {
+        self.snapshot()?.export(after)
+    }
+}

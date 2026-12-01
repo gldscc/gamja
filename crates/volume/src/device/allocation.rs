@@ -61,8 +61,49 @@ impl Group {
         if metadata {
             self.flush_pending()?;
         }
-        for i in 0..self.devices.len() {
+        if let Some(found) = self.try_allocate_from_active_cursor(length, metadata, class)? {
+            return Ok(found);
+        }
+        self.flush_pending()?;
+        self.flush_metadata_pair()?;
+        let preserve_last_full_extent =
+            self.check_segment_reserve(length, metadata, separated_metadata, revoking)?;
+        let (order, len) = self.ordered_device_indices(metadata);
+        for &i in &order[..len] {
             let d = &self.devices[i];
+            if Some(d.header.id) == self.excluded {
+                continue;
+            }
+            let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
+            let free = match find_reusable_free_segment(d, high, length, preserve_last_full_extent)?
+            {
+                FreeSearch::Found(seg) => Some(seg),
+                FreeSearch::None => None,
+                FreeSearch::SkipMember => continue,
+            };
+            let candidate = free.unwrap_or(high);
+            if !segment_fits_device(d, candidate, length, preserve_last_full_extent) {
+                continue;
+            }
+            return self.open_segment_cursor(i, candidate, free.is_some(), high, class);
+        }
+        if preserve_last_full_extent {
+            return Err(Error::segment_reserve_exhausted());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "no segment capacity; drain and collect or grow",
+        )
+        .into())
+    }
+
+    fn try_allocate_from_active_cursor(
+        &self,
+        length: usize,
+        metadata: bool,
+        class: bool,
+    ) -> Result<Option<(usize, u64)>> {
+        for (i, d) in self.devices.iter().enumerate() {
             if Some(d.header.id) == self.excluded {
                 continue;
             }
@@ -71,40 +112,53 @@ impl Group {
             } else {
                 d.data.as_ref()
             };
-            if let Some(c) = active {
-                let base = format::DATA_START + c.segment * SEGMENT_BYTES;
-                let offset = if metadata {
-                    align(base + c.used as u64)?
-                } else {
-                    base + c.used as u64
-                };
-                if offset
-                    .checked_add(length as u64)
-                    .is_some_and(|end| end <= base.saturating_add(SEGMENT_BYTES).min(d.capacity))
-                {
-                    return Ok((i, offset));
-                }
+            let Some(c) = active else {
+                continue;
+            };
+            let base = format::DATA_START + c.segment * SEGMENT_BYTES;
+            let offset = if metadata {
+                align(base + c.used as u64)?
+            } else {
+                base + c.used as u64
+            };
+            if offset
+                .checked_add(length as u64)
+                .is_some_and(|end| end <= base.saturating_add(SEGMENT_BYTES).min(d.capacity))
+            {
+                return Ok(Some((i, offset)));
             }
         }
-        self.flush_pending()?;
-        self.flush_metadata_pair()?;
-        let mut preserve_last_full_extent = false;
-        if !self.maintenance && (separated_metadata || (!metadata && self.separate_classes())) {
-            let reserve = if revoking { 1 } else { 2 };
-            if self.count_empty_extents(length, reserve + 1)? <= reserve {
-                return Err(Error::segment_reserve_exhausted());
-            }
-            if revoking {
-                preserve_last_full_extent =
-                    self.count_empty_extents(SEGMENT_BYTES as usize - PAGE_BYTES, 2)? == 1;
-            }
+        Ok(None)
+    }
+
+    fn check_segment_reserve(
+        &self,
+        length: usize,
+        metadata: bool,
+        separated_metadata: bool,
+        revoking: bool,
+    ) -> Result<bool> {
+        if self.maintenance || !(separated_metadata || (!metadata && self.separate_classes())) {
+            return Ok(false);
         }
+        let reserve = if revoking { 1 } else { 2 };
+        if self.count_empty_extents(length, reserve + 1)? <= reserve {
+            return Err(Error::segment_reserve_exhausted());
+        }
+        if revoking {
+            Ok(self.count_empty_extents(SEGMENT_BYTES as usize - PAGE_BYTES, 2)? == 1)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn ordered_device_indices(&self, metadata: bool) -> ([usize; format::MAX_DEVICES], usize) {
         let mut order: [usize; format::MAX_DEVICES] = std::array::from_fn(|i| i);
-        let order = &mut order[..self.devices.len()];
-        if !metadata && !self.maintenance && order.len() > 1 {
+        let len = self.devices.len();
+        if !metadata && !self.maintenance && len > 1 {
             // Balance newly opened payload segments by the initialized fraction of each member.
             // Existing payload and the metadata placement order stay stable.
-            order.sort_unstable_by(|&left, &right| {
+            order[..len].sort_unstable_by(|&left, &right| {
                 let a = &self.devices[left];
                 let b = &self.devices[right];
                 let weighted = |used: u64, capacity: u64| {
@@ -116,89 +170,47 @@ impl Group {
                     .then_with(|| a.header.id.cmp(&b.header.id))
             });
         }
-        'members: for &i in order.iter() {
-            let d = &self.devices[i];
-            if Some(d.header.id) == self.excluded {
-                continue;
-            }
-            let mut free = None;
-            let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
-            let mut segment = d.free_cursor;
-            while segment < high {
-                let page = (segment / space::BITS_PER_PAGE) as usize;
-                let mut p = [0; PAGE_BYTES];
-                io::read(&d.physical.file, space::offset(d.bank, page)?, &mut p)?;
-                space::verify(&p, d.header.id, d.bank, page)?;
-                let stop = ((page as u64 + 1) * space::BITS_PER_PAGE).min(high);
-                while segment < stop {
-                    if space::bit(&p, segment % space::BITS_PER_PAGE) {
-                        let base = format::DATA_START + segment * SEGMENT_BYTES;
-                        if base + PAGE_BYTES as u64 + length as u64
-                            <= d.capacity.min(base + SEGMENT_BYTES)
-                        {
-                            // Advancing free_cursor past a skipped free extent loses it
-                            // from the durable free inventory, even if it was never used.
-                            if preserve_last_full_extent && base + SEGMENT_BYTES <= d.capacity {
-                                continue 'members;
-                            }
-                            free = Some(segment);
-                            break;
-                        }
-                    }
-                    segment += 1;
-                }
-                if free.is_some() {
-                    break;
-                }
-            }
-            let candidate = free.unwrap_or(high);
-            let base = format::DATA_START + candidate * SEGMENT_BYTES;
-            if candidate >= format::MAX_SEGMENTS
-                || (preserve_last_full_extent && base + SEGMENT_BYTES <= d.capacity)
-                || base
-                    .checked_add(PAGE_BYTES as u64 + length as u64)
-                    .is_none_or(|end| end > d.capacity || end > base + SEGMENT_BYTES)
-            {
-                continue;
-            }
-            let generation = self
-                .generation()
-                .checked_add(1)
-                .ok_or_else(|| Error::ResourceExhausted("segment generations exhausted".into()))?;
-            let p = format::segment(&d.header, candidate, generation);
-            self.write_page(i, base, &p)?;
-            let d = &mut self.devices[i];
-            d.free_cursor = if free.is_some() {
-                candidate + 1
-            } else {
-                d.free_cursor.max(high)
-            };
-            let cursor = Some(Cursor {
-                segment: candidate,
-                used: PAGE_BYTES as u32,
-                generation,
-            });
-            if class {
-                d.metadata = cursor
-            } else {
-                d.data = cursor
-            };
-            d.tail = d.tail.max(base + PAGE_BYTES as u64);
-            d.cache
-                .lock()
-                .map_err(|_| Error::Corruption("segment cache poisoned".into()))?
-                .insert((candidate, generation));
-            self.metadata_headroom = None;
-            return Ok((i, base + PAGE_BYTES as u64));
+        (order, len)
+    }
+
+    fn open_segment_cursor(
+        &mut self,
+        index: usize,
+        candidate: u64,
+        from_free: bool,
+        high: u64,
+        class: bool,
+    ) -> Result<(usize, u64)> {
+        let base = format::DATA_START + candidate * SEGMENT_BYTES;
+        let generation = self
+            .generation()
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("segment generations exhausted".into()))?;
+        let p = format::segment(&self.devices[index].header, candidate, generation);
+        self.write_page(index, base, &p)?;
+        let d = &mut self.devices[index];
+        d.free_cursor = if from_free {
+            candidate + 1
+        } else {
+            d.free_cursor.max(high)
+        };
+        let cursor = Some(Cursor {
+            segment: candidate,
+            used: PAGE_BYTES as u32,
+            generation,
+        });
+        if class {
+            d.metadata = cursor;
+        } else {
+            d.data = cursor;
         }
-        if preserve_last_full_extent {
-            return Err(Error::segment_reserve_exhausted());
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::StorageFull,
-            "no segment capacity; drain and collect or grow",
-        )
-        .into())
+        d.tail = d.tail.max(base + PAGE_BYTES as u64);
+        d.cache
+            .lock()
+            .map_err(|_| Error::Corruption("segment cache poisoned".into()))?
+            .insert((candidate, generation));
+        self.metadata_headroom = None;
+        Ok((index, base + PAGE_BYTES as u64))
     }
     pub(super) fn start_allocation(
         &mut self,
@@ -276,9 +288,7 @@ impl Group {
             let mut segment = d.free_cursor;
             while segment < high {
                 let page = (segment / space::BITS_PER_PAGE) as usize;
-                let mut p = [0; PAGE_BYTES];
-                io::read(&d.physical.file, space::offset(d.bank, page)?, &mut p)?;
-                space::verify(&p, d.header.id, d.bank, page)?;
+                let p = read_verified_bank_page(d, page)?;
                 let stop = ((page as u64 + 1) * space::BITS_PER_PAGE).min(high);
                 while segment < stop {
                     if space::bit(&p, segment % space::BITS_PER_PAGE) {
@@ -400,6 +410,63 @@ impl Group {
             self.excluded = None;
         }
     }
+}
+
+enum FreeSearch {
+    Found(u64),
+    None,
+    SkipMember,
+}
+
+fn read_verified_bank_page(d: &Device, page: usize) -> Result<[u8; PAGE_BYTES]> {
+    let mut p = [0; PAGE_BYTES];
+    io::read(&d.physical.file, space::offset(d.bank, page)?, &mut p)?;
+    space::verify(&p, d.header.id, d.bank, page)?;
+    Ok(p)
+}
+
+fn find_reusable_free_segment(
+    d: &Device,
+    high: u64,
+    length: usize,
+    preserve_last_full_extent: bool,
+) -> Result<FreeSearch> {
+    let mut segment = d.free_cursor;
+    while segment < high {
+        let page = (segment / space::BITS_PER_PAGE) as usize;
+        let p = read_verified_bank_page(d, page)?;
+        let stop = ((page as u64 + 1) * space::BITS_PER_PAGE).min(high);
+        while segment < stop {
+            if space::bit(&p, segment % space::BITS_PER_PAGE) {
+                let base = format::DATA_START + segment * SEGMENT_BYTES;
+                if base + PAGE_BYTES as u64 + length as u64 <= d.capacity.min(base + SEGMENT_BYTES)
+                {
+                    // Advancing free_cursor past a skipped free extent loses it
+                    // from the durable free inventory, even if it was never used.
+                    if preserve_last_full_extent && base + SEGMENT_BYTES <= d.capacity {
+                        return Ok(FreeSearch::SkipMember);
+                    }
+                    return Ok(FreeSearch::Found(segment));
+                }
+            }
+            segment += 1;
+        }
+    }
+    Ok(FreeSearch::None)
+}
+
+fn segment_fits_device(
+    d: &Device,
+    candidate: u64,
+    length: usize,
+    preserve_last_full_extent: bool,
+) -> bool {
+    let base = format::DATA_START + candidate * SEGMENT_BYTES;
+    candidate < format::MAX_SEGMENTS
+        && !(preserve_last_full_extent && base + SEGMENT_BYTES <= d.capacity)
+        && base
+            .checked_add(PAGE_BYTES as u64 + length as u64)
+            .is_some_and(|end| end <= d.capacity && end <= base + SEGMENT_BYTES)
 }
 
 #[cfg(test)]

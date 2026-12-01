@@ -5,7 +5,7 @@ use crate::journal::{
     approval::Decision,
     tests::{create_pool, reopen_pool},
 };
-use std::{sync::mpsc, thread};
+use std::{sync::mpsc, thread, time::Instant};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Resource {
