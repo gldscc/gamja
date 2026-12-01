@@ -1,0 +1,143 @@
+import * as React from 'react';
+import { Copy, KeyRound } from 'lucide-react';
+import { useToast } from '@/components/shared/ToastProvider';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { ApiError, issueUserStsCredentials } from '@/lib/api';
+import { utcTimestamp } from '@/lib/format';
+import { t } from '@/lib/i18n';
+import type { Locale, StsCredentialsResponse } from '@/lib/types';
+
+export interface StsCredentialsCardProps {
+  csrfToken: string;
+  locale: Locale;
+}
+
+export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProps) {
+  const { toast } = useToast();
+  const [stsScope, setStsScope] = React.useState<'all' | 's3' | 'dynamodb'>('all');
+  const [stsDuration, setStsDuration] = React.useState('3600');
+  const [stsSessionName, setStsSessionName] = React.useState('');
+  const [stsBusy, setStsBusy] = React.useState(false);
+  const [stsCreds, setStsCreds] = React.useState<StsCredentialsResponse | null>(null);
+
+  async function handleIssueSts(e: React.FormEvent) {
+    e.preventDefault();
+    if (stsBusy) return;
+    setStsBusy(true);
+    try {
+      const res = await issueUserStsCredentials(
+        {
+          scope: stsScope,
+          duration_secs: Math.max(900, Number(stsDuration) || 3600),
+          ...(stsSessionName.trim() ? { role_session_name: stsSessionName.trim() } : {}),
+        },
+        csrfToken,
+      );
+      setStsCreds(res);
+      toast('Temporary STS credentials issued.', 'success');
+    } catch (err) {
+      toast(
+        err instanceof ApiError ? `STS issuance failed (${err.status}).` : 'STS issuance failed.',
+        'error',
+      );
+    } finally {
+      setStsBusy(false);
+    }
+  }
+
+  const stsExportSnippet = stsCreds
+    ? `export AWS_ACCESS_KEY_ID="${stsCreds.access_key_id}"\nexport AWS_SECRET_ACCESS_KEY="${stsCreds.secret_access_key}"\nexport AWS_SESSION_TOKEN="${stsCreds.session_token}"`
+    : '';
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <KeyRound className="h-4 w-4 text-[#595959]" />
+          <span>STS Temporary Credentials (S3 / DynamoDB)</span>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <form onSubmit={handleIssueSts} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <Select
+            value={stsScope}
+            onValueChange={(v) => setStsScope(v as 'all' | 's3' | 'dynamodb')}
+          >
+            <SelectTrigger aria-label="STS scope">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">S3 + DynamoDB</SelectItem>
+              <SelectItem value="s3">S3 Only</SelectItem>
+              <SelectItem value="dynamodb">DynamoDB / Table</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <Select value={stsDuration} onValueChange={setStsDuration}>
+            <SelectTrigger aria-label="STS duration">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="900">15 minutes</SelectItem>
+              <SelectItem value="3600">1 hour</SelectItem>
+              <SelectItem value="14400">4 hours</SelectItem>
+              <SelectItem value="43200">12 hours</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <Button type="submit" variant="primary" disabled={stsBusy}>
+            {stsBusy ? 'Issuing...' : t('user.issue_sts', undefined, locale)}
+          </Button>
+        </form>
+
+        <Input
+          value={stsSessionName}
+          onChange={(e) => setStsSessionName(e.target.value)}
+          placeholder="Optional role session name (e.g. ci-runner)"
+          className="font-mono-gamja text-xs"
+        />
+
+        {stsCreds && (
+          <div className="space-y-2 rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-3 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-[#161616]">Issued Credentials</span>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  void navigator.clipboard
+                    .writeText(stsExportSnippet)
+                    .then(() => toast('Export snippet copied.', 'success'))
+                }
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>Copy Env</span>
+              </Button>
+            </div>
+            <div className="space-y-1 font-mono-gamja text-[11px]">
+              <div className="truncate">AccessKeyId: {stsCreds.access_key_id}</div>
+              <div className="truncate">SecretAccessKey: {stsCreds.secret_access_key}</div>
+              <div className="truncate">SessionToken: {stsCreds.session_token}</div>
+              <div className="text-[#595959]">
+                Expires:{' '}
+                {typeof stsCreds.expiration === 'number'
+                  ? utcTimestamp(stsCreds.expiration * 1000)
+                  : stsCreds.expiration}
+              </div>
+            </div>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
