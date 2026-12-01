@@ -1,0 +1,352 @@
+//! Wait-free RCU snapshot admission, `EpochSlot` pinning, and online commit publication.
+
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
+
+use super::{Snapshot, Value, pin_expired};
+use crate::{
+    Address, Error, PAGE_BYTES, Result,
+    budget::{Budget, Class, Lease, VIEW_BYTES},
+    device::{Group, SnapshotReader},
+    page::{PageRead, VerifiedPage},
+    transaction::{
+        Inner, Permit, PublishedView, Store, current_view_shard,
+        delta_overlay::OverlaySnapshot,
+        fenced, lock_error,
+        pins::{PinHandle, SLOT_PENDING, SnapshotPinRef},
+    },
+    tree::{Mutation, Tree, filter::PrefixFilter},
+};
+
+type AdmittedView = (
+    SnapshotReader,
+    Arc<PrefixFilter>,
+    Arc<OverlaySnapshot>,
+    Permit,
+    SnapshotPinRef,
+);
+
+enum EpochAdmitOutcome {
+    Admitted(SnapshotReader, Arc<PrefixFilter>, Arc<OverlaySnapshot>),
+    Unchanged,
+    OverflowFallback,
+}
+
+impl Store {
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let (reader, filter, overlay, permit, pin) = self
+            .admit_published_view(None)?
+            .ok_or_else(|| Error::Corruption("missing unconditional snapshot view".into()))?;
+        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
+        Ok(self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin))
+    }
+
+    /// Return no new value when the caller cached this key at the exact published generation.
+    /// Both paths require ordinary read admission. A miss reads from the captured root.
+    pub fn get_if_published_generation_changed(
+        &self,
+        key: &[u8],
+        generation: u64,
+    ) -> Result<Option<(u64, Option<Value>)>> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let Some((reader, filter, overlay, permit, pin)) =
+            self.admit_published_view(Some(generation))?
+        else {
+            return Ok(None);
+        };
+        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
+        let view = self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin);
+        Ok(Some((view.generation(), view.get(key)?)))
+    }
+
+    /// Atomically load the published `(PublishedView, Arc<OverlaySnapshot>)` pair via wait-free
+    /// `ArcSwap` loads and record the pinned generation in the caller's wait-free `EpochSlot`
+    /// (falling back to the overflow `ReadViewShard` map only for `>256` views or same-thread
+    /// nested views). Because publishers commit `published.store(new)` strictly before clearing
+    /// `delta_overlay`, any consistent `(overlay1, published, overlay2)` observation with
+    /// `Arc::ptr_eq(&overlay1, &overlay2)` and post-`SeqCst`-store `published` re-check is
+    /// linearizable and never misses flushed entries or admitted readers.
+    fn admit_published_view(
+        &self,
+        skip_if_generation: Option<u64>,
+    ) -> Result<Option<AdmittedView>> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if self.inner.admission.is_poisoned() {
+            self.inner.fenced.store(true, Ordering::Release);
+            return Err(lock_error());
+        }
+        let mut guard = self.inner.read_views.acquire_view_guard(
+            &self.inner,
+            self.limits().max_read_views,
+            false,
+        )?;
+        if let Some((idx, seq)) = guard.epoch_slot() {
+            match self.admit_via_epoch_slot(idx, seq, skip_if_generation)? {
+                EpochAdmitOutcome::Admitted(reader, filter, overlay) => {
+                    guard.disarm();
+                    return Ok(Some(self.finish_admitted_view(
+                        reader,
+                        filter,
+                        overlay,
+                        PinHandle::EpochSlot { idx, seq },
+                    )));
+                }
+                EpochAdmitOutcome::Unchanged => return Ok(None),
+                EpochAdmitOutcome::OverflowFallback => {
+                    guard.release_epoch_slot_for_overflow();
+                }
+            }
+        }
+        self.admit_via_overflow_shard(&mut guard, skip_if_generation)
+    }
+
+    fn admit_via_epoch_slot(
+        &self,
+        idx: u16,
+        seq: u64,
+        skip_if_generation: Option<u64>,
+    ) -> Result<EpochAdmitOutcome> {
+        let slot = self.inner.read_views.epoch_slot(idx);
+        loop {
+            if slot.seq.load(Ordering::Acquire) != seq {
+                return Err(pin_expired());
+            }
+            let overlay_before = self.inner.delta_overlay.load();
+            let published = self.inner.published.load();
+            let view = published
+                .as_ref()
+                .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
+            let overlay_after = self.inner.delta_overlay.load();
+            let overlay_changed = !Arc::ptr_eq(&overlay_before, &overlay_after);
+            drop(overlay_after);
+            if overlay_changed {
+                continue;
+            }
+            let generation = view.reader.generation();
+            if overlay_before.is_empty() && skip_if_generation == Some(generation) {
+                return Ok(EpochAdmitOutcome::Unchanged);
+            }
+            if generation >= SLOT_PENDING {
+                return Ok(EpochAdmitOutcome::OverflowFallback);
+            }
+            // Linearization point: store reader generation (`SeqCst`), issue a `SeqCst` fence,
+            // then re-check `published` so `min_active_reader_gen` cannot miss this reader.
+            slot.publish_generation(generation);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let published_after = self.inner.published.load();
+            if published_after
+                .as_ref()
+                .is_some_and(|recheck| Arc::ptr_eq(view, recheck))
+            {
+                return Ok(EpochAdmitOutcome::Admitted(
+                    view.reader.clone(),
+                    view.filter.clone(),
+                    Arc::clone(&overlay_before),
+                ));
+            }
+        }
+    }
+
+    fn admit_via_overflow_shard(
+        &self,
+        guard: &mut crate::transaction::ViewSlotGuard<'_>,
+        skip_if_generation: Option<u64>,
+    ) -> Result<Option<AdmittedView>> {
+        let shard_idx = current_view_shard();
+        let mut shard = self.inner.read_views.lock_shard(shard_idx);
+        let (reader, filter, overlay) = loop {
+            let overlay_before = self.inner.delta_overlay.load();
+            let published = self.inner.published.load();
+            let view = published
+                .as_ref()
+                .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
+            let overlay_after = self.inner.delta_overlay.load();
+            let overlay_matches = Arc::ptr_eq(&overlay_before, &overlay_after);
+            drop(overlay_after);
+            if overlay_matches {
+                if overlay_before.is_empty() && skip_if_generation == Some(view.reader.generation())
+                {
+                    return Ok(None);
+                }
+                break (
+                    view.reader.clone(),
+                    view.filter.clone(),
+                    Arc::clone(&overlay_before),
+                );
+            }
+        };
+        let overflow_pin = shard.insert(shard_idx, reader.generation(), Instant::now());
+        guard.disarm();
+        drop(shard);
+        Ok(Some(self.finish_admitted_view(
+            reader,
+            filter,
+            overlay,
+            PinHandle::Overflow(overflow_pin),
+        )))
+    }
+
+    fn finish_admitted_view(
+        &self,
+        reader: SnapshotReader,
+        filter: Arc<PrefixFilter>,
+        overlay: Arc<OverlaySnapshot>,
+        pin_handle: PinHandle,
+    ) -> AdmittedView {
+        let pin = SnapshotPinRef::new(pin_handle.clone(), self.inner.read_views.clone());
+        (
+            reader,
+            filter,
+            overlay,
+            Permit::new_view(self.inner.clone(), pin_handle),
+            pin,
+        )
+    }
+
+    fn snapshot_from_reader(
+        &self,
+        permit: Permit,
+        memory: Lease,
+        reader: SnapshotReader,
+        filter: Arc<PrefixFilter>,
+        overlay: Arc<OverlaySnapshot>,
+        pin: SnapshotPinRef,
+    ) -> Snapshot {
+        let tree = Tree::new(reader.root());
+        Snapshot {
+            reader,
+            tree,
+            filter,
+            overlay,
+            inner: self.inner.clone(),
+            pin,
+            _view_memory: memory,
+            _permit: permit,
+        }
+    }
+}
+
+struct CachedReader<'a> {
+    reader: &'a SnapshotReader,
+    cache: &'a crate::transaction::cache::Cache,
+    budget: &'a Budget,
+}
+
+impl PageRead for CachedReader<'_> {
+    fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+        self.cache.read(self.reader, self.budget, address)
+    }
+
+    fn read_verified_page(&self, address: Address) -> Result<VerifiedPage> {
+        self.cache.read_verified(self.reader, self.budget, address)
+    }
+}
+
+impl Inner {
+    pub(in crate::transaction) fn published_reader(&self) -> Result<SnapshotReader> {
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(fenced());
+        }
+        let view = self.published.load();
+        let published = view
+            .as_ref()
+            .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
+        Ok(published.reader.clone())
+    }
+
+    // The caller holds the writer mutex. Construct the reader before publishing wait-free via RCU.
+    pub(in crate::transaction) fn finish_online_commit<T>(
+        &self,
+        group: &Group,
+        commit: Result<T>,
+    ) -> Result<T> {
+        let result = commit.and_then(|value| {
+            let publish = || {
+                let reader = group.snapshot_reader()?;
+                let filter = self.filter_state.lock().clone();
+                self.published
+                    .store(Some(Arc::new(PublishedView { reader, filter })));
+                Ok::<_, Error>(value)
+            };
+            publish().map_err(|error| {
+                Error::OutcomeUnknown(format!(
+                    "durable root could not be published to readers: {error}"
+                ))
+            })
+        });
+        if result.is_err() {
+            self.fenced.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    pub(in crate::transaction) fn finish_online_commit_with_mutations<T>(
+        &self,
+        group: &Group,
+        commit: Result<T>,
+        tree: Tree,
+        mutations: &[Mutation<'_>],
+    ) -> Result<T> {
+        let result = commit.and_then(|value| {
+            let publish = || {
+                let reader = group.snapshot_reader()?;
+                let mut next_filter = (**self.filter_state.lock()).clone();
+                let cached = CachedReader {
+                    reader: &reader,
+                    cache: &self.cache,
+                    budget: &self.budget,
+                };
+                next_filter.apply_mutations(&cached, &tree, mutations)?;
+                let filter = Arc::new(next_filter);
+                *self.filter_state.lock() = filter.clone();
+                self.published
+                    .store(Some(Arc::new(PublishedView { reader, filter })));
+                Ok::<_, Error>(value)
+            };
+            publish().map_err(|error| {
+                Error::OutcomeUnknown(format!(
+                    "durable root could not be published to readers: {error}"
+                ))
+            })
+        });
+        if result.is_err() {
+            self.fenced.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    pub(in crate::transaction) fn rebuild_filter_if_dirty_deletes(
+        &self,
+        group: &Group,
+    ) -> Result<()> {
+        let mut guard = self.filter_state.lock();
+        if guard.deletes_since_rebuild() == 0 {
+            return Ok(());
+        }
+        let reader = group.snapshot_reader()?;
+        let tree = Tree::new(reader.root());
+        let cached = CachedReader {
+            reader: &reader,
+            cache: &self.cache,
+            budget: &self.budget,
+        };
+        let mut next = (**guard).clone();
+        next.rebuild_if_dirty_deletes(&cached, &tree)?;
+        *guard = Arc::new(next);
+        Ok(())
+    }
+
+    // Only after admission has closed and all online users have left.
+    pub(in crate::transaction) fn retire_published_reader(&self) {
+        self.published.store(None);
+    }
+}

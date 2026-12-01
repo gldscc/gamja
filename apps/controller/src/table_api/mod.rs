@@ -1,0 +1,181 @@
+//! HTTP/1.1 JSON-over-mTLS `:7443` handlers for `/v1/ctrl/tables/{create,describe,list,delete,directory,split,compact}`.
+
+mod crud;
+mod rpc;
+
+use crate::{
+    api::{
+        error_json, ok_json, parse_json, parse_optional_json, propose_error_response,
+        require_roles, run_blocking,
+    },
+    consensus::ConsensusEngine,
+    table_split::execute_split_partition,
+};
+use contracts::controller::PeerRole;
+use serde::de::DeserializeOwned;
+use std::sync::Arc;
+use transport::{
+    ControllerHttpRequest, ControllerHttpResponse, ListTablesRequest, SplitPartitionRequest,
+    pki::PeerPrincipal,
+};
+
+const TABLE_READ_ROLES: &[PeerRole] = &[
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::CliAdmin,
+    PeerRole::Agent,
+    PeerRole::GatewayS3,
+    PeerRole::GatewayNfs,
+    PeerRole::GatewayRegistry,
+    PeerRole::GatewayWebdav,
+    PeerRole::CsiController,
+    PeerRole::CsiNode,
+];
+
+const TABLE_MUTATE_ROLES: &[PeerRole] = &[
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::CliAdmin,
+    PeerRole::GatewayS3,
+];
+
+const TABLE_ADMIN_ROLES: &[PeerRole] = &[
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::CliAdmin,
+    PeerRole::GatewayS3,
+];
+
+pub(crate) async fn handle_request(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+) -> ControllerHttpResponse {
+    match req.path.as_str() {
+        "/v1/ctrl/tables/create" => {
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_MUTATE_ROLES,
+                "table create worker failed",
+                crud::handle_create_table,
+            )
+            .await
+        }
+        "/v1/ctrl/tables/describe" => {
+            dispatch_read(
+                consensus,
+                req,
+                TABLE_READ_ROLES,
+                "table describe worker failed",
+                crud::handle_describe_table,
+            )
+            .await
+        }
+        "/v1/ctrl/tables/list" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
+                return resp;
+            }
+            let body: ListTablesRequest = match parse_optional_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let consensus = Arc::clone(consensus);
+            run_blocking("table list worker failed", move || {
+                crud::handle_list_tables(&consensus, body)
+            })
+            .await
+        }
+        "/v1/ctrl/tables/delete" => {
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_MUTATE_ROLES,
+                "table delete worker failed",
+                crud::handle_delete_table,
+            )
+            .await
+        }
+        "/v1/ctrl/tables/directory" => {
+            dispatch_read(
+                consensus,
+                req,
+                TABLE_READ_ROLES,
+                "table directory worker failed",
+                crud::handle_table_directory,
+            )
+            .await
+        }
+        "/v1/ctrl/tables/split" => {
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_ADMIN_ROLES,
+                "table split worker failed",
+                |c, peer, body: SplitPartitionRequest| match execute_split_partition(c, &peer, body)
+                {
+                    Ok(reply) => ok_json(&reply),
+                    Err(err) => propose_error_response(err),
+                },
+            )
+            .await
+        }
+        "/v1/ctrl/tables/compact" => {
+            dispatch_read(
+                consensus,
+                req,
+                TABLE_ADMIN_ROLES,
+                "table compact worker failed",
+                crud::handle_compact_vectors,
+            )
+            .await
+        }
+        _ => error_json(404, "unknown controller table API path"),
+    }
+}
+
+async fn dispatch_read<Req, F>(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+    roles: &[PeerRole],
+    worker_label: &'static str,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(&ConsensusEngine, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
+        return resp;
+    }
+    let body: Req = match parse_json(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let consensus = Arc::clone(consensus);
+    run_blocking(worker_label, move || handler(&consensus, body)).await
+}
+
+async fn dispatch_write<Req, F>(
+    consensus: &Arc<ConsensusEngine>,
+    mut req: ControllerHttpRequest,
+    roles: &[PeerRole],
+    worker_label: &'static str,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(&ConsensusEngine, PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
+        return resp;
+    }
+    let Some(peer) = req.peer.take() else {
+        return error_json(401, "mTLS SPIFFE peer certificate required");
+    };
+    let body: Req = match parse_json(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let consensus = Arc::clone(consensus);
+    run_blocking(worker_label, move || handler(&consensus, peer, body)).await
+}
