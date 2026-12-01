@@ -1,6 +1,12 @@
 use super::{POW2_LATENCY_SHIFTS, PrometheusEncoder, TableTelemetryMetrics};
 
 pub(super) fn render_table_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMetrics) {
+    render_table_core_metrics(enc, tm);
+    render_vector_index_metrics(enc, tm);
+    render_vector_tier_and_lire_metrics(enc, tm);
+}
+
+fn render_table_core_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMetrics) {
     enc.counter("gamja_table_ops_total", "Total table operations by kind.")
         .sample(&[("op", "read")], tm.read_ops_total)
         .sample(&[("op", "write")], tm.write_ops_total);
@@ -52,7 +58,9 @@ pub(super) fn render_table_metrics(enc: &mut PrometheusEncoder, tm: &TableTeleme
                 .finish(row.item_count);
         }
     }
+}
 
+fn render_vector_index_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMetrics) {
     enc.counter(
         "gamja_vector_queries_total",
         "Total hybrid vector ANN queries executed.",
@@ -99,7 +107,9 @@ pub(super) fn render_table_metrics(enc: &mut PrometheusEncoder, tm: &TableTeleme
         "Total hot vec_delta embeddings compacted into SPFresh posting lists.",
     )
     .value(tm.vector_compacted_delta_total);
+}
 
+fn render_vector_tier_and_lire_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetryMetrics) {
     enc.gauge(
         "gamja_vector_hot_extent_bytes",
         "Total bytes in hot 1-hop SPFresh posting list and raw vector extents.",

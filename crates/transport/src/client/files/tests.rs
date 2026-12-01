@@ -1,4 +1,6 @@
-use super::*;
+use super::stream::WriteGroupPayloadReader;
+use contracts::files::WriteSlice;
+use std::io::Read;
 
 #[test]
 fn write_group_payload_reader_streams_borrowed_slices_across_chunk_boundaries() {

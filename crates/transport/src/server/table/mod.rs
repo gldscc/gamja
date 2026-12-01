@@ -1,0 +1,126 @@
+//! Server handlers for `/v1/table/op`, `/v1/table/admin`, and `/v1/table/split`
+//! using strict `GJTB01` / `GJTBS1` binary framing bounded by `MemoryReserve`.
+
+mod admin;
+mod op;
+mod split;
+
+use contracts::table::{
+    PartitionDirectoryPort, StreamConsumerPort, TableId, TablePort, TableSchema, VectorSearchPort,
+};
+use model::{Error, Result};
+use std::{sync::Arc, time::Instant};
+
+pub(super) use admin::admin;
+pub(super) use op::op;
+pub(super) use split::split;
+
+/// Partition-split and schema-sync maintenance callback port served under `/v1/table/split`.
+pub trait TableSplitPort: Send + Sync {
+    fn find_median_split_key(
+        &self,
+        table_id: TableId,
+        start_pk: &[u8],
+        end_pk: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>>;
+
+    fn export_range_snapshot(
+        &self,
+        table_id: TableId,
+        start_pk: &[u8],
+        end_pk: Option<&[u8]>,
+    ) -> Result<Vec<u8>>;
+
+    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize>;
+
+    fn seal_split_range(
+        &self,
+        table_id: TableId,
+        start_pk: &[u8],
+        end_pk: Option<&[u8]>,
+    ) -> Result<u64>;
+
+    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()>;
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()>;
+}
+
+/// Table, hybrid vector search, CDC stream, directory, and partition-split services
+/// mounted on the `:7000` mTLS multiplex listener (`/v1/table/*`).
+#[derive(Clone)]
+pub struct TableServices {
+    pub table: Arc<dyn TablePort>,
+    pub vector: Option<Arc<dyn VectorSearchPort>>,
+    pub stream: Option<Arc<dyn StreamConsumerPort>>,
+    pub directory: Option<Arc<dyn PartitionDirectoryPort>>,
+    pub split: Option<Arc<dyn TableSplitPort>>,
+}
+
+impl TableServices {
+    pub fn new(table: Arc<dyn TablePort>) -> Self {
+        Self {
+            table,
+            vector: None,
+            stream: None,
+            directory: None,
+            split: None,
+        }
+    }
+
+    pub fn from_ports(
+        table: Arc<dyn TablePort>,
+        vector: Arc<dyn VectorSearchPort>,
+        stream: Arc<dyn StreamConsumerPort>,
+    ) -> Self {
+        Self {
+            table,
+            vector: Some(vector),
+            stream: Some(stream),
+            directory: None,
+            split: None,
+        }
+    }
+
+    pub fn with_vector(mut self, vector: Arc<dyn VectorSearchPort>) -> Self {
+        self.vector = Some(vector);
+        self
+    }
+
+    pub fn with_stream(mut self, stream: Arc<dyn StreamConsumerPort>) -> Self {
+        self.stream = Some(stream);
+        self
+    }
+
+    pub fn with_directory(mut self, directory: Arc<dyn PartitionDirectoryPort>) -> Self {
+        self.directory = Some(directory);
+        self
+    }
+
+    pub fn with_split(mut self, split: Arc<dyn TableSplitPort>) -> Self {
+        self.split = Some(split);
+        self
+    }
+}
+
+pub(super) fn elapsed_ns_since(start: Instant) -> u64 {
+    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+pub(super) fn require_vector(services: &TableServices) -> Result<&dyn VectorSearchPort> {
+    services.vector.as_deref().ok_or(Error::InvalidArgument(
+        "vector search service is not mounted",
+    ))
+}
+
+pub(super) fn require_directory(services: &TableServices) -> Result<&dyn PartitionDirectoryPort> {
+    services.directory.as_deref().ok_or(Error::InvalidArgument(
+        "partition directory service is not mounted",
+    ))
+}
+
+pub(super) fn require_stream(services: &TableServices) -> Result<&dyn StreamConsumerPort> {
+    services
+        .stream
+        .as_deref()
+        .ok_or(Error::InvalidArgument("CDC stream service is not mounted"))
+}

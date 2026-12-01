@@ -14,7 +14,7 @@ use std::sync::{
 
 use model::CachePadded;
 
-use geometry::plan_geometry;
+use geometry::{CacheGeometry, plan_geometry};
 use l1::{l1_evict, l1_lookup, l1_update};
 use shard::{CacheShard, CachedPage, ENTRY_BYTES, address_hash, is_branch_page};
 
@@ -26,6 +26,40 @@ use crate::{
 };
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+struct TestMetrics {
+    slots_per_shard: usize,
+    page_reads: AtomicUsize,
+}
+
+#[cfg(not(test))]
+struct TestMetrics;
+
+impl TestMetrics {
+    #[cfg(test)]
+    fn new(slots_per_shard: usize) -> Self {
+        Self {
+            slots_per_shard,
+            page_reads: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn new(_slots_per_shard: usize) -> Self {
+        Self
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn record_page_read(&self) {
+        self.page_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn record_page_read(&self) {}
+}
 
 /// Snapshot of S3-FIFO page cache occupancy and hit/miss/promotion counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,37 +84,42 @@ pub(crate) struct Cache {
     reclaim_cursor: CachePadded<AtomicUsize>,
     clear_epoch: CachePadded<AtomicU64>,
     _metadata_lease: Lease,
-    #[cfg(test)]
-    slots_per_shard: usize,
-    #[cfg(test)]
-    page_reads: AtomicUsize,
+    test_metrics: TestMetrics,
+}
+
+fn allocate_shards(shard_count: usize, slots_per_shard: usize) -> Box<[CacheShard]> {
+    (0..shard_count)
+        .map(|_| CacheShard::new(slots_per_shard))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 }
 
 impl Cache {
     pub fn new(budget: &Budget) -> Result<Arc<Self>> {
         let geometry = plan_geometry(budget.limits().cache_bytes);
         let metadata_lease = budget.reserve(geometry.metadata_bytes, Class::Cache)?;
-        let shards = (0..geometry.shards)
-            .map(|_| CacheShard::new(geometry.slots_per_shard))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let shard_mask = geometry.shards.saturating_sub(1);
-        let cache = Arc::new(Self {
-            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
-            shards,
-            shard_mask,
-            reclaim_cursor: CachePadded::new(AtomicUsize::new(0)),
-            clear_epoch: CachePadded::new(AtomicU64::new(0)),
-            _metadata_lease: metadata_lease,
-            #[cfg(test)]
-            slots_per_shard: geometry.slots_per_shard,
-            #[cfg(test)]
-            page_reads: AtomicUsize::new(0),
-        });
+        let shards = allocate_shards(geometry.shards, geometry.slots_per_shard);
+        let cache = Self::from_parts(geometry, shards, metadata_lease);
         if !cache.shards.is_empty() {
             budget.register_reclaimer(Arc::downgrade(&cache) as Weak<dyn Reclaimer>);
         }
         Ok(cache)
+    }
+
+    fn from_parts(
+        geometry: CacheGeometry,
+        shards: Box<[CacheShard]>,
+        metadata_lease: Lease,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            shards,
+            shard_mask: geometry.shards.saturating_sub(1),
+            reclaim_cursor: CachePadded::new(AtomicUsize::new(0)),
+            clear_epoch: CachePadded::new(AtomicU64::new(0)),
+            _metadata_lease: metadata_lease,
+            test_metrics: TestMetrics::new(geometry.slots_per_shard),
+        })
     }
 
     pub fn telemetry(&self) -> CacheTelemetry {
@@ -172,8 +211,7 @@ impl Cache {
             return result;
         }
 
-        #[cfg(test)]
-        self.page_reads.fetch_add(1, Ordering::Relaxed);
+        self.test_metrics.record_page_read();
 
         let page = Arc::new(MemoizedPage::new(reader.read_page(address)?));
         // Verify before inserting: failed checksums never become cached proofs or entries.
@@ -328,7 +366,7 @@ impl Cache {
 
     #[cfg(test)]
     pub(crate) fn page_reads(&self) -> usize {
-        self.page_reads.load(Ordering::Relaxed)
+        self.test_metrics.page_reads.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -348,7 +386,7 @@ impl Cache {
 
     #[cfg(test)]
     pub(crate) fn capacity_pages(&self) -> usize {
-        self.shards.len() * self.slots_per_shard
+        self.shards.len() * self.test_metrics.slots_per_shard
     }
 
     #[cfg(test)]

@@ -79,12 +79,32 @@ impl Drop for File {
         }
     }
 }
+const TRANSFER_RESERVE_BYTES: usize = 256 * 1024 + 8192;
+
 pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<Box<dyn DavFile>> {
+    let (previous, node) = validate_open_and_load_node(fs, &path, &o).await?;
+    // LOCK can create an empty lock-null resource; no content stream follows it.
+    if o.write && !fs.0.put {
+        return open_lock_null(fs, path, previous, node).await;
+    }
+    let (permit, memory) = acquire_transfer_resources(fs)?;
+    if o.write {
+        open_write_stream(fs, path, &o, previous, node, permit, memory)
+    } else {
+        open_read_handle(fs, path, node, permit, memory).await
+    }
+}
+
+async fn validate_open_and_load_node(
+    fs: &Files,
+    path: &str,
+    o: &OpenOptions,
+) -> FsResult<(Option<Node>, Node)> {
     if o.append || o.checksum.is_some() {
         return Err(FsError::NotImplemented);
     }
-    fs.require(&path, if o.write { "put" } else { "get" })?;
-    let previous = match fs.node(&path).await {
+    fs.require(path, if o.write { "put" } else { "get" })?;
+    let previous = match fs.node(path).await {
         Ok(n) => Some(n),
         Err(FsError::NotFound) => None,
         Err(e) => return Err(e),
@@ -101,7 +121,7 @@ pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<B
     if o.size.is_some_and(|s| s > fs.0.state.config.max_file_bytes) {
         return Err(FsError::TooLarge);
     }
-    let mut node = previous.clone().unwrap_or(Node {
+    let node = previous.clone().unwrap_or_else(|| Node {
         name: path.rsplit('/').next().unwrap_or("").into(),
         kind: "file".into(),
         size: 0,
@@ -111,37 +131,46 @@ pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<B
         gid: 0,
         version: String::new(),
     });
-    // LOCK can create an empty lock-null resource; no content stream follows it.
-    if o.write && !fs.0.put {
-        if previous.is_none() {
-            let f = fs.0.state.files.clone();
-            let s = fs.0.share.clone();
-            let p = path.clone();
-            let held = fs.0.binding.clone();
-            node =
-                fs.0.state
-                    .work(move || {
-                        let _held = held;
-                        f.upload_typed(&s, &p, &mut &b""[..], "application/octet-stream")
-                    })
-                    .await
-                    .map_err(|e| error(&fs.0, e))?;
-            fs.0.set_published(node.clone());
-        }
-        return Ok(Box::new(File {
-            scope: fs.0.clone(),
-            path,
-            node,
-            offset: 0,
-            reader: None,
-            permit: None,
-            memory: Arc::new(Mutex::new(None)),
-            sender: None,
-            result: None,
-            expected: None,
-            written: 0,
-        }));
+    Ok((previous, node))
+}
+
+async fn open_lock_null(
+    fs: &Files,
+    path: String,
+    previous: Option<Node>,
+    mut node: Node,
+) -> FsResult<Box<dyn DavFile>> {
+    if previous.is_none() {
+        let f = fs.0.state.files.clone();
+        let s = fs.0.share.clone();
+        let p = path.clone();
+        let held = fs.0.binding.clone();
+        node =
+            fs.0.state
+                .work(move || {
+                    let _held = held;
+                    f.upload_typed(&s, &p, &mut &b""[..], "application/octet-stream")
+                })
+                .await
+                .map_err(|e| error(&fs.0, e))?;
+        fs.0.set_published(node.clone());
     }
+    Ok(Box::new(File {
+        scope: fs.0.clone(),
+        path,
+        node,
+        offset: 0,
+        reader: None,
+        permit: None,
+        memory: Arc::new(Mutex::new(None)),
+        sender: None,
+        result: None,
+        expected: None,
+        written: 0,
+    }))
+}
+
+fn acquire_transfer_resources(fs: &Files) -> FsResult<(OwnedSemaphorePermit, Memory)> {
     let permit =
         fs.0.state
             .transfers
@@ -153,90 +182,106 @@ pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<B
             .config
             .memory_reserve
             .as_ref()
-            .map(|r| r(256 * 1024 + 8192))
+            .map(|r| r(TRANSFER_RESERVE_BYTES))
             .transpose()
             .map_err(|e| error(&fs.0, e))?,
     ));
-    if o.write {
-        if !o.truncate && previous.is_some() {
-            return Err(FsError::NotImplemented);
-        }
-        let (sender, rx) = mpsc::channel(2);
-        let (tx, result) = oneshot::channel();
-        let scope = fs.0.clone();
-        let p = path.clone();
-        let lease = memory.clone();
-        std::thread::Builder::new()
-            .name("dav-upload".into())
-            .stack_size(1024 * 1024)
-            .spawn(move || {
-                let _permit = permit;
-                let _memory = lease;
-                let mut input = Input {
-                    rx,
-                    current: Bytes::new(),
-                    done: false,
-                };
-                let outcome = if let Some(old) = previous {
-                    scope.state.files.replace(
-                        &scope.share,
-                        &p,
-                        &old.version,
-                        &mut input,
-                        &scope.content_type,
-                    )
-                } else {
-                    scope.state.files.upload_typed(
-                        &scope.share,
-                        &p,
-                        &mut input,
-                        &scope.content_type,
-                    )
-                };
-                let _ = tx.send(outcome);
-            })
-            .map_err(|_| FsError::GeneralFailure)?;
-        Ok(Box::new(File {
-            scope: fs.0.clone(),
-            path,
-            node,
-            offset: 0,
-            reader: None,
-            permit: None,
-            memory,
-            sender: Some(sender),
-            result: Some(result),
-            expected: o.size,
-            written: 0,
-        }))
-    } else {
-        let f = fs.0.state.files.clone();
-        let share = fs.0.share.clone();
-        let p = path.clone();
-        let version = node.version.clone();
-        let binding = fs.0.binding.clone();
-        let reader =
-            fs.0.state
-                .work(move || {
-                    let _binding = binding;
-                    f.open_read(&share, &p, &version)
-                })
-                .await
-                .map_err(|e| error(&fs.0, e))?;
-        Ok(Box::new(File {
-            scope: fs.0.clone(),
-            path,
-            node,
-            offset: 0,
-            reader: Some(Arc::from(reader)),
-            permit: Some(Arc::new(permit)),
-            memory,
-            sender: None,
-            result: None,
-            expected: None,
-            written: 0,
-        }))
+    Ok((permit, memory))
+}
+
+fn open_write_stream(
+    fs: &Files,
+    path: String,
+    o: &OpenOptions,
+    previous: Option<Node>,
+    node: Node,
+    permit: OwnedSemaphorePermit,
+    memory: Memory,
+) -> FsResult<Box<dyn DavFile>> {
+    if !o.truncate && previous.is_some() {
+        return Err(FsError::NotImplemented);
     }
+    let (sender, rx) = mpsc::channel(2);
+    let (tx, result) = oneshot::channel();
+    let scope = fs.0.clone();
+    let p = path.clone();
+    let lease = memory.clone();
+    std::thread::Builder::new()
+        .name("dav-upload".into())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let _permit = permit;
+            let _memory = lease;
+            let mut input = Input {
+                rx,
+                current: Bytes::new(),
+                done: false,
+            };
+            let outcome = if let Some(old) = previous {
+                scope.state.files.replace(
+                    &scope.share,
+                    &p,
+                    &old.version,
+                    &mut input,
+                    &scope.content_type,
+                )
+            } else {
+                scope
+                    .state
+                    .files
+                    .upload_typed(&scope.share, &p, &mut input, &scope.content_type)
+            };
+            let _ = tx.send(outcome);
+        })
+        .map_err(|_| FsError::GeneralFailure)?;
+    Ok(Box::new(File {
+        scope: fs.0.clone(),
+        path,
+        node,
+        offset: 0,
+        reader: None,
+        permit: None,
+        memory,
+        sender: Some(sender),
+        result: Some(result),
+        expected: o.size,
+        written: 0,
+    }))
+}
+
+async fn open_read_handle(
+    fs: &Files,
+    path: String,
+    node: Node,
+    permit: OwnedSemaphorePermit,
+    memory: Memory,
+) -> FsResult<Box<dyn DavFile>> {
+    let f = fs.0.state.files.clone();
+    let share = fs.0.share.clone();
+    let p = path.clone();
+    let version = node.version.clone();
+    let binding = fs.0.binding.clone();
+    let reader =
+        fs.0.state
+            .work(move || {
+                let _binding = binding;
+                f.open_read(&share, &p, &version)
+            })
+            .await
+            .map_err(|e| error(&fs.0, e))?;
+    Ok(Box::new(File {
+        scope: fs.0.clone(),
+        path,
+        node,
+        offset: 0,
+        reader: Some(Arc::from(reader)),
+        permit: Some(Arc::new(permit)),
+        memory,
+        sender: None,
+        result: None,
+        expected: None,
+        written: 0,
+    }))
 }
 impl File {
     async fn stopped(&mut self) -> FsError {
