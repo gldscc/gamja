@@ -30,13 +30,6 @@ pub struct SearchStats {
 /// Scoring mode for Block-Max WAND traversal over posting lists.
 #[derive(Debug, Clone, Copy)]
 pub enum SparseScoreMode<'a> {
-    /// Legacy `HashMap`-backed BM25 document-length lookup (kept for backward compatibility).
-    Bm25 {
-        doc_lens: &'a HashMap<u64, u32>,
-        avg_dl: f32,
-        params: Bm25Params,
-        num_docs: u64,
-    },
     /// Zero-hash dense-slice fast-path + sparse-map fallback BM25 document-length lookup.
     Bm25Table {
         doc_lens: &'a DocLenTable,

@@ -2,11 +2,10 @@
 //! `\x1ebr\x1e` branch key envelopes with zero hot-path overhead on `main/latest`.
 
 use contracts::{
-    ObjectCloning, ObjectPublication, ObjectService,
+    ObjectPublication, ObjectService,
     branch::{BranchSelector, MAIN_BRANCH},
-    frames::VerifiedFrameSource,
     puts::{PutPreparation, VerifiedBufferedPut},
-    shard::{ReadReply, ShardService},
+    shard::ReadReply,
 };
 use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
@@ -68,16 +67,31 @@ impl BranchingObjectService {
     pub fn new(inner: Arc<dyn ObjectService>) -> Self {
         Self { inner }
     }
+
+    fn put_with_branch(
+        &self,
+        key: &str,
+        run: impl FnOnce(&str) -> Result<ObjectInfo>,
+    ) -> Result<ObjectInfo> {
+        let Some(sel) = active_selector() else {
+            return run(key);
+        };
+        reject_if_as_of(&sel)?;
+        let env_key = encode_branch_key_envelope(&sel, key)?;
+        let mut info = run(&env_key)?;
+        info.key = key.to_owned();
+        Ok(info)
+    }
 }
 
 impl ObjectService for BranchingObjectService {
-    fn shard(&self) -> Option<&dyn ShardService> {
-        if active_selector().is_some() {
-            None
-        } else {
-            self.inner.shard()
-        }
-    }
+    contracts::delegate_object_service!(
+        self => when active_selector().is_none() => self.inner;
+        shard,
+        cloning,
+        verified_frames,
+    );
+    contracts::delegate_object_service!(self => self.inner; publication_as_self);
 
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
         let Some(sel) = active_selector() else {
@@ -93,28 +107,6 @@ impl ObjectService for BranchingObjectService {
                 reply
             })
         })
-    }
-
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        if active_selector().is_some() {
-            None
-        } else {
-            self.inner.cloning()
-        }
-    }
-
-    fn verified_frames(&self, object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
-        if active_selector().is_some() {
-            None
-        } else {
-            self.inner.verified_frames(object)
-        }
-    }
-
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.inner
-            .publication()
-            .map(|_| self as &dyn ObjectPublication)
     }
 
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
@@ -135,18 +127,10 @@ impl ObjectService for BranchingObjectService {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let Some(sel) = active_selector() else {
-            return self
-                .inner
-                .put_object(dataset, key, input, condition, metadata);
-        };
-        reject_if_as_of(&sel)?;
-        let env_key = encode_branch_key_envelope(&sel, key)?;
-        let mut info = self
-            .inner
-            .put_object(dataset, &env_key, input, condition, metadata)?;
-        info.key = key.to_owned();
-        Ok(info)
+        self.put_with_branch(key, |k| {
+            self.inner
+                .put_object(dataset, k, input, condition, metadata)
+        })
     }
 
     fn prepare_put(
@@ -171,18 +155,10 @@ impl ObjectService for BranchingObjectService {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let Some(sel) = active_selector() else {
-            return self
-                .inner
-                .put_object_bytes(dataset, key, input, condition, metadata);
-        };
-        reject_if_as_of(&sel)?;
-        let env_key = encode_branch_key_envelope(&sel, key)?;
-        let mut info = self
-            .inner
-            .put_object_bytes(dataset, &env_key, input, condition, metadata)?;
-        info.key = key.to_owned();
-        Ok(info)
+        self.put_with_branch(key, |k| {
+            self.inner
+                .put_object_bytes(dataset, k, input, condition, metadata)
+        })
     }
 
     fn put_verified_buffered(
@@ -193,18 +169,10 @@ impl ObjectService for BranchingObjectService {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let Some(sel) = active_selector() else {
-            return self
-                .inner
-                .put_verified_buffered(dataset, key, input, condition, metadata);
-        };
-        reject_if_as_of(&sel)?;
-        let env_key = encode_branch_key_envelope(&sel, key)?;
-        let mut info = self
-            .inner
-            .put_verified_buffered(dataset, &env_key, input, condition, metadata)?;
-        info.key = key.to_owned();
-        Ok(info)
+        self.put_with_branch(key, |k| {
+            self.inner
+                .put_verified_buffered(dataset, k, input, condition, metadata)
+        })
     }
 
     fn get_range(

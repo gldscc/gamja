@@ -127,31 +127,35 @@ fn wand_bm25_table_matches_hashmap_and_brute_force() {
             .filter_map(|&(tid, qtf)| idx.lists.get(&tid).map(|l| (qtf as f32, l)))
             .collect();
         let (avg_dl, params, num_docs) = (idx.avg_doc_len(), idx.params(), idx.num_docs() as u64);
-        assert_eq!(
-            wand_search_lists_with_scratch(
-                &refs,
-                SparseScoreMode::Bm25Table {
-                    doc_lens: &mixed,
-                    avg_dl,
-                    params,
-                    num_docs
-                },
-                10,
-                |id| id % 2 == 0,
-                &mut sc
-            ),
-            wand_search_lists_with_scratch(
-                &refs,
-                SparseScoreMode::Bm25 {
-                    doc_lens: &idx.doc_lens,
-                    avg_dl,
-                    params,
-                    num_docs
-                },
-                10,
-                |id| id % 2 == 0,
-                &mut sc
-            )
+        let filtered_mixed = wand_search_lists_with_scratch(
+            &refs,
+            SparseScoreMode::Bm25Table {
+                doc_lens: &mixed,
+                avg_dl,
+                params,
+                num_docs,
+            },
+            10,
+            |id| id % 2 == 0,
+            &mut sc,
         );
+        let filtered_sparse = wand_search_lists_with_scratch(
+            &refs,
+            SparseScoreMode::Bm25Table {
+                doc_lens: &sparse,
+                avg_dl,
+                params,
+                num_docs,
+            },
+            10,
+            |id| id % 2 == 0,
+            &mut sc,
+        );
+        assert_eq!(filtered_mixed, filtered_sparse);
+        let filtered_exact = idx.brute_force_bm25(&q, 10, |id| id % 2 == 0).unwrap();
+        assert_eq!(filtered_mixed.len(), filtered_exact.len());
+        for (a, b) in filtered_mixed.iter().zip(&filtered_exact) {
+            assert!(a.0 == b.0 && (a.1 - b.1).abs() < 1e-5);
+        }
     }
 }

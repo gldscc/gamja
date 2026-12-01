@@ -6,16 +6,11 @@ use crate::shield::{
     GatewayShieldDetector, RecentWriterTracker, ShieldProbeReader, ShieldSampleProbe,
 };
 use contracts::{
-    ObjectCloning, ObjectPublication, ObjectService,
-    frames::VerifiedFrameSource,
+    ObjectPublication, ObjectService,
     puts::{PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedBufferedPut, VerifiedPut},
-    shard::{ReadReply, ShardService},
 };
-use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result};
-use std::{
-    io::{Read, Write},
-    sync::Arc,
-};
+use model::{DatasetId, ObjectCondition, ObjectInfo, PublicationRequest, Result};
+use std::{io::Read, sync::Arc};
 
 /// Transparent [`ObjectService`] wrapper emitting zero-ms outbox events on durable mutations.
 pub struct OutboxObjectService {
@@ -119,26 +114,17 @@ impl PreparingPut for OutboxPreparingPut {
 }
 
 impl ObjectService for OutboxObjectService {
-    fn shard(&self) -> Option<&dyn ShardService> {
-        self.inner.shard()
-    }
-    fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
-        self.inner.open_read(dataset, key)
-    }
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        self.inner.cloning()
-    }
-    fn verified_frames(&self, object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
-        self.inner.verified_frames(object)
-    }
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.inner
-            .publication()
-            .map(|_| self as &dyn ObjectPublication)
-    }
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.inner.head_object(dataset, key)
-    }
+    contracts::delegate_object_service!(self => self.inner;
+        shard,
+        open_read,
+        cloning,
+        verified_frames,
+        publication_as_self,
+        head_object,
+        get_range,
+        list_objects,
+        rename_object,
+    );
 
     fn put_object(
         &self,
@@ -229,16 +215,6 @@ impl ObjectService for OutboxObjectService {
         Ok(info)
     }
 
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        self.inner.get_range(object, offset, length, output)
-    }
-
     fn delete_object(
         &self,
         dataset: DatasetId,
@@ -252,32 +228,13 @@ impl ObjectService for OutboxObjectService {
         }
         Ok(())
     }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        self.inner.list_objects(dataset, prefix, after, limit)
-    }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        self.inner.rename_object(dataset, source, destination)
-    }
 }
 
 impl ObjectPublication for OutboxObjectService {
-    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        let pub_svc = self
-            .inner
-            .publication()
-            .ok_or(model::Error::InvalidArgument(
-                "publication service unavailable",
-            ))?;
-        pub_svc.lookup_publication(request)
-    }
+    contracts::delegate_object_publication!(
+        self => self.inner, "publication service unavailable";
+        lookup_publication,
+    );
 
     fn put_object_once(
         &self,

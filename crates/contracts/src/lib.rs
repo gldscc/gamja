@@ -19,6 +19,7 @@ pub mod files;
 pub mod frames;
 pub mod iam_policy;
 mod local;
+pub mod object_delegate;
 pub mod object_meta;
 pub mod ops;
 pub mod ops_auth;

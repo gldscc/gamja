@@ -17,12 +17,24 @@ fn user(dataset: DatasetId) -> Result<()> {
     }
 }
 impl ObjectService for UserObjects {
-    fn open_read(&self, d: DatasetId, k: &str) -> Option<Result<contracts::shard::ReadReply>> {
-        if let Err(error) = user(d) {
-            return Some(Err(error));
-        }
-        self.0.open_read(d, k)
-    }
+    contracts::delegate_object_service!(self => self.0;
+        cloning_as_self,
+        publication_as_self,
+    );
+    contracts::delegate_object_service!(
+        self, dataset => guard user(dataset) => self.0;
+        open_read,
+        head_object,
+        put_object,
+        prepare_put,
+        put_object_bytes,
+        put_verified_buffered,
+        get_range,
+        delete_object,
+        list_objects,
+        rename_object,
+    );
+
     fn verified_frames(
         &self,
         object: &ObjectInfo,
@@ -32,82 +44,10 @@ impl ObjectService for UserObjects {
             .verified_frames(object)
             .map(|_| self as &dyn contracts::frames::VerifiedFrameSource)
     }
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        self.0.cloning().map(|_| self as &dyn ObjectCloning)
-    }
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.0.publication().map(|_| self as &dyn ObjectPublication)
-    }
-    fn head_object(&self, d: DatasetId, k: &str) -> Result<ObjectInfo> {
-        user(d)?;
-        self.0.head_object(d, k)
-    }
-    fn put_object(
-        &self,
-        d: DatasetId,
-        k: &str,
-        r: &mut dyn Read,
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        user(d)?;
-        self.0.put_object(d, k, r, c, m)
-    }
-    fn prepare_put(
-        self: Arc<Self>,
-        dataset: DatasetId,
-        key: &str,
-        bytes: usize,
-    ) -> Result<Option<contracts::puts::PutPreparation>> {
-        user(dataset)?;
-        self.0.clone().prepare_put(dataset, key, bytes)
-    }
-    fn put_object_bytes(
-        &self,
-        d: DatasetId,
-        k: &str,
-        bytes: &[u8],
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        user(d)?;
-        self.0.put_object_bytes(d, k, bytes, c, m)
-    }
-    fn put_verified_buffered(
-        &self,
-        d: DatasetId,
-        k: &str,
-        input: contracts::puts::VerifiedBufferedPut,
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        user(d)?;
-        self.0.put_verified_buffered(d, k, input, c, m)
-    }
-    fn get_range(&self, o: &ObjectInfo, p: u64, n: u64, w: &mut dyn Write) -> Result<()> {
-        user(o.dataset_id)?;
-        self.0.get_range(o, p, n, w)
-    }
-    fn delete_object(&self, d: DatasetId, k: &str, c: ObjectCondition) -> Result<()> {
-        user(d)?;
-        self.0.delete_object(d, k, c)
-    }
-    fn list_objects(&self, d: DatasetId, p: &str, a: Option<&str>, n: usize) -> Result<ObjectPage> {
-        user(d)?;
-        self.0.list_objects(d, p, a, n)
-    }
-    fn rename_object(&self, d: DatasetId, s: &str, t: &str) -> Result<()> {
-        user(d)?;
-        self.0.rename_object(d, s, t)
-    }
 }
 impl ObjectCloning for UserObjects {
-    fn domain_id(&self) -> [u8; 16] {
-        self.0.cloning().map_or([0; 16], ObjectCloning::domain_id)
-    }
-    fn max_bytes(&self) -> u64 {
-        self.0.cloning().map_or(0, ObjectCloning::max_bytes)
-    }
+    contracts::delegate_object_cloning!(self => self.0; domain_id, max_bytes);
+
     fn clone_object(
         &self,
         domain: [u8; 16],
@@ -197,6 +137,11 @@ impl ScopedObjects {
     }
 }
 impl ObjectService for ScopedObjects {
+    contracts::delegate_object_service!(self => self.inner;
+        cloning_as_self,
+        publication_as_self,
+    );
+
     fn open_read(&self, d: DatasetId, k: &str) -> Option<Result<contracts::shard::ReadReply>> {
         if let Err(error) = self.dataset(d) {
             return Some(Err(error));
@@ -226,14 +171,6 @@ impl ObjectService for ScopedObjects {
         self.inner
             .verified_frames(&translated)
             .map(|_| self as &dyn contracts::frames::VerifiedFrameSource)
-    }
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        self.inner.cloning().map(|_| self as &dyn ObjectCloning)
-    }
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.inner
-            .publication()
-            .map(|_| self as &dyn ObjectPublication)
     }
     fn head_object(&self, d: DatasetId, k: &str) -> Result<ObjectInfo> {
         self.dataset(d)?;
@@ -293,14 +230,8 @@ impl ObjectService for ScopedObjects {
     }
 }
 impl ObjectCloning for ScopedObjects {
-    fn domain_id(&self) -> [u8; 16] {
-        self.inner
-            .cloning()
-            .map_or([0; 16], ObjectCloning::domain_id)
-    }
-    fn max_bytes(&self) -> u64 {
-        self.inner.cloning().map_or(0, ObjectCloning::max_bytes)
-    }
+    contracts::delegate_object_cloning!(self => self.inner; domain_id, max_bytes);
+
     fn clone_object(
         &self,
         domain: [u8; 16],

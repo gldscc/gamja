@@ -1,10 +1,10 @@
 //! Pool `BranchStore`/`BranchOverlayView` bridge and `BranchObjectRouter` for `apps/agent`.
 
 use contracts::{
-    ObjectPublication, ObjectService,
+    ObjectService,
     branch::{AsOfPoint, BranchId, BranchSelector},
     frames::VerifiedFrameSource,
-    puts::PutPreparation,
+    puts::{PutPreparation, VerifiedBufferedPut},
     shard::ReadReply,
 };
 use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
@@ -117,6 +117,8 @@ impl BranchObjectRouter {
 }
 
 impl ObjectService for BranchObjectRouter {
+    contracts::delegate_object_service!(self => self.inner; publication);
+
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
             return self.inner.open_read(dataset, key);
@@ -141,10 +143,6 @@ impl ObjectService for BranchObjectRouter {
             return None;
         }
         self.inner.verified_frames(object)
-    }
-
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.inner.publication()
     }
 
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
@@ -197,6 +195,40 @@ impl ObjectService for BranchObjectRouter {
             return Ok(None);
         }
         Arc::clone(&self.inner).prepare_put(dataset, key, bytes)
+    }
+
+    fn put_object_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &[u8],
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
+            return self
+                .inner
+                .put_object_bytes(dataset, key, input, condition, metadata);
+        }
+        let mut slice = input;
+        self.put_object(dataset, key, &mut slice, condition, metadata)
+    }
+
+    fn put_verified_buffered(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: VerifiedBufferedPut,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
+            return self
+                .inner
+                .put_verified_buffered(dataset, key, input, condition, metadata);
+        }
+        let mut slice = input.as_slice();
+        self.put_object(dataset, key, &mut slice, condition, metadata)
     }
 
     fn get_range(

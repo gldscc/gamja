@@ -138,15 +138,6 @@ impl CursorState {
                 let dl = doc_lens.get_or_one(self.doc_id) as f32;
                 self.term_scale * bm25_tf(w, dl, avg_dl, params)
             }
-            SparseScoreMode::Bm25 {
-                doc_lens,
-                avg_dl,
-                params,
-                ..
-            } => {
-                let dl = doc_lens.get(&self.doc_id).copied().unwrap_or(1) as f32;
-                self.term_scale * bm25_tf(w, dl, avg_dl, params)
-            }
             SparseScoreMode::Dot => self.term_scale * w,
         }
     }
@@ -180,8 +171,7 @@ impl CursorState {
 #[inline]
 fn eval_block_ub(block: &PostingBlock, term_scale: f32, mode: SparseScoreMode<'_>) -> f32 {
     match mode {
-        SparseScoreMode::Bm25 { avg_dl, params, .. }
-        | SparseScoreMode::Bm25Table { avg_dl, params, .. } => {
+        SparseScoreMode::Bm25Table { avg_dl, params, .. } => {
             term_scale * block.bm25_upper_bound(avg_dl, params)
         }
         SparseScoreMode::Dot => term_scale * block.dot_upper_bound(),
@@ -197,13 +187,8 @@ impl BlockMaxWandIndex {
         filter: F,
         scratch: &mut WandSearchScratch,
     ) -> Result<Vec<(u64, f32)>> {
-        let mode = SparseScoreMode::Bm25 {
-            doc_lens: &self.doc_lens,
-            avg_dl: self.avg_doc_len(),
-            params: self.params,
-            num_docs: self.doc_lens.len() as u64,
-        };
-        self.search_bm25_with_mode(query_terms, mode, top_k, filter, scratch)
+        let doc_lens = self.doc_len_table();
+        self.search_bm25_with_table_and_scratch(query_terms, &doc_lens, top_k, filter, scratch)
     }
 
     /// Executes exact Top-K BM25 retrieval using Block-Max WAND with a prebuilt
@@ -212,23 +197,6 @@ impl BlockMaxWandIndex {
         &self,
         query_terms: &[(u32, u32)],
         doc_lens: &super::DocLenTable,
-        top_k: usize,
-        filter: F,
-        scratch: &mut WandSearchScratch,
-    ) -> Result<Vec<(u64, f32)>> {
-        let mode = SparseScoreMode::Bm25Table {
-            doc_lens,
-            avg_dl: self.avg_doc_len(),
-            params: self.params,
-            num_docs: self.doc_lens.len() as u64,
-        };
-        self.search_bm25_with_mode(query_terms, mode, top_k, filter, scratch)
-    }
-
-    fn search_bm25_with_mode<F: FnMut(u64) -> bool>(
-        &self,
-        query_terms: &[(u32, u32)],
-        mode: SparseScoreMode<'_>,
         top_k: usize,
         filter: F,
         scratch: &mut WandSearchScratch,
@@ -242,6 +210,12 @@ impl BlockMaxWandIndex {
             return Ok(Vec::new());
         }
         let n = self.doc_lens.len() as u64;
+        let mode = SparseScoreMode::Bm25Table {
+            doc_lens,
+            avg_dl: self.avg_doc_len(),
+            params: self.params,
+            num_docs: n,
+        };
         scratch.cursors.clear();
         let mut lists = ListRefs::new();
         for &(tid, qtf) in &scratch.merged_bm25 {
@@ -297,8 +271,7 @@ pub fn wand_search_lists_with_scratch<F: FnMut(u64) -> bool>(
             continue;
         }
         let scale = match mode {
-            SparseScoreMode::Bm25 { num_docs, .. }
-            | SparseScoreMode::Bm25Table { num_docs, .. } => qw * bm25_idf(list.doc_freq, num_docs),
+            SparseScoreMode::Bm25Table { num_docs, .. } => qw * bm25_idf(list.doc_freq, num_docs),
             SparseScoreMode::Dot => qw,
         };
         push_cursor(&mut lists, &mut scratch.cursors, list, scale, mode);

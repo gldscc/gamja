@@ -9,16 +9,10 @@ use contracts::{
     frames::{CopyWriter, FrameSink, VerifiedFrameSource},
     puts::{PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedBufferedPut, VerifiedPut},
     security_shield::{QuarantinedPrincipal, ShieldPolicy},
-    shard::{ReadReply, ShardService},
     state::RecordVisit,
 };
-use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
-};
-use std::{
-    io::{Read, Write},
-    sync::Arc,
-};
+use model::{DatasetId, Error, ObjectCondition, ObjectInfo, PublicationRequest, Result};
+use std::{io::Read, sync::Arc};
 
 struct MagicCaptureReader<'a> {
     inner: &'a mut dyn Read,
@@ -134,37 +128,23 @@ impl ShieldObjectService {
 }
 
 impl ObjectService for ShieldObjectService {
-    fn shard(&self) -> Option<&dyn ShardService> {
-        self.inner.shard()
-    }
-
-    fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
-        if let Err(err) = self.check_read() {
-            return Some(Err(err));
-        }
-        self.inner.open_read(dataset, key)
-    }
-
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        self.inner.cloning().map(|_| self as &dyn ObjectCloning)
-    }
-
-    fn verified_frames(&self, object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
-        self.inner
-            .verified_frames(object)
-            .map(|_| self as &dyn VerifiedFrameSource)
-    }
-
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.inner
-            .publication()
-            .map(|_| self as &dyn ObjectPublication)
-    }
-
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.check_read()?;
-        self.inner.head_object(dataset, key)
-    }
+    contracts::delegate_object_service!(self => self.inner;
+        shard,
+        cloning_as_self,
+        verified_frames_as_self,
+        publication_as_self,
+    );
+    contracts::delegate_object_service!(
+        self, dataset => guard self.check_read() => self.inner;
+        open_read,
+        head_object,
+        get_range,
+        list_objects,
+    );
+    contracts::delegate_object_service!(
+        self, dataset => guard self.check_write() => self.inner;
+        rename_object,
+    );
 
     fn put_object(
         &self,
@@ -263,17 +243,6 @@ impl ObjectService for ShieldObjectService {
         Ok(info)
     }
 
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        self.check_read()?;
-        self.inner.get_range(object, offset, length, output)
-    }
-
     fn delete_object(
         &self,
         dataset: DatasetId,
@@ -285,34 +254,10 @@ impl ObjectService for ShieldObjectService {
         self.shield.observe_delete(&principal, dataset, key);
         Ok(())
     }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        self.check_read()?;
-        self.inner.list_objects(dataset, prefix, after, limit)
-    }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        let _principal = self.check_write()?;
-        self.inner.rename_object(dataset, source, destination)
-    }
 }
 
 impl ObjectCloning for ShieldObjectService {
-    fn domain_id(&self) -> [u8; 16] {
-        self.inner
-            .cloning()
-            .map_or([0; 16], ObjectCloning::domain_id)
-    }
-
-    fn max_bytes(&self) -> u64 {
-        self.inner.cloning().map_or(0, ObjectCloning::max_bytes)
-    }
+    contracts::delegate_object_cloning!(self => self.inner; domain_id, max_bytes);
 
     fn clone_object(
         &self,
@@ -331,12 +276,10 @@ impl ObjectCloning for ShieldObjectService {
 }
 
 impl ObjectPublication for ShieldObjectService {
-    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        self.inner
-            .publication()
-            .ok_or(Error::InvalidArgument("publication service unavailable"))?
-            .lookup_publication(request)
-    }
+    contracts::delegate_object_publication!(
+        self => self.inner, "publication service unavailable";
+        lookup_publication,
+    );
 
     fn put_object_once(
         &self,
