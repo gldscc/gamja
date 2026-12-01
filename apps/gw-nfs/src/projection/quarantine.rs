@@ -307,288 +307,56 @@ impl<F: FilesTreePort> FilesTreePort for QuarantineFilesDecorator<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projection::state::tests::StubProjectionPort;
     use contracts::{
-        BranchId,
         security_shield::QuarantinedPrincipal,
-        unified_view::{
-            CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedDirPage,
-            ProjectedFilesAdapter, ProjectedInode, ProjectedInodeKind, ProjectionActor,
-            ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionRef,
-            ProjectionSource,
-        },
+        unified_view::{ProjectedFilesAdapter, ProjectionId},
     };
-    use model::Error;
-    use std::collections::BTreeMap;
-
-    struct StubProjectionPort(BTreeMap<String, ProjectedInode>);
-
-    impl StubProjectionPort {
-        fn new() -> Self {
-            let mut entries = BTreeMap::new();
-            entries.insert(
-                "doc.txt".into(),
-                ProjectedInode {
-                    inode: 2,
-                    parent_inode: 1,
-                    name: "doc.txt".into(),
-                    full_path: "/doc.txt".into(),
-                    kind: ProjectedInodeKind::File,
-                    size_bytes: 5,
-                    mode: 0o644,
-                    mtime_secs: 1,
-                    spans: Vec::new(),
-                },
-            );
-            Self(entries)
-        }
-    }
-
-    impl ProjectionPort for StubProjectionPort {
-        fn create_projection(&self, _req: &CreateProjectionReq) -> model::Result<ProjectionRef> {
-            Err(Error::InvalidArgument("unused"))
-        }
-
-        fn get_projection(&self, id: &ProjectionId) -> model::Result<ProjectionRef> {
-            Ok(ProjectionRef {
-                projection_id: id.clone(),
-                export_path: "/proj/cow".into(),
-                source: ProjectionSource::S3Bucket {
-                    bucket: "b".into(),
-                    prefix: "".into(),
-                },
-                mode: ProjectionMode::CowBranchOverlay {
-                    branch_id: BranchId::parse("dev").unwrap(),
-                },
-                rbac: ProjectionRbacScope {
-                    owner_principal: "mallory".into(),
-                    allowed_principals: Vec::new(),
-                    allow_read_roles: Vec::new(),
-                    allow_write_roles: Vec::new(),
-                    read_only_for_non_owners: true,
-                },
-                file_count: 1,
-                dir_count: 1,
-                total_bytes: 5,
-                copied_bytes: 0,
-                created_at_ms: 0,
-            })
-        }
-
-        fn list_projections(&self) -> model::Result<Vec<ProjectionRef>> {
-            Ok(Vec::new())
-        }
-
-        fn delete_projection(&self, _req: &DeleteProjectionReq) -> model::Result<()> {
-            Ok(())
-        }
-
-        fn getattr(
-            &self,
-            _id: &ProjectionId,
-            inode: u64,
-            _p: &str,
-            _r: &[String],
-        ) -> model::Result<ProjectedInode> {
-            if inode == 1 {
-                return Ok(ProjectedInode {
-                    inode: 1,
-                    parent_inode: 1,
-                    name: "/".into(),
-                    full_path: "/".into(),
-                    kind: ProjectedInodeKind::Directory,
-                    size_bytes: 0,
-                    mode: 0o755,
-                    mtime_secs: 1,
-                    spans: Vec::new(),
-                });
-            }
-            self.0
-                .values()
-                .find(|n| n.inode == inode)
-                .cloned()
-                .ok_or(Error::NotFound)
-        }
-
-        fn lookup(
-            &self,
-            _id: &ProjectionId,
-            parent: u64,
-            name: &str,
-            _p: &str,
-            _r: &[String],
-        ) -> model::Result<ProjectedInode> {
-            if parent != 1 {
-                return Err(Error::NotFound);
-            }
-            self.0.get(name).cloned().ok_or(Error::NotFound)
-        }
-
-        fn readdir(
-            &self,
-            _id: &ProjectionId,
-            _dir: u64,
-            _p: &str,
-            _r: &[String],
-        ) -> model::Result<Vec<ProjectedInode>> {
-            Ok(self.0.values().cloned().collect())
-        }
-
-        fn readdir_page(
-            &self,
-            _id: &ProjectionId,
-            _dir: u64,
-            after: Option<&str>,
-            limit: usize,
-            _p: &str,
-            _r: &[String],
-        ) -> model::Result<ProjectedDirPage> {
-            let entries: Vec<_> = self
-                .0
-                .iter()
-                .filter(|(k, _)| after.is_none_or(|c| k.as_str() > c))
-                .take(limit)
-                .map(|(_, v)| v.clone())
-                .collect();
-            Ok(ProjectedDirPage { entries, eof: true })
-        }
-
-        fn read_range(
-            &self,
-            _id: &ProjectionId,
-            _inode: u64,
-            _offset: u64,
-            _length: u64,
-            _actor: ProjectionActor<'_>,
-            out: &mut dyn Write,
-        ) -> model::Result<u64> {
-            out.write_all(b"hello")?;
-            Ok(5)
-        }
-
-        fn write_overlay(
-            &self,
-            _id: &ProjectionId,
-            _inode: u64,
-            _offset: u64,
-            data: &[u8],
-            _actor: ProjectionActor<'_>,
-        ) -> model::Result<u64> {
-            Ok(data.len() as u64)
-        }
-
-        fn create_overlay_file(
-            &self,
-            _id: &ProjectionId,
-            _parent: u64,
-            _name: &str,
-            _mode: u32,
-            _p: &str,
-            _r: &[String],
-        ) -> model::Result<ProjectedInode> {
-            Err(Error::Unauthorized)
-        }
-
-        fn mkdir_overlay(
-            &self,
-            _id: &ProjectionId,
-            _parent: u64,
-            _name: &str,
-            _mode: u32,
-            _p: &str,
-            _r: &[String],
-        ) -> model::Result<ProjectedInode> {
-            Err(Error::Unauthorized)
-        }
-
-        fn unlink_overlay(
-            &self,
-            _id: &ProjectionId,
-            _parent: u64,
-            _name: &str,
-            _p: &str,
-            _r: &[String],
-        ) -> model::Result<()> {
-            Err(Error::Unauthorized)
-        }
-
-        fn rename_overlay(
-            &self,
-            _id: &ProjectionId,
-            _src_parent: u64,
-            _src_name: &str,
-            _dst_parent: u64,
-            _dst_name: &str,
-            _actor: ProjectionActor<'_>,
-        ) -> model::Result<()> {
-            Err(Error::Unauthorized)
-        }
-    }
 
     #[test]
     fn quarantine_decorator_blocks_writes_and_optional_reads() {
-        let _ = MountProjectionSpec {
-            projection_id: ProjectionId::parse("cow").unwrap(),
-            export_path: "/proj/cow".into(),
-            source: ProjectionSource::S3Bucket {
-                bucket: "b".into(),
-                prefix: "".into(),
-            },
-            mode: ProjectionMode::ReadOnly,
-            rbac: ProjectionRbacScope {
-                owner_principal: "mallory".into(),
-                allowed_principals: Vec::new(),
-                allow_read_roles: Vec::new(),
-                allow_write_roles: Vec::new(),
-                read_only_for_non_owners: true,
-            },
-            entries: Vec::new(),
-        };
-        let port = Arc::new(StubProjectionPort::new());
         let adapter = ProjectedFilesAdapter::new(
-            port,
+            Arc::new(StubProjectionPort::with_doc("mallory")),
             ProjectionId::parse("cow").unwrap(),
             "mallory",
-            Vec::new(),
+            vec![],
         )
         .with_cursor_paging(true);
-        let quarantine = Arc::new(QuarantineSet::new());
-        let decorator =
-            QuarantineFilesDecorator::new(adapter, "mallory".into(), quarantine.clone());
+        let q = Arc::new(QuarantineSet::new());
+        let d = QuarantineFilesDecorator::new(adapter, "mallory".into(), q.clone());
 
-        assert_eq!(decorator.write(2, 0, b"ok").unwrap(), 2);
-        assert_eq!(decorator.readdir(1, 0, 8).unwrap().entries.len(), 1);
+        assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
+        assert_eq!(d.readdir(1, 0, 8).unwrap().entries.len(), 1);
 
-        quarantine
-            .quarantine(QuarantinedPrincipal {
-                principal_id: "mallory".into(),
-                reason: "ransomware".into(),
-                incident_id: "inc-1".into(),
-                worm_lock_id: None,
-                quarantined_at_ms: 1,
-                quarantined_by: "engine".into(),
-            })
-            .unwrap();
-
-        assert_eq!(decorator.write(2, 0, b"nope"), Err(FilesError::Permission));
+        q.quarantine(QuarantinedPrincipal {
+            principal_id: "mallory".into(),
+            reason: "ransomware".into(),
+            incident_id: "inc-1".into(),
+            worm_lock_id: None,
+            quarantined_at_ms: 1,
+            quarantined_by: "engine".into(),
+        })
+        .unwrap();
+        assert_eq!(d.write(2, 0, b"nope"), Err(FilesError::Permission));
         assert!(matches!(
-            decorator.write_group(&[WriteOp {
+            d.write_group(&[WriteOp {
                 inode: 2,
                 offset: 0,
                 data: b"nope".to_vec(),
-                precondition: None,
+                precondition: None
             }]),
             Err(WriteGroupError::Failed {
                 error: FilesError::Permission
             })
         ));
-        assert!(decorator.getattr(2).is_ok());
+        assert!(d.getattr(2).is_ok());
 
-        quarantine.set_block_reads(true);
-        assert_eq!(decorator.getattr(2), Err(FilesError::Permission));
-        assert_eq!(decorator.readdir(1, 0, 8), Err(FilesError::Permission));
+        q.set_block_reads(true);
+        assert_eq!(d.getattr(2), Err(FilesError::Permission));
+        assert_eq!(d.readdir(1, 0, 8), Err(FilesError::Permission));
 
-        quarantine.unquarantine("mallory");
-        assert_eq!(decorator.write(2, 0, b"ok").unwrap(), 2);
-        assert!(decorator.getattr(2).is_ok());
+        q.unquarantine("mallory");
+        assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
+        assert!(d.getattr(2).is_ok());
     }
 }

@@ -1,83 +1,72 @@
 //! Exact pure READs are revalidated; compound mutations retain complete RPC replay semantics.
 use crate::support::*;
-use nfs::{Config, Server, filesystem::*, wire};
+use nfs::{Config, filesystem::*, wire};
 use nfs_v4::{ArgOp, CompoundArgs, CompoundRes, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData};
 use onc_xdr::{Pack, Unpack};
 use std::{
+    io::Write,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 fn body(ops: Vec<ArgOp>) -> Vec<u8> {
-    let mut bytes = Vec::new();
+    let mut b = Vec::new();
     CompoundArgs {
         tag: "read-replay".into(),
         minorversion: 0,
         ops,
     }
-    .pack(&mut bytes)
+    .pack(&mut b)
     .unwrap();
-    bytes
+    b
 }
-fn result(bytes: &[u8]) -> CompoundRes {
+fn res(bytes: &[u8]) -> CompoundRes {
     CompoundRes::unpack(&mut &bytes[24..]).unwrap().0
 }
-fn data(bytes: &[u8]) -> Vec<u8> {
-    let reply = result(bytes);
-    assert_eq!(reply.status, 0, "{reply:?}");
-    reply
-        .results
+fn read_data(bytes: &[u8]) -> Vec<u8> {
+    let r = res(bytes);
+    assert_eq!(r.status, 0, "{r:?}");
+    r.results
         .into_iter()
-        .find_map(|op| match op.data {
+        .find_map(|o| match o.data {
             ResOpData::Read { data, .. } => Some(data),
             _ => None,
         })
         .unwrap()
 }
 
-struct Fixture {
-    _directory: tempfile::TempDir,
+struct Fix {
+    _dir: tempfile::TempDir,
     fs: Arc<MemoryFs>,
     inode: u64,
-    server: nfs::RunningServer,
-    client: Client,
+    srv: nfs::RunningServer,
+    c: Client,
     root: Vec<u8>,
     file: Vec<u8>,
     open: nfs_v4::Stateid4,
 }
-fn fixture() -> Fixture {
+fn fixture() -> Fix {
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
-    let inode = fs
-        .create(
-            1,
-            "file",
-            Kind::File,
-            &SetAttributes {
-                mode: Some(0o666),
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
+    let sa = SetAttributes {
+        mode: Some(0o666),
+        ..Default::default()
+    };
+    let inode = fs.create(1, "file", Kind::File, &sa, None).unwrap();
     fs.write(inode, 0, b"first!!").unwrap();
-    let mut config = Config::new(dir.path().join("state"));
-    config.max_reply_bytes = config.max_io_bytes as usize + 4096;
-    config.max_record_bytes = config.max_reply_bytes;
-    let server = Server::bind("127.0.0.1:0", fs.clone(), config)
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(server.local_addr());
-    let root = client.root();
-    let id = client.identity(b"client");
-    let (file, open) = open_existing(&mut client, &root, id, "file", b"owner");
-    Fixture {
-        _directory: dir,
+    let mut cfg = Config::new(dir.path().join("state"));
+    cfg.max_reply_bytes = cfg.max_io_bytes as usize + 4096;
+    cfg.max_record_bytes = cfg.max_reply_bytes;
+    let srv = start_srv(fs.clone(), cfg);
+    let mut c = Client::connect(srv.local_addr());
+    let (root, id) = (c.root(), c.identity(b"client"));
+    let (file, open) = open_existing(&mut c, &root, id, "file", b"owner");
+    Fix {
+        _dir: dir,
         fs,
         inode,
-        server,
-        client,
+        srv,
+        c,
         root,
         file,
         open,
@@ -86,29 +75,22 @@ fn fixture() -> Fixture {
 
 #[test]
 fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
-    let Fixture {
-        _directory,
+    let Fix {
+        _dir,
         fs,
         inode,
-        server,
-        mut client,
+        srv,
+        mut c,
         root,
         file,
         open,
     } = fixture();
-    let read = body(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Read {
-            stateid: state_bytes(open),
-            offset: 0,
-            count: 7,
-        },
-    ]);
-    assert_eq!(data(&client.raw(&read, Some(101))), b"first!!");
+    let read = body(vec![ArgOp::Putfh(file.clone()), op_read(open, 0, 7)]);
+    assert_eq!(read_data(&c.raw(&read, Some(101))), b"first!!");
     fs.write(inode, 0, b"changed").unwrap();
-    drop(client);
-    let mut client = Client::connect(server.local_addr());
-    assert_eq!(data(&client.raw(&read, Some(101))), b"changed");
+    drop(c);
+    let mut c = Client::connect(srv.local_addr());
+    assert_eq!(read_data(&c.raw(&read, Some(101))), b"changed");
     fs.setattr(
         inode,
         &SetAttributes {
@@ -117,7 +99,7 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
         },
     )
     .unwrap();
-    assert_eq!(result(&client.raw(&read, Some(101))).status, wire::ACCESS);
+    assert_eq!(res(&c.raw(&read, Some(101))).status, wire::ACCESS);
     fs.setattr(
         inode,
         &SetAttributes {
@@ -128,55 +110,38 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     .unwrap();
 
     // Pure READ stays inside admission guard for freeze and never enters handoff replay cache.
-    let large = (0..65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let large: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
     fs.write(inode, 0, &large).unwrap();
     let gate = Arc::new(WriteGate::default());
     *fs.read_gate.lock().unwrap() = Some(gate.clone());
-    let read_file = file.clone();
-    let address = server.local_addr();
-    let worker = std::thread::spawn(move || {
-        let mut reader = Client::connect(address);
-        reader.call(vec![
-            ArgOp::Putfh(read_file),
-            ArgOp::Read {
-                stateid: state_bytes(open),
-                offset: 0,
-                count: 65536,
-            },
-        ])
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !gate.entered.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(server.freeze(Duration::from_millis(10)).is_err());
-    assert!(server.is_paused());
-    *gate.released.lock().unwrap() = true;
-    gate.changed.notify_all();
-    assert_eq!(worker.join().unwrap().status, 0);
+    let (rf, addr) = (file.clone(), srv.local_addr());
+    let w = std::thread::spawn(move || Client::connect(addr).fh(&rf, op_read(open, 0, 65536)));
+    assert!(gate.wait_entered());
+    assert!(srv.freeze(Duration::from_millis(10)).is_err() && srv.is_paused());
+    gate.release();
+    assert_eq!(w.join().unwrap().status, 0);
     *fs.read_gate.lock().unwrap() = None;
-    let token = server.freeze(Duration::from_secs(2)).unwrap();
-    assert!(server.export_handoff(&token).unwrap().len() < large.len());
-    server.resume().unwrap();
+    let tok = srv.freeze(Duration::from_secs(2)).unwrap();
+    assert!(srv.export_handoff(&tok).unwrap().len() < large.len());
+    srv.resume().unwrap();
 
-    // Duplicate WRITE and mixed OPEN+READ / CLOSE+READ compounds replay exact mutation replies.
-    let write = body(vec![
+    // Duplicate WRITE and mixed OPEN+READ / CLOSE+READ replay exact mutation replies.
+    let wr = body(vec![
         ArgOp::Putfh(file.clone()),
-        ArgOp::Write {
-            stateid: state_bytes(open),
-            offset: 0,
-            stable: 2,
-            data: b"network".to_vec(),
-        },
+        op_write(open, 0, 2, b"network"),
     ]);
-    let first = client.raw(&write, Some(201));
-    assert_eq!(result(&first).status, 0);
+    let f1 = c.raw(&wr, Some(201));
+    assert_eq!(res(&f1).status, 0);
     fs.write(inode, 0, b"outside").unwrap();
-    assert_eq!(client.raw(&write, Some(201)), first);
+    assert_eq!(c.raw(&wr, Some(201)), f1);
     assert_eq!(&fs.nodes.lock().unwrap()[&inode].bytes[..7], b"outside");
 
-    let id = client.identity(b"client");
+    let id = c.identity(b"client");
+    let anon_read = ArgOp::Read {
+        stateid: [0; 16],
+        offset: 0,
+        count: 7,
+    };
     let mixed = body(vec![
         ArgOp::Putfh(root),
         ArgOp::Open {
@@ -190,208 +155,135 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
             openhow: OpenFlag4::NoCreate,
             claim: OpenClaim4::Null("file".into()),
         },
-        ArgOp::Read {
-            stateid: [0; 16],
-            offset: 0,
-            count: 7,
-        },
+        anon_read.clone(),
     ]);
-    let first = client.raw(&mixed, Some(202));
-    assert_eq!(data(&first), b"outside");
-    let opened = fs.nodes.lock().unwrap()[&inode].opens;
+    let f2 = c.raw(&mixed, Some(202));
+    assert_eq!(read_data(&f2), b"outside");
+    let opens = fs.opens(inode);
     fs.write(inode, 0, b"changed").unwrap();
-    assert_eq!(client.raw(&mixed, Some(202)), first);
-    assert_eq!(fs.nodes.lock().unwrap()[&inode].opens, opened);
+    assert!(c.raw(&mixed, Some(202)) == f2 && fs.opens(inode) == opens);
 
-    let close = body(vec![
-        ArgOp::Putfh(file),
-        ArgOp::Close {
-            seqid: 2,
-            stateid: state_bytes(open),
-        },
-        ArgOp::Read {
-            stateid: [0; 16],
-            offset: 0,
-            count: 7,
-        },
-    ]);
-    let first = client.raw(&close, Some(203));
-    assert_eq!(data(&first), b"changed");
-    let opened = fs.nodes.lock().unwrap()[&inode].opens;
+    let cl = body(vec![ArgOp::Putfh(file), op_close(2, open), anon_read]);
+    let f3 = c.raw(&cl, Some(203));
+    assert_eq!(read_data(&f3), b"changed");
+    let opens = fs.opens(inode);
     fs.write(inode, 0, b"mutated").unwrap();
-    assert_eq!(client.raw(&close, Some(203)), first);
-    assert_eq!(fs.nodes.lock().unwrap()[&inode].opens, opened);
-    assert_eq!(
-        result(&client.raw(&read, Some(101))).status,
-        wire::BAD_STATEID
-    );
-    drop(client);
-    server.shutdown().unwrap();
+    assert!(c.raw(&cl, Some(203)) == f3 && fs.opens(inode) == opens);
+    assert_eq!(res(&c.raw(&read, Some(101))).status, wire::BAD_STATEID);
+    drop(c);
+    srv.shutdown().unwrap();
 }
 
 #[test]
 fn pinned_read_survives_close_and_file_sync_orders_write_and_overlapped_reads() {
-    use std::io::Write;
-
     // 1. Pinned read releases state lock and survives unlink + last close.
-    let Fixture {
+    let Fix {
         fs,
         inode,
-        server,
-        mut client,
+        srv,
+        mut c,
         file,
         open,
-        _directory,
+        _dir,
         ..
     } = fixture();
     fs.pinned_reads.store(true, Ordering::Release);
     fs.remove(1, "file").unwrap();
     let gate = Arc::new(WriteGate::default());
     *fs.read_gate.lock().unwrap() = Some(gate.clone());
-    let read_file = file.clone();
-    let read = std::thread::spawn(move || {
-        client.call(vec![
-            ArgOp::Putfh(read_file),
-            ArgOp::Read {
-                stateid: state_bytes(open),
-                offset: 0,
-                count: 7,
-            },
-        ])
+    let rf = file.clone();
+    let rd = std::thread::spawn(move || c.fh(&rf, op_read(open, 0, 7)));
+    let started = gate.wait_entered();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let addr = srv.local_addr();
+    let cl = std::thread::spawn(move || {
+        let _ = tx.send(Client::connect(addr).fh(&file, op_close(2, open)).status);
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !gate.entered.load(Ordering::Acquire) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let started = gate.entered.load(Ordering::Acquire);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let address = server.local_addr();
-    let close = std::thread::spawn(move || {
-        let mut client = Client::connect(address);
-        let reply = client.call(vec![
-            ArgOp::Putfh(file),
-            ArgOp::Close {
-                seqid: 2,
-                stateid: state_bytes(open),
-            },
-        ]);
-        let _ = sender.send(reply.status);
-    });
-    let closed_before_release = receiver.recv_timeout(Duration::from_secs(1));
-    *gate.released.lock().unwrap() = true;
-    gate.changed.notify_all();
-    close.join().unwrap();
-    let reply = read.join().unwrap();
-    assert!(started);
-    assert_eq!(closed_before_release.unwrap(), wire::OK);
-    assert!(!fs.nodes.lock().unwrap().contains_key(&inode));
-    assert_eq!(reply.status, wire::OK);
-    assert!(matches!(&reply.results[1].data, ResOpData::Read { data, .. } if data == b"first!!"));
-    server.shutdown().unwrap();
+    let closed_before = rx.recv_timeout(Duration::from_secs(1));
+    gate.release();
+    cl.join().unwrap();
+    let reply = rd.join().unwrap();
+    assert!(
+        started
+            && closed_before.unwrap() == wire::OK
+            && !fs.nodes.lock().unwrap().contains_key(&inode)
+    );
+    assert!(
+        reply.status == wire::OK
+            && matches!(&reply.results[1].data, ResOpData::Read { data, .. } if data == b"first!!")
+    );
+    srv.shutdown().unwrap();
 
     // 2. File sync keeps CLOSE ordered until its WRITE is stable.
-    let Fixture {
+    let Fix {
         fs,
         inode,
-        server,
-        mut client,
+        srv,
+        mut c,
         file,
         open,
-        _directory,
+        _dir,
         ..
     } = fixture();
     let gate = Arc::new(WriteGate::default());
     *fs.write_gate.lock().unwrap() = Some(gate.clone());
-    let address = server.local_addr();
-    let write_file = file.clone();
-    let write = std::thread::spawn(move || {
-        client.call(vec![
-            ArgOp::Putfh(write_file),
-            ArgOp::Write {
-                stateid: state_bytes(open),
-                offset: 0,
-                stable: 2,
-                data: vec![0x19; 65536],
-            },
-        ])
+    let (addr, wf) = (srv.local_addr(), file.clone());
+    let wr = std::thread::spawn(move || c.fh(&wf, op_write(open, 0, 2, &vec![0x19; 65536])));
+    let entered = gate.wait_entered();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cl = std::thread::spawn(move || {
+        tx.send(Client::connect(addr).fh(&file, op_close(2, open)).status)
+            .unwrap()
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !gate.entered.load(Ordering::Acquire) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let entered = gate.entered.load(Ordering::Acquire);
-    let (sent, receiving) = std::sync::mpsc::channel();
-    let close = std::thread::spawn(move || {
-        let mut client = Client::connect(address);
-        let closed = client.call(vec![
-            ArgOp::Putfh(file),
-            ArgOp::Close {
-                seqid: 2,
-                stateid: state_bytes(open),
-            },
-        ]);
-        sent.send(closed.status).unwrap();
-    });
-    let close_during_write = receiving.recv_timeout(Duration::from_millis(100));
-    let open_during_write = fs.nodes.lock().unwrap()[&inode].opens;
-    *gate.released.lock().unwrap() = true;
-    gate.changed.notify_all();
-    let written = write.join().unwrap();
-    close.join().unwrap();
-    assert!(entered);
-    assert_eq!(
-        close_during_write,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    let during = rx.recv_timeout(Duration::from_millis(100));
+    let opens_during = fs.opens(inode);
+    gate.release();
+    let written = wr.join().unwrap();
+    cl.join().unwrap();
+    assert!(
+        entered
+            && during.is_err()
+            && opens_during == 1
+            && written.status == wire::OK
+            && rx.try_recv().unwrap() == wire::OK
     );
-    assert_eq!(open_during_write, 1);
-    assert_eq!(written.status, wire::OK);
-    assert_eq!(receiving.try_recv().unwrap(), wire::OK);
-    let mut readback = vec![0; 65536];
-    assert_eq!(fs.read(inode, 0, &mut readback).unwrap(), readback.len());
-    assert!(readback.iter().all(|byte| *byte == 0x19));
-    assert_eq!(fs.nodes.lock().unwrap()[&inode].opens, 0);
-    server.shutdown().unwrap();
+    let mut rb = vec![0; 65536];
+    assert!(
+        fs.read(inode, 0, &mut rb).unwrap() == 65536
+            && rb.iter().all(|&b| b == 0x19)
+            && fs.opens(inode) == 0
+    );
+    srv.shutdown().unwrap();
 
     // 3. Ready reads overlap while keeping the following WRITE and subsequent READ in order.
-    let Fixture {
-        _directory,
+    let Fix {
+        _dir,
         fs,
         inode,
-        server,
-        mut client,
+        srv,
+        mut c,
         file,
         open,
         ..
     } = fixture();
-    let mut frames = Vec::new();
-    let mut auth = wire::Encoder::default();
+    let (mut frames, mut auth) = (Vec::new(), wire::Encoder::default());
     auth.u32(1);
     auth.string("test");
-    auth.u32(client.uid);
-    auth.u32(client.uid);
-    auth.u32(0);
-    let read_op = |offset, count| ArgOp::Read {
-        stateid: state_bytes(open),
-        offset,
-        count,
-    };
-    for (index, op) in [
-        read_op(0, 3),
-        read_op(4, 8),
-        ArgOp::Write {
-            stateid: state_bytes(open),
-            offset: 0,
-            stable: 2,
-            data: b"new".to_vec(),
-        },
-        read_op(0, 3),
+    for w in [c.uid, c.uid, 0] {
+        auth.u32(w);
+    }
+    for (i, op) in [
+        op_read(open, 0, 3),
+        op_read(open, 4, 8),
+        op_write(open, 0, 2, b"new"),
+        op_read(open, 0, 3),
     ]
     .into_iter()
     .enumerate()
     {
         let mut call = wire::Encoder::default();
-        for value in [101 + index as u32, 0, 2, 100003, 4, 1, 1] {
-            call.u32(value);
+        for w in [101 + i as u32, 0, 2, 100003, 4, 1, 1] {
+            call.u32(w);
         }
         call.opaque(&auth.bytes);
         call.u32(0);
@@ -402,30 +294,41 @@ fn pinned_read_survives_close_and_file_sync_orders_write_and_overlapped_reads() 
     let gate = Arc::new(WriteGate::default());
     *fs.read_gate.lock().unwrap() = Some(gate.clone());
     fs.read_pressure_at.store(2, Ordering::Release);
-    client.socket.write_all(&frames).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while fs.read_calls.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+    c.socket.write_all(&frames).unwrap();
+    let dl = Instant::now() + Duration::from_secs(1);
+    while fs.read_calls.load(Ordering::Acquire) < 2 && Instant::now() < dl {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let overlapped = fs.read_calls.load(Ordering::Acquire);
-    let wrote_early = fs.write_calls.load(Ordering::Acquire);
-    *gate.released.lock().unwrap() = true;
-    gate.changed.notify_all();
-    assert_eq!(overlapped, 2);
-    assert_eq!(wrote_early, 1);
-    let mut replies = Vec::new();
-    for xid in 101u32..=104 {
-        let reply = nfs::rpc::read_record(&mut client.socket, 1024 * 1024)
-            .unwrap()
-            .unwrap();
-        assert_eq!(&reply[..4], &xid.to_be_bytes());
-        replies.push(reply);
-    }
-    assert_eq!(data(&replies[0]), b"fir");
-    assert_eq!(data(&replies[1]), b"t!!");
-    assert_eq!(result(&replies[2]).status, wire::OK);
-    assert_eq!(data(&replies[3]), b"new");
-    assert_eq!(fs.read_calls.load(Ordering::Acquire), 4);
-    assert_eq!(&fs.nodes.lock().unwrap()[&inode].bytes, b"newst!!");
-    server.shutdown().unwrap();
+    let (ov, ew) = (
+        fs.read_calls.load(Ordering::Acquire),
+        fs.write_calls.load(Ordering::Acquire),
+    );
+    gate.release();
+    assert_eq!((ov, ew), (2, 1));
+    let replies: Vec<_> = (101u32..=104)
+        .map(|xid| {
+            let r = nfs::rpc::read_record(&mut c.socket, 1024 * 1024)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&r[..4], &xid.to_be_bytes());
+            r
+        })
+        .collect();
+    assert_eq!(
+        (
+            read_data(&replies[0]),
+            read_data(&replies[1]),
+            res(&replies[2]).status,
+            read_data(&replies[3])
+        ),
+        (b"fir".to_vec(), b"t!!".to_vec(), wire::OK, b"new".to_vec())
+    );
+    assert_eq!(
+        (
+            fs.read_calls.load(Ordering::Acquire),
+            fs.nodes.lock().unwrap()[&inode].bytes.as_slice()
+        ),
+        (4, b"newst!!".as_slice())
+    );
+    srv.shutdown().unwrap();
 }

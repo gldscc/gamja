@@ -23,9 +23,9 @@ struct BoundaryBlob {
 }
 impl BoundaryBlob {
     fn stop(&self) {
-        let mut ready = fs::File::create(&self.ready).unwrap();
-        ready.write_all(b"boundary").unwrap();
-        ready.sync_all().unwrap();
+        let mut f = fs::File::create(&self.ready).unwrap();
+        f.write_all(b"boundary").unwrap();
+        f.sync_all().unwrap();
         loop {
             thread::park();
         }
@@ -38,28 +38,26 @@ impl BlobPort for BoundaryBlob {
         o: OperationId,
         input: &mut dyn Read,
     ) -> Result<PreparedReceipt> {
-        let receipt = self.inner.prepare(d, o, input)?;
+        let r = self.inner.prepare(d, o, input)?;
         if self.point == "prepared" {
             self.stop();
         }
         if self.point == "aborting" {
-            return Err(
-                io::Error::new(io::ErrorKind::ConnectionReset, "lost prepare reply").into(),
-            );
+            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "lost").into());
         }
-        Ok(receipt)
+        Ok(r)
     }
     fn read_range(&self, r: &PreparedReceipt, o: u64, n: u64, out: &mut dyn Write) -> Result<()> {
         self.inner.read_range(r, o, n, out)
     }
-    fn apply_decision(&self, decision: &OperationDecision) -> Result<()> {
-        if (matches!(decision, OperationDecision::Committed(_))
-            && (self.point == "published" || self.point == "truncate"))
-            || (matches!(decision, OperationDecision::Aborted(_)) && self.point == "aborting")
+    fn apply_decision(&self, d: &OperationDecision) -> Result<()> {
+        if (matches!(d, OperationDecision::Committed(_))
+            && matches!(self.point.as_str(), "published" | "truncate"))
+            || (matches!(d, OperationDecision::Aborted(_)) && self.point == "aborting")
         {
             self.stop();
         }
-        self.inner.apply_decision(decision)
+        self.inner.apply_decision(d)
     }
 }
 
@@ -69,46 +67,45 @@ fn crash_worker() {
     let root = PathBuf::from(env::var_os("GAMJA_FS_CRASH_ROOT").unwrap());
     let point = env::var("GAMJA_FS_CRASH_POINT").unwrap();
     let store = open_store(&root);
-    let metadata = Arc::new(
+    let meta = Arc::new(
         MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata").unwrap())
             .unwrap(),
     );
     let blob = Arc::new(BoundaryBlob {
-        inner: TestBlob::new(store.clone()),
+        inner: TestBlob::new(&root),
         point: point.clone(),
         ready: root.join("ready"),
     });
-    let filesystem = FileSystem::open_database(
+    let fs = FileSystem::open_database(
         kv::Database::raw(store, b"filesystem").unwrap(),
         DATASET,
-        metadata,
+        meta,
         blob,
     )
     .unwrap();
-    let inode = filesystem.lookup(1, "file").unwrap();
+    let inode = fs.lookup(1, "file").unwrap();
     if point == "truncate" {
-        filesystem
-            .setattr(
-                inode,
-                &SetAttributes {
-                    size: Some(BLOCK as u64 + 13),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        fs.setattr(
+            inode,
+            &SetAttributes {
+                size: Some(BLOCK as u64 + 13),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     } else {
-        filesystem.write(inode, 0, &bytes(31, 3 * BLOCK)).unwrap();
+        fs.write(inode, 0, &bytes(31, 3 * BLOCK)).unwrap();
     }
-    panic!("worker did not stop at configured boundary");
+    panic!("worker did not stop at {point}");
 }
 
 fn kill_at(root: &Path, point: &str) {
-    let filesystem = create(root);
-    let inode = filesystem
-        .create_node(1, "file", Kind::File, &SetAttributes::default(), None)
+    let fs = create(root);
+    let inode = fs
+        .create_node(1, "file", Kind::File, &Default::default(), None)
         .unwrap();
-    filesystem.write(inode, 0, &bytes(29, 3 * BLOCK)).unwrap();
-    drop(filesystem);
+    fs.write(inode, 0, &bytes(29, 3 * BLOCK)).unwrap();
+    drop(fs);
     let mut child = Command::new(env::current_exe().unwrap())
         .args([
             "--ignored",
@@ -123,13 +120,13 @@ fn kill_at(root: &Path, point: &str) {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !root.join("ready").exists() {
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!("worker exited before {point}: {status}");
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("worker exited before {point}: {st}");
         }
         if Instant::now() > deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("worker never reached {point}");
+            panic!("timeout {point}");
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -138,59 +135,37 @@ fn kill_at(root: &Path, point: &str) {
 }
 
 #[test]
-fn kill_after_blob_prepare_recovers_old_mapping_and_aborts_unpublished_intent() {
-    let root = tempfile::tempdir().unwrap();
-    kill_at(root.path(), "prepared");
-    let filesystem = open(root.path());
-    let inode = filesystem.lookup(1, "file").unwrap();
-    assert_eq!(read(&filesystem, inode), bytes(29, 3 * BLOCK));
-    assert!(filesystem.scan_pending_roots(None, 128).unwrap().is_empty());
-    drop(filesystem);
-    let filesystem = open(root.path());
-    assert_eq!(read(&filesystem, inode), bytes(29, 3 * BLOCK));
-}
-
-#[test]
-fn kill_after_filesystem_publication_recovers_all_blocks_before_finalization() {
-    let root = tempfile::tempdir().unwrap();
-    kill_at(root.path(), "published");
-    let filesystem = open(root.path());
-    let inode = filesystem.lookup(1, "file").unwrap();
-    assert_eq!(read(&filesystem, inode), bytes(31, 3 * BLOCK));
-    assert!(filesystem.scan_pending_roots(None, 128).unwrap().is_empty());
-    drop(filesystem);
-    let filesystem = open(root.path());
-    assert_eq!(read(&filesystem, inode), bytes(31, 3 * BLOCK));
-}
-
-#[test]
-fn kill_after_truncate_publication_cannot_resurrect_old_tail_on_growth() {
+fn kill_at_prepare_publish_abort_and_truncate_boundaries_recovers_cleanly() {
+    for (point, seed, reopen_check) in [
+        ("prepared", 29, true),
+        ("published", 31, true),
+        ("aborting", 29, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        kill_at(root.path(), point);
+        let fs = open(root.path());
+        let inode = fs.lookup(1, "file").unwrap();
+        assert_eq!(read(&fs, inode), bytes(seed, 3 * BLOCK), "point {point}");
+        assert!(fs.scan_pending_roots(None, 128).unwrap().is_empty());
+        if reopen_check {
+            drop(fs);
+            assert_eq!(read(&open(root.path()), inode), bytes(seed, 3 * BLOCK));
+        }
+    }
     let root = tempfile::tempdir().unwrap();
     kill_at(root.path(), "truncate");
-    let filesystem = open(root.path());
-    let inode = filesystem.lookup(1, "file").unwrap();
+    let fs = open(root.path());
+    let inode = fs.lookup(1, "file").unwrap();
     let kept = BLOCK + 13;
-    assert_eq!(filesystem.getattr(inode).unwrap().size, kept as u64);
-    filesystem
-        .setattr(
-            inode,
-            &SetAttributes {
-                size: Some(3 * BLOCK as u64),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let result = read(&filesystem, inode);
-    assert_eq!(&result[..kept], &bytes(29, 3 * BLOCK)[..kept]);
-    assert!(result[kept..].iter().all(|byte| *byte == 0));
-}
-
-#[test]
-fn kill_during_abort_notification_leaves_old_data_and_replayable_intent() {
-    let root = tempfile::tempdir().unwrap();
-    kill_at(root.path(), "aborting");
-    let filesystem = open(root.path());
-    let inode = filesystem.lookup(1, "file").unwrap();
-    assert_eq!(read(&filesystem, inode), bytes(29, 3 * BLOCK));
-    assert!(filesystem.scan_pending_roots(None, 128).unwrap().is_empty());
+    assert_eq!(fs.getattr(inode).unwrap().size, kept as u64);
+    fs.setattr(
+        inode,
+        &SetAttributes {
+            size: Some(3 * BLOCK as u64),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let res = read(&fs, inode);
+    assert!(res[..kept] == bytes(29, 3 * BLOCK)[..kept] && res[kept..].iter().all(|&b| b == 0));
 }

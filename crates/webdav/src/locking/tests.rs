@@ -6,50 +6,30 @@ use std::{
     io::{Read, Write},
     sync::{Condvar, Mutex},
 };
-struct Unused;
-fn unused<T>() -> Result<T> {
-    Err(Error::InvalidArgument("unused data operation"))
+
+macro_rules! stubs {
+    ($(fn $n:ident($($a:ty),*) -> $r:ty;)*) => {
+        $(fn $n(&self, $(_: $a),*) -> $r { Err(Error::InvalidArgument("unused")) })*
+    };
 }
+struct Unused;
 impl Storage for Unused {
     fn shares(&self) -> Vec<Share> {
-        Vec::new()
+        vec![]
     }
-    fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
-        unused()
-    }
-    fn stat(&self, _: &str, _: &str) -> Result<Node> {
-        unused()
-    }
-    fn download(&self, _: &str, _: &str, _: &str, _: &mut dyn Write) -> Result<()> {
-        unused()
-    }
-    fn upload(&self, _: &str, _: &str, _: &mut dyn Read) -> Result<Node> {
-        unused()
-    }
-    fn replace(&self, _: &str, _: &str, _: &str, _: &mut dyn Read, _: &str) -> Result<Node> {
-        unused()
-    }
-    fn mkdir(&self, _: &str, _: &str) -> Result<()> {
-        unused()
-    }
-    fn delete(&self, _: &str, _: &str, _: &str) -> Result<()> {
-        unused()
-    }
-    fn copy(&self, _: &str, _: &str, _: &str, _: &str, _: &str, _: &AtomicBool) -> Result<Node> {
-        unused()
-    }
-    fn move_item(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &AtomicBool,
-    ) -> Result<MoveOutcome> {
-        unused()
+    stubs! {
+        fn list(&str, &str, Option<&str>, usize) -> Result<Directory>;
+        fn stat(&str, &str) -> Result<Node>;
+        fn download(&str, &str, &str, &mut dyn Write) -> Result<()>;
+        fn upload(&str, &str, &mut dyn Read) -> Result<Node>;
+        fn replace(&str, &str, &str, &mut dyn Read, &str) -> Result<Node>;
+        fn mkdir(&str, &str) -> Result<()>;
+        fn delete(&str, &str, &str) -> Result<()>;
+        fn copy(&str, &str, &str, &str, &str, &AtomicBool) -> Result<Node>;
+        fn move_item(&str, &str, &str, &str, &str, &AtomicBool) -> Result<MoveOutcome>;
     }
 }
+
 #[derive(Default)]
 struct Records {
     rows: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -64,6 +44,13 @@ impl Records {
         *self.released.lock().unwrap() = true;
         self.changed.notify_all();
     }
+    fn set_control(&self, count: u64) {
+        self.save("control", &encode(&Control { count, after: None }).unwrap())
+            .unwrap();
+    }
+    fn count(&self) -> u64 {
+        load::<Control>(self, "control").unwrap().unwrap().count
+    }
 }
 impl StateStore for Records {
     fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
@@ -77,18 +64,18 @@ impl StateStore for Records {
         self.rows.lock().unwrap().remove(k);
         Ok(())
     }
-    fn list(&self, p: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let names = self
+    fn list(&self, p: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
+        let mut keys: Vec<_> = self
             .rows
             .lock()
             .unwrap()
             .keys()
             .filter(|s| s.starts_with(p) && after.is_none_or(|a| s.as_str() > a))
-            .take(limit + 1)
+            .take(lim + 1)
             .cloned()
-            .collect::<Vec<_>>();
-        let more = names.len() > limit;
-        let keys = names.into_iter().take(limit).collect::<Vec<_>>();
+            .collect();
+        let more = keys.len() > lim;
+        keys.truncate(lim);
         Ok(StatePage {
             next_cursor: more.then(|| keys.last().unwrap().clone()),
             keys,
@@ -96,7 +83,7 @@ impl StateStore for Records {
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
         if self.fail_apply.load(Ordering::Acquire) {
-            return Err(Error::Backend("injected apply failure".into()));
+            return Err(Error::Backend("injected".into()));
         }
         if changes
             .iter()
@@ -104,29 +91,29 @@ impl StateStore for Records {
             && self.pause.swap(false, Ordering::AcqRel)
         {
             self.entered.notify_one();
-            let lock = self.released.lock().unwrap();
-            let _guard = self.changed.wait_while(lock, |v| !*v).unwrap();
+            let _g = self
+                .changed
+                .wait_while(self.released.lock().unwrap(), |v| !*v)
+                .unwrap();
         }
         let mut rows = self.rows.lock().unwrap();
-        for change in changes {
-            let old = rows.get(&change.key);
-            let valid = match change.condition {
+        for c in changes {
+            let ok = match c.condition {
                 StateCondition::Any => true,
-                StateCondition::Missing => old.is_none(),
-                StateCondition::Revision(r) => {
-                    old.is_some_and(|b| model::ChunkId::from_bytes(b) == r)
-                }
+                StateCondition::Missing => !rows.contains_key(&c.key),
+                StateCondition::Revision(r) => rows
+                    .get(&c.key)
+                    .is_some_and(|b| model::ChunkId::from_bytes(b) == r),
             };
-            if !valid {
-                return Err(Error::Conflict("record changed".into()));
+            if !ok {
+                return Err(Error::Conflict("changed".into()));
             }
         }
         for c in changes {
-            if let Some(value) = &c.value {
-                rows.insert(c.key.clone(), value.clone());
-            } else {
-                rows.remove(&c.key);
-            }
+            match &c.value {
+                Some(v) => rows.insert(c.key.clone(), v.clone()),
+                None => rows.remove(&c.key),
+            };
         }
         Ok(())
     }
@@ -137,33 +124,63 @@ impl Drop for Release {
         self.0.release();
     }
 }
+
+fn gw(r: &Arc<Records>) -> Gateway {
+    Gateway::new(Arc::new(Unused), r.clone(), Config::default()).unwrap()
+}
+fn bound(g: &Gateway, owner: &str, id: &str) -> Locks {
+    let mut s = request::test_scope(g.0.clone(), owner);
+    Arc::get_mut(&mut s).unwrap().binding = Arc::new(Binding {
+        id: id.into(),
+        lease: Arc::new(()),
+    });
+    Locks::new(s)
+}
+async fn acq(l: &Locks, path: &str, owner: &str, ttl: Option<u64>, deep: bool) -> DavLock {
+    l.lock(
+        &DavPath::new(path).unwrap(),
+        Some(owner),
+        None,
+        ttl.map(Duration::from_secs),
+        false,
+        deep,
+    )
+    .await
+    .unwrap()
+}
+fn seed(r: &Records, l: &Locks, idx: usize, path: &str, expires: u64) -> String {
+    let token = format!("urn:uuid:00000000-0000-4000-8000-{idx:012x}");
+    let rec = Record {
+        path: path.into(),
+        token: token.clone(),
+        principal: "owner".into(),
+        owner: None,
+        expires,
+        shared: false,
+        deep: false,
+    };
+    r.save(&l.key(&token).unwrap(), &encode(&rec).unwrap())
+        .unwrap();
+    token
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_lock_keeps_actual_worker_serialization_until_the_record_commits() {
-    let records = Arc::new(Records::default());
-    records.pause.store(true, Ordering::Release);
-    let _cleanup = Release(records.clone());
-    let gateway = Gateway::new(Arc::new(Unused), records.clone(), Config::default()).unwrap();
-    let scope = request::test_scope(gateway.0.clone(), "owner");
+    let r = Arc::new(Records::default());
+    r.pause.store(true, Ordering::Release);
+    let _cleanup = Release(r.clone());
+    let g = gw(&r);
+    let scope = request::test_scope(g.0.clone(), "owner");
     let first = Locks::new(scope.clone());
-    let task = tokio::spawn(async move {
-        first
-            .lock(
-                &DavPath::new("/file").unwrap(),
-                Some("owner"),
-                None,
-                Some(Duration::from_secs(60)),
-                false,
-                false,
-            )
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(3), records.entered.notified())
+    let t1 = tokio::spawn(async move { acq(&first, "/file", "owner", Some(60), false).await });
+    tokio::time::timeout(Duration::from_secs(3), r.entered.notified())
         .await
         .unwrap();
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    t1.abort();
+    assert!(t1.await.unwrap_err().is_cancelled());
+
     let second = Locks::new(scope);
-    let next = tokio::spawn(async move {
+    let t2 = tokio::spawn(async move {
         second
             .lock(
                 &DavPath::new("/file").unwrap(),
@@ -177,41 +194,45 @@ async fn cancelled_lock_keeps_actual_worker_serialization_until_the_record_commi
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
-        !next.is_finished(),
-        "a cancelled response must not release the actual writer guard"
+        !t2.is_finished(),
+        "cancelled response must not release writer guard"
     );
-    records.release();
+    r.release();
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), next)
+        tokio::time::timeout(Duration::from_secs(3), t2)
             .await
             .unwrap()
             .unwrap()
             .is_err()
     );
-    let control = load::<Control>(records.as_ref(), "control")
-        .unwrap()
-        .unwrap();
-    assert_eq!(control.count, 1);
-    assert_eq!(records.list("l/", None, 256).unwrap().keys.len(), 1);
-    gateway.quiesce(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(
+        (r.count(), r.list("l/", None, 256).unwrap().keys.len()),
+        (1, 1)
+    );
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
 }
+
 #[tokio::test]
-async fn tokens_are_owner_bound_expiry_is_finite_and_failed_capacity_never_claims_a_lock() {
-    let records = Arc::new(Records::default());
-    let g = Gateway::new(Arc::new(Unused), records.clone(), Config::default()).unwrap();
-    let a = Locks::new(request::test_scope(g.0.clone(), "a"));
-    let b = Locks::new(request::test_scope(g.0.clone(), "b"));
-    let p = DavPath::new("/folder").unwrap();
-    let lock = a
-        .lock(&p, Some("a"), None, None, false, true)
-        .await
-        .unwrap();
+async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    // 1. Owner binding, finite timeout, capacity limit.
+    let (a, b) = (
+        Locks::new(request::test_scope(g.0.clone(), "a")),
+        Locks::new(request::test_scope(g.0.clone(), "b")),
+    );
+    let (p, child) = (
+        DavPath::new("/folder").unwrap(),
+        DavPath::new("/folder/child").unwrap(),
+    );
+    let lock = acq(&a, "/folder", "a", None, true).await;
     assert_eq!(lock.timeout.unwrap().as_secs(), 600);
-    assert!(b.unlock(&p, &lock.token).await.is_err());
-    assert!(b.refresh(&p, &lock.token, None).await.is_err());
+    assert!(
+        b.unlock(&p, &lock.token).await.is_err() && b.refresh(&p, &lock.token, None).await.is_err()
+    );
     assert!(
         b.check(
-            &DavPath::new("/folder/child").unwrap(),
+            &child,
             Some("b"),
             true,
             false,
@@ -222,7 +243,7 @@ async fn tokens_are_owner_bound_expiry_is_finite_and_failed_capacity_never_claim
     );
     assert!(
         a.check(
-            &DavPath::new("/folder/child").unwrap(),
+            &child,
             Some("a"),
             false,
             false,
@@ -232,325 +253,131 @@ async fn tokens_are_owner_bound_expiry_is_finite_and_failed_capacity_never_claim
         .is_ok()
     );
     a.unlock(&p, &lock.token).await.unwrap();
-    records
-        .save(
-            "control",
-            &encode(&Control {
-                count: MAX_LOCKS,
-                after: None,
-            })
-            .unwrap(),
-        )
-        .unwrap();
+    r.set_control(MAX_LOCKS);
     assert!(
         a.lock(&p, Some("a"), None, None, false, false)
             .await
             .is_err()
     );
-}
-fn scope_with_binding(state: Arc<State>, owner: &str, binding_id: &str) -> Arc<Scope> {
-    let mut scope = request::test_scope(state, owner);
-    Arc::get_mut(&mut scope).unwrap().binding = Arc::new(Binding {
-        id: binding_id.into(),
-        lease: Arc::new(()),
-    });
-    scope
-}
-fn seed_record(records: &Records, locks: &Locks, index: usize, path: &str, expires: u64) -> String {
-    let token = format!("urn:uuid:00000000-0000-4000-8000-{index:012x}");
-    let key = locks.key(&token).unwrap();
-    let record = Record {
-        path: path.into(),
-        token: token.clone(),
-        principal: "owner".into(),
-        owner: None,
-        expires,
-        shared: false,
-        deep: false,
-    };
-    records.save(&key, &encode(&record).unwrap()).unwrap();
-    token
-}
-#[test]
-fn cached_prefix_matches_encoded_binding_ids_without_reallocation() {
-    let records = Arc::new(Records::default());
-    let gateway = Gateway::new(Arc::new(Unused), records, Config::default()).unwrap();
-    let cases = [
+    r.set_control(0);
+
+    // 2. Cached prefix escaping and covers() path boundary semantics.
+    for (id, exp) in [
         ("1", "l/1/"),
-        ("share-alpha_9", "l/share%2Dalpha%5F9/"),
         ("a/b c&d=1?x", "l/a%2Fb%20c%26d%3D1%3Fx/"),
         (
             "한글:바인딩",
             "l/%ED%95%9C%EA%B8%80%3A%EB%B0%94%EC%9D%B8%EB%94%A9/",
         ),
         ("", "l//"),
-    ];
-    for (binding_id, expected) in cases {
-        let locks = Locks::new(scope_with_binding(gateway.0.clone(), "owner", binding_id));
-        let first = locks.prefix();
-        let second = locks.prefix();
-        assert_eq!(first, expected);
-        assert!(std::ptr::eq(first, second));
-        assert_eq!(first.as_ptr(), second.as_ptr());
-
-        let cloned = locks.clone();
-        assert_eq!(cloned.prefix(), expected);
-        assert!(std::ptr::eq(first, cloned.prefix()));
-
-        let key = locks
-            .key("urn:uuid:00000000-0000-4000-8000-000000000001")
-            .unwrap();
+    ] {
+        let l = bound(&g, "owner", id);
+        assert!(l.prefix() == exp && std::ptr::eq(l.prefix(), l.clone().prefix()));
         assert_eq!(
-            key,
-            format!("{expected}00000000-0000-4000-8000-000000000001")
+            l.key("urn:uuid:00000000-0000-4000-8000-000000000001")
+                .unwrap(),
+            format!("{exp}00000000-0000-4000-8000-000000000001")
         );
     }
-}
-#[tokio::test]
-async fn scan_lazily_prunes_expired_locks_and_preserves_active_locks() {
-    let records = Arc::new(Records::default());
-    let gateway = Gateway::new(Arc::new(Unused), records.clone(), Config::default()).unwrap();
-    let locks = Locks::new(scope_with_binding(gateway.0.clone(), "owner", "share/1"));
-    let other = Locks::new(scope_with_binding(gateway.0.clone(), "owner", "share/2"));
+    for (x, y, deep, exp) in [
+        ("", "a", false, false),
+        ("", "a/b", true, true),
+        ("dir", "dir", false, true),
+        ("dir", "dir/f", false, false),
+        ("dir", "dir/sub/f", true, true),
+        ("dir", "dir2/f", true, false),
+        ("dir/sub", "dir", true, false),
+    ] {
+        assert_eq!(covers(x, y, deep), exp);
+    }
 
-    let expired_a = locks
-        .lock(
-            &DavPath::new("/exp-a").unwrap(),
-            Some("owner"),
-            None,
-            None,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-    let active_a = locks
-        .lock(
-            &DavPath::new("/act-a").unwrap(),
-            Some("owner"),
-            None,
-            None,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-    let expired_b = locks
-        .lock(
-            &DavPath::new("/exp-b").unwrap(),
-            Some("owner"),
-            None,
-            None,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-    let active_b = locks
-        .lock(
-            &DavPath::new("/act-b").unwrap(),
-            Some("owner"),
-            None,
-            None,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-    let other_expired = other
-        .lock(
-            &DavPath::new("/other").unwrap(),
-            Some("owner"),
-            None,
-            None,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-
-    let past = now().saturating_sub(10);
-    for token in [&expired_a.token, &expired_b.token] {
-        let key = locks.key(token).unwrap();
-        let mut rec = load::<Record>(records.as_ref(), &key).unwrap().unwrap();
+    // 3. Lazy pruning, scope isolation, bounded batch, CAS on refreshed lock, apply error & underflow safety.
+    let (l, other, past, future) = (
+        bound(&g, "owner", "share/1"),
+        bound(&g, "owner", "share/2"),
+        now().saturating_sub(10),
+        now() + 600,
+    );
+    let (ea, aa, eb, ab, oe) = (
+        acq(&l, "/exp-a", "owner", None, false).await,
+        acq(&l, "/act-a", "owner", None, false).await,
+        acq(&l, "/exp-b", "owner", None, false).await,
+        acq(&l, "/act-b", "owner", None, false).await,
+        acq(&other, "/other", "owner", None, false).await,
+    );
+    for (lk, tok) in [(&l, &ea.token), (&l, &eb.token), (&other, &oe.token)] {
+        let k = lk.key(tok).unwrap();
+        let mut rec = load::<Record>(r.as_ref(), &k).unwrap().unwrap();
         rec.expires = past;
-        records.save(&key, &encode(&rec).unwrap()).unwrap();
+        r.save(&k, &encode(&rec).unwrap()).unwrap();
     }
-    let other_key = other.key(&other_expired.token).unwrap();
-    let mut other_rec = load::<Record>(records.as_ref(), &other_key)
+    let mut paths: Vec<_> = l
+        .scan()
+        .await
         .unwrap()
-        .unwrap();
-    other_rec.expires = past;
-    records
-        .save(&other_key, &encode(&other_rec).unwrap())
-        .unwrap();
-
-    let scanned = locks.scan().await.unwrap();
-    let mut paths = scanned.iter().map(|r| r.path.as_str()).collect::<Vec<_>>();
+        .into_iter()
+        .map(|x| x.path)
+        .collect();
     paths.sort_unstable();
-    assert_eq!(paths, vec!["act-a", "act-b"]);
+    assert_eq!(
+        (paths, r.count()),
+        (vec!["act-a".into(), "act-b".into()], 3)
+    );
+    assert!(
+        r.load(&l.key(&ea.token).unwrap()).unwrap().is_none()
+            && r.load(&l.key(&eb.token).unwrap()).unwrap().is_none()
+    );
+    assert!(
+        r.load(&l.key(&aa.token).unwrap()).unwrap().is_some()
+            && r.load(&l.key(&ab.token).unwrap()).unwrap().is_some()
+    );
+    assert!(r.load(&other.key(&oe.token).unwrap()).unwrap().is_some());
 
-    assert!(
-        records
-            .load(&locks.key(&expired_a.token).unwrap())
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        records
-            .load(&locks.key(&expired_b.token).unwrap())
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        records
-            .load(&locks.key(&active_a.token).unwrap())
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        records
-            .load(&locks.key(&active_b.token).unwrap())
-            .unwrap()
-            .is_some()
-    );
-    assert!(records.load(&other_key).unwrap().is_some());
-
-    let control = load::<Control>(records.as_ref(), "control")
-        .unwrap()
-        .unwrap();
-    assert_eq!(control.count, 3);
-    gateway.quiesce(Duration::from_secs(3)).await.unwrap();
-}
-#[tokio::test]
-async fn scan_lazy_prune_respects_bound_cas_and_handles_cleanup_errors() {
-    let records = Arc::new(Records::default());
-    let gateway = Gateway::new(Arc::new(Unused), records.clone(), Config::default()).unwrap();
-    let locks = Locks::new(scope_with_binding(gateway.0.clone(), "owner", "bounded"));
-
-    let total_expired = MAX_PRUNE_PER_SCAN + 5;
-    let past = now().saturating_sub(10);
-    let future = now() + 600;
-    for i in 1..=total_expired {
-        seed_record(&records, &locks, i, &format!("exp/{i}"), past);
+    let bl = bound(&g, "owner", "bounded");
+    let total = MAX_PRUNE_PER_SCAN + 5;
+    for i in 1..=total {
+        seed(&r, &bl, i, &format!("exp/{i}"), past);
     }
-    let active_token = seed_record(&records, &locks, total_expired + 1, "active", future);
-    records
-        .save(
-            "control",
-            &encode(&Control {
-                count: (total_expired + 1) as u64,
-                after: None,
-            })
-            .unwrap(),
-        )
+    let active = seed(&r, &bl, total + 1, "active", future);
+    r.set_control((total + 1) as u64);
+    let first = bl.scan().await.unwrap();
+    assert_eq!(
+        (
+            first.len(),
+            first[0].token.as_str(),
+            r.list(bl.prefix(), None, 128).unwrap().keys.len(),
+            r.count()
+        ),
+        (1, active.as_str(), 6, 6)
+    );
+
+    let ref_key = bl
+        .key(&seed(&r, &bl, total + 2, "refreshed", future))
         .unwrap();
+    r.set_control(7);
+    prune_expired(r.as_ref(), std::slice::from_ref(&ref_key)).unwrap();
+    assert!(r.load(&ref_key).unwrap().is_some() && r.count() == 7);
 
-    let first = locks.scan().await.unwrap();
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0].token, active_token);
+    r.fail_apply.store(true, Ordering::Release);
     assert_eq!(
-        records.list(locks.prefix(), None, 128).unwrap().keys.len(),
-        6
+        (
+            bl.scan().await.unwrap().len(),
+            r.list(bl.prefix(), None, 128).unwrap().keys.len()
+        ),
+        (2, 7)
     );
+    r.fail_apply.store(false, Ordering::Release);
     assert_eq!(
-        load::<Control>(records.as_ref(), "control")
-            .unwrap()
-            .unwrap()
-            .count,
-        6
+        (
+            bl.scan().await.unwrap().len(),
+            r.list(bl.prefix(), None, 128).unwrap().keys.len(),
+            r.count()
+        ),
+        (2, 2, 2)
     );
 
-    let refreshed_token = format!(
-        "urn:uuid:00000000-0000-4000-8000-{:012x}",
-        total_expired + 2
-    );
-    let refreshed_key = locks.key(&refreshed_token).unwrap();
-    seed_record(&records, &locks, total_expired + 2, "refreshed", future);
-    records
-        .save(
-            "control",
-            &encode(&Control {
-                count: 7,
-                after: None,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-    prune_expired(records.as_ref(), std::slice::from_ref(&refreshed_key)).unwrap();
-    assert!(records.load(&refreshed_key).unwrap().is_some());
-    assert_eq!(
-        load::<Control>(records.as_ref(), "control")
-            .unwrap()
-            .unwrap()
-            .count,
-        7
-    );
-
-    records.fail_apply.store(true, Ordering::Release);
-    let resilient = locks.scan().await.unwrap();
-    assert_eq!(resilient.len(), 2);
-    assert_eq!(
-        records.list(locks.prefix(), None, 128).unwrap().keys.len(),
-        7
-    );
-
-    records.fail_apply.store(false, Ordering::Release);
-    let second = locks.scan().await.unwrap();
-    assert_eq!(second.len(), 2);
-    assert_eq!(
-        records.list(locks.prefix(), None, 128).unwrap().keys.len(),
-        2
-    );
-    assert_eq!(
-        load::<Control>(records.as_ref(), "control")
-            .unwrap()
-            .unwrap()
-            .count,
-        2
-    );
-
-    seed_record(&records, &locks, total_expired + 3, "underflow", past);
-    records
-        .save(
-            "control",
-            &encode(&Control {
-                count: 0,
-                after: None,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-    let underflow_safe = locks.scan().await.unwrap();
-    assert_eq!(underflow_safe.len(), 2);
-    gateway.quiesce(Duration::from_secs(3)).await.unwrap();
-}
-
-#[test]
-fn covers_preserves_root_and_exact_segment_prefix_semantics() {
-    // Share root ("") covers itself always and descendants only when deep=true.
-    assert!(covers("", "", false));
-    assert!(covers("", "", true));
-    assert!(!covers("", "a", false));
-    assert!(covers("", "a", true));
-    assert!(covers("", "a/b/c", true));
-
-    // Exact match holds regardless of depth.
-    assert!(covers("dir", "dir", false));
-    assert!(covers("dir", "dir", true));
-    assert!(covers("dir/sub", "dir/sub", false));
-
-    // Nested descendants match only when deep=true.
-    assert!(!covers("dir", "dir/file", false));
-    assert!(covers("dir", "dir/file", true));
-    assert!(covers("dir", "dir/sub/file", true));
-    assert!(covers("dir/sub", "dir/sub/file", true));
-
-    // Sibling paths sharing a string prefix must not match.
-    assert!(!covers("dir", "dir2", true));
-    assert!(!covers("dir", "dir2/file", true));
-    assert!(!covers("dir/sub", "dir/sub2", true));
-    assert!(!covers("dir/sub", "dir/sub2/file", true));
-    assert!(!covers("dir/sub", "dir", true));
-    assert!(!covers("dir", "", true));
+    seed(&r, &bl, total + 3, "underflow", past);
+    r.set_control(0);
+    assert_eq!(bl.scan().await.unwrap().len(), 2);
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
 }

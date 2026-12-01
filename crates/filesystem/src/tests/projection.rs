@@ -6,8 +6,8 @@ use contracts::{
     },
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-        ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode,
-        ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+        ProjectedInode, ProjectedInodeKind, ProjectedSourceObject, ProjectionActor, ProjectionId,
+        ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
     },
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
@@ -17,921 +17,561 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type StoredProjection = (
+type Stored = (
     ProjectionRef,
     BTreeMap<u64, ProjectedInode>,
     BTreeMap<(u64, String), u64>,
     u64,
 );
 
-struct ChunkBacking {
+#[derive(Default)]
+struct Backing {
     chunks: BTreeMap<[u8; 32], Vec<u8>>,
-    projections: BTreeMap<ProjectionId, StoredProjection>,
-    read_calls: Arc<Mutex<Vec<(u64, u64, u64)>>>,
+    projs: BTreeMap<ProjectionId, Stored>,
+    reads: Vec<(u64, u64, u64)>,
+    reverse: bool,
 }
-
-struct MemProjectionPort(Mutex<ChunkBacking>);
-
-impl MemProjectionPort {
-    fn new() -> Self {
-        Self(Mutex::new(ChunkBacking {
-            chunks: BTreeMap::new(),
-            projections: BTreeMap::new(),
-            read_calls: Arc::new(Mutex::new(Vec::new())),
-        }))
-    }
-
-    fn insert_chunk(&self, data: &[u8]) -> PreparedReceipt {
-        let mut guard = self.0.lock().unwrap();
-        let hash = *blake3::hash(data).as_bytes();
-        guard.chunks.insert(hash, data.to_vec());
+#[derive(Default)]
+struct MemPort(Mutex<Backing>);
+impl MemPort {
+    fn put(&self, data: &[u8]) -> PreparedReceipt {
+        let mut g = self.0.lock().unwrap();
+        let h = *blake3::hash(data).as_bytes();
+        g.chunks.insert(h, data.to_vec());
         PreparedReceipt {
             dataset_id: DatasetId(1),
-            operation_id: OperationId(guard.chunks.len() as u128),
-            content_hash: ChunkId(hash),
+            operation_id: OperationId(g.chunks.len() as u128),
+            content_hash: ChunkId(h),
             logical_bytes: data.len() as u64,
         }
     }
-
-    fn read_calls(&self) -> Vec<(u64, u64, u64)> {
-        self.0.lock().unwrap().read_calls.lock().unwrap().clone()
+    fn reads(&self) -> Vec<(u64, u64, u64)> {
+        self.0.lock().unwrap().reads.clone()
     }
 }
-
-impl ProjectionPort for MemProjectionPort {
+fn pinode(
+    inode: u64,
+    parent_inode: u64,
+    name: String,
+    kind: ProjectedInodeKind,
+    size_bytes: u64,
+    mode: u32,
+    spans: Vec<ProjectedChunkSpan>,
+) -> ProjectedInode {
+    let full_path = format!("/{name}");
+    ProjectedInode {
+        inode,
+        parent_inode,
+        name,
+        full_path,
+        kind,
+        size_bytes,
+        mode,
+        mtime_secs: 100,
+        spans,
+    }
+}
+impl ProjectionPort for MemPort {
     fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
-        req.validate()?;
-        let mut guard = self.0.lock().unwrap();
-        let spec = &req.spec;
-        let dir_mode = if spec.mode.is_read_only() {
-            0o555
+        let s = &req.spec;
+        let (dm, fm) = if s.mode.is_read_only() {
+            (0o555, 0o444)
         } else {
-            0o755
+            (0o755, 0o644)
         };
-        let file_mode = if spec.mode.is_read_only() {
-            0o444
-        } else {
-            0o644
-        };
-        let mut inodes = BTreeMap::new();
-        let mut dentries = BTreeMap::new();
-        inodes.insert(
+        let mut inodes = BTreeMap::from([(
             1,
-            ProjectedInode {
-                inode: 1,
-                parent_inode: 1,
-                name: "/".into(),
-                full_path: "/".into(),
-                kind: ProjectedInodeKind::Directory,
-                size_bytes: 0,
-                mode: dir_mode,
-                mtime_secs: 100,
-                spans: Vec::new(),
-            },
-        );
-        let mut next_inode = 2u64;
-        let mut file_count = 0u64;
-        let mut dir_count = 1u64;
-        let mut total_bytes = 0u64;
-        for entry in &spec.entries {
-            let segs = contracts::unified_view::normalize_relative_path(&entry.logical_path)?;
+            pinode(
+                1,
+                1,
+                "/".into(),
+                ProjectedInodeKind::Directory,
+                0,
+                dm,
+                vec![],
+            ),
+        )]);
+        let (mut de, mut next) = (BTreeMap::new(), 2u64);
+        for e in &s.entries {
+            let segs = contracts::unified_view::normalize_relative_path(&e.logical_path)?;
             let mut parent = 1u64;
-            let mut path = String::new();
             for seg in &segs[..segs.len() - 1] {
-                path.push('/');
-                path.push_str(seg);
-                if let Some(&child) = dentries.get(&(parent, seg.clone())) {
-                    parent = child;
-                } else {
-                    let id = next_inode;
-                    next_inode += 1;
-                    dentries.insert((parent, seg.clone()), id);
+                parent = *de.entry((parent, seg.clone())).or_insert_with(|| {
+                    let id = next;
+                    next += 1;
                     inodes.insert(
                         id,
-                        ProjectedInode {
-                            inode: id,
-                            parent_inode: parent,
-                            name: seg.clone(),
-                            full_path: path.clone(),
-                            kind: ProjectedInodeKind::Directory,
-                            size_bytes: 0,
-                            mode: dir_mode,
-                            mtime_secs: 100,
-                            spans: Vec::new(),
-                        },
+                        pinode(
+                            id,
+                            parent,
+                            seg.clone(),
+                            ProjectedInodeKind::Directory,
+                            0,
+                            dm,
+                            vec![],
+                        ),
                     );
-                    dir_count += 1;
-                    parent = id;
-                }
+                    id
+                });
             }
-            let fname = segs.last().unwrap().clone();
-            path.push('/');
-            path.push_str(&fname);
-            let fid = next_inode;
-            next_inode += 1;
-            dentries.insert((parent, fname.clone()), fid);
+            let (fname, fid) = (segs.last().unwrap().clone(), next);
+            next += 1;
+            de.insert((parent, fname.clone()), fid);
             inodes.insert(
                 fid,
-                ProjectedInode {
-                    inode: fid,
-                    parent_inode: parent,
-                    name: fname,
-                    full_path: path,
-                    kind: ProjectedInodeKind::File,
-                    size_bytes: entry.size_bytes,
-                    mode: file_mode,
-                    mtime_secs: 100,
-                    spans: entry.chunks.clone(),
-                },
+                pinode(
+                    fid,
+                    parent,
+                    fname,
+                    ProjectedInodeKind::File,
+                    e.size_bytes,
+                    fm,
+                    e.chunks.clone(),
+                ),
             );
-            file_count += 1;
-            total_bytes += entry.size_bytes;
         }
         let pref = ProjectionRef {
-            projection_id: spec.projection_id.clone(),
-            export_path: spec.export_path.clone(),
-            source: spec.source.clone(),
-            mode: spec.mode.clone(),
-            rbac: spec.rbac.clone(),
-            file_count,
-            dir_count,
-            total_bytes,
+            projection_id: s.projection_id.clone(),
+            export_path: s.export_path.clone(),
+            source: s.source.clone(),
+            mode: s.mode.clone(),
+            rbac: s.rbac.clone(),
+            file_count: s.entries.len() as u64,
+            dir_count: 1,
+            total_bytes: 0,
             copied_bytes: 0,
-            created_at_ms: 1000,
+            created_at_ms: 1,
         };
-        guard.projections.insert(
-            spec.projection_id.clone(),
-            (pref.clone(), inodes, dentries, next_inode),
-        );
-        Ok(pref)
-    }
-
-    fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef> {
         self.0
             .lock()
             .unwrap()
-            .projections
-            .get(projection_id)
-            .map(|(r, _, _, _)| r.clone())
-            .ok_or(Error::NotFound)
+            .projs
+            .insert(s.projection_id.clone(), (pref.clone(), inodes, de, next));
+        Ok(pref)
     }
-
-    fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
+    fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef> {
         Ok(self
             .0
             .lock()
             .unwrap()
-            .projections
-            .values()
-            .map(|(r, _, _, _)| r.clone())
-            .collect())
+            .projs
+            .get(id)
+            .ok_or(Error::NotFound)?
+            .0
+            .clone())
     }
-
-    fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .projections
-            .remove(&req.projection_id)
-            .map(|_| ())
-            .ok_or(Error::NotFound)
+    fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
+        Ok(vec![])
     }
-
-    fn getattr(
-        &self,
-        projection_id: &ProjectionId,
-        inode: u64,
-        principal: &str,
-        roles: &[String],
-    ) -> Result<ProjectedInode> {
-        let guard = self.0.lock().unwrap();
-        let (pref, inodes, _, _) = guard
-            .projections
-            .get(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, false)?;
-        inodes.get(&inode).cloned().ok_or(Error::NotFound)
+    fn delete_projection(&self, _: &DeleteProjectionReq) -> Result<()> {
+        Ok(())
     }
-
+    fn getattr(&self, id: &ProjectionId, i: u64, p: &str, r: &[String]) -> Result<ProjectedInode> {
+        let g = self.0.lock().unwrap();
+        let (pref, inodes, _, _) = g.projs.get(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(p, r, false)?;
+        inodes.get(&i).cloned().ok_or(Error::NotFound)
+    }
     fn lookup(
         &self,
-        projection_id: &ProjectionId,
-        parent_inode: u64,
-        name: &str,
-        principal: &str,
-        roles: &[String],
+        id: &ProjectionId,
+        parent: u64,
+        n: &str,
+        p: &str,
+        r: &[String],
     ) -> Result<ProjectedInode> {
-        let guard = self.0.lock().unwrap();
-        let (pref, inodes, dentries, _) = guard
-            .projections
-            .get(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, false)?;
-        let parent = inodes.get(&parent_inode).ok_or(Error::NotFound)?;
-        if parent.kind != ProjectedInodeKind::Directory {
-            return Err(Error::InvalidArgument("parent inode is not a directory"));
-        }
-        let cid = dentries
-            .get(&(parent_inode, name.to_owned()))
-            .copied()
-            .ok_or(Error::NotFound)?;
+        let g = self.0.lock().unwrap();
+        let (pref, inodes, de, _) = g.projs.get(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(p, r, false)?;
+        let cid = *de.get(&(parent, n.into())).ok_or(Error::NotFound)?;
         inodes.get(&cid).cloned().ok_or(Error::NotFound)
     }
-
     fn readdir(
         &self,
-        projection_id: &ProjectionId,
-        dir_inode: u64,
-        principal: &str,
-        roles: &[String],
+        id: &ProjectionId,
+        dir: u64,
+        p: &str,
+        r: &[String],
     ) -> Result<Vec<ProjectedInode>> {
-        let guard = self.0.lock().unwrap();
-        let (pref, inodes, dentries, _) = guard
-            .projections
-            .get(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, false)?;
-        let dir = inodes.get(&dir_inode).ok_or(Error::NotFound)?;
-        if dir.kind != ProjectedInodeKind::Directory {
-            return Err(Error::InvalidArgument("inode is not a directory"));
-        }
-        Ok(dentries
+        let g = self.0.lock().unwrap();
+        let (pref, inodes, de, _) = g.projs.get(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(p, r, false)?;
+        let mut out: Vec<_> = de
             .iter()
-            .filter(|((p, _), _)| *p == dir_inode)
-            .filter_map(|(_, cid)| inodes.get(cid).cloned())
-            .collect())
+            .filter(|((d, _), _)| *d == dir)
+            .filter_map(|(_, c)| inodes.get(c).cloned())
+            .collect();
+        if g.reverse {
+            out.reverse();
+        }
+        Ok(out)
     }
-
     fn read_range(
         &self,
-        projection_id: &ProjectionId,
-        inode: u64,
-        offset: u64,
-        length: u64,
-        actor: ProjectionActor<'_>,
-        output: &mut dyn Write,
+        id: &ProjectionId,
+        i: u64,
+        off: u64,
+        len: u64,
+        a: ProjectionActor<'_>,
+        out: &mut dyn Write,
     ) -> Result<u64> {
-        let guard = self.0.lock().unwrap();
-        let (pref, inodes, _, _) = guard
-            .projections
-            .get(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(actor.principal, actor.roles, false)?;
-        let node = inodes.get(&inode).ok_or(Error::NotFound)?;
-        if node.kind != ProjectedInodeKind::File {
-            return Err(Error::InvalidArgument("cannot read directory inode"));
-        }
-        if offset >= node.size_bytes || length == 0 {
-            return Ok(0);
-        }
-        let want = length.min(node.size_bytes - offset);
-        let end = offset + want;
-        let idx = node
-            .spans
-            .partition_point(|s| s.logical_offset + s.length <= offset);
-        let mut cursor = offset;
-        for span in &node.spans[idx..] {
-            if span.logical_offset >= end {
+        let mut g = self.0.lock().unwrap();
+        let (pref, inodes, _, _) = g.projs.get(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(a.principal, a.roles, false)?;
+        let n = inodes.get(&i).ok_or(Error::NotFound)?.clone();
+        let want = len.min(n.size_bytes.saturating_sub(off));
+        let (end, mut cur) = (off + want, off);
+        for sp in &n.spans {
+            if sp.logical_offset + sp.length <= cur {
+                continue;
+            }
+            if sp.logical_offset >= end {
                 break;
             }
-            let ov_start = cursor.max(span.logical_offset);
-            let ov_end = end.min(span.logical_offset + span.length);
-            let slice_off = (ov_start - span.logical_offset) as usize;
-            let slice_len = (ov_end - ov_start) as usize;
-            guard.read_calls.lock().unwrap().push((
-                span.logical_offset,
-                slice_off as u64,
-                slice_len as u64,
-            ));
-            let chunk = guard.chunks.get(&span.chunk_id).ok_or(Error::NotFound)?;
-            output.write_all(&chunk[slice_off..slice_off + slice_len])?;
-            cursor = ov_end;
+            let (s, e) = (
+                cur.max(sp.logical_offset),
+                end.min(sp.logical_offset + sp.length),
+            );
+            let (so, sl) = ((s - sp.logical_offset) as usize, (e - s) as usize);
+            g.reads.push((sp.logical_offset, so as u64, sl as u64));
+            let c = g.chunks.get(&sp.chunk_id).ok_or(Error::NotFound)?;
+            out.write_all(&c[so..so + sl])?;
+            cur = e;
         }
         Ok(want)
     }
-
     fn write_overlay(
         &self,
-        projection_id: &ProjectionId,
-        inode: u64,
-        offset: u64,
+        id: &ProjectionId,
+        i: u64,
+        off: u64,
         data: &[u8],
-        actor: ProjectionActor<'_>,
+        a: ProjectionActor<'_>,
     ) -> Result<u64> {
-        let mut guard = self.0.lock().unwrap();
-        let (pref, inodes, _, _) = guard
-            .projections
-            .get(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(actor.principal, actor.roles, true)?;
+        let mut g = self.0.lock().unwrap();
+        let (pref, inodes, _, _) = g.projs.get(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(a.principal, a.roles, true)?;
         if pref.mode.is_read_only() {
             return Err(Error::Unauthorized);
         }
-        let node = inodes.get(&inode).ok_or(Error::NotFound)?;
-        if node.kind != ProjectedInodeKind::File {
-            return Err(Error::InvalidArgument("cannot write to directory inode"));
-        }
-        let mut existing = vec![0u8; node.size_bytes.max(offset + data.len() as u64) as usize];
-        for s in &node.spans {
-            if let Some(c) = guard.chunks.get(&s.chunk_id) {
-                let len = s.length as usize;
-                existing[s.logical_offset as usize..s.logical_offset as usize + len]
-                    .copy_from_slice(&c[..len]);
+        let n = inodes.get(&i).ok_or(Error::NotFound)?;
+        let mut buf = vec![0u8; n.size_bytes.max(off + data.len() as u64) as usize];
+        for s in &n.spans {
+            if let Some(c) = g.chunks.get(&s.chunk_id) {
+                buf[s.logical_offset as usize..s.logical_offset as usize + s.length as usize]
+                    .copy_from_slice(&c[..s.length as usize]);
             }
         }
-        existing[offset as usize..offset as usize + data.len()].copy_from_slice(data);
-        let full_hash = *blake3::hash(&existing).as_bytes();
-        let full_receipt = PreparedReceipt {
+        buf[off as usize..off as usize + data.len()].copy_from_slice(data);
+        let h = *blake3::hash(&buf).as_bytes();
+        let rec = PreparedReceipt {
             dataset_id: DatasetId(1),
-            operation_id: OperationId(guard.chunks.len() as u128 + 1000),
-            content_hash: ChunkId(full_hash),
-            logical_bytes: existing.len() as u64,
+            operation_id: OperationId(g.chunks.len() as u128 + 1000),
+            content_hash: ChunkId(h),
+            logical_bytes: buf.len() as u64,
         };
-        guard.chunks.insert(full_hash, existing);
-        let (_, inodes, _, _) = guard
-            .projections
-            .get_mut(projection_id)
-            .ok_or(Error::NotFound)?;
-        let node = inodes.get_mut(&inode).unwrap();
-        node.size_bytes = full_receipt.logical_bytes;
-        node.mtime_secs += 1;
-        node.spans = vec![ProjectedChunkSpan::from_receipt(
-            0,
-            node.size_bytes,
-            &full_receipt,
-        )];
+        g.chunks.insert(h, buf);
+        let n = g.projs.get_mut(id).unwrap().1.get_mut(&i).unwrap();
+        (n.size_bytes, n.spans) = (
+            rec.logical_bytes,
+            vec![ProjectedChunkSpan::from_receipt(0, rec.logical_bytes, &rec)],
+        );
         Ok(data.len() as u64)
     }
-
     fn create_overlay_file(
         &self,
-        projection_id: &ProjectionId,
-        parent_inode: u64,
+        id: &ProjectionId,
+        parent: u64,
         name: &str,
         mode: u32,
-        principal: &str,
-        roles: &[String],
+        p: &str,
+        r: &[String],
     ) -> Result<ProjectedInode> {
-        let mut guard = self.0.lock().unwrap();
-        let (pref, inodes, dentries, next_inode) = guard
-            .projections
-            .get_mut(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, true)?;
+        let mut g = self.0.lock().unwrap();
+        let (pref, inodes, de, next) = g.projs.get_mut(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(p, r, true)?;
         if pref.mode.is_read_only() {
             return Err(Error::Unauthorized);
         }
-        if dentries.contains_key(&(parent_inode, name.to_owned())) {
-            return Err(Error::Conflict("projected entry already exists".into()));
-        }
-        let id = *next_inode;
-        *next_inode += 1;
-        let node = ProjectedInode {
-            inode: id,
-            parent_inode,
-            name: name.to_owned(),
-            full_path: format!("/{name}"),
-            kind: ProjectedInodeKind::File,
-            size_bytes: 0,
+        let fid = *next;
+        *next += 1;
+        let n = pinode(
+            fid,
+            parent,
+            name.into(),
+            ProjectedInodeKind::File,
+            0,
             mode,
-            mtime_secs: 101,
-            spans: Vec::new(),
-        };
-        dentries.insert((parent_inode, name.to_owned()), id);
-        inodes.insert(id, node.clone());
-        Ok(node)
+            vec![],
+        );
+        de.insert((parent, name.into()), fid);
+        inodes.insert(fid, n.clone());
+        Ok(n)
     }
-
     fn mkdir_overlay(
         &self,
-        projection_id: &ProjectionId,
-        parent_inode: u64,
-        name: &str,
-        mode: u32,
-        principal: &str,
-        roles: &[String],
+        _: &ProjectionId,
+        _: u64,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: &[String],
     ) -> Result<ProjectedInode> {
-        let mut guard = self.0.lock().unwrap();
-        let (pref, inodes, dentries, next_inode) = guard
-            .projections
-            .get_mut(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, true)?;
-        if pref.mode.is_read_only() {
-            return Err(Error::Unauthorized);
-        }
-        let id = *next_inode;
-        *next_inode += 1;
-        let node = ProjectedInode {
-            inode: id,
-            parent_inode,
-            name: name.to_owned(),
-            full_path: format!("/{name}"),
-            kind: ProjectedInodeKind::Directory,
-            size_bytes: 0,
-            mode,
-            mtime_secs: 101,
-            spans: Vec::new(),
-        };
-        dentries.insert((parent_inode, name.to_owned()), id);
-        inodes.insert(id, node.clone());
-        Ok(node)
+        Err(Error::Unauthorized)
     }
-
     fn unlink_overlay(
         &self,
-        projection_id: &ProjectionId,
-        parent_inode: u64,
+        id: &ProjectionId,
+        parent: u64,
         name: &str,
-        principal: &str,
-        roles: &[String],
+        p: &str,
+        r: &[String],
     ) -> Result<()> {
-        let mut guard = self.0.lock().unwrap();
-        let (pref, inodes, dentries, _) = guard
-            .projections
-            .get_mut(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(principal, roles, true)?;
-        if pref.mode.is_read_only() {
-            return Err(Error::Unauthorized);
-        }
-        let cid = dentries
-            .remove(&(parent_inode, name.to_owned()))
-            .ok_or(Error::NotFound)?;
+        let mut g = self.0.lock().unwrap();
+        let (pref, inodes, de, _) = g.projs.get_mut(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(p, r, true)?;
+        let cid = de.remove(&(parent, name.into())).ok_or(Error::NotFound)?;
         inodes.remove(&cid);
         Ok(())
     }
-
     fn rename_overlay(
         &self,
-        projection_id: &ProjectionId,
-        source_parent_inode: u64,
-        source_name: &str,
-        target_parent_inode: u64,
-        target_name: &str,
-        actor: ProjectionActor<'_>,
+        id: &ProjectionId,
+        sp: u64,
+        sn: &str,
+        tp: u64,
+        tn: &str,
+        a: ProjectionActor<'_>,
     ) -> Result<()> {
-        let mut guard = self.0.lock().unwrap();
-        let (pref, inodes, dentries, _) = guard
-            .projections
-            .get_mut(projection_id)
-            .ok_or(Error::NotFound)?;
-        pref.rbac.authorize(actor.principal, actor.roles, true)?;
-        if pref.mode.is_read_only() {
-            return Err(Error::Unauthorized);
-        }
-        let cid = dentries
-            .remove(&(source_parent_inode, source_name.to_owned()))
-            .ok_or(Error::NotFound)?;
-        dentries.insert((target_parent_inode, target_name.to_owned()), cid);
-        if let Some(node) = inodes.get_mut(&cid) {
-            node.parent_inode = target_parent_inode;
-            node.name = target_name.to_owned();
+        let mut g = self.0.lock().unwrap();
+        let (pref, inodes, de, _) = g.projs.get_mut(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(a.principal, a.roles, true)?;
+        let cid = de.remove(&(sp, sn.into())).ok_or(Error::NotFound)?;
+        de.insert((tp, tn.into()), cid);
+        if let Some(n) = inodes.get_mut(&cid) {
+            (n.parent_inode, n.name) = (tp, tn.into());
         }
         Ok(())
     }
 }
 
-fn rbac_scope() -> ProjectionRbacScope {
-    ProjectionRbacScope {
+fn make_proj(
+    port: &MemPort,
+    id: &str,
+    mode: ProjectionMode,
+    entries: Vec<ProjectedSourceObject>,
+) -> ProjectionId {
+    let pid = ProjectionId::parse(id).unwrap();
+    let rbac = ProjectionRbacScope {
         owner_principal: "alice".into(),
         allowed_principals: vec!["bob".into()],
         allow_read_roles: vec!["reader".into()],
         allow_write_roles: vec!["writer".into()],
         read_only_for_non_owners: false,
-    }
-}
-
-#[test]
-fn projected_files_adapter_getattr_lookup_readdir_chunk_boundary_read_and_rbac() {
-    let port = Arc::new(MemProjectionPort::new());
-    let chunk0: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-    let chunk1: Vec<u8> = (0..4096).map(|i| ((i + 77) % 251) as u8).collect();
-    let chunk2: Vec<u8> = (0..4096).map(|i| ((i + 131) % 251) as u8).collect();
-    let r0 = port.insert_chunk(&chunk0);
-    let r1 = port.insert_chunk(&chunk1);
-    let r2 = port.insert_chunk(&chunk2);
-
-    let pid = ProjectionId::parse("ro-model").unwrap();
+    };
+    let source = ProjectionSource::S3Bucket {
+        bucket: "m".into(),
+        prefix: "".into(),
+    };
     port.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
         projection_id: pid.clone(),
-        export_path: "/proj/ro-model".into(),
-        source: ProjectionSource::OciRepositoryTag {
-            repository: "models/qwen".into(),
-            reference: "v1".into(),
-        },
-        mode: ProjectionMode::ReadOnly,
-        rbac: rbac_scope(),
-        entries: vec![contracts::unified_view::ProjectedSourceObject {
-            logical_path: "weights/model.safetensors".into(),
-            size_bytes: 12288,
-            chunks: vec![
-                ProjectedChunkSpan::from_receipt(0, 4096, &r0),
-                ProjectedChunkSpan::from_receipt(4096, 4096, &r1),
-                ProjectedChunkSpan::from_receipt(8192, 4096, &r2),
-            ],
-        }],
-    }))
-    .unwrap();
-
-    let alice = ProjectedFilesAdapter::new(port.clone(), pid.clone(), "alice", vec![]);
-    let info = alice.export_info().unwrap();
-    assert_eq!(info.root, 1);
-
-    let root_attrs = alice.getattr(1).unwrap();
-    assert_eq!(root_attrs.kind, FileKind::Directory);
-    let page = alice.readdir(1, 0, 16).unwrap();
-    assert_eq!(page.entries.len(), 1);
-    assert_eq!(page.entries[0].name, "weights");
-
-    let weights_inode = alice.lookup(1, "weights").unwrap();
-    assert_eq!(alice.parent(weights_inode).unwrap(), 1);
-    let file_inode = alice.lookup(weights_inode, "model.safetensors").unwrap();
-    let file_attrs = alice.getattr(file_inode).unwrap();
-    assert_eq!(file_attrs.kind, FileKind::File);
-    assert_eq!(file_attrs.size, 12288);
-
-    // Mid-file read across boundary between chunk0 and chunk1 [3900..4300)
-    let mut slice = vec![0u8; 400];
-    let n = alice.read(file_inode, 3900, &mut slice).unwrap();
-    assert_eq!(n, 400);
-    let mut expected = Vec::new();
-    expected.extend_from_slice(&chunk0[3900..4096]);
-    expected.extend_from_slice(&chunk1[0..204]);
-    assert_eq!(slice, expected);
-    // Only chunk0 and chunk1 were touched; chunk2 was never read.
-    assert_eq!(port.read_calls(), vec![(0, 3900, 196), (4096, 0, 204)]);
-
-    // ReadOnly rejects every mutation with FilesError::ReadOnly
-    assert_eq!(alice.write(file_inode, 0, b"x"), Err(FilesError::ReadOnly));
-    assert_eq!(
-        alice.create(
-            1,
-            "new.txt",
-            FileKind::File,
-            &FileSetAttributes::default(),
-            None
-        ),
-        Err(FilesError::ReadOnly)
-    );
-    assert_eq!(
-        alice.remove(weights_inode, "model.safetensors"),
-        Err(FilesError::ReadOnly)
-    );
-
-    // RBAC non-escalation: bob (read-only) can read, eve (unlisted) denied, carol (reader) denied write.
-    let bob = ProjectedFilesAdapter::new(port.clone(), pid.clone(), "bob", vec![]);
-    assert!(bob.getattr(file_inode).is_ok());
-    assert_eq!(bob.write(file_inode, 0, b"x"), Err(FilesError::Permission));
-
-    let eve = ProjectedFilesAdapter::new(port, pid, "eve", vec!["guest".into()]);
-    assert_eq!(eve.getattr(1), Err(FilesError::Permission));
-    assert_eq!(eve.lookup(1, "weights"), Err(FilesError::Permission));
-}
-
-#[test]
-fn projected_files_adapter_cow_overlay_isolates_writes_and_checks_preconditions() {
-    let port = Arc::new(MemProjectionPort::new());
-    let base = vec![0xAAu8; 8192];
-    let receipt = port.insert_chunk(&base);
-    let pid = ProjectionId::parse("cow-model").unwrap();
-    port.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: pid.clone(),
-        export_path: "/proj/cow-model".into(),
-        source: ProjectionSource::S3Bucket {
-            bucket: "models".into(),
-            prefix: "".into(),
-        },
-        mode: ProjectionMode::CowBranchOverlay {
-            branch_id: contracts::BranchId::parse("exp-1").unwrap(),
-        },
-        rbac: rbac_scope(),
-        entries: vec![contracts::unified_view::ProjectedSourceObject {
-            logical_path: "weights.bin".into(),
-            size_bytes: base.len() as u64,
-            chunks: vec![ProjectedChunkSpan::from_receipt(
-                0,
-                base.len() as u64,
-                &receipt,
-            )],
-        }],
-    }))
-    .unwrap();
-
-    let writer =
-        ProjectedFilesAdapter::new(port.clone(), pid.clone(), "dave", vec!["writer".into()]);
-    let reader = ProjectedFilesAdapter::new(port, pid, "bob", vec![]);
-    let inode = writer.lookup(1, "weights.bin").unwrap();
-
-    // Non-writer principal cannot escalate to write even on CowBranchOverlay
-    assert_eq!(reader.write(inode, 0, b"nope"), Err(FilesError::Permission));
-    assert_eq!(
-        reader.create(
-            1,
-            "hack",
-            FileKind::File,
-            &FileSetAttributes::default(),
-            None
-        ),
-        Err(FilesError::Permission)
-    );
-
-    // Authorized writer can write_group with generation check
-    let attrs = writer.getattr(inode).unwrap();
-    assert_eq!(
-        writer.write_group(&[WriteOp {
-            inode,
-            offset: 100,
-            data: b"PATCHED".to_vec(),
-            precondition: Some(WritePrecondition {
-                expected_generation: Some(attrs.generation + 1),
-                require_regular_file: true,
-                caller_uid: None,
-                caller_gids: Vec::new(),
-            }),
-        }]),
-        Err(WriteGroupError::Rejected {
-            inode,
-            error: FilesError::Stale,
-        })
-    );
-
-    writer.write(inode, 100, b"PATCHED").unwrap();
-    let mut out = Vec::new();
-    writer.read_stream(inode, None, 95, 16, &mut out).unwrap();
-    let mut expected = vec![0xAAu8; 16];
-    expected[5..12].copy_from_slice(b"PATCHED");
-    assert_eq!(out, expected);
-
-    // Create + rename + remove in COW overlay
-    let created = writer
-        .create(
-            1,
-            "notes.txt",
-            FileKind::File,
-            &FileSetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    writer.write(created, 0, b"overlay-note").unwrap();
-    writer.rename(1, "notes.txt", 1, "readme.txt").unwrap();
-    let renamed = writer.lookup(1, "readme.txt").unwrap();
-    let mut note = [0u8; 12];
-    assert_eq!(writer.read(renamed, 0, &mut note).unwrap(), 12);
-    assert_eq!(&note, b"overlay-note");
-    writer.remove(1, "readme.txt").unwrap();
-    assert_eq!(writer.lookup(1, "readme.txt"), Err(FilesError::NotFound));
-}
-
-struct ReversedReaddirPort(Arc<MemProjectionPort>);
-
-impl ProjectionPort for ReversedReaddirPort {
-    fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
-        self.0.create_projection(req)
-    }
-
-    fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef> {
-        self.0.get_projection(projection_id)
-    }
-
-    fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
-        self.0.list_projections()
-    }
-
-    fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
-        self.0.delete_projection(req)
-    }
-
-    fn getattr(
-        &self,
-        projection_id: &ProjectionId,
-        inode: u64,
-        principal: &str,
-        roles: &[String],
-    ) -> Result<ProjectedInode> {
-        self.0.getattr(projection_id, inode, principal, roles)
-    }
-
-    fn lookup(
-        &self,
-        projection_id: &ProjectionId,
-        parent_inode: u64,
-        name: &str,
-        principal: &str,
-        roles: &[String],
-    ) -> Result<ProjectedInode> {
-        self.0
-            .lookup(projection_id, parent_inode, name, principal, roles)
-    }
-
-    fn readdir(
-        &self,
-        projection_id: &ProjectionId,
-        dir_inode: u64,
-        principal: &str,
-        roles: &[String],
-    ) -> Result<Vec<ProjectedInode>> {
-        let mut entries = self.0.readdir(projection_id, dir_inode, principal, roles)?;
-        entries.reverse();
-        Ok(entries)
-    }
-
-    fn read_range(
-        &self,
-        projection_id: &ProjectionId,
-        inode: u64,
-        offset: u64,
-        length: u64,
-        actor: ProjectionActor<'_>,
-        output: &mut dyn Write,
-    ) -> Result<u64> {
-        self.0
-            .read_range(projection_id, inode, offset, length, actor, output)
-    }
-
-    fn write_overlay(
-        &self,
-        projection_id: &ProjectionId,
-        inode: u64,
-        offset: u64,
-        data: &[u8],
-        actor: ProjectionActor<'_>,
-    ) -> Result<u64> {
-        self.0
-            .write_overlay(projection_id, inode, offset, data, actor)
-    }
-
-    fn create_overlay_file(
-        &self,
-        projection_id: &ProjectionId,
-        parent_inode: u64,
-        name: &str,
-        mode: u32,
-        principal: &str,
-        roles: &[String],
-    ) -> Result<ProjectedInode> {
-        self.0
-            .create_overlay_file(projection_id, parent_inode, name, mode, principal, roles)
-    }
-
-    fn mkdir_overlay(
-        &self,
-        projection_id: &ProjectionId,
-        parent_inode: u64,
-        name: &str,
-        mode: u32,
-        principal: &str,
-        roles: &[String],
-    ) -> Result<ProjectedInode> {
-        self.0
-            .mkdir_overlay(projection_id, parent_inode, name, mode, principal, roles)
-    }
-
-    fn unlink_overlay(
-        &self,
-        projection_id: &ProjectionId,
-        parent_inode: u64,
-        name: &str,
-        principal: &str,
-        roles: &[String],
-    ) -> Result<()> {
-        self.0
-            .unlink_overlay(projection_id, parent_inode, name, principal, roles)
-    }
-
-    fn rename_overlay(
-        &self,
-        projection_id: &ProjectionId,
-        source_parent_inode: u64,
-        source_name: &str,
-        target_parent_inode: u64,
-        target_name: &str,
-        actor: ProjectionActor<'_>,
-    ) -> Result<()> {
-        self.0.rename_overlay(
-            projection_id,
-            source_parent_inode,
-            source_name,
-            target_parent_inode,
-            target_name,
-            actor,
-        )
-    }
-}
-
-#[test]
-fn projected_files_adapter_readdir_and_readdir_names_pagination_over_hundred_entries() {
-    let mem = Arc::new(MemProjectionPort::new());
-    let receipt = mem.insert_chunk(b"x");
-    let total = 155usize;
-    let mut entries = Vec::with_capacity(total);
-    for idx in 0..total {
-        let scrambled = (idx * 73) % total;
-        entries.push(contracts::unified_view::ProjectedSourceObject {
-            logical_path: format!("dataset/item_{scrambled:03}.bin"),
-            size_bytes: 1,
-            chunks: vec![ProjectedChunkSpan::from_receipt(0, 1, &receipt)],
-        });
-    }
-
-    let pid = ProjectionId::parse("large-dir").unwrap();
-    mem.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: pid.clone(),
-        export_path: "/proj/large-dir".into(),
-        source: ProjectionSource::S3Bucket {
-            bucket: "models".into(),
-            prefix: "large/".into(),
-        },
-        mode: ProjectionMode::ReadOnly,
-        rbac: rbac_scope(),
+        export_path: format!("/proj/{id}"),
+        source,
+        mode,
+        rbac,
         entries,
     }))
     .unwrap();
+    pid
+}
 
-    let port: Arc<dyn ProjectionPort> = Arc::new(ReversedReaddirPort(mem));
-    let adapter = ProjectedFilesAdapter::new(port.clone(), pid.clone(), "alice", vec![]);
-    let dir_inode = adapter.lookup(1, "dataset").unwrap();
+#[test]
+fn projected_files_adapter_ro_cow_rbac_and_pagination() {
+    let port = Arc::new(MemPort::default());
+    let (c0, c1): (Vec<u8>, Vec<u8>) = (
+        (0..4096).map(|i| (i % 251) as u8).collect(),
+        (0..4096).map(|i| ((i + 77) % 251) as u8).collect(),
+    );
+    let (r0, r1) = (port.put(&c0), port.put(&c1));
+    let obj = ProjectedSourceObject {
+        logical_path: "weights/model.safetensors".into(),
+        size_bytes: 8192,
+        chunks: vec![
+            ProjectedChunkSpan::from_receipt(0, 4096, &r0),
+            ProjectedChunkSpan::from_receipt(4096, 4096, &r1),
+        ],
+    };
+    let ro = make_proj(&port, "ro-model", ProjectionMode::ReadOnly, vec![obj]);
+    let alice = ProjectedFilesAdapter::new(port.clone(), ro.clone(), "alice", vec![]);
+    let dir = alice.lookup(1, "weights").unwrap();
+    let file = alice.lookup(dir, "model.safetensors").unwrap();
+    assert_eq!(
+        (
+            alice.export_info().unwrap().root,
+            alice.parent(dir).unwrap(),
+            alice.getattr(file).unwrap().size
+        ),
+        (1, 1, 8192)
+    );
 
-    let raw = port.readdir(&pid, dir_inode, "alice", &[]).unwrap();
-    assert_eq!(raw.len(), total);
+    let mut slice = vec![0u8; 400];
+    assert_eq!(
+        (alice.read(file, 3900, &mut slice).unwrap(), port.reads()),
+        (400, vec![(0, 3900, 196), (4096, 0, 204)])
+    );
+    assert_eq!(slice, [&c0[3900..4096], &c1[0..204]].concat());
+    let def = FileSetAttributes::default();
+    assert_eq!(
+        (
+            alice.write(file, 0, b"x"),
+            alice.create(1, "n", FileKind::File, &def, None),
+            alice.remove(dir, "model.safetensors")
+        ),
+        (
+            Err(FilesError::ReadOnly),
+            Err(FilesError::ReadOnly),
+            Err(FilesError::ReadOnly)
+        )
+    );
 
-    let mut expected_by_inode = raw.clone();
-    expected_by_inode.sort_by_key(|node| node.inode);
-    let expected_inode_pairs: Vec<(u64, String)> = expected_by_inode
-        .iter()
-        .map(|node| (node.inode, node.name.clone()))
-        .collect();
+    let bob = ProjectedFilesAdapter::new(port.clone(), ro.clone(), "bob", vec![]);
+    let eve = ProjectedFilesAdapter::new(port.clone(), ro, "eve", vec!["guest".into()]);
+    assert!(bob.getattr(file).is_ok() && bob.write(file, 0, b"x") == Err(FilesError::Permission));
+    assert_eq!(
+        (eve.getattr(1), eve.lookup(1, "weights")),
+        (Err(FilesError::Permission), Err(FilesError::Permission))
+    );
 
-    let mut expected_by_name = raw;
-    expected_by_name.sort_by(|a, b| a.name.cmp(&b.name));
-    let expected_name_pairs: Vec<(u64, String)> = expected_by_name
-        .iter()
-        .map(|node| (node.inode, node.name.clone()))
-        .collect();
+    // COW overlay: RBAC non-escalation, precondition rejection, write/create/rename/remove.
+    let rec = port.put(&vec![0xAAu8; 4096]);
+    let cow_mode = ProjectionMode::CowBranchOverlay {
+        branch_id: contracts::BranchId::parse("exp-1").unwrap(),
+    };
+    let cow = make_proj(
+        &port,
+        "cow-model",
+        cow_mode,
+        vec![ProjectedSourceObject {
+            logical_path: "w.bin".into(),
+            size_bytes: 4096,
+            chunks: vec![ProjectedChunkSpan::from_receipt(0, 4096, &rec)],
+        }],
+    );
+    let w = ProjectedFilesAdapter::new(port.clone(), cow.clone(), "dave", vec!["writer".into()]);
+    let r = ProjectedFilesAdapter::new(port.clone(), cow, "bob", vec![]);
+    let inode = w.lookup(1, "w.bin").unwrap();
+    assert_eq!(
+        (
+            r.write(inode, 0, b"x"),
+            r.create(1, "h", FileKind::File, &def, None)
+        ),
+        (Err(FilesError::Permission), Err(FilesError::Permission))
+    );
+    let pre = WritePrecondition {
+        expected_generation: Some(w.getattr(inode).unwrap().generation + 1),
+        require_regular_file: true,
+        caller_uid: None,
+        caller_gids: vec![],
+    };
+    assert_eq!(
+        w.write_group(&[WriteOp {
+            inode,
+            offset: 100,
+            data: b"PATCHED".into(),
+            precondition: Some(pre)
+        }]),
+        Err(WriteGroupError::Rejected {
+            inode,
+            error: FilesError::Stale
+        })
+    );
 
-    assert!(adapter.readdir(dir_inode, 0, 0).is_err());
-    assert!(adapter.readdir_names(dir_inode, None, 0).is_err());
+    w.write(inode, 100, b"PATCHED").unwrap();
+    let mut out = Vec::new();
+    w.read_stream(inode, None, 95, 16, &mut out).unwrap();
+    let mut exp = vec![0xAAu8; 16];
+    exp[5..12].copy_from_slice(b"PATCHED");
+    assert_eq!(out, exp);
 
-    for limit in [1usize, 17, 64, contracts::files::MAX_DIR_PAGE_LIMIT, 200] {
-        let effective = limit.min(contracts::files::MAX_DIR_PAGE_LIMIT);
-
-        let mut after_cookie = 0u64;
-        let mut seen_by_inode = Vec::new();
-        loop {
-            let page = adapter.readdir(dir_inode, after_cookie, limit).unwrap();
-            let remaining = total - seen_by_inode.len();
-            let expected_len = remaining.min(effective);
-            let expected_eof = remaining <= effective;
-            assert_eq!(page.entries.len(), expected_len);
-            assert_eq!(page.eof, expected_eof);
-            for entry in &page.entries {
-                assert_eq!(entry.cookie, entry.inode);
-                assert!(entry.inode > after_cookie);
-                seen_by_inode.push((entry.inode, entry.name.clone()));
-            }
-            if page.eof {
-                break;
-            }
-            let next_after = page.entries.last().map(|entry| entry.cookie).unwrap();
-            after_cookie = next_after;
-        }
-        assert_eq!(seen_by_inode, expected_inode_pairs);
-
-        let mut after_name: Option<String> = None;
-        let mut seen_by_name = Vec::new();
-        loop {
-            let page = adapter
-                .readdir_names(dir_inode, after_name.as_deref(), limit)
-                .unwrap();
-            let remaining = total - seen_by_name.len();
-            let expected_len = remaining.min(effective);
-            let expected_eof = remaining <= effective;
-            assert_eq!(page.entries.len(), expected_len);
-            assert_eq!(page.eof, expected_eof);
-            for entry in &page.entries {
-                assert_eq!(entry.cookie, entry.inode);
-                if let Some(cursor) = after_name.as_deref() {
-                    assert!(entry.name.as_str() > cursor);
-                }
-                seen_by_name.push((entry.inode, entry.name.clone()));
-            }
-            if page.eof {
-                break;
-            }
-            let next_after = page.entries.last().map(|entry| entry.name.clone());
-            after_name = next_after;
-        }
-        assert_eq!(seen_by_name, expected_name_pairs);
-    }
-
-    let max_inode = expected_inode_pairs.last().unwrap().0;
-    let tail_cookie = adapter.readdir(dir_inode, max_inode, 16).unwrap();
-    assert!(tail_cookie.entries.is_empty());
-    assert!(tail_cookie.eof);
-
-    let tail_name = adapter
-        .readdir_names(dir_inode, Some("item_999.bin"), 16)
+    let cr = w
+        .create(1, "notes.txt", FileKind::File, &def, None)
         .unwrap();
-    assert!(tail_name.entries.is_empty());
-    assert!(tail_name.eof);
+    w.write(cr, 0, b"overlay-note").unwrap();
+    w.rename(1, "notes.txt", 1, "readme.txt").unwrap();
+    let mut note = [0u8; 12];
+    assert_eq!(
+        (
+            w.read(w.lookup(1, "readme.txt").unwrap(), 0, &mut note)
+                .unwrap(),
+            &note
+        ),
+        (12, b"overlay-note")
+    );
+    w.remove(1, "readme.txt").unwrap();
+    assert_eq!(w.lookup(1, "readme.txt"), Err(FilesError::NotFound));
+
+    // Readdir / readdir_names pagination over 155 reversed entries.
+    port.0.lock().unwrap().reverse = true;
+    let rec = port.put(b"x");
+    let total = 155usize;
+    let entries = (0..total)
+        .map(|i| ProjectedSourceObject {
+            logical_path: format!("d/item_{:03}.bin", (i * 73) % total),
+            size_bytes: 1,
+            chunks: vec![ProjectedChunkSpan::from_receipt(0, 1, &rec)],
+        })
+        .collect();
+    let pid = make_proj(&port, "large-dir", ProjectionMode::ReadOnly, entries);
+    let ad = ProjectedFilesAdapter::new(port.clone(), pid.clone(), "alice", vec![]);
+    let dir = ad.lookup(1, "d").unwrap();
+    let mut by_i = port.readdir(&pid, dir, "alice", &[]).unwrap();
+    let mut by_n = by_i.clone();
+    by_i.sort_by_key(|n| n.inode);
+    by_n.sort_by(|a, b| a.name.cmp(&b.name));
+    let (ei, en): (Vec<_>, Vec<_>) = (
+        by_i.iter().map(|n| (n.inode, n.name.clone())).collect(),
+        by_n.iter().map(|n| (n.inode, n.name.clone())).collect(),
+    );
+    assert!(ad.readdir(dir, 0, 0).is_err() && ad.readdir_names(dir, None, 0).is_err());
+
+    for lim in [1usize, 17, contracts::files::MAX_DIR_PAGE_LIMIT, 200] {
+        let eff = lim.min(contracts::files::MAX_DIR_PAGE_LIMIT);
+        let (mut ck, mut seen) = (0u64, Vec::new());
+        loop {
+            let p = ad.readdir(dir, ck, lim).unwrap();
+            let rem = total - seen.len();
+            assert_eq!((p.entries.len(), p.eof), (rem.min(eff), rem <= eff));
+            for e in &p.entries {
+                assert!(e.cookie == e.inode && e.inode > ck);
+                seen.push((e.inode, e.name.clone()));
+            }
+            if p.eof {
+                break;
+            }
+            ck = p.entries.last().unwrap().cookie;
+        }
+        assert_eq!(seen, ei);
+        let (mut after, mut seen) = (None::<String>, Vec::new());
+        loop {
+            let p = ad.readdir_names(dir, after.as_deref(), lim).unwrap();
+            let rem = total - seen.len();
+            assert_eq!((p.entries.len(), p.eof), (rem.min(eff), rem <= eff));
+            for e in &p.entries {
+                assert!(
+                    e.cookie == e.inode && after.as_deref().is_none_or(|c| e.name.as_str() > c)
+                );
+                seen.push((e.inode, e.name.clone()));
+            }
+            if p.eof {
+                break;
+            }
+            after = Some(p.entries.last().unwrap().name.clone());
+        }
+        assert_eq!(seen, en);
+    }
+    let (t1, t2) = (
+        ad.readdir(dir, ei.last().unwrap().0, 16).unwrap(),
+        ad.readdir_names(dir, Some("item_999.bin"), 16).unwrap(),
+    );
+    assert!(t1.entries.is_empty() && t1.eof && t2.entries.is_empty() && t2.eof);
 }

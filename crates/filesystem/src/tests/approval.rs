@@ -27,16 +27,15 @@ use std::{
 const DATASET: DatasetId = DatasetId(7);
 
 struct VecPayload(Vec<u8>);
-
 impl ApprovedPayload for VecPayload {
     fn copy_range(
         &self,
         _: &kv::Snapshot,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
+        o: u64,
+        l: u64,
+        out: &mut dyn Write,
     ) -> ::model::Result<()> {
-        output.write_all(&self.0[offset as usize..(offset + length) as usize])?;
+        out.write_all(&self.0[o as usize..(o + l) as usize])?;
         Ok(())
     }
 }
@@ -44,190 +43,149 @@ impl ApprovedPayload for VecPayload {
 struct MockBlob {
     inner: TestBlob,
     next_op: AtomicU64,
-    atomic_encodes: AtomicUsize,
+    encodes: AtomicUsize,
 }
-
 impl MockBlob {
     fn new(path: &std::path::Path) -> Arc<Self> {
         Arc::new(Self {
             inner: TestBlob::create(path),
-            next_op: AtomicU64::new(10_000),
-            atomic_encodes: AtomicUsize::new(0),
+            next_op: 10_000.into(),
+            encodes: 0.into(),
         })
     }
-
-    fn prepare_committed(&self, dataset: DatasetId, bytes: &[u8]) -> Result<PreparedReceipt> {
-        let operation = OperationId(self.next_op.fetch_add(1, Ordering::Relaxed) as u128);
-        let receipt = self
-            .inner
-            .prepare(dataset, operation, &mut Cursor::new(bytes))?;
-        let committed = CommittedObject {
-            dataset_id: dataset,
-            key: format!("filesystem/{}", operation.0),
+    fn commit_bytes(&self, dataset_id: DatasetId, b: &[u8]) -> Result<PreparedReceipt> {
+        let op = OperationId(self.next_op.fetch_add(1, Ordering::Relaxed) as u128);
+        let receipt = self.inner.prepare(dataset_id, op, &mut Cursor::new(b))?;
+        let obj = CommittedObject {
+            dataset_id,
+            key: format!("fs/{}", op.0),
             generation: 1,
             receipt: receipt.clone(),
         };
         self.inner
-            .apply_decision(&OperationDecision::Committed(committed))?;
+            .apply_decision(&OperationDecision::Committed(obj))?;
         Ok(receipt)
     }
 }
-
 impl BlobPort for MockBlob {
     fn verified_frames(&self) -> Option<&dyn VerifiedBlobSource> {
         Some(self)
     }
-
     fn prepare(
         &self,
-        dataset: DatasetId,
-        operation: OperationId,
-        input: &mut dyn Read,
+        d: DatasetId,
+        o: OperationId,
+        i: &mut dyn Read,
     ) -> ::model::Result<PreparedReceipt> {
-        self.inner.prepare(dataset, operation, input)
+        self.inner.prepare(d, o, i)
     }
-
     fn read_range(
         &self,
-        receipt: &PreparedReceipt,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
+        r: &PreparedReceipt,
+        o: u64,
+        l: u64,
+        out: &mut dyn Write,
     ) -> ::model::Result<()> {
-        self.inner.read_range(receipt, offset, length, output)
+        self.inner.read_range(r, o, l, out)
     }
-
-    fn apply_decision(&self, decision: &OperationDecision) -> ::model::Result<()> {
-        self.inner.apply_decision(decision)
+    fn apply_decision(&self, d: &OperationDecision) -> ::model::Result<()> {
+        self.inner.apply_decision(d)
     }
 }
-
 impl VerifiedBlobSource for MockBlob {
     fn read_range_frames(
         &self,
-        receipt: &PreparedReceipt,
-        offset: u64,
-        length: u64,
-        sink: &mut dyn FrameSink,
+        r: &PreparedReceipt,
+        o: u64,
+        l: u64,
+        s: &mut dyn FrameSink,
     ) -> ::model::Result<()> {
-        let mut writer = CopyWriter(sink);
-        self.inner.read_range(receipt, offset, length, &mut writer)
+        self.inner.read_range(r, o, l, &mut CopyWriter(s))
     }
 }
-
 struct MockPlan(Vec<PreparedReceipt>);
-
 impl AtomicBlockPlan for MockPlan {
     fn publish(&self, _: &kv::WriteTransaction<'_>) -> Result<Vec<PreparedReceipt>> {
         Ok(self.0.clone())
     }
 }
-
 impl AtomicBlockWriter for MockBlob {
     fn prepare_encode(
         &self,
-        dataset: DatasetId,
-        blocks: &[&[u8]],
+        d: DatasetId,
+        b: &[&[u8]],
     ) -> Result<Option<Box<dyn AtomicBlockPlan>>> {
-        self.encode(dataset, blocks).map(Some)
+        self.encode(d, b).map(Some)
     }
-
-    fn encode(&self, dataset: DatasetId, blocks: &[&[u8]]) -> Result<Box<dyn AtomicBlockPlan>> {
-        self.atomic_encodes.fetch_add(1, Ordering::Relaxed);
-        let receipts = blocks
-            .iter()
-            .map(|block| self.prepare_committed(dataset, block))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Box::new(MockPlan(receipts)))
+    fn encode(&self, d: DatasetId, blocks: &[&[u8]]) -> Result<Box<dyn AtomicBlockPlan>> {
+        self.encodes.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(MockPlan(
+            blocks
+                .iter()
+                .map(|b| self.commit_bytes(d, b))
+                .collect::<Result<_>>()?,
+        )))
     }
-
     fn prepare_stream(
         &self,
-        dataset: DatasetId,
-        operation: OperationId,
-        input: &mut dyn Read,
+        d: DatasetId,
+        o: OperationId,
+        i: &mut dyn Read,
     ) -> Result<PreparedReceipt> {
-        self.inner
-            .prepare(dataset, operation, input)
-            .map_err(Error::Storage)
+        self.inner.prepare(d, o, i).map_err(Error::Storage)
     }
 }
 
 struct MockWholeBody {
     blob: Arc<MockBlob>,
-    _snapshot: kv::Snapshot,
+    _snap: kv::Snapshot,
     receipt: PreparedReceipt,
 }
-
 impl ReadBody for MockWholeBody {
-    fn copy(
-        self: Box<Self>,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> ::model::Result<()> {
-        self.blob.read_range(&self.receipt, offset, length, output)
+    fn copy(self: Box<Self>, o: u64, l: u64, out: &mut dyn Write) -> ::model::Result<()> {
+        self.blob.read_range(&self.receipt, o, l, out)
     }
-
     fn supports_frames(&self) -> bool {
         true
     }
-
-    fn frames(
-        self: Box<Self>,
-        offset: u64,
-        length: u64,
-        sink: &mut dyn FrameSink,
-    ) -> ::model::Result<()> {
-        self.blob
-            .read_range_frames(&self.receipt, offset, length, sink)
+    fn frames(self: Box<Self>, o: u64, l: u64, s: &mut dyn FrameSink) -> ::model::Result<()> {
+        self.blob.read_range_frames(&self.receipt, o, l, s)
     }
 }
 
 #[derive(Default)]
 struct VecSink(Vec<u8>);
-
 impl FrameSink for VecSink {
     fn frame_bytes(&self) -> usize {
         BLOCK_BYTES
     }
-
     fn reserve_credit(&mut self) -> ::model::Result<FrameCredit> {
         Ok(Box::new(()))
     }
-
-    fn push(&mut self, _: FrameCredit, bytes: Bytes) -> ::model::Result<()> {
-        self.0.extend_from_slice(&bytes);
+    fn push(&mut self, _: FrameCredit, b: Bytes) -> ::model::Result<()> {
+        self.0.extend_from_slice(&b);
         Ok(())
     }
 }
 
 type TestFiles = FileSystem<MetadataStore, MockBlob>;
-
-struct PendingEntry {
-    inode: u64,
-    edit: ApprovedWrite,
-    payload: Vec<u8>,
-    batch: ApprovedBatch,
-}
-
+struct Pending(u64, ApprovedWrite, Vec<u8>, ApprovedBatch);
 struct MockApproval {
     store: Arc<volume::Store>,
     blob: Arc<MockBlob>,
     files: OnceLock<Weak<TestFiles>>,
     healthy: AtomicBool,
-    in_barrier: AtomicBool,
-    pending: Mutex<Vec<PendingEntry>>,
+    in_bar: AtomicBool,
+    pending: Mutex<Vec<Pending>>,
     barriers: Mutex<Vec<CowBarrierScope>>,
     commits: Mutex<Vec<(u64, u64, u32)>>,
-    approved_writes: AtomicUsize,
-    fallback_writes: AtomicUsize,
-    require_healthy_calls: AtomicUsize,
-    next_time: AtomicI64,
+    approved: AtomicUsize,
+    fallbacks: AtomicUsize,
+    health_calls: AtomicUsize,
+    next_ts: AtomicI64,
 }
-
-struct BarrierReset<'a>(&'a AtomicBool);
-impl Drop for BarrierReset<'_> {
+struct BarReset<'a>(&'a AtomicBool);
+impl Drop for BarReset<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
@@ -239,78 +197,75 @@ impl MockApproval {
             store,
             blob,
             files: OnceLock::new(),
-            healthy: AtomicBool::new(true),
-            in_barrier: AtomicBool::new(false),
-            pending: Mutex::new(Vec::new()),
-            barriers: Mutex::new(Vec::new()),
-            commits: Mutex::new(Vec::new()),
-            approved_writes: AtomicUsize::new(0),
-            fallback_writes: AtomicUsize::new(0),
-            require_healthy_calls: AtomicUsize::new(0),
-            next_time: AtomicI64::new(1_000),
+            healthy: true.into(),
+            in_bar: false.into(),
+            pending: Mutex::default(),
+            barriers: Mutex::default(),
+            commits: Mutex::default(),
+            approved: 0.into(),
+            fallbacks: 0.into(),
+            health_calls: 0.into(),
+            next_ts: 1_000.into(),
         })
     }
-
-    fn attach_files(&self, files: &Arc<TestFiles>) {
-        self.files
-            .set(Arc::downgrade(files))
-            .expect("attach files once");
+    fn attach(&self, f: &Arc<TestFiles>) {
+        self.files.set(Arc::downgrade(f)).expect("once");
     }
-
     fn files(&self) -> Result<Arc<TestFiles>> {
         self.files
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| Error::Storage(::model::Error::OutcomeUnknown("dropped".into())))
     }
-
-    fn take_barriers(&self) -> Vec<CowBarrierScope> {
+    fn bars(&self) -> Vec<CowBarrierScope> {
         std::mem::take(&mut *self.barriers.lock().unwrap())
     }
-
     fn pending_len(&self) -> usize {
         self.pending.lock().unwrap().len()
     }
-
+    fn capture(&self, inode: Option<u64>) -> ::model::Result<(kv::Snapshot, Option<ApprovedView>)> {
+        let p = self.pending.lock().unwrap();
+        let snap = self.store.snapshot()?;
+        let bs: Vec<_> = p
+            .iter()
+            .filter(|e| inode.is_none_or(|i| e.0 == i))
+            .map(|e| e.3.clone())
+            .collect();
+        if bs.is_empty() {
+            return Ok((snap, None));
+        }
+        Ok((
+            snap,
+            ApprovedView::budgeted(bs, self.store.reserve_memory(p.len() * 64 + 64)?),
+        ))
+    }
     fn settle(&self, scope: CowBarrierScope) -> Result<()> {
-        let to_settle: Vec<PendingEntry> = {
-            let mut pending = self.pending.lock().unwrap();
-            let mut drained = Vec::new();
-            let mut kept = Vec::new();
-            for entry in pending.drain(..) {
-                let matches = match scope {
-                    CowBarrierScope::Inode(inode) => entry.inode == inode,
-                    CowBarrierScope::Dataset => true,
-                };
-                if matches {
-                    drained.push(entry);
+        let (mut todo, mut kept) = (Vec::new(), Vec::new());
+        {
+            let mut p = self.pending.lock().unwrap();
+            for e in p.drain(..) {
+                if matches!(scope, CowBarrierScope::Dataset) || scope == CowBarrierScope::Inode(e.0)
+                {
+                    todo.push(e);
                 } else {
-                    kept.push(entry);
+                    kept.push(e);
                 }
             }
-            *pending = kept;
-            drained
-        };
-        if to_settle.is_empty() {
+            *p = kept;
+        }
+        if todo.is_empty() {
             return Ok(());
         }
         let files = self.files()?;
-        for entry in to_settle {
-            let raw = self.store.begin_write()?;
-            let tx = files.adopt_journal_checkpoint(raw)?;
-            files.stage_approved_write(&tx, entry.edit, |fragment, source| {
-                let mut block = [0u8; BLOCK_BYTES];
-                match source {
-                    Some(WriteSource::Block(receipt)) => {
-                        self.blob
-                            .read_range(
-                                &receipt,
-                                0,
-                                BLOCK_BYTES as u64,
-                                &mut Cursor::new(&mut block[..]),
-                            )
-                            .map_err(Error::Storage)?;
-                    }
+        for Pending(_, edit, payload, _) in todo {
+            let tx = files.adopt_journal_checkpoint(self.store.begin_write()?)?;
+            files.stage_approved_write(&tx, edit, |frag, src| {
+                let mut blk = [0u8; BLOCK_BYTES];
+                match src {
+                    Some(WriteSource::Block(r)) => self
+                        .blob
+                        .read_range(&r, 0, BLOCK_BYTES as u64, &mut Cursor::new(&mut blk[..]))
+                        .map_err(Error::Storage)?,
                     Some(WriteSource::Base {
                         receipt,
                         offset,
@@ -321,111 +276,78 @@ impl MockApproval {
                                 &receipt,
                                 offset,
                                 visible as u64,
-                                &mut Cursor::new(&mut block[..visible]),
+                                &mut Cursor::new(&mut blk[..visible]),
                             )
                             .map_err(Error::Storage)?;
                     }
                     None => {}
                 }
-                let slice = &entry.payload[fragment.payload.clone()];
-                block[fragment.within..fragment.within + slice.len()].copy_from_slice(slice);
-                self.blob.prepare_committed(DATASET, &block)
+                let s = &payload[frag.payload.clone()];
+                blk[frag.within..frag.within + s.len()].copy_from_slice(s);
+                self.blob.commit_bytes(DATASET, &blk)
             })?;
             tx.into_staged_native()?.commit()?;
         }
         Ok(())
     }
 }
-
 impl FilesApproval for MockApproval {
     fn require_healthy(&self) -> ::model::Result<()> {
-        self.require_healthy_calls.fetch_add(1, Ordering::Relaxed);
-        if self.healthy.load(Ordering::Acquire) {
-            Ok(())
-        } else {
-            Err(::model::Error::OutcomeUnknown(
-                "mock approval fenced".into(),
-            ))
-        }
+        self.health_calls.fetch_add(1, Ordering::Relaxed);
+        self.healthy
+            .load(Ordering::Acquire)
+            .then_some(())
+            .ok_or_else(|| ::model::Error::OutcomeUnknown("fenced".into()))
     }
-
-    fn capture_inode(&self, inode: u64) -> ::model::Result<(kv::Snapshot, Option<ApprovedView>)> {
-        let pending = self.pending.lock().unwrap();
-        let snapshot = self.store.snapshot()?;
-        let batches: Vec<ApprovedBatch> = pending
-            .iter()
-            .filter(|entry| entry.inode == inode)
-            .map(|entry| entry.batch.clone())
-            .collect();
-        if batches.is_empty() {
-            return Ok((snapshot, None));
-        }
-        let memory = self.store.reserve_memory(batches.len() * 64 + 64)?;
-        Ok((snapshot, ApprovedView::budgeted(batches, memory)))
+    fn capture_inode(&self, i: u64) -> ::model::Result<(kv::Snapshot, Option<ApprovedView>)> {
+        self.capture(Some(i))
     }
-
     fn capture_dataset(&self) -> ::model::Result<(kv::Snapshot, Option<ApprovedView>)> {
-        let pending = self.pending.lock().unwrap();
-        let snapshot = self.store.snapshot()?;
-        let batches: Vec<ApprovedBatch> = pending.iter().map(|entry| entry.batch.clone()).collect();
-        if batches.is_empty() {
-            return Ok((snapshot, None));
-        }
-        let memory = self.store.reserve_memory(batches.len() * 64 + 64)?;
-        Ok((snapshot, ApprovedView::budgeted(batches, memory)))
+        self.capture(None)
     }
-
     fn pending_dataset_count(&self) -> ::model::Result<(kv::Snapshot, u64)> {
-        let pending = self.pending.lock().unwrap();
-        let snapshot = self.store.snapshot()?;
-        Ok((snapshot, pending.len() as u64))
+        let p = self.pending.lock().unwrap();
+        Ok((self.store.snapshot()?, p.len() as u64))
     }
-
     fn write_approved(
         &self,
-        inode: u64,
-        offset: u64,
+        i: u64,
+        o: u64,
         body: &[u8],
-        check: ApprovedWriteCheck,
+        chk: ApprovedWriteCheck,
     ) -> Result<ApprovedWriteOutcome> {
         self.require_healthy()?;
-        let files = self.files()?;
-        let (snapshot, pending) = self.capture_inode(inode)?;
-        let timestamp = Time {
-            seconds: self.next_time.fetch_add(1, Ordering::Relaxed),
+        let (files, (snap, pend)) = (self.files()?, self.capture_inode(i)?);
+        let ts = Time {
+            seconds: self.next_ts.fetch_add(1, Ordering::Relaxed),
             nanos: 0,
         };
         let Some(edit) = files.describe_approved_write_or_fallback(
-            snapshot,
-            pending,
-            inode,
-            offset..offset + body.len() as u64,
-            timestamp,
-            check,
+            snap,
+            pend,
+            i,
+            o..o + body.len() as u64,
+            ts,
+            chk,
         )?
         else {
-            self.fallback_writes.fetch_add(1, Ordering::Relaxed);
+            self.fallbacks.fetch_add(1, Ordering::Relaxed);
             return Ok(ApprovedWriteOutcome::FallbackCow);
         };
         let payload = body.to_vec();
-        let approved = ApprovedEdit::write(edit, Arc::new(VecPayload(payload.clone())))?;
-        let mut guard = self.pending.lock().unwrap();
-        guard.push(PendingEntry {
-            inode,
-            edit,
-            payload,
-            batch: Arc::new([approved]),
-        });
-        self.approved_writes.fetch_add(1, Ordering::Relaxed);
+        let ap = ApprovedEdit::write(edit, Arc::new(VecPayload(payload.clone())))?;
+        self.pending
+            .lock()
+            .unwrap()
+            .push(Pending(i, edit, payload, Arc::new([ap])));
+        self.approved.fetch_add(1, Ordering::Relaxed);
         Ok(ApprovedWriteOutcome::Written(body.len()))
     }
-
-    fn commit_approved(&self, inode: u64, offset: u64, count: u32) -> Result<()> {
+    fn commit_approved(&self, i: u64, o: u64, c: u32) -> Result<()> {
         self.require_healthy()?;
-        self.commits.lock().unwrap().push((inode, offset, count));
-        self.files()?.validate_commit(inode, offset, count)
+        self.commits.lock().unwrap().push((i, o, c));
+        self.files()?.validate_commit(i, o, c)
     }
-
     fn barrier_cow(
         &self,
         scope: CowBarrierScope,
@@ -433,10 +355,10 @@ impl FilesApproval for MockApproval {
     ) -> Result<()> {
         self.require_healthy()?;
         assert!(
-            !self.in_barrier.swap(true, Ordering::SeqCst),
-            "nested COW barrier detected for {scope:?}"
+            !self.in_bar.swap(true, Ordering::SeqCst),
+            "nested barrier {scope:?}"
         );
-        let _reset = BarrierReset(&self.in_barrier);
+        let _r = BarReset(&self.in_bar);
         self.barriers.lock().unwrap().push(scope);
         self.settle(scope)?;
         run()
@@ -451,803 +373,494 @@ fn fixture(
     Arc<MockApproval>,
     Arc<TestFiles>,
 ) {
-    let store = Arc::new(
-        volume::Store::new(
-            volume::device::Group::create_image(dir.join("store.img"), 64 << 20).unwrap(),
-            volume::Limits::default(),
-        )
-        .unwrap(),
-    );
-    let metadata = Arc::new(
-        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+    let grp = volume::device::Group::create_image(dir.join("store.img"), 64 << 20).unwrap();
+    let store = Arc::new(volume::Store::new(grp, volume::Limits::default()).unwrap());
+    let meta = Arc::new(
+        MetadataStore::initialize(kv::Database::raw(store.clone(), b"meta").unwrap()).unwrap(),
     );
     let blob = MockBlob::new(&dir.join("blob.img"));
-    let approval = MockApproval::new(store.clone(), blob.clone());
-    let files = Arc::new(
-        FileSystem::initialize(
-            kv::Database::raw(store.clone(), b"files-approval-test").unwrap(),
-            DATASET,
-            metadata,
-            blob.clone(),
-        )
-        .unwrap()
-        .with_atomic_writer(blob.clone())
-        .unwrap()
-        .with_native_reads(
-            |blob, _, receipt, offset, length, output| {
-                blob.read_range(receipt, offset, length, output)
-            },
-            |blob, snapshot, receipt| {
-                Ok(Box::new(MockWholeBody {
-                    blob: blob.clone(),
-                    _snapshot: snapshot,
-                    receipt,
-                }))
-            },
-            |blob, _, receipt, offset, length, sink| {
-                blob.read_range_frames(receipt, offset, length, sink)
-            },
-        )
-        .with_approval(approval.clone()),
+    let ap = MockApproval::new(store.clone(), blob.clone());
+    let db = kv::Database::raw(store.clone(), b"files-ap").unwrap();
+    let fs = Arc::new(
+        FileSystem::initialize(db, DATASET, meta, blob.clone())
+            .unwrap()
+            .with_atomic_writer(blob.clone())
+            .unwrap()
+            .with_native_reads(
+                |b, _, r, o, l, out| b.read_range(r, o, l, out),
+                |b, _snap, receipt| {
+                    Ok(Box::new(MockWholeBody {
+                        blob: b.clone(),
+                        _snap,
+                        receipt,
+                    }))
+                },
+                |b, _, r, o, l, s| b.read_range_frames(r, o, l, s),
+            )
+            .with_approval(ap.clone()),
     );
-    approval.attach_files(&files);
-    (store, blob, approval, files)
+    ap.attach(&fs);
+    (store, blob, ap, fs)
+}
+fn mk(f: &TestFiles, p: u64, n: &str, k: Kind) -> u64 {
+    f.create_node(p, n, k, &Default::default(), None).unwrap()
+}
+fn vc(a: &Attributes) -> EntryCondition {
+    EntryCondition::Version {
+        inode: a.inode,
+        generation: a.generation,
+        change: a.change,
+    }
+}
+fn fenced<T>(r: Result<T>) {
+    assert!(matches!(
+        r,
+        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
+    ));
+}
+fn load(a: &AtomicUsize) -> usize {
+    a.load(Ordering::Relaxed)
 }
 
 #[test]
 fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, _blob, approval, files) = fixture(dir.path());
-
-    // Create two whole-base object files: `edited` will get approved writes, `untouched` will not.
-    let (edited_initial, edited_hash) = files
+    let (_s, _b, ap, fs) = fixture(dir.path());
+    let (ed, eh) = fs
         .replace_object(
-            files.root(),
+            fs.root(),
             "edited",
             &mut Cursor::new(b"hello world!"),
             EntryCondition::Missing,
-            b"meta-edited",
+            b"m-ed",
         )
         .unwrap();
-    let (untouched_attrs, untouched_hash) = files
+    let (cl, ch) = fs
         .replace_object(
-            files.root(),
-            "untouched",
+            fs.root(),
+            "clean",
             &mut Cursor::new(b"stable bytes"),
             EntryCondition::Missing,
-            b"meta-untouched",
+            b"m-cl",
         )
         .unwrap();
-    approval.take_barriers();
-    let epoch_before = files.live_epoch().unwrap();
+    ap.bars();
+    let ep0 = fs.live_epoch().unwrap();
 
-    // Two uncheckpointed approved writes on `edited`: partial overwrite + EOF extension.
     assert_eq!(
-        files
-            .write_checked(edited_initial.inode, edited_initial.generation, 6, b"GAMJA")
+        fs.write_checked(ed.inode, ed.generation, 6, b"GAMJA")
             .unwrap(),
         5
     );
     assert_eq!(
-        files
-            .write_checked(edited_initial.inode, edited_initial.generation, 14, b"!!")
+        fs.write_checked(ed.inode, ed.generation, 14, b"!!")
             .unwrap(),
         2
     );
-    assert_eq!(approval.pending_len(), 2);
-    assert!(approval.take_barriers().is_empty());
+    assert_eq!((ap.pending_len(), fs.live_epoch().unwrap()), (2, ep0 + 2));
+    assert!(ap.bars().is_empty());
 
-    // live_epoch advances immediately by pending count.
-    assert_eq!(files.live_epoch().unwrap(), epoch_before + 2);
-
-    // getattr sees projected size, change, mtime.
-    let projected = files.getattr(edited_initial.inode).unwrap();
-    assert_eq!(projected.size, 16);
-    assert_eq!(projected.change, edited_initial.change + 2);
-    assert_eq!(projected.mtime.seconds, 1_001);
-
-    // read sees projected bytes (base + overwrite + hole + append).
+    let proj = fs.getattr(ed.inode).unwrap();
+    assert_eq!(
+        (proj.size, proj.change, proj.mtime.seconds),
+        (16, ed.change + 2, 1_001)
+    );
     let mut buf = [0u8; 32];
-    let n = files.read(edited_initial.inode, 0, &mut buf).unwrap();
-    assert_eq!(n, 16);
-    assert_eq!(&buf[..n], b"hello GAMJA!\0\0!!");
+    assert_eq!(
+        (fs.read(ed.inode, 0, &mut buf).unwrap(), &buf[..16]),
+        (16, &b"hello GAMJA!\0\0!!"[..])
+    );
 
-    // pin_file sees projected attrs + projected body, and disables frames when pending.
-    let (pinned_attrs, pinned_body) = files.pin_file(edited_initial.inode).unwrap();
-    assert_eq!(pinned_attrs, projected);
-    let body = pinned_body.expect("native body");
-    assert!(!body.supports_frames());
+    let (pa, pb) = fs.pin_file(ed.inode).unwrap();
+    let body = pb.unwrap();
+    assert!(pa == proj && !body.supports_frames());
     let mut out = Vec::new();
     body.copy(0, 16, &mut out).unwrap();
-    assert_eq!(out, b"hello GAMJA!\0\0!!");
+    assert!(
+        out == b"hello GAMJA!\0\0!!" && fs.pin_file(cl.inode).unwrap().1.unwrap().supports_frames()
+    );
 
-    // Untouched whole-base file keeps supports_frames() == true.
-    let (_, untouched_body) = files.pin_file(untouched_attrs.inode).unwrap();
-    assert!(untouched_body.unwrap().supports_frames());
-
-    // read_version uses projected change and bytes; stale change conflicts.
-    let mut ver_buf = [0u8; 16];
+    let mut vb = [0u8; 16];
     assert!(matches!(
-        files.read_version(
-            edited_initial.inode,
-            edited_initial.generation,
-            edited_initial.change,
-            0,
-            &mut ver_buf
-        ),
+        fs.read_version(ed.inode, ed.generation, ed.change, 0, &mut vb),
         Err(Error::Conflict)
     ));
     assert_eq!(
-        files
-            .read_version(
-                edited_initial.inode,
-                projected.generation,
-                projected.change,
-                0,
-                &mut ver_buf
-            )
-            .unwrap(),
-        16
+        (
+            fs.read_version(ed.inode, proj.generation, proj.change, 0, &mut vb)
+                .unwrap(),
+            &vb
+        ),
+        (16, b"hello GAMJA!\0\0!!")
     );
-    assert_eq!(&ver_buf, b"hello GAMJA!\0\0!!");
 
-    // read_version_base_frames returns Ok(false) when pending, Ok(true) when clean whole-base.
     let mut sink = VecSink::default();
-    assert!(
-        !files
-            .read_version_base_frames(
-                crate::VersionBaseFramesRequest {
-                    inode: edited_initial.inode,
-                    generation: projected.generation,
-                    change: projected.change,
-                    size: projected.size,
-                    offset: 0,
-                    length: projected.size,
-                },
-                &mut sink,
-            )
-            .unwrap()
-    );
-    assert!(sink.0.is_empty());
-    assert!(
-        files
-            .read_version_base_frames(
-                crate::VersionBaseFramesRequest {
-                    inode: untouched_attrs.inode,
-                    generation: untouched_attrs.generation,
-                    change: untouched_attrs.change,
-                    size: untouched_attrs.size,
-                    offset: 0,
-                    length: untouched_attrs.size,
-                },
-                &mut sink,
-            )
-            .unwrap()
-    );
-    assert_eq!(sink.0, b"stable bytes");
+    let req = |a: &Attributes| crate::VersionBaseFramesRequest {
+        inode: a.inode,
+        generation: a.generation,
+        change: a.change,
+        size: a.size,
+        offset: 0,
+        length: a.size,
+    };
+    assert!(!fs.read_version_base_frames(req(&proj), &mut sink).unwrap() && sink.0.is_empty());
+    assert!(fs.read_version_base_frames(req(&cl), &mut sink).unwrap() && sink.0 == b"stable bytes");
 
-    // metadata_for_version invalidates stored object hash/metadata when projected data_change moved.
     assert_eq!(
-        files
-            .metadata_for_version(edited_initial.inode, projected.generation, projected.change)
+        fs.metadata_for_version(ed.inode, proj.generation, proj.change)
             .unwrap(),
-        (None, Vec::new())
+        (None, vec![])
     );
     assert_eq!(
-        files
-            .metadata_for_version(
-                untouched_attrs.inode,
-                untouched_attrs.generation,
-                untouched_attrs.change,
-            )
+        fs.metadata_for_version(cl.inode, cl.generation, cl.change)
             .unwrap(),
-        (Some(untouched_hash), b"meta-untouched".to_vec())
+        (Some(ch), b"m-cl".to_vec())
     );
-    assert_ne!(edited_hash, ChunkId([0; 32]));
-
-    // pin_object & head_native_object see projected attrs, invalidated metadata, and projected bytes.
-    let (head_attrs, head_hash, head_meta) = files.head_native_object("edited").unwrap().unwrap();
-    assert_eq!(head_attrs, projected);
-    assert_eq!(head_hash, None);
-    assert!(head_meta.is_empty());
-    let pinned_obj = files.pin_object("edited").unwrap().unwrap();
-    assert_eq!(pinned_obj.attributes, projected);
-    assert_eq!(pinned_obj.hash, None);
-    assert!(pinned_obj.metadata.is_empty());
-    assert!(!pinned_obj.body.supports_frames());
-    let mut obj_bytes = Vec::new();
-    pinned_obj.body.copy(0, 16, &mut obj_bytes).unwrap();
-    assert_eq!(obj_bytes, b"hello GAMJA!\0\0!!");
-
-    // native_listing projects listed nodes with pending edits.
-    let listing = files.native_listing().unwrap().unwrap();
-    let (listed_attrs, listed_hash, listed_meta) = listing
-        .node(edited_initial.inode)
-        .unwrap()
-        .metadata()
-        .unwrap();
-    assert_eq!(listed_attrs, projected);
-    assert_eq!(listed_hash, None);
-    assert!(listed_meta.is_empty());
-    let (listed_clean, clean_hash, clean_meta) = listing
-        .node(untouched_attrs.inode)
-        .unwrap()
-        .metadata()
-        .unwrap();
-    assert_eq!(listed_clean, untouched_attrs);
-    assert_eq!(clean_hash, Some(untouched_hash));
-    assert_eq!(clean_meta, b"meta-untouched");
-
-    // commit routes through approval without recursion, validating range and file kind.
-    let subdir = files
-        .create_node(
-            files.root(),
-            "dir",
-            Kind::Directory,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    files.commit(edited_initial.inode, 0, 16).unwrap();
+    assert_ne!(eh, ChunkId([0; 32]));
     assert_eq!(
-        *approval.commits.lock().unwrap(),
-        vec![(edited_initial.inode, 0, 16)]
+        fs.head_native_object("edited").unwrap().unwrap(),
+        (proj.clone(), None, vec![])
     );
+
+    let po = fs.pin_object("edited").unwrap().unwrap();
+    assert!(
+        po.attributes == proj
+            && po.hash.is_none()
+            && po.metadata.is_empty()
+            && !po.body.supports_frames()
+    );
+    let mut ob = Vec::new();
+    po.body.copy(0, 16, &mut ob).unwrap();
+    assert_eq!(ob, b"hello GAMJA!\0\0!!");
+
+    let list = fs.native_listing().unwrap().unwrap();
+    assert_eq!(
+        list.node(ed.inode).unwrap().metadata().unwrap(),
+        (proj, None, vec![])
+    );
+    assert_eq!(
+        list.node(cl.inode).unwrap().metadata().unwrap(),
+        (cl, Some(ch), b"m-cl".to_vec())
+    );
+
+    let sub = mk(&fs, fs.root(), "dir", Kind::Directory);
+    fs.commit(ed.inode, 0, 16).unwrap();
+    assert_eq!(*ap.commits.lock().unwrap(), vec![(ed.inode, 0, 16)]);
     assert!(matches!(
-        files.commit(edited_initial.inode, u64::MAX, 1),
+        fs.commit(ed.inode, u64::MAX, 1),
         Err(Error::Invalid)
     ));
-    assert_eq!(approval.commits.lock().unwrap().len(), 1);
-    assert!(matches!(files.commit(subdir, 0, 0), Err(Error::Invalid)));
-    assert_eq!(approval.commits.lock().unwrap().len(), 2);
+    assert_eq!(ap.commits.lock().unwrap().len(), 1);
+    assert!(matches!(fs.commit(sub, 0, 0), Err(Error::Invalid)));
+    assert_eq!(ap.commits.lock().unwrap().len(), 2);
 }
 
 #[test]
 fn cow_mutator_barriers_fallbacks_and_lock_dag() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, blob, approval, files) = fixture(dir.path());
+    let (store, blob, ap, fs) = fixture(dir.path());
+    let h0 = load(&ap.health_calls);
+    let (file, sub) = (
+        mk(&fs, fs.root(), "file", Kind::File),
+        mk(&fs, fs.root(), "d", Kind::Directory),
+    );
+    let sa = SetAttributes {
+        symlink_target: Some("file".into()),
+        ..Default::default()
+    };
+    let sym = fs
+        .create_node(fs.root(), "s", Kind::Symlink, &sa, None)
+        .unwrap();
+    assert!(load(&ap.health_calls) > h0 && ap.bars().is_empty());
 
-    // 1. create_node checks health without a COW barrier; batch/pair COW paths are disabled.
-    let healthy_before = approval.require_healthy_calls.load(Ordering::Relaxed);
-    let file = files
-        .create_node(
-            files.root(),
-            "file",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    let subdir = files
-        .create_node(
-            files.root(),
-            "d",
-            Kind::Directory,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    let symlink = files
-        .create_node(
-            files.root(),
-            "s",
-            Kind::Symlink,
-            &SetAttributes {
-                symlink_target: Some("file".into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-    assert!(approval.require_healthy_calls.load(Ordering::Relaxed) > healthy_before);
-    assert!(approval.take_barriers().is_empty());
-
-    let block = vec![1u8; BLOCK_BYTES];
-    assert_eq!(files.max_atomic_write_blocks(), None);
-    assert_eq!(files.max_write_group_blocks(), None);
+    let blk = vec![1u8; BLOCK_BYTES];
+    let pair = [(0, blk.as_slice()), (BLOCK_BYTES as u64, blk.as_slice())];
     assert_eq!(
-        files
-            .write_pair(file, 0, &block, BLOCK_BYTES as u64, &block)
-            .unwrap(),
-        None
+        (fs.max_atomic_write_blocks(), fs.max_write_group_blocks()),
+        (None, None)
     );
     assert_eq!(
-        files
-            .write_batch(file, &[(0, &block), (BLOCK_BYTES as u64, &block)])
+        fs.write_pair(file, 0, &blk, BLOCK_BYTES as u64, &blk)
             .unwrap(),
         None
     );
     assert!(
-        files
-            .prepare_batch(file, &[(0, &block), (BLOCK_BYTES as u64, &block)])
-            .unwrap()
-            .is_none()
+        fs.write_batch(file, &pair).unwrap().is_none()
+            && fs.prepare_batch(file, &pair).unwrap().is_none()
     );
 
-    // 2. Real errors (stale gen, dir, symlink) and 0-byte checks never fall back or enter barriers.
-    let attrs = files.getattr(file).unwrap();
+    let a = fs.getattr(file).unwrap();
     assert!(matches!(
-        files.write_checked(file, attrs.generation + 1, 0, b"stale"),
+        fs.write_checked(file, a.generation + 1, 0, b"x"),
         Err(Error::Stale)
     ));
     assert!(matches!(
-        files.write_checked(subdir, 1, 0, b"dir"),
+        fs.write_checked(sub, 1, 0, b"d"),
         Err(Error::IsDirectory)
     ));
     assert!(matches!(
-        files.write_checked(symlink, 1, 0, b"sym"),
+        fs.write_checked(sym, 1, 0, b"s"),
         Err(Error::Invalid)
     ));
-    assert_eq!(
-        files.write_checked(file, attrs.generation, 0, &[]).unwrap(),
-        0
-    );
+    assert_eq!(fs.write_checked(file, a.generation, 0, &[]).unwrap(), 0);
     assert!(matches!(
-        files.write_checked(file, attrs.generation + 1, 0, &[]),
+        fs.write_checked(file, a.generation + 1, 0, &[]),
         Err(Error::Stale)
     ));
-    assert_eq!(approval.fallback_writes.load(Ordering::Relaxed), 0);
-    assert!(approval.take_barriers().is_empty());
+    assert!(load(&ap.fallbacks) == 0 && ap.bars().is_empty());
 
-    // 3. Pending TRUNCATES entry triggers FallbackCow under Inode barrier, clearing TRUNCATES.
-    let tx = files.database.begin_write().unwrap();
+    // Pending TRUNCATES entry triggers FallbackCow under Inode barrier.
+    let tx = fs.database.begin_write().unwrap();
     tx.open_table(TRUNCATES)
         .map_err(backend)
         .unwrap()
         .insert(file, 0)
         .unwrap();
     tx.commit().unwrap();
-    let encodes_before = blob.atomic_encodes.load(Ordering::Relaxed);
+    let e0 = load(&blob.encodes);
     assert_eq!(
-        files
-            .write_checked(file, attrs.generation, 0, b"0123456789")
+        fs.write_checked(file, a.generation, 0, b"0123456789")
             .unwrap(),
         10
     );
-    assert_eq!(approval.fallback_writes.load(Ordering::Relaxed), 1);
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
     assert_eq!(
-        blob.atomic_encodes.load(Ordering::Relaxed),
-        encodes_before + 1
+        (load(&ap.fallbacks), load(&blob.encodes), ap.bars()),
+        (1, e0 + 1, vec![CowBarrierScope::Inode(file)])
     );
 
-    // 4. Approved write followed by setattr settles under Inode barrier.
+    // Approved write + setattr settles under Inode barrier.
     assert_eq!(
-        files
-            .write_checked(file, attrs.generation, 10, b"ABCD")
-            .unwrap(),
+        fs.write_checked(file, a.generation, 10, b"ABCD").unwrap(),
         4
     );
-    assert_eq!(approval.approved_writes.load(Ordering::Relaxed), 1);
-    assert_eq!(approval.pending_len(), 1);
-    assert!(approval.take_barriers().is_empty());
-    files
-        .setattr(
-            file,
-            &SetAttributes {
-                size: Some(4),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
-    assert_eq!(approval.pending_len(), 0);
+    assert!(load(&ap.approved) == 1 && ap.pending_len() == 1 && ap.bars().is_empty());
+    fs.setattr(
+        file,
+        &SetAttributes {
+            size: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (ap.bars(), ap.pending_len()),
+        (vec![CowBarrierScope::Inode(file)], 0)
+    );
     let mut buf = [0u8; 8];
-    assert_eq!(files.read(file, 0, &mut buf).unwrap(), 4);
-    assert_eq!(&buf[..4], b"0123");
+    assert!(fs.read(file, 0, &mut buf).unwrap() == 4 && &buf[..4] == b"0123");
 
-    // 5. link -> Inode; close_inode enters Inode barrier only when open count drops to 0.
-    files.link(file, files.root(), "hardlink").unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
-    files.open_inode(file).unwrap();
-    files.open_inode(file).unwrap();
-    files.close_inode(file).unwrap();
-    assert!(approval.take_barriers().is_empty());
-    files.close_inode(file).unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
+    // link / open / close barriers.
+    fs.link(file, fs.root(), "hardlink").unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Inode(file)]);
+    fs.open_inode(file).unwrap();
+    fs.open_inode(file).unwrap();
+    fs.close_inode(file).unwrap();
+    assert!(ap.bars().is_empty());
+    fs.close_inode(file).unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Inode(file)]);
 
-    // 6. Dataset-scoped mutators: patch_file_properties, remove, rename, remove_object, replace_object_once.
-    files.write(file, 4, b"45").unwrap();
-    let projected = files.getattr(file).unwrap();
-    files
-        .patch_file_properties(
-            files.root(),
-            "file",
-            EntryCondition::Version {
-                inode: projected.inode,
-                generation: projected.generation,
-                change: projected.change,
-            },
-            &[(
-                true,
-                FileProperty {
-                    namespace: "ns".into(),
-                    name: "k".into(),
-                    value: b"v".to_vec(),
-                },
-            )],
-        )
+    // Dataset mutators + open-unlinked fallback & reclaim.
+    fs.write(file, 4, b"45").unwrap();
+    let p = FileProperty {
+        namespace: "ns".into(),
+        name: "k".into(),
+        value: b"v".into(),
+    };
+    let pa = fs.getattr(file).unwrap();
+    fs.patch_file_properties(fs.root(), "file", vc(&pa), &[(true, p)])
         .unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-    files.remove(files.root(), "hardlink").unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-    files
-        .rename(files.root(), "file", files.root(), "moved")
-        .unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
+    fs.remove(fs.root(), "hardlink").unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
+    fs.rename(fs.root(), "file", fs.root(), "moved").unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
 
-    // Open-unlinked file (nlink == 0) rejects wrong generation, falls back to COW on valid write,
-    // and reclaims under Inode barrier on final close.
-    files.open_inode(file).unwrap();
-    let moved = files.getattr(file).unwrap();
-    files
-        .remove_object(
-            files.root(),
-            "moved",
-            EntryCondition::Version {
-                inode: moved.inode,
-                generation: moved.generation,
-                change: moved.change,
-            },
-        )
-        .unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
+    fs.open_inode(file).unwrap();
+    let mv = fs.getattr(file).unwrap();
+    fs.remove_object(fs.root(), "moved", vc(&mv)).unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
     assert!(matches!(
-        files.write_checked(file, attrs.generation + 99, 0, b"bad"),
+        fs.write_checked(file, a.generation + 99, 0, b"b"),
         Err(Error::Stale)
     ));
-    assert!(approval.take_barriers().is_empty());
-    let encodes_before = blob.atomic_encodes.load(Ordering::Relaxed);
+    assert!(ap.bars().is_empty());
+    let e0 = load(&blob.encodes);
     assert_eq!(
-        files
-            .write_checked(file, attrs.generation, 6, b"-unlinked")
+        fs.write_checked(file, a.generation, 6, b"-unlinked")
             .unwrap(),
         9
     );
-    assert_eq!(approval.fallback_writes.load(Ordering::Relaxed), 2);
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
     assert_eq!(
-        blob.atomic_encodes.load(Ordering::Relaxed),
-        encodes_before + 1
+        (load(&ap.fallbacks), load(&blob.encodes), ap.bars()),
+        (2, e0 + 1, vec![CowBarrierScope::Inode(file)])
     );
-    let mut unlinked_buf = [0u8; 32];
-    let n = files.read(file, 0, &mut unlinked_buf).unwrap();
-    assert_eq!(&unlinked_buf[..n], b"012345-unlinked");
-    files.close_inode(file).unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
-    assert!(matches!(files.getattr(file), Err(Error::Stale)));
+    let mut ub = [0u8; 32];
+    let n = fs.read(file, 0, &mut ub).unwrap();
+    assert_eq!(&ub[..n], b"012345-unlinked");
+    fs.close_inode(file).unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Inode(file)]);
+    assert!(matches!(fs.getattr(file), Err(Error::Stale)));
 
-    // 7. replace_object_once, tree copy/move (non-nested barriers copying pending write), reap & reconcile.
-    let request = PublicationRequest {
+    // replace_object_once, copy_tree/rename_tree_condition, reap & reconcile.
+    let req = PublicationRequest {
         dataset_id: DATASET,
         request_id: ChunkId([5; 32]),
         signature: ChunkId([6; 32]),
         condition: ObjectCondition::Missing,
-        key: "published".into(),
-        application_metadata: b"m".to_vec(),
+        key: "pub".into(),
+        application_metadata: b"m".into(),
     };
-    files
-        .replace_object_once(
-            files.root(),
-            "published",
-            &mut Cursor::new(b"streamed body"),
-            EntryCondition::Missing,
-            &request,
-        )
-        .unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
+    fs.replace_object_once(
+        fs.root(),
+        "pub",
+        &mut Cursor::new(b"body"),
+        EntryCondition::Missing,
+        &req,
+    )
+    .unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
 
-    let src_dir = files
-        .create_node(
-            files.root(),
-            "src",
-            Kind::Directory,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    let child = files
-        .create_node(src_dir, "item", Kind::File, &SetAttributes::default(), None)
-        .unwrap();
-    files.write(child, 0, b"pending-in-tree").unwrap();
-    assert_eq!(approval.pending_len(), 1);
-    let src_attrs = files.getattr(src_dir).unwrap();
-    let copied = files
+    let src = mk(&fs, fs.root(), "src", Kind::Directory);
+    let child = mk(&fs, src, "item", Kind::File);
+    fs.write(child, 0, b"pending-in-tree").unwrap();
+    assert_eq!(ap.pending_len(), 1);
+    let te = |sc, tc| TreeEdit {
+        source: TreeEntry {
+            parent: fs.root(),
+            name: "src",
+            condition: sc,
+        },
+        target: TreeEntry {
+            parent: fs.root(),
+            name: "dst",
+            condition: tc,
+        },
+        epoch: fs.live_epoch().unwrap(),
+        recursive: true,
+    };
+    let copied = fs
         .copy_tree(
-            TreeEdit {
-                source: TreeEntry {
-                    parent: files.root(),
-                    name: "src",
-                    condition: EntryCondition::Version {
-                        inode: src_attrs.inode,
-                        generation: src_attrs.generation,
-                        change: src_attrs.change,
-                    },
-                },
-                target: TreeEntry {
-                    parent: files.root(),
-                    name: "dst",
-                    condition: EntryCondition::Missing,
-                },
-                epoch: files.live_epoch().unwrap(),
-                recursive: true,
-            },
+            te(vc(&fs.getattr(src).unwrap()), EntryCondition::Missing),
             &AtomicBool::new(false),
         )
         .unwrap();
-    let copy_barriers = approval.take_barriers();
-    assert!(!copy_barriers.is_empty());
-    assert!(
-        copy_barriers
-            .iter()
-            .all(|scope| *scope == CowBarrierScope::Dataset)
-    );
-    let copied_child = files.lookup(copied.inode, "item").unwrap();
-    let mut copied_bytes = [0u8; 32];
-    let n = files.read(copied_child, 0, &mut copied_bytes).unwrap();
-    assert_eq!(&copied_bytes[..n], b"pending-in-tree");
-
-    files.write(child, 15, b"!").unwrap();
-    let src_attrs = files.getattr(src_dir).unwrap();
-    let dst_attrs = files.getattr(copied.inode).unwrap();
-    files
-        .rename_tree_condition(TreeEdit {
-            source: TreeEntry {
-                parent: files.root(),
-                name: "src",
-                condition: EntryCondition::Version {
-                    inode: src_attrs.inode,
-                    generation: src_attrs.generation,
-                    change: src_attrs.change,
-                },
-            },
-            target: TreeEntry {
-                parent: files.root(),
-                name: "dst",
-                condition: EntryCondition::Version {
-                    inode: dst_attrs.inode,
-                    generation: dst_attrs.generation,
-                    change: dst_attrs.change,
-                },
-            },
-            epoch: files.live_epoch().unwrap(),
-            recursive: true,
-        })
+    let cb = ap.bars();
+    assert!(!cb.is_empty() && cb.iter().all(|s| *s == CowBarrierScope::Dataset));
+    let mut cbuf = [0u8; 32];
+    let n = fs
+        .read(fs.lookup(copied.inode, "item").unwrap(), 0, &mut cbuf)
         .unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-    files.reap_orphans(None, 32).unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-    files.reconcile().unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
+    assert_eq!(&cbuf[..n], b"pending-in-tree");
 
-    // 8. Unbound write_checked generation check + bound publish_prepared single vs multi-inode barriers.
-    let metadata = Arc::new(
-        MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata").unwrap())
-            .unwrap(),
+    fs.write(child, 15, b"!").unwrap();
+    let (sa, da) = (fs.getattr(src).unwrap(), fs.getattr(copied.inode).unwrap());
+    fs.rename_tree_condition(te(vc(&sa), vc(&da))).unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
+    fs.reap_orphans(None, 32).unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
+    fs.reconcile().unwrap();
+    assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
+
+    // Unbound write_checked + bound publish_prepared single vs multi-inode barriers.
+    let meta = Arc::new(
+        MetadataStore::open_database(kv::Database::raw(store.clone(), b"meta").unwrap()).unwrap(),
     );
-    let unbound = FileSystem::initialize(
+    let ub = FileSystem::initialize(
         kv::Database::raw(store.clone(), b"prep-ns").unwrap(),
         DATASET,
-        metadata.clone(),
+        meta.clone(),
         blob.clone(),
     )
     .unwrap()
     .with_atomic_writer(blob.clone())
     .unwrap();
-    assert!(unbound.max_atomic_write_blocks().is_some());
-    let a = unbound
-        .create_node(
-            unbound.root(),
-            "a",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    let b = unbound
-        .create_node(
-            unbound.root(),
-            "b",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    let a_attrs = unbound.getattr(a).unwrap();
+    assert!(ub.max_atomic_write_blocks().is_some());
+    let (ia, ib) = (
+        mk(&ub, ub.root(), "a", Kind::File),
+        mk(&ub, ub.root(), "b", Kind::File),
+    );
+    let aa = ub.getattr(ia).unwrap();
     assert!(matches!(
-        unbound.write_checked(a, a_attrs.generation + 1, 0, b"nope"),
+        ub.write_checked(ia, aa.generation + 1, 0, b"x"),
         Err(Error::Stale)
     ));
-    assert_eq!(
-        unbound
-            .write_checked(a, a_attrs.generation, 0, b"ok")
-            .unwrap(),
-        2
-    );
-    let single_inode_batch = unbound
-        .prepare_batch(a, &[(0, &block), (BLOCK_BYTES as u64, &block)])
+    assert_eq!(ub.write_checked(ia, aa.generation, 0, b"ok").unwrap(), 2);
+    let s_bat = ub.prepare_batch(ia, &pair).unwrap().unwrap();
+    let m_bat = ub
+        .prepare_write_group(&[(ia, 0, &blk), (ib, 0, &blk)])
         .unwrap()
         .unwrap();
-    let multi_inode_batch = unbound
-        .prepare_write_group(&[(a, 0, &block), (b, 0, &block)])
-        .unwrap()
-        .unwrap();
-    let bound_approval = MockApproval::new(store.clone(), blob.clone());
-    let bound = Arc::new(
+
+    let ba = MockApproval::new(store.clone(), blob.clone());
+    let bd = Arc::new(
         FileSystem::open_database(
             kv::Database::raw(store, b"prep-ns").unwrap(),
             DATASET,
-            metadata,
+            meta,
             blob,
         )
         .unwrap()
-        .with_approval(bound_approval.clone()),
+        .with_approval(ba.clone()),
     );
-    bound_approval.attach_files(&bound);
-    assert!(bound_approval.take_barriers().is_empty());
+    ba.attach(&bd);
+    assert!(ba.bars().is_empty());
     assert_eq!(
-        bound.publish_prepared(single_inode_batch).unwrap(),
-        vec![BLOCK_BYTES, BLOCK_BYTES]
-    );
-    assert_eq!(
-        bound_approval.take_barriers(),
-        vec![CowBarrierScope::Inode(a)]
+        (bd.publish_prepared(s_bat).unwrap(), ba.bars()),
+        (vec![BLOCK_BYTES; 2], vec![CowBarrierScope::Inode(ia)])
     );
     assert_eq!(
-        bound.publish_prepared(multi_inode_batch).unwrap(),
-        vec![BLOCK_BYTES, BLOCK_BYTES]
-    );
-    assert_eq!(
-        bound_approval.take_barriers(),
-        vec![CowBarrierScope::Dataset]
+        (bd.publish_prepared(m_bat).unwrap(), ba.bars()),
+        (vec![BLOCK_BYTES; 2], vec![CowBarrierScope::Dataset])
     );
 }
 
 #[test]
 fn fenced_approval_fails_closed_across_reads_and_mutations() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, _blob, approval, files) = fixture(dir.path());
-    let file = files
-        .create_node(
-            files.root(),
-            "f",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
+    let (_s, _b, ap, fs) = fixture(dir.path());
+    let file = mk(&fs, fs.root(), "f", Kind::File);
+    let sa = SetAttributes {
+        symlink_target: Some("f".into()),
+        ..Default::default()
+    };
+    let link = fs
+        .create_node(fs.root(), "l", Kind::Symlink, &sa, None)
         .unwrap();
-    let link = files
-        .create_node(
-            files.root(),
-            "l",
-            Kind::Symlink,
-            &SetAttributes {
-                symlink_target: Some("f".into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-    let attrs = files.getattr(file).unwrap();
+    let a = fs.getattr(file).unwrap();
+    ap.healthy.store(false, Ordering::Release);
+    let (mut buf, mut sink, r) = ([0u8; 8], VecSink::default(), fs.root());
+    let vr = crate::VersionBaseFramesRequest {
+        inode: file,
+        generation: a.generation,
+        change: a.change,
+        size: 0,
+        offset: 0,
+        length: 0,
+    };
 
-    approval.healthy.store(false, Ordering::Release);
-    let mut buf = [0u8; 8];
-    let mut sink = VecSink::default();
-
-    assert!(matches!(
-        files.getattr(file),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.read(file, 0, &mut buf),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.pin_file(file),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.pin_object("f"),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.head_native_object("f"),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.native_listing(),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.read_version(file, attrs.generation, attrs.change, 0, &mut buf),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.read_version_base_frames(
-            crate::VersionBaseFramesRequest {
-                inode: file,
-                generation: attrs.generation,
-                change: attrs.change,
-                size: 0,
-                offset: 0,
-                length: 0,
-            },
-            &mut sink,
-        ),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.metadata_for_version(file, attrs.generation, attrs.change),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.live_epoch(),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.lookup(files.root(), "f"),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.readdir(files.root(), 0, 16),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.readdir_names(files.root(), None, 16),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.parent(files.root()),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.readlink(link),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.file_properties(file),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.open_inode(file),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.create_node(
-            files.root(),
-            "g",
-            Kind::File,
-            &SetAttributes::default(),
-            None
-        ),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.write(file, 0, b"x"),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.write_checked(file, attrs.generation, 0, b"x"),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.commit(file, 0, 1),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.setattr(file, &SetAttributes::default()),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.remove(files.root(), "f"),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.rename(files.root(), "f", files.root(), "f2"),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
-    assert!(matches!(
-        files.link(file, files.root(), "f2"),
-        Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
-    ));
+    fenced(fs.getattr(file));
+    fenced(fs.read(file, 0, &mut buf));
+    fenced(fs.pin_file(file));
+    fenced(fs.pin_object("f"));
+    fenced(fs.head_native_object("f"));
+    fenced(fs.native_listing());
+    fenced(fs.read_version(file, a.generation, a.change, 0, &mut buf));
+    fenced(fs.read_version_base_frames(vr, &mut sink));
+    fenced(fs.metadata_for_version(file, a.generation, a.change));
+    fenced(fs.live_epoch());
+    fenced(fs.lookup(r, "f"));
+    fenced(fs.readdir(r, 0, 16));
+    fenced(fs.readdir_names(r, None, 16));
+    fenced(fs.parent(r));
+    fenced(fs.readlink(link));
+    fenced(fs.file_properties(file));
+    fenced(fs.open_inode(file));
+    fenced(fs.create_node(r, "g", Kind::File, &Default::default(), None));
+    fenced(fs.write(file, 0, b"x"));
+    fenced(fs.write_checked(file, a.generation, 0, b"x"));
+    fenced(fs.commit(file, 0, 1));
+    fenced(fs.setattr(file, &Default::default()));
+    fenced(fs.remove(r, "f"));
+    fenced(fs.rename(r, "f", r, "f2"));
+    fenced(fs.link(file, r, "f2"));
 }
