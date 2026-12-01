@@ -1,28 +1,25 @@
 //! Delegate collection publication as one native transaction, not a delete-then-copy sequence.
 use super::*;
+
 impl Files {
     pub(super) fn deferred_destination(&self, p: &str) -> bool {
-        self.0.destination.as_ref().is_some_and(|(target, n)| {
-            n.is_some()
-                && (p == target
-                    || (n.as_ref().is_some_and(|n| n.kind == "directory")
-                        && p.starts_with(&format!("{target}/"))))
-        })
+        self.0.deferred_destination(p)
     }
+
     pub(super) async fn copy_collection(&self, to: String) -> FsResult<()> {
-        let source = self.0.source.clone();
-        let node = self.0.source_node.clone().ok_or(FsError::NotFound)?;
+        let source = self.0.source().to_owned();
+        let node = self.0.source_node().cloned().ok_or(FsError::NotFound)?;
         self.require(&source, "get")?;
         self.require(&to, "put")?;
-        let epoch = self.0.collection_epoch.ok_or(FsError::GeneralFailure)?;
+        let epoch = self
+            .0
+            .operation()
+            .collection_epoch()
+            .ok_or(FsError::GeneralFailure)?;
         let scope = self.0.clone();
-        let target = scope
-            .destination
-            .as_ref()
-            .and_then(|(_, n)| n.as_ref())
-            .map(|n| n.version.clone());
+        let target = scope.operation().target_version_for(&to);
         let permit = scope
-            .state
+            .state()
             .transfers
             .clone()
             .try_acquire_owned()
@@ -33,25 +30,16 @@ impl Files {
             .stack_size(1024 * 1024)
             .spawn(move || {
                 let _permit = permit;
-                let result = match scope.state.files.as_collection() {
-                    Some(collections) => collections.copy_collection(
-                        auth::user::storage::Collection {
-                            share: &scope.share,
-                            source: &source,
-                            source_version: &node.version,
-                            target: &to,
-                            target_version: target.as_deref(),
-                            epoch,
-                            recursive: scope.recursive,
-                        },
-                        &scope.cancel,
-                    ),
-                    None => Err(model::Error::InvalidArgument(
-                        "collection transactions unsupported",
-                    )),
-                };
+                let result = execute_copy_collection(
+                    &scope,
+                    &source,
+                    &node.version,
+                    &to,
+                    target.as_deref(),
+                    epoch,
+                );
                 if result.is_ok() {
-                    scope.collection_done.store(true, Ordering::Release);
+                    let _ = scope.complete_collection();
                 }
                 let _ = tx.send(result);
             })
@@ -61,4 +49,33 @@ impl Files {
             .map(|_| ())
             .map_err(|e| error(&self.0, e))
     }
+}
+
+fn execute_copy_collection(
+    scope: &Scope,
+    source: &str,
+    source_version: &str,
+    target: &str,
+    target_version: Option<&str>,
+    epoch: u64,
+) -> Result<auth::user::storage::Node> {
+    let collections = scope
+        .state()
+        .files
+        .as_collection()
+        .ok_or(model::Error::InvalidArgument(
+            "collection transactions unsupported",
+        ))?;
+    collections.copy_collection(
+        auth::user::storage::Collection {
+            share: scope.share(),
+            source,
+            source_version,
+            target,
+            target_version,
+            epoch,
+            recursive: scope.operation().is_recursive_copy(),
+        },
+        scope.cancel_signal(),
+    )
 }

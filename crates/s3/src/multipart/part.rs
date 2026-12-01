@@ -51,10 +51,7 @@ pub(crate) async fn upload(
     let output = checksums.clone();
     let response_etag = etag.clone();
     let id = req.input.upload_id;
-    let lock = gateway.state.upload_locks[stripe(&id)]
-        .clone()
-        .lock_owned()
-        .await;
+    let lock = gateway.state.lock_upload(&id).await;
     let state = gateway.state.clone();
     let commit = PartCommit {
         id,
@@ -84,10 +81,7 @@ async fn recover_before_stage(
     key: &str,
     principal: &str,
 ) -> S3Result<()> {
-    let prelock = gateway.state.upload_locks[stripe(upload_id)]
-        .clone()
-        .lock_owned()
-        .await;
+    let prelock = gateway.state.lock_upload(upload_id).await;
     let state = gateway.state.clone();
     let pre = (
         upload_id.to_owned(),

@@ -1,6 +1,6 @@
 use crate::{
     server::{
-        State, shard,
+        State,
         spool::{StagedBody, StagedObject, StagedPayload},
     },
     storage::{self, change, encoded},

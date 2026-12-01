@@ -65,7 +65,7 @@ impl Drop for File {
         if let Some(reader) = self.reader.take() {
             let permit = self.permit.take();
             let memory = self.memory.clone();
-            let binding = self.scope.binding.clone();
+            let binding = self.scope.binding().clone();
             // The read permit and binding outlive actual inode close/reclamation.
             let _ = std::thread::Builder::new()
                 .name("dav-close".into())
@@ -84,7 +84,7 @@ const TRANSFER_RESERVE_BYTES: usize = 256 * 1024 + 8192;
 pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<Box<dyn DavFile>> {
     let (previous, node) = validate_open_and_load_node(fs, &path, &o).await?;
     // LOCK can create an empty lock-null resource; no content stream follows it.
-    if o.write && !fs.0.put {
+    if o.write && !fs.0.operation().is_put() {
         return open_lock_null(fs, path, previous, node).await;
     }
     let (permit, memory) = acquire_transfer_resources(fs)?;
@@ -118,7 +118,9 @@ async fn validate_open_and_load_node(
     if !o.create && previous.is_none() {
         return Err(FsError::NotFound);
     }
-    if o.size.is_some_and(|s| s > fs.0.state.config.max_file_bytes) {
+    if o.size
+        .is_some_and(|s| s > fs.0.state().config.max_file_bytes)
+    {
         return Err(FsError::TooLarge);
     }
     let node = previous.clone().unwrap_or_else(|| Node {
@@ -141,19 +143,20 @@ async fn open_lock_null(
     mut node: Node,
 ) -> FsResult<Box<dyn DavFile>> {
     if previous.is_none() {
-        let f = fs.0.state.files.clone();
-        let s = fs.0.share.clone();
+        let f = fs.0.state().files.clone();
+        let s = fs.0.share().to_owned();
         let p = path.clone();
-        let held = fs.0.binding.clone();
+        let held = fs.0.binding().clone();
         node =
-            fs.0.state
+            fs.0.state()
                 .work(move || {
                     let _held = held;
                     f.upload_typed(&s, &p, &mut &b""[..], "application/octet-stream")
                 })
                 .await
                 .map_err(|e| error(&fs.0, e))?;
-        fs.0.set_published(node.clone());
+        fs.0.publish_node(node.clone())
+            .map_err(|_| FsError::GeneralFailure)?;
     }
     Ok(Box::new(File {
         scope: fs.0.clone(),
@@ -172,13 +175,13 @@ async fn open_lock_null(
 
 fn acquire_transfer_resources(fs: &Files) -> FsResult<(OwnedSemaphorePermit, Memory)> {
     let permit =
-        fs.0.state
+        fs.0.state()
             .transfers
             .clone()
             .try_acquire_owned()
             .map_err(|_| FsError::InsufficientStorage)?;
     let memory = Arc::new(Mutex::new(
-        fs.0.state
+        fs.0.state()
             .config
             .memory_reserve
             .as_ref()
@@ -217,19 +220,20 @@ fn open_write_stream(
                 current: Bytes::new(),
                 done: false,
             };
+            let content_type = scope.operation().content_type();
             let outcome = if let Some(old) = previous {
-                scope.state.files.replace(
-                    &scope.share,
+                scope.state().files.replace(
+                    scope.share(),
                     &p,
                     &old.version,
                     &mut input,
-                    &scope.content_type,
+                    content_type,
                 )
             } else {
                 scope
-                    .state
+                    .state()
                     .files
-                    .upload_typed(&scope.share, &p, &mut input, &scope.content_type)
+                    .upload_typed(scope.share(), &p, &mut input, content_type)
             };
             let _ = tx.send(outcome);
         })
@@ -256,13 +260,13 @@ async fn open_read_handle(
     permit: OwnedSemaphorePermit,
     memory: Memory,
 ) -> FsResult<Box<dyn DavFile>> {
-    let f = fs.0.state.files.clone();
-    let share = fs.0.share.clone();
+    let f = fs.0.state().files.clone();
+    let share = fs.0.share().to_owned();
     let p = path.clone();
     let version = node.version.clone();
-    let binding = fs.0.binding.clone();
+    let binding = fs.0.binding().clone();
     let reader =
-        fs.0.state
+        fs.0.state()
             .work(move || {
                 let _binding = binding;
                 f.open_read(&share, &p, &version)
@@ -298,7 +302,7 @@ impl DavFile for File {
     fn metadata(&mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
         Box::pin(async move {
             Ok(
-                Box::new(Metadata(self.node.clone(), self.scope.binding.id.clone()))
+                Box::new(Metadata(self.node.clone(), self.scope.binding().id.clone()))
                     as Box<dyn DavMetaData>,
             )
         })
@@ -309,7 +313,7 @@ impl DavFile for File {
                 .written
                 .checked_add(bytes.len() as u64)
                 .ok_or(FsError::TooLarge)?;
-            if self.written > self.scope.state.config.max_file_bytes
+            if self.written > self.scope.state().config.max_file_bytes
                 || self.expected.is_some_and(|n| self.written > n)
             {
                 return Err(FsError::TooLarge);
@@ -347,12 +351,12 @@ impl DavFile for File {
             }
             let reader = self.reader.as_ref().ok_or(FsError::Forbidden)?.clone();
             let offset = self.offset;
-            let binding = self.scope.binding.clone();
+            let binding = self.scope.binding().clone();
             let memory = self.memory.clone();
             let permit = self.permit.clone();
             let bytes = self
                 .scope
-                .state
+                .state()
                 .work(move || {
                     let _binding = binding;
                     let _memory = memory;
@@ -391,9 +395,7 @@ impl DavFile for File {
             let Some(sender) = self.sender.take() else {
                 return Ok(());
             };
-            if !self.scope.body_complete.load(Ordering::Acquire)
-                || self.expected.is_some_and(|n| n != self.written)
-            {
+            if !self.scope.is_body_complete() || self.expected.is_some_and(|n| n != self.written) {
                 return Err(FsError::GeneralFailure);
             }
             if sender.send(Frame::Commit).await.is_err() {
@@ -407,7 +409,9 @@ impl DavFile for File {
                 .map_err(|_| FsError::GeneralFailure)?
                 .map_err(|e| error(&self.scope, e))?;
             self.node = node.clone();
-            self.scope.set_published(node);
+            self.scope
+                .publish_node(node)
+                .map_err(|_| FsError::GeneralFailure)?;
             Ok(())
         })
     }

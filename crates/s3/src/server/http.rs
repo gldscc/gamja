@@ -1,10 +1,6 @@
 //! HTTP/1.1 listener accept loop, per-connection lifecycle, request admission, and middleware wiring.
 
-use std::{
-    future::Future,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use model::{
     Error, Result,
@@ -60,7 +56,7 @@ impl Gateway {
                 "internal upload engine has no HTTP listener",
             ));
         }
-        if self.state.closing.load(Ordering::Acquire) {
+        if self.state.is_closing() {
             return Err(Error::Conflict("S3 gateway is quiescing".into()));
         }
         let connections = Arc::new(Semaphore::new(self.state.config.max_connections));
@@ -365,7 +361,7 @@ async fn tick_cleanup(state: &Arc<State>, maintenance: &mut Option<JoinHandle<S3
     }
     // Background expiry must not stall accept or queue ahead of foreground work.
     if maintenance.is_none()
-        && !state.closing.load(Ordering::Acquire)
+        && !state.is_closing()
         && state.workers.available_permits() == state.config.storage_workers
         && let Ok(permit) = state.workers.clone().try_acquire_owned()
     {

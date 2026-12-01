@@ -116,9 +116,7 @@ pub(super) async fn handle(
     if !id.is_empty() && method == http::Method::DELETE {
         gateway
             .work(move |state| {
-                let _guard = state.uploads[shard(&id)]
-                    .lock()
-                    .map_err(|_| Error::busy())?;
+                let _guard = state.lock_upload(&id)?;
                 crate::upload::cancel(&state, &repo, &id, &principal)
             })
             .await?;
@@ -150,9 +148,7 @@ async fn append_or_finish(
         spool::StagedBody::receive(gateway, &id, expires, body, limit, durable_bytes).await?;
     let value = gateway
         .work(move |state| {
-            let _guard = state.uploads[shard(&id)]
-                .lock()
-                .map_err(|_| Error::busy())?;
+            let _guard = state.lock_upload(&id)?;
             let result = (|| {
                 let (current, _) = crate::upload::get(&state, &repo, &id, &owner)?;
                 plan.check_value(&state, &current, Some(staged.bytes))?;

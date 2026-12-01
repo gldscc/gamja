@@ -19,10 +19,7 @@ pub(crate) async fn parts(
         validate_list_parts_bounds(req.input.part_number_marker, req.input.max_parts)?;
     let max = max_parts as usize;
     let id = req.input.upload_id;
-    let lock = gateway.state.upload_locks[stripe(&id)]
-        .clone()
-        .lock_owned()
-        .await;
+    let lock = gateway.state.lock_upload(&id).await;
     let state = gateway.state.clone();
     let bucket = req.input.bucket;
     let key = req.input.key;

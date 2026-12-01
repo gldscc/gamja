@@ -1,14 +1,11 @@
-use super::{Scope, body, path};
+use super::{Destination, Scope, ScopeParams, WebdavOperation, body, path};
 use crate::{Context, State, filesystem, locking, response};
 use auth::user::storage::{Binding, Node};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming};
 use model::{Error, Result};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 pub(crate) async fn handle(
     state: Arc<State>,
@@ -80,7 +77,7 @@ pub(crate) async fn handle(
             path,
             &method,
             directory,
-            destination.as_ref().map(|(d, _)| d.as_str()),
+            destination.as_ref().map(|d| d.path.as_str()),
         )
         .await
     } else {
@@ -89,39 +86,55 @@ pub(crate) async fn handle(
             _paths: Vec::new(),
         }
     };
-    let complete = Arc::new(AtomicBool::new(false));
-    let scope = Arc::new(Scope {
+    let operation = build_operation(&method, request.headers(), destination, collection_epoch)?;
+    let scope = Arc::new(Scope::new(ScopeParams {
         state: state.clone(),
         auth: auth.clone(),
         share: share.into(),
         binding: Arc::new(binding),
-        cancel: Arc::new(AtomicBool::new(false)),
-        body_complete: complete.clone(),
-        put: method == "PUT",
-        content_type: request
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .into(),
         source: path.into(),
         source_node: node,
-        collection_epoch,
-        recursive: request.headers().get("depth").is_none_or(|v| v != "0"),
-        collection_done: AtomicBool::new(false),
-        destination,
-        method,
-        conflict: Arc::new(AtomicBool::new(false)),
-        _mutation: Arc::new(mutation),
-        published: std::sync::Mutex::new(None),
-    });
+        operation,
+        mutation: Arc::new(mutation),
+    }));
     let hold = body::Hold {
         scope: scope.clone(),
         _request: permit,
     };
-    let request =
-        body::validated(request, complete, scope.put, state.config.max_file_bytes).await?;
+    let request = body::validated(request, scope.clone(), state.config.max_file_bytes).await?;
     dispatch_dav_request(scope, hold, &auth.owner, share, request).await
+}
+
+fn build_operation(
+    method: &str,
+    headers: &http::HeaderMap,
+    destination: Option<Destination>,
+    collection_epoch: Option<u64>,
+) -> Result<WebdavOperation> {
+    match method {
+        "GET" | "HEAD" => Ok(WebdavOperation::Read),
+        "OPTIONS" | "PROPFIND" => Ok(WebdavOperation::Inspect),
+        "PUT" => Ok(WebdavOperation::Put {
+            content_type: headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .into(),
+        }),
+        "MKCOL" | "PROPPATCH" => Ok(WebdavOperation::Mutate),
+        "DELETE" => Ok(WebdavOperation::Delete),
+        "COPY" => Ok(WebdavOperation::Copy {
+            destination: destination.ok_or(Error::InvalidArgument("Destination required"))?,
+            collection_epoch,
+            recursive: headers.get("depth").is_none_or(|v| v != "0"),
+        }),
+        "MOVE" => Ok(WebdavOperation::Move {
+            destination: destination.ok_or(Error::InvalidArgument("Destination required"))?,
+            collection_epoch,
+        }),
+        "LOCK" | "UNLOCK" => Ok(WebdavOperation::Lock),
+        _ => Err(Error::InvalidArgument("unsupported DAV method")),
+    }
 }
 
 fn validate_request_head(request: &Request<Incoming>) -> Result<Option<auth::webdav::Reply>> {
@@ -270,7 +283,7 @@ async fn resolve_destination(
     path: &str,
     directory: bool,
     header: &str,
-) -> Result<std::result::Result<(String, Option<Node>), auth::webdav::Reply>> {
+) -> Result<std::result::Result<Destination, auth::webdav::Reply>> {
     let dest = if header.starts_with('/') {
         path::decode(header)?
     } else {
@@ -334,7 +347,10 @@ async fn resolve_destination(
             "destination cannot contain the source collection",
         )));
     }
-    Ok(Ok((dest, existing)))
+    Ok(Ok(Destination {
+        path: dest,
+        existing,
+    }))
 }
 
 async fn acquire_mutation_locks(
@@ -413,7 +429,7 @@ async fn dispatch_dav_request(
         .read_buf_size(64 * 1024)
         .build_handler();
     let mut r = handler.handle(request).await;
-    if scope.conflict.load(Ordering::Acquire) && !r.status().is_success() {
+    if scope.has_conflict() && !r.status().is_success() {
         *r.status_mut() = http::StatusCode::PRECONDITION_FAILED;
     }
     r.headers_mut().insert(
@@ -422,7 +438,7 @@ async fn dispatch_dav_request(
             "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
-    if matches!(scope.method.as_str(), "GET" | "HEAD") {
+    if scope.operation().is_read_attachment() {
         r.headers_mut().insert(
             "content-disposition",
             http::HeaderValue::from_static("attachment"),

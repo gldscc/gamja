@@ -3,22 +3,75 @@ use super::*;
 use model::MutexExt;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+
 #[derive(Default)]
 pub(crate) struct Jobs {
-    pub active: Mutex<BTreeSet<String>>,
-    pub handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    pub changed: tokio::sync::Notify,
+    active: Mutex<BTreeSet<String>>,
+    handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    changed: tokio::sync::Notify,
 }
-struct Running {
+
+pub(crate) struct JobGuard {
     jobs: Arc<Jobs>,
     id: String,
 }
-impl Drop for Running {
+
+impl Drop for JobGuard {
     fn drop(&mut self) {
-        self.jobs.active.lock_or_recover().remove(&self.id);
-        self.jobs.changed.notify_one();
+        self.jobs.release(&self.id);
     }
 }
+
+impl Jobs {
+    pub(crate) fn has_active(&self) -> bool {
+        !self.active.lock_or_recover().is_empty()
+    }
+
+    pub(crate) fn try_claim(
+        self: &Arc<Self>,
+        id: String,
+        is_closing: impl FnOnce() -> bool,
+    ) -> Option<JobGuard> {
+        let mut active = self.active.lock_or_recover();
+        if is_closing() || !active.is_empty() {
+            return None;
+        }
+        active.insert(id.clone());
+        Some(JobGuard {
+            jobs: self.clone(),
+            id,
+        })
+    }
+
+    fn release(&self, id: &str) {
+        self.active.lock_or_recover().remove(id);
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn track_handle(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut handles = self.handles.lock_or_recover();
+        handles.retain(|h| !h.is_finished());
+        handles.push(handle);
+    }
+
+    pub(crate) async fn drain(&self) -> model::Result<()> {
+        loop {
+            let changed = self.changed.notified();
+            if self.active.lock_or_recover().is_empty() {
+                break;
+            }
+            changed.await;
+        }
+        let handles = std::mem::take(&mut *self.handles.lock_or_recover());
+        for task in handles {
+            task.await.map_err(|_| {
+                model::Error::ResourceExhausted("upload completion task failed".into())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 impl Uploads {
     /// Acknowledgement means durable acceptance; status remains available while finalizing.
     pub async fn complete(&self, target: Target, id: &str, sha256: String) -> S3Result<()> {
@@ -32,7 +85,7 @@ impl Uploads {
         let g = self.gateway()?;
         let state = g.state.clone();
         let id = id.to_owned();
-        let lock = state.upload_locks[stripe(&id)].clone().lock_owned().await;
+        let lock = state.lock_upload(&id).await;
         g.blocking(move || {
             let _lock = lock;
             let mut upload =
@@ -82,9 +135,7 @@ impl Uploads {
     }
     pub async fn kick(&self) -> S3Result<()> {
         let g = self.gateway()?;
-        if g.state.closing.load(std::sync::atomic::Ordering::Acquire)
-            || !g.state.web_jobs.active.lock_or_recover().is_empty()
-        {
+        if g.state.is_closing() || g.state.web_jobs.has_active() {
             return Ok(());
         }
         let state = g.state.clone();
@@ -122,14 +173,12 @@ impl Uploads {
             })
             .await?;
         if let Some((id, target, checksum)) = next {
-            let mut active = g.state.web_jobs.active.lock_or_recover();
-            if g.state.closing.load(std::sync::atomic::Ordering::Acquire) || !active.is_empty() {
+            let Some(running) = g
+                .state
+                .web_jobs
+                .try_claim(id.clone(), || g.state.is_closing())
+            else {
                 return Ok(());
-            }
-            active.insert(id.clone());
-            let running = Running {
-                jobs: g.state.web_jobs.clone(),
-                id: id.clone(),
             };
             let uploads = self.clone();
             let background_gateway = g.clone();
@@ -158,10 +207,40 @@ impl Uploads {
                     .await;
                 // Shutdown leaves the durable request for the next owner if metadata admission closed.
             });
-            let mut handles = g.state.web_jobs.handles.lock_or_recover();
-            handles.retain(|h| !h.is_finished());
-            handles.push(handle);
+            g.state.web_jobs.track_handle(handle);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod jobs_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn jobs_claim_serializes_and_drain_waits_for_completion() {
+        let jobs = Arc::new(Jobs::default());
+        assert!(!jobs.has_active());
+        assert!(jobs.try_claim("u1".into(), || true).is_none());
+
+        let guard = jobs.try_claim("u1".into(), || false).unwrap();
+        assert!(jobs.has_active());
+        assert!(jobs.try_claim("u2".into(), || false).is_none());
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            let _ = rx.await;
+        });
+        jobs.track_handle(handle);
+
+        let jobs_drain = jobs.clone();
+        let drainer = tokio::spawn(async move { jobs_drain.drain().await });
+        tokio::task::yield_now().await;
+        assert!(!drainer.is_finished());
+
+        let _ = tx.send(());
+        drainer.await.unwrap().unwrap();
+        assert!(!jobs.has_active());
     }
 }

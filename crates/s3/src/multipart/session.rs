@@ -1,4 +1,3 @@
-use model::MutexExt;
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
 use super::common::{NewSessionParams, create_output, new_session, validate_create_request};
@@ -23,7 +22,7 @@ pub(crate) async fn create(
         req.input.content_encoding.as_deref(),
         &metadata,
     )?;
-    let _lock = gateway.state.create_lock.lock().await;
+    let _lock = gateway.state.lock_upload_creation().await;
     let state = gateway.state.clone();
     let bucket = req.input.bucket;
     let key = req.input.key;
@@ -76,10 +75,7 @@ pub(crate) async fn abort(
     let principal = crate::authentication::owner(&gateway.state, &req)?;
     authorize(&gateway.state, &req, &req.input.bucket, true)?;
     crate::server::safe_id(&req.input.upload_id)?;
-    let lock = gateway.state.upload_locks[stripe(&req.input.upload_id)]
-        .clone()
-        .lock_owned()
-        .await;
+    let lock = gateway.state.lock_upload(&req.input.upload_id).await;
     let state = gateway.state.clone();
     gateway
         .blocking(move || {
@@ -120,16 +116,16 @@ pub(crate) fn cleanup_state(state: &crate::server::State) -> S3Result<usize> {
 fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<usize> {
     let mut remaining = limit.clamp(1, 128);
     let mut removed = 0;
-    let (pending_after, gc_after, ttl_after) = state.cleanup_cursors.lock_or_recover().clone();
-    recover_pending_intents(state, pending_after.as_deref(), &mut remaining)?;
+    let cursors = state.cleanup_cursors();
+    recover_pending_intents(state, cursors.pending_intents.as_deref(), &mut remaining)?;
     if remaining == 0 {
         return Ok(removed);
     }
-    removed += reap_gc_jobs(state, gc_after.as_deref(), &mut remaining)?;
+    removed += reap_gc_jobs(state, cursors.gc_jobs.as_deref(), &mut remaining)?;
     if remaining == 0 {
         return Ok(removed);
     }
-    removed += expire_stale_uploads(state, ttl_after.as_deref(), &mut remaining)?;
+    removed += expire_stale_uploads(state, cursors.ttl_uploads.as_deref(), &mut remaining)?;
     Ok(removed)
 }
 
@@ -167,12 +163,12 @@ fn recover_pending_intents(
         let Some(intent) = load::<Intent>(state, key)? else {
             continue;
         };
-        let Ok(_lock) = state.upload_locks[stripe(&intent.value.upload)].try_lock() else {
+        let Some(_lock) = state.try_lock_upload(&intent.value.upload) else {
             continue;
         };
         quota::recover_intent(state, key)?;
     }
-    state.cleanup_cursors.lock_or_recover().0 = pending.next_cursor;
+    state.set_pending_intent_cursor(pending.next_cursor);
     Ok(())
 }
 
@@ -197,14 +193,14 @@ fn reap_gc_jobs(
             .strip_prefix("g/")
             .ok_or_else(|| s3s::s3_error!(InternalError))?;
         crate::server::safe_id(id)?;
-        let Ok(_lock) = state.upload_locks[stripe(id)].try_lock() else {
+        let Some(_lock) = state.try_lock_upload(id) else {
             continue;
         };
         if quota::reap_upload(state, id, remaining)? {
             removed += 1;
         }
     }
-    state.cleanup_cursors.lock_or_recover().1 = jobs.next_cursor;
+    state.set_gc_job_cursor(jobs.next_cursor);
     Ok(removed)
 }
 
@@ -234,7 +230,7 @@ fn expire_stale_uploads(
             future = true;
             break;
         }
-        let Ok(_lock) = state.upload_locks[stripe(id)].try_lock() else {
+        let Some(_lock) = state.try_lock_upload(id) else {
             continue;
         };
         let Some(mut upload) = load::<Upload>(state, &upload_key(id))? else {
@@ -257,11 +253,11 @@ fn expire_stale_uploads(
             removed += 1;
         }
     }
-    state.cleanup_cursors.lock_or_recover().2 = if future || expired.next_cursor.is_none() {
+    state.set_ttl_upload_cursor(if future || expired.next_cursor.is_none() {
         None
     } else {
         last
-    };
+    });
     Ok(removed)
 }
 

@@ -44,10 +44,7 @@ pub(crate) async fn complete(
     let signature = completion_signature(&parts, &request_checksums)?;
     let id = req.input.upload_id;
     crate::server::safe_id(&id)?;
-    let lock = gateway.state.upload_locks[stripe(&id)]
-        .clone()
-        .lock_owned()
-        .await;
+    let lock = gateway.state.lock_upload(&id).await;
     let state = gateway.state.clone();
     let bucket = req.input.bucket;
     let key = req.input.key;

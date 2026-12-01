@@ -22,7 +22,7 @@ impl Locks {
         let prefix: Arc<str> = format!(
             "l/{}/",
             percent_encoding::utf8_percent_encode(
-                &scope.binding.id,
+                &scope.binding().id,
                 percent_encoding::NON_ALPHANUMERIC
             )
         )

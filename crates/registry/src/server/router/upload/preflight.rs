@@ -83,9 +83,7 @@ impl Plan {
         let (value, _) = crate::upload::get(state, repo, id, owner)?;
         let limit = self.check_value(state, &value, self.length)?;
         let (counters, _) = storage::counters(state)?;
-        let occupied = counters
-            .bytes
-            .saturating_add(state.inflight_bytes.load(Ordering::Acquire));
+        let occupied = counters.bytes.saturating_add(state.inflight_bytes());
         if self.length.is_some_and(|length| {
             length > 0
                 && occupied
