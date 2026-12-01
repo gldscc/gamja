@@ -53,7 +53,7 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages
 | [`crates/dashboard/`](../crates/dashboard/src/lib.rs) | React 19 + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui console source (`web/`), deterministic Vite production bundle (`ui/dist/`) under strict `script-src 'self'; style-src 'self'` CSP, bounded telemetry history, Vitest contract & CSP suite |
 | [`drivers/block/`](../drivers/block/README.md) | Linux kernel `blk-mq` + kTLS block driver (`map_slot.c` RCU maps, `tracefs` latency stats) |
 | [`deploy/`](../deploy/README.md) | Per-component Dockerfiles, 2-Zone Docker Compose (`compose*.yaml`), Helm charts (`controller`, `helm`, `charts/csi`), observability dashboards |
-| [`dev/`](../dev/README.md) | Chaos harness (`chaos/`), Compose/Helm/Registry test suites, benchmarks, historical verification logs |
+| [`dev/`](../dev/README.md) | Checks orchestration (`checks/`), chaos harness (`chaos/`), Helm render checks (`helm/`), and block CSI map test fixture |
 | [`examples/rag/`](../examples/rag/README.md) | Zero-dependency Python (`LangChain`/`LlamaIndex` adapters) and TypeScript (`fetch`) hybrid RAG SDKs |
 
 ## 2. Strict MSA Cargo DAG Isolation (`dev/checks/dag.sh`)
