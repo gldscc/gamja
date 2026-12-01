@@ -29,7 +29,7 @@ sha2 = "0.11"
 crc32fast = "1"
 base64 = "0.22"
 hex = "0.4"
-constant_time_eq = "0.4"
+constant_time_eq = "0.6"
 
 [dev-dependencies]
 hmac = "0.13"

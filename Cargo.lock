@@ -250,7 +250,7 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
  "cpufeatures 0.3.1",
 ]
 
@@ -367,6 +367,15 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "contracts"
@@ -992,7 +1001,7 @@ dependencies = [
  "arc-swap",
  "blake3",
  "bytes",
- "constant_time_eq",
+ "constant_time_eq 0.6.2",
  "contracts",
  "getrandom 0.4.3",
  "hooks",
@@ -1127,7 +1136,7 @@ dependencies = [
  "auth",
  "base64 0.22.1",
  "bytes",
- "constant_time_eq",
+ "constant_time_eq 0.6.2",
  "contracts",
  "hex",
  "hmac 0.12.1",
@@ -2802,7 +2811,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "constant_time_eq",
+ "constant_time_eq 0.6.2",
  "contracts",
  "crc32fast",
  "filesystem",
@@ -3612,7 +3621,7 @@ dependencies = [
  "arc-swap",
  "blake3",
  "bytes",
- "constant_time_eq",
+ "constant_time_eq 0.6.2",
  "contracts",
  "der",
  "getrandom 0.4.3",
