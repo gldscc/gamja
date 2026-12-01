@@ -332,7 +332,6 @@ pub(crate) fn checkpoint<'store>(
 mod tests {
     use super::*;
     use crate::{
-        Pool,
         approval::Runtime,
         gc::{OnlineGcConfig, OnlineGcEngine},
         replication::{
@@ -341,11 +340,7 @@ mod tests {
         },
     };
     use bytes::Bytes;
-    use contracts::{
-        agent::OnlineGcRequest,
-        replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
-    };
-    use std::thread;
+    use contracts::{agent::OnlineGcRequest, replication::AuthorityTerm};
     use volume::Limits;
 
     enum BatchOp<'a> {
@@ -387,16 +382,15 @@ mod tests {
 
     #[test]
     fn tkv1_extent_put_validates_bounds_and_replicates_with_online_gc_reclaim() -> Result<()> {
+        use crate::test_support::{DispatchWorkers, create_image, grp_id, rep_id};
         let dir = tempfile::tempdir()?;
         let limits = Limits::default();
-        let img_sa = dir.path().join("sa.img");
-        let img_p = dir.path().join("p.img");
-        let img_f = dir.path().join("f.img");
-        for p in [&img_sa, &img_p, &img_f] {
-            drop(Pool::create_image(p, 384 << 20, limits.clone())?);
-        }
+        let (img_sa, img_p, img_f) = (
+            create_image(dir.path(), "sa.img", 384 << 20, limits.clone())?,
+            create_image(dir.path(), "p.img", 384 << 20, limits.clone())?,
+            create_image(dir.path(), "f.img", 384 << 20, limits.clone())?,
+        );
 
-        // 1. Standalone validation + OnlineGcEngine protect/reclaim on `\x82ext/` extents.
         let rt_sa = Runtime::open(std::slice::from_ref(&img_sa), limits.clone())?;
         let ext_vec_key =
             b"\x82ext/vec/\x00\x00\x00\x00\x00\x00\x00\x01/\x00\x00\x00\x01/\x00\x00\x00\x00";
@@ -404,23 +398,18 @@ mod tests {
             b"\x82ext/vraw/\x00\x00\x00\x00\x00\x00\x00\x01/\x00\x00\x00\x01/\x00\x00\x00\x00";
         let tbl_key = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/meta/spfresh_dir";
 
-        // Reject OP_EXTENT_PUT on `\x82tbl/` and empty payload; reject OP_PUT on `\x82ext/`.
-        assert!(matches!(
-            rt_sa.commit_table_kv_batch(1, encode_batch(&[BatchOp::ExtentPut(tbl_key, 1, b"x")])),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            rt_sa
-                .commit_table_kv_batch(1, encode_batch(&[BatchOp::ExtentPut(ext_vec_key, 1, b"")])),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            rt_sa.commit_table_kv_batch(1, encode_batch(&[BatchOp::Put(ext_vec_key, b"bad")])),
-            Err(Error::InvalidArgument(_))
-        ));
+        for bad in [
+            BatchOp::ExtentPut(tbl_key, 1, b"x"),
+            BatchOp::ExtentPut(ext_vec_key, 1, b""),
+            BatchOp::Put(ext_vec_key, b"bad"),
+        ] {
+            assert!(matches!(
+                rt_sa.commit_table_kv_batch(1, encode_batch(&[bad])),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
 
-        let payload_vec = vec![0x5Au8; 16 * 1024];
-        let payload_raw = vec![0xA5u8; 64 * 1024];
+        let (payload_vec, payload_raw) = (vec![0x5Au8; 16 * 1024], vec![0xA5u8; 64 * 1024]);
         rt_sa.commit_table_kv_batch(
             1,
             encode_batch(&[
@@ -432,12 +421,12 @@ mod tests {
         rt_sa.pool().raw_store().seal_active_data_segments()?;
 
         let snap = rt_sa.pool().raw_store().snapshot()?;
-        let ext_vec = ExtentRef::decode(&snap.get(ext_vec_key)?.unwrap())?;
-        let ext_raw = ExtentRef::decode(&snap.get(ext_raw_key)?.unwrap())?;
-        assert_eq!(ext_vec.flags, 1);
-        assert_eq!(ext_raw.flags, 2);
-        let mut got_vec = vec![0u8; payload_vec.len()];
-        let mut got_raw_slice = vec![0u8; 1024];
+        let (ext_vec, ext_raw) = (
+            ExtentRef::decode(&snap.get(ext_vec_key)?.unwrap())?,
+            ExtentRef::decode(&snap.get(ext_raw_key)?.unwrap())?,
+        );
+        assert_eq!((ext_vec.flags, ext_raw.flags), (1, 2));
+        let (mut got_vec, mut got_raw_slice) = (vec![0u8; payload_vec.len()], vec![0u8; 1024]);
         let sub_addr = volume::Address {
             offset: ext_raw.address.offset + 4096,
             ..ext_raw.address
@@ -446,37 +435,27 @@ mod tests {
             (ext_vec.address, got_vec.as_mut_slice()),
             (sub_addr, got_raw_slice.as_mut_slice()),
         ])?;
-        assert_eq!(got_vec, payload_vec);
-        assert_eq!(got_raw_slice, &payload_raw[4096..5120]);
+        assert_eq!(
+            (&got_vec, &got_raw_slice[..]),
+            (&payload_vec, &payload_raw[4096..5120])
+        );
         drop(snap);
 
         let gc = OnlineGcEngine::for_runtime(rt_sa.clone(), OnlineGcConfig::default())?;
         let r_live = gc.run_once(OnlineGcRequest::default())?;
-        assert!(r_live.ran);
-        assert_eq!(r_live.reclaimed_bytes, 0);
-
-        // Delete both `\x82ext/` keys via TKV1 OP_DELETE and verify OnlineGcEngine reclaims segment.
+        assert!(r_live.ran && r_live.reclaimed_bytes == 0);
         rt_sa.commit_table_kv_batch(
             1,
             encode_batch(&[BatchOp::Delete(ext_vec_key), BatchOp::Delete(ext_raw_key)]),
         )?;
         let r_reclaim = gc.run_once(OnlineGcRequest::default())?;
-        assert!(r_reclaim.ran);
-        assert!(
-            r_reclaim.reclaimed_bytes >= SEGMENT_BYTES,
-            "expected OnlineGcEngine to reclaim deleted TKV1 extent segment, got {r_reclaim:?}"
-        );
-        drop(gc);
-        drop(rt_sa);
+        assert!(r_reclaim.ran && r_reclaim.reclaimed_bytes >= SEGMENT_BYTES);
+        drop((gc, rt_sa));
 
-        // 2. Quorum Primary -> Follower replication of TKV1 OP_EXTENT_PUT + crash replay.
         let rt_p = Runtime::open(std::slice::from_ref(&img_p), limits.clone())?;
         let rt_f = Runtime::open(std::slice::from_ref(&img_f), limits.clone())?;
         rt_f.set_follower_mode();
-
-        let group = ReplicaGroupId([21; 16]);
-        let rep_p = ReplicaId([1; 16]);
-        let rep_f = ReplicaId([2; 16]);
+        let (group, rep_p, rep_f) = (grp_id(21), rep_id(1), rep_id(2));
         let applier_f = Arc::new(ReplicaApplier::new(
             group,
             rep_f,
@@ -505,18 +484,7 @@ mod tests {
             AuthorityTerm::ZERO,
         )?;
         rt_p.attach_quorum(coord.clone())?;
-
-        let rt_worker = rt_p.clone();
-        let worker = thread::spawn(move || -> Result<()> {
-            while !rt_worker.is_closed_and_idle()? {
-                match rt_worker.dispatch_batch(Duration::from_millis(10)) {
-                    Ok(_) => {}
-                    Err(Error::OutcomeUnknown(_)) => break,
-                    Err(err) => return Err(err),
-                }
-            }
-            Ok(())
-        });
+        let workers = DispatchWorkers::start(&rt_p, 1);
 
         rt_p.commit_table_kv_batch(
             7,
@@ -527,29 +495,26 @@ mod tests {
         )?;
         for rt in [&rt_p, &rt_f] {
             let snap = rt.pool().raw_store().snapshot()?;
-            let e_v = ExtentRef::decode(&snap.get(ext_vec_key)?.unwrap())?;
-            let e_r = ExtentRef::decode(&snap.get(ext_raw_key)?.unwrap())?;
-            let mut out_v = vec![0u8; payload_vec.len()];
-            let mut out_r = vec![0u8; payload_raw.len()];
+            let (ev, er) = (
+                ExtentRef::decode(&snap.get(ext_vec_key)?.unwrap())?,
+                ExtentRef::decode(&snap.get(ext_raw_key)?.unwrap())?,
+            );
+            let (mut ov, mut or) = (vec![0u8; payload_vec.len()], vec![0u8; payload_raw.len()]);
             snap.read_bytes_batch(&mut [
-                (e_v.address, out_v.as_mut_slice()),
-                (e_r.address, out_r.as_mut_slice()),
+                (ev.address, ov.as_mut_slice()),
+                (er.address, or.as_mut_slice()),
             ])?;
-            assert_eq!(out_v, payload_vec);
-            assert_eq!(out_r, payload_raw);
+            assert_eq!((ov, or), (payload_vec.clone(), payload_raw.clone()));
         }
-
-        rt_p.close_admission()?;
-        worker.join().expect("dispatch worker panicked")?;
+        workers.shutdown()?;
         coord.shutdown();
         drop((coord, rt_p, rt_f));
 
-        // Crash reopen without checkpointing on Follower verifies local extent materialization.
         let reopened_f = Runtime::open(std::slice::from_ref(&img_f), limits)?;
         let snap_f = reopened_f.pool().raw_store().snapshot()?;
-        let e_v = ExtentRef::decode(&snap_f.get(ext_vec_key)?.unwrap())?;
+        let ev = ExtentRef::decode(&snap_f.get(ext_vec_key)?.unwrap())?;
         let mut out_v = vec![0u8; payload_vec.len()];
-        snap_f.read_bytes(e_v.address, &mut out_v)?;
+        snap_f.read_bytes(ev.address, &mut out_v)?;
         assert_eq!(out_v, payload_vec);
         Ok(())
     }

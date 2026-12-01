@@ -474,33 +474,35 @@ mod tests {
 
     #[test]
     fn inline_key_value_borrowed_lookup_and_roundtrip() -> Result<()> {
-        assert!(std::mem::size_of::<Key>() <= 72);
-        assert!(std::mem::size_of::<Value>() <= 64);
+        assert!(std::mem::size_of::<Key>() <= 72 && std::mem::size_of::<Value>() <= 64);
 
-        // Verify compact InlineBytes storage vs Heap fallback boundaries for both Key(62) and Value(54).
-        let k_compact = KeyRef::Inline(&[b'k'; 62]).owned();
-        let k_heap = KeyRef::Inline(&[b'k'; 63]).owned();
-        assert!(matches!(k_compact, Key::Inline(InlineBytes::Inline { .. })));
-        assert!(matches!(k_heap, Key::Inline(InlineBytes::Heap(_))));
-        assert_ne!(k_compact, k_heap);
+        let (k_compact, k_heap) = (
+            KeyRef::Inline(&[b'k'; 62]).owned(),
+            KeyRef::Inline(&[b'k'; 63]).owned(),
+        );
+        assert!(
+            matches!(k_compact, Key::Inline(InlineBytes::Inline { .. }))
+                && matches!(k_heap, Key::Inline(InlineBytes::Heap(_)))
+                && k_compact != k_heap
+        );
         assert_eq!(
             KeyRef::Inline(&[b'k'; 62]).owned(),
             Key::Inline(InlineBytes::Heap(vec![b'k'; 62]))
         );
 
-        let v_compact = ValueRef::Inline(&[b'v'; 54]).owned();
-        let v_heap = ValueRef::Inline(&[b'v'; 55]).owned();
-        assert!(matches!(
-            v_compact,
-            Value::Inline(InlineBytes::Inline { .. })
-        ));
-        assert!(matches!(v_heap, Value::Inline(InlineBytes::Heap(_))));
+        let (v_compact, v_heap) = (
+            ValueRef::Inline(&[b'v'; 54]).owned(),
+            ValueRef::Inline(&[b'v'; 55]).owned(),
+        );
+        assert!(
+            matches!(v_compact, Value::Inline(InlineBytes::Inline { .. }))
+                && matches!(v_heap, Value::Inline(InlineBytes::Heap(_)))
+        );
         assert_eq!(
             ValueRef::Inline(&[b'v'; 54]).owned(),
             Value::Inline(InlineBytes::Heap(vec![b'v'; 54]))
         );
 
-        // Full tree roundtrip across empty, compact inline, heap inline (up to 256), packed, and external.
         let dir = tempfile::tempdir()?;
         let mut group = Group::create_image(dir.path().join("tree-inline"), 32 << 20)?;
         let rows: Vec<(Vec<u8>, Vec<u8>)> = vec![
@@ -517,15 +519,19 @@ mod tests {
             tree = tree.insert(&mut group, k, v)?;
         }
 
-        // Identical inline insert is a no-op without extra page writes or inline read copies.
-        let before_copies = Value::inline_read_copies();
-        let before_tail = group.stats().devices[0].append_tail;
-        let same = tree.insert(&mut group, b"p/01-v54", &[1u8; 54])?;
-        assert_eq!(same, tree);
-        assert_eq!(Value::inline_read_copies(), before_copies);
-        assert_eq!(group.stats().devices[0].append_tail, before_tail);
+        let (before_copies, before_tail) = (
+            Value::inline_read_copies(),
+            group.stats().devices[0].append_tail,
+        );
+        assert_eq!(tree.insert(&mut group, b"p/01-v54", &[1u8; 54])?, tree);
+        assert_eq!(
+            (
+                Value::inline_read_copies(),
+                group.stats().devices[0].append_tail
+            ),
+            (before_copies, before_tail)
+        );
 
-        // Point lookup + visit_inline_sorted + Cursor::next_where + visit_prefix_changes.
         for (k, v) in &rows {
             assert_eq!(tree.get(&group, k)?.as_deref(), Some(v.as_slice()));
         }
@@ -540,18 +546,16 @@ mod tests {
             vec![
                 (0, Some(Vec::new())),
                 (1, Some(vec![1u8; 54])),
-                (2, Some(vec![2u8; 55])),
+                (2, Some(vec![2u8; 55]))
             ]
         );
 
-        let mut cursor = tree.cursor(None)?;
-        let mut filtered = Vec::new();
-        while let Some((k, v)) = cursor.next_where(&group, |k| k.starts_with(b"p/01"))? {
-            filtered.push((k, v));
+        let (mut cursor, mut filtered) = (tree.cursor(None)?, Vec::new());
+        while let Some(kv) = cursor.next_where(&group, |k| k.starts_with(b"p/01"))? {
+            filtered.push(kv);
         }
         assert_eq!(filtered, vec![(b"p/01-v54".to_vec(), vec![1u8; 54])]);
 
-        // Prefix delta with inline values avoids inline read copies and captures all changes.
         let next = tree.apply_batch(
             &mut group,
             &[
@@ -569,19 +573,18 @@ mod tests {
                 },
             ],
         )?;
-        let mut delta = Vec::new();
-        let before_delta_copies = Value::inline_read_copies();
+        let (mut delta, before_delta) = (Vec::new(), Value::inline_read_copies());
         tree.visit_prefix_changes(&group, &next, &group, b"p/", |k, v| {
             delta.push((k.to_vec(), v.map(<[u8]>::to_vec)));
             Ok(())
         })?;
-        assert_eq!(Value::inline_read_copies(), before_delta_copies);
+        assert_eq!(Value::inline_read_copies(), before_delta);
         assert_eq!(
             delta,
             vec![
                 (b"p/01-v54".to_vec(), Some(vec![9u8; 40])),
                 (b"p/02-v55".to_vec(), None),
-                (b"p/03-new".to_vec(), Some(vec![8u8; 200])),
+                (b"p/03-new".to_vec(), Some(vec![8u8; 200]))
             ]
         );
         Ok(())
@@ -594,29 +597,22 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let mut group = Group::create_image(dir.path().join("wiskey"), 32 << 20)?;
-        let small_val = vec![0x11u8; 128];
-        let large_val = vec![0x88u8; 8192];
-
+        let (small_val, large_val) = (vec![0x11u8; 128], vec![0x88u8; 8192]);
         let mut tree = Tree::empty();
         tree = tree.insert(&mut group, b"meta/small", &small_val)?;
         tree = tree.insert(&mut group, b"meta/large", &large_val)?;
 
-        // Inspect decoded leaf entries directly: 128 B is Inline, 8 KiB is External Address.
-        let root_addr = tree.root().expect("non-empty tree root");
-        let root_page = group.read_verified_page(root_addr)?;
+        let root_page = group.read_verified_page(tree.root().expect("non-empty tree root"))?;
         let Node::Leaf(entries) = Node::decode(&group, &root_page)? else {
-            panic!("expected single leaf root");
+            panic!()
         };
-        assert_eq!(entries.len(), 2);
-        assert!(matches!(
-            entries[0].value,
-            Value::External { length: 8192, .. }
-        ));
+        assert!(
+            entries.len() == 2 && matches!(entries[0].value, Value::External { length: 8192, .. })
+        );
         assert!(
             matches!(entries[1].value, Value::Inline(ref b) if b.as_slice() == small_val.as_slice())
         );
 
-        // `visit_prefix_value_headers` returns inline 128 B slice and None + length for 8 KiB overflow.
         let mut headers = Vec::new();
         tree.visit_prefix_value_headers(&group, b"meta/", |key, len, inline| {
             headers.push((key.to_vec(), len, inline.map(<[u8]>::to_vec)));
@@ -626,11 +622,16 @@ mod tests {
             headers,
             vec![
                 (b"meta/large".to_vec(), 8192, None),
-                (b"meta/small".to_vec(), 128, Some(small_val.clone())),
+                (b"meta/small".to_vec(), 128, Some(small_val.clone()))
             ]
         );
-        assert_eq!(tree.get(&group, b"meta/small")?, Some(small_val));
-        assert_eq!(tree.get(&group, b"meta/large")?, Some(large_val));
+        assert_eq!(
+            (
+                tree.get(&group, b"meta/small")?,
+                tree.get(&group, b"meta/large")?
+            ),
+            (Some(small_val), Some(large_val))
+        );
         Ok(())
     }
 }

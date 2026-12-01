@@ -2,12 +2,12 @@ use super::*;
 use model::ObjectCondition;
 use std::{thread, time::Instant};
 
-fn spec(id: &str, path: PathBuf, media: MediaClass, shards: Option<usize>) -> DiskSpec {
+fn spec(id: &str, path: PathBuf, media_class: MediaClass, shards: Option<usize>) -> DiskSpec {
     DiskSpec {
         disk_id: id.into(),
         control_path: path,
         devices: vec![],
-        media_class: media,
+        media_class,
         shards_override: shards,
     }
 }
@@ -19,10 +19,10 @@ fn put(pool: &Pool, ds: DatasetId, key: &str, data: &[u8]) -> Result<()> {
 }
 
 fn check_obj(pool: &Pool, ds: DatasetId, key: &str, expected: &[u8]) -> Result<()> {
-    let objects = pool.user_objects();
-    let info = objects.head_object(ds, key)?;
+    let objs = pool.user_objects();
+    let info = objs.head_object(ds, key)?;
     let mut out = Vec::new();
-    objects.get_range(&info, 0, info.size, &mut out)?;
+    objs.get_range(&info, 0, info.size, &mut out)?;
     assert_eq!(out, expected);
     Ok(())
 }
@@ -32,20 +32,24 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
     let dir = tempfile::tempdir()?;
     let p = dir.path();
 
-    // 1. HDD ALWAYS creates strictly 1 Micro-Store per disk even when shards_override is set.
-    let hdd = spec("hdd-0", p.join("hdd0.img"), MediaClass::Hdd, Some(4));
-    let cfg_multi = MicroStoreConfig {
-        nvme_shards_per_disk: 4,
-        ssd_shards_per_disk: 2,
-        ..Default::default()
-    };
-    let hdd_router = MicroStoreRouter::open(cfg_multi, vec![hdd])?;
-    assert_eq!(hdd_router.shards().len(), 1);
-    assert_eq!(hdd_router.shards()[0].media_class, MediaClass::Hdd);
-    assert!(p.join("hdd0.img").is_file());
+    let hdd_router = MicroStoreRouter::open(
+        MicroStoreConfig {
+            nvme_shards_per_disk: 4,
+            ssd_shards_per_disk: 2,
+            ..Default::default()
+        },
+        vec![spec("hdd-0", p.join("hdd0.img"), MediaClass::Hdd, Some(4))],
+    )?;
+    assert_eq!(
+        (
+            hdd_router.shards().len(),
+            hdd_router.shards()[0].media_class,
+            p.join("hdd0.img").is_file()
+        ),
+        (1, MediaClass::Hdd, true)
+    );
     drop(hdd_router);
 
-    // 2. NVMe K=1 single-path parity: opens/creates single file path directly.
     let single_path = p.join("nvme-single.img");
     let make_single = || DiskSpec {
         devices: vec![single_path.clone()],
@@ -60,7 +64,6 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
         b"single-path-ok",
     )?;
     drop(single);
-    // Re-open existing single-path image cleanly.
     let reopened = MicroStoreRouter::open(MicroStoreConfig::default(), vec![make_single()])?;
     assert_eq!(reopened.shards().len(), 1);
     check_obj(
@@ -71,22 +74,29 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
     )?;
     drop(reopened);
 
-    // 3. NVMe K=3 creates 3 independent Micro-Stores with isolated COW roots & stores.
-    let multi_disk = spec("nvme-3x", p.join("nvme-3x"), MediaClass::Nvme, Some(3));
     let multi = MicroStoreRouter::open(
         MicroStoreConfig {
             approval_root: Some(p.join("approval")),
             nvme_shards_per_disk: 4,
             ..Default::default()
         },
-        vec![multi_disk],
+        vec![spec(
+            "nvme-3x",
+            p.join("nvme-3x"),
+            MediaClass::Nvme,
+            Some(3),
+        )],
     )?;
     let shards = multi.shards();
     assert_eq!(shards.len(), 3);
-    let store_ids: BTreeSet<[u8; 16]> = shards.iter().map(|s| s.store.id()).collect();
-    assert_eq!(store_ids.len(), 3, "each shard must own a distinct Store");
-
-    // Deterministic routing returns the same shard repeatedly.
+    assert_eq!(
+        shards
+            .iter()
+            .map(|s| s.store.id())
+            .collect::<BTreeSet<_>>()
+            .len(),
+        3
+    );
     assert_eq!(
         multi.shard_for_key(b"object-alpha").shard_id,
         multi.shard_for_key(b"object-alpha").shard_id
@@ -102,7 +112,7 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
 fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let p = dir.path();
-    let disks: Vec<DiskSpec> = (0..4u8)
+    let disks: Vec<_> = (0..4u8)
         .map(|i| {
             spec(
                 &format!("nvme-{i}"),
@@ -115,7 +125,6 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
     let router = Arc::new(MicroStoreRouter::open(MicroStoreConfig::default(), disks)?);
     assert_eq!(router.shards().len(), 4);
 
-    // Drive 4 parallel writer threads across the 4 independent Micro-Stores (zero shared mutex).
     let start = Instant::now();
     let shards = router.shards();
     thread::scope(|scope| -> Result<()> {
@@ -143,13 +152,11 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
         }
         Ok(())
     })?;
-    let elapsed = start.elapsed();
     assert!(
-        elapsed.as_secs() < 30,
-        "4-shard parallel writes took unexpectedly long: {elapsed:?}"
+        start.elapsed().as_secs() < 30,
+        "4-shard parallel writes took unexpectedly long"
     );
 
-    // Verify deterministic distribution before hot-add and live hot-disk addition without downtime.
     let mut pre_counts = std::collections::BTreeMap::<u32, usize>::new();
     for i in 0..400u32 {
         *pre_counts
@@ -158,21 +165,20 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
     }
     assert_eq!(pre_counts.len(), 4);
 
-    // Concurrently read/route on existing shards while hot-adding a 2-shard NVMe disk live!
-    let reader_router = Arc::clone(&router);
-    let reader = thread::spawn(move || -> Result<()> {
-        for i in 0..50u32 {
-            assert!(
-                reader_router
-                    .shard_for_key(format!("live-{i}").as_bytes())
-                    .store
-                    .generation()?
-                    >= 1
-            );
+    let reader = thread::spawn({
+        let r = Arc::clone(&router);
+        move || -> Result<()> {
+            for i in 0..50u32 {
+                assert!(
+                    r.shard_for_key(format!("live-{i}").as_bytes())
+                        .store
+                        .generation()?
+                        >= 1
+                );
+            }
+            Ok(())
         }
-        Ok(())
     });
-
     let hot_ids = router.add_disk(spec(
         "nvme-hot-4",
         p.join("nvme-hot-4"),
@@ -180,12 +186,9 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
         Some(2),
     ))?;
     reader.join().expect("reader thread panicked")?;
-
     assert_eq!(hot_ids, vec![4, 5]);
     let live_shards = router.shards();
     assert_eq!(live_shards.len(), 6);
-
-    // Existing shard data remains intact and readable after live swap, and new shards accept writes!
     check_obj(
         &live_shards[0].pool,
         DatasetId(100),
@@ -204,6 +207,5 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
         DatasetId(200),
         "hot-disk-obj",
         b"live-capacity-added",
-    )?;
-    Ok(())
+    )
 }

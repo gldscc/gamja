@@ -262,8 +262,7 @@ mod tests {
             None,
             Limits::default(),
         )?;
-        let original_id = pool.id();
-        let anchor = pool.shared_anchor()?;
+        let (original_id, anchor) = (pool.id(), pool.shared_anchor()?);
         let mut writer = pool.store.begin_write()?;
         writer.inject_fault(Some(FaultInjection {
             event: 1,
@@ -286,12 +285,13 @@ mod tests {
             Err(Error::Conflict(_))
         ));
 
-        // Complete binding on a clean reopen of the raw Store.
         let store = Pool::open_store(Group::open(&paths)?, Limits::default())?;
-        assert!(store.get(BINDING)?.is_none());
-        for shard in SHARDS {
-            assert!(!Shard::has_binding(&store, shard)?);
-        }
+        assert!(
+            store.get(BINDING)?.is_none()
+                && SHARDS
+                    .iter()
+                    .all(|&s| !Shard::has_binding(&store, s).unwrap())
+        );
         let pool = Pool::from_open_store(store, None)?;
         let lanes = pool.bind_to_shared()?;
         drop((lanes, pool));
@@ -312,15 +312,14 @@ mod tests {
             crate::gc::Options::default(),
             Duration::from_secs(2),
         )?;
-
         let bound_dir = Shard::instance_directory(&anchor, id);
         std::fs::rename(bound_dir.join("1"), bound_dir.join("missing-lane"))?;
-        assert!(Pool::open_shared::<(), 4>(&paths, None, Limits::default()).is_err());
-        assert!(Pool::open(&paths, Limits::default()).is_err());
-        assert!(!bound_dir.join("1").exists());
-        assert!(orphan.exists());
+        assert!(
+            Pool::open_shared::<(), 4>(&paths, None, Limits::default()).is_err()
+                && Pool::open(&paths, Limits::default()).is_err()
+        );
+        assert!(!bound_dir.join("1").exists() && orphan.exists());
 
-        // Format tag accepts only the current canonical tag.
         crate::owner::format::check(Some(crate::owner::format::FORMAT))?;
         for invalid in [
             None,
@@ -334,33 +333,28 @@ mod tests {
             ));
         }
 
-        // Explicit approval directory validation fails closed on invalid paths.
-        let file = dir.path().join("not-a-dir");
+        let (file, real_dir, link) = (
+            dir.path().join("not-a-dir"),
+            dir.path().join("approval"),
+            dir.path().join("approval-link"),
+        );
         fs::write(&file, b"file")?;
-        let real_dir = dir.path().join("approval");
         fs::create_dir(&real_dir)?;
-        let link = dir.path().join("approval-link");
         std::os::unix::fs::symlink(&real_dir, &link)?;
-        for (candidate, must_exist) in [
+        for (cand, must_exist) in [
             (Path::new("relative/approval"), false),
             (Path::new("/dev"), false),
             (Path::new("/dev/gamja-approval"), false),
             (file.as_path(), false),
             (link.as_path(), false),
+            (dir.path().join("missing-parent/child").as_path(), false),
+            (dir.path().join("not-yet-created").as_path(), true),
         ] {
             assert!(matches!(
-                validate_explicit_approval_dir(candidate, must_exist),
+                validate_explicit_approval_dir(cand, must_exist),
                 Err(Error::InvalidArgument(_))
             ));
         }
-        assert!(matches!(
-            validate_explicit_approval_dir(&dir.path().join("missing-parent/child"), false),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            validate_explicit_approval_dir(&dir.path().join("not-yet-created"), true),
-            Err(Error::InvalidArgument(_))
-        ));
         assert!(
             validate_explicit_approval_dir(&dir.path().join("not-yet-created"), false)?
                 .is_absolute()

@@ -12,18 +12,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::Pool::create_image(
             dir.path().join("files-port.img"),
-            256 * 1024 * 1024,
+            256 << 20,
             volume::Limits::default(),
         )
         .unwrap();
         let port = pool.files_port(DatasetId(11), true).unwrap();
-
         let info = port.export_info().unwrap();
-        assert_eq!(info.dataset_id(), DatasetId(11));
-        assert_eq!(info.root, 1);
-        assert!(info.write_batch_limit.is_some());
+        assert_eq!(
+            (
+                info.dataset_id(),
+                info.root,
+                info.write_batch_limit.is_some()
+            ),
+            (DatasetId(11), 1, true)
+        );
 
-        // Create file + write_group with authoritative precondition check.
         let file_inode = port
             .create(
                 info.root,
@@ -41,96 +44,73 @@ mod tests {
         let attrs = port.getattr(file_inode).unwrap();
         assert_eq!(attrs.kind, FileKind::File);
 
-        let block_a = vec![0x11u8; filesystem::BLOCK_BYTES];
-        let block_b = vec![0x22u8; filesystem::BLOCK_BYTES];
-        // Rejected when unauthorized user attempts write_group.
-        let denied = port
-            .write_group(&[
+        let (block_a, block_b) = (
+            vec![0x11u8; filesystem::BLOCK_BYTES],
+            vec![0x22u8; filesystem::BLOCK_BYTES],
+        );
+        let make_ops = |uid: u32| {
+            let pre = Some(WritePrecondition {
+                expected_generation: Some(attrs.generation),
+                require_regular_file: true,
+                caller_uid: Some(uid),
+                caller_gids: vec![uid],
+            });
+            vec![
                 WriteOp {
                     inode: file_inode,
                     offset: 0,
                     data: block_a.clone(),
-                    precondition: Some(WritePrecondition {
-                        expected_generation: Some(attrs.generation),
-                        require_regular_file: true,
-                        caller_uid: Some(2000),
-                        caller_gids: vec![2000],
-                    }),
+                    precondition: pre.clone(),
                 },
                 WriteOp {
                     inode: file_inode,
                     offset: filesystem::BLOCK_BYTES as u64,
                     data: block_b.clone(),
-                    precondition: Some(WritePrecondition {
-                        expected_generation: Some(attrs.generation),
-                        require_regular_file: true,
-                        caller_uid: Some(2000),
-                        caller_gids: vec![2000],
-                    }),
+                    precondition: pre,
                 },
-            ])
-            .unwrap_err();
+            ]
+        };
         assert_eq!(
-            denied,
+            port.write_group(&make_ops(2000)).unwrap_err(),
             WriteGroupError::Rejected {
                 inode: file_inode,
-                error: FilesError::Access,
+                error: FilesError::Access
             }
         );
-
-        // Authorized owner succeeds atomically.
-        let counts = port
-            .write_group(&[
-                WriteOp {
-                    inode: file_inode,
-                    offset: 0,
-                    data: block_a.clone(),
-                    precondition: Some(WritePrecondition {
-                        expected_generation: Some(attrs.generation),
-                        require_regular_file: true,
-                        caller_uid: Some(1000),
-                        caller_gids: vec![1000],
-                    }),
-                },
-                WriteOp {
-                    inode: file_inode,
-                    offset: filesystem::BLOCK_BYTES as u64,
-                    data: block_b.clone(),
-                    precondition: Some(WritePrecondition {
-                        expected_generation: Some(attrs.generation),
-                        require_regular_file: true,
-                        caller_uid: Some(1000),
-                        caller_gids: vec![1000],
-                    }),
-                },
-            ])
-            .unwrap();
-        assert_eq!(counts, vec![filesystem::BLOCK_BYTES; 2]);
+        assert_eq!(
+            port.write_group(&make_ops(1000)).unwrap(),
+            vec![filesystem::BLOCK_BYTES; 2]
+        );
 
         let mut streamed = Vec::new();
-        let copied = port
-            .read_stream(
+        assert_eq!(
+            port.read_stream(
                 file_inode,
                 None,
                 0,
                 (filesystem::BLOCK_BYTES * 2) as u64,
-                &mut streamed,
+                &mut streamed
             )
-            .unwrap();
-        assert_eq!(copied, (filesystem::BLOCK_BYTES * 2) as u64);
-        assert_eq!(&streamed[..filesystem::BLOCK_BYTES], block_a.as_slice());
-        assert_eq!(&streamed[filesystem::BLOCK_BYTES..], block_b.as_slice());
+            .unwrap(),
+            (filesystem::BLOCK_BYTES * 2) as u64
+        );
+        assert_eq!(
+            (
+                &streamed[..filesystem::BLOCK_BYTES],
+                &streamed[filesystem::BLOCK_BYTES..]
+            ),
+            (block_a.as_slice(), block_b.as_slice())
+        );
 
-        // Properties get/patch + replace_file + metadata_for_version + tree_edit copy.
-        let updated = port.getattr(file_inode).unwrap();
+        let u = port.getattr(file_inode).unwrap();
         let patched = port
             .properties_patch(
                 info.root,
                 "alpha.bin",
                 EntryCondition::Version {
-                    inode: updated.inode,
-                    generation: updated.generation,
-                    change: updated.change,
+                    inode: u.inode,
+                    generation: u.generation,
+                    change: u.change,
                 },
                 &[PropertyChange {
                     set: true,
@@ -144,7 +124,6 @@ mod tests {
             .unwrap();
         assert_eq!(port.properties_get(patched.inode).unwrap().len(), 1);
 
-        let mut payload = Cursor::new(b"hello-remote-files".to_vec());
         let replaced = port
             .replace_file(
                 info.root,
@@ -152,15 +131,13 @@ mod tests {
                 EntryCondition::Missing,
                 b"text/plain",
                 None,
-                &mut payload,
+                &mut Cursor::new(b"hello-remote-files".to_vec()),
             )
             .unwrap();
-        assert_eq!(replaced.size, 18);
         let (digest, meta) = port
             .metadata_for_version(replaced.inode, replaced.generation, replaced.change)
             .unwrap();
-        assert!(digest.is_some());
-        assert_eq!(meta, b"text/plain");
+        assert!(replaced.size == 18 && digest.is_some() && meta == b"text/plain");
 
         let dir_inode = port
             .create(
@@ -174,7 +151,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let src_attrs = port.getattr(dir_inode).unwrap();
+        let src = port.getattr(dir_inode).unwrap();
         let epoch = port.tree_epoch().unwrap();
         let copied_dir = port
             .tree_edit(
@@ -184,9 +161,9 @@ mod tests {
                         parent: info.root,
                         name: "src".into(),
                         condition: EntryCondition::Version {
-                            inode: src_attrs.inode,
-                            generation: src_attrs.generation,
-                            change: src_attrs.change,
+                            inode: src.inode,
+                            generation: src.generation,
+                            change: src.change,
                         },
                     },
                     target: TreeEntrySpec {
@@ -200,7 +177,9 @@ mod tests {
                 &AtomicBool::new(false),
             )
             .unwrap();
-        assert_eq!(copied_dir.kind, FileKind::Directory);
-        assert_eq!(port.parent(copied_dir.inode).unwrap(), info.root);
+        assert_eq!(
+            (copied_dir.kind, port.parent(copied_dir.inode).unwrap()),
+            (FileKind::Directory, info.root)
+        );
     }
 }

@@ -328,11 +328,12 @@ mod tests {
     #[test]
     fn replacement_proof_verification_and_targeted_witness_repair_on_open() -> Result<()> {
         use format::transition::{Phase, Record, TARGET_OFFSET};
-
-        let directory = tempfile::tempdir()?;
-        let source = directory.path().join("source.img");
-        let target = directory.path().join("target.img");
-        let capacity = 64 << 20;
+        let dir = tempfile::tempdir()?;
+        let (source, target, capacity) = (
+            dir.path().join("source.img"),
+            dir.path().join("target.img"),
+            64 << 20,
+        );
         let mut group = Group::create_image(&source, capacity)?;
         let original = group.append_page(&[3; PAGE_BYTES])?;
         group.commit_app_data(Some(original))?;
@@ -346,12 +347,11 @@ mod tests {
             .write(true)
             .open(&target)?;
         let read_page = |offset| -> Result<[u8; PAGE_BYTES]> {
-            let mut bytes = [0; PAGE_BYTES];
-            file.read_exact_at(&mut bytes, offset)?;
-            Ok(bytes)
+            let mut b = [0; PAGE_BYTES];
+            file.read_exact_at(&mut b, offset)?;
+            Ok(b)
         };
 
-        // 1. Pending target proof requires exact header match before open repairs it to ActivatedTarget.
         let activated = Record::decode(&read_page(TARGET_OFFSET)?)?;
         assert_eq!(activated.phase, Phase::ActivatedTarget);
         let mut pending = activated.clone();
@@ -364,20 +364,22 @@ mod tests {
             Err(Error::Conflict(_))
         ));
         let inspected = Group::open_image_for_inspection(&target)?;
-        assert_eq!(inspected.io_events(), 0);
+        assert_eq!(
+            (inspected.io_events(), read_page(TARGET_OFFSET)?),
+            (0, matching)
+        );
         drop(inspected);
-        assert_eq!(read_page(TARGET_OFFSET)?, matching);
         drop(Group::open(paths)?);
         assert_eq!(read_page(TARGET_OFFSET)?, activated.encode());
 
-        // 2. Advance generation, verify mismatched header/future generation proofs fail closed, and repair a single torn witness.
         let mut group = Group::open_without_repair(paths)?;
         let newest = group.append_page(&[7; PAGE_BYTES])?;
         let generation = group.commit_app_data(Some(newest))?;
-        let expected_root = group.committed.clone();
-        let header = group.devices[0].header.clone();
-        let [damaged, surviving] = format::WITNESS_BANKS[group.root_slot];
-        let previous = format::WITNESS_BANKS[1 - group.root_slot];
+        let (expected_root, header) = (group.committed.clone(), group.devices[0].header.clone());
+        let ([damaged, surviving], previous) = (
+            format::WITNESS_BANKS[group.root_slot],
+            format::WITNESS_BANKS[1 - group.root_slot],
+        );
         drop(group);
 
         let mut wrong_header = activated.clone();
@@ -395,10 +397,9 @@ mod tests {
                 Group::open_without_repair(paths),
                 Group::open_image_for_inspection(&target),
             ] {
-                assert!(matches!(
-                    result,
-                    Err(Error::Corruption(msg)) if msg == "replacement activation identity mismatch"
-                ));
+                assert!(
+                    matches!(result, Err(Error::Corruption(m)) if m == "replacement activation identity mismatch")
+                );
             }
             assert_eq!(read_page(TARGET_OFFSET)?, encoded);
         }
@@ -445,19 +446,17 @@ mod tests {
     #[test]
     fn open_rejects_conflicting_witnesses_nonblank_init_and_preserves_pages_without_repair()
     -> Result<()> {
-        // 1. Conflicting latest witness in both banks is rejected across every open/inspect path.
         for commits in 1..=2u8 {
-            let directory = tempfile::tempdir()?;
-            let path = directory.path().join("banked.img");
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("banked.img");
             let mut group = Group::create_image(&path, 1 << 20)?;
             for value in 1..=commits {
                 let root = group.append_page(&[value; PAGE_BYTES])?;
                 group.commit_app_data(Some(root))?;
             }
-            let slot = group.root_slot;
-            let header = group.devices[0].header.clone();
-            let [latest, _] = format::WITNESS_BANKS[slot];
-            let [opposite, _] = format::WITNESS_BANKS[1 - slot];
+            let (slot, header) = (group.root_slot, group.devices[0].header.clone());
+            let ([latest, _], [opposite, _]) =
+                (format::WITNESS_BANKS[slot], format::WITNESS_BANKS[1 - slot]);
             drop(group);
 
             let file = std::fs::OpenOptions::new()
@@ -476,30 +475,26 @@ mod tests {
                 Group::open_without_repair(paths).map(drop),
                 Group::open(paths).map(drop),
             ] {
-                assert!(matches!(
-                    result,
-                    Err(Error::Corruption(msg)) if msg == "conflicting commit witnesses"
-                ));
+                assert!(
+                    matches!(result, Err(Error::Corruption(m)) if m == "conflicting commit witnesses")
+                );
             }
             file.write_all_at(&saved, opposite)?;
             direct_io::sync_raw_file(&file)?;
             drop(Group::open_without_repair(paths)?);
         }
 
-        // 2. Guarded initialization refuses existing or nonblank control/data areas without overwriting.
         {
-            let directory = tempfile::tempdir()?;
-            let path = directory.path().join("blank.img");
-            let group = Group::initialize_if_blank(Physical::create_image(&path, 16 << 20)?)?;
-            let id = group.id();
-            drop(group);
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("blank.img");
+            let id = Group::initialize_if_blank(Physical::create_image(&path, 16 << 20)?)?.id();
             assert!(matches!(
                 Group::initialize_if_blank(Physical::open(&path)?),
                 Err(Error::Conflict(_))
             ));
             assert_eq!(Group::open(std::slice::from_ref(&path))?.id(), id);
 
-            let unknown = directory.path().join("unknown.img");
+            let unknown = directory_path_img(&dir, "unknown.img");
             let physical = Physical::create_image(&unknown, 16 << 20)?;
             physical.file.write_at(&[9], format::DATA_START + 1)?;
             drop(physical);
@@ -512,9 +507,8 @@ mod tests {
             assert_eq!(byte, [0]);
         }
 
-        // 3. open_without_repair and open_image_for_inspection never modify recoverable witness/activation pages.
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("pool.img");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pool.img");
         let mut group = Group::create_image(&path, 64 << 20)?;
         let root = group.append_page(&[7; PAGE_BYTES])?;
         group.commit_app_data(Some(root))?;
@@ -545,5 +539,9 @@ mod tests {
             drop(Group::open_without_repair(paths)?);
         }
         Ok(())
+    }
+
+    fn directory_path_img(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+        dir.path().join(name)
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{create_store, open_store};
 use std::{
     sync::{Barrier, atomic::AtomicBool},
     thread,
@@ -9,28 +10,22 @@ use std::{
 fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits::for_memory_budget(8 * 1024 * 1024)?;
-    let store = Store::new(
-        Group::create_image(dir.path().join("obs.img"), 256 * 1024 * 1024)?,
-        limits.clone(),
-    )?;
+    let store = create_store(dir.path(), "obs.img", 256 * 1024 * 1024, limits.clone());
 
-    // 1. Pinned snapshot age tracking across Snapshot (EpochSlot) & try_clone (Overflow).
     assert_eq!(store.oldest_pinned_snapshot_age_secs(), 0);
     assert_eq!(store.pending_free_segments(), 0);
     let snap1 = store.snapshot()?;
     let snap2 = snap1.try_clone()?;
-    {
-        assert!(matches!(snap1.pin.handle, PinHandle::EpochSlot { .. }));
-        assert!(matches!(snap2.pin.handle, PinHandle::Overflow(_)));
-        assert_eq!(store.inner.read_views.active_epoch_slot_count(), 1);
-        assert_eq!(store.inner.read_views.active_overflow_view_count(), 1);
-        assert_eq!(store.activity().read_views, 2);
-        if let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(7)) {
-            store
-                .inner
-                .read_views
-                .backdate_pin_for_test(&snap1.pin.handle, backdated);
-        }
+    assert!(matches!(snap1.pin.handle, PinHandle::EpochSlot { .. }));
+    assert!(matches!(snap2.pin.handle, PinHandle::Overflow(_)));
+    assert_eq!(store.inner.read_views.active_epoch_slot_count(), 1);
+    assert_eq!(store.inner.read_views.active_overflow_view_count(), 1);
+    assert_eq!(store.activity().read_views, 2);
+    if let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(7)) {
+        store
+            .inner
+            .read_views
+            .backdate_pin_for_test(&snap1.pin.handle, backdated);
     }
     assert!(store.oldest_pinned_snapshot_age_secs() >= 7);
     drop(snap1);
@@ -38,26 +33,21 @@ fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -
     drop(snap2);
     assert_eq!(store.oldest_pinned_snapshot_age_secs(), 0);
 
-    // 2. Cache hits/misses & budget elastic reclaim/denials telemetry.
     for i in 0..20u32 {
-        let key = format!("k{i:04}");
-        let val = vec![i as u8; 1024];
-        store.transaction(|tx| tx.put(key.as_bytes(), &val))?;
+        store.transaction(|tx| tx.put(format!("k{i:04}").as_bytes(), &vec![i as u8; 1024]))?;
     }
-    // First read populates cache (misses), second hits cache.
     assert!(store.get(b"k0000")?.is_some());
     let after_first = store.memory_telemetry();
-    assert!(after_first.cache.misses_total > 0);
-    assert!(after_first.cache.small_entries + after_first.cache.main_entries > 0);
+    assert!(
+        after_first.cache.misses_total > 0
+            && after_first.cache.small_entries + after_first.cache.main_entries > 0
+    );
     assert!(store.get(b"k0000")?.is_some());
-    let after_second = store.memory_telemetry();
-    assert!(after_second.cache.hits_total > after_first.cache.hits_total);
+    assert!(store.memory_telemetry().cache.hits_total > after_first.cache.hits_total);
 
-    // Oversized General reservation triggers memory denial counter.
     assert!(store.reserve_memory(limits.memory_bytes + 4096).is_err());
     assert!(store.memory_telemetry().budget.memory_denials_total >= 1);
 
-    // 3. Pending free segments reflect reclaimed segments after try_collect_segments.
     let payload = vec![0xABu8; limits.max_transfer_bytes];
     for _ in 0..270 {
         store.transaction(|tx| {
@@ -71,11 +61,9 @@ fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -
     assert!(sweep.free_segments > 0);
     assert_eq!(store.pending_free_segments(), sweep.free_segments);
 
-    // Also check budget elastic reclaim counter directly.
     let budget = Budget::new(limits.clone())?;
-    let cache = cache::Cache::new(&budget)?;
-    let _ = cache.telemetry();
-    assert!(budget.telemetry().budget_bytes == limits.memory_bytes as u64);
+    let _ = cache::Cache::new(&budget)?.telemetry();
+    assert_eq!(budget.telemetry().budget_bytes, limits.memory_bytes as u64);
     Ok(())
 }
 
@@ -220,105 +208,93 @@ fn high_concurrency_lock_free_reads_hot_cache_writes_and_elastic_reclaim() -> Re
 
 #[test]
 fn store_lock_poison_fences_fail_closed() -> Result<()> {
+    fn poison_lock(
+        dir: &std::path::Path,
+        name: &'static str,
+        poison: impl FnOnce(Arc<Store>) + Send + 'static,
+        check: impl FnOnce(&Arc<Store>),
+    ) {
+        let store = create_store(dir, name, 32 << 20, Limits::default());
+        let s = store.clone();
+        let res = thread::spawn(move || poison(s)).join();
+        assert!(res.is_err());
+        check(&store);
+        assert!(store.is_fenced());
+    }
+
     let dir = tempfile::tempdir()?;
-    let limits = Limits::default();
-
-    // 1. Poisoning `Store::group` fences and fails closed on all group operations.
-    {
-        let store = Store::new(
-            Group::create_image(dir.path().join("poison-group.img"), 32 << 20)?,
-            limits.clone(),
-        )?;
-        let s = store.clone();
-        let res = thread::spawn(move || {
+    poison_lock(
+        dir.path(),
+        "poison-group.img",
+        |s| {
             let _g = s.inner.group.lock().unwrap();
-            panic!("poison group lock");
-        })
-        .join();
-        assert!(res.is_err());
-        assert!(store.generation().is_err());
-        assert!(store.is_fenced());
-        assert!(store.root().is_err());
-        assert!(store.begin_write().is_err());
-        assert!(store.snapshot().is_err());
-    }
-
-    // 2. Poisoning `Store::admission` fences and fails closed (including non-Result accessors).
-    {
-        let store = Store::new(
-            Group::create_image(dir.path().join("poison-admission.img"), 32 << 20)?,
-            limits.clone(),
-        )?;
-        let s = store.clone();
-        let res = thread::spawn(move || {
+            panic!("poison group");
+        },
+        |store| {
+            assert!(
+                store.generation().is_err()
+                    && store.root().is_err()
+                    && store.begin_write().is_err()
+                    && store.snapshot().is_err()
+            );
+        },
+    );
+    poison_lock(
+        dir.path(),
+        "poison-admission.img",
+        |s| {
             let _a = s.inner.admission.lock().unwrap();
-            panic!("poison admission lock");
-        })
-        .join();
-        assert!(res.is_err());
-        assert!(store.snapshot().is_err());
-        assert!(store.is_fenced());
-        assert!(store.begin_write().is_err());
-        assert!(store.reserve_memory(1024).is_err());
-        assert!(store.is_draining());
-        assert_eq!(store.min_active_reader_gen(), Some(0));
-    }
-
-    // 3. Poisoning `Store::pending_free` fences and fails closed.
-    {
-        let store = Store::new(
-            Group::create_image(dir.path().join("poison-pending.img"), 32 << 20)?,
-            limits.clone(),
-        )?;
-        let s = store.clone();
-        let res = thread::spawn(move || {
+            panic!("poison admission");
+        },
+        |store| {
+            assert!(
+                store.snapshot().is_err()
+                    && store.begin_write().is_err()
+                    && store.reserve_memory(1024).is_err()
+                    && store.is_draining()
+            );
+            assert_eq!(store.min_active_reader_gen(), Some(0));
+        },
+    );
+    poison_lock(
+        dir.path(),
+        "poison-pending.img",
+        |s| {
             let _p = s.inner.pending_free.lock().unwrap();
-            panic!("poison pending_free lock");
-        })
-        .join();
-        assert!(res.is_err());
-        let seg = SegmentRef {
-            device: 0,
-            segment: 0,
-            generation: 1,
-        };
-        assert!(store.retire_closed_segments(&[seg], 1).is_err());
-        assert!(store.is_fenced());
-    }
-
-    // 4. Poisoning `Store::pin_policy` fences and fails closed.
-    {
-        let store = Store::new(
-            Group::create_image(dir.path().join("poison-pin.img"), 32 << 20)?,
-            limits,
-        )?;
-        let s = store.clone();
-        let res = thread::spawn(move || {
+            panic!("poison pending");
+        },
+        |store| {
+            let seg = SegmentRef {
+                device: 0,
+                segment: 0,
+                generation: 1,
+            };
+            assert!(store.retire_closed_segments(&[seg], 1).is_err());
+        },
+    );
+    poison_lock(
+        dir.path(),
+        "poison-pin.img",
+        |s| {
             let _p = s.inner.pin_policy.lock().unwrap();
-            panic!("poison pin_policy lock");
-        })
-        .join();
-        assert!(res.is_err());
-        assert!(
-            store
-                .set_snapshot_pin_policy(SnapshotPinPolicy::default())
-                .is_err()
-        );
-        assert!(store.is_fenced());
-    }
-
+            panic!("poison pin");
+        },
+        |store| {
+            assert!(
+                store
+                    .set_snapshot_pin_policy(SnapshotPinPolicy::default())
+                    .is_err()
+            );
+        },
+    );
     Ok(())
 }
 
 #[test]
 fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let store = Store::new(
-        Group::create_image(dir.path().join("batch.img"), 32 << 20)?,
-        Limits::default(),
-    )?;
+    let store = create_store(dir.path(), "batch.img", 32 << 20, Limits::default());
 
-    // Append > 64 (135) payloads spanning unaligned sub-page, page-aligned, and cross-page ranges.
     let mut records = Vec::new();
     store.transaction(|tx| {
         for i in 0..135usize {
@@ -330,22 +306,18 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
                 37 + (i % 191)
             };
             let data: Vec<u8> = (0..len).map(|j| ((i * 31 + j) % 251) as u8).collect();
-            let addr = tx.append_bytes(&data)?;
-            records.push((addr, data));
+            records.push((tx.append_bytes(&data)?, data));
         }
         Ok(())
     })?;
 
     let snap = store.snapshot()?;
-    let mut buffers: Vec<Vec<u8>> = records
-        .iter()
-        .map(|(_, data)| vec![0u8; data.len()])
-        .collect();
+    let mut buffers: Vec<Vec<u8>> = records.iter().map(|(_, d)| vec![0u8; d.len()]).collect();
     {
         let mut reqs: Vec<(Address, &mut [u8])> = records
             .iter()
             .zip(buffers.iter_mut())
-            .map(|((addr, _), buf)| (*addr, buf.as_mut_slice()))
+            .map(|((a, _), b)| (*a, b.as_mut_slice()))
             .collect();
         snap.read_bytes_batch(&mut reqs)?;
     }
@@ -353,12 +325,10 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
         assert_eq!(actual, expected, "mismatch at batch index {idx}");
     }
 
-    // Empty batch and empty slice output succeed cleanly.
     snap.read_bytes_batch(&mut [])?;
     let mut empty_out = [];
     snap.read_bytes_batch(&mut [(records[0].0, &mut empty_out[..])])?;
 
-    // Out-of-bounds length inside segment fails closed.
     let mut small = [0u8; 16];
     let bad_addr = Address {
         offset: (crate::SEGMENT_BYTES as u32) - 8,
@@ -368,8 +338,6 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
         snap.read_bytes_batch(&mut [(bad_addr, &mut small[..])]),
         Err(Error::Corruption(_))
     ));
-
-    // Newer generation than snapshot fails closed.
     let future_addr = Address {
         generation: snap.generation() + 1,
         ..records[0].0
@@ -378,17 +346,13 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
         snap.read_bytes_batch(&mut [(future_addr, &mut small[..])]),
         Err(Error::Corruption(_))
     ));
-
-    // Oversized transfer exceeding max_transfer_bytes fails with InvalidArgument.
     let mut oversized = vec![0u8; store.limits().max_transfer_bytes + 1];
     assert!(matches!(
         snap.read_bytes_batch(&mut [(records[0].0, oversized.as_mut_slice())]),
         Err(Error::InvalidArgument(_))
     ));
 
-    // `read_physical_ranges_batch` & `read_batch_into` scatter out-of-order / adjacent extents accurately.
-    let mut shuffled_idx: Vec<usize> = (0..records.len()).collect();
-    shuffled_idx.reverse();
+    let shuffled_idx: Vec<usize> = (0..records.len()).rev().collect();
     let ranges: Vec<(Address, u32)> = shuffled_idx
         .iter()
         .map(|&i| (records[i].0, records[i].1.len() as u32))
@@ -423,40 +387,42 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
 #[test]
 fn prefix_filter_zero_false_negatives_and_zero_page_read_empty_lookups() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("prefix-filter.img");
-    let store = Store::new(Group::create_image(&path, 32 << 20)?, Limits::default())?;
+    let store = create_store(dir.path(), "prefix-filter.img", 32 << 20, Limits::default());
 
-    // 1. Empty store executes negative gets & empty prefix scans with 0 page reads.
-    {
-        let snap = store.snapshot()?;
-        assert!(!snap.may_contain_key(b"missing/key"));
-        assert!(!snap.may_contain_prefix(b"\x82tbl/vec_delta/"));
-        let reads_before = crate::device::read_syscalls();
-        let cache_before = store.inner.cache.page_reads();
-        assert!(snap.get(b"missing/key")?.is_none());
-        assert!(
-            snap.scan_prefix(b"\x82tbl/vec_delta/", None, 32)?
-                .entries
-                .is_empty()
-        );
-        assert_eq!(crate::device::read_syscalls(), reads_before);
-        assert_eq!(store.inner.cache.page_reads(), cache_before);
-    }
+    let assert_zero_read_absent =
+        |s: &Store, snap: &Snapshot, prefix: &[u8], key: Option<&[u8]>| -> Result<()> {
+            if let Some(k) = key {
+                assert!(!snap.may_contain_key(k));
+            }
+            assert!(!snap.may_contain_prefix(prefix));
+            let (reads_before, cache_before) =
+                (crate::device::read_syscalls(), s.inner.cache.page_reads());
+            if let Some(k) = key {
+                assert!(snap.get(k)?.is_none());
+            }
+            assert!(snap.scan_prefix(prefix, None, 32)?.entries.is_empty());
+            assert_eq!(crate::device::read_syscalls(), reads_before);
+            assert_eq!(s.inner.cache.page_reads(), cache_before);
+            Ok(())
+        };
 
-    // 2. Insert inline + external (>256B) + >64B prefixes, verify 0 false negatives & 0-read absent vec_delta.
+    assert_zero_read_absent(
+        &store,
+        &store.snapshot()?,
+        b"\x82tbl/vec_delta/",
+        Some(b"missing/key"),
+    )?;
+
     let mut long_key = vec![b'L'; 300];
     long_key[..12].copy_from_slice(b"long/prefix/");
     store.transaction(|tx| {
         for i in 0..80u32 {
-            let key = format!("row/{i:04}");
-            tx.put(key.as_bytes(), b"row-val")?;
+            tx.put(format!("row/{i:04}").as_bytes(), b"row-val")?;
         }
         for i in 0..20u32 {
-            let key = format!("vec_delta/{i:04}");
-            tx.put(key.as_bytes(), b"vd-val")?;
+            tx.put(format!("vec_delta/{i:04}").as_bytes(), b"vd-val")?;
         }
-        tx.put(&long_key, b"ext-val")?;
-        Ok(())
+        tx.put(&long_key, b"ext-val")
     })?;
 
     {
@@ -474,83 +440,49 @@ fn prefix_filter_zero_false_negatives_and_zero_page_read_empty_lookups() -> Resu
         }
         assert!(snap.may_contain_prefix(b"vec_delta/"));
         assert_eq!(snap.scan_prefix(b"vec_delta/", None, 64)?.entries.len(), 20);
-
-        // Absent key/prefix executes with 0 page reads and 0 disk syscalls.
-        let reads_before = crate::device::read_syscalls();
-        let cache_before = store.inner.cache.page_reads();
-        assert!(!snap.may_contain_key(b"absent/exact/key"));
-        assert!(!snap.may_contain_prefix(b"absent_vec_delta/"));
-        assert!(snap.get(b"absent/exact/key")?.is_none());
-        assert!(
-            snap.scan_prefix(b"absent_vec_delta/", None, 16)?
-                .entries
-                .is_empty()
-        );
-        assert_eq!(crate::device::read_syscalls(), reads_before);
-        assert_eq!(store.inner.cache.page_reads(), cache_before);
+        assert_zero_read_absent(
+            &store,
+            &snap,
+            b"absent_vec_delta/",
+            Some(b"absent/exact/key"),
+        )?;
     }
 
-    // 3. Overlay interactions: live put, tombstone, and flush.
     store.put_overlay(b"ovl/item1", b"v1")?;
     store.delete_overlay(b"row/0001")?;
     {
         let snap = store.snapshot()?;
-        assert!(snap.may_contain_key(b"ovl/item1"));
-        assert!(snap.may_contain_prefix(b"ovl/"));
+        assert!(snap.may_contain_key(b"ovl/item1") && snap.may_contain_prefix(b"ovl/"));
         assert!(!snap.may_contain_key(b"row/0001"));
         assert_eq!(snap.scan_prefix(b"ovl/", None, 8)?.entries.len(), 1);
     }
     store.flush_delta_overlay()?;
 
-    // 4. Compact/delete all `vec_delta/` entries -> filter rebuilds cleanly -> 0 page reads for empty `vec_delta/`.
     store.transaction(|tx| {
         for i in 0..20u32 {
-            let key = format!("vec_delta/{i:04}");
-            tx.delete(key.as_bytes())?;
+            tx.delete(format!("vec_delta/{i:04}").as_bytes())?;
         }
         Ok(())
     })?;
     {
         let snap = store.snapshot()?;
-        assert!(!snap.may_contain_prefix(b"vec_delta/"));
-        let reads_before = crate::device::read_syscalls();
-        let cache_before = store.inner.cache.page_reads();
-        assert!(
-            snap.scan_prefix(b"vec_delta/", None, 32)?
-                .entries
-                .is_empty()
-        );
-        assert_eq!(crate::device::read_syscalls(), reads_before);
-        assert_eq!(store.inner.cache.page_reads(), cache_before);
-        assert!(snap.may_contain_key(&long_key));
-        assert!(snap.may_contain_key(b"ovl/item1"));
+        assert_zero_read_absent(&store, &snap, b"vec_delta/", None)?;
+        assert!(snap.may_contain_key(&long_key) && snap.may_contain_key(b"ovl/item1"));
     }
 
-    // 5. Reopen rebuilds filter cleanly with 0 false negatives and 0-page-read empty `vec_delta/`.
     drop(store);
-    let reopened = Store::open(std::slice::from_ref(&path), Limits::default())?;
+    let reopened = open_store(dir.path(), "prefix-filter.img", Limits::default());
     let snap = reopened.snapshot()?;
     for i in 0..80u32 {
-        if i == 1 {
-            assert!(snap.get(b"row/0001")?.is_none());
-            continue;
-        }
         let key = format!("row/{i:04}");
-        assert!(snap.may_contain_key(key.as_bytes()));
+        if i == 1 {
+            assert!(snap.get(key.as_bytes())?.is_none());
+        } else {
+            assert!(snap.may_contain_key(key.as_bytes()));
+        }
     }
-    assert!(snap.may_contain_key(&long_key));
-    assert!(snap.may_contain_key(b"ovl/item1"));
-    assert!(!snap.may_contain_prefix(b"vec_delta/"));
-    let reads_before = crate::device::read_syscalls();
-    let cache_before = reopened.inner.cache.page_reads();
-    assert!(
-        snap.scan_prefix(b"vec_delta/", None, 32)?
-            .entries
-            .is_empty()
-    );
-    assert_eq!(crate::device::read_syscalls(), reads_before);
-    assert_eq!(reopened.inner.cache.page_reads(), cache_before);
-    Ok(())
+    assert!(snap.may_contain_key(&long_key) && snap.may_contain_key(b"ovl/item1"));
+    assert_zero_read_absent(&reopened, &snap, b"vec_delta/", None)
 }
 
 #[test]

@@ -57,8 +57,7 @@ fn one_damaged_witness_is_repaired_without_losing_the_acknowledged_generation() 
     drop(group);
     corrupt(&path, format::WITNESS_BANKS[1][0] + 70);
     let group = Group::open(std::slice::from_ref(&path)).unwrap();
-    assert_eq!(group.generation(), 2);
-    assert_eq!(group.root(), Some(root));
+    assert_eq!((group.generation(), group.root()), (2, Some(root)));
     drop(group);
     for offset in format::WITNESS_BANKS[1] {
         assert_eq!(Witness::decode(&page(&path, offset)).unwrap().generation, 2);
@@ -67,7 +66,6 @@ fn one_damaged_witness_is_repaired_without_losing_the_acknowledged_generation() 
 
 #[test]
 fn failed_data_flush_payload_faults_and_member_retry_preserve_acknowledged_state() {
-    // 1. Failed data flush cannot publish a new root and keeps old snapshots readable.
     {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("flush.img");
@@ -82,18 +80,15 @@ fn failed_data_flush_payload_faults_and_member_retry_preserve_acknowledged_state
                 action: FaultAction::FailBefore,
             }))
             .unwrap();
-        assert!(group.commit(Some(new)).is_err());
-        assert!(group.is_fenced());
-        assert_eq!(snapshot.read_page(old).unwrap(), [3; PAGE_BYTES]);
-        assert!(snapshot.validate_read(new, PAGE_BYTES).is_err());
-        drop(snapshot);
-        drop(group);
+        assert!(group.commit(Some(new)).is_err() && group.is_fenced());
+        assert!(
+            snapshot.read_page(old).unwrap() == [3; PAGE_BYTES]
+                && snapshot.validate_read(new, PAGE_BYTES).is_err()
+        );
+        drop((snapshot, group));
         let group = Group::open(&[path]).unwrap();
-        assert_eq!(group.root(), Some(old));
-        assert_eq!(group.generation(), 2);
+        assert_eq!((group.root(), group.generation()), (Some(old), 2));
     }
-
-    // 2. Coalesced payload write faults (FailBefore, FailAfter, Tear) fence and never publish partials.
     for action in [
         FaultAction::FailBefore,
         FaultAction::FailAfter,
@@ -107,17 +102,19 @@ fn failed_data_flush_payload_faults_and_member_retry_preserve_acknowledged_state
         group
             .inject_fault(Some(FaultInjection { event: 1, action }))
             .unwrap();
-        assert!(group.append_bytes(&[23; 4 * PAGE_BYTES]).is_err());
-        assert!(group.is_fenced());
-        assert!(group.commit(None).is_err());
+        assert!(
+            group.append_bytes(&[23; 4 * PAGE_BYTES]).is_err()
+                && group.is_fenced()
+                && group.commit(None).is_err()
+        );
         drop(group);
         let group = Group::open(&[path]).unwrap();
-        assert_eq!(group.root(), Some(old));
-        assert_eq!(group.generation(), 2);
-        assert_eq!(group.read_page(old).unwrap(), [19; PAGE_BYTES]);
+        assert!(
+            group.root() == Some(old)
+                && group.generation() == 2
+                && group.read_page(old).unwrap() == [19; PAGE_BYTES]
+        );
     }
-
-    // 3. Prepared member join retry preserves UUID across activation/publication faults.
     for fault in [
         FaultInjection {
             event: 3 + format::BANK_PAGES,
@@ -129,8 +126,10 @@ fn failed_data_flush_payload_faults_and_member_retry_preserve_acknowledged_state
         },
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let control = temp.path().join("control.img");
-        let member = temp.path().join("member.img");
+        let (control, member) = (
+            temp.path().join("control.img"),
+            temp.path().join("member.img"),
+        );
         let mut group = Group::create_image(&control, CAPACITY).unwrap();
         group.inject_fault(Some(fault)).unwrap();
         assert!(group.join_image(&member, CAPACITY).is_err());
@@ -143,30 +142,39 @@ fn failed_data_flush_payload_faults_and_member_retry_preserve_acknowledged_state
         };
         let mut group = Group::open(&members).unwrap();
         assert_eq!(group.join_image(&member, CAPACITY).unwrap(), 1);
-        assert_eq!(group.stats().devices[1].uuid, uuid);
-        assert_eq!(group.generation(), 2);
+        assert_eq!(
+            (group.stats().devices[1].uuid, group.generation()),
+            (uuid, 2)
+        );
         drop(group);
-        let group = Group::open(&[control, member]).unwrap();
-        assert_eq!(group.stats().devices.len(), 2);
+        assert_eq!(
+            Group::open(&[control, member])
+                .unwrap()
+                .stats()
+                .devices
+                .len(),
+            2
+        );
     }
-
-    // 4. Unacknowledged growth never silently changes logical capacity.
-    {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("grow.img");
-        let mut group = Group::create_image(&path, CAPACITY).unwrap();
-        group
-            .inject_fault(Some(FaultInjection {
-                event: 1,
-                action: FaultAction::Tear { bytes: 777 },
-            }))
-            .unwrap();
-        assert!(group.grow_image(0, 2 * CAPACITY).is_err());
-        drop(group);
-        let mut group = Group::open(&[path]).unwrap();
-        assert_eq!(group.stats().devices[0].capacity, CAPACITY);
-        assert_eq!(group.stats().devices[0].observed_capacity, 2 * CAPACITY);
-        group.grow_device(0).unwrap();
-        assert_eq!(group.stats().devices[0].capacity, 2 * CAPACITY);
-    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("grow.img");
+    let mut group = Group::create_image(&path, CAPACITY).unwrap();
+    group
+        .inject_fault(Some(FaultInjection {
+            event: 1,
+            action: FaultAction::Tear { bytes: 777 },
+        }))
+        .unwrap();
+    assert!(group.grow_image(0, 2 * CAPACITY).is_err());
+    drop(group);
+    let mut group = Group::open(&[path]).unwrap();
+    assert_eq!(
+        (
+            group.stats().devices[0].capacity,
+            group.stats().devices[0].observed_capacity
+        ),
+        (CAPACITY, 2 * CAPACITY)
+    );
+    group.grow_device(0).unwrap();
+    assert_eq!(group.stats().devices[0].capacity, 2 * CAPACITY);
 }

@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::super::{NativeBlockShard, Scope};
 use super::{ColdConfig, FRAME_FLAG, ReadFrames, heat::Heat};
-use crate::Pool;
+use crate::{Pool, test_support::create_image};
 use contracts::{
     block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
     routing::{OwnerEpoch, ShardId},
@@ -30,7 +30,13 @@ const ACCESS: Access = Access {
 const CAPACITY: u64 = 1 << 30;
 
 fn fixture(path: &Path, bytes: usize) -> Result<(Pool, NativeBlockShard, Scope)> {
-    let pool = Pool::create_image(path, CAPACITY, Limits::default())?;
+    let img = create_image(
+        path.parent().unwrap(),
+        path.file_name().unwrap().to_str().unwrap(),
+        CAPACITY,
+        Limits::default(),
+    )?;
+    let pool = Pool::open(&[img], Limits::default())?;
     let owner = NativeBlockShard::new(pool.raw_store(), ACCESS.shard);
     owner.create_volume(ACCESS.volume, ACCESS.owner_epoch, bytes as u64)?;
     owner.attach(ACCESS.volume, ACCESS.owner_epoch, ACCESS.attachment)?;
@@ -42,23 +48,29 @@ fn cold_switch_checks_racing_writes_and_preserves_pinned_roots() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let frame_size = SECTOR_BYTES * 4;
     let (_, owner, scope) = fixture(&dir.path().join("image"), frame_size)?;
-    // Verify in-memory Heat eligibility & adaptive frame sizing without writing metadata.
     let gen_before = owner.store.generation()?;
     let tracker = Heat::new(&owner.store, 1, true)?;
     let id = VolumeId([5; 16]);
     assert!(tracker.eligible(id, 0));
     tracker.access(id, 4096, 4096);
     tracker.access(id, 8192, 4096);
-    assert!(!tracker.eligible(id, 0));
-    assert!(!tracker.eligible(id, SEGMENT_BYTES - 4096));
-    assert!(tracker.eligible(id, SEGMENT_BYTES));
+    assert!(
+        !tracker.eligible(id, 0)
+            && !tracker.eligible(id, SEGMENT_BYTES - 4096)
+            && tracker.eligible(id, SEGMENT_BYTES)
+    );
     for index in [0, 5, 9, 14] {
         tracker.read(id, index * 4096, 4096);
         tracker.read(id, SEGMENT_BYTES + index * 65536, 65536);
     }
-    assert_eq!(tracker.frame_bytes(id, 0), 4096);
-    assert_eq!(tracker.frame_bytes(id, SEGMENT_BYTES), 65536);
-    assert_eq!(owner.store.generation()?, gen_before);
+    assert_eq!(
+        (
+            tracker.frame_bytes(id, 0),
+            tracker.frame_bytes(id, SEGMENT_BYTES),
+            owner.store.generation()?
+        ),
+        (4096, 65536, gen_before)
+    );
     drop(tracker);
 
     let owner = owner.with_cold_storage(ColdConfig::new(frame_size, 0)?)?;
@@ -66,11 +78,11 @@ fn cold_switch_checks_racing_writes_and_preserves_pinned_roots() -> Result<()> {
     let mut raw = vec![7; frame_size];
     owner.write_and_flush(ACCESS, 0, &raw)?;
     let old = owner.store.snapshot()?;
-    owner.checkpoint_background()?; // volume state
-    owner.checkpoint_background()?; // observe raw sectors
+    owner.checkpoint_background()?;
+    owner.checkpoint_background()?;
     let patch = [9; SECTOR_BYTES];
     owner.write_and_flush(ACCESS, 0, &patch)?;
-    owner.checkpoint_background()?; // stale fingerprint
+    owner.checkpoint_background()?;
     assert!(owner.store.get(&frame)?.is_none());
     raw[..SECTOR_BYTES].copy_from_slice(&patch);
     for _ in 0..4 {
@@ -88,20 +100,28 @@ fn cold_switch_checks_racing_writes_and_preserves_pinned_roots() -> Result<()> {
     let before = owner.store.telemetry().commit.io.write_completed_bytes;
     let mut output = vec![0; frame_size];
     owner.read(ACCESS, 0, &mut output)?;
-    assert_eq!(output, raw);
     assert_eq!(
-        owner.store.telemetry().commit.io.write_completed_bytes,
-        before
+        (
+            &output,
+            owner.store.telemetry().commit.io.write_completed_bytes
+        ),
+        (&raw, before)
     );
     owner.discard(ACCESS, 0, SECTOR_BYTES)?;
     owner.write_and_flush(ACCESS, SECTOR_BYTES as u64, &[8; SECTOR_BYTES])?;
     owner.read(ACCESS, 0, &mut output)?;
-    assert_eq!(&output[..SECTOR_BYTES], &vec![0; SECTOR_BYTES]);
     assert_eq!(
-        &output[SECTOR_BYTES..2 * SECTOR_BYTES],
-        &vec![8; SECTOR_BYTES]
+        (
+            &output[..SECTOR_BYTES],
+            &output[SECTOR_BYTES..2 * SECTOR_BYTES],
+            &output[2 * SECTOR_BYTES..]
+        ),
+        (
+            &vec![0; SECTOR_BYTES][..],
+            &vec![8; SECTOR_BYTES][..],
+            &vec![7; 2 * SECTOR_BYTES][..]
+        )
     );
-    assert_eq!(&output[2 * SECTOR_BYTES..], &vec![7; 2 * SECTOR_BYTES]);
     assert_eq!(owner.store.get(&frame)?.unwrap().as_ref(), stored.as_ref());
 
     owner.discard(ACCESS, 0, frame_size)?;
@@ -128,9 +148,11 @@ fn cold_crash_child() -> Result<()> {
     let Some(dir) = std::env::var_os("GAMJA_COLD_CRASH_FIXTURE") else {
         return Ok(());
     };
-    let dir = Path::new(&dir);
-    let stage = std::env::var("GAMJA_COLD_CRASH_STAGE").unwrap();
-    let size = 16 * 1024;
+    let (dir, stage, size) = (
+        Path::new(&dir),
+        std::env::var("GAMJA_COLD_CRASH_STAGE").unwrap(),
+        16 * 1024,
+    );
     let (pool, owner, scope) = fixture(&dir.join("image"), size)?;
     let owner = owner.with_cold_storage(ColdConfig::new(size, 0)?)?;
     owner.write_and_flush(ACCESS, 0, &vec![7; size])?;
@@ -153,16 +175,16 @@ fn cold_crash_child() -> Result<()> {
     if stage.starts_with("gc-") {
         drop(owner);
         pool.drain(Duration::from_secs(5))?;
-        let options = crate::gc::Options::default();
+        let opts = crate::gc::Options::default();
         if stage == "gc-publish" {
-            crate::gc::collect_with_publish_hook(&pool, options, |_| {
+            crate::gc::collect_with_publish_hook(&pool, opts, |_| {
                 fs::write(dir.join("ready"), b"ready")?;
                 loop {
                     std::thread::park();
                 }
             })?;
         } else {
-            crate::gc::collect(&pool, options)?;
+            crate::gc::collect(&pool, opts)?;
         }
     }
     fs::write(dir.join("ready"), b"ready")?;
@@ -175,18 +197,17 @@ fn cold_crash_child() -> Result<()> {
 fn cold_frame_crash_recovers_latest_acknowledged_data() -> Result<()> {
     for stage in ["conversion-io", "converted", "gc-publish", "gc-complete"] {
         let dir = tempfile::tempdir()?;
-        let mut child = Command::new(std::env::current_exe()?);
-        child
+        let mut child = Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "block::cold::tests::cold_crash_child",
                 "--ignored",
             ])
             .env("GAMJA_COLD_CRASH_FIXTURE", dir.path())
+            .env("GAMJA_COLD_CRASH_STAGE", stage)
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        child.env("GAMJA_COLD_CRASH_STAGE", stage);
-        let mut child = child.spawn()?;
+            .stderr(Stdio::inherit())
+            .spawn()?;
         let deadline = Instant::now() + Duration::from_secs(15);
         while !dir.path().join("ready").exists() {
             if child.try_wait()?.is_some() || Instant::now() > deadline {
@@ -202,24 +223,28 @@ fn cold_frame_crash_recovers_latest_acknowledged_data() -> Result<()> {
         let owner = NativeBlockShard::new(pool.raw_store(), ACCESS.shard);
         let mut actual = vec![0; 16 * 1024];
         owner.read(ACCESS, 0, &mut actual)?;
+        let expected0 = if stage == "conversion-io" { 7 } else { 8 };
         assert_eq!(
-            &actual[..SECTOR_BYTES],
-            &vec![if stage == "conversion-io" { 7 } else { 8 }; SECTOR_BYTES]
+            (
+                &actual[..SECTOR_BYTES],
+                &actual[SECTOR_BYTES..2 * SECTOR_BYTES],
+                &actual[2 * SECTOR_BYTES..]
+            ),
+            (
+                &vec![expected0; SECTOR_BYTES][..],
+                &vec![9; SECTOR_BYTES][..],
+                &vec![7; 2 * SECTOR_BYTES][..]
+            )
         );
-        assert_eq!(
-            &actual[SECTOR_BYTES..2 * SECTOR_BYTES],
-            &vec![9; SECTOR_BYTES]
-        );
-        assert_eq!(&actual[2 * SECTOR_BYTES..], &vec![7; 2 * SECTOR_BYTES]);
     }
     Ok(())
 }
 
 #[test]
 fn block_move_preserves_cold_data_and_hot_overlay_under_the_new_epoch() -> Result<()> {
-    let directory = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
     let frame = SECTOR_BYTES * 4;
-    let (_, source, scope) = fixture(&directory.path().join("source"), frame)?;
+    let (_, source, scope) = fixture(&dir.path().join("source"), frame)?;
     let source = source.with_cold_storage(ColdConfig::new(frame, 0)?)?;
     let mut expected = vec![3; frame];
     source.write_and_flush(ACCESS, 0, &expected)?;
@@ -233,7 +258,9 @@ fn block_move_preserves_cold_data_and_hot_overlay_under_the_new_epoch() -> Resul
         SECTOR_BYTES as u64,
         &expected[SECTOR_BYTES..2 * SECTOR_BYTES],
     )?;
-    let pool = Pool::create_image(directory.path().join("target"), CAPACITY, Limits::default())?;
+
+    let target_img = create_image(dir.path(), "target", CAPACITY, Limits::default())?;
+    let pool = Pool::open(&[target_img], Limits::default())?;
     let target = NativeBlockShard::new(pool.raw_store(), ACCESS.shard);
     assert!(
         source
@@ -250,11 +277,11 @@ fn block_move_preserves_cold_data_and_hot_overlay_under_the_new_epoch() -> Resul
         },
         ..ACCESS
     };
-    assert!(source.write(ACCESS, 0, &[8; SECTOR_BYTES]).is_err());
     assert!(
-        target
-            .attach(ACCESS.volume, epoch, ACCESS.attachment)
-            .is_err()
+        source.write(ACCESS, 0, &[8; SECTOR_BYTES]).is_err()
+            && target
+                .attach(ACCESS.volume, epoch, ACCESS.attachment)
+                .is_err()
     );
     target.attach(
         successor.volume,

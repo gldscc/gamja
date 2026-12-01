@@ -44,15 +44,11 @@ impl Read for Observed {
 
 #[test]
 fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writer() -> Result<()> {
-    // 1. Slow streams do not hold the global writer and cap active operation admission.
     let f = Fixture::new()?;
     let (started, receiver) = mpsc::channel();
-    let mut threads = Vec::new();
-    let mut releases = Vec::new();
+    let (mut threads, mut releases) = (Vec::new(), Vec::new());
     for op in 1..=4u128 {
-        let blob = f.blob.clone();
-        let started = started.clone();
-        let (release, wait) = mpsc::channel();
+        let (blob, started, (release, wait)) = (f.blob.clone(), started.clone(), mpsc::channel());
         releases.push(release);
         threads.push(thread::spawn(move || {
             blob.prepare(
@@ -73,15 +69,16 @@ fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writ
     f.store
         .transaction(|tx| tx.put(b"\x01metadata/while-slow", b"not blocked"))?;
     let observed = Arc::new(AtomicBool::new(false));
-    assert!(matches!(
-        f.blob.prepare(
-            DatasetId(7),
-            OperationId(5),
-            &mut Observed(observed.clone())
-        ),
-        Err(Error::ResourceExhausted(_))
-    ));
-    assert!(!observed.load(Ordering::SeqCst));
+    assert!(
+        matches!(
+            f.blob.prepare(
+                DatasetId(7),
+                OperationId(5),
+                &mut Observed(observed.clone())
+            ),
+            Err(Error::ResourceExhausted(_))
+        ) && !observed.load(Ordering::SeqCst)
+    );
     for release in releases {
         release.send(()).unwrap();
     }
@@ -94,25 +91,25 @@ fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writ
         assert_eq!(read(&f.blob, &receipt)?, b"same");
     }
     let stats = f.blob.stats()?;
-    assert_eq!(stats.prepared_operations, 4);
-    assert_eq!(stats.unique_chunks, 1);
-    assert!(f.store.budget_stats().peak_bytes <= f.store.limits().memory_bytes);
+    assert!(
+        stats.prepared_operations == 4
+            && stats.unique_chunks == 1
+            && f.store.budget_stats().peak_bytes <= f.store.limits().memory_bytes
+    );
 
-    // 2. Memory pressure rejects before reading input and publishes nothing.
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("pressure.img");
     let limits = Limits {
-        memory_bytes: 8 * 1024 * 1024,
+        memory_bytes: 8 << 20,
         cache_bytes: 128 * 1024,
-        max_result_bytes: 1024 * 1024,
+        max_result_bytes: 1 << 20,
         ..Limits::default()
     };
     let store = Arc::new(Store::new(
-        Group::create_image(&path, 64 * 1024 * 1024)?,
+        Group::create_image(directory.path().join("pressure.img"), 64 << 20)?,
         limits,
     )?);
     let blob = NativeBlob::initialize(store.clone())?;
-    let _pressure = store.reserve_memory(5 * 1024 * 1024)?;
+    let _pressure = store.reserve_memory(5 << 20)?;
     let observed = Arc::new(AtomicBool::new(false));
     assert!(matches!(
         blob.prepare(
@@ -122,8 +119,10 @@ fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writ
         ),
         Err(Error::ResourceExhausted(_))
     ));
-    assert!(!observed.load(Ordering::SeqCst));
-    assert_eq!(blob.stats()?.prepared_operations, 0);
-    assert!(store.budget_stats().peak_bytes <= store.limits().memory_bytes);
+    assert!(
+        !observed.load(Ordering::SeqCst)
+            && blob.stats()?.prepared_operations == 0
+            && store.budget_stats().peak_bytes <= store.limits().memory_bytes
+    );
     Ok(())
 }

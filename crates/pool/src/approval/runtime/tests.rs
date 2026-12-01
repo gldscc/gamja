@@ -1,30 +1,71 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
-use crate::block;
+use crate::block::approval as block_approval;
+use crate::replication::{
+    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
+    ReplicaApplier,
+};
+use crate::test_support::{
+    DispatchWorkers, create_file_inode, create_image, grp_id, rep_id, setup_block_vol,
+};
 use contracts::{
     admission::Credits,
-    block::{Attachment, SECTOR_BYTES, VolumeId},
-    routing::OwnerEpoch,
+    block::{Access, Attachment, BlockOwner, SECTOR_BYTES},
+    replication::AuthorityTerm,
+    routing::ShardId,
 };
-use filesystem::{
-    BLOCK_BYTES,
-    model::{Kind, SetAttributes},
-};
+use filesystem::BLOCK_BYTES;
 use model::io::Class;
 use std::{thread, time::Instant};
+
+fn open_rt(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: u64,
+    limits: Limits,
+) -> Result<(std::path::PathBuf, Arc<Runtime>)> {
+    let path = create_image(dir, name, bytes, limits.clone())?;
+    let rt = Runtime::open(std::slice::from_ref(&path), limits)?;
+    Ok((path, rt))
+}
+
+fn encode_tkv1(ops: &[(u8, &[u8], &[u8])]) -> Bytes {
+    let mut out = Vec::from(*b"TKV1");
+    out.extend_from_slice(&(ops.len() as u32).to_be_bytes());
+    for &(tag, k, v) in ops {
+        out.push(tag);
+        out.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        out.extend_from_slice(k);
+        if tag == 1 {
+            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            out.extend_from_slice(v);
+        }
+    }
+    Bytes::from(out)
+}
+
+fn wait(mut completion: Completion) -> Result<Outcome> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match completion.0.try_recv() {
+            Ok(outcome) => return outcome,
+            Err(oneshot::error::TryRecvError::Empty) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("approval outcome missing: {e}"),
+        }
+    }
+}
 
 #[test]
 fn uncertain_publication_completes_waiters_without_dispatching_them() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("pool")];
-    let limits = Limits::default();
-    drop(Pool::create_image(&paths[0], 128 << 20, limits.clone())?);
-    let runtime = Runtime::open(&paths, limits)?;
+    let (_p, rt) = open_rt(dir.path(), "pool", 128 << 20, Limits::default())?;
     let credits = Credits::new(2, 1024 * 1024, 32 * 1024, [false, true, false])?;
-    let dataset = DatasetId(6);
-    let first = runtime
+    let ds = DatasetId(6);
+    let first = rt
         .admit_put(
-            dataset,
+            ds,
             "key".into(),
             ObjectCondition::Missing,
             vec![],
@@ -33,9 +74,9 @@ fn uncertain_publication_completes_waiters_without_dispatching_them() -> Result<
         .submit(&Bytes::from_static(b"x"), || {
             Err(Error::OutcomeUnknown("owner epoch is uncertain".into()))
         })?;
-    let queued = runtime
+    let queued = rt
         .admit_put(
-            dataset,
+            ds,
             "key".into(),
             ObjectCondition::Missing,
             vec![],
@@ -44,12 +85,12 @@ fn uncertain_publication_completes_waiters_without_dispatching_them() -> Result<
         .submit(&Bytes::from_static(b"y"), || {
             unreachable!("fenced successor")
         })?;
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
     assert!(matches!(wait(first), Err(Error::OutcomeUnknown(_))));
     assert!(matches!(wait(queued), Err(Error::Conflict(_))));
-    assert!(runtime.is_closed_and_idle()?);
+    assert!(rt.is_closed_and_idle()?);
     assert!(matches!(
-        runtime.head_object(dataset, "key"),
+        rt.head_object(ds, "key"),
         Err(Error::OutcomeUnknown(_))
     ));
     Ok(())
@@ -60,38 +101,20 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
     const FILES: DatasetId = DatasetId(15);
     const BUCKET: DatasetId = DatasetId(16);
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("pool")];
     let limits = Limits::default();
-    let pool = Pool::create_image(&paths[0], 128 << 20, limits.clone())?;
-    let files = pool.filesystem(FILES, true)?;
-    let inode = files
-        .create_node(
-            files.root(),
-            "file",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-    let access = Access {
-        shard: ShardId(9),
-        volume: VolumeId([71; 16]),
-        owner_epoch: OwnerEpoch(1),
-        attachment: Attachment {
-            generation: 1,
-            writer: [72; 16],
-        },
+    let path = create_image(dir.path(), "pool", 128 << 20, limits.clone())?;
+    let (inode, access) = {
+        let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
+        let inode = create_file_inode(&pool, FILES, "file")?;
+        let (_, access) =
+            setup_block_vol(&pool, ShardId(9), 71, 1, 1, 72, (8 * SECTOR_BYTES) as u64)?;
+        (inode, access)
     };
-    let native = block::NativeBlockShard::new(pool.raw_store(), access.shard);
-    native.create_volume(access.volume, access.owner_epoch, (8 * SECTOR_BYTES) as u64)?;
-    native.attach(access.volume, access.owner_epoch, access.attachment)?;
-    drop((files, native, pool));
 
-    let runtime = Runtime::open(&paths, limits.clone())?;
-    let owner = runtime.block_owner(access.shard);
+    let rt = Runtime::open(std::slice::from_ref(&path), limits.clone())?;
+    let owner = rt.block_owner(access.shard);
     let credits = Credits::new(8, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
 
-    // Warm up lane 0's open journal segment so segment-allocation COW I/O does not skew barrier counts.
     let warmup = owner
         .admit_write(
             access,
@@ -100,13 +123,11 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
             credits.acquire(Class::Block, 1, SECTOR_BYTES)?,
         )?
         .submit(Bytes::from_static(&[0x01; SECTOR_BYTES]))?;
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
     assert!(matches!(wait(warmup)?, Outcome::Complete));
 
-    // Part A: Mixed Block + Files + S3 batch settles in ONE dispatch_batch call with
-    // exactly 1 payload durability barrier (shared segment) and 1 proof durability barrier.
-    let before = runtime.barrier_counts();
-    let block_done = owner
+    let before = rt.barrier_counts();
+    let b_done = owner
         .admit_write(
             access,
             0,
@@ -114,7 +135,7 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
             credits.acquire(Class::Block, 1, SECTOR_BYTES)?,
         )?
         .submit(Bytes::from_static(&[0x41; SECTOR_BYTES]))?;
-    let file_done = runtime
+    let f_done = rt
         .admit_file(
             FILES,
             inode,
@@ -123,7 +144,7 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
             credits.acquire(Class::Nfs, 1, BLOCK_BYTES)?,
         )?
         .submit(Bytes::from_static(&[0x42; BLOCK_BYTES]), |_| Ok(()))?;
-    let put_done = runtime
+    let p_done = rt
         .admit_put(
             BUCKET,
             "batched-obj".into(),
@@ -133,69 +154,70 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
         )?
         .submit(&Bytes::from_static(&[0x43; 32 * 1024]), || Ok(5))?;
 
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 3);
-    let after = runtime.barrier_counts();
-    assert_eq!(after[0].payload - before[0].payload, 1);
-    assert_eq!(after[0].proof - before[0].proof, 1);
-    assert_eq!(after[1], before[1]);
-    assert!(matches!(wait(block_done)?, Outcome::Complete));
-    assert!(matches!(wait(file_done)?, Outcome::Complete));
-    let Outcome::Object(info) = wait(put_done)? else {
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 3);
+    let after = rt.barrier_counts();
+    assert_eq!(
+        (
+            after[0].payload - before[0].payload,
+            after[0].proof - before[0].proof,
+            after[1]
+        ),
+        (1, 1, before[1])
+    );
+    assert!(
+        matches!(wait(b_done)?, Outcome::Complete) && matches!(wait(f_done)?, Outcome::Complete)
+    );
+    let Outcome::Object(info) = wait(p_done)? else {
         unreachable!()
     };
-    assert_eq!(info.application_metadata, [43]);
-    assert_eq!(runtime.pending_status()?.lanes, [4, 0]);
-
-    // Part B: 3 disjoint payload-less Block discards execute with 0 payload + 1 proof barrier.
-    let before_discards = runtime.barrier_counts();
-    let mut discard_done = Vec::new();
-    for sector in 1u64..=3 {
-        let req =
-            block::approval::Request::new(access, sector * SECTOR_BYTES as u64, SECTOR_BYTES)?;
-        let pending = runtime.admit(req.footprint(), None, 0)?;
-        discard_done.push(owner.submit(pending, req, None)?);
-    }
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 3);
-    let after_discards = runtime.barrier_counts();
-    assert_eq!(after_discards[0].payload - before_discards[0].payload, 0);
-    assert_eq!(after_discards[0].proof - before_discards[0].proof, 1);
-    assert_eq!(after_discards[1], before_discards[1]);
-    for done in discard_done {
-        assert!(matches!(wait(done)?, Outcome::Complete));
-    }
-    assert_eq!(runtime.pending_status()?.lanes, [7, 0]);
-
-    // Reopen without checkpointing to verify replay across all 3 protocols, then checkpoint cleanly.
-    drop((owner, runtime));
-    let runtime = Runtime::open(&paths, limits.clone())?;
-    let owner = runtime.block_owner(access.shard);
-    let mut b_buf = [0u8; SECTOR_BYTES];
-    owner.read(access, 0, &mut b_buf)?;
-    assert_eq!(b_buf, [0x41; SECTOR_BYTES]);
-    let mut f_buf = [0u8; BLOCK_BYTES];
     assert_eq!(
-        runtime.read_file(FILES, inode, 0, &mut f_buf, |_| Ok(()))?,
-        BLOCK_BYTES
+        (&info.application_metadata, rt.pending_status()?.lanes),
+        (&vec![43], [4, 0])
     );
-    assert_eq!(f_buf, [0x42; BLOCK_BYTES]);
-    let mut s_buf = Vec::new();
-    let replayed = runtime.copy_object(BUCKET, "batched-obj", &mut s_buf)?;
-    assert_eq!(replayed, *info);
-    assert_eq!(s_buf, vec![0x43; 32 * 1024]);
 
-    assert_eq!(runtime.checkpoint(16)?, 7);
-    assert!(runtime.pending_status()?.is_empty());
-    drop((owner, runtime));
-    let runtime = Runtime::open(&paths, limits)?;
-    let owner = runtime.block_owner(access.shard);
-    owner.read(access, 0, &mut b_buf)?;
-    assert_eq!(b_buf, [0x41; SECTOR_BYTES]);
-    s_buf.clear();
+    let before_d = rt.barrier_counts();
+    let mut discards = Vec::new();
+    for s in 1u64..=3 {
+        let req = block_approval::Request::new(access, s * SECTOR_BYTES as u64, SECTOR_BYTES)?;
+        discards.push(owner.submit(rt.admit(req.footprint(), None, 0)?, req, None)?);
+    }
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 3);
+    let after_d = rt.barrier_counts();
     assert_eq!(
-        runtime.copy_object(BUCKET, "batched-obj", &mut s_buf)?,
-        *info
+        (
+            after_d[0].payload - before_d[0].payload,
+            after_d[0].proof - before_d[0].proof,
+            after_d[1]
+        ),
+        (0, 1, before_d[1])
     );
-    assert_eq!(s_buf, vec![0x43; 32 * 1024]);
+    for d in discards {
+        assert!(matches!(wait(d)?, Outcome::Complete));
+    }
+    assert_eq!(rt.pending_status()?.lanes, [7, 0]);
+    drop((owner, rt));
+
+    for ckpt in [false, true] {
+        let rt = Runtime::open(std::slice::from_ref(&path), limits.clone())?;
+        let owner = rt.block_owner(access.shard);
+        let (mut b_buf, mut f_buf, mut s_buf) =
+            ([0u8; SECTOR_BYTES], [0u8; BLOCK_BYTES], Vec::new());
+        owner.read(access, 0, &mut b_buf)?;
+        assert_eq!(b_buf, [0x41; SECTOR_BYTES]);
+        if !ckpt {
+            assert_eq!(
+                rt.read_file(FILES, inode, 0, &mut f_buf, |_| Ok(()))?,
+                BLOCK_BYTES
+            );
+            assert_eq!(f_buf, [0x42; BLOCK_BYTES]);
+        }
+        assert_eq!(rt.copy_object(BUCKET, "batched-obj", &mut s_buf)?, *info);
+        assert_eq!(s_buf, vec![0x43; 32 * 1024]);
+        if !ckpt {
+            assert_eq!(rt.checkpoint(16)?, 7);
+            assert!(rt.pending_status()?.is_empty());
+        }
+    }
     Ok(())
 }
 
@@ -204,27 +226,14 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
     const FILES: DatasetId = DatasetId(17);
     const BUCKET: DatasetId = DatasetId(18);
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("pool")];
     let limits = Limits::default();
-    let pool = Pool::create_image(&paths[0], 128 << 20, limits.clone())?;
-    let files = pool.filesystem(FILES, true)?;
-    let inode = files
-        .create_node(
-            files.root(),
-            "file",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-    let access = Access {
-        shard: ShardId(10),
-        volume: VolumeId([81; 16]),
-        owner_epoch: OwnerEpoch(2),
-        attachment: Attachment {
-            generation: 1,
-            writer: [82; 16],
-        },
+    let path = create_image(dir.path(), "pool", 128 << 20, limits.clone())?;
+    let (inode, access) = {
+        let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
+        let inode = create_file_inode(&pool, FILES, "file")?;
+        let (_, access) =
+            setup_block_vol(&pool, ShardId(10), 81, 2, 1, 82, (2 * SECTOR_BYTES) as u64)?;
+        (inode, access)
     };
     let next_access = Access {
         attachment: Attachment {
@@ -233,18 +242,12 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
         },
         ..access
     };
-    let native = block::NativeBlockShard::new(pool.raw_store(), access.shard);
-    native.create_volume(access.volume, access.owner_epoch, (2 * SECTOR_BYTES) as u64)?;
-    native.attach(access.volume, access.owner_epoch, access.attachment)?;
-    drop((files, native, pool));
 
-    let runtime = Runtime::open(&paths, limits.clone())?;
-    let owner = runtime.block_owner(access.shard);
+    let rt = Runtime::open(std::slice::from_ref(&path), limits.clone())?;
+    let owner = rt.block_owner(access.shard);
     let credits = Credits::new(8, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
 
-    // 1. Stale item 2 of 4 fails validate_epoch without creating a sequence hole,
-    //    preserving item 3 S3 operation_id, plus partial-block unaligned Files writes.
-    let item0 = owner
+    let i0 = owner
         .admit_write(
             access,
             0,
@@ -252,7 +255,7 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
             credits.acquire(Class::Block, 1, SECTOR_BYTES)?,
         )?
         .submit(Bytes::from_static(&[0x11; SECTOR_BYTES]))?;
-    let item1_stale = runtime
+    let i1 = rt
         .admit_put(
             BUCKET,
             "stale-key".into(),
@@ -261,9 +264,9 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
             credits.acquire(Class::S3, 1, 1024)?,
         )?
         .submit(&Bytes::from_static(&[0x22; 1024]), || {
-            Err(Error::Conflict("stale owner epoch".into()))
+            Err(Error::Conflict("stale".into()))
         })?;
-    let item2_s3 = runtime
+    let i2 = rt
         .admit_put(
             BUCKET,
             "survivor-key".into(),
@@ -272,7 +275,7 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
             credits.acquire(Class::S3, 1, 16 * 1024)?,
         )?
         .submit(&Bytes::from_static(&[0x33; 16 * 1024]), || Ok(9))?;
-    let item3_files = runtime
+    let i3 = rt
         .admit_file(
             FILES,
             inode,
@@ -282,40 +285,45 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
         )?
         .submit(Bytes::from_static(&[0x44; BLOCK_BYTES]), |_| Ok(()))?;
 
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 4);
-    assert!(matches!(wait(item0)?, Outcome::Complete));
-    assert!(matches!(wait(item1_stale), Err(Error::Conflict(_))));
-    let Outcome::Object(survivor_obj) = wait(item2_s3)? else {
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 4);
+    assert!(
+        matches!(wait(i0)?, Outcome::Complete)
+            && matches!(wait(i1), Err(Error::Conflict(_)))
+            && matches!(wait(i3)?, Outcome::Complete)
+    );
+    let Outcome::Object(survivor_obj) = wait(i2)? else {
         unreachable!()
     };
-    assert_eq!(survivor_obj.key, "survivor-key");
-    assert_eq!(survivor_obj.application_metadata, [33]);
-    assert!(matches!(wait(item3_files)?, Outcome::Complete));
-    assert_eq!(runtime.pending_status()?.lanes, [3, 0]);
+    assert_eq!(
+        (
+            survivor_obj.key.as_str(),
+            &survivor_obj.application_metadata,
+            rt.pending_status()?.lanes
+        ),
+        ("survivor-key", &vec![33], [3, 0])
+    );
     assert!(matches!(
-        runtime.head_object(BUCKET, "stale-key"),
+        rt.head_object(BUCKET, "stale-key"),
         Err(Error::NotFound)
     ));
 
-    // Partial-block patch over unaligned range + commit barrier + ingress cancel edge cleanup.
-    let patch = runtime
+    let patch = rt
         .admit_file(FILES, inode, 4, 2, credits.acquire(Class::Nfs, 1, 2)?)?
         .submit(Bytes::from_static(b"yz"), |_| Ok(()))?;
-    let commit = runtime.commit_file(FILES, inode, 0, 0)?;
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
+    let commit = rt.commit_file(FILES, inode, 0, 0)?;
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
     assert!(matches!(wait(patch)?, Outcome::Complete));
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
     assert!(matches!(wait(commit)?, Outcome::Complete));
 
-    let canceled = runtime.admit_put(
+    drop(rt.admit_put(
         BUCKET,
         "survivor-key".into(),
         ObjectCondition::Any,
         vec![],
         credits.acquire(Class::S3, 1, 1)?,
-    )?;
-    drop(canceled);
-    let updated_put = runtime
+    )?);
+    let upd = rt
         .admit_put(
             BUCKET,
             "survivor-key".into(),
@@ -324,13 +332,12 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
             credits.acquire(Class::S3, 1, 16 * 1024)?,
         )?
         .submit(&Bytes::from_static(&[0x34; 16 * 1024]), || Ok(9))?;
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
-    let Outcome::Object(updated_obj) = wait(updated_put)? else {
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
+    let Outcome::Object(updated_obj) = wait(upd)? else {
         unreachable!()
     };
     assert_eq!(updated_obj.generation, survivor_obj.generation + 1);
 
-    // 2. Preparing Block write holds back disjoint write_and_flush, flush, and revoke barriers.
     let prior = owner.admit_write(
         access,
         0,
@@ -339,232 +346,170 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
     )?;
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     thread::scope(|scope| -> Result<()> {
-        let rt = &runtime;
-        let owner_ref = &owner;
-        let flush_write = scope.spawn(move || {
-            let res = owner_ref.write_and_flush(access, SECTOR_BYTES as u64, &[0x19; SECTOR_BYTES]);
-            let _ = done_tx.send(res);
+        let flush_w = scope.spawn(|| {
+            let _ = done_tx.send(owner.write_and_flush(
+                access,
+                SECTOR_BYTES as u64,
+                &[0x19; SECTOR_BYTES],
+            ));
         });
         thread::sleep(Duration::from_millis(30));
         assert_eq!(rt.dispatch_batch(Duration::from_millis(20))?, 0);
         assert!(done_rx.try_recv().is_err());
-
         let prior_done = prior.submit(Bytes::from_static(&[0x17; SECTOR_BYTES]))?;
         assert_eq!(rt.dispatch_batch(Duration::from_millis(100))?, 1);
         assert!(matches!(wait(prior_done)?, Outcome::Complete));
         assert_eq!(rt.dispatch_batch(Duration::from_millis(100))?, 1);
-        done_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("write_and_flush completed")?;
-        flush_write.join().expect("thread panicked");
+        done_rx.recv_timeout(Duration::from_secs(3)).unwrap()?;
+        flush_w.join().unwrap();
         Ok(())
     })?;
 
-    let revoke = runtime
-        .admit(block::approval::barrier(access), None, 0)?
-        .submit(
-            Action::Control(
-                owner.owner.clone(),
-                access.volume,
-                access.owner_epoch,
-                Control::Revoke(access.attachment),
-            ),
-            0,
-        )?;
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
+    let revoke = rt.admit(block_approval::barrier(access), None, 0)?.submit(
+        Action::Control(
+            owner.owner.clone(),
+            access.volume,
+            access.owner_epoch,
+            Control::Revoke(access.attachment),
+        ),
+        0,
+    )?;
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
     assert!(matches!(wait(revoke)?, Outcome::Complete));
     let done = std::sync::atomic::AtomicBool::new(false);
     thread::scope(|scope| -> Result<()> {
-        let rt = &runtime;
-        let owner_ref = &owner;
-        let done_ref = &done;
-        let worker = scope.spawn(move || -> Result<()> {
-            let res = (|| -> Result<()> {
-                owner_ref.grant(
-                    next_access.volume,
-                    next_access.owner_epoch,
-                    next_access.attachment,
-                )?;
-                assert!(matches!(owner_ref.flush(access), Err(Error::Unauthorized)));
-                Ok(())
-            })();
-            done_ref.store(true, std::sync::atomic::Ordering::Release);
-            res
+        let w = scope.spawn(|| -> Result<()> {
+            owner.grant(
+                next_access.volume,
+                next_access.owner_epoch,
+                next_access.attachment,
+            )?;
+            assert!(matches!(owner.flush(access), Err(Error::Unauthorized)));
+            done.store(true, Ordering::Release);
+            Ok(())
         });
-        while !done.load(std::sync::atomic::Ordering::Acquire) {
+        while !done.load(Ordering::Acquire) {
             rt.dispatch_batch(Duration::from_millis(5))?;
         }
-        worker.join().expect("grant/flush thread panicked")
+        w.join().unwrap()
     })?;
+    drop((owner, rt));
 
-    // 3. Reopen without checkpointing, verify replay across all 3 protocols, then checkpoint.
-    drop((owner, runtime));
-    let runtime = Runtime::open(&paths, limits.clone())?;
-    let owner = runtime.block_owner(access.shard);
-    assert!(matches!(
-        runtime.head_object(BUCKET, "stale-key"),
-        Err(Error::NotFound)
-    ));
-    let mut s3_out = Vec::new();
-    assert_eq!(
-        runtime.copy_object(BUCKET, "survivor-key", &mut s3_out)?,
-        *updated_obj
-    );
-    assert_eq!(s3_out, vec![0x34; 16 * 1024]);
-    let mut blk_out = [0u8; 2 * SECTOR_BYTES];
-    assert!(matches!(
-        owner.read(access, 0, &mut blk_out),
-        Err(Error::Unauthorized)
-    ));
-    owner.read(next_access, 0, &mut blk_out)?;
-    assert_eq!(&blk_out[..SECTOR_BYTES], &[0x17; SECTOR_BYTES]);
-    assert_eq!(&blk_out[SECTOR_BYTES..], &[0x19; SECTOR_BYTES]);
-    let mut head = [99u8; 8];
-    assert_eq!(
-        runtime.read_file(FILES, inode, 0, &mut head, |attrs| {
-            assert_eq!(attrs.size, BLOCK_BYTES as u64 + 3);
-            Ok(())
-        })?,
-        8
-    );
-    assert_eq!(head, [0, 0, 0, 0x44, b'y', b'z', 0x44, 0x44]);
-
-    let checkpointed = runtime.checkpoint(16)?;
-    assert!(checkpointed >= 5);
-    assert!(runtime.pending_status()?.is_empty());
-    drop((owner, runtime));
-
-    let runtime = Runtime::open(&paths, limits)?;
-    s3_out.clear();
-    assert_eq!(
-        runtime.copy_object(BUCKET, "survivor-key", &mut s3_out)?,
-        *updated_obj
-    );
-    assert_eq!(s3_out, vec![0x34; 16 * 1024]);
-    head.fill(99);
-    assert_eq!(
-        runtime.read_file(FILES, inode, 0, &mut head, |_| Ok(()))?,
-        8
-    );
-    assert_eq!(head, [0, 0, 0, 0x44, b'y', b'z', 0x44, 0x44]);
+    for ckpt in [false, true] {
+        let rt = Runtime::open(std::slice::from_ref(&path), limits.clone())?;
+        let owner = rt.block_owner(access.shard);
+        if !ckpt {
+            assert!(matches!(
+                rt.head_object(BUCKET, "stale-key"),
+                Err(Error::NotFound)
+            ));
+            let mut blk_out = [0u8; 2 * SECTOR_BYTES];
+            assert!(matches!(
+                owner.read(access, 0, &mut blk_out),
+                Err(Error::Unauthorized)
+            ));
+            owner.read(next_access, 0, &mut blk_out)?;
+            assert_eq!(
+                (&blk_out[..SECTOR_BYTES], &blk_out[SECTOR_BYTES..]),
+                (&[0x17; SECTOR_BYTES][..], &[0x19; SECTOR_BYTES][..])
+            );
+        }
+        let mut s3_out = Vec::new();
+        assert_eq!(
+            rt.copy_object(BUCKET, "survivor-key", &mut s3_out)?,
+            *updated_obj
+        );
+        assert_eq!(s3_out, vec![0x34; 16 * 1024]);
+        let mut head = [99u8; 8];
+        assert_eq!(
+            rt.read_file(FILES, inode, 0, &mut head, |a| {
+                assert_eq!(a.size, BLOCK_BYTES as u64 + 3);
+                Ok(())
+            })?,
+            8
+        );
+        assert_eq!(head, [0, 0, 0, 0x44, b'y', b'z', 0x44, 0x44]);
+        if !ckpt {
+            assert!(rt.checkpoint(16)? >= 5 && rt.pending_status()?.is_empty());
+        }
+    }
     Ok(())
 }
 
 #[test]
 fn quorum_lock_poison_fences_runtime_fail_closed() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("pool")];
-    let limits = Limits::default();
-    drop(Pool::create_image(&paths[0], 128 << 20, limits.clone())?);
-    let runtime = Runtime::open(&paths, limits)?;
-
-    let rt = runtime.clone();
-    let handle = thread::spawn(move || {
-        let _guard = rt.quorum.write().unwrap();
-        panic!("simulated panic while holding Runtime::quorum");
-    });
-    assert!(handle.join().is_err());
-    assert!(runtime.quorum.is_poisoned());
-
+    let (_p, rt) = open_rt(dir.path(), "pool", 128 << 20, Limits::default())?;
+    let rt_c = rt.clone();
+    assert!(
+        thread::spawn(move || {
+            let _g = rt_c.quorum.write().unwrap();
+            panic!("poison");
+        })
+        .join()
+        .is_err()
+    );
+    assert!(rt.quorum.is_poisoned());
     assert!(matches!(
-        runtime.require_writable(),
+        rt.require_writable(),
         Err(Error::OutcomeUnknown(_))
     ));
-    assert!(runtime.fenced.load(Ordering::Acquire));
+    assert!(rt.fenced.load(Ordering::Acquire));
     assert!(matches!(
-        runtime.require_healthy(),
+        rt.require_healthy(),
         Err(Error::OutcomeUnknown(_))
     ));
-    assert!(matches!(
-        runtime.read_fence(),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    assert!(runtime.quorum().is_none());
-    assert!(!runtime.is_follower());
-
+    assert!(matches!(rt.read_fence(), Err(Error::OutcomeUnknown(_))));
+    assert!(rt.quorum().is_none() && !rt.is_follower());
     let credits = Credits::new(2, 1024 * 1024, 32 * 1024, [false, true, false])?;
     assert!(matches!(
-        runtime.admit_put(
+        rt.admit_put(
             DatasetId(6),
-            "poisoned-key".into(),
+            "k".into(),
             ObjectCondition::Missing,
             vec![],
-            credits.acquire(Class::S3, 1, 1)?,
+            credits.acquire(Class::S3, 1, 1)?
         ),
         Err(Error::OutcomeUnknown(_))
     ));
     assert!(matches!(
-        runtime.head_object(DatasetId(6), "poisoned-key"),
+        rt.head_object(DatasetId(6), "k"),
         Err(Error::OutcomeUnknown(_))
     ));
     Ok(())
 }
 
-fn wait(mut completion: Completion) -> Result<Outcome> {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match completion.0.try_recv() {
-            Ok(outcome) => return outcome,
-            Err(oneshot::error::TryRecvError::Empty) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("approval outcome did not arrive: {error}"),
-        }
-    }
-}
-
-fn encode_tkv1_batch(ops: &[(u8, &[u8], &[u8])]) -> Bytes {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"TKV1");
-    out.extend_from_slice(&(ops.len() as u32).to_be_bytes());
-    for &(tag, key, val) in ops {
-        out.push(tag);
-        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
-        out.extend_from_slice(key);
-        if tag == 1 {
-            out.extend_from_slice(&(val.len() as u32).to_be_bytes());
-            out.extend_from_slice(val);
-        }
-    }
-    Bytes::from(out)
-}
-
 #[test]
 fn tkv1_rejects_non_table_prefix_and_malformed_batches() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("tkv-validate.img")];
-    let limits = Limits::default();
-    drop(Pool::create_image(&paths[0], 64 << 20, limits.clone())?);
-    let runtime = Runtime::open(&paths, limits)?;
-
+    let (_p, rt) = open_rt(dir.path(), "tkv.img", 64 << 20, Limits::default())?;
     for bad_key in [
         b"\x80pool/secret".as_slice(),
-        b"\x80repl/meta/v1".as_slice(),
-        b"\x82pool/block/v1/x".as_slice(),
-        b"KV01/other".as_slice(),
-        b"".as_slice(),
+        b"\x80repl/meta/v1",
+        b"\x82pool/block/v1/x",
+        b"KV01/other",
+        b"",
     ] {
-        for tag in [1u8, 2u8] {
-            let batch = encode_tkv1_batch(&[(tag, bad_key, b"payload")]);
-            let err = runtime.commit_table_kv_batch(1, batch).unwrap_err();
-            assert!(
-                matches!(err, Error::InvalidArgument(_) | Error::Corruption(_)),
-                "expected InvalidArgument/Corruption for {bad_key:?}, got {err:?}"
-            );
-            assert!(runtime.pool().raw_store().get(bad_key)?.is_none());
+        for tag in [1u8, 2] {
+            let err = rt
+                .commit_table_kv_batch(1, encode_tkv1(&[(tag, bad_key, b"payload")]))
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::InvalidArgument(_) | Error::Corruption(_)
+            ));
+            assert!(rt.pool().raw_store().get(bad_key)?.is_none());
         }
     }
-
-    for malformed in [
-        Bytes::from_static(b"TKV"),
-        Bytes::from_static(b"TKV2\x00\x00\x00\x00"),
-        Bytes::from_static(b"TKV1\x00\x00\x00\x01\x09"),
-        Bytes::from_static(b"TKV1\x00\x00\x00\x00extra"),
+    for bad in [
+        b"TKV".as_slice(),
+        b"TKV2\x00\x00\x00\x00",
+        b"TKV1\x00\x00\x00\x01\x09",
+        b"TKV1\x00\x00\x00\x00extra",
     ] {
-        let err = runtime.commit_table_kv_batch(1, malformed).unwrap_err();
         assert!(matches!(
-            err,
-            Error::InvalidArgument(_) | Error::Corruption(_)
+            rt.commit_table_kv_batch(1, Bytes::from_static(bad)),
+            Err(Error::InvalidArgument(_) | Error::Corruption(_))
         ));
     }
     Ok(())
@@ -572,46 +517,30 @@ fn tkv1_rejects_non_table_prefix_and_malformed_batches() -> Result<()> {
 
 #[test]
 fn tkv1_standalone_and_quorum_replication_with_crash_replay() -> Result<()> {
-    use crate::replication::{
-        CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer,
-        ReplState, ReplicaApplier,
-    };
-    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
-
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
-    let img_standalone = dir.path().join("standalone.img");
-    let img_p = dir.path().join("primary.img");
-    let img_f = dir.path().join("follower.img");
-    for p in [&img_standalone, &img_p, &img_f] {
-        drop(Pool::create_image(p, 64 << 20, limits.clone())?);
-    }
+    let (k1, k2) = (
+        b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k1",
+        b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k2",
+    );
 
-    // 1. Standalone mode applies TKV1 directly into pool.store.
-    let rt_sa = Runtime::open(std::slice::from_ref(&img_standalone), limits.clone())?;
-    let k1 = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k1";
-    let k2 = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k2";
-    rt_sa.commit_table_kv_batch(1, encode_tkv1_batch(&[(1, k1, b"v1"), (1, k2, b"v2")]))?;
+    let (_sa_p, rt_sa) = open_rt(dir.path(), "sa.img", 64 << 20, limits.clone())?;
+    rt_sa.commit_table_kv_batch(1, encode_tkv1(&[(1, k1, b"v1"), (1, k2, b"v2")]))?;
     assert_eq!(
-        rt_sa.pool().raw_store().get(k1)?.as_deref(),
-        Some(b"v1".as_slice())
+        (
+            rt_sa.pool().raw_store().get(k1)?.as_deref(),
+            rt_sa.pool().raw_store().get(k2)?.as_deref()
+        ),
+        (Some(b"v1".as_slice()), Some(b"v2".as_slice()))
     );
-    assert_eq!(
-        rt_sa.pool().raw_store().get(k2)?.as_deref(),
-        Some(b"v2".as_slice())
-    );
-    rt_sa.commit_table_kv_batch(1, encode_tkv1_batch(&[(2, k1, b"")]))?;
+    rt_sa.commit_table_kv_batch(1, encode_tkv1(&[(2, k1, b"")]))?;
     assert!(rt_sa.pool().raw_store().get(k1)?.is_none());
     drop(rt_sa);
 
-    // 2. Quorum Primary -> Follower replication via ApprovalJournal (GJA2) + apply_replicated_batch.
-    let rt_p = Runtime::open(std::slice::from_ref(&img_p), limits.clone())?;
-    let rt_f = Runtime::open(std::slice::from_ref(&img_f), limits.clone())?;
+    let (img_p, rt_p) = open_rt(dir.path(), "p.img", 64 << 20, limits.clone())?;
+    let (img_f, rt_f) = open_rt(dir.path(), "f.img", 64 << 20, limits.clone())?;
     rt_f.set_follower_mode();
-
-    let group = ReplicaGroupId([11; 16]);
-    let rep_p = ReplicaId([1; 16]);
-    let rep_f = ReplicaId([2; 16]);
+    let (group, rep_p, rep_f) = (grp_id(11), rep_id(1), rep_id(2));
     let applier_f = Arc::new(ReplicaApplier::new(
         group,
         rep_f,
@@ -640,44 +569,22 @@ fn tkv1_standalone_and_quorum_replication_with_crash_replay() -> Result<()> {
         AuthorityTerm::ZERO,
     )?;
     rt_p.attach_quorum(coord.clone())?;
+    let workers = DispatchWorkers::start(&rt_p, 1);
 
-    let rt_worker = rt_p.clone();
-    let worker = thread::spawn(move || -> Result<()> {
-        while !rt_worker.is_closed_and_idle()? {
-            match rt_worker.dispatch_batch(Duration::from_millis(10)) {
-                Ok(_) => {}
-                Err(Error::OutcomeUnknown(_)) => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    });
-
-    rt_p.commit_table_kv_batch(
-        42,
-        encode_tkv1_batch(&[(1, k1, b"alpha"), (1, k2, b"beta")]),
-    )?;
-    rt_p.commit_table_kv_batch(42, encode_tkv1_batch(&[(1, k1, b"alpha-v2"), (2, k2, b"")]))?;
-
-    assert_eq!(
-        rt_p.pool().raw_store().get(k1)?.as_deref(),
-        Some(b"alpha-v2".as_slice())
-    );
-    assert!(rt_p.pool().raw_store().get(k2)?.is_none());
-    assert_eq!(
-        rt_f.pool().raw_store().get(k1)?.as_deref(),
-        Some(b"alpha-v2".as_slice())
-    );
-    assert!(rt_f.pool().raw_store().get(k2)?.is_none());
-    assert_eq!(rt_p.pending_status()?.total, 2);
-    assert_eq!(rt_f.pending_status()?.total, 2);
-
-    rt_p.close_admission()?;
-    worker.join().expect("dispatch worker panicked")?;
+    rt_p.commit_table_kv_batch(42, encode_tkv1(&[(1, k1, b"alpha"), (1, k2, b"beta")]))?;
+    rt_p.commit_table_kv_batch(42, encode_tkv1(&[(1, k1, b"alpha-v2"), (2, k2, b"")]))?;
+    for rt in [&rt_p, &rt_f] {
+        assert_eq!(
+            rt.pool().raw_store().get(k1)?.as_deref(),
+            Some(b"alpha-v2".as_slice())
+        );
+        assert!(rt.pool().raw_store().get(k2)?.is_none());
+        assert_eq!(rt.pending_status()?.total, 2);
+    }
+    workers.shutdown()?;
     coord.shutdown();
     drop((coord, rt_p, rt_f));
 
-    // 3. Crash replay (reopen WITHOUT checkpointing) on both Primary and Follower, then checkpoint.
     for path in [&img_p, &img_f] {
         let reopened = Runtime::open(std::slice::from_ref(path), limits.clone())?;
         assert_eq!(
@@ -688,12 +595,10 @@ fn tkv1_standalone_and_quorum_replication_with_crash_replay() -> Result<()> {
         assert_eq!(reopened.checkpoint(16)?, 2);
         assert!(reopened.pending_status()?.is_empty());
         drop(reopened);
-
         let settled = Runtime::open(std::slice::from_ref(path), limits.clone())?;
-        assert!(settled.pending_status()?.is_empty());
-        assert_eq!(
-            settled.pool().raw_store().get(k1)?.as_deref(),
-            Some(b"alpha-v2".as_slice())
+        assert!(
+            settled.pending_status()?.is_empty()
+                && settled.pool().raw_store().get(k1)?.as_deref() == Some(b"alpha-v2".as_slice())
         );
     }
     Ok(())
@@ -702,18 +607,13 @@ fn tkv1_standalone_and_quorum_replication_with_crash_replay() -> Result<()> {
 #[test]
 fn checkpoint_condvar_wakes_immediately_on_completion_and_panic_unwind() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("pool")];
-    let limits = Limits::default();
-    drop(Pool::create_image(&paths[0], 64 << 20, limits.clone())?);
-    let runtime = Runtime::open(&paths, limits)?;
-
-    // 1. Normal completion wakes a contended waiter immediately via Condvar.
-    let epoch0 = runtime.checkpoint_epoch()?;
-    let guard = CheckpointInFlight::enter(&runtime);
-    let rt_wait = runtime.clone();
+    let (_p, rt) = open_rt(dir.path(), "pool", 64 << 20, Limits::default())?;
+    let epoch0 = rt.checkpoint_epoch()?;
+    let guard = CheckpointInFlight::enter(&rt);
+    let rt_w = rt.clone();
     let started = Instant::now();
     let waiter = thread::spawn(move || {
-        rt_wait.wait_checkpoint_progress(
+        rt_w.wait_checkpoint_progress(
             epoch0,
             Duration::from_micros(100),
             Instant::now() + Duration::from_secs(2),
@@ -721,99 +621,82 @@ fn checkpoint_condvar_wakes_immediately_on_completion_and_panic_unwind() -> Resu
     });
     thread::sleep(Duration::from_millis(5));
     drop(guard);
-    waiter.join().expect("waiter panicked")?;
+    waiter.join().unwrap()?;
     assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "Condvar wakeup should not wait for full 2s deadline"
+        started.elapsed() < Duration::from_millis(500)
+            && rt.checkpoint_epoch()? == epoch0.wrapping_add(1)
     );
-    assert_eq!(runtime.checkpoint_epoch()?, epoch0.wrapping_add(1));
 
-    // 2. Contended busy drop decrements in_flight without advancing epoch; holder drop advances it.
-    let epoch1 = runtime.checkpoint_epoch()?;
-    let holder = CheckpointInFlight::enter(&runtime);
-    let mut contender = CheckpointInFlight::enter(&runtime);
+    let epoch1 = rt.checkpoint_epoch()?;
+    let holder = CheckpointInFlight::enter(&rt);
+    let mut contender = CheckpointInFlight::enter(&rt);
     contender.mark_contended_busy();
     drop(contender);
-    assert_eq!(runtime.checkpoint_epoch()?, epoch1);
+    assert_eq!(rt.checkpoint_epoch()?, epoch1);
     drop(holder);
-    assert_eq!(runtime.checkpoint_epoch()?, epoch1.wrapping_add(1));
+    assert_eq!(rt.checkpoint_epoch()?, epoch1.wrapping_add(1));
 
-    // 3. Panic unwind while CheckpointInFlight is active still notifies Condvar and resets in_flight.
-    let epoch2 = runtime.checkpoint_epoch()?;
-    let rt_wait2 = runtime.clone();
+    let epoch2 = rt.checkpoint_epoch()?;
+    let (rt_w2, rt_p) = (rt.clone(), rt.clone());
     let started2 = Instant::now();
     let waiter2 = thread::spawn(move || {
-        rt_wait2.wait_checkpoint_progress(
+        rt_w2.wait_checkpoint_progress(
             epoch2,
             Duration::from_micros(100),
             Instant::now() + Duration::from_secs(2),
         )
     });
-    let rt_panic = runtime.clone();
-    let panicker = thread::spawn(move || {
-        let _guard = CheckpointInFlight::enter(&rt_panic);
-        thread::sleep(Duration::from_millis(5));
-        panic!("simulated checkpoint panic");
-    });
-    assert!(panicker.join().is_err());
-    waiter2.join().expect("panic waiter panicked")?;
     assert!(
-        started2.elapsed() < Duration::from_millis(500),
-        "panic unwind should wake Condvar immediately"
+        thread::spawn(move || {
+            let _g = CheckpointInFlight::enter(&rt_p);
+            thread::sleep(Duration::from_millis(5));
+            panic!("ckpt");
+        })
+        .join()
+        .is_err()
     );
-    assert_eq!(runtime.checkpoint_epoch()?, epoch2.wrapping_add(1));
-    assert_eq!(
-        runtime
-            .checkpoint_sync
-            .lock()
-            .expect("checkpoint_sync intact")
-            .in_flight,
-        0
+    waiter2.join().unwrap()?;
+    assert!(
+        started2.elapsed() < Duration::from_millis(500)
+            && rt.checkpoint_epoch()? == epoch2.wrapping_add(1)
     );
+    assert_eq!(rt.checkpoint_sync.lock().unwrap().in_flight, 0);
     Ok(())
 }
 
 #[test]
 fn settle_pending_backoff_resolves_writer_contention_and_preserves_empty_bound() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("pool")];
-    let limits = Limits::default();
-    drop(Pool::create_image(&paths[0], 64 << 20, limits.clone())?);
-    let runtime = Runtime::open(&paths, limits)?;
+    let (_p, rt) = open_rt(dir.path(), "pool", 64 << 20, Limits::default())?;
+    let started = Instant::now();
+    assert!(matches!(
+        rt.settle_pending(|| Ok(true)),
+        Err(Error::Corruption(_))
+    ));
+    assert!(started.elapsed() < Duration::from_millis(500));
 
-    // 1. Empty-retry bound (~50ms) returns Corruption cleanly when nothing is checkpointable.
-    let empty_started = Instant::now();
-    let empty_err = runtime.settle_pending(|| Ok(true)).unwrap_err();
-    assert!(matches!(empty_err, Error::Corruption(_)));
-    assert!(
-        empty_started.elapsed() < Duration::from_millis(500),
-        "empty retry bound should complete near 50ms"
-    );
-
-    // 2. Contention on raw Store writer ("raw writer is busy") backs off and succeeds on release.
     let credits = Credits::new(2, 1024 * 1024, 32 * 1024, [false, true, false])?;
-    let put = runtime
+    let put = rt
         .admit_put(
             DatasetId(7),
-            "contended-key".into(),
+            "k".into(),
             ObjectCondition::Missing,
             vec![],
             credits.acquire(Class::S3, 1, 16)?,
         )?
         .submit(&Bytes::from_static(b"contended-value"), || Ok(1))?;
-    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
     assert!(matches!(wait(put)?, Outcome::Object(_)));
-    assert_eq!(runtime.pending_status()?.total, 1);
+    assert_eq!(rt.pending_status()?.total, 1);
 
-    let store = runtime.pool().raw_store();
-    let tx = store.begin_write()?;
-    let rt_settle = runtime.clone();
-    let settler = thread::spawn(move || {
-        rt_settle.settle_pending(|| Ok(!rt_settle.pending_status()?.is_empty()))
-    });
+    let raw = rt.pool().raw_store();
+    let tx = raw.begin_write()?;
+    let rt_s = rt.clone();
+    let settler =
+        thread::spawn(move || rt_s.settle_pending(|| Ok(!rt_s.pending_status()?.is_empty())));
     thread::sleep(Duration::from_millis(5));
     drop(tx);
-    settler.join().expect("settler thread panicked")?;
-    assert!(runtime.pending_status()?.is_empty());
+    settler.join().unwrap()?;
+    assert!(rt.pending_status()?.is_empty());
     Ok(())
 }

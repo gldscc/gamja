@@ -1,3 +1,4 @@
+use crate::support::create_image;
 use contracts::{BlobPort, DecisionOutbox, MetadataPort, NamespacePort};
 use metadata::MetadataStore;
 use model::{DatasetId, OperationId, UploadRequest};
@@ -7,14 +8,12 @@ use std::io::Cursor;
 #[test]
 fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without_history_scan() {
     let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("pool.img");
-    let mut operations = Vec::new();
-    let mut committed_receipts = Vec::new();
+    let image = create_image(dir.path(), "pool.img", 32 << 20, volume::Limits::default()).unwrap();
+    let (mut operations, mut committed_receipts) = (Vec::new(), Vec::new());
     let pending;
     {
-        let pool = Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
-        let blob = pool.blob();
-        let user = pool.metadata();
+        let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+        let (blob, user) = (pool.blob(), pool.metadata());
         let system = MetadataStore::open_database(
             kv::Database::raw(pool.raw_store(), b"system_metadata").unwrap(),
         )
@@ -65,20 +64,17 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
                 &mut Cursor::new(b"unpublished prepared body"),
             )
             .unwrap();
-        // A retained, unqueued history-row tripwire: startup must never try to decode it.
         for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
             let db = kv::Database::raw(pool.raw_store(), namespace).unwrap();
             let tx = db.begin_write().unwrap();
-            let key = [0; 24];
             tx.open_table(kv::TableDefinition::<&[u8], &[u8]>::new("operations"))
                 .unwrap()
-                .insert(key.as_slice(), &[255][..])
+                .insert([0; 24].as_slice(), &[255][..])
                 .unwrap();
             tx.commit().unwrap();
         }
     }
 
-    // Emergency maintenance open never admits requests and preserves queued outbox roots across sweep.
     {
         let pool = OfflinePool::open_for_maintenance(
             std::slice::from_ref(&image),
@@ -105,22 +101,25 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
         pool::gc::sweep_indexed(&pool).unwrap();
     }
 
-    // Normal reopen drains both user and system outboxes without scanning retained history.
     let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
-    let user = pool.metadata();
-    let system = MetadataStore::open_database(
-        kv::Database::raw(pool.raw_store(), b"system_metadata").unwrap(),
-    )
-    .unwrap();
-    assert!(user.scan_outbox(None, 128).unwrap().is_empty());
-    assert!(system.scan_outbox(None, 128).unwrap().is_empty());
+    let (user, system) = (
+        pool.metadata(),
+        MetadataStore::open_database(
+            kv::Database::raw(pool.raw_store(), b"system_metadata").unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        user.scan_outbox(None, 128).unwrap().is_empty()
+            && system.scan_outbox(None, 128).unwrap().is_empty()
+    );
     let stages = pool.blob().scan_stages(None, 128).unwrap();
     for (dataset, operation, expected) in operations {
         assert_eq!(
             stages
                 .stages
                 .iter()
-                .find(|stage| stage.dataset_id == dataset && stage.operation_id == operation)
+                .find(|s| s.dataset_id == dataset && s.operation_id == operation)
                 .unwrap()
                 .kind,
             expected
@@ -130,8 +129,7 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
         stages
             .stages
             .iter()
-            .find(|stage| stage.dataset_id == pending.dataset_id
-                && stage.operation_id == pending.operation_id)
+            .find(|s| s.dataset_id == pending.dataset_id && s.operation_id == pending.operation_id)
             .unwrap()
             .kind,
         StageKind::Prepared

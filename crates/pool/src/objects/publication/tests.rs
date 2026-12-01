@@ -1,16 +1,11 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
-use crate::Pool;
+use crate::{Pool, test_support::create_image};
 use contracts::ObjectService;
-use std::path::Path;
 use volume::{
     Limits,
     device::{FaultAction, FaultInjection},
 };
-
-fn create(path: &Path) -> Pool {
-    Pool::create_image(path, 64 << 20, Limits::default()).unwrap()
-}
 
 fn service(pool: &Pool) -> SmallObjects {
     SmallObjects::new(
@@ -32,15 +27,17 @@ fn payload(seed: &[u8]) -> Vec<u8> {
 }
 
 fn publish(service: &SmallObjects, bodies: [&[u8]; 2]) -> [Result<ObjectInfo>; 2] {
-    let dataset = DatasetId(2);
-    let first = service.blob.encode_small(dataset, bodies[0]).unwrap();
-    let second = service.blob.encode_small(dataset, bodies[1]).unwrap();
+    let ds = DatasetId(2);
+    let (first, second) = (
+        service.blob.encode_small(ds, bodies[0]).unwrap(),
+        service.blob.encode_small(ds, bodies[1]).unwrap(),
+    );
     let queue = service.publications.as_ref().unwrap();
     let [_first, _second] = [queue.enter(), queue.enter()];
     let (reply, waiting_reply) = mpsc::sync_channel(1);
     *queue.waiting.lock().unwrap() = Some(Waiting {
         ticket: 0,
-        dataset,
+        dataset: ds,
         key: "first".into(),
         metadata: b"attribute-a".to_vec(),
         encoded: first,
@@ -50,7 +47,7 @@ fn publish(service: &SmallObjects, bodies: [&[u8]; 2]) -> [Result<ObjectInfo>; 2
     let result = queue.publish(
         service,
         NativeObjectTarget {
-            dataset,
+            dataset: ds,
             key: "second",
             condition: ObjectCondition::Any,
             metadata: b"attribute-b",
@@ -58,8 +55,8 @@ fn publish(service: &SmallObjects, bodies: [&[u8]; 2]) -> [Result<ObjectInfo>; 2
         second,
     );
     assert!(queue.waiting.lock().unwrap().is_none());
-    [waiting_reply.recv().unwrap(), result].map(|result| match result {
-        Publication::Done(result) => result,
+    [waiting_reply.recv().unwrap(), result].map(|r| match r {
+        Publication::Done(res) => res,
         Publication::Single(_) => panic!("expected a shared publication decision"),
     })
 }
@@ -77,26 +74,24 @@ fn assert_body(service: &dyn ObjectService, object: &ObjectInfo, bytes: &[u8], m
 fn paired_publication_acknowledges_one_root_and_recovers_both_objects_together() {
     let dir = tempfile::tempdir().unwrap();
     let bodies = [payload(b"first"), payload(b"second")];
-    let references = bodies.each_ref().map(Vec::as_slice);
-    let pool = create(&dir.path().join("good.img"));
+    let refs = bodies.each_ref().map(Vec::as_slice);
+    let good = create_image(dir.path(), "good.img", 64 << 20, Limits::default()).unwrap();
+    let pool = Pool::open(std::slice::from_ref(&good), Limits::default()).unwrap();
     let store = pool.raw_store();
     {
         let mut tx = store.begin_write().unwrap();
         tx.inject_fault(None).unwrap();
         tx.abort().unwrap();
     }
-    let service_ref = service(&pool);
-    // Unmatched publication times out and returns its encoded payload without committing.
+
+    let svc = service(&pool);
     {
-        let queue = service_ref.publications.as_ref().unwrap();
-        let [_current, _encoding_peer] = [queue.enter(), queue.enter()];
-        let encoded = service_ref
-            .blob
-            .encode_small(DatasetId(2), b"data")
-            .unwrap();
+        let queue = svc.publications.as_ref().unwrap();
+        let [_cur, _peer] = [queue.enter(), queue.enter()];
+        let encoded = svc.blob.encode_small(DatasetId(2), b"data").unwrap();
         let before = store.generation().unwrap();
-        let result = queue.publish(
-            &service_ref,
+        let res = queue.publish(
+            &svc,
             NativeObjectTarget {
                 dataset: DatasetId(2),
                 key: "independent",
@@ -105,24 +100,26 @@ fn paired_publication_acknowledges_one_root_and_recovers_both_objects_together()
             },
             encoded,
         );
-        assert!(matches!(result, Publication::Single(encoded) if encoded.logical_bytes() == 4));
-        assert!(queue.waiting.lock().unwrap().is_none());
-        assert_eq!(store.generation().unwrap(), before);
+        assert!(
+            matches!(res, Publication::Single(e) if e.logical_bytes() == 4)
+                && queue.waiting.lock().unwrap().is_none()
+                && store.generation().unwrap() == before
+        );
     }
     let start = store.generation().unwrap();
-    let [first, second] = publish(&service_ref, references).map(Result::unwrap);
+    let [first, second] = publish(&svc, refs).map(Result::unwrap);
     assert_eq!(store.generation().unwrap(), start + 1);
-    assert_body(&service_ref, &first, &bodies[0], b"attribute-a");
-    assert_body(&service_ref, &second, &bodies[1], b"attribute-b");
-    drop(service_ref);
+    assert_body(&svc, &first, &bodies[0], b"attribute-a");
+    assert_body(&svc, &second, &bodies[1], b"attribute-b");
+    drop(svc);
     pool.drain(Duration::from_secs(1)).unwrap();
     let final_flush = store
         .maintenance(|access| Ok(access.group().io_events()))
         .unwrap()
         - 5;
 
-    let path = dir.path().join("fault.img");
-    let pool = create(&path);
+    let fault_path = create_image(dir.path(), "fault.img", 64 << 20, Limits::default()).unwrap();
+    let pool = Pool::open(std::slice::from_ref(&fault_path), Limits::default()).unwrap();
     {
         let store = pool.raw_store();
         let mut tx = store.begin_write().unwrap();
@@ -133,21 +130,18 @@ fn paired_publication_acknowledges_one_root_and_recovers_both_objects_together()
         .unwrap();
         tx.abort().unwrap();
     }
-    let service_ref = service(&pool);
-    for result in publish(&service_ref, references) {
-        assert!(
-            matches!(result, Err(Error::OutcomeUnknown(_))),
-            "{result:?}"
-        );
+    let svc = service(&pool);
+    for r in publish(&svc, refs) {
+        assert!(matches!(r, Err(Error::OutcomeUnknown(_))), "{r:?}");
     }
-    drop(service_ref);
-    drop(pool);
-    let reopened = Pool::open(&[path], Limits::default()).unwrap();
+    drop((svc, pool));
+
+    let reopened = Pool::open(&[fault_path], Limits::default()).unwrap();
     let service = reopened.user_objects();
-    let dataset = DatasetId(2);
+    let ds = DatasetId(2);
     match (
-        service.head_object(dataset, "first"),
-        service.head_object(dataset, "second"),
+        service.head_object(ds, "first"),
+        service.head_object(ds, "second"),
     ) {
         (Ok(first), Ok(second)) => {
             assert_body(service.as_ref(), &first, &bodies[0], b"attribute-a");

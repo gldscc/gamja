@@ -22,6 +22,8 @@ mod device_replacement;
 mod device_scratch;
 #[path = "integration/online_geometry.rs"]
 mod online_geometry;
+#[path = "integration/support.rs"]
+mod support;
 #[path = "integration/transaction_batch.rs"]
 mod transaction_batch;
 #[path = "integration/transaction_store.rs"]

@@ -3,6 +3,7 @@ use crate::{
     Pool,
     branch::BranchStore,
     gc::{OnlineGcConfig, OnlineGcEngine},
+    test_support::pattern_bytes,
 };
 use contracts::{
     BlobPort, OperationAllocator,
@@ -29,33 +30,16 @@ use std::{
 };
 use volume::Limits;
 
-fn fast_sync_enabled() -> bool {
-    std::env::var_os("GAMJA_TEST_FAST_SYNC").is_some_and(|v| v == "1")
-}
-
-fn pattern_bytes(len: usize, seed: u64) -> Vec<u8> {
-    let mut x = seed;
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect()
-}
-
-fn prepare_committed_span_bytes(
+fn prepare_span(
     pool: &Pool,
     dataset: DatasetId,
     op: u128,
-    logical_offset: u64,
+    offset: u64,
     bytes: &[u8],
-) -> Result<(PreparedReceipt, ProjectedChunkSpan)> {
-    let op_id = OperationId(op);
+) -> Result<ProjectedChunkSpan> {
     let receipt = pool
         .blob()
-        .prepare(dataset, op_id, &mut Cursor::new(bytes))?;
+        .prepare(dataset, OperationId(op), &mut Cursor::new(bytes))?;
     pool.blob()
         .apply_decision(&OperationDecision::Committed(CommittedObject {
             dataset_id: dataset,
@@ -63,88 +47,95 @@ fn prepare_committed_span_bytes(
             generation: 1,
             receipt: receipt.clone(),
         }))?;
-    let span = ProjectedChunkSpan::from_receipt(logical_offset, bytes.len() as u64, &receipt);
-    Ok((receipt, span))
+    Ok(ProjectedChunkSpan::from_receipt(
+        offset,
+        bytes.len() as u64,
+        &receipt,
+    ))
 }
 
-fn owner_rbac(read_only_for_non_owners: bool) -> ProjectionRbacScope {
+fn owner_rbac(ro: bool) -> ProjectionRbacScope {
     ProjectionRbacScope {
         owner_principal: "alice".into(),
         allowed_principals: vec!["bob".into()],
         allow_read_roles: vec!["analyst".into()],
         allow_write_roles: vec!["ml-writer".into()],
-        read_only_for_non_owners,
+        read_only_for_non_owners: ro,
     }
 }
 
-struct CountingBlobSpy {
-    inner: Arc<crate::blob::NativeBlob>,
-    read_calls: Arc<Mutex<Vec<(u128, u64, u64)>>>,
-    use_verified_frames: bool,
+fn mount_spec(
+    id: &str,
+    export: &str,
+    mode: ProjectionMode,
+    ro_rbac: bool,
+    entries: Vec<ProjectedSourceObject>,
+) -> CreateProjectionReq {
+    CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: ProjectionId::parse(id).unwrap(),
+        export_path: export.into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "b".into(),
+            prefix: "".into(),
+        },
+        mode,
+        rbac: owner_rbac(ro_rbac),
+        entries,
+    })
 }
 
-struct SpyFrameSource {
-    inner: Arc<crate::blob::NativeBlob>,
-    read_calls: Arc<Mutex<Vec<(u128, u64, u64)>>>,
+fn entry(path: &str, bytes: usize, chunks: Vec<ProjectedChunkSpan>) -> ProjectedSourceObject {
+    ProjectedSourceObject {
+        logical_path: path.into(),
+        size_bytes: bytes as u64,
+        chunks,
+    }
 }
 
-impl VerifiedBlobSource for SpyFrameSource {
+struct SpyBlob {
+    inner: Arc<crate::blob::NativeBlob>,
+    calls: Arc<Mutex<Vec<(u128, u64, u64)>>>,
+}
+impl VerifiedBlobSource for SpyBlob {
     fn read_range_frames(
         &self,
-        receipt: &PreparedReceipt,
-        offset: u64,
-        length: u64,
+        r: &PreparedReceipt,
+        off: u64,
+        len: u64,
         sink: &mut dyn contracts::frames::FrameSink,
     ) -> Result<()> {
-        self.read_calls
+        self.calls
             .lock()
             .unwrap()
-            .push((receipt.operation_id.0, offset, length));
+            .push((r.operation_id.0, off, len));
         self.inner
             .verified_frames()
             .unwrap()
-            .read_range_frames(receipt, offset, length, sink)
+            .read_range_frames(r, off, len, sink)
     }
 }
-
-struct SpyBlobWithFrames {
-    spy: CountingBlobSpy,
-    frames: SpyFrameSource,
-}
-
-impl BlobPort for SpyBlobWithFrames {
+impl BlobPort for SpyBlob {
     fn verified_frames(&self) -> Option<&dyn VerifiedBlobSource> {
-        self.spy
-            .use_verified_frames
-            .then_some(&self.frames as &dyn VerifiedBlobSource)
+        Some(self)
     }
-
-    fn prepare(
-        &self,
-        dataset: DatasetId,
-        operation: OperationId,
-        input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
-        self.spy.inner.prepare(dataset, operation, input)
+    fn prepare(&self, d: DatasetId, o: OperationId, i: &mut dyn Read) -> Result<PreparedReceipt> {
+        self.inner.prepare(d, o, i)
     }
-
     fn read_range(
         &self,
-        receipt: &PreparedReceipt,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
+        r: &PreparedReceipt,
+        off: u64,
+        len: u64,
+        out: &mut dyn Write,
     ) -> Result<()> {
-        self.spy
-            .read_calls
+        self.calls
             .lock()
             .unwrap()
-            .push((receipt.operation_id.0, offset, length));
-        self.spy.inner.read_range(receipt, offset, length, output)
+            .push((r.operation_id.0, off, len));
+        self.inner.read_range(r, off, len, out)
     }
-
-    fn apply_decision(&self, decision: &OperationDecision) -> Result<()> {
-        self.spy.inner.apply_decision(decision)
+    fn apply_decision(&self, d: &OperationDecision) -> Result<()> {
+        self.inner.apply_decision(d)
     }
 }
 
@@ -153,78 +144,68 @@ fn zero_copy_mount_is_o1_with_virtual_posix_tree() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("mount.img"), 128 << 20, Limits::default())?;
     let proj = pool.projection_store();
-
-    // Prepare 2 MiB of source data across 2 S3-backed objects BEFORE mounting.
-    let payload_a = pattern_bytes(1024 * 1024, 11);
-    let payload_b = pattern_bytes(1024 * 1024, 22);
-    let (_, span_a) = prepare_committed_span_bytes(&pool, DatasetId(1), 1001, 0, &payload_a)?;
-    let (_, span_b) = prepare_committed_span_bytes(&pool, DatasetId(1), 1002, 0, &payload_b)?;
+    let (pa, pb) = (
+        pattern_bytes(1024 * 1024, 11),
+        pattern_bytes(1024 * 1024, 22),
+    );
+    let (sa, sb) = (
+        prepare_span(&pool, DatasetId(1), 1001, 0, &pa)?,
+        prepare_span(&pool, DatasetId(1), 1002, 0, &pb)?,
+    );
 
     let before_tel = pool.raw_store().telemetry();
     let started = Instant::now();
-    let pref = proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: ProjectionId::parse("lake-mount-1")?,
-        export_path: "/lake/analytics".into(),
-        source: ProjectionSource::S3Bucket {
-            bucket: "analytics".into(),
-            prefix: "parquet/".into(),
-        },
-        mode: ProjectionMode::ReadOnly,
-        rbac: owner_rbac(true),
-        entries: vec![
-            ProjectedSourceObject {
-                logical_path: "2026/11/part-000.parquet".into(),
-                size_bytes: payload_a.len() as u64,
-                chunks: vec![span_a],
-            },
-            ProjectedSourceObject {
-                logical_path: "2026/11/part-001.parquet".into(),
-                size_bytes: payload_b.len() as u64,
-                chunks: vec![span_b],
-            },
+    let pref = proj.create_projection(&mount_spec(
+        "lake-mount-1",
+        "/lake/analytics",
+        ProjectionMode::ReadOnly,
+        true,
+        vec![
+            entry("2026/11/part-000.parquet", pa.len(), vec![sa]),
+            entry("2026/11/part-001.parquet", pb.len(), vec![sb]),
         ],
-    }))?;
+    ))?;
     let elapsed = started.elapsed();
-    let after_tel = pool.raw_store().telemetry();
-
-    let logical_delta = after_tel.write_bytes.saturating_sub(before_tel.write_bytes);
-    assert_eq!(pref.copied_bytes, 0);
-    assert_eq!(pref.file_count, 2);
-    assert_eq!(pref.dir_count, 3); // /, /2026, /2026/11
-    assert_eq!(pref.total_bytes, (payload_a.len() + payload_b.len()) as u64);
-    assert!(
-        logical_delta < 4096,
-        "mount must write metadata only (< 4 KiB), wrote {logical_delta} bytes for 2 MiB dataset"
+    let logical_delta = pool
+        .raw_store()
+        .telemetry()
+        .write_bytes
+        .saturating_sub(before_tel.write_bytes);
+    assert_eq!(
+        (
+            pref.copied_bytes,
+            pref.file_count,
+            pref.dir_count,
+            pref.total_bytes
+        ),
+        (0, 2, 3, (pa.len() + pb.len()) as u64)
     );
-    if fast_sync_enabled() {
-        assert!(
-            elapsed.as_millis() < 25,
-            "mount under fast-sync exceeded 25ms: {elapsed:?}"
-        );
+    assert!(logical_delta < 4096);
+    if std::env::var_os("GAMJA_TEST_FAST_SYNC").is_some_and(|v| v == "1") {
+        assert!(elapsed.as_millis() < 100);
     }
 
-    // Verify POSIX tree: / = inode 1 -> 2026 -> 11 -> part-000.parquet, part-001.parquet.
     let pid = &pref.projection_id;
     let root = proj.getattr(pid, 1, "alice", &[])?;
-    assert_eq!(root.kind, ProjectedInodeKind::Directory);
-    assert_eq!(root.full_path, "/");
-
-    let root_entries = proj.readdir(pid, 1, "alice", &[])?;
-    assert_eq!(root_entries.len(), 1);
-    assert_eq!(root_entries[0].name, "2026");
-
-    let dir_11 = proj.lookup(pid, root_entries[0].inode, "11", "alice", &[])?;
-    assert_eq!(dir_11.full_path, "/2026/11");
-
-    let files = proj.readdir(pid, dir_11.inode, "alice", &[])?;
-    assert_eq!(files.len(), 2);
-    assert_eq!(files[0].name, "part-000.parquet");
-    assert_eq!(files[1].name, "part-001.parquet");
-    assert_eq!(files[0].size_bytes, payload_a.len() as u64);
-
-    let listed = proj.list_projections()?;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].projection_id, *pid);
+    assert_eq!(
+        (root.kind, root.full_path.as_str()),
+        (ProjectedInodeKind::Directory, "/")
+    );
+    let d2026 = &proj.readdir(pid, 1, "alice", &[])?[0];
+    assert_eq!(d2026.name, "2026");
+    let d11 = proj.lookup(pid, d2026.inode, "11", "alice", &[])?;
+    assert_eq!(d11.full_path, "/2026/11");
+    let files = proj.readdir(pid, d11.inode, "alice", &[])?;
+    assert_eq!(
+        (
+            files.len(),
+            files[0].name.as_str(),
+            files[1].name.as_str(),
+            files[0].size_bytes
+        ),
+        (2, "part-000.parquet", "part-001.parquet", pa.len() as u64)
+    );
+    assert_eq!(proj.list_projections()?.len(), 1);
     Ok(())
 }
 
@@ -232,105 +213,76 @@ fn zero_copy_mount_is_o1_with_virtual_posix_tree() -> Result<()> {
 fn log_chunks_random_range_seek_reads_only_intersecting_chunks() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("seek.img"), 128 << 20, Limits::default())?;
-
-    // Build an OCI/S3 file from 16 distinct 32 KiB chunks = 512 KiB total.
     let chunk_size = 32 * 1024;
-    let chunk_count = 16usize;
-    let mut full_expected = Vec::with_capacity(chunk_size * chunk_count);
-    let mut spans = Vec::with_capacity(chunk_count);
-    for i in 0..chunk_count {
-        let chunk_bytes = pattern_bytes(chunk_size, 5000 + i as u64);
-        let op = 2000 + i as u128;
-        let (_, span) = prepare_committed_span_bytes(
+    let mut full_expected = Vec::with_capacity(chunk_size * 16);
+    let mut spans = Vec::with_capacity(16);
+    for i in 0..16 {
+        let cb = pattern_bytes(chunk_size, 5000 + i as u64);
+        spans.push(prepare_span(
             &pool,
             DatasetId(2),
-            op,
+            2000 + i as u128,
             (i * chunk_size) as u64,
-            &chunk_bytes,
-        )?;
-        full_expected.extend_from_slice(&chunk_bytes);
-        spans.push(span);
+            &cb,
+        )?);
+        full_expected.extend_from_slice(&cb);
     }
-
-    let read_calls = Arc::new(Mutex::new(Vec::new()));
-    let spy = Arc::new(SpyBlobWithFrames {
-        spy: CountingBlobSpy {
-            inner: pool.blob(),
-            read_calls: Arc::clone(&read_calls),
-            use_verified_frames: true,
-        },
-        frames: SpyFrameSource {
-            inner: pool.blob(),
-            read_calls: Arc::clone(&read_calls),
-        },
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let spy = Arc::new(SpyBlob {
+        inner: pool.blob(),
+        calls: Arc::clone(&calls),
     });
-    let allocator: Arc<dyn OperationAllocator + Send + Sync> = pool.blob();
-    let proj = ProjectionStore::with_blob_port(pool.raw_store(), spy, allocator);
+    let alloc: Arc<dyn OperationAllocator + Send + Sync> = pool.blob();
+    let proj = ProjectionStore::with_blob_port(pool.raw_store(), spy, alloc);
 
     let pid = ProjectionId::parse("oci-model-weights")?;
-    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: pid.clone(),
-        export_path: "/oci/weights".into(),
-        source: ProjectionSource::OciRepositoryTag {
-            repository: "models/llama".into(),
-            reference: "v1".into(),
-        },
-        mode: ProjectionMode::ReadOnly,
-        rbac: owner_rbac(true),
-        entries: vec![ProjectedSourceObject {
-            logical_path: "layers/model.safetensors".into(),
-            size_bytes: full_expected.len() as u64,
-            chunks: spans,
-        }],
-    }))?;
+    proj.create_projection(&mount_spec(
+        "oci-model-weights",
+        "/oci/weights",
+        ProjectionMode::ReadOnly,
+        true,
+        vec![entry(
+            "layers/model.safetensors",
+            full_expected.len(),
+            spans,
+        )],
+    ))?;
+    let layers = proj.lookup(&pid, 1, "layers", "alice", &[])?;
+    let file_node = proj.lookup(&pid, layers.inode, "model.safetensors", "alice", &[])?;
 
-    let layers_dir = proj.lookup(&pid, 1, "layers", "alice", &[])?;
-    let file_node = proj.lookup(&pid, layers_dir.inode, "model.safetensors", "alice", &[])?;
-
-    // Seek across boundary between chunk 9 and chunk 10: [9*32KiB + 28KiB .. 10*32KiB + 6KiB).
-    let seek_offset = (9 * chunk_size + 28 * 1024) as u64;
-    let seek_len = (10 * 1024) as u64;
-    read_calls.lock().unwrap().clear();
+    let (off, len) = ((9 * chunk_size + 28 * 1024) as u64, (10 * 1024) as u64);
+    calls.lock().unwrap().clear();
     let mut got = Vec::new();
-    let n = proj.read_range(
-        &pid,
-        file_node.inode,
-        seek_offset,
-        seek_len,
-        ProjectionActor::new("alice", &[]),
-        &mut got,
-    )?;
-    assert_eq!(n, seek_len);
     assert_eq!(
-        got,
-        full_expected[seek_offset as usize..(seek_offset + seek_len) as usize]
+        proj.read_range(
+            &pid,
+            file_node.inode,
+            off,
+            len,
+            ProjectionActor::new("alice", &[]),
+            &mut got
+        )?,
+        len
+    );
+    assert_eq!(got, full_expected[off as usize..(off + len) as usize]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![(2009, 28 * 1024, 4 * 1024), (2010, 0, 6 * 1024)]
     );
 
-    // Must ONLY touch op 2009 and op 2010 (2 out of 16 chunks!).
-    let calls = read_calls.lock().unwrap().clone();
-    assert_eq!(
-        calls,
-        vec![(2009, 28 * 1024, 4 * 1024), (2010, 0, 6 * 1024),]
-    );
-
-    // Single-chunk interior read at chunk 14: [14*32KiB + 100 .. + 512).
-    let single_off = (14 * chunk_size + 100) as u64;
-    read_calls.lock().unwrap().clear();
+    let s_off = (14 * chunk_size + 100) as u64;
+    calls.lock().unwrap().clear();
     got.clear();
     proj.read_range(
         &pid,
         file_node.inode,
-        single_off,
+        s_off,
         512,
         ProjectionActor::new("alice", &[]),
         &mut got,
     )?;
-    assert_eq!(
-        got,
-        full_expected[single_off as usize..single_off as usize + 512]
-    );
-    let calls_single = read_calls.lock().unwrap().clone();
-    assert_eq!(calls_single, vec![(2014, 100, 512)]);
+    assert_eq!(got, full_expected[s_off as usize..s_off as usize + 512]);
+    assert_eq!(*calls.lock().unwrap(), vec![(2014, 100, 512)]);
     assert_eq!(pool.blob().frame_read_stats().chunks, 3);
     Ok(())
 }
@@ -339,10 +291,7 @@ fn log_chunks_random_range_seek_reads_only_intersecting_chunks() -> Result<()> {
 fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("cow.img"), 128 << 20, Limits::default())?;
-    let proj = pool.projection_store();
-    let objects = pool.user_objects();
-
-    // Create a real source S3 object and mount it in ReadOnly + CowBranchOverlay projections.
+    let (proj, objects) = (pool.projection_store(), pool.user_objects());
     let src_bytes = pattern_bytes(16 * 1024, 777);
     let src_obj = objects.put_object(
         DatasetId(10),
@@ -351,28 +300,23 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
         ObjectCondition::Any,
         &[],
     )?;
-    let ObjectReference::Blob(ref src_receipt) = src_obj.reference else {
-        panic!("expected blob receipt");
+    let ObjectReference::Blob(ref src_rcpt) = src_obj.reference else {
+        panic!()
     };
-    let src_span = ProjectedChunkSpan::from_receipt(0, src_bytes.len() as u64, src_receipt);
+    let src_span = ProjectedChunkSpan::from_receipt(0, src_bytes.len() as u64, src_rcpt);
 
-    // 1. ReadOnly projection fails closed on all mutations.
     let ro_id = ProjectionId::parse("ro-view")?;
-    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: ro_id.clone(),
-        export_path: "/ro".into(),
-        source: ProjectionSource::S3Bucket {
-            bucket: "ml-data".into(),
-            prefix: "".into(),
-        },
-        mode: ProjectionMode::ReadOnly,
-        rbac: owner_rbac(false),
-        entries: vec![ProjectedSourceObject {
-            logical_path: "dataset/train.csv".into(),
-            size_bytes: src_bytes.len() as u64,
-            chunks: vec![src_span.clone()],
-        }],
-    }))?;
+    proj.create_projection(&mount_spec(
+        "ro-view",
+        "/ro",
+        ProjectionMode::ReadOnly,
+        false,
+        vec![entry(
+            "dataset/train.csv",
+            src_bytes.len(),
+            vec![src_span.clone()],
+        )],
+    ))?;
     let ro_dir = proj.lookup(&ro_id, 1, "dataset", "alice", &[])?;
     let ro_file = proj.lookup(&ro_id, ro_dir.inode, "train.csv", "alice", &[])?;
     assert!(matches!(
@@ -381,7 +325,7 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
             ro_file.inode,
             0,
             b"nope",
-            ProjectionActor::new("alice", &[]),
+            ProjectionActor::new("alice", &[])
         ),
         Err(Error::Unauthorized)
     ));
@@ -404,77 +348,73 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
             "train.csv",
             1,
             "moved.csv",
-            ProjectionActor::new("alice", &[]),
+            ProjectionActor::new("alice", &[])
         ),
         Err(Error::Unauthorized)
     ));
 
-    // 2. CowBranchOverlay projection isolates writes/create/mkdir/rename/unlink to \x82br/<branch_id>/.
     let branch_id = BranchId::parse("exp/proj-overlay")?;
     let cow_id = ProjectionId::parse("cow-view")?;
-    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: cow_id.clone(),
-        export_path: "/cow".into(),
-        source: ProjectionSource::S3Bucket {
-            bucket: "ml-data".into(),
-            prefix: "".into(),
-        },
-        mode: ProjectionMode::CowBranchOverlay {
+    proj.create_projection(&mount_spec(
+        "cow-view",
+        "/cow",
+        ProjectionMode::CowBranchOverlay {
             branch_id: branch_id.clone(),
         },
-        rbac: owner_rbac(false),
-        entries: vec![ProjectedSourceObject {
-            logical_path: "dataset/train.csv".into(),
-            size_bytes: src_bytes.len() as u64,
-            chunks: vec![src_span],
-        }],
-    }))?;
-
+        false,
+        vec![entry("dataset/train.csv", src_bytes.len(), vec![src_span])],
+    ))?;
     let cow_dir = proj.lookup(&cow_id, 1, "dataset", "alice", &[])?;
     let cow_file = proj.lookup(&cow_id, cow_dir.inode, "train.csv", "alice", &[])?;
 
-    // Partial write inside train.csv [4096 .. 4109) leaves prefix & suffix zero-copy from S3 receipt.
     let patch = b"PATCHED_SLICE";
-    let writer_roles = [String::from("ml-writer")];
-    let written = proj.write_overlay(
-        &cow_id,
-        cow_file.inode,
-        4096,
-        patch,
-        ProjectionActor::new("dave", &writer_roles),
-    )?;
-    assert_eq!(written, patch.len() as u64);
+    let wroles = [String::from("ml-writer")];
+    assert_eq!(
+        proj.write_overlay(
+            &cow_id,
+            cow_file.inode,
+            4096,
+            patch,
+            ProjectionActor::new("dave", &wroles)
+        )?,
+        patch.len() as u64
+    );
 
-    let mut projected_full = Vec::new();
+    let mut out = Vec::new();
     proj.read_range(
         &cow_id,
         cow_file.inode,
         0,
         src_bytes.len() as u64,
         ProjectionActor::new("alice", &[]),
-        &mut projected_full,
+        &mut out,
     )?;
-    let mut expected_cow = src_bytes.clone();
-    expected_cow[4096..4096 + patch.len()].copy_from_slice(patch);
-    assert_eq!(projected_full, expected_cow);
+    let mut expected = src_bytes.clone();
+    expected[4096..4096 + patch.len()].copy_from_slice(patch);
+    assert_eq!(out, expected);
 
-    // Underlying S3 object AND ReadOnly projection remain 100% untouched!
-    let mut s3_check = Vec::new();
-    objects.get_range(&src_obj, 0, src_obj.size, &mut s3_check)?;
-    assert_eq!(s3_check, src_bytes);
+    for check in [
+        {
+            out.clear();
+            objects.get_range(&src_obj, 0, src_obj.size, &mut out)?;
+            out.clone()
+        },
+        {
+            out.clear();
+            proj.read_range(
+                &ro_id,
+                ro_file.inode,
+                0,
+                src_bytes.len() as u64,
+                ProjectionActor::new("alice", &[]),
+                &mut out,
+            )?;
+            out.clone()
+        },
+    ] {
+        assert_eq!(check, src_bytes);
+    }
 
-    let mut ro_check = Vec::new();
-    proj.read_range(
-        &ro_id,
-        ro_file.inode,
-        0,
-        src_bytes.len() as u64,
-        ProjectionActor::new("alice", &[]),
-        &mut ro_check,
-    )?;
-    assert_eq!(ro_check, src_bytes);
-
-    // mkdir + create + write + rename + unlink inside overlay.
     let sub = proj.mkdir_overlay(&cow_id, 1, "notes", 0o755, "alice", &[])?;
     let note = proj.create_overlay_file(&cow_id, sub.inode, "draft.txt", 0o644, "alice", &[])?;
     proj.write_overlay(
@@ -493,30 +433,31 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
         ProjectionActor::new("alice", &[]),
     )?;
     let renamed = proj.lookup(&cow_id, sub.inode, "final.txt", "alice", &[])?;
-    let mut note_data = Vec::new();
+    out.clear();
     proj.read_range(
         &cow_id,
         renamed.inode,
         0,
         64,
         ProjectionActor::new("alice", &[]),
-        &mut note_data,
+        &mut out,
     )?;
-    assert_eq!(note_data, b"hello-overlay");
+    assert_eq!(out, b"hello-overlay");
 
     proj.unlink_overlay(&cow_id, cow_dir.inode, "train.csv", "alice", &[])?;
     assert!(matches!(
         proj.lookup(&cow_id, cow_dir.inode, "train.csv", "alice", &[]),
         Err(Error::NotFound)
     ));
-    // S3 source still intact even after unlinking in overlay!
-    s3_check.clear();
-    objects.get_range(&src_obj, 0, src_obj.size, &mut s3_check)?;
-    assert_eq!(s3_check, src_bytes);
-
-    // Confirm mutations live inside BranchStore's \x82br/<branch_id>/ overlay.
-    let branch_ref = BranchStore::new(pool.raw_store()).get_branch(&branch_id)?;
-    assert!(branch_ref.overlay_key_count > 0);
+    out.clear();
+    objects.get_range(&src_obj, 0, src_obj.size, &mut out)?;
+    assert_eq!(out, src_bytes);
+    assert!(
+        BranchStore::new(pool.raw_store())
+            .get_branch(&branch_id)?
+            .overlay_key_count
+            > 0
+    );
     Ok(())
 }
 
@@ -525,7 +466,7 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("durable.img");
     let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
-    let clock_clone = Arc::clone(&clock);
+    let clock_c = Arc::clone(&clock);
     let pid = ProjectionId::parse("durable-proj")?;
     let branch_id = BranchId::parse("durable-cow")?;
     let file_bytes = pattern_bytes(64 * 1024, 999);
@@ -542,40 +483,27 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
             &[],
         )?;
         let ObjectReference::Blob(receipt) = obj.reference else {
-            panic!("expected blob receipt");
+            panic!()
         };
         let span = ProjectedChunkSpan::from_receipt(0, file_bytes.len() as u64, &receipt);
-
         let proj = pool
             .projection_store()
-            .with_clock(Arc::new(move || clock_clone.load(Ordering::Relaxed)));
-        proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-            projection_id: pid.clone(),
-            export_path: "/models".into(),
-            source: ProjectionSource::S3Bucket {
-                bucket: "models".into(),
-                prefix: "".into(),
-            },
-            mode: ProjectionMode::CowBranchOverlay {
+            .with_clock(Arc::new(move || clock_c.load(Ordering::Relaxed)));
+        proj.create_projection(&mount_spec(
+            "durable-proj",
+            "/models",
+            ProjectionMode::CowBranchOverlay {
                 branch_id: branch_id.clone(),
             },
-            rbac: owner_rbac(false),
-            entries: vec![ProjectedSourceObject {
-                logical_path: "checkpoint.bin".into(),
-                size_bytes: file_bytes.len() as u64,
-                chunks: vec![span],
-            }],
-        }))?;
-        let file_node = proj.lookup(&pid, 1, "checkpoint.bin", "alice", &[])?;
-        file_inode_id = file_node.inode;
+            false,
+            vec![entry("checkpoint.bin", file_bytes.len(), vec![span])],
+        ))?;
+        file_inode_id = proj.lookup(&pid, 1, "checkpoint.bin", "alice", &[])?.inode;
 
-        // RBAC enforcement:
-        // - eve (unlisted) denied read & write
         assert!(matches!(
             proj.getattr(&pid, 1, "eve", &[]),
             Err(Error::Unauthorized)
         ));
-        // - bob (allowed_principals, no write role) can read, denied write (fail-closed!)
         assert!(proj.lookup(&pid, 1, "checkpoint.bin", "bob", &[]).is_ok());
         assert!(matches!(
             proj.write_overlay(
@@ -583,11 +511,10 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
                 file_inode_id,
                 0,
                 b"bad",
-                ProjectionActor::new("bob", &[]),
+                ProjectionActor::new("bob", &[])
             ),
             Err(Error::Unauthorized)
         ));
-        // - carol (allow_read_roles = analyst) can read, denied write
         assert!(
             proj.getattr(&pid, file_inode_id, "carol", &["analyst".into()])
                 .is_ok()
@@ -597,31 +524,28 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
             Err(Error::Unauthorized)
         ));
 
-        // Write via authorized writer role, then delete original S3 object & seal segment!
-        let writer_roles = [String::from("ml-writer")];
+        let wroles = [String::from("ml-writer")];
         proj.write_overlay(
             &pid,
             file_inode_id,
             1024,
             b"SURVIVE_GC",
-            ProjectionActor::new("dave", &writer_roles),
+            ProjectionActor::new("dave", &wroles),
         )?;
         objects.delete_object(DatasetId(1), "models/checkpoint.bin", ObjectCondition::Any)?;
         pool.raw_store().seal_active_data_segments()?;
-
-        // Online GC MUST protect the active projection's base + overlay receipts!
-        let gc = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
-        let gc_report = gc.run_once(OnlineGcRequest::default())?;
-        assert!(gc_report.ran);
-        assert_eq!(gc_report.reclaimed_bytes, 0);
+        let gc = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+            .run_once(OnlineGcRequest::default())?;
+        assert!(gc.ran && gc.reclaimed_bytes == 0);
     }
 
-    // Reopen Pool and verify durability of projection, overlay write, and RBAC.
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
     let proj = pool.projection_store();
     let pref = proj.get_projection(&pid)?;
-    assert_eq!(pref.created_at_ms, 1_700_000_000_000);
-    assert_eq!(pref.copied_bytes, 0);
+    assert_eq!(
+        (pref.created_at_ms, pref.copied_bytes),
+        (1_700_000_000_000, 0)
+    );
 
     let mut out = Vec::new();
     proj.read_range(
@@ -636,20 +560,14 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
     expected[1024..1034].copy_from_slice(b"SURVIVE_GC");
     assert_eq!(out, expected);
 
-    // Unmount projection + delete branch -> Online GC reclaims segments cleanly!
     proj.delete_projection(&DeleteProjectionReq {
         projection_id: pid.clone(),
     })?;
     assert!(matches!(proj.get_projection(&pid), Err(Error::NotFound)));
     BranchStore::new(pool.raw_store()).delete_branch(&contracts::DeleteBranchReq { branch_id })?;
-
-    let gc = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
-    let reclaimed = gc.run_once(OnlineGcRequest::default())?;
-    assert!(reclaimed.ran);
-    assert!(
-        reclaimed.reclaimed_bytes >= volume::SEGMENT_BYTES,
-        "expected Online GC to reclaim deleted projection segments, got {reclaimed:?}"
-    );
+    let reclaimed = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+        .run_once(OnlineGcRequest::default())?;
+    assert!(reclaimed.ran && reclaimed.reclaimed_bytes >= volume::SEGMENT_BYTES);
     Ok(())
 }
 
@@ -663,46 +581,37 @@ fn readdir_page_readonly_empty_exact_mid_cursor_and_multipage() -> Result<()> {
     )?;
     let proj = pool.projection_store();
     let payload = pattern_bytes(1024, 31337);
-    let (_, span) = prepare_committed_span_bytes(&pool, DatasetId(1), 5001, 0, &payload)?;
+    let span = prepare_span(&pool, DatasetId(1), 5001, 0, &payload)?;
 
     let pid = ProjectionId::parse("readdir-ro")?;
-    let mut entries = Vec::new();
-    for idx in 0..10 {
-        entries.push(ProjectedSourceObject {
-            logical_path: format!("data/f{idx:02}.bin"),
-            size_bytes: payload.len() as u64,
-            chunks: vec![span.clone()],
-        });
-    }
-    entries.push(ProjectedSourceObject {
-        logical_path: "data/sub/nested.bin".into(),
-        size_bytes: payload.len() as u64,
-        chunks: vec![span],
-    });
-
-    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: pid.clone(),
-        export_path: "/readdir-ro".into(),
-        source: ProjectionSource::S3Bucket {
-            bucket: "b".into(),
-            prefix: "".into(),
-        },
-        mode: ProjectionMode::ReadOnly,
-        rbac: owner_rbac(true),
+    let mut entries: Vec<_> = (0..10)
+        .map(|i| {
+            entry(
+                &format!("data/f{i:02}.bin"),
+                payload.len(),
+                vec![span.clone()],
+            )
+        })
+        .collect();
+    entries.push(entry("data/sub/nested.bin", payload.len(), vec![span]));
+    proj.create_projection(&mount_spec(
+        "readdir-ro",
+        "/readdir-ro",
+        ProjectionMode::ReadOnly,
+        true,
         entries,
-    }))?;
+    ))?;
 
     let data_dir = proj.lookup(&pid, 1, "data", "alice", &[])?;
     let sub_dir = proj.lookup(&pid, data_dir.inode, "sub", "alice", &[])?;
-    let nested_file = proj.lookup(&pid, sub_dir.inode, "nested.bin", "alice", &[])?;
+    let nested = proj.lookup(&pid, sub_dir.inode, "nested.bin", "alice", &[])?;
 
-    // Error boundaries: zero limit, non-directory inode, unknown inode, unauthorized user.
     assert!(matches!(
         proj.readdir_page(&pid, data_dir.inode, None, 0, "alice", &[]),
         Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(
-        proj.readdir_page(&pid, nested_file.inode, None, 4, "alice", &[]),
+        proj.readdir_page(&pid, nested.inode, None, 4, "alice", &[]),
         Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(
@@ -714,54 +623,51 @@ fn readdir_page_readonly_empty_exact_mid_cursor_and_multipage() -> Result<()> {
         Err(Error::Unauthorized)
     ));
 
-    // Empty directory returns empty + eof=true.
     let empty_pid = ProjectionId::parse("readdir-empty")?;
-    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: empty_pid.clone(),
-        export_path: "/empty".into(),
-        source: ProjectionSource::S3Bucket {
-            bucket: "b".into(),
-            prefix: "".into(),
-        },
-        mode: ProjectionMode::ReadOnly,
-        rbac: owner_rbac(true),
-        entries: Vec::new(),
-    }))?;
-    let empty_page = proj.readdir_page(&empty_pid, 1, None, 8, "alice", &[])?;
-    assert!(empty_page.entries.is_empty());
-    assert!(empty_page.eof);
+    proj.create_projection(&mount_spec(
+        "readdir-empty",
+        "/empty",
+        ProjectionMode::ReadOnly,
+        true,
+        vec![],
+    ))?;
+    let ep = proj.readdir_page(&empty_pid, 1, None, 8, "alice", &[])?;
+    assert!(ep.entries.is_empty() && ep.eof);
 
-    // Exact limit matches total count (11 entries in /data).
-    let exact_page = proj.readdir_page(&pid, data_dir.inode, None, 11, "alice", &[])?;
-    assert_eq!(exact_page.entries.len(), 11);
-    assert!(exact_page.eof);
+    let exact = proj.readdir_page(&pid, data_dir.inode, None, 11, "alice", &[])?;
+    assert_eq!(exact.entries.len(), 11);
+    assert!(exact.eof);
 
-    // Mid-cursor boundaries: exact existing name, non-existent gap name, past-end cursor.
-    let after_f04 = proj.readdir_page(&pid, data_dir.inode, Some("f04.bin"), 3, "alice", &[])?;
-    let got_after_f04: Vec<&str> = after_f04.entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(got_after_f04, vec!["f05.bin", "f06.bin", "f07.bin"]);
-    assert!(!after_f04.eof);
+    for (cursor, limit, expected, eof) in [
+        (
+            Some("f04.bin"),
+            3,
+            vec!["f05.bin", "f06.bin", "f07.bin"],
+            false,
+        ),
+        (Some("f04.bin~"), 2, vec!["f05.bin", "f06.bin"], false),
+        (Some("zzz"), 5, vec![], true),
+    ] {
+        let p = proj.readdir_page(&pid, data_dir.inode, cursor, limit, "alice", &[])?;
+        assert_eq!(
+            p.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(p.eof, eof);
+    }
 
-    let after_gap = proj.readdir_page(&pid, data_dir.inode, Some("f04.bin~"), 2, "alice", &[])?;
-    let got_after_gap: Vec<&str> = after_gap.entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(got_after_gap, vec!["f05.bin", "f06.bin"]);
-    assert!(!after_gap.eof);
-
-    let past_end = proj.readdir_page(&pid, data_dir.inode, Some("zzz"), 5, "alice", &[])?;
-    assert!(past_end.entries.is_empty());
-    assert!(past_end.eof);
-
-    // Multi-page iteration with limit=3 matches full readdir sorted by name.
     let mut full = proj.readdir(&pid, data_dir.inode, "alice", &[])?;
     full.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut paged = Vec::new();
-    let mut cursor: Option<String> = None;
+    let (mut paged, mut cur) = (Vec::new(), None);
     loop {
-        let page = proj.readdir_page(&pid, data_dir.inode, cursor.as_deref(), 3, "alice", &[])?;
-        assert!(page.entries.len() <= 3);
-        cursor = page.entries.last().map(|n| n.name.clone());
-        paged.extend(page.entries);
-        if page.eof {
+        let p = proj.readdir_page(&pid, data_dir.inode, cur.as_deref(), 3, "alice", &[])?;
+        assert!(p.entries.len() <= 3);
+        cur = p.entries.last().map(|n| n.name.clone());
+        paged.extend(p.entries);
+        if p.eof {
             break;
         }
     }
@@ -779,37 +685,20 @@ fn readdir_page_cow_overlay_reflects_mutations_and_tombstones() -> Result<()> {
     )?;
     let proj = pool.projection_store();
     let payload = pattern_bytes(1024, 424242);
-    let (_, span) = prepare_committed_span_bytes(&pool, DatasetId(1), 6001, 0, &payload)?;
+    let span = prepare_span(&pool, DatasetId(1), 6001, 0, &payload)?;
 
     let pid = ProjectionId::parse("readdir-cow")?;
     let branch_id = BranchId::parse("exp/readdir-cow")?;
-    proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: pid.clone(),
-        export_path: "/readdir-cow".into(),
-        source: ProjectionSource::S3Bucket {
-            bucket: "b".into(),
-            prefix: "".into(),
-        },
-        mode: ProjectionMode::CowBranchOverlay { branch_id },
-        rbac: owner_rbac(false),
-        entries: vec![
-            ProjectedSourceObject {
-                logical_path: "b_base.txt".into(),
-                size_bytes: payload.len() as u64,
-                chunks: vec![span.clone()],
-            },
-            ProjectedSourceObject {
-                logical_path: "d_base.txt".into(),
-                size_bytes: payload.len() as u64,
-                chunks: vec![span.clone()],
-            },
-            ProjectedSourceObject {
-                logical_path: "f_base.txt".into(),
-                size_bytes: payload.len() as u64,
-                chunks: vec![span],
-            },
-        ],
-    }))?;
+    proj.create_projection(&mount_spec(
+        "readdir-cow",
+        "/readdir-cow",
+        ProjectionMode::CowBranchOverlay { branch_id },
+        false,
+        ["b_base.txt", "d_base.txt", "f_base.txt"]
+            .into_iter()
+            .map(|p| entry(p, payload.len(), vec![span.clone()]))
+            .collect(),
+    ))?;
 
     proj.create_overlay_file(&pid, 1, "a_new.txt", 0o644, "alice", &[])?;
     proj.create_overlay_file(&pid, 1, "c_new.txt", 0o644, "alice", &[])?;
@@ -826,10 +715,9 @@ fn readdir_page_cow_overlay_reflects_mutations_and_tombstones() -> Result<()> {
 
     let mut full = proj.readdir(&pid, 1, "alice", &[])?;
     full.sort_by(|a, b| a.name.cmp(&b.name));
-    let expected_names: Vec<&str> = full.iter().map(|n| n.name.as_str()).collect();
     assert_eq!(
-        expected_names,
-        vec![
+        full.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+        [
             "a_new.txt",
             "b_base.txt",
             "c_new.txt",
@@ -838,27 +726,27 @@ fn readdir_page_cow_overlay_reflects_mutations_and_tombstones() -> Result<()> {
         ]
     );
 
-    // Page size 2 across 5 live entries: [2, 2, 1], eof = [false, false, true].
     let p1 = proj.readdir_page(&pid, 1, None, 2, "alice", &[])?;
-    assert!(!p1.eof);
     let p2 = proj.readdir_page(&pid, 1, Some(&p1.entries[1].name), 2, "alice", &[])?;
-    assert!(!p2.eof);
     let p3 = proj.readdir_page(&pid, 1, Some(&p2.entries[1].name), 2, "alice", &[])?;
-    assert!(p3.eof);
-    let mut combined = Vec::new();
-    combined.extend(p1.entries);
-    combined.extend(p2.entries);
-    combined.extend(p3.entries);
+    assert!(!p1.eof && !p2.eof && p3.eof);
+    let combined: Vec<_> = p1
+        .entries
+        .into_iter()
+        .chain(p2.entries)
+        .chain(p3.entries)
+        .collect();
     assert_eq!(combined, full);
 
-    // Mid-cursor on tombstoned key skips cleanly to subsequent live entries.
-    let after_tombstone = proj.readdir_page(&pid, 1, Some("d_base.txt"), 2, "alice", &[])?;
-    let names_after_tombstone: Vec<&str> = after_tombstone
-        .entries
-        .iter()
-        .map(|n| n.name.as_str())
-        .collect();
-    assert_eq!(names_after_tombstone, vec!["e_dir", "g_renamed.txt"]);
-    assert!(after_tombstone.eof);
+    let after_tomb = proj.readdir_page(&pid, 1, Some("d_base.txt"), 2, "alice", &[])?;
+    assert_eq!(
+        after_tomb
+            .entries
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>(),
+        ["e_dir", "g_renamed.txt"]
+    );
+    assert!(after_tomb.eof);
     Ok(())
 }

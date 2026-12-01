@@ -1,10 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
-use contracts::block::BlockOwner;
-use contracts::{
-    block::Attachment,
-    routing::{OwnerEpoch, ShardId},
-};
+use contracts::block::{Attachment, BlockOwner};
+use contracts::routing::{OwnerEpoch, ShardId};
 use std::{
     fs,
     os::unix::process::ExitStatusExt,
@@ -28,37 +25,49 @@ const GRANT: Attachment = Attachment {
     generation: 1,
     writer: [7; 16],
 };
-
 const REPLACEMENT: Attachment = Attachment {
     generation: 2,
     writer: [8; 16],
 };
 
-fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -> Result<()> {
-    let path = dir.join("pool");
+fn open_journal(dir: &Path, store: &Arc<Store>, create: bool) -> Result<ApprovalJournal> {
     let [a, b] = [dir.join("a"), dir.join("b")];
-    let access = Access {
+    if create {
+        return ApprovalJournal::recover(
+            [
+                Shard::create_segmented(&a, store.clone(), 0)?,
+                Shard::create_segmented(&b, store.clone(), 1)?,
+            ],
+            |_, _, _| unreachable!("fresh journal"),
+        );
+    }
+    let view = View::new(store.clone())?;
+    ApprovalJournal::recover(
+        [
+            Shard::open(&a, store.clone(), 0)?,
+            Shard::open(&b, store.clone(), 1)?,
+        ],
+        |payload, record, decision| view.project(payload, record, decision),
+    )
+}
+
+fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -> Result<()> {
+    let mut access = Access {
         volume: VOLUME,
         shard: SHARD,
         owner_epoch: EPOCH,
         attachment: GRANT,
     };
     let store = Arc::new(Store::new(
-        Group::create_image(&path, 64 << 20)?,
+        Group::create_image(dir.join("pool"), 64 << 20)?,
         Limits::default(),
     )?);
     let owner = NativeBlockShard::new(store.clone(), SHARD);
     owner.create_volume(VOLUME, EPOCH, (4 * SECTOR_BYTES) as u64)?;
     owner.attach(VOLUME, EPOCH, GRANT)?;
     owner.write(access, 0, &[3; 3 * SECTOR_BYTES])?;
-    let journal = ApprovalJournal::recover(
-        [
-            Shard::create_segmented(&a, store.clone(), 0)?,
-            Shard::create_segmented(&b, store.clone(), 1)?,
-        ],
-        |_, _, _| unreachable!("fresh journal"),
-    )?;
-    let executor = Executor::<_, _, 4>::new(journal)?;
+
+    let executor = Executor::<_, _, 4>::new(open_journal(dir, &store, true)?)?;
     let view = View::new(store.clone())?;
     let dispatch_one = || -> Result<(Receipt, Result<()>)> {
         let outcomes = executor
@@ -66,8 +75,9 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
                 Work::Mutations(items, publication) => {
                     assert_eq!(items.len(), 1);
                     let (receipt, mutation) = items.into_iter().next().unwrap();
-                    let outcome = match mutation.prepare_batch(&owner, &view, &publication) {
-                        Ok((mut stage, ctx)) => {
+                    let outcome = mutation
+                        .prepare_batch(&owner, &view, &publication)
+                        .and_then(|(mut stage, ctx)| {
                             let (epoch, encoded, body) = stage.batch_parts();
                             let frames = if body.is_empty() {
                                 &[][..]
@@ -81,18 +91,12 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
                                 descriptor: &[],
                                 frames,
                             }];
-                            match publication.commit_batch(&mut records, |_, payload, record| {
+                            publication.commit_batch(&mut records, |_, payload, record| {
                                 ctx.project(&view, payload, record)
-                            }) {
-                                Ok(_) => {
-                                    ctx.record_access(&owner);
-                                    Ok(())
-                                }
-                                Err(err) => Err(err),
-                            }
-                        }
-                        Err(err) => Err(err),
-                    };
+                            })?;
+                            ctx.record_access(&owner);
+                            Ok(())
+                        });
                     BatchOutcomes::single((receipt, outcome))
                 }
                 Work::Barrier(..) => unreachable!(),
@@ -116,8 +120,10 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
         Some(Bytes::from_static(&[19; 2 * SECTOR_BYTES])),
     )?;
     view.read(&owner, access, 0, &mut read)?;
-    assert_eq!(read[..SECTOR_BYTES], [3; SECTOR_BYTES]);
-    assert_eq!(read[SECTOR_BYTES..], [19; 2 * SECTOR_BYTES]);
+    assert_eq!(
+        (&read[..SECTOR_BYTES], &read[SECTOR_BYTES..]),
+        (&[3; SECTOR_BYTES][..], &[19; 2 * SECTOR_BYTES][..])
+    );
     writer.abort()?;
 
     let cut = executor.checkpoint_prepared(
@@ -129,6 +135,7 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
     assert_eq!(cut.count(), 1);
     owner.read(access, 0, &mut read)?;
     assert_eq!(read[SECTOR_BYTES..], [19; 2 * SECTOR_BYTES]);
+
     let stale = Request::new(access, 2 * SECTOR_BYTES as u64, SECTOR_BYTES)?;
     let receipt = executor.register(stale.footprint())?;
     executor.prepared(
@@ -137,13 +144,11 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
     )?;
     owner.detach(VOLUME, EPOCH, GRANT)?;
     owner.attach(VOLUME, EPOCH, REPLACEMENT)?;
-    let access = Access {
-        attachment: REPLACEMENT,
-        ..access
-    };
-    let (processed, outcome) = dispatch_one()?;
-    assert_eq!(processed, receipt);
-    assert!(matches!(outcome, Err(Error::Unauthorized)));
+    access.attachment = REPLACEMENT;
+    assert_eq!(
+        dispatch_one().map(|(r, o)| (r, matches!(o, Err(Error::Unauthorized))))?,
+        (receipt, true)
+    );
     submit(
         Request::new(access, SECTOR_BYTES as u64, SECTOR_BYTES)?,
         None,
@@ -189,8 +194,6 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
     child.kill()?;
     assert_eq!(child.wait()?.signal(), Some(9));
 
-    let path = dir.path().join("pool");
-    let [a, b] = [dir.path().join("a"), dir.path().join("b")];
     let access = Access {
         volume: VOLUME,
         shard: SHARD,
@@ -198,9 +201,13 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
         attachment: REPLACEMENT,
     };
     let mut read = [0; 3 * SECTOR_BYTES];
-    let store = reopen(&path)?;
+    let store = Arc::new(Store::new(
+        Group::open(&[dir.path().join("pool")])?,
+        Limits::default(),
+    )?);
     let owner = NativeBlockShard::new(store.clone(), SHARD);
     let view = View::new(store.clone())?;
+    let [a, b] = [dir.path().join("a"), dir.path().join("b")];
     let journal = ApprovalJournal::recover(
         [
             Shard::open(&a, store.clone(), 0)?,
@@ -209,9 +216,18 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
         |payload, record, decision| view.project(payload, record, decision),
     )?;
     view.read(&owner, access, 0, &mut read)?;
-    assert_eq!(read[..SECTOR_BYTES], [3; SECTOR_BYTES]);
-    assert_eq!(read[SECTOR_BYTES..2 * SECTOR_BYTES], [0; SECTOR_BYTES]);
-    assert_eq!(read[2 * SECTOR_BYTES..], [19; SECTOR_BYTES]);
+    assert_eq!(
+        (
+            &read[..SECTOR_BYTES],
+            &read[SECTOR_BYTES..2 * SECTOR_BYTES],
+            &read[2 * SECTOR_BYTES..]
+        ),
+        (
+            &[3; SECTOR_BYTES][..],
+            &[0; SECTOR_BYTES][..],
+            &[19; SECTOR_BYTES][..]
+        )
+    );
 
     let executor = Executor::<Footprint, Mutation, 4>::new(journal)?;
     let cut = executor.checkpoint_prepared(
@@ -222,14 +238,12 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
     )?;
     assert_eq!(cut.count(), 1);
     owner.read(access, 0, &mut read)?;
-    assert_eq!(read[SECTOR_BYTES..2 * SECTOR_BYTES], [0; SECTOR_BYTES]);
-    assert_eq!(read[2 * SECTOR_BYTES..], [19; SECTOR_BYTES]);
+    assert_eq!(
+        (
+            &read[SECTOR_BYTES..2 * SECTOR_BYTES],
+            &read[2 * SECTOR_BYTES..]
+        ),
+        (&[0; SECTOR_BYTES][..], &[19; SECTOR_BYTES][..])
+    );
     Ok(())
-}
-
-fn reopen(path: &Path) -> Result<Arc<Store>> {
-    Ok(Arc::new(Store::new(
-        Group::open(&[path.to_path_buf()])?,
-        Limits::default(),
-    )?))
 }

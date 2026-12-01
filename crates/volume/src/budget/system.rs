@@ -274,7 +274,6 @@ mod tests {
 
     #[test]
     fn auto_sizing_policy_covers_cgroup_floor_clamp_and_host_ceiling() {
-        // 1. cgroup v2, cgroup v1, and /proc/meminfo parsers.
         assert_eq!(parse_cgroup_v2_memory_max("max\n"), None);
         assert_eq!(parse_cgroup_v2_memory_max("0\n"), None);
         assert_eq!(parse_cgroup_v2_memory_max("536870912\n"), Some(512 * MIB));
@@ -295,84 +294,37 @@ mod tests {
         assert_eq!(parse_proc_meminfo("MemTotal: 4194304 kB\n"), Some(4 * GIB));
         assert_eq!(parse_proc_meminfo("Buffers: 100 kB\n"), None);
 
-        // 2. Policy matrix: cgroup %, overcommit, 20 MiB floor, sub-20 MiB & tiny clamp, host 25% & 2 GiB ceiling.
-        let container_512m = SystemMemory {
-            cgroup_limit_bytes: Some(512 * MIB),
-            host_memory_bytes: Some(32 * GIB),
+        let sys = |cg: Option<u64>, host: Option<u64>| SystemMemory {
+            cgroup_limit_bytes: cg,
+            host_memory_bytes: host,
         };
+        let c512 = sys(Some(512 * MIB), Some(32 * GIB));
         assert_eq!(
-            container_512m.auto_budget_bytes(),
+            c512.auto_budget_bytes(),
             ((512 * MIB * 65 / 100) as usize) & !4095
         );
-        Limits::from_system_memory(container_512m)
-            .validate()
-            .unwrap();
-
-        let container_4g = SystemMemory {
-            cgroup_limit_bytes: Some(4 * GIB),
-            host_memory_bytes: Some(64 * GIB),
-        };
-        assert!(container_4g.auto_budget_bytes() > MAX_AUTO_HOST_MEMORY_BYTES);
-        assert_eq!(
-            SystemMemory {
-                cgroup_limit_bytes: Some(64 * GIB),
-                host_memory_bytes: Some(GIB),
-            }
-            .auto_budget_bytes(),
-            ((GIB * 65 / 100) as usize) & !4095
+        Limits::from_system_memory(c512).validate().unwrap();
+        assert!(
+            sys(Some(4 * GIB), Some(64 * GIB)).auto_budget_bytes() > MAX_AUTO_HOST_MEMORY_BYTES
         );
-        assert_eq!(
-            SystemMemory {
-                cgroup_limit_bytes: Some(24 * MIB),
-                host_memory_bytes: Some(16 * GIB),
-            }
-            .auto_budget_bytes(),
-            MIN_AUTO_MEMORY_BYTES
-        );
-        let budget_16m = SystemMemory {
-            cgroup_limit_bytes: Some(16 * MIB),
-            host_memory_bytes: Some(16 * GIB),
+        for (cg, host, expected) in [
+            (
+                Some(64 * GIB),
+                Some(GIB),
+                ((GIB * 65 / 100) as usize) & !4095,
+            ),
+            (Some(24 * MIB), Some(16 * GIB), MIN_AUTO_MEMORY_BYTES),
+            (Some(2 * MIB), Some(16 * GIB), Limits::min_memory_bytes()),
+            (None, Some(32 * GIB), MAX_AUTO_HOST_MEMORY_BYTES),
+            (None, Some(4 * GIB), GIB as usize),
+            (None, Some(64 * MIB), MIN_AUTO_MEMORY_BYTES),
+            (None, None, MIN_AUTO_MEMORY_BYTES),
+        ] {
+            assert_eq!(sys(cg, host).auto_budget_bytes(), expected);
         }
-        .auto_budget_bytes();
-        assert!(budget_16m < MIN_AUTO_MEMORY_BYTES && budget_16m >= Limits::min_memory_bytes());
-        assert_eq!(
-            SystemMemory {
-                cgroup_limit_bytes: Some(2 * MIB),
-                host_memory_bytes: Some(16 * GIB),
-            }
-            .auto_budget_bytes(),
-            Limits::min_memory_bytes()
-        );
-        assert_eq!(
-            SystemMemory {
-                cgroup_limit_bytes: None,
-                host_memory_bytes: Some(32 * GIB),
-            }
-            .auto_budget_bytes(),
-            MAX_AUTO_HOST_MEMORY_BYTES
-        );
-        assert_eq!(
-            SystemMemory {
-                cgroup_limit_bytes: None,
-                host_memory_bytes: Some(4 * GIB),
-            }
-            .auto_budget_bytes(),
-            GIB as usize
-        );
-        assert_eq!(
-            SystemMemory {
-                cgroup_limit_bytes: None,
-                host_memory_bytes: Some(64 * MIB),
-            }
-            .auto_budget_bytes(),
-            MIN_AUTO_MEMORY_BYTES
-        );
-        assert_eq!(
-            SystemMemory::default().auto_budget_bytes(),
-            MIN_AUTO_MEMORY_BYTES
-        );
+        let b16 = sys(Some(16 * MIB), Some(16 * GIB)).auto_budget_bytes();
+        assert!(b16 < MIN_AUTO_MEMORY_BYTES && b16 >= Limits::min_memory_bytes());
 
-        // 3. Live host detection yields valid limits.
         let detected = Limits::detect_system_memory();
         #[cfg(unix)]
         assert!(detected.host_memory_bytes.is_some());

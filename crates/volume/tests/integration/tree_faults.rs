@@ -1,4 +1,7 @@
-use crate::tree_support::Pages;
+use crate::{
+    support::{inline_tag, recompute_checksum},
+    tree_support::Pages,
+};
 use volume::{
     Address, Error, PAGE_BYTES, Result,
     page::PageWrite,
@@ -6,27 +9,6 @@ use volume::{
 };
 
 const HEADER: usize = 64;
-
-fn checksum(page: &mut [u8; PAGE_BYTES]) {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&page[..16]);
-    hash.update(&page[48..]);
-    page[16..48].copy_from_slice(hash.finalize().as_bytes());
-}
-
-fn inline_tag(key: &[u8]) -> u8 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in key {
-        h ^= u64::from(byte);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^= h >> 31;
-    (h >> 56) as u8
-}
 
 fn page(kind: u8, level: u8, count: u16, payload: &[u8]) -> [u8; PAGE_BYTES] {
     let mut page = [0; PAGE_BYTES];
@@ -37,19 +19,14 @@ fn page(kind: u8, level: u8, count: u16, payload: &[u8]) -> [u8; PAGE_BYTES] {
     page[12..14].copy_from_slice(&count.to_le_bytes());
     page[14..16].copy_from_slice(&(payload.len() as u16).to_le_bytes());
     page[HEADER..HEADER + payload.len()].copy_from_slice(payload);
-    checksum(&mut page);
+    recompute_checksum(&mut page);
     page
 }
 
 fn leaf_page(entries: &[(u8, Vec<u8>)]) -> [u8; PAGE_BYTES] {
-    let count = entries.len();
-    let tags_len = count.next_multiple_of(32);
-    let mut payload = Vec::new();
-    for (tag, _) in entries {
-        payload.push(*tag);
-    }
+    let (count, tags_len, mut offset) = (entries.len(), entries.len().next_multiple_of(32), 0usize);
+    let mut payload: Vec<u8> = entries.iter().map(|(t, _)| *t).collect();
     payload.resize(tags_len, 0);
-    let mut offset = 0usize;
     for (_, raw) in entries {
         payload.extend_from_slice(&(offset as u16).to_le_bytes());
         offset += raw.len();
@@ -84,22 +61,19 @@ fn child(payload: &mut Vec<u8>, minimum: &[u8], address: Address) {
 fn checksums_versions_lengths_and_large_counts_fail_with_bounded_reads() -> Result<()> {
     let mut pages = Pages::default();
     let tree = Tree::empty().insert(&mut pages, b"key", b"value")?;
-    let root = tree.root().unwrap();
-    let index = Pages::index(root)?;
+    let index = Pages::index(tree.root().unwrap())?;
     let original = pages.pages[index];
     for offset in [0usize, 8, 10, 15, 20, HEADER + 1, PAGE_BYTES - 1] {
         pages.pages[index] = original;
         pages.pages[index][offset] ^= 1;
         pages.reads.set(0);
-        assert!(matches!(
-            tree.get(&pages, b"key"),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(pages.reads.get(), 1);
+        assert!(
+            matches!(tree.get(&pages, b"key"), Err(Error::Corruption(_))) && pages.reads.get() == 1
+        );
     }
     pages.pages[index] = original;
     pages.pages[index][14..16].copy_from_slice(&u16::MAX.to_le_bytes());
-    checksum(&mut pages.pages[index]);
+    recompute_checksum(&mut pages.pages[index]);
     assert!(matches!(
         tree.get(&pages, b"key"),
         Err(Error::Corruption(_))
@@ -114,7 +88,6 @@ fn checksums_versions_lengths_and_large_counts_fail_with_bounded_reads() -> Resu
 
 #[test]
 fn ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed() -> Result<()> {
-    // 1. Unselected bad entry fields, out-of-order leaves, parent min/max violations, and oversized descriptors.
     {
         let mut pages = Pages::default();
         let mut bad = Vec::new();
@@ -132,9 +105,9 @@ fn ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed() -> Result<
             ));
         }
         assert!(matches!(
-            Tree::new(Some(root)).visit_inline_sorted(&pages, &[b"a", b"zz"], |_, _| {
-                panic!("damaged leaf cannot publish")
-            }),
+            Tree::new(Some(root)).visit_inline_sorted(&pages, &[b"a", b"zz"], |_, _| panic!(
+                "damaged leaf cannot publish"
+            )),
             Err(Error::Corruption(_))
         ));
 
@@ -151,8 +124,10 @@ fn ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed() -> Result<
             Tree::new(Some(root)).get(&pages, b"b"),
             Err(Error::Corruption(_))
         ));
-        let left = pages.append_page(&leaf_page(&[entry(b"a", b"1"), entry(b"z", b"2")]))?;
-        let right = pages.append_page(&leaf_page(&[entry(b"m", b"3")]))?;
+        let (left, right) = (
+            pages.append_page(&leaf_page(&[entry(b"a", b"1"), entry(b"z", b"2")]))?,
+            pages.append_page(&leaf_page(&[entry(b"m", b"3")]))?,
+        );
         let mut parent = Vec::new();
         child(&mut parent, b"a", left);
         child(&mut parent, b"m", right);
@@ -166,25 +141,25 @@ fn ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed() -> Result<
         bad_key.extend_from_slice(&((MAX_KEY_BYTES + 1) as u16).to_le_bytes());
         let root = pages.append_page(&leaf_page(&[(0, bad_key)]))?;
         pages.reads.set(0);
-        assert!(matches!(
-            Tree::new(Some(root)).get(&pages, b"a"),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(pages.reads.get(), 1);
+        assert!(
+            matches!(
+                Tree::new(Some(root)).get(&pages, b"a"),
+                Err(Error::Corruption(_))
+            ) && pages.reads.get() == 1
+        );
         let mut bad_val = Vec::new();
         key(&mut bad_val, b"a");
         bad_val.push(1);
         bad_val.extend_from_slice(&((MAX_VALUE_BYTES + 1) as u32).to_le_bytes());
         let root = pages.append_page(&leaf_page(&[(inline_tag(b"a"), bad_val)]))?;
         pages.reads.set(0);
-        assert!(matches!(
-            Tree::new(Some(root)).get(&pages, b"a"),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(pages.reads.get(), 1);
+        assert!(
+            matches!(
+                Tree::new(Some(root)).get(&pages, b"a"),
+                Err(Error::Corruption(_))
+            ) && pages.reads.get() == 1
+        );
     }
-
-    // 2. Pointer cycles, unaligned/zero-gen addresses, and excess depth are rejected.
     {
         let mut pages = Pages::default();
         let root = Pages::address(0);
@@ -192,45 +167,38 @@ fn ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed() -> Result<
         child(&mut payload, b"a", root);
         pages.append_page(&page(2, 1, 1, &payload))?;
         pages.max_reads.set(MAX_DEPTH + 2);
-        assert!(matches!(
-            Tree::new(Some(root)).get(&pages, b"a"),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(pages.reads.get(), 1);
+        assert!(
+            matches!(
+                Tree::new(Some(root)).get(&pages, b"a"),
+                Err(Error::Corruption(_))
+            ) && pages.reads.get() == 1
+        );
 
-        let mut wrong = root;
+        let (mut wrong, mut invalid) = (root, root);
         wrong.offset = 1;
-        pages.reads.set(0);
-        assert!(matches!(
-            Tree::new(Some(wrong)).get(&pages, b"a"),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(pages.reads.get(), 0);
-
+        invalid.generation = 0;
+        for addr in [wrong, invalid] {
+            pages.reads.set(0);
+            assert!(
+                matches!(
+                    Tree::new(Some(addr)).get(&pages, b"a"),
+                    Err(Error::Corruption(_))
+                ) && pages.reads.get() == 0
+            );
+        }
         pages.pages[0] = page(2, MAX_DEPTH as u8, 1, &payload);
         pages.reads.set(0);
-        assert!(matches!(
-            Tree::new(Some(root)).get(&pages, b"a"),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(pages.reads.get(), 1);
-
-        let mut invalid = root;
-        invalid.generation = 0;
-        pages.reads.set(0);
-        assert!(matches!(
-            Tree::new(Some(invalid)).get(&pages, b"a"),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(pages.reads.get(), 0);
+        assert!(
+            matches!(
+                Tree::new(Some(root)).get(&pages, b"a"),
+                Err(Error::Corruption(_))
+            ) && pages.reads.get() == 1
+        );
     }
-
-    // 3. Cyclic overflow chains and corrupted external key digests fail closed.
     {
         let mut pages = Pages::default();
         let data = PAGE_BYTES - HEADER - (4 + 2 + 1 + Address::ENCODED_BYTES);
-        let length = data * 2;
-        let first = Pages::address(1);
+        let (length, first) = (data * 2, Pages::address(1));
         let mut leaf = Vec::new();
         key(&mut leaf, b"a");
         leaf.push(1);
@@ -245,17 +213,18 @@ fn ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed() -> Result<
         overflow.extend_from_slice(&vec![0; data]);
         pages.append_page(&page(4, 0, 0, &overflow))?;
         pages.max_reads.set(25);
-        assert!(matches!(
-            Tree::new(Some(root)).get(&pages, b"a"),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(pages.reads.get(), 2);
+        assert!(
+            matches!(
+                Tree::new(Some(root)).get(&pages, b"a"),
+                Err(Error::Corruption(_))
+            ) && pages.reads.get() == 2
+        );
 
         let mut pages = Pages::default();
         let large = vec![7; MAX_KEY_BYTES];
         let tree = Tree::empty().insert(&mut pages, &large, b"value")?;
         pages.pages[0][HEADER + 32] ^= 1;
-        checksum(&mut pages.pages[0]);
+        recompute_checksum(&mut pages.pages[0]);
         assert!(matches!(
             tree.get(&pages, &large),
             Err(Error::Corruption(_))
@@ -270,21 +239,17 @@ fn ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed() -> Result<
         ));
         assert_eq!(visited, [tree.root().unwrap()]);
     }
-
-    // 4. Checksum-preserving random field mutations never panic or exceed read budget.
     let mut pages = Pages::default();
     let tree = Tree::empty().insert(&mut pages, b"key", b"value")?;
     let index = Pages::index(tree.root().unwrap())?;
-    let original = pages.pages[index];
-    let mut seed = 13u64;
+    let (original, mut seed) = (pages.pages[index], 13u64);
     for _ in 0..250 {
         pages.pages[index] = original;
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        let offset = 10 + (seed as usize % (PAGE_BYTES - 10));
-        pages.pages[index][offset] = (seed >> 32) as u8;
-        checksum(&mut pages.pages[index]);
+        pages.pages[index][10 + (seed as usize % (PAGE_BYTES - 10))] = (seed >> 32) as u8;
+        recompute_checksum(&mut pages.pages[index]);
         pages.reads.set(0);
         pages.max_reads.set(MAX_DEPTH + 20);
         let _ = tree.get(&pages, b"key");

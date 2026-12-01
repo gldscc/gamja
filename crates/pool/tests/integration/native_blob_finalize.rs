@@ -45,14 +45,10 @@ impl Read for ArmAtEof<'_> {
 #[test]
 fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_content()
 -> Result<()> {
-    // 1. Clean EOF tail shares one root with prepared proof across boundary lengths and retries
-    //    without extra commits, while terminal EOF error leaves Pending without prepared proof.
     for length in [0, 65536, 1048576, 3 * 1048576 + 1] {
         let f = Fixture::new()?;
         let source: Vec<u8> = (0..length).map(|index| (index % 251) as u8).collect();
-        let mut batches = 0;
-        let mut chunks = 0;
-        let mut bytes = 0;
+        let (mut batches, mut chunks, mut bytes) = (0, 0, 0);
         blob::chunking::stream(&mut &source[..], |raw| {
             if chunks == 16 || bytes + raw.len() > 1048576 {
                 batches += 1;
@@ -70,11 +66,15 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
             f.store.generation()? - before,
             if length == 0 { 2 } else { 1 + batches as u64 }
         );
-        assert_eq!(prepared.content_hash, ChunkId::from_bytes(&source));
-        assert_eq!(read(&f.blob, &prepared)?, source);
+        assert_eq!(
+            (prepared.content_hash, read(&f.blob, &prepared)?),
+            (ChunkId::from_bytes(&source), source.clone())
+        );
         let before_retry = f.store.generation()?;
-        assert_eq!(receipt(&f.blob, 1, &source)?, prepared);
-        assert_eq!(f.store.generation()?, before_retry);
+        assert_eq!(
+            (receipt(&f.blob, 1, &source)?, f.store.generation()?),
+            (prepared, before_retry)
+        );
     }
     for length in [0, 65536] {
         let f = Fixture::new()?;
@@ -85,14 +85,11 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
             Err(Error::Io(_))
         ));
         let stage = f.blob.scan_stages(None, 1)?;
-        assert_eq!(stage.stages[0].kind, StageKind::Pending);
-        assert!(stage.stages[0].receipt.is_none());
+        assert!(stage.stages[0].kind == StageKind::Pending && stage.stages[0].receipt.is_none());
         drop(stage);
-        let prepared = receipt(&f.blob, 1, &bytes)?;
-        assert_eq!(read(&f.blob, &prepared)?, bytes);
+        assert_eq!(read(&f.blob, &receipt(&f.blob, 1, &bytes)?)?, bytes);
     }
 
-    // 2. Every FailBefore, FailAfter, and Tear boundary during combined finalization recovers intact.
     let bytes = vec![0; 65536];
     for action in [
         FaultAction::FailBefore,
@@ -112,11 +109,7 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
             drop(input);
             if let Ok(prepared) = result {
                 assert_eq!(read(&f.blob, &prepared)?, bytes);
-                assert!(failures >= 7, "must cover data/root/two-witness barriers");
-                assert!(
-                    uncertain > 0,
-                    "ambiguous publication must remain OutcomeUnknown"
-                );
+                assert!(failures >= 7 && uncertain > 0);
                 break;
             }
             assert!(f.store.is_fenced());
@@ -139,8 +132,10 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
             ));
             drop(stage);
             let prepared = receipt(&blob, 1, &bytes)?;
-            assert_eq!(prepared.content_hash, ChunkId::from_bytes(&bytes));
-            assert_eq!(read(&blob, &prepared)?, bytes);
+            assert_eq!(
+                (prepared.content_hash, read(&blob, &prepared)?),
+                (ChunkId::from_bytes(&bytes), bytes.clone())
+            );
             drop((blob, store, _directory));
             assert!(
                 event < 32,

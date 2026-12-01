@@ -25,7 +25,6 @@ fn inline_loads_bypass_serialization_validate_envelope_and_reuse_row_lease() {
         .unwrap(),
     );
 
-    // 1. Bounded inline & missing loads do not acquire serialization lock.
     let expected_limit = vec![7; MAX_ATOMIC_STATE_BYTES];
     records.save("empty", b"").unwrap();
     records.save("small", b"small").unwrap();
@@ -34,8 +33,8 @@ fn inline_loads_bypass_serialization_validate_envelope_and_reuse_row_lease() {
     let (send, receive) = mpsc::channel();
     let reader = records.clone();
     let worker = std::thread::spawn(move || {
-        let rows = ["empty", "small", "limit", "absent"].map(|key| reader.load(key));
-        send.send(rows).unwrap();
+        send.send(["empty", "small", "limit", "absent"].map(|k| reader.load(k)))
+            .unwrap()
     });
     let rows = receive.recv_timeout(Duration::from_secs(2));
     drop(serial);
@@ -46,17 +45,16 @@ fn inline_loads_bypass_serialization_validate_envelope_and_reuse_row_lease() {
     assert_eq!(limit.unwrap().unwrap(), expected_limit);
     assert!(absent.unwrap().is_none());
 
-    // 2. Inline fast load rejects corrupt version, kind, digest, length, and oversized envelopes.
     let valid = Records::inline(b"value");
     let mut cases = vec![Vec::new()];
-    for (offset, value) in [(0, 2), (1, 2), (2, valid[2] ^ 1)] {
-        let mut row = valid.clone();
-        row[offset] = value;
-        cases.push(row);
+    for (off, val) in [(0, 2), (1, 2), (2, valid[2] ^ 1)] {
+        let mut r = valid.clone();
+        r[off] = val;
+        cases.push(r);
     }
-    let mut wrong_length = valid.clone();
-    wrong_length.push(0);
-    cases.push(wrong_length);
+    let mut wrong_len = valid.clone();
+    wrong_len.push(0);
+    cases.push(wrong_len);
     let mut oversized = valid;
     oversized[34..42].copy_from_slice(&(MAX_STATE_BYTES as u64 + 1).to_be_bytes());
     cases.push(oversized);
@@ -66,15 +64,15 @@ fn inline_loads_bypass_serialization_validate_envelope_and_reuse_row_lease() {
             .unwrap();
         let before = general_bytes(&store);
         assert!(matches!(records.load("bad"), Err(Error::Corruption(_))));
-        assert_eq!(general_bytes(&store), before);
-        assert_eq!(store.activity().read_views, 0);
+        assert_eq!(
+            (general_bytes(&store), store.activity().read_views),
+            (before, 0)
+        );
     }
     store
         .transaction(|tx| tx.delete(&records.key("bad", false)?))
         .unwrap();
 
-    // 3. Inline transfer reuses the row allocation & lease until the last slice drops,
-    //    and concurrent replacement/remove always observe complete committed values.
     let baseline = general_bytes(&store);
     let row = store
         .get(&records.key("limit", false).unwrap())
@@ -85,31 +83,38 @@ fn inline_loads_bypass_serialization_validate_envelope_and_reuse_row_lease() {
     assert!(charge >= row.len());
     let allocations = value::allocation_attempts();
     let loaded = records.load_row(row).unwrap();
-    assert_eq!(loaded.as_ptr(), pointer);
-    assert_eq!(loaded.as_ref(), expected_limit.as_slice());
-    assert_eq!(value::allocation_attempts(), allocations);
+    assert_eq!(
+        (
+            loaded.as_ptr(),
+            loaded.as_ref(),
+            value::allocation_attempts()
+        ),
+        (pointer, expected_limit.as_slice(), allocations)
+    );
     assert_eq!(general_bytes(&store) - baseline, charge);
-    let cloned = loaded.clone();
-    let slice = cloned.slice(3..7);
-    drop((loaded, cloned));
-    assert_eq!(general_bytes(&store) - baseline, charge);
-    assert_eq!(store.activity().read_views, 0);
+    let slice = loaded.clone().slice(3..7);
+    drop(loaded);
+    assert_eq!(
+        (
+            general_bytes(&store) - baseline,
+            store.activity().read_views
+        ),
+        (charge, 0)
+    );
     drop(slice);
     assert_eq!(general_bytes(&store), baseline);
 
-    let writer_records = records.clone();
+    let wr = records.clone();
     let mutator = std::thread::spawn(move || {
         for n in 0..16u8 {
-            writer_records
-                .save("racing", &vec![n; MAX_ATOMIC_STATE_BYTES])
-                .unwrap();
-            writer_records.remove("racing").unwrap();
+            wr.save("racing", &vec![n; MAX_ATOMIC_STATE_BYTES]).unwrap();
+            wr.remove("racing").unwrap();
         }
     });
     while !mutator.is_finished() {
         if let Some(bytes) = records.load("racing").unwrap() {
             assert_eq!(bytes.len(), MAX_ATOMIC_STATE_BYTES);
-            assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+            assert!(bytes.iter().all(|b| *b == bytes[0]));
         }
         std::thread::yield_now();
     }
@@ -133,8 +138,6 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
     let path = directory.path().join("pool.img");
     let pool = crate::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap();
     let store = pool.raw_store();
-
-    // 1. Large pointer load reloads after serialization when replaced or deleted while waiting.
     let pointer_records = Arc::new(
         Records::new(
             store.clone(),
@@ -143,13 +146,13 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
         )
         .unwrap(),
     );
+
     for replacement in [Some(b"replacement".as_slice()), None] {
         pointer_records
             .save("value", &vec![9; MAX_ATOMIC_STATE_BYTES + 1])
             .unwrap();
         let serial = pointer_records.lock().unwrap();
-        let (send, receive) = mpsc::channel();
-        let (started, start) = mpsc::channel();
+        let ((send, receive), (started, start)) = (mpsc::channel(), mpsc::channel());
         let reader = pointer_records.clone();
         let worker = std::thread::spawn(move || {
             started.send(()).unwrap();
@@ -160,10 +163,10 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
         store
             .transaction(|tx| {
                 let key = pointer_records.key("value", false)?;
-                let previous = tx.get(&key)?.unwrap();
-                pointer_records.retire(tx, &key, &previous)?;
+                let prev = tx.get(&key)?.unwrap();
+                pointer_records.retire(tx, &key, &prev)?;
                 match replacement {
-                    Some(bytes) => tx.put(&key, &Records::inline(bytes)),
+                    Some(b) => tx.put(&key, &Records::inline(b)),
                     None => tx.delete(&key),
                 }
             })
@@ -180,7 +183,6 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
         worker.join().unwrap();
     }
 
-    // 2. Atomic records wait for an existing writer, then re-evaluate CAS against the committed row.
     pointer_records.save("revision", b"before").unwrap();
     let mut held = store.begin_write().unwrap();
     held.put(
@@ -188,13 +190,12 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
         &Records::inline(b"newer"),
     )
     .unwrap();
-    let (started, starting) = mpsc::channel();
-    let (finished, finishing) = mpsc::channel();
-    let worker_records = pointer_records.clone();
+    let ((started, starting), (finished, finishing)) = (mpsc::channel(), mpsc::channel());
+    let wr = pointer_records.clone();
     let worker = std::thread::spawn(move || {
         started.send(()).unwrap();
         finished
-            .send(worker_records.apply(&[StateMutation {
+            .send(wr.apply(&[StateMutation {
                 key: "revision".into(),
                 condition: StateCondition::Revision(ChunkId::from_bytes(b"before")),
                 value: Some(b"stale".to_vec()),
@@ -222,8 +223,6 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
     );
     assert!(!store.is_fenced());
 
-    // 3. Large record replacement/removal releases private namespace roots, mismatched cleanup fails
-    //    closed, and reopen removes interrupted unpublished bodies while keeping published pointers.
     let records = pool.protocol_records("snapshots").unwrap();
     let same = pool.protocol_records("snapshots").unwrap();
     assert!(Arc::ptr_eq(&records, &same));
@@ -250,8 +249,9 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
     );
     records.save("nfs", &vec![7; 80_000]).unwrap();
     let direct = Records::new(store.clone(), backing.clone(), "snapshots").unwrap();
-    let target = direct.key("nfs", false).unwrap();
-    let unpublished = direct.reserve_body(&target).unwrap();
+    let unpublished = direct
+        .reserve_body(&direct.key("nfs", false).unwrap())
+        .unwrap();
     backing
         .put_object(
             SYSTEM_DATASET,
@@ -284,12 +284,12 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
             &[],
         )
         .unwrap();
-    for wrong_target in [
+    for wrong in [
         b"wrong-prefix".to_vec(),
         guard.key("wrong-target", false).unwrap(),
     ] {
         store
-            .transaction(|tx| tx.put(&guard.cleanup_key(&guard_body), &wrong_target))
+            .transaction(|tx| tx.put(&guard.cleanup_key(&guard_body), &wrong))
             .unwrap();
         assert!(matches!(guard.clean_pending(), Err(Error::Corruption(_))));
         assert!(
@@ -312,8 +312,8 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
 
     let reopened = crate::Pool::open(&[path], volume::Limits::default()).unwrap();
     let records = reopened.protocol_records("snapshots").unwrap();
-    assert_eq!(records.load("nfs").unwrap().unwrap(), vec![7; 80_000]);
     let backing = reopened.protocol_objects("records-snapshots").unwrap();
+    assert_eq!(records.load("nfs").unwrap().unwrap(), vec![7; 80_000]);
     assert_eq!(
         backing
             .list_objects(SYSTEM_DATASET, "records/", None, 128)
@@ -331,8 +331,7 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
             .is_empty()
     );
 
-    // 4. Empty cleanup ignores large successors under a tight result budget.
-    let small_budget = crate::Pool::create_image(
+    let tight_pool = crate::Pool::create_image(
         directory.path().join("tight.img"),
         32 << 20,
         volume::Limits {
@@ -341,14 +340,14 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
         },
     )
     .unwrap();
-    let tight_backing = small_budget.protocol_objects("empty-cleanup").unwrap();
+    let tight_backing = tight_pool.protocol_objects("empty-cleanup").unwrap();
     let tight_records = Records::new(
-        small_budget.raw_store(),
+        tight_pool.raw_store(),
         tight_backing.clone(),
         "empty-cleanup",
     )
     .unwrap();
-    let tight_store = small_budget.raw_store();
+    let tight_store = tight_pool.raw_store();
     let mut successor = tight_records.prefix.clone();
     successor[0] = 0x83;
     let big_val = vec![0; 60 * 1024];
@@ -415,10 +414,7 @@ impl ObjectService for InvalidBody {
                 }
                 Ok(())
             }
-            "truncated" => {
-                output.write_all(&[7; 16])?;
-                Ok(())
-            }
+            "truncated" => output.write_all(&[7; 16]).map_err(Into::into),
             "error" => {
                 output.write_all(&[7; 16])?;
                 Err(Error::Io(std::io::Error::other("body failed")))
@@ -426,9 +422,9 @@ impl ObjectService for InvalidBody {
             "digest" => {
                 let mut left = object.size as usize;
                 while left != 0 {
-                    let count = left.min(4096);
-                    output.write_all(&[9; 4096][..count])?;
-                    left -= count;
+                    let c = left.min(4096);
+                    output.write_all(&[9; 4096][..c])?;
+                    left -= c;
                 }
                 Ok(())
             }
@@ -449,7 +445,6 @@ fn returned_state_budget_admission_and_invalid_body_errors_release_leases() {
     .unwrap();
     let store = pool.raw_store();
 
-    // 1. Invalid body overflow, truncation, digest, and backend errors release reservation & views.
     let length = 80_000usize;
     let hash = ChunkId::from_bytes(&vec![7; length]);
     let mut row = vec![1, 1];
@@ -468,21 +463,24 @@ fn returned_state_budget_admission_and_invalid_body_errors_release_leases() {
             .transaction(|tx| tx.put(&records.key("value", false)?, &row))
             .unwrap();
         let before = general_bytes(&store);
-        let result = records.load("value");
-        if mode == "error" {
-            assert!(matches!(result, Err(Error::Io(_))));
-        } else {
-            assert!(matches!(result, Err(Error::Corruption(_))), "{mode}");
-        }
-        assert_eq!(general_bytes(&store), before, "{mode}");
-        assert_eq!(store.activity().read_views, 0);
+        let res = records.load("value");
+        assert!(
+            if mode == "error" {
+                matches!(res, Err(Error::Io(_)))
+            } else {
+                matches!(res, Err(Error::Corruption(_)))
+            },
+            "{mode}"
+        );
+        assert_eq!(
+            (general_bytes(&store), store.activity().read_views),
+            (before, 0)
+        );
         store
             .transaction(|tx| tx.delete(&records.key("value", false)?))
             .unwrap();
     }
 
-    // 2. Returned large state clone/slice keeps memory budget, rejects second 16MiB load before
-    //    allocation, and never pins the Store or blocks GC.
     let records = pool.protocol_records("retained").unwrap();
     records.save("large", &vec![7; MAX_STATE_BYTES]).unwrap();
     records.save("empty", &[]).unwrap();
@@ -496,12 +494,16 @@ fn returned_state_budget_admission_and_invalid_body_errors_release_leases() {
     let loaded = records.load("large").unwrap().unwrap();
     let charged = general_bytes(&store) - baseline;
     assert!((MAX_STATE_BYTES..=MAX_STATE_BYTES + 512).contains(&charged));
-    let cloned = loaded.clone();
-    let slice = cloned.slice(17..20);
-    drop((loaded, cloned));
-    assert_eq!(slice.as_ref(), &[7; 3]);
-    assert_eq!(general_bytes(&store) - baseline, charged);
-    assert_eq!(store.activity().read_views, 0);
+    let slice = loaded.clone().slice(17..20);
+    drop(loaded);
+    assert_eq!(
+        (
+            slice.as_ref(),
+            general_bytes(&store) - baseline,
+            store.activity().read_views
+        ),
+        (&[7; 3][..], charged, 0)
+    );
     let allocations = value::allocation_attempts();
     assert!(matches!(
         records.load("large"),
@@ -517,6 +519,5 @@ fn returned_state_budget_admission_and_invalid_body_errors_release_leases() {
     crate::gc::collect(&pool, crate::gc::Options::default()).unwrap();
     let weak = Arc::downgrade(&store);
     drop((records, store, pool));
-    assert!(weak.upgrade().is_none());
-    assert_eq!(survivor.as_ref(), &[7; 4]);
+    assert!(weak.upgrade().is_none() && survivor.as_ref() == [7; 4]);
 }

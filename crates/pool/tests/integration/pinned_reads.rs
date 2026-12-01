@@ -1,64 +1,28 @@
+use crate::support::{CountingSink, create_image, pattern_bytes as input};
 use contracts::{
     ObjectService,
     frames::{FrameCredit, FrameSink},
+};
+use filesystem::{
+    BLOCK_BYTES,
+    model::{EntryCondition, Kind, SetAttributes},
 };
 use model::{DatasetId, Error, ObjectCondition};
 use pool::Pool;
 use std::time::Duration;
 
-fn input(size: usize) -> Vec<u8> {
-    let mut seed = 91u64;
-    (0..size)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed as u8
-        })
-        .collect()
-}
-
-#[derive(Default)]
-struct CountingSink {
-    data: Vec<u8>,
-    copied: usize,
-}
-impl FrameSink for CountingSink {
-    fn frame_bytes(&self) -> usize {
-        65536
-    }
-    fn reserve_credit(&mut self) -> model::Result<FrameCredit> {
-        Ok(Box::new(()))
-    }
-    fn push(&mut self, _: FrameCredit, bytes: bytes::Bytes) -> model::Result<()> {
-        self.data.extend_from_slice(&bytes);
-        Ok(())
-    }
-    fn push_copy(&mut self, c: FrameCredit, bytes: &[u8]) -> model::Result<()> {
-        self.copied += bytes.len();
-        self.push(c, bytes::Bytes::copy_from_slice(bytes))
-    }
-}
-
 #[test]
 fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
-    use filesystem::{
-        BLOCK_BYTES,
-        model::{EntryCondition, Kind, SetAttributes},
-    };
-
     let dir = tempfile::tempdir().unwrap();
     let dataset = DatasetId(7);
 
-    // 1. Ordered native listing stops early and falls back cleanly on sparse empty directories,
-    //    and 1-view unaligned reads combine base + overlay + hole while keeping head/drain contracts.
     {
-        let path = dir.path().join("files.img");
-        let mut expected = input(15 * BLOCK_BYTES);
-        let inode;
-        let previous;
+        let path =
+            create_image(dir.path(), "files.img", 32 << 20, volume::Limits::default()).unwrap();
+        let mut expected = input(15 * BLOCK_BYTES, 91);
+        let (inode, previous);
         {
-            let pool = Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
+            let pool = Pool::open(std::slice::from_ref(&path), volume::Limits::default()).unwrap();
             let files = pool.filesystem(dataset, true).unwrap();
             let shared = objects::FileObjects::new(files.clone()).unwrap();
             for key in ["dense/a/x", "dense/a-", "dense/a.", "dense/a0", "dense/aé"] {
@@ -116,7 +80,7 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                     None,
                 )
                 .unwrap();
-            let (entry, _) = files
+            inode = files
                 .replace_object(
                     nested,
                     "mixed",
@@ -124,8 +88,9 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                     EntryCondition::Any,
                     &[],
                 )
-                .unwrap();
-            inode = entry.inode;
+                .unwrap()
+                .0
+                .inode;
             previous = files.getattr(inode).unwrap();
             let changed = [23; BLOCK_BYTES];
             files
@@ -152,8 +117,7 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             },
         )
         .unwrap();
-        let store = pool.raw_store();
-        let files = pool.filesystem(dataset, false).unwrap();
+        let (store, files) = (pool.raw_store(), pool.filesystem(dataset, false).unwrap());
         let shared = objects::FileObjects::new(files.clone()).unwrap();
 
         let before = store.telemetry().reads;
@@ -161,6 +125,10 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             .list_objects(dataset, "dense/", Some("dense/a-"), 2)
             .unwrap();
         let first_reads = store.telemetry().reads - before;
+        let next = shared
+            .list_objects(dataset, "dense/", page.next_cursor.as_deref(), 2)
+            .unwrap();
+        let all = shared.list_objects(dataset, "dense/", None, 128).unwrap();
         assert_eq!(
             page.objects
                 .iter()
@@ -168,9 +136,6 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                 .collect::<Vec<_>>(),
             ["dense/a.", "dense/a/x"]
         );
-        let next = shared
-            .list_objects(dataset, "dense/", page.next_cursor.as_deref(), 2)
-            .unwrap();
         assert_eq!(
             next.objects
                 .iter()
@@ -178,20 +143,26 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                 .collect::<Vec<_>>(),
             ["dense/a0", "dense/aé"]
         );
-        let all = shared.list_objects(dataset, "dense/", None, 128).unwrap();
-        assert_eq!(all.objects.len(), 117);
-        assert!(first_reads < all.objects.len() as u64);
+        assert!(all.objects.len() == 117 && first_reads < all.objects.len() as u64);
 
-        let long_after = format!("sparse/{}", "a".repeat(256));
         let sparse_page = shared
-            .list_objects(dataset, "sparse/", Some(&long_after), 1)
+            .list_objects(
+                dataset,
+                "sparse/",
+                Some(&format!("sparse/{}", "a".repeat(256))),
+                1,
+            )
             .unwrap();
-        assert_eq!(sparse_page.objects.len(), 1);
-        assert_eq!(sparse_page.objects[0].key, "sparse/z");
-        assert!(sparse_page.next_cursor.is_none());
-        assert_eq!(store.activity().read_views, 0);
+        assert_eq!(
+            (
+                sparse_page.objects.len(),
+                sparse_page.objects[0].key.as_str(),
+                sparse_page.next_cursor,
+                store.activity().read_views
+            ),
+            (1, "sparse/z", None, 0)
+        );
 
-        // Unaligned 1-view read across base + overlay + hole + version check + head error mapping.
         let current = files.getattr(inode).unwrap();
         let mut output = vec![9; 16 * BLOCK_BYTES];
         assert!(matches!(
@@ -206,9 +177,9 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             output.len()
         );
         assert_eq!(output, expected[1..=output.len()]);
+
         let key = "nested/mixed";
-        let head = shared.head_object(dataset, key).unwrap();
-        assert_eq!(head.size, current.size);
+        assert_eq!(shared.head_object(dataset, key).unwrap().size, current.size);
         assert!(matches!(
             shared.head_object(dataset, "nested"),
             Err(Error::NotFound)
@@ -223,26 +194,33 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
         ));
 
         let selected = shared.open_read(dataset, key).unwrap().unwrap();
-        assert!(!selected.body.supports_frames());
-        assert_eq!(store.activity().read_views, 1);
-        assert!(pool.drain(Duration::from_millis(5)).is_err());
+        assert!(
+            !selected.body.supports_frames()
+                && store.activity().read_views == 1
+                && pool.drain(Duration::from_millis(5)).is_err()
+        );
         output.clear();
         selected
             .body
             .copy(1, (16 * BLOCK_BYTES) as u64, &mut output)
             .unwrap();
-        assert_eq!(output, expected[1..=output.len()]);
-        assert_eq!(store.activity().read_views, 0);
+        assert!(output == expected[1..=output.len()] && store.activity().read_views == 0);
         pool.drain(Duration::from_secs(1)).unwrap();
     }
 
-    // 2. Shared file owned frames vs overlay/extension fallback, selected overlay pinning across
-    //    write/replace/delete, wrong export_id rejection before output, and protocol scope frames.
     {
-        let path = dir.path().join("frames.img");
-        let pool = Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
-        let objects = pool.tenant_protocol_objects("frames").unwrap();
-        let other = pool.tenant_protocol_objects("other").unwrap();
+        let path = create_image(
+            dir.path(),
+            "frames.img",
+            32 << 20,
+            volume::Limits::default(),
+        )
+        .unwrap();
+        let pool = Pool::open(&[path], volume::Limits::default()).unwrap();
+        let (objects, other) = (
+            pool.tenant_protocol_objects("frames").unwrap(),
+            pool.tenant_protocol_objects("other").unwrap(),
+        );
         let data = vec![5; 800000];
         let obj = objects
             .put_object(
@@ -259,11 +237,10 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             .unwrap()
             .get_range_frames(&obj, 0, obj.size, &mut sink)
             .unwrap();
-        assert_eq!((sink.data, sink.copied), (data.clone(), 0));
-        assert!(matches!(
-            other.head_object(dataset, "blob"),
-            Err(Error::NotFound)
-        ));
+        assert!(
+            (&sink.data, sink.copied) == (&data, 0)
+                && matches!(other.head_object(dataset, "blob"), Err(Error::NotFound))
+        );
 
         let files = pool.filesystem(dataset, true).unwrap();
         let shared = objects::FileObjects::new(files.clone()).unwrap();
@@ -283,12 +260,11 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             .unwrap()
             .get_range_frames(&shared_obj, 0, shared_obj.size, &mut sink)
             .unwrap();
-        assert_eq!((sink.data, sink.copied), (data.clone(), 0));
-        assert!(pool.blob().frame_read_stats().chunks > before.chunks);
+        assert!(
+            (&sink.data, sink.copied) == (&data, 0)
+                && pool.blob().frame_read_stats().chunks > before.chunks
+        );
 
-        // Pin before patching -> pinned body still serves original via frames; after patch,
-        // verified_frames falls back to copy with overlay + sparse extension, and wrong export_id
-        // fails before any output.
         let opened_before_patch = shared.open_read(dataset, "shared").unwrap().unwrap();
         assert!(opened_before_patch.body.supports_frames());
         let inode = files.lookup(files.root(), "shared").unwrap();
@@ -298,9 +274,8 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             .body
             .frames(0, opened_before_patch.object.size, &mut sel)
             .unwrap();
-        assert_eq!((sel.data, sel.copied), (data.clone(), 0));
+        assert_eq!((&sel.data, sel.copied), (&data, 0));
 
-        // Pin the patched overlay, then overwrite, replace, and delete; pinned body keeps overlay.
         let pinned_overlay = shared.open_read(dataset, "shared").unwrap().unwrap();
         assert!(!pinned_overlay.body.supports_frames());
         let patched = shared.head_object(dataset, "shared").unwrap();
@@ -325,8 +300,8 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                 .unwrap()
                 .get_range_frames(&wrong, 0, 1, &mut bad_sink)
                 .is_err()
+                && bad_sink.data.is_empty()
         );
-        assert!(bad_sink.data.is_empty());
 
         files.write(inode, 100, b"mutated").unwrap();
         shared
@@ -346,8 +321,7 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             .body
             .copy(0, pinned_overlay.object.size, &mut overlay_out)
             .unwrap();
-        assert_eq!(overlay_out, expected);
-        assert_eq!(pool.raw_store().activity().read_views, 0);
+        assert!(overlay_out == expected && pool.raw_store().activity().read_views == 0);
     }
 }
 
@@ -371,32 +345,38 @@ impl FrameSink for LastFrame {
         Ok(())
     }
     fn push_copy(&mut self, _: FrameCredit, _: &[u8]) -> model::Result<()> {
-        panic!("native pinned frame path must not copy into sink")
+        panic!("must not copy")
     }
 }
 
 #[test]
 fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_bad_stage() {
     let dir = tempfile::tempdir().unwrap();
-
-    // 1. Native protocol read describes once (2 reads), pins cloned body across overwrite/delete,
-    //    enforces scope isolation, and shares 1 snapshot/reservation with the last frame through
-    //    drain + GC + reopen.
     {
-        let path = dir.path().join("native.img");
-        let bytes = input(400000);
+        let path = create_image(
+            dir.path(),
+            "native.img",
+            32 << 20,
+            volume::Limits {
+                max_read_views: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bytes = input(400000, 91);
         {
-            let pool = Pool::create_image(
-                &path,
-                32 << 20,
+            let pool = Pool::open(
+                std::slice::from_ref(&path),
                 volume::Limits {
                     max_read_views: 2,
                     ..Default::default()
                 },
             )
             .unwrap();
-            let service = pool.protocol_objects("pinned").unwrap();
-            let other = pool.protocol_objects("other").unwrap();
+            let (service, other) = (
+                pool.protocol_objects("pinned").unwrap(),
+                pool.protocol_objects("other").unwrap(),
+            );
             let source = service
                 .put_object(
                     pool::SYSTEM_DATASET,
@@ -426,10 +406,14 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
                 .open_read(pool::SYSTEM_DATASET, "alias")
                 .unwrap()
                 .unwrap();
-            assert_eq!(store.telemetry().reads - reads, 2);
-            assert_eq!(reply.object, alias);
-            assert_eq!(store.activity().read_views, 1);
-
+            assert_eq!(
+                (
+                    store.telemetry().reads - reads,
+                    reply.object.clone(),
+                    store.activity().read_views
+                ),
+                (2, alias, 1)
+            );
             service
                 .put_object(
                     pool::SYSTEM_DATASET,
@@ -443,6 +427,7 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
                 other.open_read(pool::SYSTEM_DATASET, "alias").unwrap(),
                 Err(Error::NotFound)
             ));
+
             let unrelated = store.snapshot().unwrap();
             let mut sink = LastFrame {
                 store: store.clone(),
@@ -454,12 +439,15 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
             reply.body.frames(0, reply.object.size, &mut sink).unwrap();
             assert_eq!((sink.seen, sink.peak_views), (bytes.len(), 2));
             drop(unrelated);
-            assert_eq!(store.activity().read_views, 1);
-            assert!(pool.drain(Duration::from_millis(5)).is_err());
+            assert!(
+                store.activity().read_views == 1 && pool.drain(Duration::from_millis(5)).is_err()
+            );
             let retained = store.budget_stats().used_bytes;
             drop(sink.last.take());
-            assert_eq!(store.activity().read_views, 0);
-            assert!(retained - store.budget_stats().used_bytes >= 2 * 1024 * 1024);
+            assert!(
+                store.activity().read_views == 0
+                    && retained - store.budget_stats().used_bytes >= 2 * 1024 * 1024
+            );
             drop((sink, other, service, store));
             pool.drain(Duration::from_secs(1)).unwrap();
             pool::gc::sweep_indexed(&pool).unwrap();
@@ -483,12 +471,19 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
         assert_eq!(actual, bytes);
     }
 
-    // 2. One-view copy releases view on invalid range, finishes after drain starts, and rejects
-    //    receipt stage mismatch before any output.
     {
-        let pool = Pool::create_image(
-            dir.path().join("one-view.img"),
+        let img = create_image(
+            dir.path(),
+            "one-view.img",
             32 << 20,
+            volume::Limits {
+                max_read_views: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = Pool::open(
+            &[img],
             volume::Limits {
                 max_read_views: 1,
                 ..Default::default()
@@ -510,30 +505,30 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
             .open_read(pool::SYSTEM_DATASET, "data")
             .unwrap()
             .unwrap();
-        assert!(matches!(
-            bad.body.copy(u64::MAX, 1, &mut output),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(output.is_empty());
-        assert_eq!(pool.raw_store().activity().read_views, 0);
+        assert!(
+            matches!(
+                bad.body.copy(u64::MAX, 1, &mut output),
+                Err(Error::InvalidArgument(_))
+            ) && output.is_empty()
+                && pool.raw_store().activity().read_views == 0
+        );
 
         let reply = service
             .open_read(pool::SYSTEM_DATASET, "data")
             .unwrap()
             .unwrap();
-        assert!(!reply.body.supports_frames());
-        assert!(pool.drain(Duration::from_millis(5)).is_err());
+        assert!(!reply.body.supports_frames() && pool.drain(Duration::from_millis(5)).is_err());
         reply.body.copy(2, 5, &mut output).unwrap();
-        assert_eq!(output, b"lecte");
-        assert_eq!(pool.raw_store().activity().read_views, 0);
+        assert!(output == b"lecte" && pool.raw_store().activity().read_views == 0);
 
-        // Corrupt the stage digest on a fresh pool: copy rejects with Corruption before any output.
-        let bad_pool = Pool::create_image(
-            dir.path().join("bad-stage.img"),
+        let bad_img = create_image(
+            dir.path(),
+            "bad-stage.img",
             32 << 20,
             volume::Limits::default(),
         )
         .unwrap();
+        let bad_pool = Pool::open(&[bad_img], volume::Limits::default()).unwrap();
         let bad_svc = bad_pool.protocol_objects("bad-stage").unwrap();
         let bad_obj = bad_svc
             .put_object(
@@ -554,9 +549,9 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
         bad_pool
             .raw_store()
             .transaction(|tx| {
-                let mut bytes = tx.get(&key)?.unwrap().to_vec();
-                bytes[29] ^= 1;
-                tx.put(&key, &bytes)
+                let mut b = tx.get(&key)?.unwrap().to_vec();
+                b[29] ^= 1;
+                tx.put(&key, &b)
             })
             .unwrap();
         let reply = bad_svc
@@ -564,11 +559,12 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
             .unwrap()
             .unwrap();
         let mut out = Vec::new();
-        assert!(matches!(
-            reply.body.copy(0, reply.object.size, &mut out),
-            Err(Error::Corruption(_))
-        ));
-        assert!(out.is_empty());
-        assert_eq!(bad_pool.raw_store().activity().read_views, 0);
+        assert!(
+            matches!(
+                reply.body.copy(0, reply.object.size, &mut out),
+                Err(Error::Corruption(_))
+            ) && out.is_empty()
+                && bad_pool.raw_store().activity().read_views == 0
+        );
     }
 }

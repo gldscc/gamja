@@ -48,7 +48,7 @@ use volume::{
 
 const SLOTS: usize = 64;
 #[cfg(test)]
-use contracts::block::{BlockAdmin, BlockOwner};
+use contracts::block::BlockAdmin;
 #[cfg(test)]
 use model::ObjectCondition;
 const QUORUM_LOCK_LEVEL: u8 = 5;
