@@ -151,6 +151,15 @@ pub struct ScopedBranchObjects {
 }
 
 impl ObjectService for ScopedBranchObjects {
+    contracts::delegate_object_service!(
+        self => when is_main_latest_selector(Some(&self.selector)) => self.service.inner;
+        shard,
+        cloning,
+        verified_frames,
+        publication,
+        prepare_put,
+    );
+
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
         self.service
             .open_read_branch(dataset, key, Some(&self.selector))

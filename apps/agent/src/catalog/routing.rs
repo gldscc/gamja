@@ -2,15 +2,10 @@ use super::{AdmissionLease, Catalog};
 use contracts::{
     ObjectPublication, ObjectService,
     frames::{CopyWriter, FrameSink, VerifiedFrameSource},
-    puts::{
-        BufferedPutGuard, PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedBufferedPut,
-        VerifiedPut,
-    },
+    puts::{BufferedPutGuard, PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedPut},
     shard::{ReadBody, ReadReply, ReadRequest, open_local},
 };
-use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
-};
+use model::{DatasetId, Error, ObjectInfo, PublicationRequest, Result};
 use std::{
     io::{Read, Write},
     sync::Arc,
@@ -34,9 +29,19 @@ impl UserObjectRouter {
 }
 
 impl ObjectService for UserObjectRouter {
-    fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
-        self.route(dataset).open_read(dataset, key)
-    }
+    contracts::delegate_object_service!(
+        self, dataset => self.route(dataset);
+        open_read,
+        head_object,
+        put_object,
+        prepare_put,
+        put_object_bytes,
+        put_verified_buffered,
+        get_range,
+        delete_object,
+        list_objects,
+        rename_object,
+    );
 
     fn verified_frames(&self, _object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
         Some(self)
@@ -44,91 +49,6 @@ impl ObjectService for UserObjectRouter {
 
     fn publication(&self) -> Option<&dyn ObjectPublication> {
         Some(self)
-    }
-
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.route(dataset).head_object(dataset, key)
-    }
-
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.route(dataset)
-            .put_object(dataset, key, input, condition, metadata)
-    }
-
-    fn prepare_put(
-        self: Arc<Self>,
-        dataset: DatasetId,
-        key: &str,
-        bytes: usize,
-    ) -> Result<Option<PutPreparation>> {
-        self.route(dataset).clone().prepare_put(dataset, key, bytes)
-    }
-
-    fn put_object_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &[u8],
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.route(dataset)
-            .put_object_bytes(dataset, key, input, condition, metadata)
-    }
-
-    fn put_verified_buffered(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: VerifiedBufferedPut,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.route(dataset)
-            .put_verified_buffered(dataset, key, input, condition, metadata)
-    }
-
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        self.route(object.dataset_id)
-            .get_range(object, offset, length, output)
-    }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        self.route(dataset).delete_object(dataset, key, condition)
-    }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        self.route(dataset)
-            .list_objects(dataset, prefix, after, limit)
-    }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        self.route(dataset)
-            .rename_object(dataset, source, destination)
     }
 }
 
@@ -246,6 +166,20 @@ impl AdmittedObjects {
 }
 
 impl ObjectService for AdmittedObjects {
+    contracts::delegate_object_service!(
+        self, dataset => enter self.enter_route(dataset);
+        head_object,
+        get_range,
+        list_objects,
+    );
+    contracts::delegate_object_service!(
+        self, dataset, key => enter self.enter_route(dataset), check self.check_key(dataset, key);
+        put_object,
+        put_object_bytes,
+        put_verified_buffered,
+        delete_object,
+    );
+
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
         Some((|| {
             let (lease, service) = self.enter_route(dataset)?;
@@ -273,24 +207,6 @@ impl ObjectService for AdmittedObjects {
         Some(self)
     }
 
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        let (_lease, service) = self.enter_route(dataset)?;
-        service.head_object(dataset, key)
-    }
-
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let (_lease, service) = self.enter_route(dataset)?;
-        self.check_key(dataset, key)?;
-        service.put_object(dataset, key, input, condition, metadata)
-    }
-
     fn prepare_put(
         self: Arc<Self>,
         dataset: DatasetId,
@@ -311,65 +227,6 @@ impl ObjectService for AdmittedObjects {
             ))),
             None => Ok(None),
         }
-    }
-
-    fn put_object_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &[u8],
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let (_lease, service) = self.enter_route(dataset)?;
-        self.check_key(dataset, key)?;
-        service.put_object_bytes(dataset, key, input, condition, metadata)
-    }
-
-    fn put_verified_buffered(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: VerifiedBufferedPut,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let (_lease, service) = self.enter_route(dataset)?;
-        self.check_key(dataset, key)?;
-        service.put_verified_buffered(dataset, key, input, condition, metadata)
-    }
-
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        let (_lease, service) = self.enter_route(object.dataset_id)?;
-        service.get_range(object, offset, length, output)
-    }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        let (_lease, service) = self.enter_route(dataset)?;
-        self.check_key(dataset, key)?;
-        service.delete_object(dataset, key, condition)
-    }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        let (_lease, service) = self.enter_route(dataset)?;
-        service.list_objects(dataset, prefix, after, limit)
     }
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
