@@ -454,9 +454,11 @@ impl ServerMuxConn {
     }
 
     async fn shutdown(mut self, writer_task: tokio::task::JoinHandle<()>) {
-        self.active_streams.clear();
+        // Abort and join in-flight request tasks before dropping active stream senders so
+        // truncated/timed-out uploads cannot observe a spurious clean EOF (`rx.recv() == None`).
         self.request_tasks.abort_all();
         while self.request_tasks.join_next().await.is_some() {}
+        self.active_streams.clear();
         self.sched.close();
         let _ = writer_task.await;
     }
