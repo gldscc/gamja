@@ -429,6 +429,7 @@ impl Budget {
     }
 }
 
+#[must_use = "dropping a MemoryLease immediately releases the reserved memory budget"]
 pub struct MemoryLease {
     pub(super) state: Arc<State>,
     pub(super) bytes: usize,

@@ -2,16 +2,30 @@
 
 use super::config::{HookDispatchReport, HookDispatcherConfig};
 use crate::{circuit::CircuitBreaker, secret::HookSecret};
-use contracts::events::{
-    CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
+use contracts::{
+    events::{CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry},
+    secret::REDACTED,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct RegisteredHook {
     pub(super) config: HookConfig,
     pub(super) secret: Option<HookSecret>,
     pub(super) circuit: CircuitBreaker,
+}
+
+impl fmt::Debug for RegisteredHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisteredHook")
+            .field("config", &self.config)
+            .field("secret", &self.secret.as_ref().map(|_| REDACTED))
+            .field("circuit", &self.circuit)
+            .finish()
+    }
 }
 
 pub(super) type DedupKey = (String, String, String);
@@ -178,5 +192,34 @@ impl EngineState {
             record: Some(record),
             dlq_entry,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::CircuitBreakerConfig;
+    use contracts::events::{HookEventFilter, HookTargetPreset};
+
+    #[test]
+    fn registered_hook_debug_redacts_secret() {
+        let secret_val = "whsec_super_sensitive_hmac_key_12345";
+        let hook = RegisteredHook {
+            config: HookConfig {
+                id: "hook-1".into(),
+                name: "alerts".into(),
+                preset: HookTargetPreset::default(),
+                url: "https://hooks.example.test/v1/events".into(),
+                secret_masked: Some("whse...2345".into()),
+                enabled: true,
+                dedup_window_secs: 0,
+                filter: HookEventFilter::default(),
+            },
+            secret: Some(HookSecret::new(secret_val)),
+            circuit: CircuitBreaker::new(CircuitBreakerConfig::default()),
+        };
+        let dbg = format!("{hook:?}");
+        assert!(dbg.contains(REDACTED));
+        assert!(!dbg.contains(secret_val));
     }
 }

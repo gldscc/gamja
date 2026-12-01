@@ -5,11 +5,13 @@ use crate::{
     http_client::{console_login, http_post_json, http_request, origin_of},
     output::env_non_empty,
 };
+use contracts::secret::REDACTED;
 use model::{Error, Result};
 use pool::{blob::NativeBlob, branch::BranchStore, projection::ProjectionStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    fmt,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -21,6 +23,7 @@ use volume::{Limits, Store, device::Group};
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LocalDevicesConfig {
     #[serde(default)]
     devices: Vec<PathBuf>,
@@ -75,6 +78,22 @@ pub(crate) struct BackendFlags {
     pub cookie: Option<String>,
     pub csrf: Option<String>,
     pub json_flag: bool,
+}
+
+impl fmt::Debug for BackendFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackendFlags")
+            .field("config_path", &self.config_path)
+            .field("image_path", &self.image_path)
+            .field("console_url", &self.console_url)
+            .field("user_space", &self.user_space)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .field("cookie", &self.cookie.as_ref().map(|_| REDACTED))
+            .field("csrf", &self.csrf.as_ref().map(|_| REDACTED))
+            .field("json_flag", &self.json_flag)
+            .finish()
+    }
 }
 
 impl BackendFlags {
@@ -396,4 +415,33 @@ pub(crate) fn encode_query_component(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_devices_config_denies_unknown_fields_and_backend_flags_redacts_secrets() {
+        let ok: LocalDevicesConfig = toml::from_str("devices = [\"pool.img\"]\n").unwrap();
+        assert_eq!(ok.devices, vec![PathBuf::from("pool.img")]);
+        assert!(toml::from_str::<LocalDevicesConfig>("devices = []\nunknown = 1\n").is_err());
+
+        let flags = BackendFlags {
+            config_path: None,
+            image_path: None,
+            console_url: Some("https://console.example.test".into()),
+            user_space: false,
+            username: Some("admin".into()),
+            password: Some("hunter2-secret-pass".into()),
+            cookie: Some("gamja_session=secret-cookie-val".into()),
+            csrf: Some("csrf-secret-token-xyz".into()),
+            json_flag: true,
+        };
+        let dbg = format!("{flags:?}");
+        assert!(dbg.contains(REDACTED));
+        assert!(!dbg.contains("hunter2-secret-pass"));
+        assert!(!dbg.contains("secret-cookie-val"));
+        assert!(!dbg.contains("csrf-secret-token-xyz"));
+    }
 }

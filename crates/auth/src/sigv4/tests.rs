@@ -840,3 +840,41 @@ fn fuzz_sigv4_and_iam_adversarial_headers_dates_presign_and_policies_never_panic
         },
     );
 }
+
+#[test]
+fn sigv4_debug_redacts_secret_key_session_token_and_auth_headers() {
+    let creds = SigV4Credentials {
+        access_key: AK,
+        secret_key: SK,
+        region: "us-east-1",
+        service: "s3",
+    };
+    let creds_dbg = format!("{creds:?}");
+    assert!(creds_dbg.contains(AK));
+    assert!(creds_dbg.contains("[REDACTED]"));
+    assert!(!creds_dbg.contains(SK));
+
+    let session_tok = "sts-session-secret-token-xyz";
+    let presign_req = SigV4PresignRequest {
+        credentials: creds,
+        session_token: Some(session_tok),
+        method: "GET",
+        endpoint: "https://s3.example.test",
+        path: "/bucket/key",
+        extra_query: &[],
+        extra_headers: &[],
+        amz_date: AMZ_DATE,
+        expires_secs: 60,
+    };
+    let presign_dbg = format!("{presign_req:?}");
+    assert!(presign_dbg.contains("[REDACTED]"));
+    assert!(!presign_dbg.contains(SK));
+    assert!(!presign_dbg.contains(session_tok));
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert("x-amz-security-token", session_tok.parse().unwrap());
+    let sig_req = req("POST", "/secret-op", "", &hdrs, b"sensitive-body");
+    let req_dbg = format!("{sig_req:?}");
+    assert!(!req_dbg.contains(session_tok));
+    assert!(!req_dbg.contains("sensitive-body"));
+}

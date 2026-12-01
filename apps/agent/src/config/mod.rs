@@ -21,7 +21,7 @@ pub use zero_knob::{
     ZeroKnobRuntimeTuning, resolve_zero_knob_limits, resolve_zero_knob_limits_from,
 };
 
-use contracts::replication::ReplicaId;
+use contracts::{replication::ReplicaId, secret::REDACTED};
 use domains::{
     validate_agent_datasets, validate_agent_identity, validate_agent_network,
     validate_agent_security,
@@ -31,6 +31,7 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -52,7 +53,7 @@ pub(super) const fn default_heartbeat_ms() -> u64 {
 }
 
 /// Top-level `gamja-agent` configuration.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     #[serde(default = "default_node_id")]
@@ -353,5 +354,63 @@ impl AgentConfig {
             repl.validate(&self.node_id, &self.rack, self.has_tls(), &self.devices)?;
         }
         Ok(())
+    }
+}
+
+impl fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("node_id", &self.node_id)
+            .field("rack", &self.rack)
+            .field("replica_id", &self.replica_id)
+            .field("devices", &self.devices)
+            .field("approval_directory", &self.approval_directory)
+            .field("expected_pool_id", &self.expected_pool_id)
+            .field("rpc_bind", &self.rpc_bind)
+            .field("advertise_addr", &self.advertise_addr)
+            .field("metrics_bind", &self.metrics_bind)
+            .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
+            .field("limits", &self.limits)
+            .field("storage", &self.storage)
+            .field("gc", &self.gc)
+            .field("ec", &self.ec)
+            .field("max_blocking_workers", &self.max_blocking_workers)
+            .field("drain_timeout_seconds", &self.drain_timeout_seconds)
+            .field("join_candidates", &self.join_candidates)
+            .field("cluster", &self.cluster)
+            .field("tls_dir", &self.tls_dir)
+            .field("token", &self.token.as_ref().map(|_| REDACTED))
+            .field("token_file", &self.token_file)
+            .field("allow_console_admin", &self.allow_console_admin)
+            .field("buckets_enabled", &self.buckets_enabled)
+            .field("shares_enabled", &self.shares_enabled)
+            .field("buckets", &self.buckets)
+            .field("nfs_root", &self.nfs_root)
+            .field("block", &self.block)
+            .field("replication", &self.replication)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_config_debug_redacts_token_and_cluster_join_token() {
+        let mut cfg: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
+        cfg.token = Some("agent-loopback-bearer-secret-7777".into());
+        cfg.cluster = Some(ClusterConfig {
+            controller_seeds: vec!["https://127.0.0.1:7443".into()],
+            join_token: Some("gjt1.agent.join.secret.8888".into()),
+            pki_dir: PathBuf::from("/var/lib/gamja/pki"),
+            dns_names: Vec::new(),
+            ip_addrs: Vec::new(),
+            renew_before_secs: 3600,
+        });
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains(REDACTED));
+        assert!(!dbg.contains("agent-loopback-bearer-secret-7777"));
+        assert!(!dbg.contains("gjt1.agent.join.secret.8888"));
     }
 }

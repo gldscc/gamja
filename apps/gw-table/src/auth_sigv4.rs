@@ -5,7 +5,7 @@
 mod iam_policy;
 
 pub use auth::sigv4::{SigV4Credentials, SigV4Request, sha256_hex};
-use contracts::iam_policy::GlobMatcher;
+use contracts::{iam_policy::GlobMatcher, secret::SecretString};
 pub use iam_policy::IamPolicy;
 
 use crate::{
@@ -33,7 +33,7 @@ pub struct AuthIdentity {
 #[derive(Clone, Debug)]
 struct StaticEntry {
     access_key: String,
-    secret_key: String,
+    secret_key: SecretString,
     tables: Vec<GlobMatcher>,
     read: bool,
     write: bool,
@@ -71,7 +71,7 @@ impl SigV4Verifier {
                 c.access_key.clone(),
                 StaticEntry {
                     access_key: c.access_key.clone(),
-                    secret_key: c.secret_key.clone(),
+                    secret_key: SecretString::new(c.secret_key.clone()),
                     tables: c
                         .tables
                         .iter()
@@ -143,7 +143,7 @@ impl SigV4Verifier {
                 ));
             }
             validated
-                .verify_signature(&entry.secret_key)
+                .verify_signature(entry.secret_key.expose_secret())
                 .map_err(map_sigv4_error)?;
             self.authorize_static(entry, action, &resource, table_name, is_write)?;
             self.check_attached_policy(&entry.access_key, &entry.access_key, action, &resource)?;
@@ -344,4 +344,25 @@ fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_entry_debug_redacts_secret_key() {
+        let entry = StaticEntry {
+            access_key: "AKIASTATICENTRY".into(),
+            secret_key: SecretString::new("table-static-entry-secret-42"),
+            tables: vec![GlobMatcher::compile("*")],
+            read: true,
+            write: false,
+            policy: None,
+        };
+        let dbg = format!("{entry:?}");
+        assert!(dbg.contains("AKIASTATICENTRY"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("table-static-entry-secret-42"));
+    }
 }
