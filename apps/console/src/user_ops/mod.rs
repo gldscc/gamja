@@ -25,15 +25,12 @@ use crate::{
 use auth::Authority;
 use bytes::Bytes;
 use contracts::StateStore;
-use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderValue, Method, Request};
 use http_body_util::Full;
 use model::{Error, Result};
 use serde::Serialize;
 use serde_json::Value;
-use sha2::Sha256;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use zeroize::Zeroizing;
 
 const MAX_AUTHORITY_REPLY_BYTES: usize = 512 * 1024;
 const AUTHORITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,7 +55,6 @@ pub struct UserOpsService {
     pub(crate) branches: BranchCatalogService,
     pub(crate) projections: ProjectionCatalogService,
     pub(crate) autorag: AutoRagCatalogService,
-    hmac_key: Zeroizing<[u8; 32]>,
     pub(crate) endpoints: UserEndpointsResponse,
     pub(crate) public_origin: String,
 }
@@ -84,8 +80,6 @@ impl UserOpsService {
             public_origin,
             endpoints,
         } = params;
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key).map_err(|e| Error::Backend(Box::new(e)))?;
         let pool = ops.provider().agent_pool();
         let user_state: Arc<dyn UserStateBackend> = match pool.pooled_state("web-multipart").ok() {
             Some(store) => Arc::new(StateStoreUserStateBackend::new(
@@ -106,7 +100,6 @@ impl UserOpsService {
             branches: BranchCatalogService::new(branch_state),
             projections: ProjectionCatalogService::new(proj_state),
             autorag: AutoRagCatalogService::new(autorag_state),
-            hmac_key: Zeroizing::new(key),
             endpoints,
             public_origin,
         })
@@ -127,15 +120,6 @@ impl UserOpsService {
 
     pub(crate) async fn is_rbac_configured(&self) -> Result<bool> {
         Ok(self.authority.status().await?.rbac_configured)
-    }
-
-    pub(crate) fn hmac_sign(&self, domain: &[u8], msg: &[u8]) -> Result<[u8; 32]> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.hmac_key.as_ref())
-            .map_err(|_| Error::InvalidArgument("invalid runtime HMAC key"))?;
-        mac.update(domain);
-        mac.update(b"\0");
-        mac.update(msg);
-        Ok(mac.finalize().into_bytes().into())
     }
 
     pub(crate) async fn delegate_authority_post(
