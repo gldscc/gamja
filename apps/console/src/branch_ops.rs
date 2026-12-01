@@ -382,182 +382,65 @@ pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{StateMutation, StatePage, StateValue, branch::MergeStrategy};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct FailAfterSavesStore {
-        allow_saves: usize,
-        saves: AtomicUsize,
-        fail_removes: bool,
-    }
-
-    impl FailAfterSavesStore {
-        fn new(allow_saves: usize, fail_removes: bool) -> Self {
-            Self {
-                allow_saves,
-                saves: AtomicUsize::new(0),
-                fail_removes,
-            }
-        }
-    }
-
-    impl StateStore for FailAfterSavesStore {
-        fn load(&self, _key: &str) -> Result<Option<StateValue>> {
-            Ok(None)
-        }
-
-        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
-            let n = self.saves.fetch_add(1, Ordering::SeqCst);
-            if n >= self.allow_saves {
-                return Err(Error::Io(std::io::Error::other(
-                    "injected branch save failure",
-                )));
-            }
-            Ok(())
-        }
-
-        fn remove(&self, _key: &str) -> Result<()> {
-            if self.fail_removes {
-                return Err(Error::Io(std::io::Error::other(
-                    "injected branch remove failure",
-                )));
-            }
-            Ok(())
-        }
-
-        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-            Ok(StatePage {
-                keys: Vec::new(),
-                next_cursor: None,
-            })
-        }
-
-        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
-            Err(Error::Io(std::io::Error::other("injected apply failure")))
-        }
-    }
+    use crate::shared::tests::TestStateStore;
+    use contracts::branch::MergeStrategy;
 
     #[test]
-    fn persist_branch_and_remove_branch_propagate_state_errors_without_fallback_mutation()
-    -> Result<()> {
-        for allow_saves in [0, 1, 2] {
-            let svc = BranchCatalogService::with_store(Some(Arc::new(FailAfterSavesStore::new(
-                allow_saves,
-                true,
-            ))));
-            let rec = StoredConsoleBranch {
-                branch: BranchRef {
-                    branch_id: BranchId::parse("exp/fail-1")?,
-                    parent_branch: None,
-                    scope: BranchScope::Table("orders".into()),
-                    base_generation: 1,
-                    base_timestamp_ms: 10,
-                    created_at_ms: 10,
-                    overlay_key_count: 0,
-                    status: BranchStatus::Active,
-                },
-                owner: "alice".into(),
-            };
-            assert!(svc.persist_branch(&rec, 2, 100).is_err());
-            let guard = svc.fallback.lock().unwrap();
-            assert!(guard.branches.is_empty());
-            assert_eq!(guard.next_gen, 1);
-            assert!(!guard.timestamps.contains_key(&100));
+    fn persist_remove_and_lifecycle_branch_catalog() -> Result<()> {
+        let mk = |id: &str| -> StoredConsoleBranch {
+            serde_json::from_str(&format!(r#"{{"branch":{{"branch_id":"{id}","parent_branch":null,"scope":{{"kind":"table","target":"orders"}},"base_generation":1,"base_timestamp_ms":10,"created_at_ms":10,"overlay_key_count":0,"status":"active"}},"owner":"alice"}}"#)).unwrap()
+        };
+        for n in [0, 1, 2] {
+            let svc = BranchCatalogService::with_store(Some(Arc::new(
+                TestStateStore::fail_after_saves(n),
+            )));
+            assert!(svc.persist_branch(&mk("exp/fail-1"), 2, 100).is_err());
+            let g = svc.fallback.lock().unwrap();
+            assert!(g.branches.is_empty() && g.next_gen == 1 && !g.timestamps.contains_key(&100));
         }
-
-        let svc =
-            BranchCatalogService::with_store(Some(Arc::new(FailAfterSavesStore::new(0, true))));
+        let svc = BranchCatalogService::with_store(Some(Arc::new(TestStateStore::failing())));
         let id = BranchId::parse("exp/seeded")?;
-        svc.fallback.lock().unwrap().branches.insert(
-            id.as_str().to_owned(),
-            StoredConsoleBranch {
-                branch: BranchRef {
-                    branch_id: id.clone(),
-                    parent_branch: None,
-                    scope: BranchScope::Table("orders".into()),
-                    base_generation: 1,
-                    base_timestamp_ms: 10,
-                    created_at_ms: 10,
-                    overlay_key_count: 0,
-                    status: BranchStatus::Active,
-                },
-                owner: "alice".into(),
-            },
-        );
-        assert!(svc.remove_branch(&id).is_err());
+        svc.fallback
+            .lock()
+            .unwrap()
+            .branches
+            .insert(id.as_str().into(), mk("exp/seeded"));
         assert!(
-            svc.fallback
-                .lock()
-                .unwrap()
-                .branches
-                .contains_key(id.as_str())
+            svc.remove_branch(&id).is_err()
+                && svc
+                    .fallback
+                    .lock()
+                    .unwrap()
+                    .branches
+                    .contains_key(id.as_str())
         );
-        Ok(())
-    }
 
-    #[test]
-    fn branch_catalog_lifecycle_and_as_of_resolution() -> Result<()> {
         let svc = BranchCatalogService::new(None);
-        let created = svc.create_branch(
-            &CreateBranchReq {
-                branch_id: BranchId::parse("exp/test-1")?,
-                parent_branch: None,
-                scope: BranchScope::Table("orders".into()),
-                as_of: None,
-            },
+        let c1 = svc.create_branch(
+            &serde_json::from_str(
+                r#"{"branch_id":"exp/t1","scope":{"kind":"table","target":"orders"}}"#,
+            )
+            .unwrap(),
             "alice",
         )?;
-        assert_eq!(created.status, BranchStatus::Active);
-
-        let child = svc.create_branch(
-            &CreateBranchReq {
-                branch_id: BranchId::parse("exp/test-1-sub")?,
-                parent_branch: Some(BranchId::parse("exp/test-1")?),
-                scope: BranchScope::Table("orders".into()),
-                as_of: Some(AsOfPoint::Generation(1)),
-            },
-            "alice",
-        )?;
-        assert_eq!(child.base_generation, 1);
-
-        assert!(matches!(
+        let c2 = svc.create_branch(&serde_json::from_str(r#"{"branch_id":"exp/t1-sub","parent_branch":"exp/t1","scope":{"kind":"table","target":"orders"},"as_of":{"kind":"generation","value":1}}"#).unwrap(), "alice")?;
+        let del = |s: &str| {
             svc.delete_branch(&DeleteBranchReq {
-                branch_id: BranchId::parse("exp/test-1")?,
-            }),
-            Err(Error::Conflict(_))
-        ));
-
-        let listed = svc.list_branches(Some(&BranchScope::Table("orders".into())))?;
-        assert_eq!(listed.len(), 2);
-
-        let resolved = svc.resolve_as_of(AsOfPoint::TimestampMs(u64::MAX))?;
-        assert!(resolved >= 2);
-        assert!(matches!(
-            svc.resolve_as_of(AsOfPoint::Generation(999)),
-            Err(Error::NotFound)
-        ));
-
-        let diffs = svc.diff_branches(&DiffBranchReq {
-            source_branch: BranchId::parse("exp/test-1-sub")?,
-            target_branch: BranchId::main(),
-            prefix_hex: None,
-            limit: Some(64),
-        })?;
-        assert!(diffs.is_empty());
-
-        let report = svc.merge_branch(&MergeBranchReq {
-            source_branch: BranchId::parse("exp/test-1-sub")?,
-            target_branch: BranchId::main(),
-            strategy: MergeStrategy::FailOnConflict,
-        })?;
-        assert_eq!(report.strategy, MergeStrategy::FailOnConflict);
-
-        svc.delete_branch(&DeleteBranchReq {
-            branch_id: BranchId::parse("exp/test-1-sub")?,
-        })?;
-        svc.delete_branch(&DeleteBranchReq {
-            branch_id: BranchId::parse("exp/test-1")?,
-        })?;
+                branch_id: BranchId::parse(s).unwrap(),
+            })
+        };
+        assert!(
+            c1.status == BranchStatus::Active
+                && c2.base_generation == 1
+                && matches!(del("exp/t1"), Err(Error::Conflict(_)))
+                && svc.list_branches(Some(&BranchScope::Table("orders".into())))?.len() == 2
+                && svc.resolve_as_of(AsOfPoint::TimestampMs(u64::MAX))? >= 2
+                && matches!(svc.resolve_as_of(AsOfPoint::Generation(999)), Err(Error::NotFound))
+                && svc.diff_branches(&serde_json::from_str(r#"{"source_branch":"exp/t1-sub","target_branch":"main","limit":64}"#).unwrap())?.is_empty()
+                && svc.merge_branch(&serde_json::from_str(r#"{"source_branch":"exp/t1-sub","target_branch":"main","strategy":"fail_on_conflict"}"#).unwrap())?.strategy == MergeStrategy::FailOnConflict
+        );
+        del("exp/t1-sub")?;
+        del("exp/t1")?;
         assert!(svc.list_branches(None)?.is_empty());
         Ok(())
     }

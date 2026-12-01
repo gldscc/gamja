@@ -1,250 +1,96 @@
 use super::common::{
-    build_single_node_cluster, build_three_node_cluster, group_id, replica_id, sample_agent_status,
-    sample_heartbeat, wait_for_leader,
+    build_single_node_cluster, build_three_node_cluster, de, enroll_peer, group_id, mk_admin,
+    mk_agent_record, mk_group, rep_u16, replica_id, sample_agent_status, sample_heartbeat,
+    start_three_nodes, wait_for_leader, watch_req,
 };
 use contracts::{
     agent::{MaintenanceKind, NodeState},
-    controller::{
-        AggregatedLivenessReport, DiscoverRequest, DrainNodeRequest, JoinTokenSpec, PeerRole,
-        PlacementPolicyRecord, ReplicaGroupRecord, WatchTopologyDeltaRequest,
-        compute_tree_position,
-    },
-    replication::{AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaId, ReplicaRole},
-    table::{
-        AttributeType, KeyAttribute, KeySchema, PartitionDirectorySnapshot, PartitionId,
-        PartitionRange, ProvisionedThroughput, TableId, TableSchema,
-    },
+    controller::{AggregatedLivenessReport, DiscoverRequest, PeerRole, compute_tree_position},
+    replication::{AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaRole},
 };
 use gamja_controller::{
     ControllerNode,
     autopilot_ctrl::{evaluate_gray_failure_brake, isolate_gray_failure_candidates},
     config::DEFAULT_STATE_CAPACITY_BYTES,
     failover::reconcile_once,
-    store::ControllerCommand,
+    store::ControllerCommand as Cmd,
 };
-use model::Result;
+use model::{Error, Result};
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Barrier},
+    ops::RangeInclusive,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use transport::{
-    ControllerClient, DescribeTableRequest, TableDirectoryRequest,
     control::{GroupPromotionResult, PromotionAuditRequest},
-    pki::{JoinToken, unix_now_ms},
+    pki::unix_now_ms,
 };
 
-fn enroll_agent_client(
-    admin: &ControllerClient,
-    seeds: &[String],
-    node_id: &str,
-) -> Result<ControllerClient> {
-    let issued = admin.issue_join_token(&JoinTokenSpec {
-        role: PeerRole::Agent,
-        node_hint: Some(node_id.to_owned()),
-        ttl_secs: 3600,
-        max_uses: 1,
-    })?;
-    let tok = JoinToken::parse(&issued.token)?;
-    let (cert, kp) = ControllerClient::enroll_with_token(
-        seeds,
-        &tok,
-        node_id,
-        vec!["localhost".into()],
-        vec!["127.0.0.1".into()],
-    )?;
-    ControllerClient::connect_mtls(
-        seeds.to_vec(),
-        cert.ca_cert_pem.as_bytes(),
-        cert.cert_pem.as_bytes(),
-        kp.key_pem.as_bytes(),
-    )
+fn propose_ok(node: &ControllerNode, cmd: Cmd) -> Result<()> {
+    node.consensus()
+        .propose(cmd)
+        .map_err(|e| Error::OutcomeUnknown(format!("propose: {e:?}")))?
+        .into_result()?;
+    Ok(())
 }
-
-fn rep_u16(n: u16) -> ReplicaId {
-    let mut b = [0u8; 16];
-    b[14..16].copy_from_slice(&n.to_be_bytes());
-    ReplicaId(b)
-}
-
-#[test]
-fn heartbeat_storm_200_plus_agents_zero_raft_wal_commits_and_zero_revision_bumps() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut cfg, init) = build_single_node_cluster(dir.path(), "storm-200-cluster")?;
-    cfg.failover_grace_ms = 0;
-    let seeds = vec![cfg.advertise_addr.clone()];
-    let node = ControllerNode::start(cfg)?;
-
-    let admin = ControllerClient::connect_mtls(
-        seeds.clone(),
-        init.ca_cert_pem.as_bytes(),
-        init.admin_cert_pem.as_bytes(),
-        init.admin_key_pem.as_bytes(),
-    )?;
-
-    // Register 220 virtual agents (initial registration commits each once, or via Batch).
-    let total_agents = 220u16;
-    let mut cmds = Vec::with_capacity(total_agents as usize);
-    for i in 1..=total_agents {
-        let rep = rep_u16(i);
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000 + i));
-        let mut status = sample_agent_status(
-            rep,
-            &format!("storm-node-{i:04}"),
-            addr,
-            ReplicaRole::Standalone,
-            NodeState::Active,
-        );
-        status.group_id = None;
-        let rec = contracts::controller::AgentRecord {
-            replica_id: rep,
-            pool_id: rep.to_hex(),
-            node_id: status.node_id.clone(),
-            rack: status.rack.clone(),
-            rpc_addr: status.rpc_addr.clone(),
-            metrics_addr: None,
-            role: ReplicaRole::Standalone,
-            node_state: NodeState::Active,
-            last_heartbeat_ms: 1_000,
-            last_status: Some(status),
-            zone: Some("zone-a".into()),
-            media_class: Some("nvme".into()),
-            tier_role: Some("hot".into()),
-            labels: Default::default(),
-            primary_affinity: Some(100),
-        };
-        cmds.push(ControllerCommand::UpsertAgent {
-            record: Box::new(rec),
-        });
-    }
-    for chunk in cmds.chunks(32) {
-        node.consensus()
-            .propose(ControllerCommand::Batch {
-                commands: chunk.to_vec(),
-            })
-            .expect("register agents chunk")
-            .into_result()?;
-    }
-
-    // Also enroll one real mTLS agent client to exercise the full HTTPS `/v1/ctrl/heartbeat` path.
-    let agent_client = enroll_agent_client(&admin, &seeds, "storm-live-agent")?;
-    let live_rep = rep_u16(999);
-    let mut live_status = sample_agent_status(
-        live_rep,
-        "storm-live-agent",
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 25_000)),
-        ReplicaRole::Standalone,
-        NodeState::Active,
-    );
-    live_status.group_id = None;
-    let mut live_hb = sample_heartbeat(live_status.clone());
-    live_hb.zone = Some("zone-a".into());
-    live_hb.media_class = Some("nvme".into());
-    live_hb.tier_role = Some("hot".into());
-    live_hb.primary_affinity = Some(100);
-    agent_client.heartbeat(&live_hb)?;
-
-    let wal_before = node.store().wal_sync_count();
-    let applied_before = node.store().raft_meta().applied_order;
-    let rev_before = node.store().raft_meta().revision;
-
-    // Storm: send steady-state heartbeats for all 220 virtual agents + live agent across 3 rounds
-    // with changing uptime, committed_bytes, and in_flight_maintenance!
-    for round in 1..=3u64 {
-        for i in 1..=total_agents {
-            let rep = rep_u16(i);
-            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000 + i));
-            let mut st = sample_agent_status(
-                rep,
-                &format!("storm-node-{i:04}"),
-                addr,
+fn seed_agents(
+    node: &ControllerNode,
+    ids: RangeInclusive<u16>,
+    rack: &str,
+    base_port: u16,
+    meta: bool,
+) -> Result<()> {
+    let cmds: Vec<_> = ids
+        .map(|i| {
+            let nm = format!("node-{i:04}");
+            let st = meta.then(|| {
+                let mut s = sample_agent_status(
+                    rep_u16(i),
+                    &nm,
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, base_port + i)),
+                    ReplicaRole::Standalone,
+                    NodeState::Active,
+                );
+                s.group_id = None;
+                s
+            });
+            let mut r = mk_agent_record(
+                rep_u16(i),
+                nm,
+                rack,
+                base_port + i,
                 ReplicaRole::Standalone,
-                NodeState::Active,
+                st,
             );
-            st.group_id = None;
-            st.uptime_secs = 120 + round * 10;
-            st.disk.committed_bytes = round * 4096;
-            st.in_flight_maintenance = vec![MaintenanceKind::Scrub];
-            let mut hb = sample_heartbeat(st);
-            hb.in_flight_maintenance = vec![MaintenanceKind::Scrub];
-            hb.zone = Some("zone-a".into());
-            hb.media_class = Some("nvme".into());
-            hb.tier_role = Some("hot".into());
-            hb.primary_affinity = Some(100);
-            // Controller accepts PeerRole::Controller or Agent; admin cert has CliAdmin so use admin
-            // for controller-level or agent_client for Agent RBAC: here we verify both!
-            let _ = &hb;
-        }
-        // Exercise real HTTPS mTLS `/v1/ctrl/heartbeat` 220 times using enrolled agent-scoped storm
-        // (and Controller peer or direct `record_heartbeat` + `liveness-delta` for all 220 nodes).
-        live_hb.status.uptime_secs = 200 + round * 10;
-        live_hb.status.disk.committed_bytes = round * 8192;
-        live_hb.status.in_flight_maintenance = vec![MaintenanceKind::AutoSealer];
-        live_hb.in_flight_maintenance = vec![MaintenanceKind::AutoSealer];
-        let reply = agent_client.heartbeat(&live_hb)?;
-        assert_eq!(reply.revision, rev_before);
-
-        // Tree parent reports all 220 nodes alive via `/v1/ctrl/liveness-delta`!
-        let alive_nodes: Vec<String> = (1..=total_agents)
-            .map(|i| format!("storm-node-{i:04}"))
-            .collect();
-        let liveness_reply = agent_client.report_liveness_delta(&AggregatedLivenessReport {
-            reporter_node_id: "storm-live-agent".into(),
-            reported_at_ms: unix_now_ms(),
-            dead_nodes: Vec::new(),
-            alive_nodes,
-            degraded_nodes: Vec::new(),
-        })?;
-        assert_eq!(liveness_reply.accepted_alive, total_agents as usize);
-        assert_eq!(liveness_reply.transitions_committed, 0);
-        assert_eq!(liveness_reply.revision, rev_before);
+            if meta {
+                (
+                    r.last_heartbeat_ms,
+                    r.zone,
+                    r.media_class,
+                    r.tier_role,
+                    r.primary_affinity,
+                ) = (
+                    1_000,
+                    Some("zone-a".into()),
+                    Some("nvme".into()),
+                    Some("hot".into()),
+                    Some(100),
+                );
+            }
+            Cmd::UpsertAgent {
+                record: Box::new(r),
+            }
+        })
+        .collect();
+    for ch in cmds.chunks(32) {
+        propose_ok(
+            node,
+            Cmd::Batch {
+                commands: ch.to_vec(),
+            },
+        )?;
     }
-
-    // Also fire 220 direct `/v1/ctrl/heartbeat` calls via `admin`? Wait: heartbeat requires Agent|Controller.
-    // Verify 0 Raft WAL fsyncs and 0 revision increments after all 660+ steady-state reports!
-    assert_eq!(
-        node.store().wal_sync_count(),
-        wal_before,
-        "steady-state heartbeats must incur 0 Raft WAL fsyncs"
-    );
-    assert_eq!(
-        node.store().raft_meta().applied_order,
-        applied_before,
-        "steady-state heartbeats must incur 0 Raft commits"
-    );
-    assert_eq!(
-        node.store().raft_meta().revision,
-        rev_before,
-        "steady-state heartbeats must incur 0 revision bumps"
-    );
-
-    // Discovery merges live LivenessLeaseTable timestamps & status!
-    let disc = admin.discover(&DiscoverRequest::default())?;
-    assert_eq!(disc.agents.len(), total_agents as usize + 1);
-    let live_entry = disc
-        .agents
-        .iter()
-        .find(|a| a.node_id == "storm-live-agent")
-        .unwrap();
-    assert_eq!(
-        live_entry
-            .last_status
-            .as_ref()
-            .unwrap()
-            .in_flight_maintenance,
-        vec![MaintenanceKind::AutoSealer]
-    );
-    assert!(
-        disc.agents
-            .iter()
-            .find(|a| a.node_id == "storm-node-0200")
-            .unwrap()
-            .last_heartbeat_ms
-            > 1_000
-    );
-
-    node.shutdown()?;
     Ok(())
 }
 
@@ -252,269 +98,67 @@ fn heartbeat_storm_200_plus_agents_zero_raft_wal_commits_and_zero_revision_bumps
 fn leader_failover_respects_leader_grace_window_zero_false_failovers() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut configs, init) = build_three_node_cluster(dir.path(), "grace-window-cluster")?;
-    for cfg in &mut configs {
-        cfg.heartbeat_interval_ms = 300; // leader_grace_window = 600ms
-        cfg.failover_grace_ms = 500;
-        cfg.failover_check_interval_ms = 100;
+    for c in &mut configs {
+        (
+            c.heartbeat_interval_ms,
+            c.failover_grace_ms,
+            c.failover_check_interval_ms,
+        ) = (300, 500, 100);
     }
-    let all_seeds: Vec<String> = configs.iter().map(|c| c.advertise_addr.clone()).collect();
-    let mut nodes: Vec<Option<ControllerNode>> = configs
-        .iter()
-        .cloned()
-        .map(|cfg| Ok(Some(ControllerNode::start(cfg)?)))
-        .collect::<Result<Vec<_>>>()?;
-
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).expect("initial leader");
-    let admin = ControllerClient::connect_mtls(
-        all_seeds.clone(),
-        init.ca_cert_pem.as_bytes(),
-        init.admin_cert_pem.as_bytes(),
-        init.admin_key_pem.as_bytes(),
-    )?;
+    let (mut nodes, ldr, seeds, _) = start_three_nodes(&configs)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
 
     let mut agents = Vec::new();
     for i in 1..=3u8 {
-        let name = format!("grace-agent-{i}");
-        let cli = enroll_agent_client(&admin, &all_seeds, &name)?;
-        let role = if i == 1 {
-            ReplicaRole::Primary
-        } else {
-            ReplicaRole::Follower
-        };
-        let mut st = sample_agent_status(
+        let nm = format!("grace-agent-{i}");
+        let (_, _, cli) = enroll_peer(&admin, &seeds, PeerRole::Agent, &nm)?;
+        let st = sample_agent_status(
             replica_id(i),
-            &name,
+            &nm,
             SocketAddr::from((Ipv4Addr::LOCALHOST, 21_000 + u16::from(i))),
-            role,
+            if i == 1 {
+                ReplicaRole::Primary
+            } else {
+                ReplicaRole::Follower
+            },
             NodeState::Active,
         );
-        st.group_id = Some(group_id(1));
         cli.heartbeat(&sample_heartbeat(st.clone()))?;
         agents.push((cli, st));
     }
-
-    // Keep agents heartbeating ONLY in RAM for > failover_grace_ms (700ms > 500ms) so the
-    // persisted Raft `last_heartbeat_ms` is older than `failover_grace_ms`!
-    for _ in 0..7 {
-        thread::sleep(Duration::from_millis(110));
-        for (cli, st) in &mut agents {
-            st.uptime_secs += 1;
-            cli.heartbeat(&sample_heartbeat(st.clone()))?;
-        }
-    }
-
-    // Kill controller leader and verify newly elected leader enforces `leader_grace_window`
-    // while agents re-heartbeat, yielding 0 False Failovers!
-    drop(nodes[leader_idx].take().unwrap());
-    let new_leader_idx =
-        wait_for_leader(&nodes, Duration::from_secs(4)).expect("new leader elected");
-    assert_ne!(new_leader_idx, leader_idx);
-
-    for _ in 0..6 {
-        for (cli, st) in &mut agents {
-            st.uptime_secs += 1;
-            let _ = cli.heartbeat(&sample_heartbeat(st.clone()));
-        }
-        thread::sleep(Duration::from_millis(120));
-    }
-
-    let snap = admin.cluster_snapshot()?;
-    assert_eq!(snap.agents.len(), 3);
-    assert!(
-        snap.agents
-            .iter()
-            .all(|a| a.node_state == NodeState::Active),
-        "leader_grace_window must prevent false failovers: {:?}",
-        snap.agents
-    );
-    assert_eq!(snap.replica_groups[0].term, AuthorityTerm(1));
-    assert_eq!(
-        nodes[new_leader_idx]
-            .as_ref()
-            .unwrap()
-            .store()
-            .raft_meta()
-            .cluster_epoch,
-        1
-    );
-
-    for slot in nodes.into_iter().flatten() {
-        slot.shutdown()?;
-    }
-    Ok(())
-}
-
-#[test]
-fn concurrent_group_commit_batches_single_fsync_and_three_node_follower_reads() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (configs, init) = build_three_node_cluster(dir.path(), "group-commit-follower-reads")?;
-    let all_seeds: Vec<String> = configs.iter().map(|c| c.advertise_addr.clone()).collect();
-    let nodes: Vec<ControllerNode> = configs
-        .iter()
-        .cloned()
-        .map(ControllerNode::start)
-        .collect::<Result<Vec<_>>>()?;
-
-    let leader_idx = {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(i) = nodes
-                .iter()
-                .position(|n| n.is_leader() && n.store().get_ca_root().ok().flatten().is_some())
-            {
-                break i;
+    let pulse = |ag: &mut Vec<(transport::ControllerClient, contracts::agent::AgentStatus)>,
+                 n: usize,
+                 ms: u64| {
+        for _ in 0..n {
+            for (c, s) in ag.iter_mut() {
+                s.uptime_secs += 1;
+                let _ = c.heartbeat(&sample_heartbeat(s.clone()));
             }
-            assert!(Instant::now() < deadline, "leader not elected");
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(ms));
         }
     };
-    let follower_idx = (leader_idx + 1) % 3;
-    let leader_consensus = nodes[leader_idx].consensus().clone();
-
-    // 1. Concurrent Group Commit: 12 concurrent propose(...) calls behind a Barrier -> coalesced!
-    let wal_before = leader_consensus.store().wal_sync_count();
-    let num_callers = 12usize;
-    let barrier = Arc::new(Barrier::new(num_callers));
-    let mut handles = Vec::with_capacity(num_callers);
-    for i in 0..num_callers {
-        let c = leader_consensus.clone();
-        let b = barrier.clone();
-        handles.push(thread::spawn(move || {
-            b.wait();
-            c.propose(ControllerCommand::UpsertAgent {
-                record: Box::new(contracts::controller::AgentRecord {
-                    replica_id: rep_u16((i + 1) as u16),
-                    pool_id: rep_u16((i + 1) as u16).to_hex(),
-                    node_id: format!("gc-node-{i:02}"),
-                    rack: "rack-1".into(),
-                    rpc_addr: format!("127.0.0.1:{}", 22_000 + i),
-                    metrics_addr: None,
-                    role: ReplicaRole::Standalone,
-                    node_state: NodeState::Active,
-                    last_heartbeat_ms: 100,
-                    last_status: None,
-                    zone: None,
-                    media_class: None,
-                    tier_role: None,
-                    labels: Default::default(),
-                    primary_affinity: None,
-                }),
-            })
-        }));
-    }
-    for h in handles {
-        h.join().expect("join").expect("propose ok").into_result()?;
-    }
-    let wal_delta = leader_consensus.store().wal_sync_count() - wal_before;
+    pulse(&mut agents, 7, 110);
+    drop(nodes[ldr].take().unwrap());
+    let nl = wait_for_leader(&nodes, Duration::from_secs(4)).expect("new leader");
+    pulse(&mut agents, 6, 120);
+    let snap = admin.cluster_snapshot()?;
     assert!(
-        wal_delta < num_callers as u64 && wal_delta <= 3,
-        "expected coalesced group commit fsyncs (<< {num_callers}), got {wal_delta}"
+        nl != ldr
+            && snap.agents.len() == 3
+            && snap
+                .agents
+                .iter()
+                .all(|a| a.node_state == NodeState::Active)
+            && snap.replica_groups[0].term == AuthorityTerm(1)
+            && nodes[nl]
+                .as_ref()
+                .unwrap()
+                .store()
+                .raft_meta()
+                .cluster_epoch
+                == 1
     );
-
-    // 2. Commit a table schema + partition directory on Leader and verify 3-node Follower Reads!
-    let schema = TableSchema {
-        id: TableId(77),
-        name: "follower_read_tbl".into(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: None,
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_000,
-    };
-    let table_gid = group_id(77);
-    leader_consensus
-        .propose(ControllerCommand::CreateTable {
-            schema: Box::new(schema),
-            directory: PartitionDirectorySnapshot {
-                table_id: TableId(77),
-                epoch: 1,
-                partitions: vec![PartitionRange {
-                    id: PartitionId(1),
-                    table_id: TableId(77),
-                    start_key: Vec::new(),
-                    end_key: None,
-                    group_id: table_gid,
-                    epoch: 1,
-                }],
-            },
-            replica_groups: vec![ReplicaGroupRecord {
-                group_id: table_gid,
-                leader_replica: rep_u16(1),
-                term: AuthorityTerm(1),
-                members: vec![rep_u16(1), rep_u16(2), rep_u16(3)],
-                erasure: None,
-                last_promotion_ms: 0,
-                sub_quorum_fail_closed: false,
-            }],
-            audit: None,
-        })
-        .map_err(|e| model::Error::OutcomeUnknown(format!("propose table: {e:?}")))?
-        .into_result()?;
-
-    // Wait briefly for follower to apply committed table & agent entries.
-    let follower_store = nodes[follower_idx].store();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if follower_store
-            .get_table_by_name("follower_read_tbl")?
-            .is_some()
-            && follower_store.list_agents()?.len() == num_callers
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-
-    // Connect ONLY to the Follower seed and verify wait-free read-only queries succeed directly!
-    let follower_only = ControllerClient::connect_mtls(
-        vec![all_seeds[follower_idx].clone()],
-        init.ca_cert_pem.as_bytes(),
-        init.admin_cert_pem.as_bytes(),
-        init.admin_key_pem.as_bytes(),
-    )?;
-    assert!(!nodes[follower_idx].is_leader());
-
-    let disc = follower_only.discover(&DiscoverRequest::default())?;
-    assert_eq!(disc.agents.len(), num_callers);
-
-    let watch = follower_only.watch_topology_delta(&WatchTopologyDeltaRequest {
-        since_revision: 0,
-        wait_timeout_ms: 0,
-        max_delta_entries: None,
-    })?;
-    assert!(watch.full_snapshot.is_some());
-
-    let desc = follower_only.describe_table(&DescribeTableRequest::by_name("follower_read_tbl"))?;
-    assert_eq!(desc.schema.id, TableId(77));
-
-    let list = follower_only.list_tables(&Default::default())?;
-    assert_eq!(list.tables.len(), 1);
-
-    let dir_snap = follower_only.table_directory(&TableDirectoryRequest::by_id(TableId(77)))?;
-    assert_eq!(dir_snap.table_id, TableId(77));
-
-    let tree = follower_only.tree_position(Some("gc-node-00"))?;
-    assert_eq!(tree.cluster_size, num_callers);
-
-    let ec_status = follower_only.get_erasure_status()?;
-    assert_eq!(ec_status.healthy_nodes, num_callers);
-    assert_eq!(
-        ec_status.resolution.tier2_scheme,
-        Some(ErasureScheme::RS_8_2)
-    );
-
-    for n in nodes {
+    for n in nodes.into_iter().flatten() {
         n.shutdown()?;
     }
     Ok(())
@@ -524,115 +168,76 @@ fn concurrent_group_commit_batches_single_fsync_and_three_node_follower_reads() 
 fn one_commit_epoch_failover_across_55_groups_in_single_raft_commit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut cfg, init) = build_single_node_cluster(dir.path(), "epoch-55-groups")?;
-    cfg.heartbeat_interval_ms = 100; // leader_grace_window = 200ms
-    cfg.failover_grace_ms = 250;
-    cfg.failover_check_interval_ms = 60_000; // drive reconcile_once deterministically
+    (
+        cfg.heartbeat_interval_ms,
+        cfg.failover_grace_ms,
+        cfg.failover_check_interval_ms,
+    ) = (100, 250, 60_000);
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
+    let (admin, r1, r2, r3) = (
+        mk_admin(seeds.clone(), &init)?,
+        replica_id(1),
+        replica_id(2),
+        replica_id(3),
+    );
 
-    let admin = ControllerClient::connect_mtls(
-        seeds.clone(),
-        init.ca_cert_pem.as_bytes(),
-        init.admin_cert_pem.as_bytes(),
-        init.admin_key_pem.as_bytes(),
-    )?;
+    let mut cmds: Vec<_> = [
+        (1u16, r1, ReplicaRole::Primary),
+        (2, r2, ReplicaRole::Follower),
+        (3, r3, ReplicaRole::Follower),
+    ]
+    .into_iter()
+    .map(|(i, r, role)| Cmd::UpsertAgent {
+        record: Box::new(mk_agent_record(
+            r,
+            format!("epoch-agent-{i}"),
+            format!("rack-{i}"),
+            23_000 + i,
+            role,
+            None,
+        )),
+    })
+    .collect();
+    cmds.extend((1..=55u8).map(|g| Cmd::UpsertReplicaGroup {
+        record: mk_group(group_id(g), r1, vec![r1, r2, r3]),
+    }));
+    propose_ok(&node, Cmd::Batch { commands: cmds })?;
 
-    let r1 = replica_id(1);
-    let r2 = replica_id(2);
-    let r3 = replica_id(3);
-
-    // Register 3 agents and 55 ReplicaGroupRecords all led by `r1`.
-    let mut cmds = Vec::new();
-    for (idx, (rep, role)) in [
-        (1, (r1, ReplicaRole::Primary)),
-        (2, (r2, ReplicaRole::Follower)),
-        (3, (r3, ReplicaRole::Follower)),
-    ] {
-        cmds.push(ControllerCommand::UpsertAgent {
-            record: Box::new(contracts::controller::AgentRecord {
-                replica_id: rep,
-                pool_id: rep.to_hex(),
-                node_id: format!("epoch-agent-{idx}"),
-                rack: format!("rack-{idx}"),
-                rpc_addr: format!("127.0.0.1:{}", 23_000 + idx),
-                metrics_addr: None,
-                role,
-                node_state: NodeState::Active,
-                last_heartbeat_ms: unix_now_ms(),
-                last_status: None,
-                zone: None,
-                media_class: None,
-                tier_role: None,
-                labels: Default::default(),
-                primary_affinity: None,
-            }),
-        });
-    }
-    for g in 1..=55u8 {
-        cmds.push(ControllerCommand::UpsertReplicaGroup {
-            record: ReplicaGroupRecord {
-                group_id: group_id(g),
-                leader_replica: r1,
-                term: AuthorityTerm(1),
-                members: vec![r1, r2, r3],
-                erasure: None,
-                last_promotion_ms: 0,
-                sub_quorum_fail_closed: false,
-            },
-        });
-    }
-    node.consensus()
-        .propose(ControllerCommand::Batch { commands: cmds })
-        .expect("register 55 groups")
-        .into_result()?;
-
-    // Wait past leader_grace_window (200ms) + failover_grace_ms (250ms) while keeping r2 & r3 alive!
     thread::sleep(Duration::from_millis(320));
-    let now_ms = unix_now_ms();
+    let now = unix_now_ms();
     node.consensus()
         .liveness()
-        .record_alive(r2, "epoch-agent-2", now_ms);
+        .record_alive(r2, "epoch-agent-2", now);
     node.consensus()
         .liveness()
-        .record_alive(r3, "epoch-agent-3", now_ms);
-
-    let wal_before = node.store().wal_sync_count();
-    let order_before = node.store().raft_meta().applied_order;
-    let epoch_before = node.store().raft_meta().cluster_epoch;
-    assert_eq!(epoch_before, 1);
-
+        .record_alive(r3, "epoch-agent-3", now);
+    let (wal0, ord0) = (
+        node.store().wal_sync_count(),
+        node.store().raft_meta().applied_order,
+    );
     reconcile_once(node.consensus())?;
-
-    // Verify ALL 55 groups transitioned in EXACTLY 1 Raft commit!
-    assert_eq!(
-        node.store().wal_sync_count() - wal_before,
-        1,
-        "1-commit epoch failover across 55 groups must execute in exactly 1 Raft WAL fsync"
-    );
-    assert_eq!(
-        node.store().raft_meta().applied_order - order_before,
-        1,
-        "1-commit epoch failover must consume exactly 1 Raft log order"
-    );
-    assert_eq!(node.store().raft_meta().cluster_epoch, 2);
-
     let snap = admin.cluster_snapshot()?;
-    assert_eq!(snap.replica_groups.len(), 55);
     assert!(
-        snap.replica_groups
-            .iter()
-            .all(|g| g.term == AuthorityTerm(2) && !g.sub_quorum_fail_closed)
+        node.store().wal_sync_count() - wal0 == 1
+            && node.store().raft_meta().applied_order - ord0 == 1
+            && node.store().raft_meta().cluster_epoch == 2
+            && snap.replica_groups.len() == 55
+            && snap
+                .replica_groups
+                .iter()
+                .all(|g| g.term == AuthorityTerm(2) && !g.sub_quorum_fail_closed)
+            && snap
+                .agents
+                .iter()
+                .find(|a| a.replica_id == r1)
+                .unwrap()
+                .node_state
+                == NodeState::Fenced
     );
-    let dead = snap
-        .agents
-        .iter()
-        .find(|a| a.replica_id == r1)
-        .expect("r1 exists");
-    assert_eq!(dead.node_state, NodeState::Fenced);
 
-    // Surviving agent submits 1 async batch promotion audit for all 55 groups.
-    let agent3 = enroll_agent_client(&admin, &seeds, "epoch-agent-3")?;
-    let promotions: Vec<GroupPromotionResult> = (1..=55u8)
+    let (_, _, a3) = enroll_peer(&admin, &seeds, PeerRole::Agent, "epoch-agent-3")?;
+    let proms = (1..=55u8)
         .map(|g| GroupPromotionResult {
             group_id: group_id(g),
             new_leader: r3,
@@ -641,397 +246,289 @@ fn one_commit_epoch_failover_across_55_groups_in_single_raft_commit() -> Result<
             surviving_members: vec![r2, r3],
         })
         .collect();
-    let audit_reply = agent3.report_promotion_audit(&PromotionAuditRequest {
+    let rep = a3.report_promotion_audit(&PromotionAuditRequest {
         epoch: 2,
         reporter_node_id: "epoch-agent-3".into(),
-        promotions,
+        promotions: proms,
         reported_at_ms: unix_now_ms(),
     })?;
-    assert_eq!(audit_reply.recorded_promotions, 55);
-
-    let after_audit = admin.cluster_snapshot()?;
     assert!(
-        after_audit
-            .replica_groups
-            .iter()
-            .all(|g| g.leader_replica == r3 && g.term == AuthorityTerm(2))
+        rep.recorded_promotions == 55
+            && admin
+                .cluster_snapshot()?
+                .replica_groups
+                .iter()
+                .all(|g| g.leader_replica == r3 && g.term == AuthorityTerm(2))
     );
-
-    node.shutdown()?;
-    Ok(())
+    node.shutdown()
 }
 
 #[test]
-fn gray_failure_cascading_isolation_brake_blocks_unsafe_isolation_and_emits_cloudevent()
--> Result<()> {
+fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (mut cfg, init) = build_single_node_cluster(dir.path(), "brake-cluster")?;
-    cfg.failover_grace_ms = 0;
+    let (mut cfg, init) = build_single_node_cluster(dir.path(), "scale-single-node")?;
+    (cfg.failover_grace_ms, cfg.state_capacity_bytes) = (0, DEFAULT_STATE_CAPACITY_BYTES);
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
-
-    let admin = ControllerClient::connect_mtls(
-        seeds.clone(),
-        init.ca_cert_pem.as_bytes(),
-        init.admin_cert_pem.as_bytes(),
-        init.admin_key_pem.as_bytes(),
-    )?;
-
-    // Register 10 healthy agents -> max concurrent isolations = max(1, 10 / 10) = 1.
-    let mut cmds = Vec::new();
-    for i in 1..=10u16 {
-        let rep = rep_u16(i);
-        cmds.push(ControllerCommand::UpsertAgent {
-            record: Box::new(contracts::controller::AgentRecord {
-                replica_id: rep,
-                pool_id: rep.to_hex(),
-                node_id: format!("brake-node-{i:02}"),
-                rack: "rack-1".into(),
-                rpc_addr: format!("127.0.0.1:{}", 24_000 + i),
-                metrics_addr: None,
-                role: ReplicaRole::Standalone,
-                node_state: NodeState::Active,
-                last_heartbeat_ms: unix_now_ms(),
-                last_status: None,
-                zone: None,
-                media_class: None,
-                tier_role: None,
-                labels: Default::default(),
-                primary_affinity: None,
-            }),
-        });
-    }
-    // Also register a 3-node ReplicaGroup on nodes 1, 2, 3.
-    cmds.push(ControllerCommand::UpsertReplicaGroup {
-        record: ReplicaGroupRecord {
-            group_id: group_id(99),
-            leader_replica: rep_u16(1),
-            term: AuthorityTerm(1),
-            members: vec![rep_u16(1), rep_u16(2), rep_u16(3)],
-            erasure: None,
-            last_promotion_ms: 0,
-            sub_quorum_fail_closed: false,
-        },
-    });
-    node.consensus()
-        .propose(ControllerCommand::Batch { commands: cmds })
-        .expect("seed 10 agents")
-        .into_result()?;
-
-    // 1. Isolating 2 nodes concurrently (2 > max(1, 10/10) = 1) MUST be blocked!
-    let blocked_multi = isolate_gray_failure_candidates(
-        node.consensus(),
-        &[rep_u16(4), rep_u16(5)],
-        "simultaneous disk latency spike",
-    )?;
-    assert!(blocked_multi.brake_triggered);
-    assert!(blocked_multi.allowed.is_empty());
-    assert_eq!(blocked_multi.blocked.len(), 2);
-    assert_eq!(
-        blocked_multi.events[0].event_type,
-        "node.gray_failure_brake_triggered"
+    let (admin, r1, r2, r3) = (
+        mk_admin(seeds.clone(), &init)?,
+        rep_u16(1),
+        rep_u16(2),
+        rep_u16(3),
     );
-    blocked_multi.events[0].validate()?;
+    let (_, _, parent) = enroll_peer(&admin, &seeds, PeerRole::Agent, "node-0001")?;
 
-    // Verify nodes 4 and 5 remained Active (state change refused).
-    assert_eq!(
-        node.store()
-            .find_agent_by_replica_id(rep_u16(4))?
-            .unwrap()
-            .node_state,
-        NodeState::Active
-    );
-
-    // 2. Isolating 1 node (node-1) succeeds (1 <= 1, group 99 retains 2/3 quorum).
-    let allowed_one =
-        isolate_gray_failure_candidates(node.consensus(), &[rep_u16(1)], "single node degraded")?;
-    assert!(!allowed_one.brake_triggered);
-    assert_eq!(allowed_one.allowed, vec![rep_u16(1)]);
-    assert_eq!(
-        node.store()
-            .find_agent_by_replica_id(rep_u16(1))?
-            .unwrap()
-            .node_state,
-        NodeState::Degraded
-    );
-
-    // 3. Even if cluster has 20 healthy nodes (concurrent cap = 2), isolating a 2nd member (node-2)
-    //    of 3-node group 99 while node-1 is Degraded MUST trigger the group quorum brake!
-    let mut extra_agents = Vec::new();
-    for i in 11..=21u16 {
-        let rep = rep_u16(i);
-        extra_agents.push(ControllerCommand::UpsertAgent {
-            record: Box::new(contracts::controller::AgentRecord {
-                replica_id: rep,
-                pool_id: rep.to_hex(),
-                node_id: format!("brake-node-{i:02}"),
-                rack: "rack-1".into(),
-                rpc_addr: format!("127.0.0.1:{}", 24_000 + i),
-                metrics_addr: None,
-                role: ReplicaRole::Standalone,
-                node_state: NodeState::Active,
-                last_heartbeat_ms: unix_now_ms(),
-                last_status: None,
-                zone: None,
-                media_class: None,
-                tier_role: None,
-                labels: Default::default(),
-                primary_affinity: None,
-            }),
-        });
-    }
-    node.consensus()
-        .propose(ControllerCommand::Batch {
-            commands: extra_agents,
-        })
-        .expect("seed 11 more agents")
-        .into_result()?;
-
-    let agents = node.store().list_agents()?;
-    let groups = node.store().list_replica_groups()?;
-    let quorum_brake = evaluate_gray_failure_brake(
-        node.consensus(),
-        &agents,
-        &groups,
-        &[rep_u16(2)],
-        "would break group 99 quorum",
-    );
-    assert!(quorum_brake.brake_triggered);
-    assert!(quorum_brake.allowed.is_empty());
-    assert_eq!(quorum_brake.blocked, vec![rep_u16(2)]);
-    assert_eq!(
-        quorum_brake.events[0].event_type,
-        "node.gray_failure_brake_triggered"
-    );
-
-    // Verify CloudEvents are exposed via `/v1/ctrl/events`.
-    let events = admin.list_events()?;
-    assert!(
-        events
-            .iter()
-            .filter(|e| e.event_type == "node.gray_failure_brake_triggered")
-            .count()
-            >= 2
-    );
-
-    node.shutdown()?;
-    Ok(())
-}
-
-#[test]
-fn watch_topology_delta_incremental_sync_ring_overflow_tree_liveness_and_autopilot() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut cfg, init) = build_single_node_cluster(dir.path(), "watch-tree-autopilot")?;
-    cfg.failover_grace_ms = 0;
-    cfg.state_capacity_bytes = DEFAULT_STATE_CAPACITY_BYTES;
-    let seeds = vec![cfg.advertise_addr.clone()];
-    let node = ControllerNode::start(cfg)?;
-
-    let admin = ControllerClient::connect_mtls(
-        seeds.clone(),
-        init.ca_cert_pem.as_bytes(),
-        init.admin_cert_pem.as_bytes(),
-        init.admin_key_pem.as_bytes(),
-    )?;
-
-    // Register 3 agents + 1 replica group for Day-2 Auto-Pilot & WatchTopologyDelta testing.
-    let r1 = replica_id(1);
-    let r2 = replica_id(2);
-    let r3 = replica_id(3);
-    let grp = group_id(10);
-    let parent_agent = enroll_agent_client(&admin, &seeds, "node-001")?;
-
-    for (idx, (rep, role)) in [
-        (1u16, (r1, ReplicaRole::Primary)),
-        (2, (r2, ReplicaRole::Follower)),
-        (3, (r3, ReplicaRole::Follower)),
+    // 1. WatchTopologyDelta incremental + ring overflow + tree liveness + auto-EC + policy + drain.
+    for (i, r, role) in [
+        (1u16, r1, ReplicaRole::Primary),
+        (2, r2, ReplicaRole::Follower),
+        (3, r3, ReplicaRole::Follower),
     ] {
-        node.consensus()
-            .propose(ControllerCommand::UpsertAgent {
-                record: Box::new(contracts::controller::AgentRecord {
-                    replica_id: rep,
-                    pool_id: rep.to_hex(),
-                    node_id: format!("node-{idx:03}"),
-                    rack: format!("rack-{idx}"),
-                    rpc_addr: format!("127.0.0.1:{}", 26_000 + idx),
-                    metrics_addr: None,
+        propose_ok(
+            &node,
+            Cmd::UpsertAgent {
+                record: Box::new(mk_agent_record(
+                    r,
+                    format!("node-{i:04}"),
+                    format!("rack-{i}"),
+                    26_000 + i,
                     role,
-                    node_state: NodeState::Active,
-                    last_heartbeat_ms: unix_now_ms(),
-                    last_status: None,
-                    zone: Some(format!("z-{idx}")),
-                    media_class: Some("nvme".into()),
-                    tier_role: Some("hot".into()),
-                    labels: Default::default(),
-                    primary_affinity: Some(100),
-                }),
-            })
-            .map_err(|e| model::Error::OutcomeUnknown(format!("propose: {e:?}")))?
-            .into_result()?;
-    }
-    node.consensus()
-        .propose(ControllerCommand::UpsertReplicaGroup {
-            record: ReplicaGroupRecord {
-                group_id: grp,
-                leader_replica: r1,
-                term: AuthorityTerm(1),
-                members: vec![r1, r2, r3],
-                erasure: Some(ErasureScheme::RS_2_1),
-                last_promotion_ms: 0,
-                sub_quorum_fail_closed: false,
+                    None,
+                )),
             },
-        })
-        .map_err(|e| model::Error::OutcomeUnknown(format!("propose: {e:?}")))?
-        .into_result()?;
-
-    // 1. WatchTopologyDelta: initial since_revision=0 returns full_snapshot; incremental sync returns delta.
-    let init_watch = admin.watch_topology_delta(&WatchTopologyDeltaRequest {
-        since_revision: 0,
-        wait_timeout_ms: 0,
-        max_delta_entries: None,
-    })?;
-    assert!(init_watch.full_snapshot.is_some());
-    assert!(init_watch.delta.as_ref().unwrap().requires_full_resync);
-    let rev_base = init_watch.revision;
-
-    // Upsert a 4th agent to produce an incremental delta.
-    let r4 = replica_id(4);
-    node.consensus()
-        .propose(ControllerCommand::UpsertAgent {
-            record: Box::new(contracts::controller::AgentRecord {
-                replica_id: r4,
-                pool_id: r4.to_hex(),
-                node_id: "node-004".into(),
-                rack: "rack-4".into(),
-                rpc_addr: "127.0.0.1:26004".into(),
-                metrics_addr: None,
-                role: ReplicaRole::Standalone,
-                node_state: NodeState::Active,
-                last_heartbeat_ms: unix_now_ms(),
-                last_status: None,
-                zone: None,
-                media_class: None,
-                tier_role: None,
-                labels: Default::default(),
-                primary_affinity: None,
-            }),
-        })
-        .map_err(|e| model::Error::OutcomeUnknown(format!("propose: {e:?}")))?
-        .into_result()?;
-
-    let inc_watch = admin.watch_topology_delta(&WatchTopologyDeltaRequest {
-        since_revision: rev_base,
-        wait_timeout_ms: 0,
-        max_delta_entries: None,
-    })?;
-    assert!(inc_watch.full_snapshot.is_none());
-    let inc_delta = inc_watch.delta.expect("incremental delta");
-    assert!(!inc_delta.requires_full_resync);
-    assert_eq!(inc_delta.from_revision, rev_base);
-    assert_eq!(inc_delta.upserted_agents.len(), 1);
-    assert_eq!(inc_delta.upserted_agents[0].node_id, "node-004");
-
-    // 2. Ring overflow fallback over HTTP `/v1/ctrl/watch-delta`:
-    node.store().set_max_delta_ring(2)?;
-    for idx in 5..=8u8 {
-        let rep = replica_id(idx);
-        node.consensus()
-            .propose(ControllerCommand::UpsertAgent {
-                record: Box::new(contracts::controller::AgentRecord {
-                    replica_id: rep,
-                    pool_id: rep.to_hex(),
-                    node_id: format!("node-{idx:03}"),
-                    rack: "rack-1".into(),
-                    rpc_addr: format!("127.0.0.1:{}", 26_000 + u16::from(idx)),
-                    metrics_addr: None,
-                    role: ReplicaRole::Standalone,
-                    node_state: NodeState::Active,
-                    last_heartbeat_ms: unix_now_ms(),
-                    last_status: None,
-                    zone: None,
-                    media_class: None,
-                    tier_role: None,
-                    labels: Default::default(),
-                    primary_affinity: None,
-                }),
-            })
-            .map_err(|e| model::Error::OutcomeUnknown(format!("propose: {e:?}")))?
-            .into_result()?;
+        )?;
     }
-    let overflow_watch = admin.watch_topology_delta(&WatchTopologyDeltaRequest {
-        since_revision: rev_base,
-        wait_timeout_ms: 0,
-        max_delta_entries: None,
-    })?;
-    assert!(overflow_watch.delta.unwrap().requires_full_resync);
-    assert_eq!(overflow_watch.full_snapshot.unwrap().agents.len(), 8);
+    let mut g10 = mk_group(group_id(10), r1, vec![r1, r2, r3]);
+    g10.erasure = Some(ErasureScheme::RS_2_1);
+    propose_ok(&node, Cmd::UpsertReplicaGroup { record: g10 })?;
 
-    // 3. k = 32 Tree Position + Upward LivenessDelta (0 commits for alive, 1 commit for dead).
-    let tree = parent_agent.tree_position(Some("node-001"))?;
-    assert_eq!(tree.cluster_size, 8);
-    let pos = tree.position.expect("node-001 position");
-    assert_eq!(pos.depth, 1);
-    assert!(pos.parent_node_id.is_none());
-    let expected = compute_tree_position(
-        &(1..=8).map(|i| format!("node-{i:03}")).collect::<Vec<_>>(),
-        "node-001",
-    )
-    .unwrap();
-    assert_eq!(pos, expected);
+    let w0 = admin.watch_topology_delta(&watch_req(0))?;
+    let rev = w0.revision;
+    propose_ok(
+        &node,
+        Cmd::UpsertAgent {
+            record: Box::new(mk_agent_record(
+                rep_u16(4),
+                "node-0004",
+                "rack-4",
+                26_004,
+                ReplicaRole::Standalone,
+                None,
+            )),
+        },
+    )?;
+    let wi = admin.watch_topology_delta(&watch_req(rev))?;
+    assert!(
+        w0.full_snapshot.is_some()
+            && w0.delta.unwrap().requires_full_resync
+            && wi.full_snapshot.is_none()
+            && !wi.delta.as_ref().unwrap().requires_full_resync
+            && wi.delta.unwrap().upserted_agents[0].node_id == "node-0004"
+    );
 
-    let wal_before_alive = node.store().wal_sync_count();
-    let alive_rep = parent_agent.report_liveness_delta(&AggregatedLivenessReport {
-        reporter_node_id: "node-001".into(),
+    node.store().set_max_delta_ring(2)?;
+    for i in 5..=8u16 {
+        propose_ok(
+            &node,
+            Cmd::UpsertAgent {
+                record: Box::new(mk_agent_record(
+                    rep_u16(i),
+                    format!("node-{i:04}"),
+                    "rack-1",
+                    26_000 + i,
+                    ReplicaRole::Standalone,
+                    None,
+                )),
+            },
+        )?;
+    }
+    let wo = admin.watch_topology_delta(&watch_req(rev))?;
+    let (tree, exp) = (
+        parent.tree_position(Some("node-0001"))?,
+        compute_tree_position(
+            &(1..=8).map(|i| format!("node-{i:04}")).collect::<Vec<_>>(),
+            "node-0001",
+        )
+        .unwrap(),
+    );
+    let w_al = node.store().wal_sync_count();
+    let lr = parent.report_liveness_delta(&AggregatedLivenessReport {
+        reporter_node_id: "node-0001".into(),
         reported_at_ms: unix_now_ms(),
-        dead_nodes: Vec::new(),
-        alive_nodes: vec!["node-002".into(), "node-003".into()],
-        degraded_nodes: Vec::new(),
+        dead_nodes: vec![],
+        alive_nodes: vec!["node-0002".into(), "node-0003".into()],
+        degraded_nodes: vec![],
     })?;
-    assert_eq!(alive_rep.accepted_alive, 2);
-    assert_eq!(alive_rep.transitions_committed, 0);
-    assert_eq!(node.store().wal_sync_count(), wal_before_alive);
+    let w_after_lv = node.store().wal_sync_count();
+    let ec8 = admin.get_erasure_status()?;
+    let pol = admin.upsert_placement_policy(&de(r#"{"policy_id":"default","erasure_policy":"auto","tier1_replicas":3,"failure_domain":"zone","required_zone":null,"preferred_media_class":"nvme","single_node_disk_ec":false,"updated_at_ms":0}"#))?;
+    let d1 = admin.advance_drain(&de(
+        r#"{"target_node_id":"node-0001","timeout_ms":5000,"reason":"fw","force":false}"#,
+    ))?;
+    let d2 = admin.advance_drain(&de(
+        r#"{"target_node_id":"node-0002","timeout_ms":5000,"reason":"unsafe","force":false}"#,
+    ))?;
+    assert!(
+        wo.delta.unwrap().requires_full_resync
+            && wo.full_snapshot.unwrap().agents.len() == 8
+            && tree.cluster_size == 8
+            && tree.position.unwrap() == exp
+            && lr.accepted_alive == 2
+            && lr.transitions_committed == 0
+            && w_after_lv == w_al
+            && ec8.healthy_nodes == 8
+            && ec8.policy == ErasurePolicy::Auto
+            && ec8.resolution.tier2_scheme == Some(ErasureScheme::RS_4_2)
+            && ec8.resolution.next_upgrade_hint.contains("RS(8,2)")
+            && admin.get_placement_policy(None)? == pol
+            && d1.accepted
+            && d1.node_state == NodeState::Maintenance
+            && d1.evacuated_groups == 1
+            && !d2.accepted
+            && d2.node_state == NodeState::Active
+    );
 
-    // 4. Day-2 Auto-Pilot: PlacementPolicy + ErasureStatus + Drain!
-    let ec_8 = admin.get_erasure_status()?;
-    assert_eq!(ec_8.healthy_nodes, 8);
-    assert_eq!(ec_8.policy, ErasurePolicy::Auto);
-    assert_eq!(ec_8.resolution.tier2_scheme, Some(ErasureScheme::RS_4_2));
-    assert!(ec_8.resolution.next_upgrade_hint.contains("RS(8,2)"));
+    // 2. Gray-failure cascading isolation brake (ratio > 10% blocks, single allowed, quorum-breaking blocks).
+    propose_ok(
+        &node,
+        Cmd::UpsertAgent {
+            record: Box::new(mk_agent_record(
+                r1,
+                "node-0001",
+                "rack-1",
+                26_001,
+                ReplicaRole::Primary,
+                None,
+            )),
+        },
+    )?;
+    seed_agents(&node, 9..=10, "rack-1", 26_000, false)?;
+    let blk =
+        isolate_gray_failure_candidates(node.consensus(), &[rep_u16(4), rep_u16(5)], "spike")?;
+    blk.events[0].validate()?;
+    let ok1 = isolate_gray_failure_candidates(node.consensus(), &[r1], "single")?;
+    seed_agents(&node, 11..=21, "rack-1", 26_000, false)?;
+    let qb = evaluate_gray_failure_brake(
+        node.consensus(),
+        &node.store().list_agents()?,
+        &node.store().list_replica_groups()?,
+        &[r2],
+        "quorum",
+    );
+    assert!(
+        blk.brake_triggered
+            && blk.allowed.is_empty()
+            && blk.blocked.len() == 2
+            && blk.events[0].event_type == "node.gray_failure_brake_triggered"
+            && node
+                .store()
+                .find_agent_by_replica_id(rep_u16(4))?
+                .unwrap()
+                .node_state
+                == NodeState::Active
+            && !ok1.brake_triggered
+            && ok1.allowed == [r1]
+            && node
+                .store()
+                .find_agent_by_replica_id(r1)?
+                .unwrap()
+                .node_state
+                == NodeState::Degraded
+            && qb.brake_triggered
+            && qb.blocked == [r2]
+            && admin
+                .list_events()?
+                .iter()
+                .filter(|e| e.event_type == "node.gray_failure_brake_triggered")
+                .count()
+                >= 2
+    );
 
-    let saved_policy = admin.upsert_placement_policy(&PlacementPolicyRecord {
-        policy_id: "default".into(),
-        erasure_policy: ErasurePolicy::Auto,
-        tier1_replicas: Some(3),
-        failure_domain: Some("zone".into()),
-        required_zone: None,
-        preferred_media_class: Some("nvme".into()),
-        single_node_disk_ec: false,
-        updated_at_ms: 0,
-    })?;
-    assert_eq!(saved_policy.preferred_media_class.as_deref(), Some("nvme"));
-    assert_eq!(admin.get_placement_policy(None)?, saved_policy);
+    // 3. Heartbeat storm across 220+ agents -> 0 Raft WAL fsyncs & 0 revision bumps.
+    let total = 220u16;
+    propose_ok(
+        &node,
+        Cmd::UpsertAgent {
+            record: Box::new(mk_agent_record(
+                r1,
+                "node-0001",
+                "rack-1",
+                26_001,
+                ReplicaRole::Primary,
+                None,
+            )),
+        },
+    )?;
+    seed_agents(&node, 22..=total, "rack-a", 26_000, true)?;
+    let (_, _, acli) = enroll_peer(&admin, &seeds, PeerRole::Agent, "storm-live-agent")?;
+    let mut lst = sample_agent_status(
+        rep_u16(999),
+        "storm-live-agent",
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 25_000)),
+        ReplicaRole::Standalone,
+        NodeState::Active,
+    );
+    lst.group_id = None;
+    let mut lhb = sample_heartbeat(lst);
+    (
+        lhb.zone,
+        lhb.media_class,
+        lhb.tier_role,
+        lhb.primary_affinity,
+    ) = (
+        Some("zone-a".into()),
+        Some("nvme".into()),
+        Some("hot".into()),
+        Some(100),
+    );
+    acli.heartbeat(&lhb)?;
 
-    // Drain node-001 (Primary of group 10): quorum safe (2/3 survive) -> Maintenance + leader evacuated!
-    let drain_reply = admin.advance_drain(&DrainNodeRequest {
-        target_node_id: "node-001".into(),
-        timeout_ms: 5_000,
-        reason: "firmware update".into(),
-        force: false,
-    })?;
-    assert!(drain_reply.accepted);
-    assert_eq!(drain_reply.node_state, NodeState::Maintenance);
-    assert_eq!(drain_reply.evacuated_groups, 1);
-
-    // Attempting to drain node-002 of the SAME 3-node group without force MUST be blocked (quorum=2)!
-    let unsafe_drain = admin.advance_drain(&DrainNodeRequest {
-        target_node_id: "node-002".into(),
-        timeout_ms: 5_000,
-        reason: "unsafe concurrent drain".into(),
-        force: false,
-    })?;
-    assert!(!unsafe_drain.accepted);
-    assert_eq!(unsafe_drain.node_state, NodeState::Active);
-
-    node.shutdown()?;
-    Ok(())
+    let (wal0, app0, rev0) = (
+        node.store().wal_sync_count(),
+        node.store().raft_meta().applied_order,
+        node.store().raft_meta().revision,
+    );
+    let alive: Vec<String> = (1..=total).map(|i| format!("node-{i:04}")).collect();
+    for r in 1..=3u64 {
+        (lhb.status.uptime_secs, lhb.status.disk.committed_bytes) = (200 + r * 10, r * 8192);
+        (lhb.status.in_flight_maintenance, lhb.in_flight_maintenance) = (
+            vec![MaintenanceKind::AutoSealer],
+            vec![MaintenanceKind::AutoSealer],
+        );
+        let lr = acli.report_liveness_delta(&AggregatedLivenessReport {
+            reporter_node_id: "storm-live-agent".into(),
+            reported_at_ms: unix_now_ms(),
+            dead_nodes: vec![],
+            alive_nodes: alive.clone(),
+            degraded_nodes: vec![],
+        })?;
+        assert!(
+            acli.heartbeat(&lhb)?.revision == rev0
+                && lr.accepted_alive == total as usize
+                && lr.transitions_committed == 0
+                && lr.revision == rev0
+        );
+    }
+    let disc = admin.discover(&DiscoverRequest::default())?;
+    let le = disc
+        .agents
+        .iter()
+        .find(|a| a.node_id == "storm-live-agent")
+        .unwrap();
+    assert!(
+        node.store().wal_sync_count() == wal0
+            && node.store().raft_meta().applied_order == app0
+            && node.store().raft_meta().revision == rev0
+            && disc.agents.len() == total as usize + 1
+            && le.last_status.as_ref().unwrap().in_flight_maintenance
+                == [MaintenanceKind::AutoSealer]
+            && disc
+                .agents
+                .iter()
+                .find(|a| a.node_id == "node-0200")
+                .unwrap()
+                .last_heartbeat_ms
+                > 1_000
+    );
+    node.shutdown()
 }

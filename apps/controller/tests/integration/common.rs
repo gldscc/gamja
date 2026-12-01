@@ -1,23 +1,20 @@
+#![allow(dead_code)]
 use contracts::{
-    agent::{
-        AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
-        DeviceOpRequest, DiskGcStats, ElasticMemoryStats, IoTelemetryCounters, NodeState,
-        NodeStateRequest, OnlineGcReport, OnlineGcRequest, PromoteTermReply, PromoteTermRequest,
-        SealSegmentReport, SealSegmentRequest, StepDownReply, StepDownRequest, StoreActivity,
+    agent::*,
+    controller::{
+        AgentRecord, AuditListReply, AuditListRequest, EnrollReply, HeartbeatRequest,
+        JoinTokenSpec, PeerRole, ReplicaGroupRecord, WatchTopologyDeltaRequest, verify_audit_chain,
     },
     replication::{
         AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
     },
 };
 use gamja_controller::{
-    ControllerNode,
-    config::{
-        ClusterInitOutput, ControllerConfig, ControllerPeerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-        DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
-        DEFAULT_STATE_CAPACITY_BYTES, init_cluster,
-    },
+    ControllerNode, api,
+    config::{ClusterInitOutput, ControllerConfig, ControllerPeerConfig, init_cluster},
 };
 use model::Result;
+use serde_json::Value;
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -26,116 +23,169 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use transport::{
+    ControllerClient, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
+    MultiplexServices, ServerConfig, ServerHandle,
+    pki::{GeneratedKeypair, JoinToken, PeerPrincipal, unix_now_ms},
+    start_multiplex_tls,
+};
+
+pub fn de<T: serde::de::DeserializeOwned>(s: &str) -> T {
+    serde_json::from_str(s).unwrap()
+}
+pub fn watch_req(since_revision: u64) -> WatchTopologyDeltaRequest {
+    WatchTopologyDeltaRequest {
+        since_revision,
+        wait_timeout_ms: 0,
+        max_delta_entries: None,
+    }
+}
+pub fn audit_verified(admin: &ControllerClient) -> Result<AuditListReply> {
+    let a = admin.list_audit(&AuditListRequest {
+        after_seq: 0,
+        limit: 128,
+    })?;
+    verify_audit_chain(&a.entries, Some([0; 32]))?;
+    Ok(a)
+}
 
 pub fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind ephemeral loopback port")
+        .unwrap()
         .local_addr()
-        .expect("ephemeral local addr")
+        .unwrap()
         .port()
 }
-
 pub fn replica_id(n: u8) -> ReplicaId {
     let mut b = [0u8; 16];
     b[15] = n;
     ReplicaId(b)
 }
-
+pub fn rep_u16(n: u16) -> ReplicaId {
+    let mut b = [0u8; 16];
+    b[14..16].copy_from_slice(&n.to_be_bytes());
+    ReplicaId(b)
+}
 pub fn group_id(n: u8) -> ReplicaGroupId {
     let mut b = [0u8; 16];
     b[15] = n;
     ReplicaGroupId(b)
 }
 
+pub fn assert_subset(actual: &Value, expected: &Value) {
+    match (actual, expected) {
+        (Value::Object(a), Value::Object(e)) => {
+            for (k, ev) in e {
+                assert_subset(a.get(k).unwrap_or(&Value::Null), ev);
+            }
+        }
+        (Value::Array(a), Value::Array(e)) => {
+            assert!(
+                a.len() >= e.len(),
+                "array too short: {actual} vs {expected}"
+            );
+            for (av, ev) in a.iter().zip(e.iter()) {
+                assert_subset(av, ev);
+            }
+        }
+        _ => assert_eq!(actual, expected),
+    }
+}
+
+fn base_cfg(
+    root: &Path,
+    cid: &str,
+    gid: ReplicaGroupId,
+    rid: ReplicaId,
+    name: &str,
+    port: u16,
+    peers: Vec<ControllerPeerConfig>,
+) -> ControllerConfig {
+    serde_json::from_str(&format!(
+        r#"{{"cluster_id":"{cid}","group_id":"{}","replica_id":"{}","node_id":"{name}","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:{}","state_dir":{},"peers":{},"cert_dns_names":["localhost","{name}.gamja.local"],"cert_ip_addrs":["127.0.0.1"]}}"#,
+        gid.to_hex(), rid.to_hex(), free_port(), serde_json::to_string(&root.join(name)).unwrap(), serde_json::to_string(&peers).unwrap()
+    )).unwrap()
+}
+
 pub fn build_single_node_cluster(
     root: &Path,
-    cluster_id: &str,
+    cid: &str,
 ) -> Result<(ControllerConfig, ClusterInitOutput)> {
-    let port = free_port();
-    let metrics_port = free_port();
-    let cfg = ControllerConfig {
-        cluster_id: cluster_id.to_owned(),
-        group_id: group_id(1),
-        replica_id: replica_id(1),
-        node_id: "ctrl-1".to_owned(),
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        advertise_addr: format!("https://127.0.0.1:{port}"),
-        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, metrics_port))),
-        state_dir: root.join("ctrl-1"),
-        peers: Vec::new(),
-        cert_dns_names: vec!["localhost".to_owned(), "ctrl-1.gamja.local".to_owned()],
-        cert_ip_addrs: vec!["127.0.0.1".to_owned()],
-        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
-        election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-        election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-        failover_grace_ms: gamja_controller::config::DEFAULT_FAILOVER_GRACE_MS,
-        failover_check_interval_ms: gamja_controller::config::DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
-        state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
-    };
+    let cfg = base_cfg(
+        root,
+        cid,
+        group_id(1),
+        replica_id(1),
+        "ctrl-1",
+        free_port(),
+        vec![],
+    );
     let init = init_cluster(std::slice::from_ref(&cfg))?;
     Ok((cfg, init))
 }
 
 pub fn build_three_node_cluster(
     root: &Path,
-    cluster_id: &str,
+    cid: &str,
 ) -> Result<(Vec<ControllerConfig>, ClusterInitOutput)> {
-    let ports = [free_port(), free_port(), free_port()];
-    let mports = [free_port(), free_port(), free_port()];
-    let ids = [replica_id(1), replica_id(2), replica_id(3)];
-    let names = ["ctrl-1", "ctrl-2", "ctrl-3"];
-    let addrs = [
-        format!("https://127.0.0.1:{}", ports[0]),
-        format!("https://127.0.0.1:{}", ports[1]),
-        format!("https://127.0.0.1:{}", ports[2]),
-    ];
-
-    let mut configs = Vec::with_capacity(3);
-    for i in 0..3 {
-        let mut peers = Vec::with_capacity(2);
-        for j in 0..3 {
-            if i != j {
-                peers.push(ControllerPeerConfig {
+    let (ports, names, ids) = (
+        [free_port(), free_port(), free_port()],
+        ["ctrl-1", "ctrl-2", "ctrl-3"],
+        [replica_id(1), replica_id(2), replica_id(3)],
+    );
+    let addrs: Vec<_> = ports
+        .iter()
+        .map(|p| format!("https://127.0.0.1:{p}"))
+        .collect();
+    let cfgs: Vec<_> = (0..3)
+        .map(|i| {
+            let peers = (0..3)
+                .filter(|&j| j != i)
+                .map(|j| ControllerPeerConfig {
                     replica_id: ids[j],
-                    node_id: names[j].to_owned(),
+                    node_id: names[j].into(),
                     addr: addrs[j].clone(),
-                });
-            }
-        }
-        configs.push(ControllerConfig {
-            cluster_id: cluster_id.to_owned(),
-            group_id: group_id(7),
-            replica_id: ids[i],
-            node_id: names[i].to_owned(),
-            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, ports[i])),
-            advertise_addr: addrs[i].clone(),
-            metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, mports[i]))),
-            state_dir: root.join(names[i]),
-            peers,
-            cert_dns_names: vec!["localhost".to_owned(), format!("{}.gamja.local", names[i])],
-            cert_ip_addrs: vec!["127.0.0.1".to_owned()],
-            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
-            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-            failover_grace_ms: gamja_controller::config::DEFAULT_FAILOVER_GRACE_MS,
-            failover_check_interval_ms:
-                gamja_controller::config::DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
-            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
-        });
-    }
-    let init = init_cluster(&configs)?;
-    Ok((configs, init))
+                })
+                .collect();
+            base_cfg(root, cid, group_id(7), ids[i], names[i], ports[i], peers)
+        })
+        .collect();
+    let init = init_cluster(&cfgs)?;
+    Ok((cfgs, init))
+}
+
+pub type ThreeNodeCluster = (Vec<Option<ControllerNode>>, usize, Vec<String>, Vec<String>);
+
+pub fn start_three_nodes(configs: &[ControllerConfig]) -> Result<ThreeNodeCluster> {
+    let seeds: Vec<_> = configs.iter().map(|c| c.advertise_addr.clone()).collect();
+    let nodes: Vec<Option<ControllerNode>> = configs
+        .iter()
+        .cloned()
+        .map(|c| Ok(Some(ControllerNode::start(c)?)))
+        .collect::<Result<_>>()?;
+    let ldr = wait_for_leader(&nodes, Duration::from_secs(5)).expect("leader");
+    let f = (ldr + 1) % 3;
+    Ok((
+        nodes,
+        ldr,
+        seeds.clone(),
+        vec![
+            seeds[f].clone(),
+            seeds[(f + 1) % 3].clone(),
+            seeds[(f + 2) % 3].clone(),
+        ],
+    ))
 }
 
 pub fn wait_for_leader(nodes: &[Option<ControllerNode>], timeout: Duration) -> Option<usize> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        for (idx, slot) in nodes.iter().enumerate() {
-            if let Some(node) = slot
-                && node.is_leader()
-                && node.store().get_ca_root().ok().flatten().is_some()
+    let dl = Instant::now() + timeout;
+    while Instant::now() < dl {
+        for (i, slot) in nodes.iter().enumerate() {
+            if let Some(n) = slot
+                && n.is_leader()
+                && n.store().get_ca_root().ok().flatten().is_some()
             {
-                return Some(idx);
+                return Some(i);
             }
         }
         thread::sleep(Duration::from_millis(25));
@@ -143,42 +193,64 @@ pub fn wait_for_leader(nodes: &[Option<ControllerNode>], timeout: Duration) -> O
     None
 }
 
+pub fn mk_admin(seeds: Vec<String>, init: &ClusterInitOutput) -> Result<ControllerClient> {
+    ControllerClient::connect_mtls(
+        seeds,
+        init.ca_cert_pem.as_bytes(),
+        init.admin_cert_pem.as_bytes(),
+        init.admin_key_pem.as_bytes(),
+    )
+}
+
+pub fn enroll_peer(
+    admin: &ControllerClient,
+    seeds: &[String],
+    role: PeerRole,
+    node_id: &str,
+) -> Result<(EnrollReply, GeneratedKeypair, ControllerClient)> {
+    let tok = JoinToken::parse(
+        &admin
+            .issue_join_token(&JoinTokenSpec {
+                role,
+                node_hint: Some(node_id.into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+            })?
+            .token,
+    )?;
+    let (cert, kp) = ControllerClient::enroll_with_token(
+        seeds,
+        &tok,
+        node_id,
+        vec!["localhost".into()],
+        vec!["127.0.0.1".into()],
+    )?;
+    let cli = ControllerClient::connect_mtls(
+        seeds.to_vec(),
+        cert.ca_cert_pem.as_bytes(),
+        cert.cert_pem.as_bytes(),
+        kp.key_pem.as_bytes(),
+    )?;
+    Ok((cert, kp, cli))
+}
+
 pub fn sample_agent_status(
     rep: ReplicaId,
     node_id: &str,
-    rpc_addr: SocketAddr,
+    rpc: SocketAddr,
     role: ReplicaRole,
     state: NodeState,
 ) -> AgentStatus {
-    AgentStatus {
-        replica_id: rep,
-        pool_id: rep.to_hex(),
-        node_id: node_id.to_owned(),
-        rack: "rack-a".to_owned(),
-        node_state: state,
-        role,
-        group_id: Some(group_id(1)),
-        last_term: AuthorityTerm(1),
-        last_order: 10,
-        committed_order: 10,
-        applied_order: 10,
-        generation: 42,
-        uptime_secs: 120,
-        version: "0.1.0-test".to_owned(),
-        disk: DiskGcStats::default(),
-        memory: ElasticMemoryStats::default(),
-        replication: None,
-        activity: StoreActivity::default(),
-        rpc_addr: rpc_addr.to_string(),
-        metrics_addr: None,
-        in_flight_maintenance: Vec::new(),
-    }
+    serde_json::from_str(&format!(
+        r#"{{"replica_id":"{}","pool_id":"{}","node_id":"{node_id}","rack":"rack-a","node_state":{},"role":{},"group_id":"{}","last_term":1,"last_order":10,"committed_order":10,"applied_order":10,"generation":42,"uptime_secs":120,"version":"0.1.0-test","rpc_addr":"{rpc}","disk":{{"capacity_bytes":0,"committed_bytes":0,"reusable_bytes":0,"unallocated_bytes":0,"append_only":false,"oldest_pinned_snapshot_age_secs":0,"pending_free_segments":0,"gc_runs_total":0,"gc_reclaimed_bytes_total":0,"gc_adaptive_threshold_percent":0}},"memory":{{"budget_bytes":0,"used_bytes":0,"peak_bytes":0,"cache_bytes":0,"rss_bytes":0,"s3_fifo_small_entries":0,"s3_fifo_main_entries":0,"s3_fifo_ghost_entries":0,"s3_fifo_hits_total":0,"s3_fifo_misses_total":0,"s3_fifo_promotions_total":0,"elastic_reclaims_total":0,"elastic_reclaimed_bytes_total":0,"memory_denials_total":0}},"activity":{{"transactions":0,"journal_appends":0,"journal_waiters":0,"read_views":0,"write_waiters":0,"draining":false}}}}"#,
+        rep.to_hex(), rep.to_hex(), serde_json::to_string(&state).unwrap(), serde_json::to_string(&role).unwrap(), group_id(1).to_hex()
+    )).unwrap()
 }
 
-pub fn sample_heartbeat(status: AgentStatus) -> contracts::controller::HeartbeatRequest {
-    contracts::controller::HeartbeatRequest {
+pub fn sample_heartbeat(status: AgentStatus) -> HeartbeatRequest {
+    HeartbeatRequest {
         status,
-        in_flight_maintenance: Vec::new(),
+        in_flight_maintenance: vec![],
         zone: None,
         media_class: None,
         tier_role: None,
@@ -187,124 +259,289 @@ pub fn sample_heartbeat(status: AgentStatus) -> contracts::controller::Heartbeat
     }
 }
 
+pub fn mk_agent_record(
+    rep: ReplicaId,
+    node_id: impl Into<String>,
+    rack: impl Into<String>,
+    port: u16,
+    role: ReplicaRole,
+    last_status: Option<AgentStatus>,
+) -> AgentRecord {
+    let mut rec: AgentRecord = serde_json::from_str(&format!(
+        r#"{{"replica_id":"{}","pool_id":"{}","node_id":{},"rack":{},"rpc_addr":"127.0.0.1:{port}","role":{},"node_state":"active","last_heartbeat_ms":{}}}"#,
+        rep.to_hex(), rep.to_hex(), serde_json::to_string(&node_id.into()).unwrap(), serde_json::to_string(&rack.into()).unwrap(), serde_json::to_string(&role).unwrap(), unix_now_ms()
+    )).unwrap();
+    rec.last_status = last_status;
+    rec
+}
+
+pub fn mk_group(
+    group_id: ReplicaGroupId,
+    leader_replica: ReplicaId,
+    members: Vec<ReplicaId>,
+) -> ReplicaGroupRecord {
+    ReplicaGroupRecord {
+        group_id,
+        leader_replica,
+        term: AuthorityTerm(1),
+        members,
+        erasure: None,
+        last_promotion_ms: 0,
+        sub_quorum_fail_closed: false,
+    }
+}
+
+pub fn peer(role: PeerRole, node_id: &str) -> PeerPrincipal {
+    PeerPrincipal {
+        fingerprint: [role as u8; 16],
+        node_id: node_id.into(),
+        role,
+    }
+}
+
+pub struct ApiCaller {
+    rt: tokio::runtime::Runtime,
+    handler: Arc<ControllerHandler>,
+}
+impl ApiCaller {
+    pub fn new(node: &ControllerNode) -> Self {
+        Self {
+            rt: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            handler: api::build_handler(node.consensus().clone()),
+        }
+    }
+    pub fn call(&self, p: &PeerPrincipal, path: &str, body: Vec<u8>) -> ControllerHttpResponse {
+        self.rt.block_on((self.handler)(ControllerHttpRequest {
+            path: path.into(),
+            body,
+            peer: Some(p.clone()),
+            fingerprint: None,
+        }))
+    }
+    pub fn post(&self, p: &PeerPrincipal, path: &str, raw: &str) -> ControllerHttpResponse {
+        self.call(p, path, raw.as_bytes().to_vec())
+    }
+    pub fn post_json<T: serde::Serialize>(
+        &self,
+        p: &PeerPrincipal,
+        path: &str,
+        v: &T,
+    ) -> ControllerHttpResponse {
+        self.call(p, path, serde_json::to_vec(v).unwrap())
+    }
+    pub fn run_cases(&self, p: &PeerPrincipal, spec: &str) {
+        for line in spec.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let mut it = line.split(" | ");
+            let (path, exp_st): (&str, u16) =
+                (it.next().unwrap(), it.next().unwrap().parse().unwrap());
+            let body = it
+                .next()
+                .filter(|s| !s.is_empty() && *s != "-")
+                .unwrap_or("");
+            let r = self.post(p, path, body);
+            let txt = String::from_utf8_lossy(&r.body);
+            assert_eq!(r.status, exp_st, "{path}: {txt}");
+            if let Some(ej) = it.next().filter(|s| !s.is_empty()) {
+                assert_subset(
+                    &serde_json::from_str(&txt).unwrap(),
+                    &serde_json::from_str(ej).unwrap(),
+                );
+            }
+        }
+    }
+}
+
 pub fn http_get_plain(addr: SocketAddr, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).expect("connect metrics port");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).unwrap();
-    let status = raw
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    (status, raw)
+    s.read_to_string(&mut raw).unwrap();
+    (
+        raw.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0),
+        raw,
+    )
 }
 
-/// Minimal mock `AgentAdmin` backend used to exercise `/v1/ctrl/admin/execute` and `GAMJA_AGENT` mode.
+struct MockState {
+    rpc_addr: String,
+    role: ReplicaRole,
+    node_state: NodeState,
+    term: AuthorityTerm,
+    last_order: u64,
+    gc_runs: u64,
+    promote_requests: Vec<PromoteTermRequest>,
+}
 pub struct MockAgentAdmin {
-    replica: ReplicaId,
-    node_id: String,
-    rpc_addr: Mutex<String>,
-    node_state: Mutex<NodeState>,
-    gc_runs: Mutex<u64>,
+    pub replica: ReplicaId,
+    pub group: ReplicaGroupId,
+    pub node_id: String,
+    st: Mutex<MockState>,
 }
-
 impl MockAgentAdmin {
-    pub fn new(replica: ReplicaId, node_id: &str, rpc_addr: &str) -> Arc<Self> {
+    pub fn new(r: ReplicaId, node_id: &str, rpc: &str) -> Arc<Self> {
+        Self::for_group(r, group_id(1), node_id, ReplicaRole::Primary, 1, 10, rpc)
+    }
+    pub fn for_group(
+        replica: ReplicaId,
+        group: ReplicaGroupId,
+        node_id: &str,
+        role: ReplicaRole,
+        term: u64,
+        last_order: u64,
+        rpc: &str,
+    ) -> Arc<Self> {
         Arc::new(Self {
             replica,
-            node_id: node_id.to_owned(),
-            rpc_addr: Mutex::new(rpc_addr.to_owned()),
-            node_state: Mutex::new(NodeState::Active),
-            gc_runs: Mutex::new(0),
+            group,
+            node_id: node_id.into(),
+            st: Mutex::new(MockState {
+                rpc_addr: rpc.into(),
+                role,
+                node_state: NodeState::Active,
+                term: AuthorityTerm(term),
+                last_order,
+                gc_runs: 0,
+                promote_requests: vec![],
+            }),
         })
     }
-
-    pub fn set_rpc_addr(&self, addr: SocketAddr) {
-        *self.rpc_addr.lock().unwrap() = addr.to_string();
+    pub fn set_rpc_addr(&self, a: SocketAddr) {
+        self.st.lock().unwrap().rpc_addr = a.to_string();
+    }
+    pub fn promote_requests(&self) -> Vec<PromoteTermRequest> {
+        self.st.lock().unwrap().promote_requests.clone()
     }
 }
 
+pub struct EnrolledMockAgent {
+    pub mock: Arc<MockAgentAdmin>,
+    pub server: Option<ServerHandle>,
+    pub ctrl: ControllerClient,
+}
+impl EnrolledMockAgent {
+    pub fn start(
+        admin: &ControllerClient,
+        seeds: &[String],
+        mock: Arc<MockAgentAdmin>,
+    ) -> Result<Self> {
+        let (cert, kp, ctrl) = enroll_peer(admin, seeds, PeerRole::Agent, &mock.node_id)?;
+        let srv = start_multiplex_tls(
+            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))),
+            MultiplexServices::default().with_agent_admin(mock.clone()),
+            cert.cert_pem.as_bytes(),
+            kp.key_pem.as_bytes(),
+            cert.ca_cert_pem.as_bytes(),
+        )?;
+        mock.set_rpc_addr(srv.address());
+        Ok(Self {
+            mock,
+            server: Some(srv),
+            ctrl,
+        })
+    }
+    pub fn heartbeat(&self) -> Result<()> {
+        self.ctrl
+            .heartbeat(&sample_heartbeat(self.mock.status()?))?;
+        Ok(())
+    }
+    pub fn stop_server(&mut self) {
+        if let Some(s) = self.server.take() {
+            let _ = s.shutdown();
+        }
+    }
+}
+
+macro_rules! ok_adm {
+    {$(fn $f:ident($($a:ty),*) -> $r:ty = $v:expr;)*} => { $(fn $f(&self, $(_: $a),*) -> Result<$r> { Ok($v) })* };
+}
 impl AgentAdmin for MockAgentAdmin {
     fn status(&self) -> Result<AgentStatus> {
-        let addr: SocketAddr = self.rpc_addr.lock().unwrap().parse().unwrap();
-        Ok(sample_agent_status(
+        let g = self.st.lock().unwrap();
+        let mut st = sample_agent_status(
             self.replica,
             &self.node_id,
-            addr,
-            ReplicaRole::Primary,
-            *self.node_state.lock().unwrap(),
-        ))
+            g.rpc_addr.parse().unwrap(),
+            g.role,
+            g.node_state,
+        );
+        (
+            st.group_id,
+            st.last_term,
+            st.last_order,
+            st.committed_order,
+            st.applied_order,
+        ) = (
+            Some(self.group),
+            g.term,
+            g.last_order,
+            g.last_order,
+            g.last_order,
+        );
+        Ok(st)
     }
-
     fn telemetry(&self) -> Result<AgentTelemetry> {
         Ok(AgentTelemetry {
             status: self.status()?,
             io: IoTelemetryCounters::default(),
-            devices: Vec::new(),
+            devices: vec![],
         })
     }
-
-    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
-        Ok(None)
-    }
-
-    fn trigger_online_gc(&self, _request: OnlineGcRequest) -> Result<OnlineGcReport> {
-        let mut runs = self.gc_runs.lock().unwrap();
-        *runs += 1;
+    fn trigger_online_gc(&self, _: OnlineGcRequest) -> Result<OnlineGcReport> {
+        let mut g = self.st.lock().unwrap();
+        g.gc_runs += 1;
         Ok(OnlineGcReport {
             ran: true,
-            generation: 42 + *runs,
+            generation: 42 + g.gc_runs,
             free_segments: 2,
             retained_segments: 4,
-            reclaimed_bytes: 16 * 1024 * 1024,
-            detail: "mock online gc completed".into(),
+            reclaimed_bytes: 16 << 20,
+            detail: "ok".into(),
         })
     }
-
-    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
-        Ok(ReconcileReport::default())
+    fn set_node_state(&self, r: NodeStateRequest) -> Result<NodeState> {
+        self.st.lock().unwrap().node_state = r.state;
+        Ok(r.state)
     }
-
-    fn set_node_state(&self, request: NodeStateRequest) -> Result<NodeState> {
-        let mut st = self.node_state.lock().unwrap();
-        *st = request.state;
-        Ok(*st)
-    }
-
-    fn planned_step_down(&self, request: StepDownRequest) -> Result<StepDownReply> {
+    fn planned_step_down(&self, r: StepDownRequest) -> Result<StepDownReply> {
+        let mut g = self.st.lock().unwrap();
+        (g.role, g.node_state) = (ReplicaRole::Follower, NodeState::Fenced);
         Ok(StepDownReply {
-            fenced_term: request.expected_term,
-            final_order: 10,
+            fenced_term: r.expected_term,
+            final_order: g.last_order,
         })
     }
-
-    fn promote_term(&self, request: PromoteTermRequest) -> Result<PromoteTermReply> {
+    fn promote_term(&self, r: PromoteTermRequest) -> Result<PromoteTermReply> {
+        let mut g = self.st.lock().unwrap();
+        g.promote_requests.push(r.clone());
+        (g.term, g.role, g.node_state, g.last_order) = (
+            r.new_term,
+            ReplicaRole::Primary,
+            NodeState::Active,
+            g.last_order.max(r.min_required_order),
+        );
         Ok(PromoteTermReply {
-            term: request.new_term,
+            term: r.new_term,
             leader: self.replica,
-            durable_order: request.min_required_order,
+            durable_order: g.last_order,
         })
     }
-
-    fn seal_segment(&self, _request: SealSegmentRequest) -> Result<SealSegmentReport> {
-        Ok(SealSegmentReport::default())
-    }
-
-    fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
-        Ok(CapacityAnalysisDto::default())
-    }
-
-    fn device_op(&self, _request: DeviceOpRequest) -> Result<DeviceOpOutcome> {
-        Ok(DeviceOpOutcome {
-            detail: "mock device op ok".into(),
-            analysis: None,
-            submitted: true,
-        })
+    ok_adm! {
+        fn replication_status() -> Option<ReplicationStatus> = None;
+        fn trigger_reconcile() -> ReconcileReport = Default::default();
+        fn seal_segment(SealSegmentRequest) -> SealSegmentReport = Default::default();
+        fn analyze_capacity() -> CapacityAnalysisDto = Default::default();
+        fn device_op(DeviceOpRequest) -> DeviceOpOutcome = DeviceOpOutcome { detail: "ok".into(), analysis: None, submitted: true };
     }
 }

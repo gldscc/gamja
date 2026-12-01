@@ -253,83 +253,31 @@ fn compute_tree_stats(req: &CreateProjectionReq) -> Result<(u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{StateMutation, StatePage, StateValue};
-
-    struct FailingStateStore;
-
-    impl StateStore for FailingStateStore {
-        fn load(&self, _key: &str) -> Result<Option<StateValue>> {
-            Ok(None)
-        }
-
-        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
-            Err(Error::Io(std::io::Error::other(
-                "injected projection save failure",
-            )))
-        }
-
-        fn remove(&self, _key: &str) -> Result<()> {
-            Err(Error::Io(std::io::Error::other(
-                "injected projection remove failure",
-            )))
-        }
-
-        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-            Ok(StatePage {
-                keys: Vec::new(),
-                next_cursor: None,
-            })
-        }
-
-        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
-            Err(Error::Io(std::io::Error::other("injected apply failure")))
-        }
-    }
+    use crate::shared::tests::TestStateStore;
 
     #[test]
     fn persist_and_remove_projection_propagate_state_errors_without_fallback_mutation() -> Result<()>
     {
-        let svc = ProjectionCatalogService::with_store(Some(Arc::new(FailingStateStore)));
+        let svc = ProjectionCatalogService::with_store(Some(Arc::new(TestStateStore::failing())));
         let id = ProjectionId::parse("proj-fail-1")?;
-        let rec = StoredConsoleProjection {
-            projection: ProjectionRef {
-                projection_id: id.clone(),
-                export_path: "/proj-fail-1".into(),
-                source: ProjectionSource::S3Bucket {
-                    bucket: "bucket-a".into(),
-                    prefix: "".into(),
-                },
-                mode: ProjectionMode::ReadOnly,
-                rbac: ProjectionRbacScope {
-                    owner_principal: "alice".into(),
-                    allowed_principals: Vec::new(),
-                    allow_read_roles: Vec::new(),
-                    allow_write_roles: Vec::new(),
-                    read_only_for_non_owners: true,
-                },
-                file_count: 0,
-                dir_count: 1,
-                total_bytes: 0,
-                copied_bytes: 0,
-                created_at_ms: 1,
-            },
-            owner: "alice".into(),
-        };
-        assert!(svc.persist_projection(&rec).is_err());
-        assert!(svc.fallback.lock().unwrap().projections.is_empty());
-
+        let rec: StoredConsoleProjection = serde_json::from_str(r#"{"projection":{"projection_id":"proj-fail-1","export_path":"/proj-fail-1","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":""},"mode":{"kind":"read_only"},"rbac":{"owner_principal":"alice","allowed_principals":[],"allow_read_roles":[],"allow_write_roles":[],"read_only_for_non_owners":true},"file_count":0,"dir_count":1,"total_bytes":0,"copied_bytes":0,"created_at_ms":1},"owner":"alice"}"#).unwrap();
+        assert!(
+            svc.persist_projection(&rec).is_err()
+                && svc.fallback.lock().unwrap().projections.is_empty()
+        );
         svc.fallback
             .lock()
             .unwrap()
             .projections
-            .insert(id.as_str().to_owned(), rec);
-        assert!(svc.remove_projection(&id).is_err());
+            .insert(id.as_str().into(), rec);
         assert!(
-            svc.fallback
-                .lock()
-                .unwrap()
-                .projections
-                .contains_key(id.as_str())
+            svc.remove_projection(&id).is_err()
+                && svc
+                    .fallback
+                    .lock()
+                    .unwrap()
+                    .projections
+                    .contains_key(id.as_str())
         );
         Ok(())
     }

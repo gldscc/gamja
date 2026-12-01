@@ -419,149 +419,57 @@ fn serve_ha(mut config: ControllerConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
 
-    struct TempFile(PathBuf);
+    #[test]
+    fn cli_plan_quorum_stripe_serve_and_check_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            p.into_os_string()
+        };
+        let targets = r#"[{"replica":"00000000000000000000000000000001","pool":"00000000000000000000000000000001","node":"node-a","rack":"rack-1","backing_devices":["nvme-a"],"capacity_bytes":10737418240,"unavailable_bytes":0},{"replica":"00000000000000000000000000000002","pool":"00000000000000000000000000000002","node":"node-b","rack":"rack-2","backing_devices":["nvme-b"],"capacity_bytes":10737418240,"unavailable_bytes":0},{"replica":"00000000000000000000000000000003","pool":"00000000000000000000000000000003","node":"node-c","rack":"rack-3","backing_devices":["nvme-c"],"capacity_bytes":10737418240,"unavailable_bytes":0}]"#;
+        let q = write(
+            "q.json",
+            &format!(
+                r#"{{"group":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","replica_count":3,"required_bytes":1048576,"targets":{targets}}}"#
+            ),
+        );
+        let s = write(
+            "s.json",
+            &format!(
+                r#"{{"segment":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","scheme":{{"kind":"rs","data_shards":2,"parity_shards":1}},"segment_bytes":67108864,"targets":{targets}}}"#
+            ),
+        );
+        let bad = write("bad.json", "{not-json");
+        let inv = write(
+            "inv.json",
+            r#"{"bind":"127.0.0.1:7443","state":"/tmp/x","token_file":"/tmp/t","admin_token_file":"/tmp/a"}"#,
+        );
+        let ha = write(
+            "ha.json",
+            r#"{"cluster_id":"c1","group_id":"00000000000000000000000000000001","replica_id":"00000000000000000000000000000001","node_id":"ctrl-1","bind":"127.0.0.1:7443","advertise_addr":"https://127.0.0.1:7443","state_dir":"/tmp/gamja-ctrl"}"#,
+        );
 
-    impl TempFile {
-        fn new(name: &str, contents: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("gamja-cp-test-{}-{seq}-{name}", std::process::id()));
-            std::fs::write(&path, contents).expect("write temp inventory");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    fn sample_targets() -> serde_json::Value {
-        serde_json::json!([
-            {
-                "replica": "00000000000000000000000000000001",
-                "pool": "00000000000000000000000000000001",
-                "node": "node-a",
-                "rack": "rack-1",
-                "backing_devices": ["nvme-a"],
-                "capacity_bytes": 10737418240u64,
-                "unavailable_bytes": 0
-            },
-            {
-                "replica": "00000000000000000000000000000002",
-                "pool": "00000000000000000000000000000002",
-                "node": "node-b",
-                "rack": "rack-2",
-                "backing_devices": ["nvme-b"],
-                "capacity_bytes": 10737418240u64,
-                "unavailable_bytes": 0
-            },
-            {
-                "replica": "00000000000000000000000000000003",
-                "pool": "00000000000000000000000000000003",
-                "node": "node-c",
-                "rack": "rack-3",
-                "backing_devices": ["nvme-c"],
-                "capacity_bytes": 10737418240u64,
-                "unavailable_bytes": 0
+        for (cmd, file, ok) in [
+            ("plan-quorum", &q, true),
+            ("plan-stripe", &s, true),
+            ("plan-quorum", &bad, false),
+            ("plan-stripe", &bad, false),
+            ("serve", &inv, false),
+            ("check-config", &inv, false),
+            ("check-config", &ha, true),
+        ] {
+            let res = run(&[OsString::from(cmd), file.clone()]);
+            if ok {
+                assert!(res.is_ok(), "{cmd}: {res:?}");
+            } else {
+                assert!(
+                    matches!(res, Err(Error::InvalidArgument(_))),
+                    "{cmd}: {res:?}"
+                );
             }
-        ])
-    }
-
-    #[test]
-    fn plan_quorum_and_plan_stripe_cli_commands_succeed() -> Result<()> {
-        let quorum_json = serde_json::json!({
-            "group": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "replica_count": 3,
-            "required_bytes": 1048576,
-            "targets": sample_targets(),
-        })
-        .to_string();
-        let quorum_file = TempFile::new("quorum.json", &quorum_json);
-        run(&[
-            OsString::from("plan-quorum"),
-            quorum_file.0.as_os_str().to_owned(),
-        ])?;
-
-        let stripe_json = serde_json::json!({
-            "segment": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "scheme": { "kind": "rs", "data_shards": 2, "parity_shards": 1 },
-            "segment_bytes": 67108864,
-            "targets": sample_targets(),
-        })
-        .to_string();
-        let stripe_file = TempFile::new("stripe.json", &stripe_json);
-        run(&[
-            OsString::from("plan-stripe"),
-            stripe_file.0.as_os_str().to_owned(),
-        ])?;
-
-        // Invalid JSON fails closed with InvalidArgument.
-        let bad_file = TempFile::new("bad.json", "{not-json");
-        assert!(matches!(
-            run(&[
-                OsString::from("plan-quorum"),
-                bad_file.0.as_os_str().to_owned(),
-            ]),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            run(&[
-                OsString::from("plan-stripe"),
-                bad_file.0.as_os_str().to_owned(),
-            ]),
-            Err(Error::InvalidArgument(_))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn serve_and_check_config_reject_invalid_settings_and_accept_controller_config() -> Result<()> {
-        let invalid_json = serde_json::json!({
-            "bind": "127.0.0.1:7443",
-            "state": "/tmp/invalid-state.img",
-            "token_file": "/tmp/token",
-            "admin_token_file": "/tmp/admin-token",
-        })
-        .to_string();
-        let invalid_file = TempFile::new("invalid-ctrl.json", &invalid_json);
-        assert!(matches!(
-            run(&[
-                OsString::from("serve"),
-                invalid_file.0.as_os_str().to_owned(),
-            ]),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            run(&[
-                OsString::from("check-config"),
-                invalid_file.0.as_os_str().to_owned(),
-            ]),
-            Err(Error::InvalidArgument(_))
-        ));
-
-        let ha_json = serde_json::json!({
-            "cluster_id": "single-node-test",
-            "group_id": "00000000000000000000000000000001",
-            "replica_id": "00000000000000000000000000000001",
-            "node_id": "ctrl-1",
-            "bind": "127.0.0.1:7443",
-            "advertise_addr": "https://127.0.0.1:7443",
-            "state_dir": "/tmp/gamja-controller-test-state",
-        })
-        .to_string();
-        let ha_file = TempFile::new("ha-ctrl.json", &ha_json);
-        run(&[
-            OsString::from("check-config"),
-            ha_file.0.as_os_str().to_owned(),
-        ])?;
+        }
         Ok(())
     }
 }

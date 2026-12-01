@@ -140,48 +140,34 @@ mod tests {
 
     #[test]
     fn filters_routine_info_and_accepts_anomalies() {
-        let info_hb = CloudEvent::new(
-            "e1",
-            "ctrl",
-            "io.gamja.node.heartbeat",
-            1,
-            "node-01",
-            EventSeverity::Info,
-            serde_json::json!({ "summary": "routine heartbeat" }),
-        );
-        assert!(!is_anomaly_event(&info_hb));
-
-        let warn_disk = CloudEvent::new(
-            "e2",
-            "ctrl",
-            "io.gamja.disk.io_slow",
-            2,
-            "node-01",
-            EventSeverity::Warning,
-            serde_json::json!({ "summary": "nvme p99 spike" }),
-        );
-        assert!(is_anomaly_event(&warn_disk));
-
-        let info_quorum = CloudEvent::new(
-            "e3",
-            "ctrl",
-            "io.gamja.quorum.degraded",
-            3,
-            "rg-1",
-            EventSeverity::Info,
-            serde_json::json!({ "summary": "sub-quorum detected" }),
-        );
-        assert!(is_anomaly_event(&info_quorum));
-
-        let ransomware_evt = CloudEvent::new(
-            "e4",
-            "gw-s3",
-            contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE,
-            4,
-            "security.ransomware/user:mallory",
-            EventSeverity::Critical,
-            serde_json::json!({ "principal_id": "user:mallory", "bucket": "finance" }),
-        );
-        assert!(is_anomaly_event(&ransomware_evt));
+        for (etype, subj, sev, expected) in [
+            (
+                "io.gamja.node.heartbeat",
+                "node-01",
+                EventSeverity::Info,
+                false,
+            ),
+            (
+                "io.gamja.disk.io_slow",
+                "node-01",
+                EventSeverity::Warning,
+                true,
+            ),
+            (
+                "io.gamja.quorum.degraded",
+                "rg-1",
+                EventSeverity::Info,
+                true,
+            ),
+            (
+                contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE,
+                "security.ransomware/user:mallory",
+                EventSeverity::Critical,
+                true,
+            ),
+        ] {
+            let e = CloudEvent::new("e", "ctrl", etype, 1, subj, sev, serde_json::json!({}));
+            assert_eq!(is_anomaly_event(&e), expected, "{etype}");
+        }
     }
 }

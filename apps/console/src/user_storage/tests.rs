@@ -1,149 +1,166 @@
-use super::*;
+use super::{
+    buckets::RemoteBucketStorage,
+    shares::{CONTAINER_CACHE_TTL, RemoteFileShareStorage},
+    *,
+};
+use auth::user::{Catalog as UserCatalog, storage::Storage};
 use contracts::{
     ObjectService,
-    containers::{Container, Create, Directory as ContainerDirectory, Kind as ContainerKind},
-    files::{
-        DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, FilesError,
-        FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPort, FilesPropertyPort, FilesResult,
-        FilesTreePort, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
-    },
+    containers::{Container, Create, Directory as ContainerDirectory, Kind as CK},
+    files::*,
 };
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage, Result,
+    RwLockExt,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
-struct StubCatalog {
-    buckets: Vec<Container>,
-    shares: Vec<Container>,
-    fail_enter: BTreeSet<u64>,
+macro_rules! stub_err {
+    {$err:expr; $(fn $f:ident($($a:ty),*) -> $r:ty;)*} => { $(fn $f(&self, $(_: $a),*) -> $r { Err($err) })* };
+}
+macro_rules! ret_stub {
+    {$(fn $f:ident($($a:ty),*) -> $r:ty = $v:expr;)*} => { $(fn $f(&self, $(_: $a),*) -> $r { Ok($v) })* };
 }
 
+struct StubCatalog {
+    buckets: RwLock<Vec<Container>>,
+    shares: RwLock<Vec<Container>>,
+    fail_enter: RwLock<BTreeSet<u64>>,
+    conflict_enter: RwLock<BTreeSet<u64>>,
+    b_calls: AtomicUsize,
+    s_calls: AtomicUsize,
+}
+impl StubCatalog {
+    fn new(b: Vec<Container>, s: Vec<Container>) -> Self {
+        Self {
+            buckets: RwLock::new(b),
+            shares: RwLock::new(s),
+            fail_enter: Default::default(),
+            conflict_enter: Default::default(),
+            b_calls: 0.into(),
+            s_calls: 0.into(),
+        }
+    }
+    fn calls(&self) -> (usize, usize) {
+        (
+            self.b_calls.load(Ordering::Acquire),
+            self.s_calls.load(Ordering::Acquire),
+        )
+    }
+}
 impl ContainerDirectory for StubCatalog {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
+    fn containers(&self, kind: CK) -> Result<Vec<Container>> {
         Ok(match kind {
-            ContainerKind::Bucket => self.buckets.clone(),
-            ContainerKind::Share => self.shares.clone(),
+            CK::Bucket => {
+                self.b_calls.fetch_add(1, Ordering::AcqRel);
+                self.buckets.read_or_recover().clone()
+            }
+            CK::Share => {
+                self.s_calls.fetch_add(1, Ordering::AcqRel);
+                self.shares.read_or_recover().clone()
+            }
         })
     }
-    fn create(&self, _: Create) -> Result<Container> {
-        Err(Error::Unauthorized)
-    }
-    fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
-        Err(Error::Unauthorized)
-    }
-    fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if self.fail_enter.contains(&dataset.0) {
-            return Err(Error::ResourceExhausted("dataset busy".into()));
+    stub_err! { Error::Unauthorized; fn create(Create) -> Result<Container>; fn delete(CK, &str, u64) -> Result<()>; }
+    fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
+        if self.fail_enter.read_or_recover().contains(&ds.0) {
+            return Err(Error::ResourceExhausted("busy".into()));
         }
-        Ok(Box::new(()))
+        if self.conflict_enter.read_or_recover().contains(&ds.0) {
+            return Err(Error::Conflict("closing".into()));
+        }
+        self.buckets
+            .read_or_recover()
+            .iter()
+            .chain(self.shares.read_or_recover().iter())
+            .any(|c| c.dataset == ds.0)
+            .then(|| Box::new(()) as Box<dyn Send + Sync>)
+            .ok_or(Error::NotFound)
     }
 }
 
-struct StubObjects {
-    rows: BTreeMap<u64, Vec<(String, u64, u64)>>,
+struct StubObjects(BTreeMap<u64, Vec<(String, u64, u64)>>);
+impl StubObjects {
+    fn info(ds: DatasetId, k: String, sz: u64, mt: u64) -> Result<ObjectInfo> {
+        ObjectInfo::from_file(
+            ds,
+            k,
+            FileReference {
+                export_id: [1; 16],
+                inode: 1,
+                generation: 1,
+                change: 1,
+            },
+            sz,
+            Some(ChunkId::from_bytes(b"x")),
+            vec![],
+            Some(mt),
+        )
+    }
 }
-
 impl ObjectService for StubObjects {
-    fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
-        Err(Error::NotFound)
-    }
-    fn put_object(
-        &self,
-        _: DatasetId,
-        _: &str,
-        _: &mut dyn Read,
-        _: ObjectCondition,
-        _: &[u8],
-    ) -> Result<ObjectInfo> {
-        Err(Error::Unauthorized)
+    fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
+        let (k, sz, mt) = self
+            .0
+            .get(&ds.0)
+            .and_then(|v| v.iter().find(|(k, _, _)| k == key))
+            .ok_or(Error::NotFound)?;
+        Self::info(ds, k.clone(), *sz, *mt)
     }
     fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
-        Err(Error::NotFound)
-    }
-    fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
-        Err(Error::Unauthorized)
+        Ok(())
     }
     fn list_objects(
         &self,
-        dataset: DatasetId,
-        prefix: &str,
+        ds: DatasetId,
+        pfx: &str,
         after: Option<&str>,
-        limit: usize,
+        lim: usize,
     ) -> Result<ObjectPage> {
-        let entries = self.rows.get(&dataset.0).cloned().unwrap_or_default();
-        let mut objects: Vec<ObjectInfo> = entries
+        let mut objects: Vec<_> = self
+            .0
+            .get(&ds.0)
             .into_iter()
-            .filter(|(k, _, _)| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-            .take(limit + 1)
-            .map(|(k, size, mtime)| {
-                ObjectInfo::from_file(
-                    dataset,
-                    k,
-                    FileReference {
-                        export_id: [1; 16],
-                        inode: 1,
-                        generation: 1,
-                        change: 1,
-                    },
-                    size,
-                    Some(ChunkId::from_bytes(b"x")),
-                    Vec::new(),
-                    Some(mtime),
-                )
-                .unwrap()
-            })
+            .flatten()
+            .filter(|(k, _, _)| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
+            .take(lim + 1)
+            .map(|(k, sz, mt)| Self::info(ds, k.clone(), *sz, *mt).unwrap())
             .collect();
-        let next_cursor = if objects.len() > limit {
-            objects.pop();
-            objects.last().map(|o| o.key.clone())
-        } else {
-            None
-        };
+        let next_cursor = (objects.len() > lim)
+            .then(|| {
+                objects.pop();
+                objects.last().map(|o| o.key.clone())
+            })
+            .flatten();
         Ok(ObjectPage {
             objects,
             next_cursor,
         })
     }
-    fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
-        Err(Error::Unauthorized)
-    }
+    stub_err! { Error::Unauthorized; fn put_object(DatasetId, &str, &mut dyn Read, ObjectCondition, &[u8]) -> Result<ObjectInfo>; fn delete_object(DatasetId, &str, ObjectCondition) -> Result<()>; fn rename_object(DatasetId, &str, &str) -> Result<()>; }
 }
 
 struct StubFiles {
     dataset: u64,
     fail_export: bool,
+    export_calls: AtomicUsize,
     attrs: BTreeMap<u64, FileAttributes>,
     dirs: BTreeMap<u64, Vec<DirEntry>>,
 }
-
-fn make_attrs(inode: u64, kind: FileKind, size: u64, mtime_s: i64) -> FileAttributes {
-    FileAttributes {
-        inode,
-        generation: 1,
-        kind,
-        size,
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        nlink: 1,
-        change: 1,
-        atime: FileTime::default(),
-        mtime: FileTime {
-            seconds: mtime_s,
-            nanos: 0,
-        },
-        ctime: FileTime::default(),
-        exclusive_verifier: None,
-    }
+fn attrs(inode: u64, kind: &str, size: u64, sec: i64) -> FileAttributes {
+    serde_json::from_str(&format!(r#"{{"inode":{inode},"generation":1,"kind":"{kind}","size":{size},"mode":420,"uid":0,"gid":0,"nlink":1,"change":1,"atime":{{"seconds":0,"nanos":0}},"mtime":{{"seconds":{sec},"nanos":0}},"ctime":{{"seconds":0,"nanos":0}},"exclusive_verifier":null}}"#)).unwrap()
 }
-
 impl FilesMetaPort for StubFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
+        self.export_calls.fetch_add(1, Ordering::AcqRel);
         if self.fail_export {
             return Err(FilesError::io("offline"));
         }
@@ -154,321 +171,237 @@ impl FilesMetaPort for StubFiles {
             write_batch_limit: None,
         })
     }
-    fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-        self.attrs.get(&inode).cloned().ok_or(FilesError::NotFound)
+    fn getattr(&self, ino: u64) -> FilesResult<FileAttributes> {
+        self.attrs.get(&ino).cloned().ok_or(FilesError::NotFound)
     }
-    fn lookup(&self, _: u64, _: &str) -> FilesResult<u64> {
-        Err(FilesError::NotFound)
-    }
-    fn parent(&self, _: u64) -> FilesResult<u64> {
-        Err(FilesError::NotFound)
-    }
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        let list = self.dirs.get(&directory).cloned().unwrap_or_default();
-        let mut entries: Vec<_> = list
+    fn readdir(&self, dir: u64, after: u64, lim: usize) -> FilesResult<DirPage> {
+        let mut entries: Vec<_> = self
+            .dirs
+            .get(&dir)
             .into_iter()
-            .filter(|e| e.cookie > after_cookie)
-            .take(limit + 1)
+            .flatten()
+            .filter(|e| e.cookie > after)
+            .take(lim + 1)
+            .cloned()
             .collect();
-        let eof = entries.len() <= limit;
+        let eof = entries.len() <= lim;
         if !eof {
             entries.pop();
         }
         Ok(DirPage { entries, eof })
     }
-    fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
-        Err(FilesError::NotFound)
+    ret_stub! {
+        fn readdir_names(u64, Option<&str>, usize) -> FilesResult<DirPage> = DirPage { entries: vec![], eof: true };
+        fn open(u64) -> FilesResult<()> = (); fn close(u64) -> FilesResult<()> = ();
     }
-    fn create(
-        &self,
-        _: u64,
-        _: &str,
-        _: FileKind,
-        _: &FileSetAttributes,
-        _: Option<[u8; 8]>,
-    ) -> FilesResult<u64> {
-        Err(FilesError::ReadOnly)
-    }
-    fn remove(&self, _: u64, _: &str) -> FilesResult<()> {
-        Err(FilesError::ReadOnly)
-    }
-    fn remove_checked(
-        &self,
-        _: u64,
-        _: &str,
-        _: contracts::files::EntryCondition,
-    ) -> FilesResult<()> {
-        Err(FilesError::ReadOnly)
-    }
-    fn rename(&self, _: u64, _: &str, _: u64, _: &str) -> FilesResult<()> {
-        Err(FilesError::ReadOnly)
-    }
-    fn rename_checked(
-        &self,
-        _: u64,
-        _: &str,
-        _: u64,
-        _: &str,
-        _: contracts::files::EntryCondition,
-        _: contracts::files::EntryCondition,
-    ) -> FilesResult<()> {
-        Err(FilesError::ReadOnly)
-    }
-    fn setattr(&self, _: u64, _: &FileSetAttributes) -> FilesResult<()> {
-        Err(FilesError::ReadOnly)
-    }
-    fn readlink(&self, _: u64) -> FilesResult<String> {
-        Err(FilesError::NotFound)
-    }
-    fn link(&self, _: u64, _: u64, _: &str) -> FilesResult<()> {
-        Err(FilesError::ReadOnly)
-    }
-    fn open(&self, _: u64) -> FilesResult<()> {
-        Ok(())
-    }
-    fn close(&self, _: u64) -> FilesResult<()> {
-        Ok(())
-    }
+    stub_err! { FilesError::NotFound; fn lookup(u64, &str) -> FilesResult<u64>; fn parent(u64) -> FilesResult<u64>; fn readlink(u64) -> FilesResult<String>; }
+    stub_err! { FilesError::ReadOnly; fn create(u64, &str, FileKind, &FileSetAttributes, Option<[u8; 8]>) -> FilesResult<u64>; fn remove(u64, &str) -> FilesResult<()>; fn remove_checked(u64, &str, EntryCondition) -> FilesResult<()>; fn rename(u64, &str, u64, &str) -> FilesResult<()>; fn rename_checked(u64, &str, u64, &str, EntryCondition, EntryCondition) -> FilesResult<()>; fn setattr(u64, &FileSetAttributes) -> FilesResult<()>; fn link(u64, u64, &str) -> FilesResult<()>; }
 }
-
 impl FilesIoPort for StubFiles {
-    fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
-        Err(FilesError::ReadOnly)
-    }
-    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
-        Err(FilesError::NotFound)
-    }
-    fn read_version(&self, _: u64, _: u64, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
-        Err(FilesError::NotFound)
-    }
-    fn write(&self, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
-        Err(FilesError::ReadOnly)
-    }
-    fn write_checked(&self, _: u64, _: u64, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
-        Err(FilesError::ReadOnly)
-    }
-    fn replace_file(
-        &self,
-        _: u64,
-        _: &str,
-        _: contracts::files::EntryCondition,
-        _: &[u8],
-        _: Option<&[contracts::FileProperty]>,
-        _: &mut dyn Read,
-    ) -> FilesResult<FileAttributes> {
-        Err(FilesError::ReadOnly)
-    }
-    fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        Err(WriteGroupError::Failed {
-            error: FilesError::ReadOnly,
-        })
-    }
+    stub_err! { FilesError::NotFound; fn read(u64, u64, &mut [u8]) -> FilesResult<usize>; fn read_version(u64, u64, u64, u64, &mut [u8]) -> FilesResult<usize>; }
+    stub_err! { FilesError::ReadOnly; fn commit(u64, u64, u32) -> FilesResult<()>; fn write(u64, u64, &[u8]) -> FilesResult<usize>; fn write_checked(u64, u64, u64, u64, &[u8]) -> FilesResult<usize>; fn replace_file(u64, &str, EntryCondition, &[u8], Option<&[contracts::FileProperty]>, &mut dyn Read) -> FilesResult<FileAttributes>; }
+    stub_err! { WriteGroupError::Failed { error: FilesError::ReadOnly }; fn write_group(&[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError>; }
 }
-
 impl FilesPropertyPort for StubFiles {
-    fn properties_get(&self, _: u64) -> FilesResult<Vec<contracts::FileProperty>> {
-        Ok(Vec::new())
-    }
-    fn properties_patch(
-        &self,
-        _: u64,
-        _: &str,
-        _: contracts::files::EntryCondition,
-        _: &[PropertyChange],
-    ) -> FilesResult<FileAttributes> {
-        Err(FilesError::ReadOnly)
-    }
-    fn metadata_for_version(
-        &self,
-        _: u64,
-        _: u64,
-        _: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        Err(FilesError::NotFound)
-    }
+    ret_stub! { fn properties_get(u64) -> FilesResult<Vec<contracts::FileProperty>> = vec![]; }
+    stub_err! { FilesError::ReadOnly; fn properties_patch(u64, &str, EntryCondition, &[PropertyChange]) -> FilesResult<FileAttributes>; }
+    stub_err! { FilesError::NotFound; fn metadata_for_version(u64, u64, u64) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)>; }
 }
-
 impl FilesTreePort for StubFiles {
-    fn tree_epoch(&self) -> FilesResult<u64> {
-        Ok(1)
-    }
-    fn tree_edit(&self, _: &TreeEditRequest, _: &AtomicBool) -> FilesResult<FileAttributes> {
-        Err(FilesError::ReadOnly)
+    ret_stub! { fn tree_epoch() -> FilesResult<u64> = 1; }
+    stub_err! { FilesError::ReadOnly; fn tree_edit(&TreeEditRequest, &AtomicBool) -> FilesResult<FileAttributes>; }
+}
+
+fn ctr(kind: CK, name: &str, dataset: u64, slot: u32, read_only: bool) -> Container {
+    Container {
+        kind,
+        name: name.into(),
+        id: if kind == CK::Share {
+            format!("share-{name}")
+        } else {
+            name.into()
+        },
+        dataset,
+        revision: 1,
+        slot,
+        read_only,
     }
 }
 
 #[test]
-fn bucket_usage_enforces_scan_cap_and_null_vs_zero() {
-    let mut fail_enter = BTreeSet::new();
-    fail_enter.insert(3);
-    let catalog = Arc::new(StubCatalog {
-        buckets: vec![
-            Container {
-                kind: ContainerKind::Bucket,
-                name: "empty".into(),
-                id: "empty".into(),
-                dataset: 1,
-                revision: 1,
-                slot: 0,
-                read_only: false,
-            },
-            Container {
-                kind: ContainerKind::Bucket,
-                name: "large".into(),
-                id: "large".into(),
-                dataset: 2,
-                revision: 1,
-                slot: 1,
-                read_only: false,
-            },
-            Container {
-                kind: ContainerKind::Bucket,
-                name: "offline".into(),
-                id: "offline".into(),
-                dataset: 3,
-                revision: 1,
-                slot: 2,
-                read_only: true,
-            },
-        ],
-        shares: Vec::new(),
-        fail_enter,
-    });
-    let mut rows = BTreeMap::new();
-    rows.insert(1, Vec::new());
-    rows.insert(
-        2,
-        vec![
-            ("k1".into(), 100, 10),
-            ("k2".into(), 200, 20),
-            ("k3".into(), 300, 30),
-        ],
+fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
+    let cat = Arc::new(StubCatalog::new(
+        vec![ctr(CK::Bucket, "alpha", 1, 0, false)],
+        vec![ctr(CK::Share, "root", 99, 0, false)],
+    ));
+    let rows = BTreeMap::from([
+        (1, vec![("hello.txt".into(), 12, 10)]),
+        (2, vec![("new.txt".into(), 12, 10)]),
+        (3, vec![("moved.txt".into(), 12, 10)]),
+    ]);
+    let st = RemoteBucketStorage::new(Arc::clone(&cat) as _, Arc::new(StubObjects(rows)));
+    assert!(
+        st.buckets() == ["alpha"]
+            && st.shares().len() == 1
+            && st.supports_mkdir("alpha")
+            && st.stat("alpha", "hello.txt").unwrap().name == "hello.txt"
+            && UserCatalog::list(&st, "alpha", "", None, 16)
+                .unwrap()
+                .objects
+                .len()
+                == 1
+            && cat.calls() == (1, 1)
     );
-    let storage = RemoteBucketStorage::new(catalog, Arc::new(StubObjects { rows }));
-    let (spaces, list_truncated) = storage.collect_usage(None, 2).unwrap();
-    assert!(!list_truncated);
-    assert_eq!(spaces.len(), 3);
+    st.invalidate_cache();
+    assert!(st.supports_mkdir("alpha") && cat.calls() == (2, 2));
+    st.set_buckets_ttl(Duration::ZERO);
+    assert!(st.buckets().len() == 1 && cat.calls().0 == 3);
+    st.set_buckets_ttl(CONTAINER_CACHE_TTL);
+    cat.buckets
+        .write_or_recover()
+        .push(ctr(CK::Bucket, "beta", 2, 1, false));
+    assert_eq!(st.stat("beta", "new.txt").unwrap().name, "new.txt");
+    cat.conflict_enter.write_or_recover().insert(2);
+    cat.buckets.write_or_recover()[1] = ctr(CK::Bucket, "beta", 3, 1, false);
+    assert_eq!(st.stat("beta", "moved.txt").unwrap().name, "moved.txt");
+    cat.buckets.write_or_recover().retain(|b| b.name != "beta");
+    assert!(matches!(st.stat("beta", "moved.txt"), Err(Error::NotFound)) && cat.calls().0 == 6);
 
-    let empty = spaces.iter().find(|s| s.name == "empty").unwrap();
-    assert_eq!(empty.logical_bytes, Some(0));
-    assert_eq!(empty.item_count, Some(0));
-    assert_eq!(empty.stored_bytes, None);
-    assert!(!empty.truncated);
-
-    let large = spaces.iter().find(|s| s.name == "large").unwrap();
-    assert_eq!(large.logical_bytes, Some(300));
-    assert_eq!(large.item_count, Some(2));
-    assert_eq!(large.updated_at_ms, Some(20_000));
-    assert!(large.truncated);
-
-    let offline = spaces.iter().find(|s| s.name == "offline").unwrap();
-    assert_eq!(offline.logical_bytes, None);
-    assert_eq!(offline.item_count, None);
-    assert!(offline.truncated);
+    let cat2 = Arc::new(StubCatalog::new(
+        vec![
+            ctr(CK::Bucket, "empty", 1, 0, false),
+            ctr(CK::Bucket, "large", 2, 1, false),
+            ctr(CK::Bucket, "offline", 3, 2, true),
+        ],
+        vec![],
+    ));
+    cat2.fail_enter.write_or_recover().insert(3);
+    let rows2 = BTreeMap::from([
+        (1, vec![]),
+        (
+            2,
+            vec![
+                ("k1".into(), 100, 10),
+                ("k2".into(), 200, 20),
+                ("k3".into(), 300, 30),
+            ],
+        ),
+    ]);
+    let (sp, trunc) = RemoteBucketStorage::new(cat2, Arc::new(StubObjects(rows2)))
+        .collect_usage(None, 2)
+        .unwrap();
+    let get = |n: &str| sp.iter().find(|s| s.name == n).unwrap();
+    let (e, l, o) = (get("empty"), get("large"), get("offline"));
+    assert!(
+        !trunc
+            && sp.len() == 3
+            && e.logical_bytes == Some(0)
+            && e.item_count == Some(0)
+            && e.stored_bytes.is_none()
+            && !e.truncated
+            && l.logical_bytes == Some(300)
+            && l.item_count == Some(2)
+            && l.updated_at_ms == Some(20_000)
+            && l.truncated
+            && o.logical_bytes.is_none()
+            && o.item_count.is_none()
+            && o.truncated
+    );
 }
 
 #[test]
-fn share_usage_deduplicates_hardlinks_and_caps_traversal() {
-    let catalog = Arc::new(StubCatalog {
-        buckets: Vec::new(),
-        shares: vec![
-            Container {
-                kind: ContainerKind::Share,
-                name: "docs".into(),
-                id: "share-docs".into(),
-                dataset: 10,
-                revision: 1,
-                slot: 0,
-                read_only: false,
-            },
-            Container {
-                kind: ContainerKind::Share,
-                name: "down".into(),
-                id: "share-down".into(),
-                dataset: 11,
-                revision: 1,
-                slot: 1,
-                read_only: true,
-            },
-        ],
-        fail_enter: BTreeSet::new(),
-    });
-
-    let mut attrs = BTreeMap::new();
-    attrs.insert(1, make_attrs(1, FileKind::Directory, 0, 10));
-    attrs.insert(2, make_attrs(2, FileKind::Directory, 0, 10));
-    attrs.insert(3, make_attrs(3, FileKind::File, 512, 100));
-    attrs.insert(4, make_attrs(4, FileKind::File, 256, 200));
-
-    let mut dirs = BTreeMap::new();
-    dirs.insert(
-        1,
-        vec![
-            DirEntry {
-                cookie: 1,
-                name: "sub".into(),
-                inode: 2,
-            },
-            DirEntry {
-                cookie: 2,
-                name: "a.txt".into(),
-                inode: 3,
-            },
-            // Hardlink to inode 3 must NOT be double-counted.
-            DirEntry {
-                cookie: 3,
-                name: "a-link.txt".into(),
-                inode: 3,
-            },
-        ],
-    );
-    dirs.insert(
-        2,
-        vec![DirEntry {
-            cookie: 1,
-            name: "b.txt".into(),
-            inode: 4,
-        }],
-    );
-
-    let files_ok = Arc::new(StubFiles {
+fn share_cache_export_info_and_usage_hardlink_dedup() {
+    let cat = Arc::new(StubCatalog::new(
+        vec![],
+        vec![ctr(CK::Share, "docs", 10, 1, false)],
+    ));
+    let de = |cookie, name: &str, inode| DirEntry {
+        cookie,
+        name: name.into(),
+        inode,
+    };
+    let f10 = Arc::new(StubFiles {
         dataset: 10,
         fail_export: false,
-        attrs,
-        dirs,
+        export_calls: 0.into(),
+        attrs: BTreeMap::from([
+            (1, attrs(1, "directory", 0, 10)),
+            (2, attrs(2, "directory", 0, 10)),
+            (3, attrs(3, "file", 512, 100)),
+            (4, attrs(4, "file", 256, 200)),
+        ]),
+        dirs: BTreeMap::from([
+            (
+                1,
+                vec![de(1, "sub", 2), de(2, "a.txt", 3), de(3, "a-link.txt", 3)],
+            ),
+            (2, vec![de(1, "b.txt", 4)]),
+        ]),
     });
-    let files_down = Arc::new(StubFiles {
+    let f11 = Arc::new(StubFiles {
         dataset: 11,
+        fail_export: false,
+        export_calls: 0.into(),
+        attrs: BTreeMap::from([(1, attrs(1, "directory", 0, 10))]),
+        dirs: Default::default(),
+    });
+    let f12 = Arc::new(StubFiles {
+        dataset: 12,
         fail_export: true,
-        attrs: BTreeMap::new(),
-        dirs: BTreeMap::new(),
+        export_calls: 0.into(),
+        attrs: Default::default(),
+        dirs: Default::default(),
     });
-
-    let factory: Arc<FilesPortFactory> = Arc::new(move |ds: DatasetId| -> Arc<dyn FilesPort> {
-        if ds.0 == 10 {
-            files_ok.clone()
-        } else {
-            files_down.clone()
-        }
+    let (a10, a11, a12) = (Arc::clone(&f10), Arc::clone(&f11), Arc::clone(&f12));
+    let factory: Arc<FilesPortFactory> = Arc::new(move |ds| match ds.0 {
+        10 => Arc::clone(&a10) as _,
+        11 => Arc::clone(&a11) as _,
+        _ => Arc::clone(&a12) as _,
     });
+    let st = RemoteFileShareStorage::new(Arc::clone(&cat) as _, factory, "127.0.0.1".into(), 2049);
 
-    let shares = RemoteFileShareStorage::new(catalog, factory, "127.0.0.1".into(), 2049);
-    let (full, _) = shares.collect_usage(None, 64, 16).unwrap();
-    let docs = full.iter().find(|s| s.id == "share-docs").unwrap();
-    assert_eq!(docs.logical_bytes, Some(768));
-    assert_eq!(docs.item_count, Some(2));
-    assert_eq!(docs.updated_at_ms, Some(200_000));
-    assert!(!docs.truncated);
+    let _b = st.bind("docs").unwrap();
+    assert!(
+        st.shares().len() == 1
+            && st.stat("docs", "").unwrap().kind == "directory"
+            && st.list("docs", "", None, 32).unwrap().entries.is_empty()
+            && cat.calls().1 == 1
+            && f10.export_calls.load(Ordering::Acquire) == 1
+    );
+    st.invalidate_cache();
+    assert_eq!(st.shares().len(), 1);
+    st.shares_cache.set_ttl(Duration::ZERO);
+    assert_eq!(st.stat("docs", "").unwrap().kind, "directory");
+    st.shares_cache.set_ttl(CONTAINER_CACHE_TTL);
+    cat.shares
+        .write_or_recover()
+        .push(ctr(CK::Share, "media", 11, 2, false));
+    assert_eq!(st.stat("media", "").unwrap().kind, "directory");
+    cat.conflict_enter.write_or_recover().insert(11);
+    cat.shares.write_or_recover().retain(|c| c.name != "media");
+    assert!(matches!(st.stat("media", ""), Err(Error::NotFound)) && cat.calls().1 == 5);
 
-    let down = full.iter().find(|s| s.id == "share-down").unwrap();
-    assert_eq!(down.logical_bytes, None);
-    assert_eq!(down.item_count, None);
-    assert!(down.truncated);
-
-    // Tight item cap marks truncated=true.
-    let (capped, _) = shares
-        .collect_usage(Some(&["share-docs".into()]), 2, 16)
-        .unwrap();
-    assert_eq!(capped.len(), 1);
-    assert!(capped[0].truncated);
+    cat.shares
+        .write_or_recover()
+        .push(ctr(CK::Share, "down", 12, 3, true));
+    st.invalidate_cache();
+    let (full, _) = st.collect_usage(None, 64, 16).unwrap();
+    let (docs, down) = (
+        full.iter().find(|s| s.id == "share-docs").unwrap(),
+        full.iter().find(|s| s.id == "share-down").unwrap(),
+    );
+    assert!(
+        docs.logical_bytes == Some(768)
+            && docs.item_count == Some(2)
+            && docs.updated_at_ms == Some(200_000)
+            && !docs.truncated
+            && down.logical_bytes.is_none()
+            && down.item_count.is_none()
+            && down.truncated
+            && st
+                .collect_usage(Some(&["share-docs".into()]), 2, 16)
+                .unwrap()
+                .0[0]
+                .truncated
+    );
 }

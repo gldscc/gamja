@@ -8,7 +8,7 @@ pub(crate) mod response_helpers;
 pub(crate) mod state_store;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use model::time::{unix_now_ms as now_ms, unix_now_secs as now_secs};
 use model::{Error, Result};
