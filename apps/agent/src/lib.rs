@@ -53,12 +53,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
 
 fn serve_blocking(config: AgentConfig) -> Result<()> {
     let node = AgentNode::start(config)?;
-    eprintln!(
-        "gamja-agent ready: node_id={} pool_id={} rpc={} metrics={:?}",
-        node.node_id(),
-        node.pool_id_hex(),
-        node.rpc_addr(),
-        node.metrics_addr()
+    let pool_id = node.pool_id_hex();
+    let rpc_addr = node.rpc_addr();
+    let metrics_addr = node.metrics_addr();
+    model::log::info(
+        "gamja-agent",
+        "ready",
+        &[
+            model::log::Field::str("node_id", node.node_id()),
+            model::log::Field::str("pool_id", &pool_id),
+            model::log::Field::display("rpc", &rpc_addr),
+            model::log::Field::debug("metrics", &metrics_addr),
+        ],
     );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

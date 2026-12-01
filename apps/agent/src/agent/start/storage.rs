@@ -54,14 +54,17 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     config.validate()?;
     let limits = config.limits.build()?;
     let zero_knob = resolve_zero_knob_limits(config, &limits);
-    eprintln!(
-        "gamja-agent zero-knob tuning: node_id={} ram={} max_conn={} memtable={} wal_gc={} bg_threads={}",
-        config.node_id,
-        zero_knob.hardware.effective_ram_bytes,
-        zero_knob.max_connections,
-        zero_knob.memtable_budget_bytes,
-        zero_knob.wal_group_commit_max,
-        zero_knob.background_worker_threads,
+    model::log::info(
+        "gamja-agent",
+        "zero-knob tuning",
+        &[
+            model::log::Field::str("node_id", &config.node_id),
+            model::log::Field::u64("ram", zero_knob.hardware.effective_ram_bytes),
+            model::log::Field::usize("max_conn", zero_knob.max_connections),
+            model::log::Field::u64("memtable", zero_knob.memtable_budget_bytes),
+            model::log::Field::usize("wal_gc", zero_knob.wal_group_commit_max),
+            model::log::Field::usize("bg_threads", zero_knob.background_worker_threads),
+        ],
     );
 
     let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));

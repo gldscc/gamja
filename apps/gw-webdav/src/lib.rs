@@ -57,10 +57,15 @@ fn serve_blocking(config: WebdavGatewayConfig) -> Result<()> {
         runtime,
         || async move {
             let node = WebdavGatewayNode::start(config).await?;
-            eprintln!(
-                "gamja-gw-webdav ready: webdav={} metrics={:?}",
-                node.webdav_addr(),
-                node.metrics_addr()
+            let webdav_addr = node.webdav_addr();
+            let metrics_addr = node.metrics_addr();
+            model::log::info(
+                "gamja-gw-webdav",
+                "ready",
+                &[
+                    model::log::Field::display("webdav", &webdav_addr),
+                    model::log::Field::debug("metrics", &metrics_addr),
+                ],
             );
             Ok(node)
         },

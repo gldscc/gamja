@@ -67,7 +67,7 @@ where
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{bin_name}: {error}");
+            model::log::error(bin_name, &error.to_string(), &[]);
             ExitCode::FAILURE
         }
     }

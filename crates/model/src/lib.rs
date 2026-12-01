@@ -9,6 +9,7 @@ pub mod encoding;
 pub mod hex;
 pub mod io;
 pub mod lock_order;
+pub mod log;
 mod object;
 pub mod pattern;
 mod publication;

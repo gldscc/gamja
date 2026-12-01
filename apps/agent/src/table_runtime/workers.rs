@@ -223,7 +223,11 @@ where
         if let Err(err) = step()
             && !is_skippable_worker_err(&err)
         {
-            eprintln!("gamja-agent: table background worker tick skipped: {err}");
+            model::log::warn(
+                "gamja-agent",
+                "table background worker tick skipped",
+                &[model::log::Field::display("error", &err)],
+            );
         }
     }
     Ok(())

@@ -56,10 +56,15 @@ fn serve_blocking(config: RegistryGatewayConfig) -> Result<()> {
         runtime,
         || async move {
             let node = RegistryGatewayNode::start(config).await?;
-            eprintln!(
-                "gamja-gw-registry ready: registry={} metrics={:?}",
-                node.registry_addr(),
-                node.metrics_addr()
+            let registry_addr = node.registry_addr();
+            let metrics_addr = node.metrics_addr();
+            model::log::info(
+                "gamja-gw-registry",
+                "ready",
+                &[
+                    model::log::Field::display("registry", &registry_addr),
+                    model::log::Field::debug("metrics", &metrics_addr),
+                ],
             );
             Ok(node)
         },

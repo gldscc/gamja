@@ -177,13 +177,16 @@ impl Token {
         if let Some((permit, timing)) = self.permit.lock_or_recover().take() {
             drop(permit);
             if let Some(timing) = timing {
-                eprintln!(
-                    "s3_slot status={} flushed={} slot_us={} admission_us={} handler_us={}",
-                    timing.status,
-                    u8::from(flushed),
-                    timing.admitted.elapsed().as_micros(),
-                    timing.queued.as_micros(),
-                    timing.handler.as_micros(),
+                model::log::info(
+                    "s3_slot",
+                    "released",
+                    &[
+                        model::log::Field::u64("status", u64::from(timing.status)),
+                        model::log::Field::u64("flushed", u64::from(flushed)),
+                        model::log::Field::u128("slot_us", timing.admitted.elapsed().as_micros()),
+                        model::log::Field::u128("admission_us", timing.queued.as_micros()),
+                        model::log::Field::u128("handler_us", timing.handler.as_micros()),
+                    ],
                 );
             }
         }

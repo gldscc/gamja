@@ -70,9 +70,17 @@ fn serve_blocking(config: AutopilotAppConfig) -> Result<()> {
         GatewayRuntime::multi_thread(2),
         || async move {
             let node = AutopilotNode::start(config).await?;
-            eprintln!("gamja-autopilot listening on http://{}", node.http_addr());
+            model::log::info(
+                "gamja-autopilot",
+                &format!("listening on http://{}", node.http_addr()),
+                &[model::log::Field::display("http", &node.http_addr())],
+            );
             if let Some(metrics) = node.metrics_addr() {
-                eprintln!("gamja-autopilot probes/metrics listening on http://{metrics}");
+                model::log::info(
+                    "gamja-autopilot",
+                    &format!("probes/metrics listening on http://{metrics}"),
+                    &[model::log::Field::display("metrics", &metrics)],
+                );
             }
             Ok(node)
         },

@@ -121,7 +121,11 @@ impl Drop for CsiSocket {
 
 async fn shutdown() {
     if let Err(error) = transport::wait_shutdown_signal().await {
-        eprintln!("gamja-csi: shutdown signal listener failed: {error}");
+        model::log::error(
+            "gamja-csi",
+            "shutdown signal listener failed",
+            &[model::log::Field::display("error", &error)],
+        );
     }
 }
 
@@ -242,7 +246,7 @@ async fn main() -> ExitCode {
         return match lane_rpc::command(request).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("gamja-csi: {error}");
+                model::log::error("gamja-csi", &error.to_string(), &[]);
                 ExitCode::FAILURE
             }
         };
@@ -276,7 +280,7 @@ async fn main() -> ExitCode {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("gamja-csi: {error}");
+                model::log::error("gamja-csi", &error.to_string(), &[]);
                 ExitCode::FAILURE
             }
         };
@@ -285,13 +289,13 @@ async fn main() -> ExitCode {
         && cmd == "probe"
     {
         let Some(url) = url.to_str() else {
-            eprintln!("gamja-csi: probe URL must be UTF-8");
+            model::log::error("gamja-csi", "probe URL must be UTF-8", &[]);
             return ExitCode::FAILURE;
         };
         return match transport::probe_loopback(url) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("gamja-csi: {error}");
+                model::log::error("gamja-csi", &error.to_string(), &[]);
                 ExitCode::FAILURE
             }
         };
@@ -308,7 +312,7 @@ async fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("gamja-csi: {error}");
+                model::log::error("gamja-csi", &error.to_string(), &[]);
                 ExitCode::FAILURE
             }
         };
@@ -323,14 +327,16 @@ async fn main() -> ExitCode {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("gamja-csi: {error}");
+                model::log::error("gamja-csi", &error.to_string(), &[]);
                 ExitCode::FAILURE
             }
         };
     }
     let [role, config] = args.as_slice() else {
-        eprintln!(
-            "usage: gamja-csi controller|node <config.toml> | relocate-lane <socket> <prepare|catch-up|hold|cut-over|resume|complete> <document> [grant.json] | publish-relocation <config.toml> <move.toml> | hold-relocation|hold-lane-relocation|fence-relocation|publish-live-relocation <config.toml> <intent.toml> | resume-relocation <config.toml> <intent.toml> <grant.json>"
+        model::log::error(
+            "gamja-csi",
+            "usage: gamja-csi controller|node <config.toml> | relocate-lane <socket> <prepare|catch-up|hold|cut-over|resume|complete> <document> [grant.json] | publish-relocation <config.toml> <move.toml> | hold-relocation|hold-lane-relocation|fence-relocation|publish-live-relocation <config.toml> <intent.toml> | resume-relocation <config.toml> <intent.toml> <grant.json>",
+            &[],
         );
         return ExitCode::FAILURE;
     };
@@ -343,7 +349,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("gamja-csi: {error}");
+            model::log::error("gamja-csi", &error.to_string(), &[]);
             ExitCode::FAILURE
         }
     }

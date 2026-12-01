@@ -71,10 +71,15 @@ fn serve_blocking(config: TableGatewayConfig) -> Result<()> {
         runtime,
         || async move {
             let node = TableGatewayNode::start(config).await?;
-            eprintln!(
-                "gamja-gw-table ready: http={} metrics={:?}",
-                node.http_addr(),
-                node.metrics_addr()
+            let http_addr = node.http_addr();
+            let metrics_addr = node.metrics_addr();
+            model::log::info(
+                "gamja-gw-table",
+                "ready",
+                &[
+                    model::log::Field::display("http", &http_addr),
+                    model::log::Field::debug("metrics", &metrics_addr),
+                ],
             );
             Ok(node)
         },

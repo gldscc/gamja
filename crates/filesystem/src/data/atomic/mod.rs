@@ -202,14 +202,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             } else {
                 0
             };
-            eprintln!(
-                "nfs_cow_probe pid={} ready_ns={ready} writer_ns={writer} commit_ns={commit} done_ns={done} operations={} bytes={} max_operations={} max_bytes={} ok={} trace_id={trace_id}",
-                std::process::id(),
-                cost.operations,
-                cost.bytes,
-                limit.operations,
-                limit.bytes,
-                u8::from(result.is_ok())
+            model::log::info(
+                "nfs_cow_probe",
+                "commit",
+                &[
+                    model::log::Field::u64("pid", u64::from(std::process::id())),
+                    model::log::Field::u64("ready_ns", ready),
+                    model::log::Field::u64("writer_ns", writer),
+                    model::log::Field::u64("commit_ns", commit),
+                    model::log::Field::u64("done_ns", done),
+                    model::log::Field::usize("operations", cost.operations),
+                    model::log::Field::usize("bytes", cost.bytes),
+                    model::log::Field::usize("max_operations", limit.operations),
+                    model::log::Field::usize("max_bytes", limit.bytes),
+                    model::log::Field::u64("ok", u64::from(result.is_ok())),
+                    model::log::Field::u64("trace_id", trace_id),
+                ],
             );
         }
         result.map_err(uncertain)?;

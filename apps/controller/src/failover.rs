@@ -57,7 +57,11 @@ impl FailoverReconciler {
             SupervisedWorker::spawn(format!("gamja-ctrl-failover-{node_id}"), move |signal| {
                 while signal.wait_interval(interval) {
                     if let Err(err) = reconcile_once(&consensus) {
-                        eprintln!("gamja-controller: epoch failover check skipped: {err}");
+                        model::log::warn(
+                            "gamja-controller",
+                            "epoch failover check skipped",
+                            &[model::log::Field::display("error", &err)],
+                        );
                     }
                 }
                 Ok(())

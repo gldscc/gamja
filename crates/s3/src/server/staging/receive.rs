@@ -294,17 +294,23 @@ impl Gateway {
                 }
                 let ((put, service), wait, parallel) = input.finish().await?;
                 if trace {
-                    eprintln!(
-                        "s3_wire prepared request={} bytes={} socket_us={} prepare_us={} hash_us={} prepare_queue_us={} parallel_prepare={} md5_batched={} md5_parallel_bytes={}",
-                        request_trace.as_ref().map_or(0, |trace| trace.id()),
-                        staged.bytes,
-                        socket_wait.as_micros(),
-                        service.as_micros(),
-                        hash_time.as_micros(),
-                        wait.as_micros(),
-                        u8::from(parallel),
-                        u8::from(md5_batched),
-                        md5_parallel_bytes
+                    model::log::info(
+                        "s3_wire",
+                        "prepared",
+                        &[
+                            model::log::Field::u64(
+                                "request",
+                                request_trace.as_ref().map_or(0, |trace| trace.id()),
+                            ),
+                            model::log::Field::u64("bytes", staged.bytes),
+                            model::log::Field::u128("socket_us", socket_wait.as_micros()),
+                            model::log::Field::u128("prepare_us", service.as_micros()),
+                            model::log::Field::u128("hash_us", hash_time.as_micros()),
+                            model::log::Field::u128("prepare_queue_us", wait.as_micros()),
+                            model::log::Field::u64("parallel_prepare", u64::from(parallel)),
+                            model::log::Field::u64("md5_batched", u64::from(md5_batched)),
+                            model::log::Field::usize("md5_parallel_bytes", md5_parallel_bytes),
+                        ],
                     );
                 }
                 staged.backing = StagedBacking::Prepared(put);

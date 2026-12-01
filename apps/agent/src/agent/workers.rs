@@ -106,9 +106,13 @@ pub(super) fn epoch_watch_loop(
                 admin.wake_heartbeat();
             }
             Err(err) => {
-                eprintln!(
-                    "gamja-agent: epoch {} quorum self-promotion failed closed: {err}",
-                    epoch_map.epoch
+                model::log::warn(
+                    "gamja-agent",
+                    "quorum self-promotion failed closed",
+                    &[
+                        model::log::Field::u64("epoch", epoch_map.epoch),
+                        model::log::Field::display("error", &err),
+                    ],
                 );
                 last_handled_epoch = epoch_map.epoch;
                 admin.wake_heartbeat();
@@ -243,7 +247,11 @@ pub(super) fn online_gc_loop(
     while signal.wait_interval(interval) {
         let _guard = maintenance.enter(MaintenanceKind::OnlineGc);
         if let Err(err) = engine.try_run_once(OnlineGcRequest::default()) {
-            eprintln!("gamja-agent: background online GC sweep skipped: {err}");
+            model::log::warn(
+                "gamja-agent",
+                "background online GC sweep skipped",
+                &[model::log::Field::display("error", &err)],
+            );
         }
     }
 }
@@ -265,7 +273,11 @@ pub(super) fn scrubber_loop(
             scrubber.scrub_once(None, None)
         };
         if let Err(err) = res {
-            eprintln!("gamja-agent: background P2 bit-rot scrub tick skipped: {err}");
+            model::log::warn(
+                "gamja-agent",
+                "background P2 bit-rot scrub tick skipped",
+                &[model::log::Field::display("error", &err)],
+            );
         }
     }
 }
@@ -277,7 +289,11 @@ pub(super) fn telemetry_loop(
 ) {
     while signal.wait_interval(interval) {
         if let Err(err) = engine.sample_once() {
-            eprintln!("gamja-agent: background P2 telemetry sampling skipped: {err}");
+            model::log::warn(
+                "gamja-agent",
+                "background P2 telemetry sampling skipped",
+                &[model::log::Field::display("error", &err)],
+            );
         }
     }
 }

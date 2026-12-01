@@ -132,7 +132,11 @@ impl Failover {
                 "worker power-off has not been confirmed".into(),
             ));
         }
-        eprintln!("csi_failover revoke_power_verified node={node}");
+        model::log::info(
+            "csi_failover",
+            "revoke_power_verified",
+            &[model::log::Field::str("node", node)],
+        );
         Ok(())
     }
 
@@ -148,11 +152,11 @@ impl Failover {
                         .await
                         .is_err()
                     {
-                        eprintln!("csi_failover confirmation_failed");
+                        model::log::warn("csi_failover", "confirmation_failed", &[]);
                     }
                 }
                 Ok(Ok(_)) => {}
-                _ => eprintln!("csi_failover observation_failed"),
+                _ => model::log::warn("csi_failover", "observation_failed", &[]),
             }
             tokio::time::sleep(self.interval).await;
         }
@@ -166,11 +170,19 @@ impl Failover {
             };
             match self.off_node(worker) {
                 Ok(Some(_)) => {
-                    eprintln!("csi_failover power_off_observed node={name}");
+                    model::log::info(
+                        "csi_failover",
+                        "power_off_observed",
+                        &[model::log::Field::str("node", &name)],
+                    );
                     off.push(name);
                 }
                 Ok(None) => {}
-                Err(_) => eprintln!("csi_failover worker_observation_failed node={name}"),
+                Err(_) => model::log::warn(
+                    "csi_failover",
+                    "worker_observation_failed",
+                    &[model::log::Field::str("node", &name)],
+                ),
             }
         }
         Ok(off)
@@ -189,7 +201,7 @@ impl Failover {
 
     fn confirm_workers(&self, candidates: Vec<String>) {
         let Ok(attached) = self.api.attached_nodes() else {
-            eprintln!("csi_failover confirmation_failed");
+            model::log::warn("csi_failover", "confirmation_failed", &[]);
             return;
         };
         let mut pending = Vec::new();
@@ -204,21 +216,37 @@ impl Failover {
                 Ok(Some(node)) => node,
                 Ok(None) => continue,
                 Err(_) => {
-                    eprintln!("csi_failover worker_observation_failed node={name}");
+                    model::log::warn(
+                        "csi_failover",
+                        "worker_observation_failed",
+                        &[model::log::Field::str("node", name)],
+                    );
                     continue;
                 }
             };
             let newly_tainted = !node.out_of_service();
             if newly_tainted {
-                eprintln!(
-                    "csi_failover power_off_confirmed node={name} kube_ready={}",
-                    node.ready()
+                model::log::info(
+                    "csi_failover",
+                    "power_off_confirmed",
+                    &[
+                        model::log::Field::str("node", name),
+                        model::log::Field::bool("kube_ready", node.ready()),
+                    ],
                 );
                 if self.api.mark_out_of_service(name, node).is_err() {
-                    eprintln!("csi_failover taint_retry node={name}");
+                    model::log::warn(
+                        "csi_failover",
+                        "taint_retry",
+                        &[model::log::Field::str("node", name)],
+                    );
                     continue;
                 }
-                eprintln!("csi_failover out_of_service_published node={name}");
+                model::log::info(
+                    "csi_failover",
+                    "out_of_service_published",
+                    &[model::log::Field::str("node", name)],
+                );
             }
             pending.extend(
                 self.fast_pod_recovery_namespaces
@@ -239,9 +267,13 @@ impl Failover {
                 match self.recover_pods(worker, namespace) {
                     Ok(waiting_for_eviction) => *newly_tainted && waiting_for_eviction,
                     Err(_) => {
-                        eprintln!(
-                            "csi_failover pod_recovery_retry node={} namespace={namespace}",
-                            worker.name
+                        model::log::warn(
+                            "csi_failover",
+                            "pod_recovery_retry",
+                            &[
+                                model::log::Field::str("node", &worker.name),
+                                model::log::Field::str("namespace", namespace),
+                            ],
                         );
                         false
                     }

@@ -398,8 +398,10 @@ async fn drain_shutdown(
             Err(_) => {
                 // A started scan keeps its permit; quiesce waits for actual completion.
                 task.abort();
-                eprintln!(
-                    "S3 multipart cleanup exceeded shutdown wait; awaiting worker quiescence"
+                model::log::warn(
+                    "s3",
+                    "multipart cleanup exceeded shutdown wait; awaiting worker quiescence",
+                    &[],
                 );
             }
         }
@@ -409,8 +411,12 @@ async fn drain_shutdown(
 fn report_cleanup(result: std::result::Result<S3Result<usize>, tokio::task::JoinError>) {
     match result {
         Ok(Ok(_)) => {}
-        Ok(Err(error)) => eprintln!("S3 multipart cleanup failed: {error}"),
-        Err(_) => eprintln!("S3 multipart cleanup worker failed"),
+        Ok(Err(error)) => model::log::warn(
+            "s3",
+            "multipart cleanup failed",
+            &[model::log::Field::display("error", &error)],
+        ),
+        Err(_) => model::log::warn("s3", "multipart cleanup worker failed", &[]),
     }
 }
 

@@ -150,10 +150,13 @@ impl contracts::puts::PutWorker for Gateway {
                 let started = queued.map(|_| std::time::Instant::now());
                 work();
                 if let Some((queued, started)) = queued.zip(started) {
-                    eprintln!(
-                        "s3_put_worker delay_us={} work_us={}",
-                        (started - queued).as_micros(),
-                        started.elapsed().as_micros(),
+                    model::log::info(
+                        "s3_put_worker",
+                        "completed",
+                        &[
+                            model::log::Field::u128("delay_us", (started - queued).as_micros()),
+                            model::log::Field::u128("work_us", started.elapsed().as_micros()),
+                        ],
                     );
                 }
                 Ok(())

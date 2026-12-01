@@ -52,10 +52,15 @@ fn serve_blocking(config: NfsGatewayConfig) -> Result<()> {
     transport::run_sync_gateway(
         || {
             let node = NfsGatewayNode::start(config, None)?;
-            eprintln!(
-                "gamja-gw-nfs ready: nfs={} metrics={:?}",
-                node.nfs_addr(),
-                node.metrics_addr()
+            let nfs_addr = node.nfs_addr();
+            let metrics_addr = node.metrics_addr();
+            model::log::info(
+                "gamja-gw-nfs",
+                "ready",
+                &[
+                    model::log::Field::display("nfs", &nfs_addr),
+                    model::log::Field::debug("metrics", &metrics_addr),
+                ],
             );
             Ok(node)
         },

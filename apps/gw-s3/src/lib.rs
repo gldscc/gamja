@@ -57,10 +57,15 @@ fn serve_blocking(config: S3GatewayConfig) -> Result<()> {
         runtime,
         || async move {
             let node = S3GatewayNode::start(config).await?;
-            eprintln!(
-                "gamja-gw-s3 ready: s3={} metrics={:?}",
-                node.s3_addr(),
-                node.metrics_addr()
+            let s3_addr = node.s3_addr();
+            let metrics_addr = node.metrics_addr();
+            model::log::info(
+                "gamja-gw-s3",
+                "ready",
+                &[
+                    model::log::Field::display("s3", &s3_addr),
+                    model::log::Field::debug("metrics", &metrics_addr),
+                ],
             );
             Ok(node)
         },

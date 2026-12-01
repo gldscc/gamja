@@ -76,7 +76,11 @@ impl HealerWorker {
                     return;
                 }
                 if let Err(err) = cluster.trigger_reconcile() {
-                    eprintln!("gamja-agent: self-healer sweep skipped: {err}");
+                    model::log::warn(
+                        "gamja-agent",
+                        "self-healer sweep skipped",
+                        &[model::log::Field::display("error", &err)],
+                    );
                 }
             },
         )?;
@@ -123,7 +127,11 @@ impl AutoSealWorker {
             interval,
             |cluster| {
                 if let Err(err) = cluster.try_auto_seal_tick() {
-                    eprintln!("gamja-agent: tier-2 auto-seal tick skipped: {err}");
+                    model::log::warn(
+                        "gamja-agent",
+                        "tier-2 auto-seal tick skipped",
+                        &[model::log::Field::display("error", &err)],
+                    );
                 }
             },
         )?
@@ -170,7 +178,11 @@ impl OrphanGcWorker {
             interval,
             |cluster| {
                 if let Err(err) = cluster.try_orphan_gc_tick() {
-                    eprintln!("gamja-agent: orphan shard GC tick skipped: {err}");
+                    model::log::warn(
+                        "gamja-agent",
+                        "orphan shard GC tick skipped",
+                        &[model::log::Field::display("error", &err)],
+                    );
                 }
             },
         )?;
