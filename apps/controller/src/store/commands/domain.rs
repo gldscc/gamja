@@ -356,136 +356,243 @@ pub enum ControllerCommand {
     },
 }
 
-impl ControllerCommand {
-    /// Return the logical [`CommandDomain`] that owns this command.
-    pub const fn domain(&self) -> CommandDomain {
-        match self {
-            Self::Noop | Self::Batch { .. } => CommandDomain::Control,
-            Self::InitCa { .. }
-            | Self::IssueJoinToken { .. }
-            | Self::RevokeJoinToken { .. }
-            | Self::EnrollCert { .. }
-            | Self::RenewCert { .. }
-            | Self::GcExpiredState { .. } => CommandDomain::Pki,
-            Self::UpsertAgent { .. }
-            | Self::UpsertReplicaGroup { .. }
-            | Self::RegisterOwner { .. }
-            | Self::CreatePlacement { .. }
-            | Self::AdminAuditAndState { .. }
-            | Self::CommitFailoverUpdate { .. }
-            | Self::AdvanceClusterEpoch { .. }
-            | Self::RecordPromotionAudit { .. }
-            | Self::UpsertPlacementPolicy { .. }
-            | Self::SetAgentsState { .. } => CommandDomain::Topology,
-            Self::CreateTable { .. }
-            | Self::DeleteTable { .. }
-            | Self::FlipPartitionDirectory { .. } => CommandDomain::Tables,
-            Self::RecordOutboxEvent { .. }
-            | Self::UpsertHook { .. }
-            | Self::DeleteHook { .. }
-            | Self::UpsertHookDlq { .. }
-            | Self::RemoveHookDlq { .. }
-            | Self::UpsertTenantQuota { .. }
-            | Self::UpsertIlmPolicy { .. }
-            | Self::UpsertSnapshotSchedule { .. }
-            | Self::UpdateFeatureGate { .. }
-            | Self::UpsertExternalAuth { .. }
-            | Self::RotateScimToken { .. }
-            | Self::SetScrubIops { .. }
-            | Self::SetRebalanceThrottle { .. } => CommandDomain::Ops,
-            Self::CreateBranch { .. } | Self::MergeBranch { .. } | Self::DeleteBranch { .. } => {
-                CommandDomain::Branches
-            }
-            Self::CreateProjection { .. } | Self::DeleteProjection { .. } => {
-                CommandDomain::Projections
-            }
-            Self::UpsertAutoRagPolicy { .. }
-            | Self::DeleteAutoRagPolicy { .. }
-            | Self::RecordAutoRagStatus { .. }
-            | Self::ReplayAutoRagDlq { .. } => CommandDomain::AutoRag,
-            Self::UpsertShieldPolicy { .. }
-            | Self::SealWormSnapshot { .. }
-            | Self::DeleteWormSnapshot { .. }
-            | Self::RestoreWormSnapshot { .. }
-            | Self::QuarantinePrincipal { .. }
-            | Self::UnquarantinePrincipal { .. } => CommandDomain::Shield,
-        }
-    }
+/// Audit payload requirement for a [`ControllerCommand`] variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandAuditMode {
+    /// Command carries no audit record.
+    None,
+    /// Command carries an optional `audit: Option<AuditInput>` field.
+    Optional,
+    /// Command always carries a required `audit: AuditInput` field.
+    Required,
+    /// Coalesced batch whose audit presence is delegated to its nested commands.
+    Batch,
+}
 
-    /// Return the exact snake_case Raft wire `cmd` tag name for this command.
-    pub const fn cmd_name(&self) -> &'static str {
-        match self {
-            Self::Noop => "noop",
-            Self::InitCa { .. } => "init_ca",
-            Self::IssueJoinToken { .. } => "issue_join_token",
-            Self::RevokeJoinToken { .. } => "revoke_join_token",
-            Self::EnrollCert { .. } => "enroll_cert",
-            Self::RenewCert { .. } => "renew_cert",
-            Self::UpsertAgent { .. } => "upsert_agent",
-            Self::UpsertReplicaGroup { .. } => "upsert_replica_group",
-            Self::RegisterOwner { .. } => "register_owner",
-            Self::CreatePlacement { .. } => "create_placement",
-            Self::AdminAuditAndState { .. } => "admin_audit_and_state",
-            Self::CommitFailoverUpdate { .. } => "commit_failover_update",
-            Self::CreateTable { .. } => "create_table",
-            Self::DeleteTable { .. } => "delete_table",
-            Self::FlipPartitionDirectory { .. } => "flip_partition_directory",
-            Self::Batch { .. } => "batch",
-            Self::AdvanceClusterEpoch { .. } => "advance_cluster_epoch",
-            Self::RecordPromotionAudit { .. } => "record_promotion_audit",
-            Self::UpsertPlacementPolicy { .. } => "upsert_placement_policy",
-            Self::SetAgentsState { .. } => "set_agents_state",
-            Self::GcExpiredState { .. } => "gc_expired_state",
-            Self::RecordOutboxEvent { .. } => "record_outbox_event",
-            Self::UpsertHook { .. } => "upsert_hook",
-            Self::DeleteHook { .. } => "delete_hook",
-            Self::UpsertHookDlq { .. } => "upsert_hook_dlq",
-            Self::RemoveHookDlq { .. } => "remove_hook_dlq",
-            Self::UpsertTenantQuota { .. } => "upsert_tenant_quota",
-            Self::UpsertIlmPolicy { .. } => "upsert_ilm_policy",
-            Self::UpsertSnapshotSchedule { .. } => "upsert_snapshot_schedule",
-            Self::UpdateFeatureGate { .. } => "update_feature_gate",
-            Self::UpsertExternalAuth { .. } => "upsert_external_auth",
-            Self::RotateScimToken { .. } => "rotate_scim_token",
-            Self::CreateBranch { .. } => "create_branch",
-            Self::MergeBranch { .. } => "merge_branch",
-            Self::DeleteBranch { .. } => "delete_branch",
-            Self::CreateProjection { .. } => "create_projection",
-            Self::DeleteProjection { .. } => "delete_projection",
-            Self::UpsertAutoRagPolicy { .. } => "upsert_auto_rag_policy",
-            Self::DeleteAutoRagPolicy { .. } => "delete_auto_rag_policy",
-            Self::RecordAutoRagStatus { .. } => "record_auto_rag_status",
-            Self::ReplayAutoRagDlq { .. } => "replay_auto_rag_dlq",
-            Self::UpsertShieldPolicy { .. } => "upsert_shield_policy",
-            Self::SealWormSnapshot { .. } => "seal_worm_snapshot",
-            Self::DeleteWormSnapshot { .. } => "delete_worm_snapshot",
-            Self::RestoreWormSnapshot { .. } => "restore_worm_snapshot",
-            Self::QuarantinePrincipal { .. } => "quarantine_principal",
-            Self::UnquarantinePrincipal { .. } => "unquarantine_principal",
-            Self::SetScrubIops { .. } => "set_scrub_iops",
-            Self::SetRebalanceThrottle { .. } => "set_rebalance_throttle",
-        }
-    }
+/// Static single-source-of-truth metadata entry for one [`ControllerCommand`] variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandMetadata {
+    /// Exact snake_case Raft wire `cmd` tag name.
+    pub cmd_name: &'static str,
+    /// Logical ownership domain of this command.
+    pub domain: CommandDomain,
+    /// Audit payload classification for this command.
+    pub audit_mode: CommandAuditMode,
+}
 
-    /// Whether this command carries an audit record (or at least one audited sub-command).
-    pub fn has_audit(&self) -> bool {
-        match self {
-            Self::Noop
-            | Self::InitCa { .. }
-            | Self::UpsertAgent { .. }
-            | Self::UpsertReplicaGroup { .. }
-            | Self::GcExpiredState { .. }
-            | Self::RecordOutboxEvent { .. }
-            | Self::UpsertHookDlq { .. }
-            | Self::RemoveHookDlq { .. } => false,
-            Self::Batch { commands } => commands.iter().any(Self::has_audit),
-            Self::CommitFailoverUpdate { audit, .. }
-            | Self::CreateTable { audit, .. }
-            | Self::DeleteTable { audit, .. }
-            | Self::FlipPartitionDirectory { audit, .. }
-            | Self::SetAgentsState { audit, .. }
-            | Self::RecordAutoRagStatus { audit, .. } => audit.is_some(),
-            _ => true,
+macro_rules! register_controller_commands {
+    (
+        $(
+            $domain:ident => {
+                $( $variant:ident $( ($kind:ident) )? => ($cmd_name:literal, $audit:ident) ),* $(,)?
+            }
+        ),* $(,)?
+    ) => {
+        impl ControllerCommand {
+            /// Complete static metadata table for all [`ControllerCommand`] variants.
+            pub const METADATA: &'static [CommandMetadata] = &[
+                $(
+                    $(
+                        CommandMetadata {
+                            cmd_name: $cmd_name,
+                            domain: CommandDomain::$domain,
+                            audit_mode: register_controller_commands!(@audit_mode $audit),
+                        },
+                    )*
+                )*
+            ];
+
+            /// Look up static metadata by the exact snake_case Raft wire `cmd` tag name.
+            pub fn metadata_by_name(cmd_name: &str) -> Option<CommandMetadata> {
+                Self::METADATA
+                    .iter()
+                    .copied()
+                    .find(|meta| meta.cmd_name == cmd_name)
+            }
+
+            /// Return the static [`CommandMetadata`] for this command.
+            pub const fn metadata(&self) -> CommandMetadata {
+                register_controller_commands!(
+                    @match_meta self; []
+                    $( $( ($domain, $variant $( ($kind) )?, $cmd_name, $audit), )* )*
+                )
+            }
+
+            /// Return the logical [`CommandDomain`] that owns this command.
+            pub const fn domain(&self) -> CommandDomain {
+                self.metadata().domain
+            }
+
+            /// Return the exact snake_case Raft wire `cmd` tag name for this command.
+            pub const fn cmd_name(&self) -> &'static str {
+                self.metadata().cmd_name
+            }
+
+            /// Whether this command carries an audit record (or at least one audited sub-command).
+            pub fn has_audit(&self) -> bool {
+                register_controller_commands!(
+                    @match_audit self; []
+                    $( $( ($variant $( ($kind) )?, $audit), )* )*
+                )
+            }
         }
-    }
+    };
+
+    (@audit_mode none) => { CommandAuditMode::None };
+    (@audit_mode optional) => { CommandAuditMode::Optional };
+    (@audit_mode required) => { CommandAuditMode::Required };
+    (@audit_mode batch) => { CommandAuditMode::Batch };
+
+    (@build_match $target:expr; $( $pat:pat => $body:expr, )*) => {
+        match $target {
+            $( $pat => $body, )*
+        }
+    };
+
+    (@match_meta $target:expr; [ $( $acc:tt )* ] ($domain:ident, $variant:ident (unit), $cmd_name:literal, $audit:ident), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_meta $target;
+            [
+                $( $acc )*
+                Self::$variant => CommandMetadata {
+                    cmd_name: $cmd_name,
+                    domain: CommandDomain::$domain,
+                    audit_mode: register_controller_commands!(@audit_mode $audit),
+                },
+            ]
+            $( $rest )*
+        )
+    };
+    (@match_meta $target:expr; [ $( $acc:tt )* ] ($domain:ident, $variant:ident, $cmd_name:literal, $audit:ident), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_meta $target;
+            [
+                $( $acc )*
+                Self::$variant { .. } => CommandMetadata {
+                    cmd_name: $cmd_name,
+                    domain: CommandDomain::$domain,
+                    audit_mode: register_controller_commands!(@audit_mode $audit),
+                },
+            ]
+            $( $rest )*
+        )
+    };
+    (@match_meta $target:expr; [ $( $acc:tt )* ]) => {
+        register_controller_commands!(@build_match $target; $( $acc )*)
+    };
+
+    (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident (unit), none), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_audit $target;
+            [ $( $acc )* Self::$variant => false, ]
+            $( $rest )*
+        )
+    };
+    (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident, none), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_audit $target;
+            [ $( $acc )* Self::$variant { .. } => false, ]
+            $( $rest )*
+        )
+    };
+    (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident, required), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_audit $target;
+            [
+                $( $acc )*
+                Self::$variant { audit, .. } => {
+                    let _: &AuditInput = audit;
+                    true
+                },
+            ]
+            $( $rest )*
+        )
+    };
+    (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident, optional), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_audit $target;
+            [ $( $acc )* Self::$variant { audit, .. } => audit.is_some(), ]
+            $( $rest )*
+        )
+    };
+    (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident, batch), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_audit $target;
+            [ $( $acc )* Self::$variant { commands } => commands.iter().any(Self::has_audit), ]
+            $( $rest )*
+        )
+    };
+    (@match_audit $target:expr; [ $( $acc:tt )* ]) => {
+        register_controller_commands!(@build_match $target; $( $acc )*)
+    };
+}
+
+register_controller_commands! {
+    Control => {
+        Noop(unit) => ("noop", none),
+        Batch => ("batch", batch),
+    },
+    Pki => {
+        InitCa => ("init_ca", none),
+        IssueJoinToken => ("issue_join_token", required),
+        RevokeJoinToken => ("revoke_join_token", required),
+        EnrollCert => ("enroll_cert", required),
+        RenewCert => ("renew_cert", required),
+        GcExpiredState => ("gc_expired_state", none),
+    },
+    Topology => {
+        UpsertAgent => ("upsert_agent", none),
+        UpsertReplicaGroup => ("upsert_replica_group", none),
+        RegisterOwner => ("register_owner", required),
+        CreatePlacement => ("create_placement", required),
+        AdminAuditAndState => ("admin_audit_and_state", required),
+        CommitFailoverUpdate => ("commit_failover_update", optional),
+        AdvanceClusterEpoch => ("advance_cluster_epoch", required),
+        RecordPromotionAudit => ("record_promotion_audit", required),
+        UpsertPlacementPolicy => ("upsert_placement_policy", required),
+        SetAgentsState => ("set_agents_state", optional),
+    },
+    Tables => {
+        CreateTable => ("create_table", optional),
+        DeleteTable => ("delete_table", optional),
+        FlipPartitionDirectory => ("flip_partition_directory", optional),
+    },
+    Ops => {
+        RecordOutboxEvent => ("record_outbox_event", none),
+        UpsertHook => ("upsert_hook", required),
+        DeleteHook => ("delete_hook", required),
+        UpsertHookDlq => ("upsert_hook_dlq", none),
+        RemoveHookDlq => ("remove_hook_dlq", none),
+        UpsertTenantQuota => ("upsert_tenant_quota", required),
+        UpsertIlmPolicy => ("upsert_ilm_policy", required),
+        UpsertSnapshotSchedule => ("upsert_snapshot_schedule", required),
+        UpdateFeatureGate => ("update_feature_gate", required),
+        UpsertExternalAuth => ("upsert_external_auth", required),
+        RotateScimToken => ("rotate_scim_token", required),
+        SetScrubIops => ("set_scrub_iops", required),
+        SetRebalanceThrottle => ("set_rebalance_throttle", required),
+    },
+    Branches => {
+        CreateBranch => ("create_branch", required),
+        MergeBranch => ("merge_branch", required),
+        DeleteBranch => ("delete_branch", required),
+    },
+    Projections => {
+        CreateProjection => ("create_projection", required),
+        DeleteProjection => ("delete_projection", required),
+    },
+    AutoRag => {
+        UpsertAutoRagPolicy => ("upsert_auto_rag_policy", required),
+        DeleteAutoRagPolicy => ("delete_auto_rag_policy", required),
+        RecordAutoRagStatus => ("record_auto_rag_status", optional),
+        ReplayAutoRagDlq => ("replay_auto_rag_dlq", required),
+    },
+    Shield => {
+        UpsertShieldPolicy => ("upsert_shield_policy", required),
+        SealWormSnapshot => ("seal_worm_snapshot", required),
+        DeleteWormSnapshot => ("delete_worm_snapshot", required),
+        RestoreWormSnapshot => ("restore_worm_snapshot", required),
+        QuarantinePrincipal => ("quarantine_principal", required),
+        UnquarantinePrincipal => ("unquarantine_principal", required),
+    },
 }
