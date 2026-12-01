@@ -10,10 +10,11 @@ mod cluster_ops;
 
 use crate::{
     ArgCursor,
+    command_spec::{self, RemoteCommand},
     context::ContextsFile,
     decode_hex, encode_hex,
     output::{OutputFormat, env_non_empty, print_json_str, print_output},
-    read_tls_dir, text,
+    read_tls_dir, split_csv, text,
 };
 use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
 use contracts::{
@@ -56,6 +57,13 @@ impl ConnectionFlags {
         args: &[OsString],
         context_name: Option<&str>,
     ) -> Result<(Self, Vec<OsString>)> {
+        let (mut flags, positional) = Self::parse_cli_flags(args)?;
+        flags.apply_env_defaults()?;
+        flags.apply_context_defaults(context_name)?;
+        Ok((flags, positional))
+    }
+
+    fn parse_cli_flags(args: &[OsString]) -> Result<(Self, Vec<OsString>)> {
         let mut flags = Self::default();
         let mut positional = Vec::with_capacity(args.len());
         let mut cursor = ArgCursor::new(args);
@@ -64,9 +72,7 @@ impl ConnectionFlags {
                 "--controller" => {
                     let raw =
                         cursor.next_str("--controller requires a comma-separated URL list")?;
-                    for seed in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        flags.controller_seeds.push(seed.to_owned());
-                    }
+                    flags.controller_seeds.extend(split_csv(raw));
                 }
                 "--pki-dir" => {
                     flags.pki_dir = Some(cursor.next_path("--pki-dir requires a path")?);
@@ -95,74 +101,79 @@ impl ConnectionFlags {
                 _ => positional.push(OsString::from(arg)),
             }
         }
+        Ok((flags, positional))
+    }
 
-        if flags.controller_seeds.is_empty()
-            && flags.agent_addr.is_none()
+    fn apply_env_defaults(&mut self) -> Result<()> {
+        if self.controller_seeds.is_empty()
+            && self.agent_addr.is_none()
             && let Some(raw) = env_non_empty("GAMJA_CONTROLLER")
         {
-            for seed in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                flags.controller_seeds.push(seed.to_owned());
-            }
+            self.controller_seeds.extend(split_csv(&raw));
         }
-        if flags.pki_dir.is_none() {
-            flags.pki_dir = env_non_empty("GAMJA_PKI_DIR").map(PathBuf::from);
+        if self.pki_dir.is_none() {
+            self.pki_dir = env_non_empty("GAMJA_PKI_DIR").map(PathBuf::from);
         }
-        if flags.agent_addr.is_none()
-            && flags.controller_seeds.is_empty()
+        if self.agent_addr.is_none()
+            && self.controller_seeds.is_empty()
             && let Some(raw) = env_non_empty("GAMJA_AGENT")
         {
-            flags.agent_addr = Some(
+            self.agent_addr = Some(
                 raw.parse()
                     .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT socket address"))?,
             );
         }
-        if flags.tls_dir.is_none() {
-            flags.tls_dir = env_non_empty("GAMJA_TLS_DIR").map(PathBuf::from);
+        if self.tls_dir.is_none() {
+            self.tls_dir = env_non_empty("GAMJA_TLS_DIR").map(PathBuf::from);
         }
-        if flags.token.is_none() {
-            flags.token = env_non_empty("GAMJA_AGENT_TOKEN");
+        if self.token.is_none() {
+            self.token = env_non_empty("GAMJA_AGENT_TOKEN");
         }
-        if flags.console_url.is_none() {
-            flags.console_url = env_non_empty("GAMJA_CONSOLE");
+        if self.console_url.is_none() {
+            self.console_url = env_non_empty("GAMJA_CONSOLE");
         }
-        if flags.autopilot_url.is_none() {
-            flags.autopilot_url = env_non_empty("GAMJA_AUTOPILOT_URL");
+        if self.autopilot_url.is_none() {
+            self.autopilot_url = env_non_empty("GAMJA_AUTOPILOT_URL");
         }
+        Ok(())
+    }
 
-        if let Some((_, prof)) = ContextsFile::load_default()?.resolve(context_name)? {
-            if flags.controller_seeds.is_empty() && flags.agent_addr.is_none() {
-                flags.controller_seeds = prof.controller;
-            }
-            if flags.pki_dir.is_none() {
-                flags.pki_dir = prof.pki_dir;
-            }
-            if flags.agent_addr.is_none()
-                && flags.controller_seeds.is_empty()
-                && let Some(addr_str) = prof.agent
-            {
-                flags.agent_addr = Some(
-                    addr_str
-                        .parse()
-                        .map_err(|_| Error::InvalidArgument("invalid context agent address"))?,
-                );
-            }
-            if flags.tls_dir.is_none() {
-                flags.tls_dir = prof.tls_dir;
-            }
-            if flags.token.is_none() {
-                flags.token = prof.token;
-            }
-            if flags.console_url.is_none() {
-                flags.console_url = prof.console;
-            }
-            if flags.autopilot_url.is_none() {
-                flags.autopilot_url = prof.autopilot_url;
-            }
-            if flags.operator.is_none() {
-                flags.operator = prof.operator;
-            }
+    fn apply_context_defaults(&mut self, context_name: Option<&str>) -> Result<()> {
+        let Some((_, prof)) = ContextsFile::load_default()?.resolve(context_name)? else {
+            return Ok(());
+        };
+        if self.controller_seeds.is_empty() && self.agent_addr.is_none() {
+            self.controller_seeds = prof.controller;
         }
-        Ok((flags, positional))
+        if self.pki_dir.is_none() {
+            self.pki_dir = prof.pki_dir;
+        }
+        if self.agent_addr.is_none()
+            && self.controller_seeds.is_empty()
+            && let Some(addr_str) = prof.agent
+        {
+            self.agent_addr = Some(
+                addr_str
+                    .parse()
+                    .map_err(|_| Error::InvalidArgument("invalid context agent address"))?,
+            );
+        }
+        if self.tls_dir.is_none() {
+            self.tls_dir = prof.tls_dir;
+        }
+        if self.token.is_none() {
+            self.token = prof.token;
+        }
+        if self.console_url.is_none() {
+            self.console_url = prof.console;
+        }
+        if self.autopilot_url.is_none() {
+            self.autopilot_url = prof.autopilot_url;
+        }
+        if self.operator.is_none() {
+            self.operator = prof.operator;
+        }
+        Ok(())
     }
 
     pub fn has_controller(&self) -> bool {
@@ -236,34 +247,44 @@ pub fn run_with_options(
     context_name: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
+    let remote_cmd = command_spec::find_remote_command(command)
+        .ok_or(Error::InvalidArgument("unknown remote command"))?;
+    run_command(remote_cmd, args, context_name, format)
+}
+
+pub fn run_command(
+    command: RemoteCommand,
+    args: &[OsString],
+    context_name: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
     let (conn, rest) = ConnectionFlags::parse_with_context(args, context_name)?;
     match command {
-        "status" => cmd_status(&conn, format),
-        "nodes" => cmd_nodes(&conn, format),
-        "join-token" => cmd_join_token(&conn, &rest, format),
-        "audit" => cmd_audit(&conn, &rest, format),
-        "node" => cmd_node(&conn, &rest, format),
-        "repl" => cmd_repl(&conn, &rest, format),
-        "gc" => cmd_gc(&conn, &rest, format),
-        "topology" => cmd_topology(&conn, &rest, format),
-        "table" => crate::table_cmd::run_with_format(&conn, &rest, format),
-        "preflight" => crate::diag::run_preflight(&conn, &rest, format),
-        "doctor" => crate::diag::run_doctor(&conn, &rest, format),
-        "diag" => crate::diag::run_diag(&conn, &rest, format),
-        "top" => crate::ops_cmd::run_top(&conn, &rest, format),
-        "events" => crate::ops_cmd::run_events(&conn, &rest, format),
-        "hook" => crate::ops_cmd::run_hook(&conn, &rest, format),
-        "placement" => crate::ops_cmd::run_placement(&conn, &rest, format),
-        "backup" => crate::lifecycle_cmd::run_backup(&conn, &rest, format),
-        "quota" => crate::lifecycle_cmd::run_quota(&conn, &rest, format),
-        "ilm" => crate::lifecycle_cmd::run_ilm(&conn, &rest, format),
-        "branch" => crate::branch_cmd::run(&conn, &rest, format),
-        "mount" => crate::mount_cmd::run(&conn, &rest, format),
-        "rag" => crate::rag_cmd::run(&conn, &rest, format),
-        "shield" => crate::shield_cmd::run(&conn, &rest, format),
-        "upgrade" => crate::lifecycle_cmd::run_upgrade(&conn, &rest, format),
-        "ask" => crate::ops_cmd::run_ask(&conn, &rest, format),
-        _ => Err(Error::InvalidArgument("unknown remote command")),
+        RemoteCommand::Status => cmd_status(&conn, format),
+        RemoteCommand::Nodes => cmd_nodes(&conn, format),
+        RemoteCommand::JoinToken => cmd_join_token(&conn, &rest, format),
+        RemoteCommand::Audit => cmd_audit(&conn, &rest, format),
+        RemoteCommand::Node => cmd_node(&conn, &rest, format),
+        RemoteCommand::Repl => cmd_repl(&conn, &rest, format),
+        RemoteCommand::Gc => cmd_gc(&conn, &rest, format),
+        RemoteCommand::Topology => cmd_topology(&conn, &rest, format),
+        RemoteCommand::Table => crate::table_cmd::run_with_format(&conn, &rest, format),
+        RemoteCommand::Preflight => crate::diag::run_preflight(&conn, &rest, format),
+        RemoteCommand::Doctor => crate::diag::run_doctor(&conn, &rest, format),
+        RemoteCommand::Diag => crate::diag::run_diag(&conn, &rest, format),
+        RemoteCommand::Top => crate::ops_cmd::run_top(&conn, &rest, format),
+        RemoteCommand::Events => crate::ops_cmd::run_events(&conn, &rest, format),
+        RemoteCommand::Hook => crate::ops_cmd::run_hook(&conn, &rest, format),
+        RemoteCommand::Placement => crate::ops_cmd::run_placement(&conn, &rest, format),
+        RemoteCommand::Backup => crate::lifecycle_cmd::run_backup(&conn, &rest, format),
+        RemoteCommand::Quota => crate::lifecycle_cmd::run_quota(&conn, &rest, format),
+        RemoteCommand::Ilm => crate::lifecycle_cmd::run_ilm(&conn, &rest, format),
+        RemoteCommand::Branch => crate::branch_cmd::run(&conn, &rest, format),
+        RemoteCommand::Mount => crate::mount_cmd::run(&conn, &rest, format),
+        RemoteCommand::Rag => crate::rag_cmd::run(&conn, &rest, format),
+        RemoteCommand::Shield => crate::shield_cmd::run(&conn, &rest, format),
+        RemoteCommand::Upgrade => crate::lifecycle_cmd::run_upgrade(&conn, &rest, format),
+        RemoteCommand::Ask => crate::ops_cmd::run_ask(&conn, &rest, format),
     }
 }
 
@@ -310,33 +331,37 @@ fn parse_role(raw: &str) -> Result<PeerRole> {
     }
 }
 
+fn parse_join_token_issue_spec(role_arg: &OsString, rest: &[OsString]) -> Result<JoinTokenSpec> {
+    let role = parse_role(text(role_arg)?)?;
+    let mut node_hint: Option<String> = None;
+    let mut ttl_secs: u64 = 900;
+    let mut max_uses: u32 = 1;
+    let mut cursor = ArgCursor::new(rest);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--node-id" => {
+                let id = cursor.next_string("--node-id requires a value")?;
+                validate_node_id(&id)?;
+                node_hint = Some(id);
+            }
+            "--ttl" => ttl_secs = cursor.next_num("--ttl requires seconds")?,
+            "--max-uses" => max_uses = cursor.next_num("--max-uses requires a count")?,
+            _ => return Err(Error::InvalidArgument("unknown join-token issue flag")),
+        }
+    }
+    Ok(JoinTokenSpec {
+        role,
+        node_hint,
+        ttl_secs,
+        max_uses,
+    })
+}
+
 fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     match args {
         [sub, role_arg, rest @ ..] if sub == "issue" => {
-            let role = parse_role(text(role_arg)?)?;
-            let mut node_hint: Option<String> = None;
-            let mut ttl_secs: u64 = 900;
-            let mut max_uses: u32 = 1;
-            let mut cursor = ArgCursor::new(rest);
-            while let Some(flag) = cursor.next_flag()? {
-                match flag {
-                    "--node-id" => {
-                        let id = cursor.next_string("--node-id requires a value")?;
-                        validate_node_id(&id)?;
-                        node_hint = Some(id);
-                    }
-                    "--ttl" => ttl_secs = cursor.next_num("--ttl requires seconds")?,
-                    "--max-uses" => max_uses = cursor.next_num("--max-uses requires a count")?,
-                    _ => return Err(Error::InvalidArgument("unknown join-token issue flag")),
-                }
-            }
-            let spec = JoinTokenSpec {
-                role,
-                node_hint,
-                ttl_secs,
-                max_uses,
-            };
+            let spec = parse_join_token_issue_spec(role_arg, rest)?;
             let issued = ctrl.issue_join_token(&spec)?;
             print_output(format, &issued)
         }
@@ -407,5 +432,82 @@ fn cmd_topology(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
         _ => Err(Error::InvalidArgument(
             "usage: gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_spec::{CLI_COMMANDS, CommandDispatch};
+
+    fn os(xs: &[&str]) -> Vec<OsString> {
+        xs.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_cli_connection_flags_and_preserves_positionals() -> Result<()> {
+        let (flags, positional) = ConnectionFlags::parse_cli_flags(&os(&[
+            "list",
+            "--controller",
+            "https://10.0.0.1:7443, https://10.0.0.2:7443",
+            "--pki-dir",
+            "/etc/gamja/pki",
+            "--token",
+            "tok-123",
+            "--console-url",
+            "http://127.0.0.1:8080",
+            "--autopilot-url",
+            "http://127.0.0.1:8082",
+            "extra",
+        ]))?;
+        assert_eq!(
+            flags.controller_seeds,
+            vec!["https://10.0.0.1:7443", "https://10.0.0.2:7443"]
+        );
+        assert_eq!(flags.pki_dir, Some(PathBuf::from("/etc/gamja/pki")));
+        assert_eq!(flags.token.as_deref(), Some("tok-123"));
+        assert_eq!(flags.console_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(
+            flags.autopilot_url.as_deref(),
+            Some("http://127.0.0.1:8082")
+        );
+        assert_eq!(positional, os(&["list", "extra"]));
+        assert!(ConnectionFlags::parse_cli_flags(&os(&["--agent", "not-a-socket"])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn remote_dispatch_rejects_local_and_unknown_commands() {
+        for spec in CLI_COMMANDS {
+            if matches!(spec.dispatch, CommandDispatch::Local(_)) {
+                let err = run_with_options(spec.name, &[], None, OutputFormat::Json);
+                assert!(
+                    matches!(err, Err(Error::InvalidArgument("unknown remote command"))),
+                    "local command `{}` must not be accepted by remote::run_with_options",
+                    spec.name
+                );
+            }
+        }
+        assert!(matches!(
+            run_with_options("native", &[], None, OutputFormat::Json),
+            Err(Error::InvalidArgument("unknown remote command"))
+        ));
+    }
+
+    #[test]
+    fn parses_join_token_issue_spec_and_role_aliases() -> Result<()> {
+        let spec = parse_join_token_issue_spec(
+            &OsString::from("gw-s3"),
+            &os(&["--node-id", "gw-s3-01", "--ttl", "1800", "--max-uses", "3"]),
+        )?;
+        assert_eq!(spec.role, PeerRole::GatewayS3);
+        assert_eq!(spec.node_hint.as_deref(), Some("gw-s3-01"));
+        assert_eq!(spec.ttl_secs, 1800);
+        assert_eq!(spec.max_uses, 3);
+        assert!(parse_role("unknown-role").is_err());
+        assert!(
+            parse_join_token_issue_spec(&OsString::from("s3"), &os(&["--bogus", "1"])).is_err()
+        );
+        Ok(())
     }
 }

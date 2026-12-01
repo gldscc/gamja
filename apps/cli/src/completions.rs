@@ -1,51 +1,11 @@
 //! Shell completion script generator for `gamja completions <bash|zsh|fish>`.
+//!
+//! All command names, summaries, subcommands, and global flags flow directly
+//! from [`crate::command_spec`] so completions can never drift from CLI dispatch.
 
+use crate::command_spec::{CLI_COMMANDS, FlagValueKind, GLOBAL_FLAGS, GlobalFlagSpec};
 use model::{Error, Result};
-
-const TOP_COMMANDS: &[&str] = &[
-    "status",
-    "nodes",
-    "join-token",
-    "audit",
-    "node",
-    "repl",
-    "gc",
-    "topology",
-    "placement",
-    "table",
-    "probe",
-    "storage",
-    "context",
-    "completions",
-    "preflight",
-    "doctor",
-    "diag",
-    "top",
-    "events",
-    "hook",
-    "backup",
-    "quota",
-    "ilm",
-    "branch",
-    "mount",
-    "rag",
-    "shield",
-    "upgrade",
-    "ask",
-];
-
-const GLOBAL_FLAGS: &[&str] = &[
-    "--output",
-    "--context",
-    "--controller",
-    "--pki-dir",
-    "--agent",
-    "--tls-dir",
-    "--token",
-    "--console",
-    "--autopilot-url",
-    "--help",
-];
+use std::fmt::Write as _;
 
 pub fn run(shell: &str) -> Result<()> {
     println!("{}", generate(shell)?);
@@ -63,45 +23,46 @@ pub fn generate(shell: &str) -> Result<String> {
     }
 }
 
-fn subcommands_for(cmd: &str) -> &'static str {
-    match cmd {
-        "context" => "list use set delete",
-        "completions" => "bash zsh fish",
-        "join-token" => "issue list revoke",
-        "node" => "cordon uncordon drain maintenance",
-        "repl" => "status step-down promote reconcile force-recover",
-        "topology" => "plan plan-quorum plan-stripe cluster",
-        "placement" => "policy",
-        "table" => "list describe split-partition compact-vectors vector",
-        "events" => "watch",
-        "hook" => "list add delete test dlq replay",
-        "backup" => "run verify restore schedule",
-        "quota" => "list set",
-        "ilm" => "list set",
-        "branch" => "create list diff merge delete",
-        "mount" => "create list delete",
-        "rag" => "create list status delete",
-        "shield" => "status quarantine unquarantine worm-list worm-seal worm-restore",
-        "upgrade" => "plan verify",
-        "storage" => {
-            "create-image format-device inspect-devices inspect-stripes info gc-offline gc-physical join-image join-device grow-image grow-device replace-device remove-device block"
-        }
-        _ => "",
-    }
-}
-
 fn generate_bash() -> String {
-    let top = TOP_COMMANDS.join(" ");
-    let flags = GLOBAL_FLAGS.join(" ");
-    let mut cases = String::new();
-    for &cmd in TOP_COMMANDS {
-        let subs = subcommands_for(cmd);
-        if !subs.is_empty() {
-            cases.push_str(&format!(
-                "        {cmd})\n            COMPREPLY=( $(compgen -W \"{subs} {flags}\" -- \"${{cur}}\") )\n            return 0\n            ;;\n"
-            ));
+    let top = CLI_COMMANDS
+        .iter()
+        .map(|spec| spec.name)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let flags = GLOBAL_FLAGS
+        .iter()
+        .map(|flag| flag.long)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut prev_cases = String::new();
+    for flag in GLOBAL_FLAGS {
+        if let FlagValueKind::Choices { values, .. } = flag.value {
+            let pattern = match flag.short {
+                Some(short) => format!("{}|-{short}", flag.long),
+                None => flag.long.to_owned(),
+            };
+            let choices = values.join(" ");
+            let _ = writeln!(
+                prev_cases,
+                "        {pattern})\n            COMPREPLY=( $(compgen -W \"{choices}\" -- \"${{cur}}\") )\n            return 0\n            ;;"
+            );
         }
     }
+
+    let mut cases = String::new();
+    for spec in CLI_COMMANDS {
+        if spec.subcommands.is_empty() {
+            continue;
+        }
+        let subs = spec.subcommands.join(" ");
+        let _ = writeln!(
+            cases,
+            "        {name})\n            COMPREPLY=( $(compgen -W \"{subs} {flags}\" -- \"${{cur}}\") )\n            return 0\n            ;;",
+            name = spec.name,
+        );
+    }
+
     format!(
         r#"# bash completion for gamja
 _gamja_completions() {{
@@ -111,11 +72,7 @@ _gamja_completions() {{
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
 
     case "${{prev}}" in
-        --output|-o)
-            COMPREPLY=( $(compgen -W "table json yaml" -- "${{cur}}") )
-            return 0
-            ;;
-        completions)
+{prev_cases}        completions)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "${{cur}}") )
             return 0
             ;;
@@ -138,54 +95,51 @@ complete -F _gamja_completions gamja"#
     )
 }
 
+fn format_zsh_flag(flag: &GlobalFlagSpec) -> String {
+    let spec_head = match flag.short {
+        Some(short) => format!(
+            "'(-{short} {})'{{-{short},{}}}'[{}]",
+            flag.long, flag.long, flag.description
+        ),
+        None => format!("'{}[{}]", flag.long, flag.description),
+    };
+    match flag.value {
+        FlagValueKind::None => format!("{spec_head}'"),
+        FlagValueKind::Choices { label, values } => {
+            format!("{spec_head}:{label}:({})'", values.join(" "))
+        }
+        FlagValueKind::Text(label) => format!("{spec_head}:{label}:'"),
+        FlagValueKind::Directory(label) => format!("{spec_head}:{label}:_files -/'"),
+    }
+}
+
 fn generate_zsh() -> String {
     let mut top_entries = String::new();
-    for &cmd in TOP_COMMANDS {
-        let desc = match cmd {
-            "status" => "Show cluster or direct agent status",
-            "nodes" => "List controllers and storage agents",
-            "join-token" => "Manage one-time enrollment join tokens",
-            "audit" => "Read immutable controller audit log",
-            "node" => "Cordon, drain, or maintain a node",
-            "repl" => "Manage Tier-1 quorum replication",
-            "gc" => "Trigger online garbage collection",
-            "topology" => "Plan placement, quorum, or stripe topologies",
-            "placement" => "Inspect cluster placement policy and erasure status",
-            "table" => "Manage tables and partitions",
-            "probe" => "Run HTTP /livez or /readyz loopback probe",
-            "storage" => "Run offline pool and block maintenance",
-            "context" => "Manage multi-cluster CLI contexts",
-            "completions" => "Generate shell completion scripts",
-            "preflight" => "Run local and cluster preflight checks",
-            "doctor" => "Run cluster and host health diagnostics",
-            "diag" => "Build redacted .tar.zst diagnostics bundle",
-            "top" => "Display live cluster telemetry summary",
-            "events" => "Watch control-plane CloudEvents stream",
-            "hook" => "Manage alerting hooks and DLQ",
-            "backup" => "Run, verify, restore, or schedule backups",
-            "quota" => "List or set tenant capacity and rate quotas",
-            "ilm" => "List or set information lifecycle policies",
-            "upgrade" => "Plan or verify rolling cluster upgrades",
-            "shield" => "Manage ransomware shield, quarantine, and WORM locks",
-            "ask" => "Ask Autopilot an operational question",
-            _ => cmd,
-        };
-        top_entries.push_str(&format!("        '{cmd}:{desc}'\n"));
+    for spec in CLI_COMMANDS {
+        let _ = writeln!(top_entries, "        '{}:{}'", spec.name, spec.summary);
+    }
+
+    let mut flag_lines = String::new();
+    for flag in GLOBAL_FLAGS {
+        let _ = writeln!(flag_lines, "        {} \\", format_zsh_flag(flag));
     }
 
     let mut sub_cases = String::new();
-    for &cmd in TOP_COMMANDS {
-        let subs = subcommands_for(cmd);
-        if !subs.is_empty() {
-            let quoted = subs
-                .split_whitespace()
-                .map(|s| format!("'{s}'"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            sub_cases.push_str(&format!(
-                "        {cmd})\n            _values 'subcommand' {quoted}\n            ;;\n"
-            ));
+    for spec in CLI_COMMANDS {
+        if spec.subcommands.is_empty() {
+            continue;
         }
+        let quoted = spec
+            .subcommands
+            .iter()
+            .map(|sub| format!("'{sub}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(
+            sub_cases,
+            "        {name})\n            _values 'subcommand' {quoted}\n            ;;",
+            name = spec.name,
+        );
     }
 
     format!(
@@ -198,16 +152,7 @@ _gamja() {{
 {top_entries}    )
 
     _arguments -C \
-        '(-o --output)'{{-o,--output}}'[Output format]:format:(table json yaml)' \
-        '--context[Context profile name]:context:' \
-        '--controller[Controller seed URLs]:urls:' \
-        '--pki-dir[Controller mTLS PKI directory]:dir:_files -/' \
-        '--agent[Direct agent host:port]:addr:' \
-        '--tls-dir[Agent TLS directory]:dir:_files -/' \
-        '--token[Bearer token]:token:' \
-        '--console[Console HTTP URL]:url:' \
-        '--autopilot-url[Autopilot HTTP URL]:url:' \
-        '1: :->cmds' \
+{flag_lines}        '1: :->cmds' \
         '*::arg:->args'
 
     case "$state" in
@@ -227,27 +172,115 @@ compdef _gamja gamja"#
 
 fn generate_fish() -> String {
     let mut lines = String::from("# fish completion for gamja\ncomplete -c gamja -f\n");
-    for &cmd in TOP_COMMANDS {
-        lines.push_str(&format!(
-            "complete -c gamja -n '__fish_use_subcommand' -a '{cmd}'\n"
-        ));
-        let subs = subcommands_for(cmd);
-        if !subs.is_empty() {
-            for sub in subs.split_whitespace() {
-                lines.push_str(&format!(
-                    "complete -c gamja -n '__fish_seen_subcommand_from {cmd}' -a '{sub}'\n"
-                ));
+    for spec in CLI_COMMANDS {
+        let _ = writeln!(
+            lines,
+            "complete -c gamja -n '__fish_use_subcommand' -a '{}' -d '{}'",
+            spec.name, spec.summary
+        );
+        for &sub in spec.subcommands {
+            let _ = writeln!(
+                lines,
+                "complete -c gamja -n '__fish_seen_subcommand_from {}' -a '{sub}'",
+                spec.name
+            );
+        }
+    }
+    for flag in GLOBAL_FLAGS {
+        let long_name = flag.long.trim_start_matches('-');
+        let short_opt = flag
+            .short
+            .map(|short| format!(" -s {short}"))
+            .unwrap_or_default();
+        match flag.value {
+            FlagValueKind::None => {
+                let _ = writeln!(
+                    lines,
+                    "complete -c gamja -l {long_name}{short_opt} -d '{}'",
+                    flag.description
+                );
+            }
+            FlagValueKind::Choices { values, .. } => {
+                let _ = writeln!(
+                    lines,
+                    "complete -c gamja -l {long_name}{short_opt} -xa '{}' -d '{}'",
+                    values.join(" "),
+                    flag.description
+                );
+            }
+            FlagValueKind::Text(_) | FlagValueKind::Directory(_) => {
+                let _ = writeln!(
+                    lines,
+                    "complete -c gamja -l {long_name}{short_opt} -r -d '{}'",
+                    flag.description
+                );
             }
         }
     }
-    lines.push_str("complete -c gamja -l output -s o -xa 'table json yaml'\n");
-    lines.push_str("complete -c gamja -l context -r\n");
-    lines.push_str("complete -c gamja -l controller -r\n");
-    lines.push_str("complete -c gamja -l pki-dir -r\n");
-    lines.push_str("complete -c gamja -l agent -r\n");
-    lines.push_str("complete -c gamja -l tls-dir -r\n");
-    lines.push_str("complete -c gamja -l token -r\n");
-    lines.push_str("complete -c gamja -l console -r\n");
-    lines.push_str("complete -c gamja -l autopilot-url -r\n");
     lines.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_spec::{CLI_COMMANDS, GLOBAL_FLAGS};
+
+    #[test]
+    fn completions_cover_every_command_subcommand_and_global_flag() -> Result<()> {
+        let bash = generate("bash")?;
+        let zsh = generate("zsh")?;
+        let fish = generate("fish")?;
+
+        for spec in CLI_COMMANDS {
+            assert!(
+                bash.contains(spec.name),
+                "bash missing command {}",
+                spec.name
+            );
+            assert!(
+                zsh.contains(&format!("'{}:{}'", spec.name, spec.summary)),
+                "zsh missing command/summary {}",
+                spec.name
+            );
+            assert!(
+                fish.contains(&format!("-a '{}' -d '{}'", spec.name, spec.summary)),
+                "fish missing command/summary {}",
+                spec.name
+            );
+            for &sub in spec.subcommands {
+                assert!(
+                    bash.contains(sub),
+                    "bash missing subcommand {sub} for {}",
+                    spec.name
+                );
+                assert!(
+                    zsh.contains(&format!("'{sub}'")),
+                    "zsh missing subcommand {sub} for {}",
+                    spec.name
+                );
+                assert!(
+                    fish.contains(&format!(
+                        "-n '__fish_seen_subcommand_from {}' -a '{sub}'",
+                        spec.name
+                    )),
+                    "fish missing subcommand {sub} for {}",
+                    spec.name
+                );
+            }
+        }
+
+        for flag in GLOBAL_FLAGS {
+            let long_name = flag.long.trim_start_matches('-');
+            assert!(bash.contains(flag.long), "bash missing flag {}", flag.long);
+            assert!(zsh.contains(flag.long), "zsh missing flag {}", flag.long);
+            assert!(
+                fish.contains(&format!("-l {long_name}")),
+                "fish missing flag {}",
+                flag.long
+            );
+        }
+
+        assert!(generate("powershell").is_err());
+        Ok(())
+    }
 }
