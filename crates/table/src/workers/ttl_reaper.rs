@@ -3,10 +3,11 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         projection::{ItemTransition, apply_item_transition, load_row_tx, load_schema_tx},
         store_io::scan_snapshot_range,
+        write_tx::TableWriteTx,
     },
     keys,
 };
-use contracts::table::{TableId, TableKey};
+use contracts::table::{TableId, TableKey, TableSchema};
 use model::Result;
 
 /// Micro-batch TTL expiration worker scanning `/ttl/` up to `now_secs` without full-table scans.
@@ -35,17 +36,7 @@ impl<'a> TtlReaper<'a> {
             return Ok(0);
         }
 
-        let snap = self.engine.store.snapshot()?;
-        let start = keys::ttl_prefix(table_id)?;
-        let end = keys::ttl_upper_bound(table_id, now_secs)?;
-        let mut expired: Vec<(Vec<u8>, TableKey)> = Vec::new();
-        scan_snapshot_range(&snap, &start, Some(&end), None, true, |k, _v| {
-            let (_ts, key) = keys::decode_ttl_key(table_id, k)?;
-            expired.push((k.to_vec(), key));
-            Ok(expired.len() < batch_limit)
-        })?;
-        drop(snap);
-
+        let expired = self.collect_expired_keys(table_id, now_secs, batch_limit)?;
         if expired.is_empty() {
             return Ok(0);
         }
@@ -63,45 +54,90 @@ impl<'a> TtlReaper<'a> {
 
         let mut pos = 0usize;
         while pos < expired.len() {
-            let (next_pos, count) = self.engine.execute_write_tx(table_id, &ctx, |tx| {
-                let schema = load_schema_tx(tx, table_id)?;
-                let mut chunk_reaped = 0usize;
-                let mut cur = pos;
-                while cur < expired.len() && (cur - pos) < max_per_tx {
-                    let (ttl_k, key) = &expired[cur];
-                    if tx.get(ttl_k)?.is_some() {
-                        if let Some((old_item, old_bytes)) = load_row_tx(tx, table_id, key)? {
-                            apply_item_transition(
-                                tx,
-                                ItemTransition {
-                                    schema: &schema,
-                                    partition_id: self.engine.default_partition_id,
-                                    key,
-                                    old_item: Some(&old_item),
-                                    old_logical_bytes: old_bytes,
-                                    new_item: None,
-                                    timestamp_ms: now_ms,
-                                    emit_cdc: true,
-                                },
-                            )?;
-                            chunk_reaped += 1;
-                        } else {
-                            tx.delete(ttl_k)?;
-                        }
-                    }
-                    cur += 1;
-                    if tx.estimated_tkv1_bytes() >= max_bytes {
-                        break;
-                    }
-                }
-                Ok((cur, chunk_reaped))
+            let chunk = &expired[pos..];
+            let (processed, count) = self.engine.execute_write_tx(table_id, &ctx, |tx| {
+                self.reap_chunk_tx(tx, table_id, chunk, max_per_tx, max_bytes, now_ms)
             })?;
             reaped += count;
             self.engine
                 .bridge
                 .after_commit(&ctx, self.engine.store.generation()?)?;
-            pos = next_pos;
+            pos += processed;
         }
         Ok(reaped)
+    }
+
+    fn collect_expired_keys(
+        &self,
+        table_id: TableId,
+        now_secs: u64,
+        batch_limit: usize,
+    ) -> Result<Vec<(Vec<u8>, TableKey)>> {
+        let snap = self.engine.store.snapshot()?;
+        let start = keys::ttl_prefix(table_id)?;
+        let end = keys::ttl_upper_bound(table_id, now_secs)?;
+        let mut expired = Vec::new();
+        scan_snapshot_range(&snap, &start, Some(&end), None, true, |k, _v| {
+            let (_ts, key) = keys::decode_ttl_key(table_id, k)?;
+            expired.push((k.to_vec(), key));
+            Ok(expired.len() < batch_limit)
+        })?;
+        Ok(expired)
+    }
+
+    fn reap_chunk_tx(
+        &self,
+        tx: &mut TableWriteTx,
+        table_id: TableId,
+        expired: &[(Vec<u8>, TableKey)],
+        max_per_tx: usize,
+        max_bytes: usize,
+        now_ms: u64,
+    ) -> Result<(usize, usize)> {
+        let schema = load_schema_tx(tx, table_id)?;
+        let mut processed = 0usize;
+        let mut chunk_reaped = 0usize;
+        for (ttl_k, key) in expired.iter().take(max_per_tx) {
+            if self.reap_single_entry(tx, &schema, table_id, ttl_k, key, now_ms)? {
+                chunk_reaped += 1;
+            }
+            processed += 1;
+            if tx.estimated_tkv1_bytes() >= max_bytes {
+                break;
+            }
+        }
+        Ok((processed, chunk_reaped))
+    }
+
+    fn reap_single_entry(
+        &self,
+        tx: &mut TableWriteTx,
+        schema: &TableSchema,
+        table_id: TableId,
+        ttl_k: &[u8],
+        key: &TableKey,
+        now_ms: u64,
+    ) -> Result<bool> {
+        if tx.get(ttl_k)?.is_none() {
+            return Ok(false);
+        }
+        let Some((old_item, old_bytes)) = load_row_tx(tx, table_id, key)? else {
+            tx.delete(ttl_k)?;
+            return Ok(false);
+        };
+        apply_item_transition(
+            tx,
+            ItemTransition {
+                schema,
+                partition_id: self.engine.default_partition_id,
+                key,
+                old_item: Some(&old_item),
+                old_logical_bytes: old_bytes,
+                new_item: None,
+                timestamp_ms: now_ms,
+                emit_cdc: true,
+            },
+        )?;
+        Ok(true)
     }
 }
