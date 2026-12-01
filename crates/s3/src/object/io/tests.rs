@@ -102,7 +102,10 @@ impl ObjectService for Backend {
 async fn read_admission_bounds_opens_bad_meta_terminal_error_and_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let be = Arc::new(Backend::default());
-    let mut cfg = crate::Config::new(dir.path().join("spool"));
+    let mut cfg = crate::Config::new(
+        dir.path().join("spool"),
+        crate::test_support::in_memory_persistent_state(),
+    );
     cfg.buckets.insert("bucket".into(), DatasetId(7));
     cfg.credentials.push(crate::Credential {
         access_key: "key".into(),

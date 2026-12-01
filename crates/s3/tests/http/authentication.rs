@@ -60,15 +60,14 @@ async fn start(
     store: Arc<dyn ObjectService>,
     path: &Path,
     prov: Arc<Provider>,
-    pers: Option<PersistentState>,
+    pers: PersistentState,
 ) -> Running {
-    let mut cfg = Config::new(path.to_owned());
+    let mut cfg = Config::new(path.to_owned(), pers);
     cfg.buckets.extend([
         ("test-bucket".into(), DatasetId(1)),
         ("hidden-bucket".into(), DatasetId(2)),
     ]);
     cfg.credential_provider = Some(prov);
-    cfg.persistent_state = pers;
     (cfg.max_object_bytes, cfg.max_spool_bytes) = (8 << 20, 64 << 20);
     cfg.request_timeout = Duration::from_secs(10);
     Running::serve_config(store, cfg).await
@@ -118,7 +117,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
         Arc::new(MemoryStore::default()),
         tmp.path(),
         prov.clone(),
-        None,
+        memory_persistent_state(),
     )
     .await;
     let addr = srv.address;
@@ -296,7 +295,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let prov = Arc::new(Provider::default());
-    let mut cfg = Config::new(tmp.path().into());
+    let mut cfg = Config::new(tmp.path().into(), memory_persistent_state());
     cfg.credential_provider = Some(prov.clone());
     cfg.bucket_directory = Some(Arc::new(Buckets(
         Mutex::default(),
@@ -329,7 +328,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
         pool.user_objects(),
         &tmp.path().join("tr"),
         Arc::new(Provider::default()),
-        Some(native_state(&pool)),
+        native_state(&pool),
     )
     .await;
     let id = srv.init_mpu("joined", &tok).await;

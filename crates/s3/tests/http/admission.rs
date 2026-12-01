@@ -129,7 +129,7 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
         )),
         parts: store.clone(),
     };
-    let srv = Running::start_cfg(store, dir.path(), |c| c.persistent_state = Some(st)).await;
+    let srv = Running::start_cfg(store, dir.path(), |c| c.persistent_state = st).await;
     tokio::time::timeout(Duration::from_secs(2), ready)
         .await
         .unwrap()

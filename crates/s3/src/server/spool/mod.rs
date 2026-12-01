@@ -152,31 +152,13 @@ impl Spool {
         }
     }
 
-    pub fn persist(mut self, path: &Path) -> s3s::S3Result<()> {
-        let parent = path.parent().ok_or_else(|| s3s::s3_error!(InternalError))?;
-        let previous = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let file = match std::mem::replace(&mut self.backing, SpoolBacking::Empty) {
-            SpoolBacking::File(file) => file,
-            // Reference multipart keeps real data files, including durable empty parts.
-            SpoolBacking::Empty if self.bytes == 0 => {
-                tempfile::NamedTempFile::new_in(parent).map_err(internal)?
-            }
-            _ => return Err(s3s::s3_error!(InternalError, "Missing nonempty spool")),
-        };
-        file.as_file().sync_all().map_err(internal)?;
-        file.persist(path).map_err(internal)?;
-        self.bytes = 0;
-        self.quota.release(previous);
-        sync_dir(parent)
-    }
-
     pub fn reserve_output(&mut self, length: u64) -> s3s::S3Result<()> {
         self.quota.reserve(length)?;
         self.bytes = length;
         Ok(())
     }
 
-    /// Transfer the existing local charge to a durable native reservation; the transient file still drops.
+    /// Transfer the existing local charge to a durable multipart reservation; the transient file still drops.
     pub fn handoff(&mut self) {
         self.bytes = 0;
     }
@@ -187,33 +169,6 @@ impl Drop for Spool {
         self.backing = SpoolBacking::Empty;
         self.quota.release(self.bytes);
     }
-}
-
-pub(crate) fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> s3s::S3Result<T> {
-    let file = fs::File::open(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            s3s::s3_error!(NoSuchUpload)
-        } else {
-            internal(error)
-        }
-    })?;
-    if file.metadata().map_err(internal)?.len() > 64 * 1024 {
-        return Err(s3s::s3_error!(
-            InternalError,
-            "Invalid persisted S3 metadata"
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(64 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(internal)?;
-    serde_json::from_slice(&bytes).map_err(internal)
-}
-
-pub(crate) fn sync_dir(path: &Path) -> s3s::S3Result<()> {
-    fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(internal)
 }
 
 pub(crate) fn internal(_error: impl std::fmt::Display) -> s3s::S3Error {

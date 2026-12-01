@@ -7,7 +7,7 @@ use md5::{Digest as _, Md5};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 use sha2::Sha256;
 
-use super::{part::StoredPart, session::Session};
+use super::{Session, StoredPart};
 use crate::{
     object::{ObjectMeta, reject_unsupported_headers, timestamp, validate_body, validate_metadata},
     server::{
@@ -249,18 +249,8 @@ fn feed_completion_signature(
     Ok(())
 }
 
-/// Spool-backed completion idempotency signature (MD5, preserved for existing `state.json` records).
-pub(super) fn spool_completion_signature(
-    parts: &[CompletedPart],
-    request_checksums: &RequestChecksums,
-) -> S3Result<String> {
-    let mut digest = Md5::new();
-    feed_completion_signature(parts, request_checksums, |bytes| digest.update(bytes))?;
-    Ok(hex::encode(digest.finalize()))
-}
-
-/// Native-backed completion idempotency signature (SHA-256, preserved for durable publication records).
-pub(super) fn native_completion_signature(
+/// Completion idempotency signature (SHA-256, preserved for durable publication records).
+pub(super) fn completion_signature(
     parts: &[CompletedPart],
     request_checksums: &RequestChecksums,
 ) -> S3Result<String> {

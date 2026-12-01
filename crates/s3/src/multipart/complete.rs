@@ -3,9 +3,9 @@ use std::{collections::HashMap, sync::Arc};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 use sha2::Digest;
 
-use super::super::common::{
-    CompositeEtag, RequestChecksums, complete_output, extract_completed_parts,
-    native_completion_signature, needs_full_checksums,
+use super::common::{
+    CompositeEtag, RequestChecksums, complete_output, completion_signature,
+    extract_completed_parts, needs_full_checksums,
 };
 use super::{reader::PartsReader, records::*, *};
 use crate::{
@@ -41,10 +41,10 @@ pub(crate) async fn complete(
     reject_unsupported_headers(&req.headers)?;
     let parts = Arc::new(extract_completed_parts(req.input.multipart_upload.take())?);
     let request_checksums = RequestChecksums::take_from_complete(&mut req.input);
-    let signature = native_completion_signature(&parts, &request_checksums)?;
+    let signature = completion_signature(&parts, &request_checksums)?;
     let id = req.input.upload_id;
     crate::server::spool::safe_id(&id)?;
-    let lock = gateway.state.upload_locks[super::super::session::stripe(&id)]
+    let lock = gateway.state.upload_locks[stripe(&id)]
         .clone()
         .lock_owned()
         .await;
@@ -303,7 +303,7 @@ fn finish(
     signature: String,
     generation: u64,
 ) -> S3Result<()> {
-    upload.value.session.completed = Some(super::super::complete::Completion {
+    upload.value.session.completed = Some(Completion {
         signature,
         etag: upload.value.session.metadata.etag.clone(),
         generation,

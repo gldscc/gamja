@@ -6,6 +6,8 @@ pub mod bucket;
 pub mod multipart;
 pub mod object;
 pub mod server;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use authentication::policy::Policy;
 pub use authentication::provider::{CredentialProvider, RequestCredential, SigningCredential};

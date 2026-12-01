@@ -1,6 +1,6 @@
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
-use super::super::common::{
+use super::common::{
     ListPartsPage, ListUploadsPage, MAX_LIST_PAGE, MAX_OBJECT_KEY_BYTES, list_parts_output,
     list_uploads_output, part_dto, upload_dto, validate_list_parts_bounds,
     validate_list_uploads_request,
@@ -19,7 +19,7 @@ pub(crate) async fn parts(
         validate_list_parts_bounds(req.input.part_number_marker, req.input.max_parts)?;
     let max = max_parts as usize;
     let id = req.input.upload_id;
-    let lock = gateway.state.upload_locks[super::super::session::stripe(&id)]
+    let lock = gateway.state.upload_locks[stripe(&id)]
         .clone()
         .lock_owned()
         .await;
@@ -38,7 +38,9 @@ pub(crate) async fn parts(
                 return Ok((Vec::new(), false, None));
             }
             let page_limit = MAX_LIST_PAGE as usize;
-            let page = native(&state)?
+            let page = state
+                .config
+                .persistent_state
                 .records
                 .list(
                     &format!("p/{id}/"),
@@ -115,7 +117,9 @@ pub(crate) async fn uploads(
                 return Ok((Vec::new(), None));
             }
             let page_limit = MAX_LIST_PAGE as usize;
-            let page = native(&state)?
+            let page = state
+                .config
+                .persistent_state
                 .records
                 .list(&search, after.as_deref(), (max + 1).min(page_limit))
                 .map_err(error)?;

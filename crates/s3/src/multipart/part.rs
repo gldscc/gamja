@@ -2,9 +2,7 @@ use std::collections::HashMap;
 
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
-use super::super::common::{
-    upload_part_output, validate_spooled_part, validate_upload_part_request,
-};
+use super::common::{upload_part_output, validate_spooled_part, validate_upload_part_request};
 use super::{records::*, *};
 use crate::{
     Gateway,
@@ -51,7 +49,7 @@ pub(crate) async fn upload(
     let output = checksums.clone();
     let response_etag = etag.clone();
     let id = req.input.upload_id;
-    let lock = gateway.state.upload_locks[super::super::session::stripe(&id)]
+    let lock = gateway.state.upload_locks[stripe(&id)]
         .clone()
         .lock_owned()
         .await;
@@ -84,7 +82,7 @@ async fn recover_before_spool(
     key: &str,
     principal: &str,
 ) -> S3Result<()> {
-    let prelock = gateway.state.upload_locks[super::super::session::stripe(upload_id)]
+    let prelock = gateway.state.upload_locks[stripe(upload_id)]
         .clone()
         .lock_owned()
         .await;
@@ -208,7 +206,9 @@ fn write_part_payload(
     spool: &mut Spool,
 ) -> S3Result<()> {
     let mut input = spool.reader()?;
-    let payload = native(state)?
+    let payload = state
+        .config
+        .persistent_state
         .parts
         .put_object(
             model::DatasetId(dataset),
