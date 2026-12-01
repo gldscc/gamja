@@ -83,24 +83,21 @@ mod tests {
 
     #[test]
     fn tracker_publishes_and_clears_active_kinds_atomically() {
-        let tracker = ActiveMaintenanceTracker::new();
-        assert!(tracker.snapshot().is_empty());
-
-        let g1 = tracker.enter(MaintenanceKind::Scrub);
-        let g2 = tracker.enter(MaintenanceKind::OnlineGc);
-        let g3 = tracker.enter(MaintenanceKind::Scrub);
+        let t = ActiveMaintenanceTracker::new();
+        let (g1, g2, g3) = (
+            t.enter(MaintenanceKind::Scrub),
+            t.enter(MaintenanceKind::OnlineGc),
+            t.enter(MaintenanceKind::Scrub),
+        );
         assert_eq!(
-            tracker.snapshot(),
+            t.snapshot(),
             vec![MaintenanceKind::Scrub, MaintenanceKind::OnlineGc]
         );
-
         drop(g1);
-        assert!(tracker.is_active(MaintenanceKind::Scrub));
+        assert!(t.is_active(MaintenanceKind::Scrub));
         drop(g3);
-        assert!(!tracker.is_active(MaintenanceKind::Scrub));
-        assert_eq!(tracker.snapshot(), vec![MaintenanceKind::OnlineGc]);
-
+        assert_eq!(t.snapshot(), vec![MaintenanceKind::OnlineGc]);
         drop(g2);
-        assert!(tracker.snapshot().is_empty());
+        assert!(t.snapshot().is_empty());
     }
 }

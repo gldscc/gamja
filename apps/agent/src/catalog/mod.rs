@@ -442,10 +442,13 @@ mod tests {
             None,
             volume::Limits::default(),
         )?);
-        let cfg: AgentConfig = toml::from_str("devices = []").unwrap();
         let uploads = StateUploadActivity::open(owner.as_ref())?;
-        let catalog = Catalog::open(owner, &cfg, None, uploads)?;
-
+        let catalog = Catalog::open(
+            owner,
+            &toml::from_str("devices = []").unwrap(),
+            None,
+            uploads,
+        )?;
         let share = catalog.create(Create {
             kind: Kind::Share,
             name: "docs".into(),
@@ -454,16 +457,19 @@ mod tests {
             gid: None,
             mode: None,
         })?;
-        let dataset = DatasetId(share.dataset);
+        let ds = DatasetId(share.dataset);
 
-        // Hold a shared read guard while calling files_port / filesystem_by_dataset on the hot path.
-        // Under the previous Mutex this would deadlock; with 16-shard RwLock both share read access.
-        let held_read = catalog.files_shard(share.dataset).read_or_recover();
-        assert!(held_read.contains_key(&share.dataset));
-        let port = catalog.files_port(dataset)?;
-        let fs = catalog.filesystem_by_dataset(dataset, false)?;
-        assert_eq!(port.export_info().map_err(map_port)?.root, fs.root());
-        drop(held_read);
+        let held = catalog.files_shard(share.dataset).read_or_recover();
+        assert!(held.contains_key(&share.dataset));
+        assert_eq!(
+            catalog
+                .files_port(ds)?
+                .export_info()
+                .map_err(map_port)?
+                .root,
+            catalog.filesystem_by_dataset(ds, false)?.root()
+        );
+        drop(held);
 
         catalog.delete(Kind::Share, "docs", share.revision)?;
         assert!(
@@ -472,7 +478,7 @@ mod tests {
                 .read_or_recover()
                 .contains_key(&share.dataset)
         );
-        assert!(matches!(catalog.files_port(dataset), Err(Error::NotFound)));
+        assert!(matches!(catalog.files_port(ds), Err(Error::NotFound)));
         Ok(())
     }
 }

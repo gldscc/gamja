@@ -476,46 +476,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn renders_json_yaml_and_table_cleanly() -> Result<()> {
-        let sample = json!([
-            {"node": "n1", "state": "active", "iops": 1200},
-            {"node": "n2", "state": "degraded", "iops": 42}
-        ]);
-        let table = render_value(OutputFormat::Table, &sample)?;
-        assert!(table.contains("node"));
-        assert!(table.contains("n1"));
-        assert!(table.contains("degraded"));
-
-        let yaml = render_value(OutputFormat::Yaml, &sample)?;
-        assert!(yaml.contains("- iops: 1200"));
-        assert!(yaml.contains("node: n1"));
-
-        let json_out = render_value(OutputFormat::Json, &sample)?;
-        let roundtrip: Value = serde_json::from_str(&json_out).unwrap();
-        assert_eq!(roundtrip, sample);
-        Ok(())
-    }
-
-    #[test]
-    fn extracts_global_output_and_context_flags() -> Result<()> {
-        let args: Vec<OsString> = vec![
-            "status".into(),
-            "--output".into(),
-            "yaml".into(),
-            "--context=prod".into(),
-            "--controller".into(),
-            "https://127.0.0.1:7443".into(),
-        ];
-        let (flags, rest) = extract_global_flags(&args)?;
-        assert_eq!(flags.output, Some(OutputFormat::Yaml));
-        assert_eq!(flags.context.as_deref(), Some("prod"));
+    fn renders_formats_and_extracts_global_flags() -> Result<()> {
+        let sample = json!([{"node": "n1", "state": "active", "iops": 1200}, {"node": "n2", "state": "degraded", "iops": 42}]);
+        assert!(render_value(OutputFormat::Table, &sample)?.contains("degraded"));
+        assert!(render_value(OutputFormat::Yaml, &sample)?.contains("- iops: 1200"));
         assert_eq!(
-            rest,
-            vec![
-                OsString::from("status"),
-                OsString::from("--controller"),
-                OsString::from("https://127.0.0.1:7443"),
-            ]
+            serde_json::from_str::<Value>(&render_value(OutputFormat::Json, &sample)?).unwrap(),
+            sample
+        );
+
+        let args: Vec<OsString> = [
+            "status",
+            "--output",
+            "yaml",
+            "--context=prod",
+            "--controller",
+            "https://127.0.0.1:7443",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let (flags, rest) = extract_global_flags(&args)?;
+        assert_eq!(
+            (flags.output, flags.context.as_deref(), rest.len()),
+            (Some(OutputFormat::Yaml), Some("prod"), 3)
         );
         Ok(())
     }

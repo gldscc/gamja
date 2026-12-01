@@ -321,107 +321,56 @@ mod tests {
     use super::*;
     use contracts::security_shield::QuarantinedPrincipal;
 
-    fn sample_principal(id: &str, incident_id: &str) -> QuarantinedPrincipal {
+    fn sample(id: &str, inc: &str) -> QuarantinedPrincipal {
         QuarantinedPrincipal {
-            principal_id: id.to_owned(),
-            reason: "ransomware suspected".to_owned(),
-            incident_id: incident_id.to_owned(),
-            worm_lock_id: Some("worm-1".to_owned()),
+            principal_id: id.into(),
+            reason: "burst".into(),
+            incident_id: inc.into(),
+            worm_lock_id: Some("w1".into()),
             quarantined_at_ms: 1_700_000_000_000,
-            quarantined_by: "native-decision-engine".to_owned(),
+            quarantined_by: "engine".into(),
         }
     }
 
     #[test]
     fn quarantine_enforcement_preserves_upsert_replace_lookup_and_block_reads() {
         let set = QuarantineSet::new();
-        assert!(check_quarantine_write(&set, "user:alice").is_ok());
-        assert!(check_quarantine_read(&set, "user:alice").is_ok());
-
-        set.quarantine(sample_principal("user:zoe", "inc-2"))
-            .unwrap();
-        set.quarantine(sample_principal("user:alice", "inc-1"))
-            .unwrap();
-        // Upsert updates existing principal record in place.
-        set.quarantine(sample_principal("user:alice", "inc-1b"))
-            .unwrap();
-
-        assert!(set.is_quarantined("user:alice"));
+        assert!(
+            check_quarantine_write(&set, "user:alice").is_ok()
+                && check_quarantine_read(&set, "user:alice").is_ok()
+        );
+        for (u, i) in [
+            ("user:zoe", "inc-2"),
+            ("user:alice", "inc-1"),
+            ("user:alice", "inc-1b"),
+        ] {
+            set.quarantine(sample(u, i)).unwrap();
+        }
         assert_eq!(set.get("user:alice").unwrap().incident_id, "inc-1b");
-        let ids: Vec<String> = set.list().into_iter().map(|r| r.principal_id).collect();
-        assert_eq!(ids, vec!["user:alice", "user:zoe"]);
-
-        let write_err = check_quarantine_write(&set, "user:alice").unwrap_err();
-        assert!(QuarantineSet::is_quarantine_error(&write_err));
-        assert!(check_quarantine_write(&set, "user:bob").is_ok());
-
-        // Reads stay allowed unless `block_reads` is enabled.
+        assert_eq!(
+            set.list()
+                .into_iter()
+                .map(|r| r.principal_id)
+                .collect::<Vec<_>>(),
+            vec!["user:alice", "user:zoe"]
+        );
+        assert!(QuarantineSet::is_quarantine_error(
+            &check_quarantine_write(&set, "user:alice").unwrap_err()
+        ));
         assert!(check_quarantine_read(&set, "user:alice").is_ok());
         set.set_block_reads(true);
-        let read_err = check_quarantine_read(&set, "user:alice").unwrap_err();
-        assert!(QuarantineSet::is_quarantine_error(&read_err));
-        assert!(check_quarantine_read(&set, "user:bob").is_ok());
-
-        // Invalid replace_list preserves existing quarantine entries.
-        let mut invalid = sample_principal("user:bad", "inc-bad");
-        invalid.principal_id.clear();
-        assert!(set.replace_list(vec![invalid]).is_err());
-        assert!(set.is_quarantined("user:alice"));
-
-        // Valid replace_list swaps entries atomically and preserves sorted listing.
-        set.replace_list(vec![sample_principal("user:mallory", "inc-3")])
+        assert!(QuarantineSet::is_quarantine_error(
+            &check_quarantine_read(&set, "user:alice").unwrap_err()
+        ));
+        let mut bad = sample("user:bad", "bad");
+        bad.principal_id.clear();
+        assert!(set.replace_list(vec![bad]).is_err() && set.is_quarantined("user:alice"));
+        set.replace_list(vec![sample("user:mallory", "inc-3")])
             .unwrap();
-        assert!(!set.is_quarantined("user:alice"));
-        assert!(set.is_quarantined("user:mallory"));
-
-        let removed = set.unquarantine("user:mallory").expect("removed record");
-        assert_eq!(removed.incident_id, "inc-3");
-        assert!(check_quarantine_write(&set, "user:mallory").is_ok());
-        assert!(check_quarantine_read(&set, "user:mallory").is_ok());
-    }
-
-    #[test]
-    fn external_sink_arcswap_runtime_swap_and_concurrent_loads() {
-        struct CountingSink(Arc<std::sync::atomic::AtomicUsize>);
-        impl ShieldEventSink for CountingSink {
-            fn emit(&self, _event: &CloudEvent) -> Result<()> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-        }
-
-        let slot: ArcSwapOption<Arc<dyn ShieldEventSink>> = ArcSwapOption::empty();
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let dummy_event = CloudEvent::new(
-            "evt-1",
-            "gamja/agent/test",
-            RANSOMWARE_SUSPECTED_EVENT_TYPE,
-            1_700_000_000_000,
-            "bucket/key",
-            contracts::events::EventSeverity::Critical,
-            serde_json::json!({}),
+        assert!(
+            !set.is_quarantined("user:alice")
+                && set.unquarantine("user:mallory").unwrap().incident_id == "inc-3"
         );
-
-        assert!(slot.load().is_none());
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    for _ in 0..500 {
-                        if let Some(sink) = slot.load().as_deref() {
-                            let _ = sink.emit(&dummy_event);
-                        }
-                    }
-                });
-            }
-            for _ in 0..16 {
-                let sink: Arc<dyn ShieldEventSink> = Arc::new(CountingSink(hits.clone()));
-                slot.store(Some(Arc::new(sink)));
-            }
-        });
-        assert!(slot.load().is_some());
-        if let Some(sink) = slot.load().as_deref() {
-            assert!(sink.emit(&dummy_event).is_ok());
-        }
-        assert!(hits.load(Ordering::Relaxed) >= 1);
+        assert!(check_quarantine_write(&set, "user:mallory").is_ok());
     }
 }

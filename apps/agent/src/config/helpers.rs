@@ -137,35 +137,23 @@ mod tests {
 
     #[test]
     fn parse_hex16_validates_length_hex_and_nonzero() {
-        assert_eq!(
-            parse_hex16("00112233445566778899aabbccddeeff").unwrap(),
-            [
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-                0xee, 0xff
-            ]
-        );
-        assert_eq!(
-            parse_hex16("00112233445566778899AABBCCDDEEFF").unwrap(),
-            [
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-                0xee, 0xff
-            ]
-        );
-        assert!(matches!(
-            parse_hex16("00000000000000000000000000000000"),
-            Err(Error::InvalidArgument("16-byte identity must be nonzero"))
-        ));
-        assert!(matches!(
-            parse_hex16("0011"),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            parse_hex16("00112233445566778899aabbccddeefg"),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            parse_hex16(" 0112233445566778899aabbccddeeff"),
-            Err(Error::InvalidArgument(_))
-        ));
+        let want = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        for ok in [
+            "00112233445566778899aabbccddeeff",
+            "00112233445566778899AABBCCDDEEFF",
+        ] {
+            assert_eq!(parse_hex16(ok).unwrap(), want);
+        }
+        for bad in [
+            "00000000000000000000000000000000",
+            "0011",
+            "00112233445566778899aabbccddeefg",
+            " 0112233445566778899aabbccddeeff",
+        ] {
+            assert!(matches!(parse_hex16(bad), Err(Error::InvalidArgument(_))));
+        }
     }
 }

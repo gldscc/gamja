@@ -6,30 +6,35 @@ use super::{
 use crate::output::{OutputFormat, render_value};
 use contracts::table::{
     AttributeType, DistanceMetric, ExecutionPath, FusionStrategy, HybridQueryResp,
-    HybridScoredItem, KeyAttribute, KeyScalar, KeySchema, PayloadFieldType, PayloadPredicate,
-    PayloadValue, ProvisionedThroughput, QuantizationKind, QueryPlanInfo, SparseMetric,
-    SparseTokenizerMode, TableId, TableKey, TableSchema,
+    HybridScoredItem, KeyAttribute, KeyScalar, KeySchema, PartitionId, PayloadFieldType,
+    PayloadPredicate, PayloadValue, ProvisionedThroughput, QuantizationKind, QueryPlanInfo,
+    SparseMetric, SparseTokenizerMode, TableId, TableKey, TableSchema,
 };
 use model::Result;
 use std::ffi::OsString;
 
-fn sample_schema(kind: AttributeType) -> TableSchema {
+fn os(s: &str) -> Vec<OsString> {
+    s.split_whitespace().map(OsString::from).collect()
+}
+
+fn schema(kind: AttributeType) -> TableSchema {
+    let key_schema = KeySchema {
+        partition_key: KeyAttribute {
+            name: "pk".into(),
+            kind,
+        },
+        sort_key: None,
+    };
     TableSchema {
         id: TableId(1),
         name: "users".into(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind,
-            },
-            sort_key: None,
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
+        key_schema,
+        lsis: vec![],
+        gsis: vec![],
+        vector_indexes: vec![],
+        sparse_indexes: vec![],
+        payload_indexes: vec![],
+        multi_vector_indexes: vec![],
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1,
@@ -37,136 +42,92 @@ fn sample_schema(kind: AttributeType) -> TableSchema {
 }
 
 #[test]
-fn split_key_encoding_respects_schema_and_hex() -> Result<()> {
-    let str_schema = sample_schema(AttributeType::String);
-    let encoded_str = encode_split_key_for_schema(&str_schema, "pk-500")?;
+fn table_cmd_parsing_specs_and_output_matrix() -> Result<()> {
     assert_eq!(
-        encoded_str,
+        encode_split_key_for_schema(&schema(AttributeType::String), "pk-500")?,
         KeyScalar::String("pk-500".into()).encode_order_key()?
     );
-
-    let num_schema = sample_schema(AttributeType::Number);
-    let encoded_num = encode_split_key_for_schema(&num_schema, "42")?;
     assert_eq!(
-        encoded_num,
+        encode_split_key_for_schema(&schema(AttributeType::Number), "42")?,
         KeyScalar::Number("42".into()).encode_order_key()?
     );
-
-    assert_eq!(decode_variable_hex("0x10ab")?, vec![0x10, 0xab]);
-    assert!(decode_variable_hex("abc").is_err());
-    assert!(decode_variable_hex("").is_err());
-    Ok(())
-}
-
-#[test]
-fn split_and_compact_flags_parse_cleanly() -> Result<()> {
-    let (sk, sk_hex, epoch) = parse_split_flags(&[
-        OsString::from("--split-key"),
-        OsString::from("user-50"),
-        OsString::from("--expected-epoch"),
-        OsString::from("3"),
-    ])?;
-    assert_eq!(sk.as_deref(), Some("user-50"));
-    assert_eq!(sk_hex, None);
-    assert_eq!(epoch, Some(3));
-
-    assert_eq!(
-        parse_compact_flags(&[OsString::from("--partition-id"), OsString::from("7")])?,
-        Some(contracts::table::PartitionId(7))
+    assert!(
+        decode_variable_hex("0x10ab")? == vec![0x10, 0xab]
+            && decode_variable_hex("abc").is_err()
+            && decode_variable_hex("").is_err()
     );
-    assert!(parse_compact_flags(&[OsString::from("--unknown")]).is_err());
-    Ok(())
-}
-
-#[test]
-fn vector_specs_and_create_request_validate_cleanly() -> Result<()> {
-    let dense = parse_dense_spec("emb_idx:emb:128:cosine:rabitq4:32")?;
-    assert_eq!(dense.dimension, 128);
-    assert_eq!(dense.quantization, QuantizationKind::RaBitQ4);
-
-    let sparse = parse_sparse_spec("bm25_body:body:bm25:unicode:1500:800")?;
     assert_eq!(
-        sparse.metric,
-        SparseMetric::Bm25 {
-            k1_millis: 1500,
-            b_millis: 800
-        }
+        parse_split_flags(&os("--split-key user-50 --expected-epoch 3"))?,
+        (Some("user-50".into()), None, Some(3))
     );
-    assert_eq!(sparse.tokenizer, SparseTokenizerMode::UnicodeWordCjk2Gram);
+    assert!(
+        parse_compact_flags(&os("--partition-id 7"))? == Some(PartitionId(7))
+            && parse_compact_flags(&os("--unknown")).is_err()
+    );
 
-    let payload = parse_payload_spec("pl_tags:tags:tagset")?;
-    assert_eq!(payload.field_type, PayloadFieldType::TagSet);
+    let (d, s, mv) = (
+        parse_dense_spec("emb_idx:emb:128:cosine:rabitq4:32")?,
+        parse_sparse_spec("bm25_body:body:bm25:unicode:1500:800")?,
+        parse_multivec_spec("mv_col:tokens:128:dot:float32")?,
+    );
+    assert!((d.dimension, d.quantization) == (128, QuantizationKind::RaBitQ4));
+    assert!(
+        (s.metric, s.tokenizer)
+            == (
+                SparseMetric::Bm25 {
+                    k1_millis: 1500,
+                    b_millis: 800
+                },
+                SparseTokenizerMode::UnicodeWordCjk2Gram
+            )
+    );
+    assert!(parse_payload_spec("pl_tags:tags:tagset")?.field_type == PayloadFieldType::TagSet);
+    assert!((mv.metric, mv.compression) == (DistanceMetric::Dot, QuantizationKind::Float32));
 
-    let mv = parse_multivec_spec("mv_col:tokens:128:dot:float32")?;
-    assert_eq!(mv.metric, DistanceMetric::Dot);
-    assert_eq!(mv.compression, QuantizationKind::Float32);
-
-    let (req, dry_run) = build_create_table_request(
+    let (req, dry) = build_create_table_request(
         "rag-docs",
-        &[
-            OsString::from("--pk"),
-            OsString::from("doc_id:string"),
-            OsString::from("--sparse"),
-            OsString::from("bm25_body:body:bm25"),
-            OsString::from("--payload"),
-            OsString::from("pl_tenant:tenant:keyword"),
-            OsString::from("--multivec"),
-            OsString::from("mv_col:tokens:128:dot:rabitq4"),
-            OsString::from("--dry-run"),
-        ],
+        &os(
+            "--pk doc_id:string --sparse bm25_body:body:bm25 --payload pl_tenant:tenant:keyword --multivec mv_col:tokens:128:dot:rabitq4 --dry-run",
+        ),
     )?;
-    assert!(dry_run);
-    assert_eq!(req.schema.sparse_indexes.len(), 1);
-    assert_eq!(req.schema.payload_indexes.len(), 1);
-    assert_eq!(req.schema.multi_vector_indexes.len(), 1);
-    Ok(())
-}
+    assert!(
+        dry && req.schema.sparse_indexes.len() == 1
+            && req.schema.payload_indexes.len() == 1
+            && req.schema.multi_vector_indexes.len() == 1
+    );
 
-#[test]
-fn hybrid_and_multivec_cli_queries_and_output_formats_work() -> Result<()> {
-    let hybrid = build_hybrid_query_req(
-        TableId(9),
-        &[
-            OsString::from("--dense-index"),
-            OsString::from("emb_idx"),
-            OsString::from("--dense-vector"),
-            OsString::from("0.1,0.2,0.3"),
-            OsString::from("--sparse-index"),
-            OsString::from("bm25_body"),
-            OsString::from("--text"),
-            OsString::from("nvme latency"),
-            OsString::from("--filter"),
-            OsString::from(r#"{"Eq":{"attribute":"tenant","value":{"Keyword":"acme"}}}"#),
-            OsString::from("--top-k"),
-            OsString::from("5"),
-            OsString::from("--explain"),
-        ],
-    )?;
-    assert_eq!(hybrid.fusion, FusionStrategy::Rrf { k: 60 });
+    let mut ha = os(
+        "--dense-index emb_idx --dense-vector 0.1,0.2,0.3 --sparse-index bm25_body --top-k 5 --explain",
+    );
+    ha.extend(
+        [
+            "--text",
+            "nvme latency",
+            "--filter",
+            r#"{"Eq":{"attribute":"tenant","value":{"Keyword":"acme"}}}"#,
+        ]
+        .map(OsString::from),
+    );
+    let hyb = build_hybrid_query_req(TableId(9), &ha)?;
+    assert!(hyb.fusion == FusionStrategy::Rrf { k: 60 } && hyb.explain);
     assert_eq!(
-        hybrid.payload_filter,
+        hyb.payload_filter,
         Some(PayloadPredicate::Eq {
             attribute: "tenant".into(),
-            value: PayloadValue::Keyword("acme".into()),
+            value: PayloadValue::Keyword("acme".into())
         })
     );
-    assert!(hybrid.explain);
+    assert_eq!(
+        build_multivec_query_req(
+            TableId(9),
+            &os("--index mv_col --vectors 0.1,0.2;0.3,0.4 --top-k 3 --explain")
+        )?
+        .query_vectors
+        .len(),
+        2
+    );
 
-    let mv = build_multivec_query_req(
-        TableId(9),
-        &[
-            OsString::from("--index"),
-            OsString::from("mv_col"),
-            OsString::from("--vectors"),
-            OsString::from("0.1,0.2;0.3,0.4"),
-            OsString::from("--top-k"),
-            OsString::from("3"),
-            OsString::from("--explain"),
-        ],
-    )?;
-    assert_eq!(mv.query_vectors.len(), 2);
-
-    let resp = HybridQueryResp {
+    let val = serde_json::to_value(HybridQueryResp {
         items: vec![HybridScoredItem {
             key: TableKey {
                 pk: KeyScalar::String("doc-1".into()),
@@ -182,11 +143,10 @@ fn hybrid_and_multivec_cli_queries_and_output_formats_work() -> Result<()> {
             estimated_candidates: 12,
             selectivity_bps: 75,
         }),
-    };
-    let val = serde_json::to_value(&resp).unwrap();
+    })
+    .unwrap();
     for fmt in [OutputFormat::Table, OutputFormat::Json, OutputFormat::Yaml] {
-        let rendered = render_value(fmt, &val)?;
-        assert!(rendered.contains("PayloadPreFilterExact"));
+        assert!(render_value(fmt, &val)?.contains("PayloadPreFilterExact"));
     }
     Ok(())
 }

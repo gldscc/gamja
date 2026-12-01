@@ -277,8 +277,8 @@ mod tests {
     use super::*;
     use contracts::replication::ReplicaRole;
 
-    fn mk_agents(count: usize) -> Vec<AgentRecord> {
-        (0..count)
+    fn mk_agents(n: usize) -> Vec<AgentRecord> {
+        (0..n)
             .map(|i| {
                 let mut raw = [0u8; 16];
                 raw[12..16].copy_from_slice(&(i as u32 + 1).to_be_bytes());
@@ -304,50 +304,42 @@ mod tests {
     }
 
     #[test]
-    fn small_cluster_uses_direct_controller_and_large_cluster_bypasses_failed_parent_in_one_tick() {
-        let agents_32 = mk_agents(32);
-        let tree_small = TreeSyncState::new("node-0031");
-        let pos_small = tree_small.sync_from_agents(&agents_32).unwrap();
-        assert_eq!(pos_small.depth, 1);
-        assert!(pos_small.parent_node_id.is_none());
-        assert_eq!(
-            tree_small.select_heartbeat_target(),
-            HeartbeatTarget::DirectController
+    fn small_cluster_direct_and_large_cluster_bypasses_failed_parent_in_one_tick() {
+        let small = TreeSyncState::new("node-0031");
+        let ps = small.sync_from_agents(&mk_agents(32)).unwrap();
+        assert!(
+            ps.depth == 1
+                && ps.parent_node_id.is_none()
+                && small.select_heartbeat_target() == HeartbeatTarget::DirectController
         );
 
-        let agents_1200 = mk_agents(1200);
-        let tree_leaf = TreeSyncState::new("node-1100");
-        let pos_leaf = tree_leaf.sync_from_agents(&agents_1200).unwrap();
-        assert_eq!(pos_leaf.depth, 3);
-        let parent_id = pos_leaf.parent_node_id.clone().unwrap();
-        let fallback_id = pos_leaf.fallback_parent_node_id.clone().unwrap();
-        assert_ne!(parent_id, fallback_id);
+        let a1200 = mk_agents(1200);
+        let leaf = TreeSyncState::new("node-1100");
+        let pl = leaf.sync_from_agents(&a1200).unwrap();
+        let (p, fb) = (
+            pl.parent_node_id.unwrap(),
+            pl.fallback_parent_node_id.unwrap(),
+        );
+        assert!(pl.depth == 3 && p != fb);
+        assert!(
+            matches!(leaf.select_heartbeat_target(), HeartbeatTarget::TreeParent { ref node_id, .. } if node_id == &p)
+        );
+        leaf.mark_parent_failed(&p);
+        assert!(
+            matches!(leaf.select_heartbeat_target(), HeartbeatTarget::FallbackParent { ref node_id, .. } if node_id == &fb)
+        );
 
-        assert!(matches!(
-            tree_leaf.select_heartbeat_target(),
-            HeartbeatTarget::TreeParent { ref node_id, .. } if node_id == &parent_id
-        ));
-
-        // Simulate primary parent failure -> 1-tick bypass to deterministic fallback parent.
-        tree_leaf.mark_parent_failed(&parent_id);
-        assert!(matches!(
-            tree_leaf.select_heartbeat_target(),
-            HeartbeatTarget::FallbackParent { ref node_id, .. } if node_id == &fallback_id
-        ));
-
-        // Relay L1 node aggregates assigned children into AggregatedLivenessReport.
         let relay = TreeSyncState::new("node-0000");
-        let relay_pos = relay.sync_from_agents(&agents_1200).unwrap();
-        assert_eq!(relay_pos.depth, 1);
-        assert_eq!(relay_pos.children_node_ids.len(), TREE_FANOUT - 1);
-        let c0 = relay_pos.children_node_ids[0].clone();
-        let c1 = relay_pos.children_node_ids[1].clone();
-        relay.record_child_heartbeat(&c0, NodeState::Active, 10_000);
-        relay.record_child_heartbeat(&c1, NodeState::Degraded, 10_000);
+        let rp = relay.sync_from_agents(&a1200).unwrap();
+        assert_eq!((rp.depth, rp.children_node_ids.len()), (1, TREE_FANOUT - 1));
+        relay.record_child_heartbeat(&rp.children_node_ids[0], NodeState::Active, 10_000);
+        relay.record_child_heartbeat(&rp.children_node_ids[1], NodeState::Degraded, 10_000);
         let agg = relay.build_aggregated_liveness(11_000, 5_000);
-        assert!(agg.alive_nodes.contains(&c0));
-        assert!(agg.degraded_nodes.contains(&c1));
-        assert_eq!(agg.dead_nodes.len(), TREE_FANOUT - 3);
-        assert_eq!(relay.downward_children_targets().len(), TREE_FANOUT - 1);
+        assert!(
+            agg.alive_nodes.contains(&rp.children_node_ids[0])
+                && agg.degraded_nodes.contains(&rp.children_node_ids[1])
+                && agg.dead_nodes.len() == TREE_FANOUT - 3
+                && relay.downward_children_targets().len() == TREE_FANOUT - 1
+        );
     }
 }
