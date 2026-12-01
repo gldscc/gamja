@@ -1,5 +1,6 @@
 //! Path + SPIFFE [`PeerRole`] + scope RBAC matrix enforced BEFORE reading request bodies.
 
+use super::routes::{self, RouteRbacPolicy, RpcRoute};
 use crate::{
     pki::{PeerPrincipal, PeerRole},
     wire,
@@ -43,8 +44,28 @@ pub(crate) enum AuthorizedScope {
 }
 
 /// Enforce the Slice 5A path + `PeerRole` + scope matrix BEFORE reading any request body.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn authorize_route(
     path: &str,
+    headers: &HeaderMap,
+    enforce_role_rbac: bool,
+    principal: Option<&PeerPrincipal>,
+    allow_console_admin: bool,
+) -> Result<AuthorizedScope> {
+    let route =
+        routes::lookup_by_path(path).ok_or(Error::InvalidArgument("unknown RPC service path"))?;
+    authorize_resolved_route(
+        route,
+        headers,
+        enforce_role_rbac,
+        principal,
+        allow_console_admin,
+    )
+}
+
+/// Enforce the declarative [`RouteRbacPolicy`] on an already-resolved [`RpcRoute`].
+pub(crate) fn authorize_resolved_route(
+    route: &RpcRoute,
     headers: &HeaderMap,
     enforce_role_rbac: bool,
     principal: Option<&PeerPrincipal>,
@@ -57,101 +78,29 @@ pub(crate) fn authorize_route(
         None
     };
 
-    match path {
-        "/v1/block" | "/v1/block/read" => {
-            if let Some(role) = role
-                && role != PeerRole::CsiNode
-            {
-                return Err(Error::Unauthorized);
-            }
+    match route.rbac {
+        RouteRbacPolicy::Roles(allowed) => {
+            require_role(role, allowed)?;
             Ok(AuthorizedScope::None)
         }
-        "/v1/block/admin" => {
-            if let Some(role) = role
-                && !matches!(
-                    role,
-                    PeerRole::CsiController | PeerRole::Controller | PeerRole::CliAdmin
-                )
-            {
-                return Err(Error::Unauthorized);
-            }
+        RouteRbacPolicy::BlockAdmin(allowed) => {
+            require_role(role, allowed)?;
             Ok(AuthorizedScope::BlockAdmin { role })
         }
-        p if p.starts_with("/v1/repl/quorum/") || p.starts_with("/v1/repl/shard/") => {
-            if let Some(role) = role
-                && !matches!(role, PeerRole::Agent | PeerRole::Controller)
-            {
-                return Err(Error::Unauthorized);
-            }
-            Ok(AuthorizedScope::None)
-        }
-        "/v1/objects"
-        | "/v1/objects/read"
-        | "/v1/objects/write"
-        | "/v1/objects/activation"
-        | "/v1/objects/clone" => {
-            let scope = extract_object_scope(headers)?;
-            if let Some(role) = role
-                && !object_scope_allowed(role, &scope)
-            {
-                return Err(Error::Unauthorized);
-            }
-            Ok(AuthorizedScope::Object { scope })
-        }
-        "/v1/state" => {
-            let namespace = extract_state_namespace(headers)?;
-            let read_only = if let Some(role) = role {
-                match state_namespace_access(role, &namespace) {
-                    Some(ro) => ro,
-                    None => return Err(Error::Unauthorized),
-                }
-            } else {
-                false
-            };
-            Ok(AuthorizedScope::State {
-                namespace,
-                read_only,
-            })
-        }
-        "/v1/files" | "/v1/files/read" | "/v1/files/write" => {
-            if let Some(role) = role
-                && !matches!(
-                    role,
-                    PeerRole::GatewayNfs | PeerRole::GatewayWebdav | PeerRole::Console
-                )
-            {
-                return Err(Error::Unauthorized);
-            }
+        RouteRbacPolicy::Files(allowed) => {
+            require_role(role, allowed)?;
             let dataset = extract_optional_dataset(headers)?;
             Ok(AuthorizedScope::Files { dataset })
         }
-        "/v1/catalog" => {
-            if let Some(role) = role
-                && !matches!(
-                    role,
-                    PeerRole::GatewayS3
-                        | PeerRole::GatewayNfs
-                        | PeerRole::GatewayWebdav
-                        | PeerRole::Console
-                        | PeerRole::Controller
-                )
-            {
-                return Err(Error::Unauthorized);
-            }
+        RouteRbacPolicy::Catalog(allowed) => {
+            require_role(role, allowed)?;
             Ok(AuthorizedScope::Catalog { role })
         }
-        "/v1/agent/status" | "/v1/agent/telemetry" => {
-            if let Some(role) = role
-                && !matches!(
-                    role,
-                    PeerRole::Controller | PeerRole::Console | PeerRole::CliAdmin | PeerRole::Agent
-                )
-            {
-                return Err(Error::Unauthorized);
-            }
-            Ok(AuthorizedScope::None)
+        RouteRbacPolicy::Table(allowed) => {
+            require_role(role, allowed)?;
+            Ok(AuthorizedScope::Table { role })
         }
-        "/v1/agent/admin" => {
+        RouteRbacPolicy::AgentAdmin => {
             if let Some(role) = role {
                 let allowed = matches!(role, PeerRole::Controller | PeerRole::CliAdmin)
                     || (role == PeerRole::Console && allow_console_admin);
@@ -161,53 +110,38 @@ pub(crate) fn authorize_route(
             }
             Ok(AuthorizedScope::None)
         }
-        "/v1/control" | "/v1/metadata" | "/v1/blob/prepare" | "/v1/blob/read"
-        | "/v1/blob/apply" => {
+        RouteRbacPolicy::ObjectScope => {
+            let scope = extract_object_scope(headers)?;
             if let Some(role) = role
-                && !matches!(role, PeerRole::Controller | PeerRole::Agent)
+                && !object_scope_allowed(role, &scope)
             {
                 return Err(Error::Unauthorized);
             }
-            Ok(AuthorizedScope::None)
+            Ok(AuthorizedScope::Object { scope })
         }
-        "/v1/table/op" => {
-            if let Some(role) = role
-                && !matches!(
-                    role,
-                    PeerRole::GatewayS3
-                        | PeerRole::GatewayNfs
-                        | PeerRole::GatewayRegistry
-                        | PeerRole::GatewayWebdav
-                        | PeerRole::Console
-                        | PeerRole::Agent
-                        | PeerRole::Controller
-                )
-            {
-                return Err(Error::Unauthorized);
-            }
-            Ok(AuthorizedScope::Table { role })
+        RouteRbacPolicy::StateNamespace => {
+            let namespace = extract_state_namespace(headers)?;
+            let read_only = match role {
+                Some(role) => {
+                    state_namespace_access(role, &namespace).ok_or(Error::Unauthorized)?
+                }
+                None => false,
+            };
+            Ok(AuthorizedScope::State {
+                namespace,
+                read_only,
+            })
         }
-        "/v1/table/admin" => {
-            if let Some(role) = role
-                && !matches!(
-                    role,
-                    PeerRole::Controller | PeerRole::Agent | PeerRole::Console | PeerRole::CliAdmin
-                )
-            {
-                return Err(Error::Unauthorized);
-            }
-            Ok(AuthorizedScope::None)
-        }
-        "/v1/table/split" => {
-            if let Some(role) = role
-                && !matches!(role, PeerRole::Controller | PeerRole::Agent)
-            {
-                return Err(Error::Unauthorized);
-            }
-            Ok(AuthorizedScope::None)
-        }
-        _ => Err(Error::InvalidArgument("unknown RPC service path")),
     }
+}
+
+fn require_role(role: Option<PeerRole>, allowed: &[PeerRole]) -> Result<()> {
+    if let Some(role) = role
+        && !allowed.contains(&role)
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_object_scope(scope: &str) -> Result<()> {

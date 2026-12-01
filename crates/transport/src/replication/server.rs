@@ -16,7 +16,7 @@ use std::{
 pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
     match request.path() {
         repl_wire::PATH_QUORUM_REPLICATE => {
-            let Some(quorum) = state.services.quorum.clone() else {
+            let Some(quorum) = state.services.replication.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 1 quorum",
                 ));
@@ -24,7 +24,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
             replicate_batch(request, quorum, state).await
         }
         repl_wire::PATH_QUORUM_FENCE => {
-            let Some(quorum) = state.services.quorum.clone() else {
+            let Some(quorum) = state.services.replication.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 1 quorum",
                 ));
@@ -32,7 +32,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
             read_fence(request, quorum, state).await
         }
         repl_wire::PATH_QUORUM_FETCH => {
-            let Some(quorum) = state.services.quorum.clone() else {
+            let Some(quorum) = state.services.replication.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 1 quorum",
                 ));
@@ -40,7 +40,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
             fetch_log(request, quorum, state).await
         }
         repl_wire::PATH_SHARD_PUT => {
-            let Some(shards) = state.services.shards.clone() else {
+            let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -48,7 +48,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
             put_shard(request, shards, state).await
         }
         repl_wire::PATH_SHARD_GET => {
-            let Some(shards) = state.services.shards.clone() else {
+            let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -56,7 +56,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
             get_shard(request, shards, state, false).await
         }
         repl_wire::PATH_SHARD_GET_RANGE => {
-            let Some(shards) = state.services.shards.clone() else {
+            let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -64,7 +64,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
             get_shard(request, shards, state, true).await
         }
         repl_wire::PATH_SHARD_HEAD => {
-            let Some(shards) = state.services.shards.clone() else {
+            let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -72,7 +72,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
             head_shard(request, shards, state).await
         }
         repl_wire::PATH_SHARD_DELETE => {
-            let Some(shards) = state.services.shards.clone() else {
+            let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));

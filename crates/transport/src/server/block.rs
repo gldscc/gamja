@@ -17,7 +17,7 @@ mod staging;
 pub(super) use ready::ReadyLane;
 
 pub(super) fn start_checkpoint(state: &ServerState) -> Option<tokio::task::JoinHandle<Result<()>>> {
-    let owner = state.services.block.as_ref()?.owner.clone();
+    let owner = state.services.data.block.as_ref()?.owner.clone();
     start_background(state, move || owner.checkpoint_background())
 }
 

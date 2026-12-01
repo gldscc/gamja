@@ -128,7 +128,11 @@ impl ServerConfig {
             }
             auth::validate_token(&self.token)?;
         }
-        let block_admin = services.block_admin.as_ref().or(self.block_admin.as_ref());
+        let block_admin = services
+            .control
+            .block_admin
+            .as_ref()
+            .or(self.block_admin.as_ref());
         if let Some(admin) = block_admin {
             if self.memory_reserve.is_none() && admin.input_reserved {
                 return Err(Error::InvalidArgument(
@@ -145,7 +149,7 @@ impl ServerConfig {
                     "Block administration requires an explicitly authorized mTLS peer",
                 ));
             }
-            if services.block.is_none() && self.block_admin.is_some() {
+            if services.data.block.is_none() && self.block_admin.is_some() {
                 return Err(Error::InvalidArgument(
                     "Block administration requires a Block owner service",
                 ));
@@ -223,6 +227,7 @@ pub(crate) struct ServerState {
 impl ServerState {
     pub(crate) fn block_admin(&self) -> Option<&BlockAdminPeer> {
         self.services
+            .control
             .block_admin
             .as_ref()
             .or(self.config.block_admin.as_ref())

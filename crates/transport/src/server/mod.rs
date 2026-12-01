@@ -11,6 +11,7 @@ mod listener;
 mod metadata;
 mod objects;
 pub(crate) mod rbac;
+pub(crate) mod routes;
 mod services;
 mod state;
 mod table;
@@ -30,7 +31,9 @@ pub use listener::{
 pub(crate) use listener::{start_control, start_replication_server};
 pub use rbac::AuthMode;
 pub use services::{
-    BlockServices, CatalogServices, FilesAdmissionHook, FilesDatasetResolver, FilesServices,
-    MultiplexServices, ObjectScopeResolver, ObjectServices, StateNamespaceResolver, StateServices,
+    BlockServices, CatalogServices, ControlPlaneServices, DataPlaneServices, FilesAdmissionHook,
+    FilesDatasetResolver, FilesServices, MultiplexServices, MultiplexServicesBuilder,
+    ObjectScopeResolver, ObjectServices, ReplicationPlaneServices, StateNamespaceResolver,
+    StateServices,
 };
 pub use table::{TableServices, TableSplitPort};

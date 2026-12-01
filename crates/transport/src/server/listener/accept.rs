@@ -58,150 +58,246 @@ pub(super) fn bind_tcp_and_optional_udp(
 pub(super) fn spawn_server_thread(
     params: ServerLoopParams,
 ) -> Result<thread::JoinHandle<Result<()>>> {
-    let ServerLoopParams {
-        runtime,
-        listener,
-        udp_socket,
-        quic_tls,
-        shared_tls,
-        shared_quic,
-        state,
-        mut stopped,
-        shutdown_timeout,
-        checkpoint_interval,
-        has_catalog,
-        is_http_controller,
-        allow_unauthenticated_client,
-    } = params;
     // Sync readiness handshake from the dedicated gamja-rpc-owner OS thread.
     #[allow(clippy::disallowed_methods)]
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let thread = thread::Builder::new()
         .name("gamja-rpc-owner".into())
         .spawn(move || {
-            let result = runtime.block_on(async move {
-                let quic_endpoint = match (udp_socket, quic_tls) {
-                    (Some(udp), Some(q_tls)) => {
-                        match quic::bind_server_endpoint(udp, q_tls, state.config.request_timeout) {
-                            Ok(ep) => {
-                                shared_quic.store(Some(Arc::new(ep.clone())));
-                                Some(ep)
-                            }
-                            Err(err) => {
-                                let _ = ready_tx.send(Err(err));
-                                return Ok(());
-                            }
-                        }
-                    }
-                    _ => None,
-                };
-                let _ = ready_tx.send(Ok(()));
-
-                let listener = tokio::net::TcpListener::from_std(listener)?;
-                let connections = Arc::new(Semaphore::new(state.config.max_connections));
-                let mut tasks = tokio::task::JoinSet::new();
-                let mut background = None;
-                let mut checkpoint_timer = checkpoint_interval.map(|period| {
-                    let mut timer = tokio::time::interval_at(
-                        tokio::time::Instant::now() + period,
-                        period,
-                    );
-                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    timer
-                });
-                let mut lease_prune_timer = has_catalog.then(|| {
-                    let period = Duration::from_secs(5);
-                    let mut timer = tokio::time::interval_at(
-                        tokio::time::Instant::now() + period,
-                        period,
-                    );
-                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    timer
-                });
-                let result = loop {
-                    tokio::select! {
-                        _ = &mut stopped => break Ok(()),
-                        _ = opt_notified(state.block_checkpoint.as_deref()),
-                            if state.block_checkpoint.is_some() && background.is_none() => {
-                                background = block::start_checkpoint(&state);
-                            }
-                        _ = opt_tick(checkpoint_timer.as_mut()),
-                            if checkpoint_timer.is_some() && background.is_none() => {
-                                background = block::start_checkpoint(&state);
-                            }
-                        _ = opt_notified(state.attachment_recovery.as_deref()),
-                            if state.attachment_recovery.is_some() && background.is_none() => {
-                                background = block::start_attachment_recovery(&state);
-                            }
-                        _ = opt_tick(lease_prune_timer.as_mut()),
-                            if lease_prune_timer.is_some() => {
-                                state.catalog_leases.prune_expired();
-                            }
-                        Some(done) = opt_join(background.as_mut()), if background.is_some() => {
-                            background = None;
-                            if let Err(error) = block::background_result(done) {
-                                break Err(error);
-                            }
-                        }
-                        incoming_quic = opt_accept_quic(quic_endpoint.as_ref()),
-                            if quic_endpoint.is_some() => {
-                                while tasks.try_join_next().is_some() {}
-                                let Some(incoming) = incoming_quic else { continue; };
-                                let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
-                                let state = state.clone();
-                                tasks.spawn(async move {
-                                    let _permit = permit;
-                                    quic::accept_connection(
-                                        incoming,
-                                        state,
-                                        allow_unauthenticated_client,
-                                    ).await;
-                                });
-                            }
-                        (stream, _) = streaming::net::accept_resilient(&listener) => {
-                            while tasks.try_join_next().is_some() {}
-                            let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
-                            let state = state.clone();
-                            let acceptor = shared_tls.as_ref().map(|slot| (**slot.load()).clone());
-                            tasks.spawn(async move {
-                                let _permit = permit;
-                                if let Some(tls) = acceptor {
-                                    accept_tls_connection(
-                                        stream,
-                                        tls,
-                                        state,
-                                        is_http_controller,
-                                        allow_unauthenticated_client,
-                                    )
-                                    .await;
-                                } else {
-                                    tcp_mux::serve_connection(stream, state, None).await;
-                                }
-                            });
-                        },
-                        Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-                    }
-                };
-                if let Some(ep) = quic_endpoint {
-                    ep.close(0u32.into(), b"shutdown");
-                }
-                tasks.abort_all();
-                while tasks.join_next().await.is_some() {}
-                if let Some(job) = background {
-                    let completed = block::background_result(job.await);
-                    result.and(completed)
-                } else {
-                    result
-                }
-            });
-            runtime.shutdown_timeout(shutdown_timeout);
-            result
+            run_server_thread(params, move |status| {
+                let _ = ready_tx.send(status);
+            })
         })?;
     if let Ok(Err(err)) = ready_rx.recv() {
         let _ = thread.join();
         return Err(err);
     }
     Ok(thread)
+}
+
+fn run_server_thread(params: ServerLoopParams, on_ready: impl FnOnce(Result<()>)) -> Result<()> {
+    let shutdown_timeout = params.shutdown_timeout;
+    let runtime = params.runtime;
+    let loop_ctx = ServerLoopContext {
+        listener: params.listener,
+        udp_socket: params.udp_socket,
+        quic_tls: params.quic_tls,
+        shared_tls: params.shared_tls,
+        shared_quic: params.shared_quic,
+        state: params.state,
+        stopped: params.stopped,
+        checkpoint_interval: params.checkpoint_interval,
+        has_catalog: params.has_catalog,
+        is_http_controller: params.is_http_controller,
+        allow_unauthenticated_client: params.allow_unauthenticated_client,
+    };
+    let result = runtime.block_on(run_server_loop(loop_ctx, on_ready));
+    runtime.shutdown_timeout(shutdown_timeout);
+    result
+}
+
+struct ServerLoopContext {
+    listener: TcpListener,
+    udp_socket: Option<UdpSocket>,
+    quic_tls: Option<Arc<rustls::ServerConfig>>,
+    shared_tls: Option<Arc<ArcSwap<tokio_rustls::TlsAcceptor>>>,
+    shared_quic: Arc<ArcSwapOption<quinn::Endpoint>>,
+    state: Arc<ServerState>,
+    stopped: oneshot::Receiver<()>,
+    checkpoint_interval: Option<Duration>,
+    has_catalog: bool,
+    is_http_controller: bool,
+    allow_unauthenticated_client: bool,
+}
+
+async fn run_server_loop(
+    mut ctx: ServerLoopContext,
+    on_ready: impl FnOnce(Result<()>),
+) -> Result<()> {
+    let quic_endpoint = match init_quic_endpoint(
+        ctx.udp_socket.take(),
+        ctx.quic_tls.take(),
+        &ctx.shared_quic,
+        ctx.state.config.request_timeout,
+    ) {
+        Ok(ep) => {
+            on_ready(Ok(()));
+            ep
+        }
+        Err(err) => {
+            on_ready(Err(err));
+            return Ok(());
+        }
+    };
+
+    let listener = tokio::net::TcpListener::from_std(ctx.listener)?;
+    let connections = Arc::new(Semaphore::new(ctx.state.config.max_connections));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut background = None;
+    let mut checkpoint_timer = ctx.checkpoint_interval.map(make_periodic_timer);
+    let mut lease_prune_timer = ctx
+        .has_catalog
+        .then(|| make_periodic_timer(Duration::from_secs(5)));
+
+    let loop_result = loop {
+        tokio::select! {
+            _ = &mut ctx.stopped => break Ok(()),
+            _ = opt_notified(ctx.state.block_checkpoint.as_deref()),
+                if ctx.state.block_checkpoint.is_some() && background.is_none() => {
+                    background = block::start_checkpoint(&ctx.state);
+                }
+            _ = opt_tick(checkpoint_timer.as_mut()),
+                if checkpoint_timer.is_some() && background.is_none() => {
+                    background = block::start_checkpoint(&ctx.state);
+                }
+            _ = opt_notified(ctx.state.attachment_recovery.as_deref()),
+                if ctx.state.attachment_recovery.is_some() && background.is_none() => {
+                    background = block::start_attachment_recovery(&ctx.state);
+                }
+            _ = opt_tick(lease_prune_timer.as_mut()),
+                if lease_prune_timer.is_some() => {
+                    ctx.state.catalog_leases.prune_expired();
+                }
+            Some(done) = opt_join(background.as_mut()), if background.is_some() => {
+                background = None;
+                if let Err(error) = block::background_result(done) {
+                    break Err(error);
+                }
+            }
+            incoming_quic = opt_accept_quic(quic_endpoint.as_ref()),
+                if quic_endpoint.is_some() => {
+                    spawn_quic_connection(
+                        &mut tasks,
+                        &connections,
+                        incoming_quic,
+                        &ctx.state,
+                        ctx.allow_unauthenticated_client,
+                    );
+                }
+            (stream, _) = streaming::net::accept_resilient(&listener) => {
+                spawn_tcp_connection(
+                    &mut tasks,
+                    &connections,
+                    stream,
+                    ctx.shared_tls.as_deref(),
+                    &ctx.state,
+                    ctx.is_http_controller,
+                    ctx.allow_unauthenticated_client,
+                );
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    };
+
+    shutdown_server_loop(quic_endpoint, tasks, background, loop_result).await
+}
+
+fn init_quic_endpoint(
+    udp_socket: Option<UdpSocket>,
+    quic_tls: Option<Arc<rustls::ServerConfig>>,
+    shared_quic: &ArcSwapOption<quinn::Endpoint>,
+    request_timeout: Duration,
+) -> Result<Option<quinn::Endpoint>> {
+    let (Some(udp), Some(q_tls)) = (udp_socket, quic_tls) else {
+        return Ok(None);
+    };
+    let endpoint = quic::bind_server_endpoint(udp, q_tls, request_timeout)?;
+    shared_quic.store(Some(Arc::new(endpoint.clone())));
+    Ok(Some(endpoint))
+}
+
+fn make_periodic_timer(period: Duration) -> tokio::time::Interval {
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer
+}
+
+fn spawn_quic_connection(
+    tasks: &mut tokio::task::JoinSet<()>,
+    connections: &Arc<Semaphore>,
+    incoming: Option<quinn::Incoming>,
+    state: &Arc<ServerState>,
+    allow_unauthenticated_client: bool,
+) {
+    while tasks.try_join_next().is_some() {}
+    let Some(incoming) = incoming else {
+        return;
+    };
+    let Ok(permit) = connections.clone().try_acquire_owned() else {
+        return;
+    };
+    let state = state.clone();
+    tasks.spawn(async move {
+        let _permit = permit;
+        quic::accept_connection(incoming, state, allow_unauthenticated_client).await;
+    });
+}
+
+fn spawn_tcp_connection(
+    tasks: &mut tokio::task::JoinSet<()>,
+    connections: &Arc<Semaphore>,
+    stream: tokio::net::TcpStream,
+    shared_tls: Option<&ArcSwap<tokio_rustls::TlsAcceptor>>,
+    state: &Arc<ServerState>,
+    is_http_controller: bool,
+    allow_unauthenticated_client: bool,
+) {
+    while tasks.try_join_next().is_some() {}
+    let Ok(permit) = connections.clone().try_acquire_owned() else {
+        return;
+    };
+    let state = state.clone();
+    let acceptor = shared_tls.map(|slot| (**slot.load()).clone());
+    tasks.spawn(async move {
+        let _permit = permit;
+        serve_accepted_tcp(
+            stream,
+            acceptor,
+            state,
+            is_http_controller,
+            allow_unauthenticated_client,
+        )
+        .await;
+    });
+}
+
+async fn serve_accepted_tcp(
+    stream: tokio::net::TcpStream,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    state: Arc<ServerState>,
+    is_http_controller: bool,
+    allow_unauthenticated_client: bool,
+) {
+    let Some(tls) = acceptor else {
+        tcp_mux::serve_connection(stream, state, None).await;
+        return;
+    };
+    accept_tls_connection(
+        stream,
+        tls,
+        state,
+        is_http_controller,
+        allow_unauthenticated_client,
+    )
+    .await;
+}
+
+async fn shutdown_server_loop(
+    quic_endpoint: Option<quinn::Endpoint>,
+    mut tasks: tokio::task::JoinSet<()>,
+    background: Option<tokio::task::JoinHandle<Result<()>>>,
+    loop_result: Result<()>,
+) -> Result<()> {
+    if let Some(ep) = quic_endpoint {
+        ep.close(0u32.into(), b"shutdown");
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let Some(job) = background else {
+        return loop_result;
+    };
+    let completed = block::background_result(job.await);
+    loop_result.and(completed)
 }
 
 async fn opt_notified(notify: Option<&tokio::sync::Notify>) {

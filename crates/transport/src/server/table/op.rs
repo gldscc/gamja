@@ -36,7 +36,7 @@ pub(in crate::server) async fn op(
     };
     let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
-        let Some(services) = &state_c.services.table else {
+        let Some(services) = &state_c.services.data.table else {
             return Err(Error::InvalidArgument("unknown RPC service path"));
         };
         dispatch_op(services, role, &bytes, &state_c.rpc_metrics)
